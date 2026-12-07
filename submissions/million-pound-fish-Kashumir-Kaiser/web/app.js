@@ -6,6 +6,7 @@ import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFo
 import { localMap, paintIcons, portraitLayout, positionCheck, sizeScene } from "./hud.js";
 import { checkPosition } from "./check.js";
 import { createFishingUI } from "./fishing-ui.js";
+import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -37,9 +38,12 @@ const mask = (cx, cy) =>
       "2",
     16,
   );
-let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity;
+let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel", overview=false;
 const minimap=localMap($("minimap"),mask);
 paintIcons($);
+$("map-zoom").onclick=()=>{overview=!overview;mapAt=-Infinity;$("map-label").textContent=overview?"ARCHIPELAGO":"LOCAL CHART";$("map-zoom").setAttribute("aria-pressed",String(overview));$("map-zoom").setAttribute("aria-label",overview?"Show local chart":"Show archipelago chart");$("minimap").setAttribute("aria-label",overview?"Archipelago overview with player and destination":"Local chart with player, destination and nearby anglers");};
+function selectLedger(tab){ledgerTab=tab;for(const name of ["creel","journal","appearance"])$("ledger-"+name).hidden=name!==tab;for(const button of $("inventory").querySelectorAll("[data-ledger]"))button.setAttribute("aria-pressed",String(button.dataset.ledger===tab));}
+for(const button of $("inventory").querySelectorAll("[data-ledger]"))button.onclick=()=>selectLedger(button.dataset.ledger);
 function resize(){
   sizeScene($("sea"));
   if(fight)positionCheck($("check"),$("scene"),checkSpot);
@@ -65,8 +69,9 @@ function showPanel(id){
   for(const name of ["inventory","shop","social"])$(name).hidden=name!==id;
   if(!id){document.activeElement?.blur();return;}
   closeTalk();keys.clear();move();
-  $("panel-title").textContent={inventory:"Inventory",shop:"Pier shop",social:"Nearby anglers"}[id];
-  if(id==="inventory")act("bag",{page:0});
+  $("panel").dataset.panel=id;
+  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers"}[id];
+  if(id==="inventory"){selectLedger("creel");act("bag",{page:0});}
   $("close").focus({preventScroll:true});
 }
 $("pack").onclick=()=>showPanel(panel==="inventory"?null:"inventory");
@@ -143,16 +148,18 @@ function connect() {
     visualCastAt=-Infinity; visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    inventory=null;layer=0;footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    inventory=null;layer=0;bagPage=0;harborUI.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
-    $("login").querySelector("button").disabled = false;
+    $("enter-harbor").disabled = false;
+    $("enter-harbor").textContent = "Enter the harbor ↵";
     note("Reconnect to recover your creel.");
   };
 }
 $("login").onsubmit = (e) => {
   e.preventDefault();
-  $("login").querySelector("button").disabled = true;
+  $("enter-harbor").disabled = true;
+  $("enter-harbor").textContent = "Entering the harbor…";
   connect();
 };
 function read(op, v) {
@@ -249,32 +256,24 @@ function game(m) {
   if (m.type === "token") localStorage.setItem("mpf-token", m.token);
   if (m.type === "bag") {
     bagPage=m.page;
-    $("page").textContent=(m.page+1)+" / "+m.pages;
     $("prev").disabled=!m.page;$("next").disabled=m.page+1>=m.pages;
-    const rows=m.items.map(([weight,value])=>{
-      const row=document.createElement("li");row.textContent=weight.toLocaleString()+" lb fish · "+value+" coins";return row;
-    });
-    $("items").replaceChildren(...rows);
-    if(!rows.length)$("items").textContent="Your creel is empty.";
+    harborUI.creel(m);
   }
   if (m.type === "inventory") {
     inventory=m;
+    harborUI.inventory(m);
     if(panel==="inventory")act("bag",{page:bagPage});
     for (const part of ["blank", "line"]) {
       const level = m[part];
       $(part).textContent =
         level >= 4
-          ? part + " max"
-          : (part === "blank" ? "Blank" : "Line") +
-            " +1 · " +
-            (level + 1) +
-            " mat" +
-            (level ? " / " + level * 10 + " coins" : "");
+          ? "Maximum level"
+          : "Improve to level " + (level + 2);
       $(part).disabled = level >= 4 || Boolean(m.finish);
     }
-    $("cash").textContent = m.cash;
-    $("mat").textContent = m.material;
-    $("catchCount").textContent = m.count;
+    $("cash").textContent = m.cash.toLocaleString();
+    $("mat").textContent = m.material.toLocaleString();
+    $("catchCount").textContent = m.count.toLocaleString();
     $("latest").textContent = m.fish
       ? "Latest catch · " +
         m.fish[0].toLocaleString() +
@@ -299,7 +298,7 @@ function game(m) {
     const b = document.createElement("button");
     b.textContent = "Accept helper invitation";
     b.onclick = () => act("join", { target: invite });
-    $("invite").replaceChildren(b);
+    const card=document.createElement("div");card.className="invitation-card";const text=document.createElement("span");text.textContent=nameFor(m.owner)+" invited you to help.";card.append(text,b);$("invite").replaceChildren(card);
   }
   if (m.type === "fight") {
     const fresh = fight?.round !== m.round;
@@ -351,6 +350,7 @@ function game(m) {
     );
   }
   if (m.type === "payout") {
+    harborUI.record(m,me,journalPlace(),Date.now());
     // Cosmetic landing only for a server-confirmed personal catch.
     if (m.winner === me) visualLanding = {weight:m.weight, at:performance.now()};
     finish();
@@ -368,6 +368,7 @@ function game(m) {
     );
   }
   if (m.type === "ended") {
+    harborUI.record(m,me,journalPlace(),Date.now());
     finish();
     fishingUI.showResult(m,me,nameFor,performance.now());
     note(m.text);
@@ -432,7 +433,7 @@ for (const event of ["keydown", "keyup"])
         const idx=options.indexOf(document.activeElement);
         e.preventDefault();options[(idx+(e.shiftKey?-1:1)+options.length)%options.length]?.focus();
       }
-      if(press&&panel==="inventory"&&(k==="a"||k==="d"))$(k==="a"?"prev":"next").click();
+      if(press&&panel==="inventory"&&ledgerTab==="creel"&&(k==="a"||k==="d"))$(k==="a"?"prev":"next").click();
       return;
     }
     if(fight){
@@ -479,16 +480,17 @@ setInterval(() => {
   if (neighborhood === signature) return;
   neighborhood = signature;
   $("neighbors").replaceChildren();
+  $("nearby-count").textContent=nearby.length+" in sight";
   for (const [id, p] of nearby) {
-    const row = document.createElement("div");
-    row.textContent = p.name;
-    if ((p.flags&3)===layer && Math.hypot(p.x-x,p.y-y)<=40 && (
-      (!fight && p.flags >> 2 === 1) ||
-      (fight?.owner === me && p.flags >> 2 === 0)
-    )) {
-      const b = document.createElement("button");
-      b.textContent = fight ? "Invite helper" : "Join line";
-      b.onclick = () => act(fight ? "invite" : "join", { target: id });
+    const info=nearbyInfo(p,x,y,layer,fight,me),row=document.createElement("div");
+    row.className="neighbor-card";row.dataset.role=info.role.toLowerCase();
+    const label=document.createElement("span"),name=document.createElement("strong"),detail=document.createElement("small");
+    name.textContent=p.name;detail.textContent=info.role+" · "+info.peerLayer+" · "+(info.inRange?"In range":"Out of range");
+    label.append(name,detail);row.append(label);
+    if(info.action){
+      const b=document.createElement("button");
+      b.textContent=info.action==="invite"?"Invite helper":"Join line";
+      b.onclick=()=>{const current=peers.get(id);if(!current)return;const action=nearbyInfo(current,x,y,layer,fight,me).action;if(action===info.action)act(action,{target:id});};
       row.append(b);
     }
     $("neighbors").append(row);
@@ -499,6 +501,9 @@ setInterval(() => {
 const art = createWorldArt(ctx, mask);
 const nameFor=id=>id===me?"You":peers.get(id)?.name||"Angler "+id;
 const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weight));
+const harborUI=createHarborUI($,art);
+const journalPlace=()=>layer===2?lakeDepthName(x,y):layer===1?"Open water":islandIdentity(Math.floor(x/1250),Math.floor(y/1250)).name;
+harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);
 let visualLanding = null, visualFight = null, visualCastAt = -Infinity;
 const footprints=createFootprints();
 let hat=0;try{hat=visualIndex(Number(localStorage.getItem('mpf-hat')),hatStyles.length);}catch{}
@@ -645,10 +650,14 @@ function scene(now) {
       layer===2?{x:hx,y:hy,label:"Shoal"}:{x:5000,y:5000,label:"Central lake"}
     : inventory?.finish||inventory?.count||inventory?.material
       ? {x:h.x+812.5,y:h.y+608,label:"Pier shop"}:{x:h.x+812.5,y:h.y+612.5,label:"Fishing pier"};
-  $("objective").textContent=target.label;
-  const angle=Math.atan2(target.y-y,target.x-x)*180/Math.PI+90;
-  $("arrow").style.transform="rotate("+angle+"deg)";
-  if(now-mapAt>=140){minimap(x,y,peers,target);mapAt=now;}
+  if(now-mapAt>=140){
+    const bearing=bearingInfo(x,y,target);
+    $("objective").textContent=target.label;$("bearing-direction").textContent=bearing.compass;
+    $("bearing-distance").textContent=bearing.distance.toLocaleString()+" units";
+    $("arrow").style.transform="rotate("+bearing.degrees+"deg)";
+    minimap(x,y,peers,target,overview,layer);mapAt=now;
+  }
+  if(panel==="shop")harborUI.commission(inventory,tick);
   const island=islandIdentity(Math.floor(x/1250),Math.floor(y/1250)),light=art.lightState();
   $("place").textContent=layer===2?lakeDepthName(x,y):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
     cell===3?"Skiff mooring":layer?"Open water":(x%1250>=775&&x%1250<900&&y%1250>=600&&y%1250<625)?"Fishing pier":island.name;

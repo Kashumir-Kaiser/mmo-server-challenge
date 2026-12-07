@@ -10,12 +10,12 @@
 <main id="scene" aria-label="Million-Pound Fish">
   <canvas id="sea" width="384" height="256" aria-label="Archipelago and nearby anglers"></canvas>
   <div class="location"><small id="connection">OFFLINE</small><strong id="place">Port waters</strong><small id="island-time">Day · 12:00</small></div>
-  <div class="map-frame"><canvas id="minimap" width="90" height="90" aria-label="Local map showing land, buildings, boats and anglers"></canvas><b>N</b></div>
+  <div class="map-frame"><div class="map-heading"><small id="map-label">LOCAL CHART</small><button id="map-zoom" type="button" aria-label="Show archipelago chart" aria-pressed="false" title="Toggle local and archipelago map">⌖</button></div><canvas id="minimap" width="90" height="90" aria-label="Local map showing land, buildings, boats and anglers"></canvas><b>N</b><div class="map-key"><i></i>You <i></i>Goal</div></div>
   <nav id="tools" aria-label="Angler tools">
     <button id="pack" aria-label="Inventory (I)" title="Inventory · I"><canvas width="12" height="12"></canvas><kbd>I</kbd></button>
     <button id="crew" aria-label="Nearby anglers (P)" title="Nearby anglers · P"><canvas width="12" height="12"></canvas><kbd>P</kbd></button>
   </nav>
-  <div id="bearing"><span id="arrow" aria-hidden="true">↑</span><span id="objective">Pier</span></div>
+  <div id="bearing"><span class="compass-disc"><span id="arrow" aria-hidden="true">↑</span></span><div><small id="bearing-direction">N</small><strong id="objective">Pier</strong><small id="bearing-distance">—</small></div></div>
   <div id="messages"><strong id="activity">Ready to cast</strong><p id="notice" role="status">Cast from the pier to catch your first fish.</p></div>
   <div class="actions">
     <button id="talk">Interact <kbd>E</kbd></button><button id="cast">Cast <kbd>Space</kbd></button>
@@ -40,20 +40,28 @@
   </div>
   <aside id="catch-result" role="status" hidden><canvas id="catch-art" width="114" height="60" aria-hidden="true"></canvas><div><strong id="catch-title"></strong><b id="catch-weight"></b><span id="catch-detail"></span><small id="catch-score"></small></div></aside>
   <section id="panel" role="dialog" aria-labelledby="panel-title" hidden>
-    <header><h2 id="panel-title"></h2><button id="close" aria-label="Close panel">× <kbd>Esc</kbd></button></header>
+    <header class="panel-heading"><div><small class="panel-kicker">ANGLER'S COMPANION</small><h2 id="panel-title"></h2></div><button id="close" aria-label="Close panel">× <kbd>Esc</kbd></button></header>
     <div id="inventory" hidden>
-      <div class="stats"><span><b id="catchCount">0</b> fish</span><span><b id="cash">0</b> coins</span><span><b id="mat">0</b> materials</span></div>
-      <div class="gear-display"><canvas id="gear-art" width="64" height="34" aria-hidden="true"></canvas><div><p id="gear"></p><small id="gear-material"></small></div></div>
-      <div class="appearance-picker"><canvas id="inventory-portrait" width="40" height="46" aria-hidden="true"></canvas><div><small>Hat accent · local appearance</small><div id="inventory-hats" class="hat-options" role="group" aria-label="Hat accent"></div></div></div><ul id="items"></ul>
-      <div class="pages"><button id="prev">←</button><span id="page"></span><button id="next">→</button></div>
+      <div class="stats ledger-stats"><span><small>CREEL</small><b id="catchCount">0</b><small>fish</small></span><span><small>PURSE</small><b id="cash">0</b><small>coins</small></span><span><small>SUPPLIES</small><b id="mat">0</b><small>materials</small></span></div>
+      <nav class="ledger-tabs" aria-label="Inventory sections"><button type="button" data-ledger="creel" aria-pressed="true">Creel</button><button type="button" data-ledger="journal" aria-pressed="false">Journal</button><button type="button" data-ledger="appearance" aria-pressed="false">Angler</button></nav>
+      <div id="ledger-creel">
+        <div class="gear-display"><canvas id="gear-art" width="64" height="34" aria-hidden="true"></canvas><div><p id="gear"></p><small id="gear-material"></small></div></div>
+        <div class="section-title"><h3>Fresh catches</h3><small>Newest first</small></div><ul id="items"></ul><p id="creel-empty" class="empty-ledger">Your creel is empty. Cast a line from the pier.</p>
+        <div class="pages"><button id="prev" aria-label="Previous creel page" disabled>←</button><span id="page">1 / 1</span><button id="next" aria-label="Next creel page" disabled>→</button></div>
+      </div>
+      <div id="ledger-journal" hidden><div class="section-title"><h3>Fishing journal</h3><small>This connection only</small></div><div class="journal-stats"><div><small>Personal catches</small><b id="journal-caught">0</b></div><div><small>Heaviest landed</small><b id="journal-best">—</b></div><div><small>Crew catches</small><b id="journal-shares">0</b></div><div><small>Share coins</small><b id="journal-coins">0</b></div></div><p id="journal-legend" class="legend-record"></p><p id="journal-empty" class="empty-ledger">Confirmed fishing results will appear here.</p><ol id="journal-entries"></ol></div>
+      <div id="ledger-appearance" hidden><h3>Your angler</h3><div class="appearance-picker"><canvas id="inventory-portrait" width="40" height="46" aria-hidden="true"></canvas><div><small>Hat accent · local appearance</small><div id="inventory-hats" class="hat-options" role="group" aria-label="Hat accent"></div></div></div><p class="muted-note">Cosmetic choice saved on this device. Multiplayer role colors stay the same.</p></div>
     </div>
     <div id="shop" hidden>
-      <p id="latest"></p><div class="buttons"><button id="sell">Sell catch</button><button id="harvest">Harvest catch</button></div>
-      <h3>Rod workshop</h3><div class="gear-display"><canvas id="shop-gear-art" width="64" height="34" aria-hidden="true"></canvas><small id="shop-gear-material"></small></div><div class="buttons"><button id="blank">Improve blank</button><button id="line">Improve line</button><button id="claim" hidden>Claim commission</button></div><p id="goal"></p>
+      <div class="merchant-banner"><canvas id="merchant-portrait" width="32" height="32" aria-hidden="true"></canvas><div><small>MARIS · FISH MARKET</small><h3>Fresh from the tide</h3><p>Sell or harvest your most recent catch.</p></div></div>
+      <div class="stats ledger-stats"><span><small>CREEL</small><b id="shop-count">0</b><small>fish</small></span><span><small>PURSE</small><b id="shop-cash">0</b><small>coins</small></span><span><small>SUPPLIES</small><b id="shop-mat">0</b><small>materials</small></span></div>
+      <div id="shop-catch-card" class="shop-catch empty"><div id="shop-catch-image"></div><p id="latest">Your creel is empty.</p></div><div class="buttons market-actions"><button id="sell">Sell catch</button><button id="harvest">Harvest catch</button></div>
+      <div class="merchant-banner workshop-banner"><canvas id="smith-portrait" width="32" height="32" aria-hidden="true"></canvas><div><small>BRAM · ROD WORKSHOP</small><h3>Built for the deep</h3></div></div><div class="gear-display"><canvas id="shop-gear-art" width="64" height="34" aria-hidden="true"></canvas><small id="shop-gear-material"></small></div>
+      <div class="workshop-upgrades"><div class="upgrade-card"><strong>Rod blank</strong><div id="tier-blank" class="tier-track" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div><small id="cost-blank"></small><button id="blank">Improve blank</button></div><div class="upgrade-card"><strong>Fishing line</strong><div id="tier-line" class="tier-track" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div><small id="cost-line"></small><button id="line">Improve line</button></div></div><div id="commission" hidden><div class="section-title"><strong>Commission</strong><small id="commission-label"></small></div><div class="commission-track"><i id="commission-bar"></i></div></div><button id="claim" hidden>Claim commission</button><p id="goal" class="muted-note"></p>
     </div>
-    <div id="social" hidden><div id="neighbors"></div><div id="invite"></div><div id="standings" hidden><h3>On the line</h3><ol id="scores"></ol></div></div>
+    <div id="social" hidden><div class="section-title"><h3>Harbor company</h3><small id="nearby-count">0 in sight</small></div><div id="invite"></div><p class="muted-note">Join or invite within 40 world units on the same layer.</p><div id="neighbors"></div><div id="standings" hidden><div class="section-title"><h3>On the line</h3><small>Contribution points</small></div><ol id="scores"></ol></div></div>
   </section>
-  <form id="login"><small>THE ARCHIPELAGO</small><h1>Million-Pound Fish</h1><label for="name">Angler name</label><input id="name" maxlength="16" value="Minnow" required autofocus><div class="appearance-picker"><canvas id="login-portrait" width="40" height="46" aria-hidden="true"></canvas><div><small>Choose your hat accent</small><div id="login-hats" class="hat-options" role="group" aria-label="Hat accent"></div><small>Visible on this device only</small></div></div><button>Enter the harbor ↵</button><p>WASD / arrows to move · E to interact · Space to cast</p></form>
+  <div id="title-shade" aria-hidden="true"></div><form id="login"><div class="title-art" aria-hidden="true"><div class="title-sun"></div><div class="title-cloud cloud-a"></div><div class="title-cloud cloud-b"></div><div class="title-island"><i></i></div><div class="title-water"></div><div class="title-wave wave-a"></div><div class="title-wave wave-b"></div><div class="title-skiff"><i></i><b></b></div><div class="title-legend"></div></div><small class="title-kicker">THE ARCHIPELAGO</small><h1>Million-Pound<br>Fish</h1><p class="title-subtitle">Beyond the tide, a legend waits.</p><label for="name">Angler name</label><input id="name" maxlength="16" value="Minnow" required autofocus><div class="appearance-picker"><canvas id="login-portrait" width="40" height="46" aria-hidden="true"></canvas><div><small>Choose your hat accent</small><div id="login-hats" class="hat-options" role="group" aria-label="Hat accent"></div><small>Visible on this device only</small></div></div><button id="enter-harbor" type="submit">Enter the harbor <kbd>↵</kbd></button><p class="title-controls"><span><kbd>WASD</kbd> Move</span><span><kbd>E</kbd> Interact</span><span><kbd>Space</kbd> Cast</span></p></form>
 </main>
 <script type="module" src="app.js"></script>
 </body>
