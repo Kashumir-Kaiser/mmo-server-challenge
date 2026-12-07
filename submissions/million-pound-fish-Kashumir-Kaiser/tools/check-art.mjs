@@ -5,6 +5,7 @@ import {fishFamily} from '../web/fish-visuals.js';
 import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
 import {landingDuration} from '../web/boss-art.js';
 import {DAY_MS,islandIdentity,coastalLight,depthOrder} from '../web/coastal-art.js';
+import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(480*480).fill(null);
 const noop=()=>{};
@@ -115,6 +116,31 @@ for(let dir=0;dir<4;dir++)for(let role=0;role<4;role++)for(let t=0;t<1200;t+=95)
   a.actor(192,128,1|(role<<2),true,'',t,0,0,{dir,distance:t/12,moving:true});
   a.actor(192,128,1,true,'',t,0,0,{dir,distance:0,moving:false});
 }
+// Every idle variation and confirmed transition, including cancellation on teleport.
+const idle=new Set();for(let t=0;t<9000;t+=37)idle.add(idleFrame(t));assert.equal(idle.size,3);
+for(let from=0;from<3;from++)for(let to=0;to<3;to++)if(Math.abs(from-to)===1){
+  const motion={dir:2,distance:0,moving:false};recordLayer(motion,from,0);assert.equal(motion.transition,null);
+  recordLayer(motion,to,100);assert.equal(motion.transition.from,from);assert.equal(motion.transition.to,to);
+  const duration=transitionDuration(motion.transition);
+  for(let t=0;t<duration;t+=17){assert(transitionPose(motion.transition,100+t));a.actor(192,128,to,true,'You',100+t,0,0,motion,null,null,{hat:3,blank:4,line:4});}
+  recordLayer(motion,to,100+duration);assert.equal(motion.transition,null);
+  recordLayer(motion,from,100+duration+1,true);assert.equal(motion.transition,null);
+}
+for(let dir=0;dir<4;dir++)for(let layer=0;layer<3;layer++)for(let t=0;t<4500;t+=197)a.actor(192,128,layer,true,'You',t,0,0,{dir,distance:0,moving:false},null,null,{hat:dir});
+for(let i=0;i<5;i++)for(let j=0;j<5;j++){
+  const look=equipmentLook(i,j);assert(look.blank.shaft&&look.line.color);paintGear({width:64,height:34,getContext:()=>fake()},i,j);
+  for(let layer=0;layer<3;layer++){
+    a.actor(192,128,layer,true,'You',400,0,0,null,a.castPose(400,400,layer),null,{hat:i%4,blank:i,line:j});
+    a.actor(192,128,layer|4,true,'You',1500,0,0,null,a.fishingPose(1500,350,1500,layer),null,{hat:i%4,blank:i,line:j});
+  }
+}
+for(let job=0;job<7;job++)for(let expression=0;expression<2;expression++)a.npcPortrait({width:32,height:32,getContext:()=>fake()},job,expression);
+for(let i=0;i<hatStyles.length;i++)a.anglerPortrait({width:40,height:46,getContext:()=>fake()},i);
+assert.equal(visualIndex(100,4),3);assert.equal(visualIndex(NaN,4),0);
+const trail=createFootprints();trail.advance(600,600,625,600,0,0,()=>1);assert(trail.count()>0);const n=trail.count();
+trail.advance(625,600,650,600,1,100,()=>1);assert.equal(trail.count(),n);trail.advance(650,600,680,600,0,100,()=>2);assert.equal(trail.count(),n);
+for(let i=0;i<12;i++)trail.advance(600,600,640,600,0,100,()=>1);assert(trail.count()<=24);
+trail.draw(fake(),100,0,0,1.28,1000,1000);trail.draw(fake(),3000,0,0,1.28,1000,1000);assert.equal(trail.count(),0);
 // Existing cast/fight loops above exercise the seated upper-body crops.
 assert.equal(shoreCanvases,1,'One shared shoreline canvas only');
 assert.equal(shoreWrites,bakedShoreWrites,'Shoreline must never be rasterized again');

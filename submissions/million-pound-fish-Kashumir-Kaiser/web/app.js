@@ -2,6 +2,7 @@ import { createWorldArt, CAST_MS } from "./art.js";
 import { lakeDepthName } from "./deep-art.js";
 import { landingDuration } from "./boss-art.js";
 import { islandIdentity } from "./coastal-art.js";
+import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFootprints } from "./character-art.js";
 import { localMap, paintIcons, portraitLayout, positionCheck, sizeScene } from "./hud.js";
 import { checkPosition } from "./check.js";
 import { createFishingUI } from "./fishing-ui.js";
@@ -142,7 +143,7 @@ function connect() {
     visualCastAt=-Infinity; visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    inventory=null;layer=0;showPanel(null);
+    inventory=null;layer=0;footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("login").querySelector("button").disabled = false;
@@ -188,7 +189,7 @@ function read(op, v) {
       break;
     case 132: {
       const id = u(0);
-      peers.set(id, { ...peers.get(id), name: s(5) });
+      const peer=peers.get(id)||{};peer.name=s(5);peers.set(id,peer);
       break;
     }
     case 133:
@@ -283,6 +284,7 @@ function game(m) {
       : "Your creel is empty.";
     $("gear").textContent =
       "Blank " + (m.blank + 1) + " · Line " + (m.line + 1);
+    updateGearArt();
     $("claim").hidden = !m.finish;
     $("goal").textContent = m.finish
       ? "Commission underway. Claim it after five seconds."
@@ -498,6 +500,24 @@ const art = createWorldArt(ctx, mask);
 const nameFor=id=>id===me?"You":peers.get(id)?.name||"Angler "+id;
 const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weight));
 let visualLanding = null, visualFight = null, visualCastAt = -Infinity;
+const footprints=createFootprints();
+let hat=0;try{hat=visualIndex(Number(localStorage.getItem('mpf-hat')),hatStyles.length);}catch{}
+function updateGearArt(){
+  const blank=inventory?.blank??0,line=inventory?.line??0,look=equipmentLook(blank,line);
+  paintGear($('gear-art'),blank,line);paintGear($('shop-gear-art'),blank,line);
+  $('gear-material').textContent=look.blank.name+' blank · '+look.line.name+' line';
+  $('shop-gear-material').textContent=$('gear-material').textContent;
+}
+function updateHat(){
+  for(const id of ['login-hats','inventory-hats']){
+    for(const button of $(id).querySelectorAll('button'))button.setAttribute('aria-pressed',String(Number(button.dataset.hat)===hat));
+  }
+  art.anglerPortrait($('login-portrait'),hat);art.anglerPortrait($('inventory-portrait'),hat);
+}
+for(const id of ['login-hats','inventory-hats']){
+  hatStyles.forEach((style,i)=>{const b=document.createElement('button');b.type='button';b.dataset.hat=i;b.title=style.name;b.setAttribute('aria-label',style.name);b.style.setProperty('--hat-color',style.color);b.onclick=()=>{hat=i;try{localStorage.setItem('mpf-hat',String(i));}catch{}updateHat();};$(id).append(b);});
+}
+updateHat();updateGearArt();
 const dialogue=$("npc-dialogue"), talkButton=$("talk");
 let talking=null,lastBubblePosition="";
 function closeTalk(){
@@ -511,6 +531,7 @@ function talkTo(npc){
   talking={job:npc.job,village:npc.village,line};
   $("npc-name").textContent=npc.character.name+" · "+npc.character.role;
   $("npc-line").textContent=npc.character.lines[line];
+  art.npcPortrait($("npc-portrait"),npc.job,line);
   lastBubblePosition="";dialogue.hidden=false;
   updateTalk();
 }
@@ -556,8 +577,11 @@ function updateTalk(){
 }
 const selfMotion = {dir:0,distance:0,moving:false};
 const peerMotion = new WeakMap();
-function motionAt(state,px,py,now) {
+function motionAt(state,px,py,now,currentLayer,trail=null) {
   const dx=px-(state.x??px),dy=py-(state.y??py),d=Math.hypot(dx,dy);
+  const previousLayer=state.layer;
+  recordLayer(state,currentLayer,now,d>=100);
+  if(trail){if(d>=100)trail.clear();else if(previousLayer===currentLayer&&state.x!==undefined)trail.advance(state.x,state.y,px,py,currentLayer,now,mask);}
   if(d>.01 && d<100){
     state.dir=Math.abs(dx)>Math.abs(dy)?(dx<0?1:2):dy<0?3:0;
     state.distance=(state.distance+d*1.28)%26;
@@ -571,6 +595,8 @@ function scene(now) {
     ox = Math.round(W / 2 - x * scale),
     oy = Math.round(H / 2 - y * scale);
   const items=art.world(now,x,y,layer,true,Date.now()),labels=[];
+  const motion=motionAt(selfMotion,x,y,now,layer,me?footprints:null);
+  if(layer===0)footprints.draw(ctx,now,ox,oy,scale,W,H);
   const enqueue=(y,draw)=>items.push({y,draw});
   const layout=portraitLayout(W/2,H/2);
   art.town(now,x,y,layer,layout.place,enqueue,labels);
@@ -582,7 +608,7 @@ function scene(now) {
     let state=peerMotion.get(p);
     if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
     const [screenX,screenY]=layout.place(Math.round(ox+px*scale),Math.round(oy+py*scale));
-    const motion=motionAt(state,px,py,now);
+    const motion=motionAt(state,px,py,now,p.flags&3);
     if(screenX>=-40&&screenX<=W+40&&screenY>=-40&&screenY<=H+40)enqueue(screenY,()=>art.actor(screenX,screenY,p.flags,false,p.name,now,0,0,motion,null,labels));
   }
   let pose=null;
@@ -602,9 +628,8 @@ function scene(now) {
     // The input feedback is cosmetic and expires even if the server rejects it.
     if(me&&now-visualCastAt<CAST_MS)pose=art.castPose(now,now-visualCastAt,layer);
   }
-  const motion=motionAt(selfMotion,x,y,now);
   enqueue(H/2,()=>art.actor(W/2,H/2,layer|((fight?.members.find((r)=>r[0]===me)?.[1]||0)<<2),
-    true,me?"You":"",now,0,0,motion,pose,labels));
+    true,me?"You":"",now,0,0,motion,pose,labels,{hat,blank:inventory?.blank,line:inventory?.line}));
   art.drawDepth(items);
   if(visualLanding){
     art.landed(now,W/2,H/2,visualLanding.weight,now-visualLanding.at);

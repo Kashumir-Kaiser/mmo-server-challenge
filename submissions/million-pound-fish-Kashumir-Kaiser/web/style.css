@@ -120,3 +120,18 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #island-time{color:#b6cdc1;font-size:10px;letter-spacing:.015em;margin-top:2px}
 #tools{top:94px}
 @media(max-width:550px){#tools{top:88px}}
+
+/* Pixel portraits and local character cosmetics. */
+#npc-dialogue{display:flex;gap:8px;width:min(264px,calc(100% - 24px));left:clamp(min(132px,50%),var(--npc-x,50%),max(calc(100% - 132px),50%))}
+#npc-portrait{width:48px;height:48px;flex:none;border:1px solid #87654b;background:#527675}
+.npc-copy{min-width:0;flex:1}
+.appearance-picker,.gear-display{display:flex;align-items:center;gap:10px;padding:7px 8px;background:#214248;border:1px solid #52716f;margin:5px 0}
+.appearance-picker canvas{width:40px;height:46px;flex:none;background:#31565a;border:1px solid #7b9790}
+.appearance-picker small{display:block;color:#c9c6af}
+.hat-options{display:flex;gap:5px;margin:4px 0}
+#login .hat-options button,.hat-options button{width:25px;height:25px;padding:3px;position:relative;background:#2b5053;border:1px solid #8aaba0;box-shadow:inset 0 -2px #1c373b}
+.hat-options button:before{content:"";position:absolute;inset:5px;background:var(--hat-color);border:1px solid #183b40}
+#login .hat-options button[aria-pressed=true],.hat-options button[aria-pressed=true]{outline:2px solid #f0d095;outline-offset:1px}
+.gear-display canvas{width:96px;height:51px;background:#183b40;border:1px solid #638b84;flex:none}
+.gear-display p{margin:0;color:#f6e2b5}
+.gear-display small{color:#b9d0c1}

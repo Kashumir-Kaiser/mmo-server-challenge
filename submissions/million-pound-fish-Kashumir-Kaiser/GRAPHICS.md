@@ -54,7 +54,7 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
 
 ## Rendering budget
 - Existing 384 x 256 logical pixel canvas; browser CSS scales it.
-- One 512 x 896 procedurally rasterized sprite atlas (1.75 MiB RGBA).
+- One 512 x 1024 procedurally rasterized sprite atlas (2 MiB RGBA).
 - One 480 x 480 shared shoreline texture (900 KiB raw RGBA). Replaces the
   per-cell distance, trigonometry and scanline calculations on chunk cache
   misses with at most one additional texture blit per coast cell. The
@@ -105,3 +105,11 @@ Use the existing README bridge instructions to play in a browser.
 - Three canopy wind frames, tethered flags, rising forge smoke, warm window glows and pier/plaza lanterns, coastal gulls and moonlit water streaks animate from cached world anchors. Flora, tall scenery and boats/characters render using stable foot-depth ordering. Character names and crowd labels render afterward for readability.
 - Terrain chunks keep ground and coast only where objects need independent depth order. Cached scenery records are culled and reused; the underwater cache and coastline parity checks remain intact. No new network packets or canvas allocations.
 - Headless tests cover 64 unique identities, all four palette families, daylight phase continuity, sorted draw ordering, each village during all four lighting phases, and the previous rendering/fishing checks.
+
+## Character polish (gameplay branch)
+- Land and seated idle poses breathe and blink; the eight existing walking contacts and three rowing poses are unchanged. Idle cadence is cosmetic.
+- Confirmed adjacent layer changes blend from standing to seated or seated to diving over 440/620 ms, including a brief hop, boat rail overlap, spray and bubbles. Returning to land/surface reverses the sequence. New snapshots update positions and input immediately; denied requests, large relocations and fishing never trigger or wait for a transition.
+- Local movement deposits at most 24 world-anchored fading footsteps and sand flecks, only on valid land and never pier planks/water. Teleports and reconnects clear the trail. No movement, terrain or protocol changes.
+- Five distinct blank and line palettes follow the already-authoritative local inventory levels. The rod, reel and line art reflect claimed upgrades in casting/fighting and inventory/shop previews. Other anglers retain default equipment art because their gear is not transmitted.
+- All seven NPCs have two expressive pixel portraits displayed inside their existing dialogue. Four hat accents are selectable in the login and inventory UI, saved on the device only; role colors and multiplayer identities are unchanged. No new server character fields.
+- Headless checks cover all four confirmed adjacent transitions, cancellation, idle frames, all 25 gear combinations, all portraits, local hat accents, bounded fading prints and existing renderer and fishing regressions.
