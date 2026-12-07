@@ -16,6 +16,8 @@
 mod fish;
 mod game;
 mod kernels;
+#[cfg(target_os = "linux")]
+mod rx_batch;
 mod net;
 mod udp;
 mod view;

@@ -225,7 +225,7 @@ mod tests {
             let id = match rng.below(4) {
                 0 => rng.below(100) as u32,
                 1 => DENSE_IDS - 64 + rng.below(128) as u32,
-                2 => rng.below(DENSE_IDS as u64) as u32,
+                2 => rng.below(DENSE_IDS) as u32,
                 _ => u32::MAX - rng.below(100) as u32,
             };
             if rng.below(2) == 0 {

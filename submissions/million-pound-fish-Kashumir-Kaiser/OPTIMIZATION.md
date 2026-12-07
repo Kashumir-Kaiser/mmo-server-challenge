@@ -48,3 +48,7 @@ This commit contains regression tests but has not been benchmarked.
 4. Add AVX2/AVX-512 kernels with runtime feature dispatch, exact arithmetic and
    scalar parity. Benchmark both on the scoring box.
 5. Tune thread ownership and syscalls; only use assembly where justified.
+
+## Receive batching
+
+Linux receives up to 16 datagrams per `recvmmsg` call with reusable 64 KiB slots. Source addresses, packet boundaries, ordering and existing per-session limits are retained. The original `recv_from` path remains on other platforms and can be selected on Linux using `TIDE_RX_BATCH=0` for A/B comparisons (also used if the kernel reports ENOSYS). GRO is intentionally not enabled. Regression tests compare visibility with a naive reference over movement, layers and ID churn, and exercise receive batching on loopback. All tests still require a Rust toolchain to execute.

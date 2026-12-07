@@ -248,6 +248,12 @@ impl IoThread {
     fn run(mut self, mut poll: Poll) {
         let mut events = Events::with_capacity(64);
         let mut buf = vec![0u8; 65536];
+        #[cfg(target_os = "linux")]
+        let mut batch = if std::env::var("TIDE_RX_BATCH").as_deref() == Ok("0") {
+            None
+        } else {
+            Some(crate::rx_batch::RxBatch::new())
+        };
         let mut last_sweep = Instant::now();
         loop {
             let _ = poll.poll(&mut events, Some(Duration::from_millis(20)));
@@ -259,6 +265,28 @@ impl IoThread {
                 }
             }
             loop {
+                #[cfg(target_os = "linux")]
+                if let Some(rx) = batch.as_mut() {
+                    match rx.receive(&self.sock) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut bytes = 0u64;
+                            for i in 0..n {
+                                if let Some((d, addr)) = rx.packet(i) {
+                                    bytes += d.len() as u64;
+                                    self.on_datagram(d, addr);
+                                }
+                            }
+                            self.stats.bytes_in.fetch_add(bytes, Ordering::Relaxed);
+                            continue;
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                            batch = None; // portable receive path below
+                        }
+                        Err(_) => break,
+                    }
+                }
                 match self.sock.recv_from(&mut buf) {
                     Ok((n, addr)) => {
                         self.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);

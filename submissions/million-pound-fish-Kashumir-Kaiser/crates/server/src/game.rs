@@ -420,6 +420,85 @@ mod tests {
     use super::*;
     use crate::net::ConnShared;
     #[test]
+    fn visibility_matches_naive_reference_over_movement_and_identity_churn() {
+        use std::collections::HashSet;
+        let mut w = World::new(42, TerrainMap::open());
+        let peer = Peer::Tcp(Arc::new(ConnShared {
+            out: Default::default(), kill: Default::default(),
+        }));
+        for id in 0..48 {
+            w.join(id, peer.clone(), format!("Test{id}"));
+        }
+        let viewer = w.players[0].as_mut().unwrap();
+        viewer.x = 5000.;
+        viewer.y = 5000.;
+        let mut rng = SplitMix64(1234);
+        let mut known = HashSet::<u32>::new();
+        for tick in 0..160u32 {
+            for (i, p) in w.players.iter_mut().enumerate().skip(1) {
+                let p = p.as_mut().unwrap();
+                if tick == 0 || rng.below(3) == 0 {
+                    p.x = 5000. + rng.below(351) as f32 - 175.;
+                    p.y = 5000. + rng.below(351) as f32 - 175.;
+                    p.layer = rng.below(4) as u8;
+                }
+                if tick % 7 == 0 && i == 1 + (tick as usize / 7) % 47 {
+                    p.id = 70_000 + tick; // fresh ID, reused slot, sparse path
+                    p.x = 5010.;
+                    p.y = 5000.;
+                }
+            }
+            let due = tick % 4;
+            let mut want_state = HashSet::new();
+            let mut want_info = HashSet::new();
+            let mut want_left = HashSet::new();
+            for p in w.players.iter().skip(1).flatten() {
+                let d = (p.x - 5000.).powi(2) + (p.y - 5000.).powi(2);
+                let was_known = known.contains(&p.id);
+                let radius: f32 = if p.id % 4 == due { 155. } else { 50. };
+                if d <= radius * radius && (was_known || d <= 150. * 150.) {
+                    want_state.insert(p.id);
+                    if known.insert(p.id) { want_info.insert(p.id); }
+                }
+            }
+            known.retain(|id| {
+                if *id % 4 == due && !want_state.contains(id) {
+                    want_left.insert(*id);
+                    false
+                } else { true }
+            });
+            w.grid.rebuild(&w.players);
+            let v = &mut w.views[0];
+            v.events.clear();
+            v.build(w.players[0].as_ref().unwrap(), &w.players, &w.grid, tick);
+            let mut actual_state = HashSet::new();
+            for r in &v.runs {
+                for rec in &w.grid.wire[r.clone()] {
+                    assert!(actual_state.insert(u32::from_le_bytes(rec[..4].try_into().unwrap())));
+                }
+            }
+            let (mut actual_info, mut actual_left) = (HashSet::new(), HashSet::new());
+            for_each_frame(&v.events, |op, body| {
+                let mut rd = Rd::new(body);
+                match op {
+                    S_INFO => { assert!(actual_info.insert(rd.u32().unwrap())); }
+                    S_LEAVE => {
+                        assert_eq!(rd.u32().unwrap(), tick);
+                        for _ in 0..rd.u16().unwrap() {
+                            assert!(actual_left.insert(rd.u32().unwrap()));
+                        }
+                    }
+                    _ => panic!("unexpected opcode {op}"),
+                }
+                true
+            }).unwrap();
+            assert_eq!(actual_state, want_state, "STATE tick {tick}");
+            assert_eq!(actual_info, want_info, "INFO tick {tick}");
+            assert_eq!(actual_left, want_left, "LEAVE tick {tick}");
+        }
+    }
+
+    #[test]
     fn cross_layer_visibility_and_churn() {
         let mut w = World::new(42, TerrainMap::open());
         for id in 1..=2 {
