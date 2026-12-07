@@ -267,3 +267,30 @@ form button {
     display: none;
   }
 }
+
+/* Anchored parchment speech bubble. Only repositions while a dialogue is open. */
+#npc-dialogue {
+  position:absolute; z-index:2; width:min(222px,calc(100% - 24px));
+  left:clamp(min(111px,50%),var(--npc-x,50%),max(calc(100% - 111px),50%));
+  top:clamp(8px,var(--npc-y,50%),calc(100% - 8px));
+  transform:translate(-50%,-100%);
+  background:#f3e3ba; color:#3d453c;
+  border:2px solid #87654b; box-shadow:3px 3px 0 #193d3e66;
+  border-radius:3px; padding:9px 11px; cursor:pointer;
+  font:600 12px/1.4 system-ui,sans-serif;
+}
+#npc-dialogue::after {
+  content:"";position:absolute;left:calc(50% - 5px);bottom:-7px;
+  width:10px;height:10px;transform:rotate(45deg);
+  background:#f3e3ba;border-bottom:2px solid #87654b;border-right:2px solid #87654b;
+}
+#npc-dialogue.below {transform:translate(-50%,0);}
+#npc-dialogue.below::after {
+  top:-7px;bottom:auto;border-bottom:0;border-right:0;
+  border-top:2px solid #87654b;border-left:2px solid #87654b;
+}
+#npc-dialogue strong {display:block;font:700 12px Georgia,serif;color:#386a6b;margin-bottom:4px;}
+#npc-dialogue span {display:block;}
+#npc-dialogue small {display:block;margin-top:6px;color:#82654c;font:600 9px monospace;letter-spacing:.025em;}
+#talk:not(:disabled){background:#e4c184;color:#263e3d;border-color:#dcb47a;}
+@media(max-width:480px){#npc-dialogue{width:min(194px,calc(100% - 20px));font-size:11px;padding:7px 9px;}}

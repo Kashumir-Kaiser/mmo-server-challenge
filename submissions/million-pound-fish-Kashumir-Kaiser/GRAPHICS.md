@@ -4,7 +4,10 @@ This branch changes the browser presentation only. The authoritative terrain,
 Rust workspace, bot protocol, build, and challenge transport remain unchanged.
 
 ## Art direction
-- Warm timber cottages with four roof palettes, lit windows, chimneys and porches.
+- Seven original coastal homes: striped fish market, soot-stained forge,
+  lantern-lit inn, flag-and-cupola harbor office, mossy elder cottage, patched
+  net shed and lavender shell cottage. Sandy paths link the courtyard and pier.
+  All structures remain static scenery.
 - Planked piers, crates, barrels, signposts, rocks, flowers and coastal trees.
 - Seafoam shoreline edges, grassy islands, turquoise sea and a dark deep-lake palette.
 - Four-direction, eight-frame distance-driven walking cycles with persistent facing,
@@ -13,10 +16,19 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
   line slack, fish tail cadence, spray, and skiff rocking scale with the server's
   fish weight. Round progress briefly strengthens the reeling pose. A landing
   arc is triggered only by the server-confirmed personal payout.
+- Six casting silhouettes and a continuous 760 ms rod swing (backswing,
+  acceleration, release, follow-through, bobber flight and splash). The
+  animation starts locally on cast input, while the existing command is sent
+  immediately. Invalid casts cannot start a real fight; the cosmetic swing
+  expires. Server-accepted fights transition into weighted struggle poses.
 - Seven decorative village occupations: fishmonger, rodsmith, innkeeper,
   harbormaster, elder, dockhand, villager. Occupation silhouettes, props, short
   deterministic walking paths and work loops; nearby-only golden NPC labels.
-  These are not joinable entities, shops, quests, or server actors.
+  Each has a name and two short personality-specific dialogue lines. Nearby
+  players can press E, use Talk, or click/tap the sprite to open a small
+  parchment speech bubble; it closes on distance, Escape, or fishing.
+  These are not joinable entities, functional shops, quests, or server actors.
+  All 64 villages reuse the same seven character/home archetypes.
 - Skiff wake, swim-kick and water ripples. Helpers and intruders retain role colors.
 - Large, separately colored million-pound fish. All effects are decorative.
 - Settlement props are deterministic and noninteractive. They never change
@@ -40,6 +52,7 @@ Run with Node 22+ from the submission directory:
 
 This headless mock checks all actor layers/roles/directions, ordinary/boss fish,
 150 terrain transitions, all 64 villages over 11 seconds, all nine walk poses,
-weight-scaled fishing phases, landing, bounds and the canvas allocation ceiling.
+weight-scaled fishing phases, landing, NPC proximity and screen hit-testing,
+all six casting poses, bounds and the canvas allocation ceiling.
 It does not measure browser FPS or replace live visual/multiplayer testing.
 Use the existing README bridge instructions to play in a browser.

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {createWorldArt} from '../web/art.js';
+import {createWorldArt, CAST_MS} from '../web/art.js';
 let canvases=0, draws=0;
 const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
@@ -16,5 +16,31 @@ for(let layer=0;layer<3;layer++)for(const weight of [1,350,12000,1000000])for(le
   a.catchFish(age,192,128,weight,pose);a.actor(192,128,layer|4,true,'You',age,0,0,null,pose);
   a.landed(age,192,128,weight,age);
 }
+// All seven character roles must be reachable over their short patrol cycles.
+const cx=24.5*25,cy=cx;
+const positions=[[32,39],[55,-15],[-49,-22],[86,7],[-24,24],[112,7],[-22,-5]];
+for(let job=0;job<7;job++){
+  const [bx,by]=positions[job];let found=false;
+  for(let t=0;t<11000;t+=151){
+    a.town(t,cx+bx,cy+by,0);
+    const n=a.npcNear(cx+bx,cy+by,job,0);
+    if(n){assert.equal(n.job,job);assert(n.character.name);assert.equal(n.character.lines.length,2);
+      assert.equal(a.npcNear(cx+bx,cy+by,job,0,n.px,n.py-10),n);
+      assert.equal(a.npcNear(cx+bx,cy+by,job,1),null);found=true;break;}
+  }
+  assert(found,'NPC not reachable: '+job);
+}
+a.town(0,cx,cy,2);assert.equal(a.npcNear(cx,cy),null);
+a.town(0,cx,cy,0);assert.equal(a.npcNear(cx+1000,cy+1000),null);
+for(let layer=0;layer<3;layer++){
+  const frames=new Set();
+  for(let t=0;t<=CAST_MS;t+=17){
+    const p=a.castPose(t,t,layer);
+    assert(p.cast&&p.frame>=0&&p.frame<6&&p.extension>=0&&p.extension<=1);
+    frames.add(p.frame);a.actor(192,128,layer,true,'You',t,0,0,null,p);
+  }
+  assert.equal(frames.size,6);
+}
+assert(!a.fishingPose(CAST_MS,350,CAST_MS,0).cast);
 assert(canvases<=17,'Canvas allocation cap exceeded');
 console.log('Renderer smoke passed; '+canvases+' allocated canvases including atlas; '+draws+' finite draw calls.');

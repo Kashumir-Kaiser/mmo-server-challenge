@@ -1,4 +1,4 @@
-import { createWorldArt } from "./art.js";
+import { createWorldArt, CAST_MS } from "./art.js";
 import { sequence, needle, quality } from "./check.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -95,6 +95,7 @@ function connect() {
     lastMove = "";
     buffer = new Uint8Array();
     finish();
+    visualCastAt=-Infinity; visualFight=null; visualLanding=null; closeTalk();
     invite = 0;
     $("invite").replaceChildren();
     $("connection").textContent = "Disconnected";
@@ -325,7 +326,12 @@ for (let i = 0; i < 9; i++) {
   };
   $("pads").append(b);
 }
-$("cast").onclick = () => act(fight ? "leave" : "cast");
+function startCast(){
+  if(me && !fight){visualCastAt=performance.now();closeTalk();}
+  // Send the original server action immediately, never wait for the animation.
+  act(fight ? "leave" : "cast");
+}
+$("cast").onclick = startCast;
 $("boat").onclick = () => core(4, 5, (v) => v.setUint8(4, layer === 1 ? 0 : 1));
 $("deep").onclick = () => core(4, 5, (v) => v.setUint8(4, layer === 2 ? 1 : 2));
 $("use").onclick = () => core(3, 4);
@@ -344,10 +350,12 @@ for (const event of ["keydown", "keyup"])
       else keys.delete(k);
       move();
     }
+    if(event==="keydown"&&!e.repeat&&k==="e"){e.preventDefault();talkNearby();}
+    if(event==="keydown"&&k==="escape")closeTalk();
     if (k === " " && event === "keydown" && !e.repeat) {
       e.preventDefault();
       if (fight?.kind === 0) input(0);
-      else if (!fight) act("cast");
+      else if (!fight) startCast();
     }
   });
 window.onblur = () => {
@@ -394,7 +402,50 @@ setInterval(() => {
     $("neighbors").textContent = "No other anglers within 40 units.";
 }, 250);
 const art = createWorldArt(ctx, mask);
-let visualLanding = null, visualFight = null;
+let visualLanding = null, visualFight = null, visualCastAt = -Infinity;
+const dialogue=$("npc-dialogue"), talkButton=$("talk");
+let talking=null,lastBubblePosition="";
+function closeTalk(){
+  talking=null;lastBubblePosition="";dialogue.hidden=true;
+}
+function talkTo(npc){
+  if(!me||fight||layer===2||!npc){closeTalk();return;}
+  const same=talking?.job===npc.job&&talking?.village===npc.village;
+  const line=same?talking.line+1:0;
+  if(line>=npc.character.lines.length){closeTalk();return;}
+  talking={job:npc.job,village:npc.village,line};
+  $("npc-name").textContent=npc.character.name+" · "+npc.character.role;
+  $("npc-line").textContent=npc.character.lines[line];
+  lastBubblePosition="";dialogue.hidden=false;
+  updateTalk();
+}
+function talkNearby(){
+  const npc=talking?art.npcNear(x,y,talking.job,talking.village):art.npcNear(x,y);
+  talkTo(npc);
+}
+talkButton.onclick=talkNearby;
+dialogue.onclick=talkNearby;
+$("sea").addEventListener("click",e=>{
+  if(!me||fight||layer===2)return;
+  const b=$("sea").getBoundingClientRect();
+  if(!b.width||!b.height)return;
+  const npc=art.npcNear(x,y,-1,-1,(e.clientX-b.left)*384/b.width,(e.clientY-b.top)*256/b.height);
+  if(npc)talkTo(npc);else if(talking)closeTalk();
+});
+function updateTalk(){
+  const near=me&&!fight&&layer!==2?art.npcNear(x,y):null;
+  if(talkButton.disabled!==!near)talkButton.disabled=!near;
+  if(!talking)return;
+  const npc=near?art.npcNear(x,y,talking.job,talking.village):null;
+  if(!npc){closeTalk();return;}
+  const below=npc.py<105,top=below?npc.py+7:npc.py-34;
+  const stamp=npc.px+":"+top+":"+below;
+  if(lastBubblePosition!==stamp){
+    dialogue.style.setProperty("--npc-x",npc.px/384*100+"%");
+    dialogue.style.setProperty("--npc-y",top/256*100+"%");
+    dialogue.classList.toggle("below",below);lastBubblePosition=stamp;
+  }
+}
 const selfMotion = {dir:0,distance:0,moving:false};
 const peerMotion = new WeakMap();
 function motionAt(state,px,py,now) {
@@ -424,19 +475,27 @@ function scene(now) {
   }
   let pose=null;
   if(fight){
-    if(!visualFight||visualFight.owner!==fight.owner||visualFight.weight!==fight.weight)
-      visualFight={owner:fight.owner,weight:fight.weight,at:now,remaining:fight.remaining,pulseAt:-Infinity};
+    if(!visualFight||visualFight.owner!==fight.owner||visualFight.weight!==fight.weight){
+      const ownCast=fight.owner===me&&now-visualCastAt<2000;
+      visualFight={owner:fight.owner,weight:fight.weight,at:ownCast?visualCastAt:now-CAST_MS,remaining:fight.remaining,pulseAt:-Infinity};
+      visualCastAt=-Infinity;closeTalk();
+    }
     if(fight.remaining<visualFight.remaining)visualFight.pulseAt=now;
     visualFight.remaining=fight.remaining;
     pose=art.fishingPose(now,fight.weight,now-visualFight.at,layer,visualFight.pulseAt);
     art.catchFish(now,W/2,H/2,fight.weight,pose);
-  }else visualFight=null;
+  }else{
+    visualFight=null;
+    // The input feedback is cosmetic and expires even if the server rejects it.
+    if(me&&now-visualCastAt<CAST_MS)pose=art.castPose(now,now-visualCastAt,layer);
+  }
   art.actor(W/2,H/2,layer|((fight?.members.find((r)=>r[0]===me)?.[1]||0)<<2),
     true,me?"You":"",now,0,0,motionAt(selfMotion,x,y,now),pose);
   if(visualLanding){
     art.landed(now,W/2,H/2,visualLanding.weight,now-visualLanding.at);
     if(now-visualLanding.at>780)visualLanding=null;
   }
+  updateTalk();
   const bearing = (tx, ty) => {
     const directions = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
     return directions[

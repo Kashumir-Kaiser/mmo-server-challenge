@@ -26,6 +26,10 @@
             ><strong id="place">Port waters</strong>
           </div>
           <div id="bearing"></div>
+          <div id="npc-dialogue" role="status" aria-live="polite" hidden>
+            <strong id="npc-name"></strong><span id="npc-line"></span>
+            <small>Tap / E to continue</small>
+          </div>
           <form id="login">
             <h2>Take a line.</h2>
             <label for="name">Angler name</label
@@ -54,8 +58,8 @@
             <button data-key="w">↑</button><button data-key="a">←</button
             ><button data-key="s">↓</button><button data-key="d">→</button>
           </div>
-          <span>WASD / arrows to move</span
-          ><button id="boat">Board skiff</button><button id="deep">Dive</button
+          <span>WASD / arrows to move · E to talk</span>
+          <button id="talk" disabled>Talk (E)</button><button id="boat">Board skiff</button><button id="deep">Dive</button
           ><button id="use">Haul bait</button>
         </div>
       </section>
