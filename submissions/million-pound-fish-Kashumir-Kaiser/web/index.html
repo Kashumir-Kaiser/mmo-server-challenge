@@ -1,106 +1,45 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Million-Pound Fish</title>
-    <link rel="stylesheet" href="style.css" />
-  </head>
-  <body>
-    <header>
-      <div class="mark" aria-hidden="true">≈</div>
-      <h1>Million-Pound Fish</h1>
-      <span id="connection">Offline</span>
-    </header>
-    <main>
-      <section class="water">
-        <div id="scene">
-          <canvas
-            id="sea"
-            width="384"
-            height="256"
-            aria-label="Archipelago and nearby anglers"
-          ></canvas>
-          <div class="location">
-            <small id="region">THE ARCHIPELAGO</small
-            ><strong id="place">Port waters</strong>
-          </div>
-          <div id="bearing"></div>
-          <div id="npc-dialogue" role="status" aria-live="polite" hidden>
-            <strong id="npc-name"></strong><span id="npc-line"></span>
-            <small>Tap / E to continue</small>
-          </div>
-          <form id="login">
-            <h2>Take a line.</h2>
-            <label for="name">Angler name</label
-            ><input id="name" maxlength="16" value="Minnow" required /><button>
-              Enter the archipelago
-            </button>
-          </form>
-        </div>
-        <div class="deck">
-          <div>
-            <h2 id="activity">Ready to cast</h2>
-          </div>
-          <button id="cast">Cast a line</button>
-        </div>
-        <div id="check" hidden>
-          <p id="cue"></p>
-          <div id="gauge" hidden><i></i><b></b></div>
-          <div id="pads"></div>
-          <button id="strike">Strike</button>
-        </div>
-        <p id="notice" role="status">
-          Walk the pier, cast from a skiff, or join a nearby line.
-        </p>
-        <div class="controls">
-          <div id="dpad">
-            <button data-key="w">↑</button><button data-key="a">←</button
-            ><button data-key="s">↓</button><button data-key="d">→</button>
-          </div>
-          <span>WASD / arrows to move · E to talk</span>
-          <button id="talk" disabled>Talk (E)</button><button id="boat">Board skiff</button><button id="deep">Dive</button
-          ><button id="use">Haul bait</button>
-        </div>
-      </section>
-      <aside>
-        <section>
-          <h2>Your creel</h2>
-          <div class="stats">
-            <div><b id="catchCount">0</b><span>fish</span></div>
-            <div><b id="cash">0</b><span>coins</span></div>
-            <div><b id="mat">0</b><span>materials</span></div>
-          </div>
-          <p id="latest">Your first catch starts at the pier.</p>
-          <div class="buttons">
-            <button id="sell">Sell fish</button
-            ><button id="harvest">Harvest</button>
-          </div>
-        </section>
-        <section>
-          <small>AT THE PIER</small>
-          <h2>Rod workshop</h2>
-          <p id="gear">Blank I · Line I</p>
-          <div class="buttons">
-            <button id="blank">Improve blank</button
-            ><button id="line">Improve line</button
-            ><button id="claim" hidden>Claim commission</button>
-          </div>
-          <p id="goal">
-            Harvest a catch and commission a rod blank to unlock the deep lake.
-          </p>
-        </section>
-        <section>
-          <h2>Nearby anglers</h2>
-          <div id="neighbors">No other anglers in sight.</div>
-          <div id="invite"></div>
-        </section>
-        <section id="standings" hidden>
-          <h2>Fight standings</h2>
-          <ol id="scores"></ol>
-        </section>
-      </aside>
-    </main>
-    <script type="module" src="app.js"></script>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Million-Pound Fish</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="scene" aria-label="Million-Pound Fish">
+  <canvas id="sea" width="384" height="256" aria-label="Archipelago and nearby anglers"></canvas>
+  <div class="location"><small id="connection">OFFLINE</small><strong id="place">Port waters</strong></div>
+  <div class="map-frame"><canvas id="minimap" width="90" height="90" aria-label="Local map showing land, buildings, boats and anglers"></canvas><b>N</b></div>
+  <nav id="tools" aria-label="Angler tools">
+    <button id="pack" aria-label="Inventory (I)" title="Inventory · I"><canvas width="12" height="12"></canvas><kbd>I</kbd></button>
+    <button id="crew" aria-label="Nearby anglers (P)" title="Nearby anglers · P"><canvas width="12" height="12"></canvas><kbd>P</kbd></button>
+  </nav>
+  <div id="bearing"><span id="arrow" aria-hidden="true">↑</span><span id="objective">Pier</span></div>
+  <div id="messages"><strong id="activity">Ready to cast</strong><p id="notice" role="status">Cast from the pier to catch your first fish.</p></div>
+  <div class="actions">
+    <button id="talk">Interact <kbd>E</kbd></button><button id="cast">Cast <kbd>Space</kbd></button>
+    <button id="boat" hidden></button><button id="deep" hidden>Dive <kbd>V</kbd></button>
+    <button id="use" title="Haul bait">Bait <kbd>Q</kbd></button>
+  </div>
+  <div id="dpad" aria-label="Movement"><button data-key="w" aria-label="North">↑</button><button data-key="a" aria-label="West">←</button><button data-key="s" aria-label="South">↓</button><button data-key="d" aria-label="East">→</button></div>
+  <div id="npc-dialogue" role="status" hidden><strong id="npc-name"></strong><span id="npc-line"></span><small>E · Continue</small></div>
+  <div id="check" hidden><strong id="check-title">Strike</strong><p id="cue"></p><div id="gauge" hidden><i></i><b></b></div><div id="pads"></div><button id="strike">Strike <kbd>Space</kbd></button><div class="fight-options"><button id="fight-crew">Crew <kbd>P</kbd></button><button id="leave-line">Leave <kbd>Esc</kbd></button></div></div>
+  <section id="panel" role="dialog" aria-labelledby="panel-title" hidden>
+    <header><h2 id="panel-title"></h2><button id="close" aria-label="Close panel">× <kbd>Esc</kbd></button></header>
+    <div id="inventory" hidden>
+      <div class="stats"><span><b id="catchCount">0</b> fish</span><span><b id="cash">0</b> coins</span><span><b id="mat">0</b> materials</span></div>
+      <p id="gear"></p><ul id="items"></ul>
+      <div class="pages"><button id="prev">←</button><span id="page"></span><button id="next">→</button></div>
+    </div>
+    <div id="shop" hidden>
+      <p id="latest"></p><div class="buttons"><button id="sell">Sell catch</button><button id="harvest">Harvest catch</button></div>
+      <h3>Rod workshop</h3><div class="buttons"><button id="blank">Improve blank</button><button id="line">Improve line</button><button id="claim" hidden>Claim commission</button></div><p id="goal"></p>
+    </div>
+    <div id="social" hidden><div id="neighbors"></div><div id="invite"></div><div id="standings" hidden><h3>On the line</h3><ol id="scores"></ol></div></div>
+  </section>
+  <form id="login"><small>THE ARCHIPELAGO</small><h1>Million-Pound Fish</h1><label for="name">Angler name</label><input id="name" maxlength="16" value="Minnow" required autofocus><button>Enter the harbor ↵</button><p>WASD / arrows to move · E to interact · Space to cast</p></form>
+</main>
+<script type="module" src="app.js"></script>
+</body>
 </html>

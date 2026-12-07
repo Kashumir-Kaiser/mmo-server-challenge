@@ -1,12 +1,13 @@
 // Client-only pixel art. All artwork is rasterized once into a shared atlas.
 // Nothing here reads/writes network state, collision, or game rules.
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
-const W = 384, H = 256;
+
 export const CAST_MS = 760;
 const hash = (x,y) => (Math.imul(x+17, 374761393) ^ Math.imul(y+31, 668265263)) >>> 0;
 const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w,height:h});
 
 export function createWorldArt(ctx, mask) {
+  let W = 384, H = 256;
   const atlas = canvas(512,512), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
   function sprite(w,h,paint) {
@@ -38,7 +39,7 @@ export function createWorldArt(ctx, mask) {
     for(let i=0;i<5;i++){const h=hash(v*13+i,type*9+i);r(2+(h%25),2+((h>>>8)%27),2+(h%3),1,i===3?light:mid);}
     if(type===2){r(5+v*4,22,5,1,'#102f41');r(7+v*4,23,2,1,'#102f41');}
   })));
-  const voidTile=sprite(32,32,r=>r(0,0,32,32,'#102d37'));
+
   // Three reusable inland grass tiles replace the old 48 hard-edged coast
   // variants. Coast bands are baked from actual neighbours into cached chunks.
   const land=Array.from({length:3},(_,v)=>sprite(32,32,r=>{
@@ -49,30 +50,15 @@ export function createWorldArt(ctx, mask) {
       if(i%4===0)r(x+1,y-1,1,1,'#c8c58a');
     }
   }));
-  // The supplied terrain is a repeated 50x50 sector with a radius-six
-  // Manhattan island (see tools/map.py). Use a single original, rounded
-  // contour stamp for all 64 islands; no distance transforms on cache misses.
-  // Sand is constrained to the actual walkable cells; water stays in water
-  // cells. Rounded inland bands and shallow shelves are visual only.
+  // Bake one shared square coastline, including the sand under the first boards.
   const nearX=[-1,1,0,0,-1,1,-1,1],nearY=[0,0,-1,1,-1,-1,1,1];
   const SHORE_TILES=15, SHORE_SIZE=SHORE_TILES*TILE, SHORE_CENTER=SHORE_SIZE/2;
   const shore=canvas(SHORE_SIZE,SHORE_SIZE),sg=shore.getContext('2d');
   sg.imageSmoothingEnabled=false;
-  // Round the four pointed corners of the continuous diamond with a C1
-  // quadratic transition. Smooth low-frequency variation follows the contour.
-  const softAbs=v=>{const a=Math.abs(v);return a<22?11+a*a/44:a;};
-  const axDist=new Float32Array(SHORE_SIZE),ayDist=new Float32Array(SHORE_SIZE);
-  for(let i=0;i<SHORE_SIZE;i++){
-    const q=i+.5-SHORE_CENTER;
-    axDist[i]=softAbs(q)-1.6*Math.sin(q*.071)-.9*Math.sin(q*.157+1);
-    ayDist[i]=softAbs(q)-1.3*Math.sin(q*.063+2)-.8*Math.sin(q*.143);
-  }
-  const field=(u,v)=>(213-axDist[Math.max(0,Math.min(SHORE_SIZE-1,u|0))]-ayDist[Math.max(0,Math.min(SHORE_SIZE-1,v|0))])*.70710678;
-  // The loaded terrain is authoritative. Sample one repeating island.
-  // Piers are rendered as full-cell planks, independently of the beach.
+  const field = (u,v) => 208 - Math.max(Math.abs(u-SHORE_CENTER),Math.abs(v-SHORE_CENTER));
   const coastTiles=Array.from({length:SHORE_TILES*SHORE_TILES},(_,i)=>{
-    const m=mask(17+i%SHORE_TILES,17+Math.floor(i/SHORE_TILES));
-    return {land:m===1,pier:m===3,band:false,waves:[]};
+    const dx=i%SHORE_TILES-7,dy=Math.floor(i/SHORE_TILES)-7;
+    return {land:Math.max(Math.abs(dx),Math.abs(dy))<=6,pier:dy===0&&dx>6,band:false,waves:[]};
   });
   const N=SHORE_SIZE*SHORE_SIZE, occupancy=new Uint8Array(N), distance=new Uint16Array(N);
   for(let v=0;v<SHORE_SIZE;v++)for(let u=0;u<SHORE_SIZE;u++)
@@ -177,7 +163,7 @@ export function createWorldArt(ctx, mask) {
     return i>=0&&i<SHORE_TILES&&j>=0&&j<SHORE_TILES?coastTiles[j*SHORE_TILES+i]:null;
   }
   function paintCoast(g,x,y,sx,sy,tile,m){
-    if(tile?.band&&tile.land===(m===1)&&!tile.pier&&m!==3)g.drawImage(shore,(x%50-17)*TILE,(y%50-17)*TILE,TILE,TILE,sx,sy,TILE,TILE);
+    if(tile?.band&&tile.land===(m===1||m===0)&&!tile.pier&&m!==3)g.drawImage(shore,(x%50-17)*TILE,(y%50-17)*TILE,TILE,TILE,sx,sy,TILE,TILE);
   }
   const dock=Array.from({length:3},(_,v)=>sprite(32,32,r=>{
     // Planks cover the full dual-layer cell, including the edge rails.
@@ -189,8 +175,17 @@ export function createWorldArt(ctx, mask) {
     r(0,26,32,2,'#8b6348');r(0,28,32,1,'#d4a97a');
     for(const y of [0,24]){r(1,y,4,6,'#4e4537');r(1,y,3,2,'#e1c18d');r(2,y+3,2,1,'#c99d6a');}
   }));
+  const ferry=sprite(96,32,(r,p)=>{
+    p([[0,15],[8,7],[75,7],[95,16],[78,28],[10,28]],'#493e38');
+    p([[3,15],[11,9],[75,9],[90,16],[76,24],[10,24]],'#c49a66');
+    r(13,24,61,3,'#97563f');r(15,21,58,2,'#efe0ae');
+    r(23,9,29,11,'#f1d6a0');r(20,7,35,4,'#437a78');
+    for(let x=26;x<50;x+=8)r(x,12,5,5,'#395c65');
+    r(64,1,2,19,'#694d39');r(66,1,10,4,'#df9d5c');
+    r(11,12,6,7,'#8a654b');r(77,14,4,4,'#805c43');
+  });
   // Seven original NPC homes, baked into static terrain chunks.
-  const homeSlots=[[2,2],[2,-2],[-2,-2],[3,-1],[-2,2],[4,1],[0,-2]];
+  const homeSlots=[[8,-1],[2,-2],[-2,-2],[3,-1],[-2,2],[4,1],[0,-2]];
   const homes=homeSlots.map((_,job)=>sprite(32,32,(r,p)=>{
     const dark='#513f39',timber='#8c674c',cream='#ead6ac',glass='#699c9a',light='#efd78b';
     r(2,28,28,3,'#71844f');
@@ -483,23 +478,40 @@ export function createWorldArt(ctx, mask) {
     if(submerged&&m===6){if(h%4===0)c.waves.push([sx+h%22,sy+4+((h>>>8)%22),2,0,h>>>12]);return;}
     if(tile?.waves.length&&!tile.land&&!(m&1)){
       for(const [wx,wy,dir,phase] of tile.waves)c.waves.push([sx+wx,sy+wy,1,dir,(phase+(hash(Math.floor(x/50),Math.floor(y/50))%6))%6]);
-    }else if(m!==1&&!tile?.band&&h%3===0)c.waves.push([sx+h%11,sy+4+((h>>>8)%20),0,0,h>>>12]);
+    }else if((m&2)&&!tile?.band&&h%3===0)c.waves.push([sx+h%11,sy+4+((h>>>8)%20),0,0,h>>>12]);
   }
   function chunk(cx,cy){
     const key=cy*64+cx;let c=chunks.get(key);
     if(c){chunks.delete(key);chunks.set(key,c);return c;}
-    if(chunks.size>=LIMIT){const k=chunks.keys().next().value;pool.push(chunks.get(k));chunks.delete(k);}
+    const span=CHUNK*TILE, visible=(Math.ceil(W/span)+1)*(Math.ceil(H/span)+1);
+    if(chunks.size>=Math.max(LIMIT,visible)){const k=chunks.keys().next().value;pool.push(chunks.get(k));chunks.delete(k);}
     c=pool.pop()||canvas(CHUNK*TILE,CHUNK*TILE);const g=c.getContext('2d');g.imageSmoothingEnabled=false;
     if(!c.waves)c.waves=[];else c.waves.length=0;
     for(let j=0;j<CHUNK;j++)for(let i=0;i<CHUNK;i++){
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
-      if(!m){blit(g,voidTile,sx,sy);continue;}
-      if(m===1){
+      const dx=x%50-24,dy=y%50-24;
+      if(dy===-1 && dx>=8 && dx<=11){
+        blit(g,water[0][h%4],sx,sy);
+        if(dx===8){
+          blit(g,dock[h%3],sx,sy);blit(g,homes[0],sx,sy);
+        }else{
+          g.drawImage(atlas,ferry.x+(dx-9)*32,ferry.y,32,32,sx,sy,32,32);
+        }
+      }else if(dy===0 && dx>=7 && dx<=11){
+        blit(g,dock[h%3],sx,sy);
+        if(dx===7)blit(g,sign,sx+9,sy);
+      }else if(m===1||m===0){
         const tile=coastTile(x,y);
         blit(g,land[h%3],sx,sy);
         paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
-        const dx=x%50-24,dy=y%50-24;
+        if(dx===6&&dy===0){
+          // Three boards taper into the sand before the full-width pier.
+          for(let k=0;k<3;k++){
+            g.fillStyle='#8c694c';g.fillRect(sx+12+k*7,sy+7-k*2,6,18+k*4);
+            g.fillStyle='#cbab79';g.fillRect(sx+12+k*7,sy+7-k*2,5,16+k*4);
+          }
+        }
         // Keep island centers and the east approach to the pier visibly open.
         if((dy===0&&dx>=-3&&dx<=3)||(Math.abs(dx)<=1&&Math.abs(dy)<=2)){
           g.fillStyle='#bdaf7c';g.fillRect(sx+(dy===0?0:10),sy+(dy===0?10:0),dy===0?32:12,dy===0?12:32);
@@ -510,7 +522,13 @@ export function createWorldArt(ctx, mask) {
         else if(dx===2&&dy===1)blit(g,props[h%2],sx+9,sy+9);
         else if(Math.abs(dx)+Math.abs(dy)>2&&Math.abs(dx)+Math.abs(dy)<=5&&!(dy===0&&dx>=0)&&h%4===0)blit(g,tree[(h>>>3)%3],sx+7,sy+4);
         else if(h%7===0&&Math.abs(dx)+Math.abs(dy)>1&&Math.abs(dx)+Math.abs(dy)<=5)blit(g,props[2+h%2],sx+9,sy+10);
-      } else if(m===3){blit(g,dock[h%3],sx,sy);if(x%50===31)blit(g,sign,sx+10,sy);if(x%50===29)blit(g,props[0],sx+12,sy+3);}
+      } else if(m===3){
+        blit(g,water[0][h%4],sx,sy);
+        for(const by of [2,26]){
+          g.fillStyle='#594a3b';g.fillRect(sx+3,sy+by,4,5);
+          g.fillStyle='#efd5a3';g.fillRect(sx+3,sy+by,4,2);
+        }
+      }
       else {
         blit(g,water[submerged&&m===6?2:m===6?1:0][h%4],sx,sy);
         const tile=submerged&&m===6?null:coastTile(x,y);
@@ -521,9 +539,11 @@ export function createWorldArt(ctx, mask) {
     chunks.set(key,c);return c;
   }
   function world(now,x,y,layer){
+    W=ctx.canvas?.width||384; H=ctx.canvas?.height||256;
     const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
     ctx.imageSmoothingEnabled=false;ctx.fillStyle='#102d37';ctx.fillRect(0,0,W,H);
+    // Keep every visible chunk resident until its animated pass completes.
     const x0=Math.max(0,Math.floor(-ox/size)),x1=Math.min(49,Math.floor((W-1-ox)/size));
     const y0=Math.max(0,Math.floor(-oy/size)),y1=Math.min(49,Math.floor((H-1-oy)/size));
     for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)ctx.drawImage(chunk(cx,cy),cx*size+ox,cy*size+oy);
@@ -549,25 +569,25 @@ export function createWorldArt(ctx, mask) {
   // Every island has seven local decorative occupations. Paths are short,
   // deterministic and restricted to existing land/pier cells.
   const townspeople=[
-    [0, 32, 39, 0, 0],    // fishmonger by the village store
+    [0, 200, -4, 0, 0],    // fishmonger by the village store
     [1, 55,-15, 0, 0],    // rodsmith by workshop porch
     [2,-49,-22, 0, 0],    // innkeeper
-    [3, 86,  7, 0, 0],    // harbormaster at pier entrance
+    [3,275,  0, 0, 0],    // harbormaster at pier entrance
     [4,-24, 24, 0, 0],    // elder in square
-    [5,112,  7,54, 0],    // dockhand carries crates along lower pier
+    [5,141,  7,46, 0],    // dockhand carries crates along lower pier
     [6,-22, -5,42, 0],    // villager crossing the square
   ];
   const characters=[
     {name:'Maris',role:'Fishmonger',lines:['Fresh from the tide, darling! The sea provides if you listen.','My blue awning keeps the catch cool. Bring your best fish to the pier.']},
     {name:'Bram',role:'Rodsmith',lines:['A rod is only as strong as its weakest knot.','Hear that hammer? I make gear that can stand up to the deep.']},
     {name:'Nessa',role:'Innkeeper',lines:['Salt on your boots? You must have had a fine morning.','The inn smells of seaweed bread and warm tea. Make yourself at home.']},
-    {name:'Orin',role:'Harbormaster',lines:['Welcome aboard, angler. Mind the shoal bearing before you sail.','Board a skiff at the pier. The open sea is no place for wet boots.']},
+    {name:'Orin',role:'Ferry captain',lines:['Welcome aboard, angler. Mind the shoal bearing before you sail.','Board a skiff at the pier. The open sea is no place for wet boots.']},
     {name:'Old Tern',role:'Elder',lines:['The ocean speaks softly, until it has something important to say.','They say a fish larger than a ship sleeps beneath the central lake.']},
     {name:'Kai',role:'Dockhand',lines:['Another crate, another tide. Good to see a new face!','The gulls steal more bait than the fish around here.']},
     {name:'Luma',role:'Villager',lines:['I collect shells with little spirals. Each one is a tiny sea story.','Look for the lavender roof. That is where I keep my treasures.']},
   ];
   const townActors=characters.map((character,job)=>({character,job,visible:false}));
-  function town(now,x,y,layer){
+  function town(now,x,y,layer,placeSprite=null){
     for(const npc of townActors)npc.visible=false;
     if(layer===2)return;
     const ix=Math.floor(x/1250),iy=Math.floor(y/1250);
@@ -588,8 +608,9 @@ export function createWorldArt(ctx, mask) {
       }
       const wx=cx+bx+dx*q,wy=cy+by+dy*q,m=tileMask(Math.floor(wx/25),Math.floor(wy/25));
       if(!(m&1))continue;
-      const px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
+      let px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
       if(px<-25||px>W+25||py<-25||py>H+25)continue;
+      if(placeSprite) [px,py]=placeSprite(px,py);
       const f=walking?1+Math.floor(q*Math.abs(dx||dy)/4)%2:job<4?3+Math.floor((now+seed%900)/650)%2:0;
       blit(ctx,towns[job][dir][f],px-12,py-23);
       const npc=townActors[job];

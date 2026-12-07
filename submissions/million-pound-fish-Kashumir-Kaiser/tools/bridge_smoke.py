@@ -93,7 +93,7 @@ async def fish(crew, leader, boss=False):
                 log = [[last, 0]]
             else:
                 start = max(earliest, 21 if f['kind'] == 2 else 3)
-                log = [[start+i, (f['seed'] >> (3*i)) % 9] for i in range(3)]
+                log = [[start+i, (f['seed'] // (9**i)) % 9] for i in range(3)]
             logs.append((p, log))
         last = max(log[-1][0] for _, log in logs)
         await crew[0].until(lambda: crew[0].tick >= f['start'] + last)
@@ -165,10 +165,12 @@ async def main(url):
         await deep.act('claim')
         await deep.until(lambda: deep.latest['inventory']['blank'] == 1)
         await deep.core(4, 'B', 1)
-        await deep.until(lambda: deep.layer == 1)
+        # Solid planks reject boarding. Move to Orin beside the moored ferry.
         await deep.core(2, 'ff', 1., 0.)
-        await deep.until(lambda: deep.x >= 4592.5)
+        await deep.until(lambda: deep.x >= 4637.5)
         await deep.core(2, 'ff', 0., 0.)
+        await deep.act('travel')
+        await deep.until(lambda: deep.layer == 1 and deep.x == 5000 and deep.y == 4500)
         await deep.core(4, 'B', 2)
         await deep.until(lambda: deep.layer == 2)
         await deep.act('cast')
