@@ -18,8 +18,14 @@ impl Place {
     fn near(self, other: Self) -> bool {
         self.layer == other.layer && (self.x - other.x).hypot(self.y - other.y) <= 40.
     }
+    fn shop(self) -> bool {
+        self.layer == 0 && ((self.x % 1250.) - 812.5).hypot((self.y % 1250.) - 587.5) <= 39.
+    }
+    pub fn captain(self) -> bool {
+        self.layer == 0 && ((self.x % 1250.) - 887.5).hypot((self.y % 1250.) - 612.5) <= 26.
+    }
     fn dock(self) -> bool {
-        ((self.x % 1250.) - 812.5).hypot((self.y % 1250.) - 612.5) <= 40.
+        (775.0..900.0).contains(&(self.x % 1250.)) && (600.0..625.0).contains(&(self.y % 1250.))
     }
 }
 
@@ -32,6 +38,8 @@ pub enum Action {
     Join { target: u32 },
     Leave,
     Check { round: u64, log: Vec<[u16; 2]> },
+    Travel,
+    Bag { page: usize },
     Sell,
     Harvest,
     Craft { part: String },
@@ -224,6 +232,14 @@ impl Fishery {
         }
         match action {
             Action::Resume { .. } => self.inventory(id),
+            Action::Bag { page } => {
+                let bag = &self.accounts[&self.tokens[&id]].bag;
+                let pages = bag.len().div_ceil(8).max(1);
+                let page = page.min(pages - 1);
+                let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
+                self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
+            }
+            Action::Travel => {} // The world handles movement on the simulation thread.
             Action::Cast => {
                 if self.roles.contains_key(&id)
                     || !place.still
@@ -333,8 +349,8 @@ impl Fishery {
                 }
             }
             Action::Sell | Action::Harvest | Action::Craft { .. } | Action::Claim => {
-                if !place.dock() {
-                    return self.notice(id, "Return to a pier workshop.");
+                if !place.shop() {
+                    return self.notice(id, "Visit the blue-awning shop at the pier.");
                 }
                 let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 match action {

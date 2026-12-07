@@ -220,6 +220,26 @@ impl World {
                 let Some(action) = crate::fish::command(&bytes) else {
                     return;
                 };
+                if matches!(action, crate::fish::Action::Travel) {
+                    let message = if !place.captain() || !place.still || p.role != 0 {
+                        "Meet Captain Orin on foot at the end of the pier."
+                    } else if !p.deep {
+                        "Commission and claim your first rod blank before the crossing."
+                    } else {
+                        // The central lake is in the same shared world. Only the
+                        // explicit ferry action moves a player between harbors.
+                        p.x = 5000.;
+                        p.y = 4500.;
+                        p.layer = 1;
+                        p.armed = false;
+                        self.fish.inputs.push(Input::Leave(id));
+                        "Welcome to the central lake. Press V to dive."
+                    };
+                    let i = begin(out, 0xb1);
+                    serde_json::to_writer(&mut *out, &serde_json::json!({"type":"notice","text":message})).unwrap();
+                    end(out, i);
+                    return;
+                }
                 if matches!(
                     action,
                     crate::fish::Action::Cast | crate::fish::Action::Join { .. }

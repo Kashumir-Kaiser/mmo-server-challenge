@@ -1,4 +1,5 @@
 import { createWorldArt, CAST_MS } from "./art.js";
+import { localMap, paintIcons, portraitLayout, positionCheck, sizeScene } from "./hud.js";
 import { sequence, needle, quality } from "./check.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -31,6 +32,44 @@ const mask = (cx, cy) =>
       "2",
     16,
   );
+let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity;
+const minimap=localMap($("minimap"),mask);
+paintIcons($);
+function resize(){
+  sizeScene($("sea"));
+  if(fight)positionCheck($("check"),$("scene"),checkSpot);
+}
+window.addEventListener("resize",resize);
+new ResizeObserver(()=>{
+  if(fight)positionCheck($("check"),$("scene"),checkSpot);
+}).observe($("check"));
+resize();
+const harbor=()=>({x:Math.floor(x/1250)*1250,y:Math.floor(y/1250)*1250});
+function atShop(){
+  const h=harbor();
+  return layer===0&&Math.hypot(x-h.x-812.5,y-h.y-587.5)<=39;
+}
+function atCaptain(){
+  const h=harbor();
+  return layer===0&&Math.hypot(x-h.x-887.5,y-h.y-612.5)<=26;
+}
+function showPanel(id){
+  panel=id;
+  $("panel").hidden=!id;
+  for(const name of ["inventory","shop","social"])$(name).hidden=name!==id;
+  if(!id){document.activeElement?.blur();return;}
+  closeTalk();keys.clear();move();
+  $("panel-title").textContent={inventory:"Inventory",shop:"Pier shop",social:"Nearby anglers"}[id];
+  if(id==="inventory")act("bag",{page:0});
+  $("close").focus({preventScroll:true});
+}
+$("pack").onclick=()=>showPanel(panel==="inventory"?null:"inventory");
+$("crew").onclick=()=>showPanel(panel==="social"?null:"social");
+$("close").onclick=()=>showPanel(null);
+$("fight-crew").onclick=()=>showPanel("social");
+$("leave-line").onclick=()=>act("leave");
+$("prev").onclick=()=>act("bag",{page:bagPage-1});
+$("next").onclick=()=>act("bag",{page:bagPage+1});
 function frame(op, p = new Uint8Array()) {
   if (sock?.readyState !== 1) return;
   const b = new Uint8Array(3 + p.length);
@@ -98,6 +137,7 @@ function connect() {
     visualCastAt=-Infinity; visualFight=null; visualLanding=null; closeTalk();
     invite = 0;
     $("invite").replaceChildren();
+    inventory=null;layer=0;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("login").querySelector("button").disabled = false;
@@ -121,6 +161,7 @@ function read(op, v) {
       x = f(8);
       y = f(12);
       $("login").hidden = true;
+      document.activeElement?.blur();
       $("connection").textContent = "● Online";
       act("resume", { token: localStorage.getItem("mpf-token") });
       break;
@@ -181,6 +222,7 @@ function read(op, v) {
 }
 function finish() {
   fight = null;
+  $("scene").classList.remove("fighting");
   $("check").hidden = true;
   $("standings").hidden = true;
   $("activity").textContent = "Ready to cast";
@@ -198,7 +240,19 @@ function game(m) {
     }, 1500);
   }
   if (m.type === "token") localStorage.setItem("mpf-token", m.token);
+  if (m.type === "bag") {
+    bagPage=m.page;
+    $("page").textContent=(m.page+1)+" / "+m.pages;
+    $("prev").disabled=!m.page;$("next").disabled=m.page+1>=m.pages;
+    const rows=m.items.map(([weight,value])=>{
+      const row=document.createElement("li");row.textContent=weight.toLocaleString()+" lb fish · "+value+" coins";return row;
+    });
+    $("items").replaceChildren(...rows);
+    if(!rows.length)$("items").textContent="Your creel is empty.";
+  }
   if (m.type === "inventory") {
+    inventory=m;
+    if(panel==="inventory")act("bag",{page:bagPage});
     for (const part of ["blank", "line"]) {
       const level = m[part];
       $(part).textContent =
@@ -227,12 +281,13 @@ function game(m) {
     $("goal").textContent = m.finish
       ? "Commission underway. Claim it after five seconds."
       : m.blank
-        ? "Deep lake unlocked. Sail to the center (5000, 5000) and dive."
+        ? "Meet Captain Orin at the ferry for the central lake crossing."
         : "Harvest a catch and improve your blank to unlock the deep lake.";
   }
   if (m.type === "notice") note(m.text);
   if (m.type === "invite") {
     invite = m.owner;
+    note("Helper invitation received. Press P to answer.");
     const b = document.createElement("button");
     b.textContent = "Accept helper invitation";
     b.onclick = () => act("join", { target: invite });
@@ -241,9 +296,13 @@ function game(m) {
   if (m.type === "fight") {
     const fresh = fight?.round !== m.round;
     if (fresh) {
+      checkSpot=[Math.random(),Math.random()];
+      if(panel)showPanel(null);
+      $("scene").classList.add("fighting");
       log = [];
       sent = false;
     }
+    if(fresh&&keys.size){keys.clear();move();}
     fight = m;
     $("check").hidden = false;
     $("standings").hidden = false;
@@ -254,7 +313,7 @@ function game(m) {
         : "") +
       m.weight.toLocaleString() +
       " lb on the line";
-    $("cast").textContent = "Reel in";
+    $("cast").textContent = "Leave line";
     $("scores").replaceChildren(
       ...[...m.members]
         .sort((a, b) => b[2] - a[2])
@@ -272,6 +331,8 @@ function game(m) {
     $("gauge").hidden = m.kind !== 0;
     $("strike").hidden = m.kind !== 0;
     $("pads").hidden = m.kind === 0;
+    $("check-title").textContent=["Strike · Space","Trace · 1–9","Memory · 1–9"][m.kind];
+    if(fresh)positionCheck($("check"),$("scene"),checkSpot);
     note(
       m.remaining +
         " pull" +
@@ -332,7 +393,10 @@ function startCast(){
   act(fight ? "leave" : "cast");
 }
 $("cast").onclick = startCast;
-$("boat").onclick = () => core(4, 5, (v) => v.setUint8(4, layer === 1 ? 0 : 1));
+$("boat").onclick = () => {
+  if(mask(Math.floor(x/25),Math.floor(y/25))===3)core(4,5,v=>v.setUint8(4,layer===1?0:1));
+  else note("Board or land at the marked water beside the pier tip.");
+};
 $("deep").onclick = () => core(4, 5, (v) => v.setUint8(4, layer === 2 ? 1 : 2));
 $("use").onclick = () => core(3, 4);
 for (const id of ["sell", "harvest", "claim"]) $(id).onclick = () => act(id);
@@ -344,19 +408,38 @@ for (const event of ["keydown", "keyup"])
   window.addEventListener(event, (e) => {
     if (!me || e.target.tagName === "INPUT") return;
     const k = direction(e.key.toLowerCase());
-    if (["w", "a", "s", "d"].includes(k)) {
+    const press=event==="keydown"&&!e.repeat;
+    if(k==="escape"&&press){e.preventDefault();if(panel)showPanel(null);else if(fight)act("leave");else closeTalk();return;}
+    if(press&&(k==="p"||(!fight&&k==="i"))){
       e.preventDefault();
-      if (event === "keydown") keys.add(k);
-      else keys.delete(k);
+      const id=k==="i"?"inventory":"social";
+      showPanel(panel===id?null:id);return;
+    }
+    if(panel){
+      if(e.key==="Tab"&&event==="keydown"){
+        const options=[...$("panel").querySelectorAll("button:not(:disabled)")].filter(b=>b.offsetWidth);
+        const idx=options.indexOf(document.activeElement);
+        e.preventDefault();options[(idx+(e.shiftKey?-1:1)+options.length)%options.length]?.focus();
+      }
+      if(press&&panel==="inventory"&&(k==="a"||k==="d"))$(k==="a"?"prev":"next").click();
+      return;
+    }
+    if(fight){
+      if(press&&k===" "){e.preventDefault();if(fight.kind===0)input(0);}
+      if(press&&fight.kind!==0&&/^[1-9]$/.test(k)){e.preventDefault();input(Number(k)-1);}
+      return;
+    }
+    if (["w","a","s","d"].includes(k)) {
+      e.preventDefault();
+      if(event==="keydown")keys.add(k);else keys.delete(k);
       move();
     }
-    if(event==="keydown"&&!e.repeat&&k==="e"){e.preventDefault();talkNearby();}
-    if(event==="keydown"&&k==="escape")closeTalk();
-    if (k === " " && event === "keydown" && !e.repeat) {
-      e.preventDefault();
-      if (fight?.kind === 0) input(0);
-      else if (!fight) startCast();
-    }
+    if(!press)return;
+    if(k==="e"){e.preventDefault();interact();}
+    if(k===" "){e.preventDefault();startCast();}
+    if(k==="b")$("boat").click();
+    if(k==="v")$("deep").click();
+    if(k==="q")$("use").click();
   });
 window.onblur = () => {
   keys.clear();
@@ -376,21 +459,22 @@ for (const b of $("dpad").children) {
 let neighborhood = "";
 setInterval(() => {
   const nearby = [...peers]
-    .filter(([, p]) => Math.hypot(p.x - x, p.y - y) <= 40)
+    .filter(([, p]) => Number.isFinite(p.x))
     .sort((a, b) => a[0] - b[0]);
   const signature =
-    JSON.stringify(nearby.map(([id, p]) => [id, p.flags, p.name])) +
+    JSON.stringify(nearby.map(([id, p]) => [id, p.flags, p.name, p.flags%4===layer && Math.hypot(p.x-x,p.y-y)<=40])) +
     fight?.owner;
+  if(panel!=="social"){neighborhood="";return;}
   if (neighborhood === signature) return;
   neighborhood = signature;
   $("neighbors").replaceChildren();
   for (const [id, p] of nearby) {
     const row = document.createElement("div");
     row.textContent = p.name;
-    if (
+    if ((p.flags&3)===layer && Math.hypot(p.x-x,p.y-y)<=40 && (
       (!fight && p.flags >> 2 === 1) ||
       (fight?.owner === me && p.flags >> 2 === 0)
-    ) {
+    )) {
       const b = document.createElement("button");
       b.textContent = fight ? "Invite helper" : "Join line";
       b.onclick = () => act(fight ? "invite" : "join", { target: id });
@@ -399,7 +483,7 @@ setInterval(() => {
     $("neighbors").append(row);
   }
   if (!nearby.length)
-    $("neighbors").textContent = "No other anglers within 40 units.";
+    $("neighbors").textContent = "No other anglers in sight.";
 }, 250);
 const art = createWorldArt(ctx, mask);
 let visualLanding = null, visualFight = null, visualCastAt = -Infinity;
@@ -423,26 +507,39 @@ function talkNearby(){
   const npc=talking?art.npcNear(x,y,talking.job,talking.village):art.npcNear(x,y);
   talkTo(npc);
 }
-talkButton.onclick=talkNearby;
-dialogue.onclick=talkNearby;
+function interact(){
+  if(!me||fight||panel)return;
+  if(atCaptain()){
+    if(inventory?.blank){keys.clear();move();act("travel");closeTalk();}
+    else note("Captain Orin · Catch a fish, harvest it at the blue shop and claim your first blank. Then I can take you across.");
+  }else if(atShop())showPanel("shop");
+  else if(mask(Math.floor(x/25),Math.floor(y/25))===3)$("boat").click();
+  else talkNearby();
+}
+talkButton.onclick=interact;
+dialogue.onclick=interact;
 $("sea").addEventListener("click",e=>{
   if(!me||fight||layer===2)return;
   const b=$("sea").getBoundingClientRect();
   if(!b.width||!b.height)return;
-  const npc=art.npcNear(x,y,-1,-1,(e.clientX-b.left)*384/b.width,(e.clientY-b.top)*256/b.height);
-  if(npc)talkTo(npc);else if(talking)closeTalk();
+  const npc=art.npcNear(x,y,-1,-1,(e.clientX-b.left)*ctx.canvas.width/b.width,(e.clientY-b.top)*ctx.canvas.height/b.height);
+  if(npc?.job===3&&atCaptain()||npc?.job===0&&atShop())interact();else if(npc)talkTo(npc);else if(talking)closeTalk();
 });
 function updateTalk(){
   const near=me&&!fight&&layer!==2?art.npcNear(x,y):null;
-  if(talkButton.disabled!==!near)talkButton.disabled=!near;
+  const edge=mask(Math.floor(x/25),Math.floor(y/25))===3;
+  const action=atCaptain()?"Ferry · E":atShop()?"Shop · E":edge?(layer?"Go ashore · E":"Board · E"):near?"Talk · E":"Interact · E";
+  talkButton.disabled=!me||(!near&&!atCaptain()&&!atShop()&&!edge);
+  if(talkButton.textContent!==action)talkButton.textContent=action;
+  if(panel==="shop"&&!atShop())showPanel(null);
   if(!talking)return;
   const npc=near?art.npcNear(x,y,talking.job,talking.village):null;
   if(!npc){closeTalk();return;}
   const below=npc.py<105,top=below?npc.py+7:npc.py-34;
   const stamp=npc.px+":"+top+":"+below;
   if(lastBubblePosition!==stamp){
-    dialogue.style.setProperty("--npc-x",npc.px/384*100+"%");
-    dialogue.style.setProperty("--npc-y",top/256*100+"%");
+    dialogue.style.setProperty("--npc-x",npc.px/ctx.canvas.width*100+"%");
+    dialogue.style.setProperty("--npc-y",top/ctx.canvas.height*100+"%");
     dialogue.classList.toggle("below",below);lastBubblePosition=stamp;
   }
 }
@@ -459,11 +556,12 @@ function motionAt(state,px,py,now) {
   return state;
 }
 function scene(now) {
-  const W = 384, H = 256, scale = 1.28,
+  const W = ctx.canvas.width, H = ctx.canvas.height, scale = 1.28,
     ox = Math.round(W / 2 - x * scale),
     oy = Math.round(H / 2 - y * scale);
   art.world(now, x, y, layer);
-  art.town(now,x,y,layer);
+  const layout=portraitLayout(W/2,H/2);
+  art.town(now,x,y,layer,layout.place);
   // Existing interpolation and authoritative coordinates are untouched.
   for (const [, p] of peers) {
     if (p.x == null) continue;
@@ -471,7 +569,8 @@ function scene(now) {
     const px=p.oldX+(p.x-p.oldX)*t,py=p.oldY+(p.y-p.oldY)*t;
     let state=peerMotion.get(p);
     if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
-    art.actor(ox+px*scale,oy+py*scale,p.flags,false,p.flags>>2?p.name:"",now,0,0,motionAt(state,px,py,now));
+    const [screenX,screenY]=layout.place(Math.round(ox+px*scale),Math.round(oy+py*scale));
+    art.actor(screenX,screenY,p.flags,false,p.name,now,0,0,motionAt(state,px,py,now));
   }
   let pose=null;
   if(fight){
@@ -496,31 +595,23 @@ function scene(now) {
     if(now-visualLanding.at>780)visualLanding=null;
   }
   updateTalk();
-  const bearing = (tx, ty) => {
-    const directions = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
-    return directions[
-      (Math.round((Math.atan2(ty - y, tx - x) * 4) / Math.PI) + 8) % 8
-    ];
-  };
-  $("bearing").textContent =
-    Math.round(x) +
-    " / " +
-    Math.round(y) +
-    " · Shoal " +
-    bearing(hx, hy) +
-    " " +
-    Math.round(Math.hypot(x - hx, y - hy)) +
-    " u";
-  $("place").textContent =
-    layer === 2
-      ? "The deep lake"
-      : mask(Math.floor(x / 25), Math.floor(y / 25)) === 3
-        ? "Pier " + (Math.floor(y / 1250) * 8 + Math.floor(x / 1250) + 1)
-        : layer
-          ? "Open water"
-          : "The islands";
-  $("boat").textContent =
-    layer === 1 ? "Go ashore" : layer === 2 ? "Surface" : "Board skiff";
+  layout.labels(ctx);
+  const h=harbor(),cell=mask(Math.floor(x/25),Math.floor(y/25));
+  const target=inventory?.blank
+    ? layer===0?{x:h.x+887.5,y:h.y+612.5,label:"Captain Orin"}:
+      layer===2?{x:hx,y:hy,label:"Shoal"}:{x:5000,y:5000,label:"Central lake"}
+    : inventory?.finish||inventory?.count||inventory?.material
+      ? {x:h.x+812.5,y:h.y+608,label:"Pier shop"}:{x:h.x+812.5,y:h.y+612.5,label:"Fishing pier"};
+  $("objective").textContent=target.label;
+  const angle=Math.atan2(target.y-y,target.x-x)*180/Math.PI+90;
+  $("arrow").style.transform="rotate("+angle+"deg)";
+  if(now-mapAt>=140){minimap(x,y,peers,target);mapAt=now;}
+  $("place").textContent=layer===2?"The deep lake":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+    cell===3?"Skiff mooring":layer?"Open water":(x%1250>=775&&x%1250<900&&y%1250>=600&&y%1250<625)?"Fishing pier":"Harbor island";
+  $("boat").hidden=cell!==3;
+  $("boat").textContent=layer===1?"Go ashore · B":"Board · B";
+  $("deep").hidden=!(cell&4);
+  $("deep").textContent=layer===2?"Surface · V":"Dive · V";
   if (fight) {
     const t = elapsed(),
       s = sequence(fight.seed);

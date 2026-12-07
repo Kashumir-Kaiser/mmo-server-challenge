@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {createWorldArt, CAST_MS} from '../web/art.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(480*480).fill(null);
@@ -6,7 +7,8 @@ const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
 const fake=(isShore=false)=>({save:noop,restore:noop,translate:finite,beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(480,y+h);v++)for(let u=Math.max(0,x);u<Math.min(480,x+w);u++)coastPixels[v*480+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===480)shoreBlits++;}});
 globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===480){shoreCanvases++;return fake(true);}return fake();}};return c}};
-const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);const dx=x%50-24,dy=y%50-24;if(dy===0&&dx>=3&&dx<=8)return 3;if(Math.abs(dx)+Math.abs(dy)<=6)return 1;return (x-200)**2+(y-200)**2<=32**2?6:2;};
+const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
+const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
 const a=createWorldArt(fake(),mask);
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
@@ -16,9 +18,9 @@ const wet=new Set(['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','
 let parityPixels=0;
 for(let v=0;v<480;v++)for(let u=0;u<480;u++){
   const m=mask(17+(u>>5),17+(v>>5)),color=coastPixels[v*480+u];
-  if(m===3||u===0||v===0||u===479||v===479)assert.equal(color,null,'Pier or stamp edge must be clear');
+  if((Math.floor(u/32)===14&&Math.floor(v/32)===7)||u===0||v===0||u===479||v===479)assert.equal(color,null,'Pier or stamp edge must be clear');
   if(color===null)continue;
-  assert(m===1?dry.has(color):m!==3&&wet.has(color),'Coast material mismatch at '+u+','+v+': '+color);
+  assert(m===1||m===0?dry.has(color):m!==3&&wet.has(color),'Coast material mismatch at '+u+','+v+': '+color);
   parityPixels++;
 }
 assert(parityPixels>10000,'Insufficient shoreline coverage');
@@ -34,7 +36,7 @@ for(let layer=0;layer<3;layer++)for(const weight of [1,350,12000,1000000])for(le
 }
 // All seven character roles must be reachable over their short patrol cycles.
 const cx=24.5*25,cy=cx;
-const positions=[[32,39],[55,-15],[-49,-22],[86,7],[-24,24],[112,7],[-22,-5]];
+const positions=[[200,-4],[55,-15],[-49,-22],[275,0],[-24,24],[141,7],[-22,-5]];
 for(let job=0;job<7;job++){
   const [bx,by]=positions[job];let found=false;
   for(let t=0;t<11000;t+=151){

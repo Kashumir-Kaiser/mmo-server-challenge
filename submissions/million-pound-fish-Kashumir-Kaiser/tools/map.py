@@ -1,16 +1,21 @@
-"""Generate the archipelago. The bridge serves this same map to the browser."""
+"""Generate the terrain shared by server movement, browser art and challenge bots."""
 from pathlib import Path
-root = Path(__file__).resolve().parents[1]
-rows = []
-for y in range(400):
-    row = []
-    for x in range(400):
-        dx, dy = x % 50 - 24, y % 50 - 24
-        mask = 6 if (x-200)**2 + (y-200)**2 <= 32**2 else 2
-        if abs(dx) + abs(dy) <= 6:
-            mask = 1
-        if dy == 0 and 3 <= dx <= 8:
-            mask = 3
-        row.append(format(mask, 'X'))
-    rows.append(''.join(row))
-(root/'terrain.txt').write_text('free 3\nhotspot 2\n'+'\n'.join(rows)+'\n')
+
+# Sector-relative cells, measured from the village square. The blue shop
+# sits on pilings beside the pier. The moored ferry occupies three cells.
+HOUSES = {(8, -1), (2, -2), (-2, -2), (3, -1), (-2, 2), (4, 1), (0, -2)}
+
+def terrain(x, y):
+    dx, dy = x % 50 - 24, y % 50 - 24
+    if (dx, dy) in HOUSES or (9 <= dx <= 11 and dy == -1):
+        return 0
+    if max(abs(dx), abs(dy)) <= 6 or (dy == 0 and 7 <= dx <= 11):
+        return 1
+    if (dx, dy) == (12, 0):
+        return 3  # Boarding water at the very end of the pier
+    return 6 if (x - 200)**2 + (y - 200)**2 <= 32**2 else 2
+
+rows = [''.join(str(terrain(x, y)) for x in range(400)) for y in range(400)]
+(Path(__file__).resolve().parents[1] / 'terrain.txt').write_text(
+    'free 3\nhotspot 2\n' + '\n'.join(rows) + '\n'
+)
