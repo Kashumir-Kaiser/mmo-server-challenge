@@ -9,7 +9,13 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
   net shed and lavender shell cottage. Sandy paths link the courtyard and pier.
   All structures remain static scenery.
 - Planked piers, crates, barrels, signposts, rocks, flowers and coastal trees.
-- Seafoam shoreline edges, grassy islands, turquoise sea and a dark deep-lake palette.
+- Textured, progressively layered beaches: grass transition, dry sand, wet sand,
+  and submerged sand shelves fading into the turquoise sea. World-space
+  variation and sparse grains/shell chips are baked into terrain chunks.
+  The sand and underwater shelf remain purely visual; movement masks are unchanged.
+- Six-frame coastal foam advances, breaks and retreats; six-frame open-sea
+  crests are staggered. Deep-lake bubbles remain separate. Wave candidates
+  are generated with the terrain and culled to the viewport before drawing.
 - Four-direction, eight-frame distance-driven walking cycles with persistent facing,
   separate near/far legs, counter-swing arms, and contact/passing poses.
 - Five fishing body poses: windup, cast, brace, hard pull, recovery. Rod curvature,
@@ -29,7 +35,11 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
   parchment speech bubble; it closes on distance, Escape, or fishing.
   These are not joinable entities, functional shops, quests, or server actors.
   All 64 villages reuse the same seven character/home archetypes.
-- Skiff wake, swim-kick and water ripples. Helpers and intruders retain role colors.
+- Four-direction seated skiff sprites, bent knees, two rowing body poses,
+  moving oars, direction-offset wakes and subtle hull bobbing. Casts and
+  fights reuse the upper-body art at seated height; a foreground gunwale
+  overlaps the legs. No standing angler pose is used on a skiff.
+- Swim-kick and water ripples. Helpers and intruders retain role colors.
 - Large, separately colored million-pound fish. All effects are decorative.
 - Settlement props are deterministic and noninteractive. They never change
   walkability, hotspots, layer permissions, positions or catches.
@@ -40,7 +50,8 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
 - 8 x 8 tile chunks (256 x 256 pixels). A 16-entry LRU with recycled canvases
   limits raw chunk RGBA to 4 MiB, excluding browser backing/driver overhead.
 - At most six visible static chunk blits per frame. Animated water uses one
-  small sprite per selected visible cell. Anglers use cached sprites and are
+  small sprite per selected visible cell. The warm-cache wave pass performs
+  no terrain mask reads; each chunk carries a bounded list of wave candidates. Anglers use cached sprites and are
   culled outside the viewport; there is no per-pixel actor rasterization in
   the frame loop. No third-party dependencies or additional game packets.
 - Chunk caches are reused when diving/surfacing. Animation derives from local
@@ -53,6 +64,7 @@ Run with Node 22+ from the submission directory:
 This headless mock checks all actor layers/roles/directions, ordinary/boss fish,
 150 terrain transitions, all 64 villages over 11 seconds, all nine walk poses,
 weight-scaled fishing phases, landing, NPC proximity and screen hit-testing,
-all six casting poses, bounds and the canvas allocation ceiling.
+all six casting poses, seated idle/rowing in four directions, cached wave
+mask-read regression, bounds and the canvas allocation ceiling.
 It does not measure browser FPS or replace live visual/multiplayer testing.
 Use the existing README bridge instructions to play in a browser.

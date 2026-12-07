@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import {createWorldArt, CAST_MS} from '../web/art.js';
-let canvases=0, draws=0;
+let canvases=0, draws=0, maskReads=0;
 const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
 const fake=()=>({save:noop,restore:noop,translate:finite,beginPath:noop,rect:finite,clip:noop,fillRect:finite,moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;}});
 globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;return {getContext:fake}}};
-const mask=(x,y)=>{assert(x>=0&&x<400&&y>=0&&y<400);const dx=x%50-24,dy=y%50-24;if(dy===0&&dx>=3&&dx<=8)return 3;if(Math.abs(dx)+Math.abs(dy)<=6)return 1;return (x-200)**2+(y-200)**2<=32**2?6:2;};
+const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);const dx=x%50-24,dy=y%50-24;if(dy===0&&dx>=3&&dx<=8)return 3;if(Math.abs(dx)+Math.abs(dy)<=6)return 1;return (x-200)**2+(y-200)**2<=32**2?6:2;};
 const a=createWorldArt(fake(),mask);
 for(let n=0;n<150;n++){a.world(n*17,(n*183)%10000,(n*317)%10000,n%3);a.town(n*17,(n*183)%10000,(n*317)%10000,n%3);}
 for(let layer=0;layer<3;layer++)for(let role=0;role<4;role++)for(let dir=0;dir<4;dir++)for(let f=0;f<9;f++)a.actor(192,128,layer|(role<<2),false,'Test',1234,0,0,{dir,distance:f*3.25,moving:f!==8});
@@ -42,5 +42,16 @@ for(let layer=0;layer<3;layer++){
   assert.equal(frames.size,6);
 }
 assert(!a.fishingPose(CAST_MS,350,CAST_MS,0).cast);
+// Warm chunks must not re-query terrain masks for the wave overlay.
+a.world(0,cx,cy,0);
+const warmReads=maskReads;
+for(let t=0;t<1800;t+=31)a.world(t,cx,cy,0);
+assert.equal(maskReads,warmReads,'Warm wave overlay must use cached candidates');
+// All seated travel directions, all rowing phases, and seated idle.
+for(let dir=0;dir<4;dir++)for(let role=0;role<4;role++)for(let t=0;t<1200;t+=95){
+  a.actor(192,128,1|(role<<2),true,'',t,0,0,{dir,distance:t/12,moving:true});
+  a.actor(192,128,1,true,'',t,0,0,{dir,distance:0,moving:false});
+}
+// Existing cast/fight loops above exercise the seated upper-body crops.
 assert(canvases<=17,'Canvas allocation cap exceeded');
 console.log('Renderer smoke passed; '+canvases+' allocated canvases including atlas; '+draws+' finite draw calls.');
