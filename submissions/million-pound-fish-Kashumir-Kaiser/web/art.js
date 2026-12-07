@@ -49,54 +49,86 @@ export function createWorldArt(ctx, mask) {
       if(i%4===0)r(x+1,y-1,1,1,'#c8c58a');
     }
   }));
-  // Neighbour index: W, E, N, S, NW, NE, SW, SE.
+  // The supplied terrain is a repeated 50x50 sector with a radius-six
+  // Manhattan island (see tools/map.py). Use a single original, rounded
+  // contour stamp for all 64 islands; no distance transforms on cache misses.
+  // This is art only: the authoritative square collision cells are untouched.
   const nearX=[-1,1,0,0,-1,1,-1,1],nearY=[0,0,-1,1,-1,-1,1,1];
-  const sandBands=['#baa782','#cdb38a','#dfc38e','#e8cf99','#f0d8a5','#d9c58b','#b9b77a','#a4ad70'];
-  const shelfBands=['#99c1aa','#8cb8a4','#79afa0','#67a49a','#53998f','#458b88'];
-  // Short integer chamfer distance to a neighbouring tile. No collision change.
-  function shoreDistance(bits,u,v){
-    let d=64;
-    for(let i=0;i<8;i++)if(bits&(1<<i)){
-      const dx=nearX[i]<0?u+1:nearX[i]>0?32-u:0;
-      const dy=nearY[i]<0?v+1:nearY[i]>0?32-v:0;
-      const q=Math.max(dx,dy)+(Math.min(dx,dy)>>1);
-      if(q<d)d=q;
-    }
-    return d;
+  const SHORE_TILES=15, SHORE_SIZE=SHORE_TILES*TILE, SHORE_CENTER=SHORE_SIZE/2;
+  const shore=canvas(SHORE_SIZE,SHORE_SIZE),sg=shore.getContext('2d');
+  sg.imageSmoothingEnabled=false;
+  // Round the four pointed corners of the continuous diamond with a C1
+  // quadratic transition. Smooth low-frequency variation follows the contour.
+  const softAbs=v=>{const a=Math.abs(v);return a<22?11+a*a/44:a;};
+  const axDist=new Float32Array(SHORE_SIZE),ayDist=new Float32Array(SHORE_SIZE);
+  for(let i=0;i<SHORE_SIZE;i++){
+    const q=i+.5-SHORE_CENTER;
+    axDist[i]=softAbs(q)-1.6*Math.sin(q*.071)-.9*Math.sin(q*.157+1);
+    ayDist[i]=softAbs(q)-1.3*Math.sin(q*.063+2)-.8*Math.sin(q*.143);
   }
-  // Texture width varies smoothly in world space, not independently per tile.
-  function coastOffset(x,y,u,v){
-    const px=x*32+u,py=y*32+v;
-    return Math.floor(1.8*Math.sin(px*.074+py*.052)+.9*Math.sin(px*.161-py*.117));
-  }
-  function paintCoast(g,x,y,sx,sy,bits,isLand){
-    if(!bits)return;
-    const palette=isLand?sandBands:shelfBands,limit=isLand?15:13;
-    // One scanline run per colour band. Only runs during chunk construction.
-    for(let v=0;v<32;v++){
-      let last=-2,run=0;
-      for(let u=0;u<=32;u++){
-        let band=-1;
-        if(u<32){
-          const d=shoreDistance(bits,u,v)+coastOffset(x,y,u,v);
-          if(d<limit)band=Math.min(palette.length-1,Math.max(0,Math.floor(d/2)));
-        }
-        if(band!==last){
-          if(last>=0){g.fillStyle=palette[last];g.fillRect(sx+run,sy+v,u-run,1);}
-          run=u;last=band;
+  const field=(u,v)=>(213-axDist[Math.max(0,Math.min(SHORE_SIZE-1,u|0))]-ayDist[Math.max(0,Math.min(SHORE_SIZE-1,v|0))])*.70710678;
+  // Every band is an isocontour of the same signed-distance-like field;
+  // there is no tile edge at which a palette or direction can change.
+  const bands=[
+    [-23,'#458b88'],[-18,'#53988f'],[-13,'#68a49a'],[-8,'#7eb0a1'],
+    [-4,'#99bfa9'],[0,'#b8bf9f'],[3,'#c8b590'],[6,'#d9bc91'],
+    [10,'#e5ca98'],[14,'#eed6a3'],[18,'#d9c58d'],[21,'#b9b77a'],[24,'#a4ad70']
+  ];
+  const coastTiles=Array.from({length:SHORE_TILES*SHORE_TILES},()=>({band:false,waves:[]}));
+  // Rasterize the stamp at native 1px resolution once, using scanline runs.
+  for(let v=0;v<SHORE_SIZE;v++){
+    let old=-1,run=0;
+    for(let u=0;u<=SHORE_SIZE;u++){
+      let band=-1;
+      if(u<SHORE_SIZE){
+        const d=field(u,v);
+        if(d>=bands[0][0]&&d<27){
+          band=0;while(band+1<bands.length&&d>=bands[band+1][0])band++;
+          coastTiles[(v>>5)*SHORE_TILES+(u>>5)].band=true;
         }
       }
+      if(band!==old){
+        if(old>=0){sg.fillStyle=bands[old][1];sg.fillRect(run,v,u-run,1);}
+        old=band;run=u;
+      }
     }
-    // Deterministic shell chips, small pebbles and fine submerged sand grain.
-    for(let i=0;i<19;i++){
-      const h=hash(x*37+i,y*41+i*3),u=h%32,v=(h>>>8)%32;
-      const d=shoreDistance(bits,u,v)+coastOffset(x,y,u,v);
-      if(d<2||d>=limit-2)continue;
-      const shell=isLand&&d>5&&i===3;
-      g.fillStyle=isLand?(shell?'#fff0c4':i%3===0?'#bba77f':'#e7d5a4'):(i%3===0?'#9bc7b1':'#5d9f94');
-      g.fillRect(sx+u,sy+v,shell?3:1,1);
-      if(shell){g.fillRect(sx+u+1,sy+v-1,1,1);g.fillStyle='#b69d7e';g.fillRect(sx+u+1,sy+v+1,1,1);}
+  }
+  // Local pixel grain is deterministic; no repeated tile-aligned outlines.
+  for(let i=0;i<2300;i++){
+    const h=hash(i,831),u=h%SHORE_SIZE,v=(h>>>9)%SHORE_SIZE,d=field(u,v);
+    if(d<-19||d>24)continue;
+    const shell=d>7&&d<17&&i%23===0;
+    sg.fillStyle=d<0?(i%3===0?'#a4cbb2':'#6ba89b'):(shell?'#fff0c4':i%3===0?'#bba77f':'#e9d7a6');
+    sg.fillRect(u,v,shell?3:1,1);
+    if(shell){sg.fillRect(u+1,v-1,1,1);sg.fillStyle='#b69d7e';sg.fillRect(u+1,v+1,1,1);}
+  }
+  // Sample the same field's shallow-water contour. Quantize inward normals
+  // to the existing eight foam directions. Cache each candidate in its tile.
+  // Roughly even arc spacing, with deterministic phase offsets.
+  for(let i=0;i<48;i++){
+    const a=(i+.5)*Math.PI*2/48,dx=Math.cos(a),dy=Math.sin(a);
+    let lo=0,hi=235;
+    for(let j=0;j<10;j++){
+      const mid=(lo+hi)/2;
+      if(field(SHORE_CENTER+dx*mid,SHORE_CENTER+dy*mid)>-7)lo=mid;else hi=mid;
     }
+    const u=Math.round(SHORE_CENTER+dx*(lo+hi)/2),v=Math.round(SHORE_CENTER+dy*(lo+hi)/2);
+    if(u<0||v<0||u>=SHORE_SIZE||v>=SHORE_SIZE)continue;
+    const gx=field(u+2,v)-field(u-2,v),gy=field(u,v+2)-field(u,v-2);
+    let dir=0,score=-Infinity;
+    for(let j=0;j<8;j++){
+      const dot=(gx*nearX[j]+gy*nearY[j])*(j<4?1:.70710678);
+      if(dot>score){score=dot;dir=j;}
+    }
+    const ti=u>>5,tj=v>>5;
+    coastTiles[tj*SHORE_TILES+ti].waves.push([u-ti*TILE-10,v-tj*TILE-10,dir,i%6]);
+  }
+  function coastTile(x,y){
+    const i=x%50-17,j=y%50-17;
+    return i>=0&&i<SHORE_TILES&&j>=0&&j<SHORE_TILES?coastTiles[j*SHORE_TILES+i]:null;
+  }
+  function paintCoast(g,x,y,sx,sy,tile){
+    if(tile?.band)g.drawImage(shore,(x%50-17)*TILE,(y%50-17)*TILE,TILE,TILE,sx,sy,TILE,TILE);
   }
   const dock=Array.from({length:3},(_,v)=>sprite(32,32,r=>{
     r(0,0,32,32,sea[0][0]);r(0,2,32,28,'#315e61');r(0,1,32,27,'#73513b');
@@ -395,26 +427,13 @@ export function createWorldArt(ctx, mask) {
   const chunks=new Map(),pool=[];let submerged=false;
   const inside=(x,y)=>x>=0&&y>=0&&x<400&&y<400;
   const tileMask=(x,y)=>inside(x,y)?mask(x,y):0;
-  function coastBits(x,y,landTile){
-    let bits=0;
-    for(let i=0;i<8;i++){
-      const m=tileMask(x+nearX[i],y+nearY[i]);
-      if(landTile?(m===2||m===6):m===1)bits|=1<<i;
-    }
-    return bits;
-  }
-  // Each cached chunk holds a bounded list of visible-wave candidates.
-  // Use an array on the reused canvas so eviction reuses the same storage.
-  function waveCandidate(c,x,y,sx,sy,m,h,bits){
+  // Wave anchors are computed at startup and copied into each cached chunk.
+  // No terrain-mask queries or contour calculation in the frame loop.
+  function waveCandidate(c,x,y,sx,sy,m,h,tile){
     if(submerged&&m===6){if(h%4===0)c.waves.push([sx+h%22,sy+4+((h>>>8)%22),2,0,h>>>12]);return;}
-    if(bits){
-      // A corner can have two exposed cardinal shore faces. Only draw the
-      // strongest normal; diagonal-only neighbours get a diagonal crest.
-      let dir=0;while(!(bits&(1<<dir)))dir++;
-      const nx=nearX[dir],ny=nearY[dir];
-      const wx=sx+16+nx*10,wy=sy+16+ny*10;
-      c.waves.push([wx-10,wy-10,1,dir,(x+y*2)%6]);
-    }else if(h%3===0)c.waves.push([sx+h%11,sy+4+((h>>>8)%20),0,0,h>>>12]);
+    if(tile?.waves.length){
+      for(const [wx,wy,dir,phase] of tile.waves)c.waves.push([sx+wx,sy+wy,1,dir,(phase+(hash(Math.floor(x/50),Math.floor(y/50))%6))%6]);
+    }else if(m!==1&&!tile?.band&&h%3===0)c.waves.push([sx+h%11,sy+4+((h>>>8)%20),0,0,h>>>12]);
   }
   function chunk(cx,cy){
     const key=cy*64+cx;let c=chunks.get(key);
@@ -426,9 +445,10 @@ export function createWorldArt(ctx, mask) {
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
       if(!m){blit(g,voidTile,sx,sy);continue;}
       if(m===1){
-        const edge=coastBits(x,y,true);
+        const tile=coastTile(x,y);
         blit(g,land[h%3],sx,sy);
-        if(edge)paintCoast(g,x,y,sx,sy,edge,true);
+        paintCoast(g,x,y,sx,sy,tile);
+        waveCandidate(c,x,y,sx,sy,m,h,tile);
         const dx=x%50-24,dy=y%50-24;
         // Keep island centers and the east approach to the pier visibly open.
         if((dy===0&&dx>=-3&&dx<=3)||(Math.abs(dx)<=1&&Math.abs(dy)<=2)){
@@ -438,14 +458,14 @@ export function createWorldArt(ctx, mask) {
         const home=homeSlots.findIndex(([hx,hy])=>hx===dx&&hy===dy);
         if(home>=0)blit(g,homes[home],sx,sy);
         else if(dx===2&&dy===1)blit(g,props[h%2],sx+9,sy+9);
-        else if(Math.abs(dx)+Math.abs(dy)>2&&!(dy===0&&dx>=0)&&h%4===0)blit(g,tree[(h>>>3)%3],sx+7,sy+4);
-        else if(h%7===0&&Math.abs(dx)+Math.abs(dy)>1)blit(g,props[2+h%2],sx+9,sy+10);
+        else if(Math.abs(dx)+Math.abs(dy)>2&&Math.abs(dx)+Math.abs(dy)<=5&&!(dy===0&&dx>=0)&&h%4===0)blit(g,tree[(h>>>3)%3],sx+7,sy+4);
+        else if(h%7===0&&Math.abs(dx)+Math.abs(dy)>1&&Math.abs(dx)+Math.abs(dy)<=5)blit(g,props[2+h%2],sx+9,sy+10);
       } else if(m===3){blit(g,dock[h%3],sx,sy);if(x%50===31)blit(g,sign,sx+10,sy);if(x%50===29)blit(g,props[0],sx+12,sy+3);}
       else {
         blit(g,water[submerged&&m===6?2:m===6?1:0][h%4],sx,sy);
-        const edge=submerged&&m===6?0:coastBits(x,y,false);
-        if(edge)paintCoast(g,x,y,sx,sy,edge,false);
-        waveCandidate(c,x,y,sx,sy,m,h,edge);
+        const tile=submerged&&m===6?null:coastTile(x,y);
+        paintCoast(g,x,y,sx,sy,tile);
+        waveCandidate(c,x,y,sx,sy,m,h,tile);
       }
     }
     chunks.set(key,c);return c;
