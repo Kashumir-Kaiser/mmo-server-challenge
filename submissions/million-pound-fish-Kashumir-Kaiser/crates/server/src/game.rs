@@ -50,6 +50,7 @@ pub struct World {
     tick: u32,
     rng: SplitMix64,
     map: TerrainMap,
+    specialized_movement: bool,
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
@@ -81,6 +82,8 @@ impl World {
         let grid = Grid::default();
         let (aoi, sort, lookup) = grid.configuration();
         eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup}");
+        let specialized_movement = crate::movement::configured();
+        eprintln!("movement={}", if specialized_movement { "specialized" } else { "reference" });
         Self {
             tick: 0,
             rng: SplitMix64(
@@ -90,6 +93,7 @@ impl World {
                     .as_nanos() as u64,
             ),
             map,
+            specialized_movement,
             big,
             grid,
             fish: Worker::new(
@@ -274,9 +278,18 @@ impl World {
                 false
             })
         }
-        for p in self.players.iter_mut().flatten() {
-            if p.dir != (0., 0.) {
-                (p.x, p.y) = step_terrain(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
+        // Select the implementation once per tick, not once per player.
+        if self.specialized_movement {
+            for p in self.players.iter_mut().flatten() {
+                if p.dir != (0., 0.) {
+                    (p.x, p.y) = crate::movement::step(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
+                }
+            }
+        } else {
+            for p in self.players.iter_mut().flatten() {
+                if p.dir != (0., 0.) {
+                    (p.x, p.y) = step_terrain(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
+                }
             }
         }
         if self.tick > 0 && self.tick % 1200 == 0 {

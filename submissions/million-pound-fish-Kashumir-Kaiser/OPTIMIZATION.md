@@ -123,3 +123,24 @@ See verified/README.md and tools/verify-core.sh. The Lean specification models i
   conformance and capacity results.
 - Upstream 6df619e only fixes benchmark label dispatch and documents the
   immutable OIDC subject; rules, referee, hardware and scoring unchanged.
+
+## Phase 3 continued: allocation-free Linux send descriptors and movement
+
+- Linux sendmmsg batches now prepare fixed-size stack descriptor arrays,
+  initializing only used entries. This removes five descriptor Vec
+  allocations per nonempty batch; packet payload buffers still use the
+  existing worker pools. Both IPv4 and IPv6 destinations are represented
+  correctly (the old Linux sender skipped IPv6). GSO sizes, partial-send
+  accounting and retransmission rules are unchanged. Loopback regression
+  tests cover address families and the maximum descriptor batch boundary.
+- TIDE_MOVEMENT=specialized (default) folds frozen movement/grid constants,
+  computes destination coordinates/cells once, and reuses them during
+  collision sliding. It uses exact f32 division, multiplication and
+  addition, with the same clamp and X-before-Y priority. Startup asserts
+  constants match core.json. TIDE_MOVEMENT=reference restores common
+  step_terrain. A 200,000-case bitwise differential test exercises exact
+  terrain edges, adjacent f32 values, random masks and directions, all
+  layers and the open map.
+- These changes remain subject to the release test gate and real bot
+  conformance/capacity runs. The fixed descriptor path removes allocations
+  by construction, but no wall-clock improvement has been established.

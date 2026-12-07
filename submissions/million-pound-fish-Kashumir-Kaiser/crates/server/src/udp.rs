@@ -572,75 +572,144 @@ pub fn flush_workers(stats: &NetStats) {
 /// will be resent.
 #[cfg(target_os = "linux")]
 fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
-    use std::os::fd::AsRawFd;
+    // Production queues never exceed BATCH; chunking also bounds stack
+    // storage if another caller supplies a longer slice.
+    let (mut dropped, mut bytes) = (0, 0);
+    for chunk in q.chunks(BATCH) {
+        let (d, b) = send_chunk(sock, chunk);
+        dropped += d;
+        bytes += b;
+    }
+    (dropped, bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
+    use std::{mem::{size_of, MaybeUninit}, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
-    let n = q.len();
-    let mut addrs: Vec<libc::sockaddr_in> = Vec::with_capacity(n);
-    let mut iovs: Vec<libc::iovec> = Vec::with_capacity(n);
-    let mut cmsgs: Vec<[u64; 4]> = vec![[0u64; 4]; n];
-    let mut msgs: Vec<libc::mmsghdr> = Vec::with_capacity(n);
-    let mut segs = Vec::with_capacity(n);
-    for o in q {
-        let SocketAddr::V4(v4) = o.addr else { continue };
-        addrs.push(libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: v4.port().to_be(),
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes(v4.ip().octets()),
-            },
-            sin_zero: [0; 8],
-        });
-        iovs.push(libc::iovec {
+    assert!(q.len() <= BATCH);
+
+    // Fixed-size stack descriptors. Only the entries actually submitted
+    // to sendmmsg are initialized, and their backing arrays never move
+    // between creating the pointers and returning from the syscall.
+    let mut addrs = [const { MaybeUninit::<libc::sockaddr_storage>::uninit() }; BATCH];
+    let mut iovs = [const { MaybeUninit::<libc::iovec>::uninit() }; BATCH];
+    let mut cmsgs = [const { MaybeUninit::<[u64; 4]>::uninit() }; BATCH];
+    let mut msgs = [const { MaybeUninit::<libc::mmsghdr>::uninit() }; BATCH];
+    for (i, o) in q.iter().enumerate() {
+        // sockaddr_storage is aligned/sized for both Internet address
+        // families; msg_namelen limits the kernel read to the written type.
+        let addr = addrs[i].as_mut_ptr();
+        let addr_len = match o.addr {
+            SocketAddr::V4(v4) => {
+                unsafe { addr.cast::<libc::sockaddr_in>().write(libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                }); }
+                size_of::<libc::sockaddr_in>()
+            }
+            SocketAddr::V6(v6) => {
+                unsafe { addr.cast::<libc::sockaddr_in6>().write(libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo().to_be(),
+                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
+                    sin6_scope_id: v6.scope_id(),
+                }); }
+                size_of::<libc::sockaddr_in6>()
+            }
+        };
+        let iov = iovs[i].write(libc::iovec {
             iov_base: o.buf.as_ptr() as *mut _,
             iov_len: o.buf.len(),
         });
-        segs.push(o.segs);
-    }
-    for i in 0..iovs.len() {
         let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
-        h.msg_name = &mut addrs[i] as *mut _ as *mut _;
-        h.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        h.msg_iov = &mut iovs[i];
+        h.msg_name = addr.cast();
+        h.msg_namelen = addr_len as libc::socklen_t;
+        h.msg_iov = iov;
         h.msg_iovlen = 1;
-        if segs[i] > 1 {
+        if o.segs > 1 {
+            // Linux ancillary headers require alignment; u64 backing words
+            // supply it on our Linux targets. The initialized storage is
+            // large enough for the header and the u16 GSO segment size.
             unsafe {
-                h.msg_control = cmsgs[i].as_mut_ptr() as *mut _;
-                h.msg_controllen = libc::CMSG_SPACE(2) as _;
+                let space = libc::CMSG_SPACE(2) as usize;
+                assert!(space <= size_of::<[u64; 4]>());
+                h.msg_control = cmsgs[i].write([0; 4]).as_mut_ptr().cast();
+                h.msg_controllen = space as _;
                 let c = libc::CMSG_FIRSTHDR(&h);
+                assert!(!c.is_null());
                 (*c).cmsg_level = SOL_UDP;
                 (*c).cmsg_type = UDP_SEGMENT;
                 (*c).cmsg_len = libc::CMSG_LEN(2) as _;
-                std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16, DGRAM_MAX as u16);
+                ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16, DGRAM_MAX as u16);
             }
         }
-        msgs.push(libc::mmsghdr {
-            msg_hdr: h,
-            msg_len: 0,
-        });
+        msgs[i].write(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
     }
     let (mut done, mut bytes) = (0usize, 0usize);
-    while done < msgs.len() {
+    while done < q.len() {
+        // SAFETY: every descriptor in this slice is initialized and points
+        // to live address, iovec, optional ancillary data and packet storage.
+        // sendmmsg is synchronous; it cannot retain these pointers.
         let r = unsafe {
-            libc::sendmmsg(
-                sock.as_raw_fd(),
-                msgs[done..].as_mut_ptr(),
-                (msgs.len() - done) as u32,
-                0,
-            )
+            libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr().add(done).cast(),
+                (q.len() - done) as u32, 0)
         };
         if r <= 0 {
-            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            if r < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
         for m in &msgs[done..done + r as usize] {
-            bytes += m.msg_len as usize;
+            bytes += unsafe { m.assume_init_ref() }.msg_len as usize;
         }
         done += r as usize;
     }
-    (segs[done..].iter().sum(), bytes)
+    (q[done..].iter().map(|o| o.segs).sum(), bytes)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod send_batch_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn loopback_batch(tx: UdpSocket, rx: UdpSocket) {
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr = rx.local_addr().unwrap();
+        let q: Vec<_> = (0..BATCH + 3).map(|i| Out {
+            sock: 0, addr, buf: vec![i as u8; 8 + i], segs: 1,
+        }).collect();
+        assert_eq!(send_batch(&tx, &[]), (0, 0));
+        let expected_bytes = q.iter().map(|o| o.buf.len()).sum();
+        assert_eq!(send_batch(&tx, &q), (0, expected_bytes));
+        let mut buf = [0; 128];
+        for o in &q {
+            let (n, source) = rx.recv_from(&mut buf).unwrap();
+            assert_eq!(source, tx.local_addr().unwrap());
+            assert_eq!(&buf[..n], o.buf.as_slice());
+        }
+    }
+
+    #[test]
+    fn stack_batch_ipv4_and_chunk_boundary() {
+        loopback_batch(UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap());
+    }
+
+    #[test]
+    fn stack_batch_ipv6_when_available() {
+        // IPv6 can be disabled in a developer's Linux network namespace.
+        if let (Ok(tx), Ok(rx)) = (UdpSocket::bind("[::1]:0"), UdpSocket::bind("[::1]:0")) {
+            loopback_batch(tx, rx);
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
