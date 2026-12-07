@@ -79,8 +79,8 @@ impl World {
     pub fn new(seed: u64, map: TerrainMap) -> Self {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
-        let (aoi, sort) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort}");
+        let (aoi, sort, lookup) = grid.configuration();
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup}");
         Self {
             tick: 0,
             rng: SplitMix64(

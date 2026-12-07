@@ -3,6 +3,7 @@
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, or avx512
 //!   TIDE_GRID_SORT comparison (default) or radix (experimental)
+//!   TIDE_GRID_LOOKUP direct (default) or binary
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
 //!   HOTSPOT_SEED  u64 seed for the core hotspot path (required by the rules; default 1; FRENZY_SEED also accepted)
 //!   --bind ADDR   default 0.0.0.0

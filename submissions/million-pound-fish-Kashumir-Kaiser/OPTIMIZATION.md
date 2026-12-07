@@ -99,3 +99,27 @@ server logs, so keep the stage timing line compact.
 ## Lean and generated C prototype
 
 See verified/README.md and tools/verify-core.sh. The Lean specification models integer constants, Boolean visibility, phase scheduling and frame capacity; its emitter includes scalar, AVX2 and AVX-512 C kernels with explicit intrinsics. The checked-in C header is the expected emitter output. The development-only verification script checks proof elaboration, generated output, JSON constants and C parity. The production build remains Rust-only; no runtime Lean dependency or native C FFI claim. Proofs and generated parity must be run before describing this as verified.
+
+## Phase 3: phase-local bitsets and cell prefix ranges
+
+- Four permanent-ID membership sets are indexed by ID/4 within their own
+  stable phase, plus a reused next-due set. Dense storage is at most 10 KiB
+  of logical bitset words per viewer, plus bounded active-word lists and
+  sparse sets for IDs >= 65536. Only occupied words are cleared or compared;
+  departures are enumerated from old AND-NOT next. This removes clearing
+  and restoring every due-phase ID and eliminates per-phase ID lists.
+  Non-due near updates remain additive; due scans replace only that phase.
+- TIDE_GRID_LOOKUP=direct (default) builds prefix offsets only between the
+  first and last occupied column of each nonempty phase/row. Row bounds
+  now require two direct reads instead of two binary searches. Empty rows
+  allocate no offsets. TIDE_GRID_LOOKUP=binary retains the prior path.
+  This uses bounded additional rebuild work/memory; benchmark both.
+- The submission build now runs its own release workspace regressions
+  by default, because upstream CI builds the entry but previously did
+  not execute its unit tests. TIDE_BUILD_TESTS=0 skips this for repeated
+  local iteration. Ignored microbenchmarks are not part of the build.
+- The preceding efad80d submission passed clean Ubuntu compilation and
+  the 200-bot conformance check (run 47867297161). Phase 3 needs its own
+  conformance and capacity results.
+- Upstream 6df619e only fixes benchmark label dispatch and documents the
+  immutable OIDC subject; rules, referee, hardware and scoring unchanged.
