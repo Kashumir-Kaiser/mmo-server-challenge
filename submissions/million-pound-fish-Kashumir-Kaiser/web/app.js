@@ -1,3 +1,4 @@
+import { createWorldArt } from "./art.js";
 import { sequence, needle, quality } from "./check.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -390,278 +391,35 @@ setInterval(() => {
   if (!nearby.length)
     $("neighbors").textContent = "No other anglers within 40 units.";
 }, 250);
-const rect = (x, y, w, h, color) => {
-  ctx.fillStyle = color;
-  ctx.fillRect(Math.round(x), Math.round(y), w, h);
-};
-const pixelArt = (art, palette, x, y) => {
-  for (let row = 0; row < art.length; row++) {
-    for (let col = 0; col < art[row].length; col++) {
-      const c = palette[art[row][col]];
-      if (c) rect(x + col, y + row, 1, 1, c);
-    }
-  }
-};
-const angler = [
-  "....2222....",
-  "...222222...",
-  "..22222222..",
-  "....1113....",
-  "....1111....",
-  "...55554....",
-  "..5555551...",
-  "..1555551...",
-  "...33333....",
-  "...33.33....",
-  "...44.44....",
-];
-const pine = [
-  ".....a.....",
-  "....aba....",
-  "...abbba...",
-  "....aba....",
-  "..abbcbba..",
-  "...abbba...",
-  ".abbcbbbba.",
-  "..abbbbba..",
-  "aaaaabbbbaa",
-  ".....d.....",
-  ".....d.....",
-];
-const boat = [
-  "2222222222222222",
-  ".23333333333332.",
-  "..211121112112..",
-  "...2222222222...",
-];
-function drawAngler(px, py, flags, self, name) {
-  const vessel = flags & 3,
-    role = flags >> 2;
-  if (vessel)
-    pixelArt(
-      boat,
-      { 1: "#b47a4b", 2: "#523e39", 3: "#e1b575" },
-      px - 8,
-      py - 1,
-    );
-  pixelArt(
-    angler,
-    {
-      1: "#edb58a",
-      2: self ? "#ffcb70" : "#ce8564",
-      3: "#405052",
-      4: "#283c40",
-      5: role === 3 ? "#be5e51" : self ? "#d58548" : "#82b6a6",
-    },
-    px - 6,
-    py - 11,
-  );
-  if (role) {
-    ctx.strokeStyle = role === 3 ? "#ee8b75" : "#dbd7ac";
-    ctx.beginPath();
-    ctx.moveTo(px + 4, py - 4);
-    ctx.lineTo(px + 9, py - 17);
-    ctx.lineTo(px + 21, py + 7);
-    ctx.stroke();
-    rect(px + 19, py + 7, 4, 2, "#ee9862");
-  }
-  if (name) {
-    ctx.font = "8px monospace";
-    ctx.textAlign = "center";
-    ctx.fillStyle = "#102d31";
-    ctx.fillText(name, px + 1, py - 15);
-    ctx.fillStyle = "#fbebc7";
-    ctx.fillText(name, px, py - 16);
-  }
-}
-const catchSprite = [
-  "...................dd......",
-  ".....dd............ddd.....",
-  "..d..dd.......dddddccdd....",
-  "..dd.dd.....ddcccccbbccd...",
-  "...ddd....ddcccbbaabbbccd..",
-  "....ddddddcccbbbaaabbbbecd.",
-  "....dccccccccbbbbbbbbbbccd.",
-  "...dd..dddcccccbbbbbbbbccd.",
-  "..dd......ddccccccbbbccdd..",
-  "..d.........dddccccccdd....",
-  "...............ddccddd.....",
-  ".................ddd.......",
-];
-const workshop = [
-  ".......ss.........",
-  ".......ss.........",
-  "....rrrrrrrrrr....",
-  "...raaaaaaaaaar...",
-  "..raaaaraaaaaaar..",
-  ".rrrrrrrrrrrrrrrr.",
-  "...wwllwwwwllww...",
-  "...wwllwddwllww...",
-  "...wwwwwddwwwww...",
-  "...wwwwwddwwwww...",
-  "..ffffffffffffff..",
-];
-function drawCatch(now, anchorX, anchorY) {
-  const boss = fight.weight === 1000000;
-  const magnify = boss ? 4 : 1.5;
-  const px = anchorX + 54 + Math.round(Math.sin(now * 0.002) * 10);
-  const py = anchorY + 13 + Math.round(Math.cos(now * 0.003) * 8);
-  ctx.save();
-  ctx.translate(px, py);
-  ctx.scale(magnify, magnify);
-  pixelArt(
-    catchSprite,
-    boss
-      ? { a: "#95aa9a", b: "#698f8d", c: "#46747d", d: "#305865", e: "#e3b05d" }
-      : {
-          a: "#d9c27c",
-          b: "#8fae8f",
-          c: "#6a9490",
-          d: "#35656e",
-          e: "#1f3c43",
-        },
-    -14,
-    -7,
-  );
-  ctx.restore();
-  ctx.strokeStyle = "#d5d5ab";
-  ctx.beginPath();
-  ctx.moveTo(anchorX + 9, anchorY - 17);
-  ctx.lineTo(px + 10 * magnify, py);
-  ctx.stroke();
-  rect(px + 10 * magnify - 1, py - 2, 3, 4, "#e6a879");
-}
+const art = createWorldArt(ctx, mask);
+let visualX = x, visualY = y, visualDx = 0, visualDy = 0, visualAt = -Infinity;
 function scene(now) {
-  const W = 384,
-    H = 256,
-    scale = 1.28,
-    T = 32,
-    ox = W / 2 - x * scale,
-    oy = H / 2 - y * scale;
-  ctx.clearRect(0, 0, W, H);
-  ctx.imageSmoothingEnabled = false;
-  const coast = "#e5c386",
-    water = "#387c81",
-    deep = "#2c626d";
-  const tx = Math.floor(-ox / T),
-    ty = Math.floor(-oy / T);
-  for (let cy = ty - 1; cy <= ty + 9; cy++)
-    for (let cx = tx - 1; cx <= tx + 13; cx++) {
-      const sx = Math.round(cx * T + ox),
-        sy = Math.round(cy * T + oy),
-        m = mask(cx, cy),
-        hash = Math.abs(Math.imul(cx + 1, 1973) ^ Math.imul(cy + 7, 9277));
-      if (!m || cx < 0 || cy < 0 || cx > 399 || cy > 399) {
-        rect(sx, sy, T, T, "#203c46");
-        continue;
-      }
-      if (m === 1) {
-        rect(sx, sy, T, T, "#9aaa70");
-        for (let j = 0; j < 3; j++)
-          rect(
-            sx + ((hash >> (j * 3)) & 23),
-            sy + ((hash >> (j * 4)) & 27),
-            3,
-            1,
-            "#adbd7d",
-          );
-        for (const [dx, dy] of [
-          [-1, 0],
-          [1, 0],
-          [0, 1],
-          [0, -1],
-        ])
-          if (mask(cx + dx, cy + dy) !== 1) {
-            rect(
-              sx + (dx === 1 ? 27 : 0),
-              sy + (dy === 1 ? 27 : 0),
-              dx ? 5 : 32,
-              dy ? 5 : 32,
-              coast,
-            );
-          }
-        if (hash % 4 === 1)
-          pixelArt(
-            pine,
-            { a: "#3c6250", b: "#52795e", c: "#80a070", d: "#806a4a" },
-            sx + 9,
-            sy + 7,
-          );
-        if (cx % 50 === 26 && cy % 50 === 23) {
-          ctx.save();
-          ctx.translate(sx, sy - 1);
-          ctx.scale(2, 2);
-          pixelArt(
-            workshop,
-            {
-              s: "#605d50",
-              r: "#764d41",
-              a: "#bc7556",
-              w: "#dab78a",
-              l: "#85aaa0",
-              d: "#675d4a",
-              f: "#8c7758",
-            },
-            0,
-            0,
-          );
-          ctx.restore();
-        }
-      } else {
-        rect(sx, sy, T, T, m === 6 ? deep : water);
-        for (let j = 0; j < 3; j++) {
-          const px = sx + ((hash >> (3 * j)) & 23),
-            py = sy + ((hash >> (4 * j + 1)) & 23);
-          const off = Math.round(Math.sin(now * 0.001 + j + hash) * 2);
-          rect(px + off, py, 5, 1, j === 1 ? "#55928d" : "#47898a");
-          rect(px + off + 5, py - 1, 2, 1, "#64a19a");
-        }
-        if (m !== 3 && hash % 19 === 0) {
-          const drift = Math.round(Math.sin(now * 0.0008 + hash) * 4);
-          rect(sx + 8 + drift, sy + 13, 7, 2, "#316f77");
-          rect(sx + 5 + drift, sy + 12, 3, 4, "#316f77");
-          rect(sx + 18 + drift, sy + 19, 5, 2, "#35717b");
-          rect(sx + 16 + drift, sy + 18, 2, 3, "#35717b");
-        }
-        if (m === 3) {
-          rect(sx, sy + 4, T, 25, "#344f4e");
-          rect(sx, sy + 3, T, 22, "#9d7355");
-          for (let j = 0; j < 4; j++) {
-            rect(sx + 8 * j, sy + 3, 7, 21, j % 2 ? "#c39165" : "#d5a477");
-            rect(sx + 8 * j + 1, sy + 5, 1, 1, "#694f40");
-            rect(sx + 8 * j + 2, sy + 17, 3, 1, "#b48260");
-          }
-          if ((cx % 50) % 3 === 0) {
-            rect(sx + 1, sy, 4, 6, "#725945");
-            rect(sx + 1, sy + 22, 4, 7, "#725945");
-          }
-          if (cx % 50 === 31) {
-            rect(sx + 9, sy - 6, 3, 16, "#695842");
-            rect(sx + 3, sy - 9, 15, 8, "#f0ca86");
-            rect(sx + 7, sy - 6, 6, 2, "#506f66");
-          }
-        }
-      }
-    }
-  for (const [id, p] of peers) {
+  const W = 384, H = 256, scale = 1.28,
+    ox = Math.round(W / 2 - x * scale),
+    oy = Math.round(H / 2 - y * scale);
+  art.world(now, x, y, layer);
+  // Authoritative positions and existing interpolation; motion is visual only.
+  for (const [, p] of peers) {
     if (p.x == null) continue;
-    const t = Math.min(1, (now - p.at) / 100);
-    drawAngler(
+    const t = Math.min(1, (now - p.at) / 100),
+      moving = now - p.at < 220;
+    art.actor(
       ox + (p.oldX + (p.x - p.oldX) * t) * scale,
       oy + (p.oldY + (p.y - p.oldY) * t) * scale,
-      p.flags,
-      false,
-      p.flags >> 2 ? p.name : "",
+      p.flags, false, p.flags >> 2 ? p.name : "", now,
+      moving ? p.x - p.oldX : 0, moving ? p.y - p.oldY : 0,
     );
   }
-  drawAngler(
-    W / 2,
-    H / 2,
+  if (x !== visualX || y !== visualY) {
+    visualDx = x - visualX; visualDy = y - visualY;
+    visualX = x; visualY = y; visualAt = now;
+  }
+  art.actor(W / 2, H / 2,
     layer | ((fight?.members.find((r) => r[0] === me)?.[1] || 0) << 2),
-    true,
-    me ? "You" : "",
-  );
-  if (fight) drawCatch(now, W / 2, H / 2);
+    true, me ? "You" : "", now,
+    now - visualAt < 220 ? visualDx : 0,
+    now - visualAt < 220 ? visualDy : 0);
+  if (fight) art.catchFish(now, W / 2, H / 2, fight.weight);
   const bearing = (tx, ty) => {
     const directions = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
     return directions[

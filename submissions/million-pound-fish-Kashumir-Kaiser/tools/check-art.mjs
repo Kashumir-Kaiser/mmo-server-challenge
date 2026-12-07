@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import {createWorldArt} from '../web/art.js';
+let canvases=0, draws=0;
+const noop=()=>{};
+const fake=()=>({save:noop,restore:noop,translate:noop,beginPath:noop,rect:noop,clip:noop,fillRect:noop,moveTo:noop,lineTo:noop,stroke:noop,fillText:noop,drawImage(...a){assert(a.slice(1).every(Number.isFinite));draws++;}});
+globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;return {getContext:fake}}};
+const mask=(x,y)=>{assert(x>=0&&x<400&&y>=0&&y<400);const dx=x%50-24,dy=y%50-24;if(dy===0&&dx>=3&&dx<=8)return 3;if(Math.abs(dx)+Math.abs(dy)<=6)return 1;return (x-200)**2+(y-200)**2<=32**2?6:2;};
+const a=createWorldArt(fake(),mask);
+for(let n=0;n<150;n++)a.world(n*17,(n*183)%10000,(n*317)%10000,n%3);
+for(let layer=0;layer<3;layer++)for(let role=0;role<4;role++)for(let dir=0;dir<4;dir++)a.actor(192,128,layer|(role<<2),false,'',1234,[0,-1,1,0][dir],[1,0,0,-1][dir]);
+a.catchFish(100,192,128,1000000);a.catchFish(100,192,128,350);
+assert(canvases<=17, 'Canvas allocation cap exceeded');
+console.log('Renderer smoke passed; '+canvases+' allocated canvases including atlas; '+draws+' finite draw calls.');
