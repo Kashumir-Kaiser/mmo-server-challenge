@@ -14,11 +14,14 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
   rounded diamond contour with 13 colour bands is rasterized once in a
   shared 480 x 480 texture and reused by every island. Slight organic
   variation and sparse grains/shell chips are baked into that texture.
-  The visual coastline rounds over the underlying square cell boundaries;
-  movement masks are unchanged, so the thin waterline is not a collision guide.
+  The walkable edge is decoded from the terrain: no dry sand outside land
+  cells and no water on walkable land. A narrow damp-sand seam marks the
+  true boundary, while dry sand, rounded grass and underwater shelves retain
+  smooth contours. Pier planking fills its dual-layer cells. The server's
+  25 x 25 collision cells and movement remain unchanged.
 - Six-frame coastal foam advances, breaks and retreats; six-frame open-sea
-  crests are staggered. Forty-eight shoreline foam anchors are sampled from
-  the same continuous contour; their inward normals select eight directions.
+  crests are staggered. Up to 48 foam anchors are placed offshore of real
+  land; smooth-contour normals select eight directions. The pier is clear.
   Deep-lake bubbles remain separate. Candidates are cached per chunk and
   culled to the viewport before drawing.
 - Four-direction, eight-frame distance-driven walking cycles with persistent facing,
@@ -55,7 +58,9 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
 - One 480 x 480 shared shoreline texture (900 KiB raw RGBA). Replaces the
   per-cell distance, trigonometry and scanline calculations on chunk cache
   misses with at most one additional texture blit per coast cell. The
-  one-time contour assumes the repeated island layout in tools/map.py.
+  one-time contour uses the loaded terrain and repeated island layout in
+  tools/map.py. A startup-only integer chamfer field constrains beach colors
+  to the correct movement layer.
 - 8 x 8 tile chunks (256 x 256 pixels). A 16-entry LRU with recycled canvases
   limits raw chunk RGBA to 4 MiB, excluding browser backing/driver overhead.
 - At most six visible static chunk blits per frame. Animated water uses one
@@ -74,7 +79,8 @@ This headless mock checks all actor layers/roles/directions, ordinary/boss fish,
 150 terrain transitions, all 64 villages over 11 seconds, all nine walk poses,
 weight-scaled fishing phases, landing, NPC proximity and screen hit-testing,
 all six casting poses, seated idle/rowing in four directions, cached wave
-mask-read regression, single shoreline bake/reuse, bounds and the canvas
+mask-read regression, single shoreline bake/reuse, coastline collision parity,
+bounds and the canvas
 allocation ceiling.
 It does not measure browser FPS or replace live visual/multiplayer testing.
 Use the existing README bridge instructions to play in a browser.

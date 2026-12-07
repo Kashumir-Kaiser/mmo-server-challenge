@@ -52,7 +52,8 @@ export function createWorldArt(ctx, mask) {
   // The supplied terrain is a repeated 50x50 sector with a radius-six
   // Manhattan island (see tools/map.py). Use a single original, rounded
   // contour stamp for all 64 islands; no distance transforms on cache misses.
-  // This is art only: the authoritative square collision cells are untouched.
+  // Sand is constrained to the actual walkable cells; water stays in water
+  // cells. Rounded inland bands and shallow shelves are visual only.
   const nearX=[-1,1,0,0,-1,1,-1,1],nearY=[0,0,-1,1,-1,-1,1,1];
   const SHORE_TILES=15, SHORE_SIZE=SHORE_TILES*TILE, SHORE_CENTER=SHORE_SIZE/2;
   const shore=canvas(SHORE_SIZE,SHORE_SIZE),sg=shore.getContext('2d');
@@ -67,53 +68,101 @@ export function createWorldArt(ctx, mask) {
     ayDist[i]=softAbs(q)-1.3*Math.sin(q*.063+2)-.8*Math.sin(q*.143);
   }
   const field=(u,v)=>(213-axDist[Math.max(0,Math.min(SHORE_SIZE-1,u|0))]-ayDist[Math.max(0,Math.min(SHORE_SIZE-1,v|0))])*.70710678;
-  // Every band is an isocontour of the same signed-distance-like field;
-  // there is no tile edge at which a palette or direction can change.
-  const bands=[
-    [-23,'#458b88'],[-18,'#53988f'],[-13,'#68a49a'],[-8,'#7eb0a1'],
-    [-4,'#99bfa9'],[0,'#b8bf9f'],[3,'#c8b590'],[6,'#d9bc91'],
-    [10,'#e5ca98'],[14,'#eed6a3'],[18,'#d9c58d'],[21,'#b9b77a'],[24,'#a4ad70']
-  ];
-  const coastTiles=Array.from({length:SHORE_TILES*SHORE_TILES},()=>({band:false,waves:[]}));
-  // Rasterize the stamp at native 1px resolution once, using scanline runs.
+  // The loaded terrain is authoritative. Sample one repeating island.
+  // Piers are rendered as full-cell planks, independently of the beach.
+  const coastTiles=Array.from({length:SHORE_TILES*SHORE_TILES},(_,i)=>{
+    const m=mask(17+i%SHORE_TILES,17+Math.floor(i/SHORE_TILES));
+    return {land:m===1,pier:m===3,band:false,waves:[]};
+  });
+  const N=SHORE_SIZE*SHORE_SIZE, occupancy=new Uint8Array(N), distance=new Uint16Array(N);
+  for(let v=0;v<SHORE_SIZE;v++)for(let u=0;u<SHORE_SIZE;u++)
+    occupancy[v*SHORE_SIZE+u]=Number(coastTiles[(v>>5)*SHORE_TILES+(u>>5)].land);
+  // Two-pass integer chamfer distance to the real shore. Startup only.
+  for(let v=0;v<SHORE_SIZE;v++)for(let u=0;u<SHORE_SIZE;u++){
+    const k=v*SHORE_SIZE+u,a=occupancy[k];
+    distance[k]=(u>0&&occupancy[k-1]!==a)||(u+1<SHORE_SIZE&&occupancy[k+1]!==a)||
+      (v>0&&occupancy[k-SHORE_SIZE]!==a)||(v+1<SHORE_SIZE&&occupancy[k+SHORE_SIZE]!==a)?0:3000;
+  }
+  for(let v=0;v<SHORE_SIZE;v++)for(let u=0;u<SHORE_SIZE;u++){
+    const k=v*SHORE_SIZE+u,a=occupancy[k];let d=distance[k];
+    if(u&&occupancy[k-1]===a)d=Math.min(d,distance[k-1]+3);
+    if(v&&occupancy[k-SHORE_SIZE]===a)d=Math.min(d,distance[k-SHORE_SIZE]+3);
+    if(v&&u&&occupancy[k-SHORE_SIZE-1]===a)d=Math.min(d,distance[k-SHORE_SIZE-1]+4);
+    if(v&&u+1<SHORE_SIZE&&occupancy[k-SHORE_SIZE+1]===a)d=Math.min(d,distance[k-SHORE_SIZE+1]+4);
+    distance[k]=d;
+  }
+  for(let v=SHORE_SIZE-1;v>=0;v--)for(let u=SHORE_SIZE-1;u>=0;u--){
+    const k=v*SHORE_SIZE+u,a=occupancy[k];let d=distance[k];
+    if(u+1<SHORE_SIZE&&occupancy[k+1]===a)d=Math.min(d,distance[k+1]+3);
+    if(v+1<SHORE_SIZE&&occupancy[k+SHORE_SIZE]===a)d=Math.min(d,distance[k+SHORE_SIZE]+3);
+    if(v+1<SHORE_SIZE&&u&&occupancy[k+SHORE_SIZE-1]===a)d=Math.min(d,distance[k+SHORE_SIZE-1]+4);
+    if(v+1<SHORE_SIZE&&u+1<SHORE_SIZE&&occupancy[k+SHORE_SIZE+1]===a)d=Math.min(d,distance[k+SHORE_SIZE+1]+4);
+    distance[k]=d;
+  }
+  const groundColors=['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#d9c58d','#b9b77a','#a4ad70'];
+  const waterColors=['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a'];
+  const palette=groundColors.concat(waterColors);
+  // Exact one-pixel damp sand/water seam; smooth rounded bands remain
+  // on their respective sides of the authoritative boundary.
+  function shoreColor(u,v){
+    const k=v*SHORE_SIZE+u,actual=distance[k]/3,d=field(u,v);
+    if(coastTiles[(v>>5)*SHORE_TILES+(u>>5)].pier)return -1;
+    if(occupancy[k]){
+      if(actual<1)return 0;
+      if(actual<3)return 1;
+      if(actual<6)return 2;
+      const inland=Math.min(actual+2,Math.max(actual*.45,d+3));
+      if(inland<10)return 3;
+      if(inland<17)return 4;
+      if(inland<21)return 5;
+      if(inland<25)return 6;
+      if(inland<28)return 7;
+      return -1;
+    }
+    if(actual<1)return 8;
+    if(actual<3)return 9;
+    if(actual>=24)return -1;
+    const depth=Math.max(actual*.75,Math.min(actual+3,Math.max(0,-d)*.65+actual*.35));
+    return depth<6?10:depth<10?11:depth<15?12:depth<20?13:14;
+  }
   for(let v=0;v<SHORE_SIZE;v++){
     let old=-1,run=0;
     for(let u=0;u<=SHORE_SIZE;u++){
       let band=-1;
       if(u<SHORE_SIZE){
-        const d=field(u,v);
-        if(d>=bands[0][0]&&d<27){
-          band=0;while(band+1<bands.length&&d>=bands[band+1][0])band++;
-          coastTiles[(v>>5)*SHORE_TILES+(u>>5)].band=true;
-        }
+        band=shoreColor(u,v);
+        if(band>=0)coastTiles[(v>>5)*SHORE_TILES+(u>>5)].band=true;
       }
       if(band!==old){
-        if(old>=0){sg.fillStyle=bands[old][1];sg.fillRect(run,v,u-run,1);}
+        if(old>=0){sg.fillStyle=palette[old];sg.fillRect(run,v,u-run,1);}
         old=band;run=u;
       }
     }
   }
-  // Local pixel grain is deterministic; no repeated tile-aligned outlines.
+  // Decals cannot cross the true shoreline.
   for(let i=0;i<2300;i++){
-    const h=hash(i,831),u=h%SHORE_SIZE,v=(h>>>9)%SHORE_SIZE,d=field(u,v);
-    if(d<-19||d>24)continue;
-    const shell=d>7&&d<17&&i%23===0;
-    sg.fillStyle=d<0?(i%3===0?'#a4cbb2':'#6ba89b'):(shell?'#fff0c4':i%3===0?'#bba77f':'#e9d7a6');
-    sg.fillRect(u,v,shell?3:1,1);
-    if(shell){sg.fillRect(u+1,v-1,1,1);sg.fillStyle='#b69d7e';sg.fillRect(u+1,v+1,1,1);}
+    const h=hash(i,831),u=h%SHORE_SIZE,v=(h>>>9)%SHORE_SIZE,k=v*SHORE_SIZE+u,actual=distance[k]/3;
+    const band=shoreColor(u,v);
+    if(band<0||actual<3)continue;
+    const dry=occupancy[k]!==0,shell=dry&&actual>7&&band>=3&&band<=5&&i%23===0;
+    // A shell must also stay within its own solid tile (no pier overlap).
+    const fullShell=shell&&(u%32)<30&&(v%32)>0&&(v%32)<31;
+    sg.fillStyle=dry?(fullShell?'#fff0c4':i%3===0?'#bba77f':'#e9d7a6'):(i%3===0?'#a4cbb2':'#6ba89b');
+    sg.fillRect(u,v,fullShell?3:1,1);
+    if(fullShell){sg.fillRect(u+1,v-1,1,1);sg.fillStyle='#b69d7e';sg.fillRect(u+1,v+1,1,1);}
   }
-  // Sample the same field's shallow-water contour. Quantize inward normals
-  // to the existing eight foam directions. Cache each candidate in its tile.
-  // Roughly even arc spacing, with deterministic phase offsets.
+  // Foam sits offshore of real land; normals follow the smooth contour.
   for(let i=0;i<48;i++){
     const a=(i+.5)*Math.PI*2/48,dx=Math.cos(a),dy=Math.sin(a);
-    let lo=0,hi=235;
-    for(let j=0;j<10;j++){
-      const mid=(lo+hi)/2;
-      if(field(SHORE_CENTER+dx*mid,SHORE_CENTER+dy*mid)>-7)lo=mid;else hi=mid;
+    let u=-1,v=-1;
+    for(let r=100;r<235;r++){
+      const x=Math.round(SHORE_CENTER+dx*r),y=Math.round(SHORE_CENTER+dy*r);
+      if(x<1||y<1||x>=SHORE_SIZE-1||y>=SHORE_SIZE-1)break;
+      const k=y*SHORE_SIZE+x,tile=coastTiles[(y>>5)*SHORE_TILES+(x>>5)];
+      if(!tile.pier&&!occupancy[k]&&distance[k]>=36){u=x;v=y;break;}
     }
-    const u=Math.round(SHORE_CENTER+dx*(lo+hi)/2),v=Math.round(SHORE_CENTER+dy*(lo+hi)/2);
-    if(u<0||v<0||u>=SHORE_SIZE||v>=SHORE_SIZE)continue;
+    if(u<0||v<0)continue;
+    if(u>SHORE_CENTER+70&&Math.abs(v-SHORE_CENTER)<32)continue;
     const gx=field(u+2,v)-field(u-2,v),gy=field(u,v+2)-field(u,v-2);
     let dir=0,score=-Infinity;
     for(let j=0;j<8;j++){
@@ -127,11 +176,12 @@ export function createWorldArt(ctx, mask) {
     const i=x%50-17,j=y%50-17;
     return i>=0&&i<SHORE_TILES&&j>=0&&j<SHORE_TILES?coastTiles[j*SHORE_TILES+i]:null;
   }
-  function paintCoast(g,x,y,sx,sy,tile){
-    if(tile?.band)g.drawImage(shore,(x%50-17)*TILE,(y%50-17)*TILE,TILE,TILE,sx,sy,TILE,TILE);
+  function paintCoast(g,x,y,sx,sy,tile,m){
+    if(tile?.band&&tile.land===(m===1)&&!tile.pier&&m!==3)g.drawImage(shore,(x%50-17)*TILE,(y%50-17)*TILE,TILE,TILE,sx,sy,TILE,TILE);
   }
   const dock=Array.from({length:3},(_,v)=>sprite(32,32,r=>{
-    r(0,0,32,32,sea[0][0]);r(0,2,32,28,'#315e61');r(0,1,32,27,'#73513b');
+    // Planks cover the full dual-layer cell, including the edge rails.
+    r(0,0,32,32,'#73513b');r(0,0,32,1,'#d0a97a');r(0,30,32,2,'#8b6348');r(0,31,32,1,'#c99f72');
     for(let i=0;i<8;i++){
       const x=i*4;r(x,2,3,24,['#bc9368','#d2aa77','#b78a5e'][(i+v)%3]);
       r(x,2,3,1,'#e1bd8b');r(x+1,5+(i*7)%15,2,1,'#986f4d');r(x+1,23,1,1,'#694c3d');
@@ -431,7 +481,7 @@ export function createWorldArt(ctx, mask) {
   // No terrain-mask queries or contour calculation in the frame loop.
   function waveCandidate(c,x,y,sx,sy,m,h,tile){
     if(submerged&&m===6){if(h%4===0)c.waves.push([sx+h%22,sy+4+((h>>>8)%22),2,0,h>>>12]);return;}
-    if(tile?.waves.length){
+    if(tile?.waves.length&&!tile.land&&!(m&1)){
       for(const [wx,wy,dir,phase] of tile.waves)c.waves.push([sx+wx,sy+wy,1,dir,(phase+(hash(Math.floor(x/50),Math.floor(y/50))%6))%6]);
     }else if(m!==1&&!tile?.band&&h%3===0)c.waves.push([sx+h%11,sy+4+((h>>>8)%20),0,0,h>>>12]);
   }
@@ -447,7 +497,7 @@ export function createWorldArt(ctx, mask) {
       if(m===1){
         const tile=coastTile(x,y);
         blit(g,land[h%3],sx,sy);
-        paintCoast(g,x,y,sx,sy,tile);
+        paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
         const dx=x%50-24,dy=y%50-24;
         // Keep island centers and the east approach to the pier visibly open.
@@ -464,7 +514,7 @@ export function createWorldArt(ctx, mask) {
       else {
         blit(g,water[submerged&&m===6?2:m===6?1:0][h%4],sx,sy);
         const tile=submerged&&m===6?null:coastTile(x,y);
-        paintCoast(g,x,y,sx,sy,tile);
+        paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
       }
     }
