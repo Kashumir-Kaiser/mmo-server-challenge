@@ -100,17 +100,91 @@ export function createWorldArt(ctx, mask) {
   const sign=sprite(15,13,r=>{r(6,3,3,10,'#584a38');r(7,3,1,10,'#cfa77a');r(0,0,15,7,'#6b533b');r(1,1,13,5,'#e7c58b');r(4,3,7,1,'#4e766f');r(8,2,3,3,'#4e766f');});
   // Sprite actor palettes encode the existing self/role colors, not new roles.
   const clothes=[['#4e786d','#83b5a0','#b5d2aa'],['#a36838','#df9751','#f6cb77'],['#67505d','#bc8279','#eaa99a'],['#32696d','#69a4a8','#a3d1c3']];
-  const people=clothes.map(([shade,body,hat],palette)=>Array.from({length:4},(_,dir)=>Array.from({length:3},(_,step)=>sprite(16,19,(r,p)=>{
-    const bob=step===1?1:0;
-    r(3,17,10,1,'#4c6c60');r(5,18,6,1,'#4c6c60');
-    r(5,13+bob,6,3,'#344950');r(4,15+(step===1?1:0),3,3,'#293c40');r(9,15+(step===2?1:0),3,3,'#293c40');
-    r(4,8+bob,8,6,shade);r(5,8+bob,6,4,body);r(5,12+bob,6,1,'#d4b782');
-    r(3,9+bob,2,4,body);r(11,9+bob,2,4,shade);r(3,12+bob,2,1,'#e9b48c');r(11,12+bob,2,1,'#e9b48c');
-    r(5,4+bob,6,4,dir===3?'#715340':'#e5af87');
-    if(dir!==3){r(dir===1?6:dir===2?10:7,6+bob,1,1,'#3c4545');if(dir===0)r(9,6+bob,1,1,'#3c4545');}
-    p([[3,4+bob],[5,1+bob],[11,1+bob],[13,4+bob],[13,5+bob],[3,5+bob]],shade);
-    r(5,1+bob,6,3,hat);r(4,4+bob,8,1,body);r(dir===1?2:4,5+bob,dir===0||dir===3?8:10,1,shade);
-    if(palette===1)r(6,2+bob,3,1,'#fff0b2');
+  // Nine poses: idle + eight contacts/passing poses, in four directions.
+  // The phase follows distance traveled rather than a free-running clock.
+  const people=clothes.map(([shade,body,hat],palette)=>Array.from({length:4},(_,dir)=>Array.from({length:9},(_,frame)=>sprite(20,23,(r,p)=>{
+    const phase=(frame+7)%8, swing=frame===0?0:[3,2,0,-2,-3,-2,0,2][phase];
+    const bob=frame!==0&&(phase===2||phase===6)?-1:0;
+    const side=dir===1||dir===2, facing=dir===1?-1:1, back=dir===3;
+    const cx=10+(side?facing:0), head=4+bob, hip=15+bob;
+    const skin='#e7b18a',pants='#3e5358',boots='#253941';
+    r(4,21,12,1,'#66806a');r(6,22,8,1,'#66806a');
+    if(side){
+      // Far leg is drawn before the torso; near leg passes in front.
+      const far=cx-Math.round(swing*facing*.85),near=cx+Math.round(swing*facing*.85);
+      p([[cx-2,hip],[cx+1,hip],[far+1,19],[far-2,19]],'#34494e');r(far-2,19,4,2,boots);
+      p([[cx-1,hip],[cx+2,hip],[near+2,19],[near-1,19]],pants);r(near-1,19,4,2,boots);
+      const hand=cx-2+Math.round(-swing*facing*.6);
+      p([[cx-4,10+bob],[cx-1,10+bob],[hand+1,15+bob],[hand-2,15+bob]],shade);r(hand-1,15+bob,2,2,skin);
+      r(cx-4,8+bob,8,8,shade);r(cx-3,9+bob,6,5,body);r(cx-3,14+bob,6,1,'#c6a879');
+      const hand2=cx+Math.round(swing*facing*.8);
+      p([[cx+1,9+bob],[cx+4,10+bob],[hand2+2,14+bob],[hand2-1,15+bob]],body);r(hand2,14+bob,2,2,skin);
+      r(cx-3,head,6,5,skin);r(cx+facing*3,head+2,1,2,skin);r(cx+facing*2,head+2,1,1,'#34494e');
+      r(cx-facing*3,head,1,4,'#705240');
+    }else{
+      const legA=frame?Math.round(swing*.65):0,legB=-legA;
+      const liftA=legA<0?1:0,liftB=legB<0?1:0;
+      r(6,hip,3,4-liftA,pants);r(11,hip,3,4-liftB,pants);
+      r(5,19-liftA,4,2,boots);r(11,19-liftB,4,2,boots);
+      r(5,8+bob,10,8,shade);r(6,9+bob,8,5,body);r(6,14+bob,8,1,'#c6a879');
+      const a=back?legA:legB,b=back?legB:legA;
+      r(3,10+bob+Math.sign(a),3,5,shade);r(14,10+bob+Math.sign(b),3,5,body);
+      r(3,14+bob+Math.sign(a),3,2,skin);r(14,14+bob+Math.sign(b),3,2,skin);
+      r(6,head,8,5,back?'#735542':skin);
+      if(!back){r(7,head+2,1,1,'#34494e');r(12,head+2,1,1,'#34494e');r(9,head+4,2,1,'#b47b63');}
+      else{r(7,head+1,6,2,'#956c4d');r(8,10+bob,4,3,shade);}
+    }
+    p([[cx-7,4+bob],[cx-4,1+bob],[cx+4,1+bob],[cx+7,4+bob],[cx+7,5+bob],[cx-7,5+bob]],shade);
+    r(cx-4,1+bob,8,3,hat);r(cx-5,4+bob,10,1,body);
+    if(palette===1)r(cx-3,2+bob,3,1,'#fff0b2');
+  }))));
+  // Fishing body poses have a planted stance, changing shoulder angle and grip.
+  const anglers=clothes.map(([shade,body,hat])=>Array.from({length:5},(_,f)=>sprite(26,25,(r,p)=>{
+    const lean=[2,0,-1,-3,-1][f],c=13+lean,bob=f===3?1:0;
+    r(5,22,16,1,'#60756a');r(7,23,12,1,'#60756a');
+    p([[11,15],[15,15],[12,20],[8,21],[6,19]],'#3b5055');r(5,20,6,2,'#263d45');
+    p([[13,15],[17,15],[19,19],[18,21],[15,21]],'#344b52');r(16,20,5,2,'#263d45');
+    p([[c-4,8+bob],[c+3,8+bob],[17,16],[10,17]],shade);
+    p([[c-3,9+bob],[c+2,9+bob],[15,14],[11,15]],body);r(11,15,5,1,'#d5b783');
+    r(c-4,4+bob,7,5,'#e7b18a');r(c+3,6+bob,1,2,'#e7b18a');r(c+1,6+bob,1,1,'#34494e');
+    p([[c-7,4+bob],[c-4,1+bob],[c+3,1+bob],[c+7,4+bob],[c+7,5+bob],[c-7,5+bob]],shade);r(c-4,1+bob,7,3,hat);
+    const handY=[10,11,10,8,10][f];
+    p([[c+1,9+bob],[c+4,10+bob],[22,handY],[22,handY+3],[17,handY+3]],body);
+    p([[c-2,11+bob],[c,13+bob],[20,handY+4],[21,handY+1],[15,handY+2]],shade);
+    r(21,handY,3,3,'#e7b18a');r(22,handY+1,1,1,'#f3c6a0');
+  })));
+  // Town NPCs have their own silhouettes and occupation props, not player IDs.
+  const townTypes=[
+    ['#704f42','#bc835b','#d9bc84'], // fishmonger, apron + fish
+    ['#53494b','#a97559','#ad937b'], // rodsmith, leather apron + hammer
+    ['#694e57','#b9858d','#e7b791'], // innkeeper, tray + kerchief
+    ['#43576a','#748c9b','#c9ac75'], // harbormaster, uniform + cap
+    ['#6d6948','#a5a476','#cfceb0'], // elder, beard + cane
+    ['#446951','#79a07a','#d5ba8c'], // dockhand, crate
+    ['#6c557a','#b29ab6','#d9bd92'], // villager, basket
+  ];
+  const towns=townTypes.map(([shade,body,hat],job)=>Array.from({length:2},(_,dir)=>Array.from({length:5},(_,f)=>sprite(25,25,(r,p)=>{
+    const walk=f===1||f===2,step=f===1?1:f===2?-1:0,bob=f===2?-1:0;
+    const work=f===3||f===4, action=f===4?1:0, flip=dir?-1:1;
+    const skin=job===5?'#b88868':'#e4b58d',cx=12, hand=cx+flip*5;
+    r(6,23,13,1,'#60765e');r(8,24,9,1,'#60765e');
+    r(9,16,3,5-(step<0?1:0),'#445259');r(14,16,3,5-(step>0?1:0),'#354950');r(8,21-(step<0?1:0),5,2,'#2a3c42');r(13,21-(step>0?1:0),5,2,'#2a3c42');
+    const wide=job===0||job===2?6:5;
+    p([[cx-wide,9+bob],[cx+wide,9+bob],[cx+wide+1,17],[cx-wide-1,17]],shade);
+    r(cx-wide+1,10+bob,wide*2-2,5,body);r(9,15,7,1,'#c3a77e');
+    r(8,4+bob,8,6,skin);r(dir?9:14,6+bob,1,1,'#394750');r(9,8+bob,1,1,'#b07859');
+    if(job===4){r(8,7,8,3,'#d4d6c4');r(10,10,4,2,'#b7c3b4');r(9,2,6,3,'#d6d7c6');}
+    else if(job===2){p([[7,3],[10,1],[15,2],[17,5],[16,7],[7,5]],hat);r(7,5,3,5,shade);r(15,5,2,5,shade);}
+    else {r(8,2+bob,8,3,hat);r(dir?5:8,4+bob,12,1,shade);if(job===3)r(11,2,3,1,'#efd38b');}
+    r(5,10+bob+step,3,5,body);r(17,10+bob-step,3,5,shade);r(5,14+bob+step,3,2,skin);r(17,14+bob-step,3,2,skin);
+    if(job<=2){r(9,11,7,7,job===1?'#835e49':'#dac6a1');r(9,11,1,6,'#ae9470');}
+    if(job===0){const y=13-action; p([[3,y],[5,y-2],[11,y-1],[13,y+1],[9,y+3],[5,y+2],[2,y+3]],'#568d90');r(10,y,1,1,'#e4d5a5');}
+    if(job===1){const y=work?9-action*4:12;r(hand,y,2,7,'#a37e52');r(hand-2,y,6,3,'#778e90');}
+    if(job===2){const y=13-action;r(2,y+2,9,2,'#8c694d');r(4,y-1,3,3,'#ecddac');r(8,y,2,2,'#c6976d');}
+    if(job===3){r(10,10,5,1,'#e4bf76');r(12,11,2,2,'#e4bf76');r(hand,work?7:15,3,3,skin);}
+    if(job===4){r(dir?3:20,13,2,10,'#8c6a48');r(dir?3:18,13,4,1,'#c0a477');}
+    if(job===5){r(6,12+bob,12,9,'#73573c');r(7,13+bob,10,7,'#c69b64');r(7,13+bob,10,1,'#eed2a0');r(9,15+bob,1,5,'#8e6b47');r(15,15+bob,1,5,'#8e6b47');}
+    if(job===6){const x=dir?2:17;r(x,15+bob,7,5,'#aa7d52');r(x+1,13+bob,5,1,'#d6b480');r(x,17+bob,7,1,'#e2bf8c');}
   }))));
   const skiffs=Array.from({length:4},(_,dir)=>sprite(26,20,(r,p)=>{
     if(dir===1||dir===2){p([[1,10],[5,5],[19,5],[25,9],[21,15],[6,15]],'#294c54');p([[1,8],[6,3],[20,4],[25,8],[21,13],[5,13]],'#684837');p([[3,8],[7,5],[19,6],[23,8],[20,11],[6,11]],'#d5ad79');r(7,7,12,3,'#976e4f');r(9,5,2,7,'#f0d19a');r(17,6,2,5,'#e6c18c');r(dir===1?3:22,7,2,2,'#fae5ab');}
@@ -125,9 +199,11 @@ export function createWorldArt(ctx, mask) {
   }))));
   const ripple=Array.from({length:4},(_,i)=>sprite(13,5,r=>{const x=i%2,y=i===2?1:0;r(x+1,y+1,7+i%2,1,'#76b4ad');r(x+4,y,5,1,'#a0cfc0');r(x+8,y+3,3,1,'#4c9396');}));
   const wake=Array.from({length:3},(_,i)=>sprite(27,14,r=>{r(3+i,3,6,1,'#73b3ac');r(16-i,3,6,1,'#73b3ac');r(0+i,7,5,1,'#5b9fa0');r(22-i,7,5,1,'#5b9fa0');r(7,10+i,12,1,'#92c3b4');}));
-  const fish=Array.from({length:2},(_,boss)=>Array.from({length:3},(_,f)=>sprite(38,20,(r,p)=>{
+  const fish=Array.from({length:2},(_,boss)=>Array.from({length:5},(_,f)=>sprite(38,20,(rawR,rawP)=>{
+    // Face the line (left), with asymmetric tail strokes.
+    const r=(x,y,w,h,c)=>rawR(38-x-w,y,w,h,c),p=(points,c)=>rawP(points.map(([x,y])=>[38-x,y]),c);
     const dark=boss?'#263e50':'#326169',mid=boss?'#557781':'#679b91',light=boss?'#96ab9d':'#d1bd7d',belly=boss?'#7f9692':'#a5b997';
-    const t=f-1;
+    const t=[0,2,4,1,-2][f];
     p([[1,4+t],[10,8],[15,6],[20,3],[29,4],[36,8],[37,11],[33,15],[24,17],[17,16],[10,12],[1,16-t],[4,10]],dark);
     p([[10,9],[17,6],[25,5],[31,6],[35,9],[34,13],[30,15],[21,15],[15,12]],mid);
     p([[15,11],[24,12],[33,11],[31,14],[23,15],[17,13]],belly);p([[17,7],[21,2],[25,3],[25,6]],dark);p([[19,13],[24,18],[26,14]],dark);
@@ -178,26 +254,129 @@ export function createWorldArt(ctx, mask) {
       else blit(ctx,ripple[f],sx,sy);
     }
   }
-  function actor(px,py,flags,self,name,now,dx=0,dy=0){
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  const wave=(t)=>.5-.5*Math.cos(t*2*Math.PI);
+  // Every island has seven local decorative occupations. Paths are short,
+  // deterministic and restricted to existing land/pier cells.
+  const townspeople=[
+    [0, 32, 39, 0, 0],    // fishmonger by the village store
+    [1, 55,-15, 0, 0],    // rodsmith by workshop porch
+    [2,-49,-22, 0, 0],    // innkeeper
+    [3, 86,  7, 0, 0],    // harbormaster at pier entrance
+    [4,-24, 24, 0, 0],    // elder in square
+    [5,112,  7,54, 0],    // dockhand carries crates along lower pier
+    [6,-22, -5,42, 0],    // villager crossing the square
+  ];
+  const occupations=['Fishmonger','Rodsmith','Innkeeper','Harbormaster','Elder','Dockhand','Villager'];
+  function town(now,x,y,layer){
+    if(layer===2)return;
+    const ix=Math.floor(x/1250),iy=Math.floor(y/1250);
+    if(ix<0||ix>7||iy<0||iy>7)return;
+    const cx=(ix*50+24.5)*25,cy=(iy*50+24.5)*25;
+    if(Math.abs(cx-x)>360||Math.abs(cy-y)>260)return;
+    const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE);
+    for(let i=0;i<townspeople.length;i++){
+      const [job,bx,by,dx,dy]=townspeople[i],seed=hash(ix*11+i,iy);
+      const t=((now+seed%8000)%(i===5?10400:8400))/(i===5?10400:8400);
+      let q=0,dir=0,walking=false;
+      if(dx||dy){
+        if(t<.12)q=0;
+        else if(t<.44){q=(t-.12)/.32;walking=true;}
+        else if(t<.62)q=1;
+        else if(t<.94){q=1-(t-.62)/.32;walking=true;dir=1;}
+        else dir=1;
+      }
+      const wx=cx+bx+dx*q,wy=cy+by+dy*q,m=tileMask(Math.floor(wx/25),Math.floor(wy/25));
+      if(!(m&1))continue;
+      const px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
+      if(px<-25||px>W+25||py<-25||py>H+25)continue;
+      const f=walking?1+Math.floor(q*Math.abs(dx||dy)/4)%2:job<4?3+Math.floor((now+seed%900)/650)%2:0;
+      blit(ctx,towns[job][dir][f],px-12,py-23);
+      // A nearby-only label distinguishes scenery from network players.
+      if(Math.abs(wx-x)+Math.abs(wy-y)<95){
+        ctx.font='8px monospace';ctx.textAlign='center';ctx.fillStyle='#18363b';ctx.fillText(occupations[job],px+1,py-27);
+        ctx.fillStyle='#e5d3a7';ctx.fillText(occupations[job],px,py-28);
+        ctx.fillStyle='#ccae70';ctx.fillRect(px-1,py-32,3,2);
+      }
+    }
+  }
+  // Purely visual rhythm: no hit timing, RNG, check or physical force changes.
+  function fishingPose(now,weight,age,layer,pulseAt=-Infinity){
+    const load=clamp(Math.log10(Math.max(1,weight))/6,0,1);
+    const phase=Math.max(0,age),cast=phase<620;
+    const rhythm=wave(phase/(1850+load*1150));
+    const surge=wave(phase/(640+load*430));
+    const feedback=clamp(1-(now-pulseAt)/450,0,1);
+    const tension=clamp(.12+(.25+.55*load)*rhythm+.16*surge+.18*feedback,0,1);
+    const f=cast?(phase<230?0:phase<430?1:2):tension>.72?3:tension>.43?2:4;
+    const scale=weight===1000000?3:load>.65?2:1;
+    // Casting extends the line; a heavy fish drags outward while a reel pulse
+    // briefly shortens it. The catch still comes solely from a server payout.
+    const extension=cast?clamp((phase-220)/400,0,1):1;
+    return {tension,load,f,scale,extension,feedback,phase,
+      dx:(26+(16+18*load)*rhythm-7*feedback)*extension+12,
+      dy:(layer===2?13:28)+(surge-.5)*(4+load*10),
+      tail:Math.floor(phase/(105+load*60))%5};
+  }
+  function rod(px,py,pal,layer,pose,local){
+    const b=layer===1?3:0;
+    const gripX=px+9,gripY=py-12-b+([10,11,10,8,10][pose.f]-10);
+    const tipX=gripX+(pose.f===0?-12:10+Math.round(pose.tension*8));
+    const tipY=gripY-(pose.f===0?14:17)+Math.round(pose.tension*11);
+    const midX=gripX+(tipX-gripX)*.47,midY=gripY-13;
+    ctx.lineWidth=2;ctx.strokeStyle='#5f4436';ctx.beginPath();ctx.moveTo(gripX-2,gripY+3);ctx.lineTo(gripX,gripY);ctx.stroke();
+    ctx.lineWidth=1;ctx.strokeStyle='#e4c28a';ctx.beginPath();ctx.moveTo(gripX,gripY);
+    ctx.quadraticCurveTo(midX,midY,tipX,tipY);ctx.stroke();
+    ctx.fillStyle='#c8d3b7';ctx.fillRect(Math.round(gripX)-1,Math.round(gripY)+1,3,3);
+    if(pose.f===0)return;
+    const endX=px+pose.dx-(local?pose.scale*17:0),endY=py+pose.dy;
+    ctx.strokeStyle=pal===2?'#e6ab97':'#dcdac1';ctx.beginPath();ctx.moveTo(tipX,tipY);
+    if(pose.tension>.6)ctx.lineTo(endX,endY);
+    else ctx.quadraticCurveTo((tipX+endX)/2,Math.max(tipY,endY)+5*(1-pose.tension),endX,endY);
+    ctx.stroke();
+    if(layer!==2){ctx.fillStyle='#e89c69';ctx.fillRect(Math.round(endX)-1,Math.round(endY)-2,3,3);ctx.fillStyle='#efdbad';ctx.fillRect(Math.round(endX),Math.round(endY)-3,1,2);}
+  }
+  function actor(px,py,flags,self,name,now,dx=0,dy=0,motion=null,pose=null){
     if(px<-40||px>W+40||py<-40||py>H+40)return;
     const layer=flags&3,role=flags>>2,pal=role===3?2:self?1:role===2?3:0;
-    const moving=Math.abs(dx)+Math.abs(dy)>.01;
-    const dir=!moving?0:Math.abs(dx)>Math.abs(dy)?(dx<0?1:2):dy<0?3:0;
-    const f=moving?1+(Math.floor(now/145)%2):0;
+    const moving=motion?motion.moving:Math.abs(dx)+Math.abs(dy)>.01;
+    const dir=motion?motion.dir:!moving?0:Math.abs(dx)>Math.abs(dy)?(dx<0?1:2):dy<0?3:0;
+    const f=moving?1+(motion?Math.floor(motion.distance/3.25)%8:Math.floor(now/90)%8):0;
     px=Math.round(px);py=Math.round(py);
-    if(layer===2){blit(ctx,diver[pal][dir][Math.floor(now/220)%2],px-10,py-18);}
+    const fishing=role!==0||pose!==null,local=pose!==null;
+    if(fishing&&!pose)pose=fishingPose(now,350,now%60000,layer);
+    const rock=layer===1?(fishing?Math.round(pose.tension*2)-1:Math.floor(now/380)%2):0;
+    if(layer===2){blit(ctx,diver[pal][fishing?2:dir][Math.floor(now/220)%2],px-10,py-18);}
     else{
-      if(layer===1){if(moving)blit(ctx,wake[Math.floor(now/160)%3],px-13,py-3);blit(ctx,skiffs[dir],px-13,py-9);}
-      blit(ctx,people[pal][dir][layer===1?0:f],px-8,py-18-(layer===1?3:0));
+      if(layer===1){if(moving&&!fishing)blit(ctx,wake[Math.floor(now/160)%3],px-13,py-3);blit(ctx,skiffs[fishing?2:dir],px-13,py-9+rock);}
+      if(fishing)blit(ctx,anglers[pal][pose.f],px-13,py-22-(layer===1?3:0)+rock);
+      else blit(ctx,people[pal][dir][layer===1?0:f],px-10,py-21-(layer===1?3:0)+rock);
     }
-    if(role){const bob=Math.floor(now/220)%2;ctx.strokeStyle=role===3?'#ee9a88':'#e0d6a4';ctx.beginPath();ctx.moveTo(px+4,py-10);ctx.lineTo(px+10,py-23);ctx.lineTo(px+23,py+6+bob);ctx.stroke();ctx.fillStyle='#e9a16e';ctx.fillRect(px+21,py+6+bob,4,2);}
-    if(name){ctx.font='8px monospace';ctx.textAlign='center';ctx.fillStyle='#18363b';ctx.fillText(name,px+1,py-27);ctx.fillStyle='#f8e8c2';ctx.fillText(name,px,py-28);}
+    if(fishing)rod(px,py+rock,pal,layer,pose,local);
+    if(name){ctx.font='8px monospace';ctx.textAlign='center';ctx.fillStyle='#18363b';ctx.fillText(name,px+1,py-29);ctx.fillStyle='#f8e8c2';ctx.fillText(name,px,py-30);}
   }
-  function catchFish(now,x,y,weight){
-    const boss=Number(weight===1000000),scale=boss?3:1,phase=Math.floor(now/180)%3;
-    const s=fish[boss][phase],px=x+53+Math.round(Math.sin(now*.002)*8),py=y+16+Math.round(Math.cos(now*.003)*5);
+  function catchFish(now,x,y,weight,pose=fishingPose(now,weight,now%60000,1)){
+    if(pose.extension<.6)return;
+    const boss=Number(weight===1000000),s=fish[boss][pose.tail],scale=pose.scale;
+    const px=x+pose.dx,py=y+pose.dy;
     blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
-    ctx.strokeStyle='#e0d6a4';ctx.beginPath();ctx.moveTo(x+10,y-23);ctx.lineTo(px+17*scale,py);ctx.stroke();
+    // Fin and tail spray strengthens with the visual pull. No particle objects.
+    if(pose.tension>.4){
+      const count=pose.load>.85?8:4;
+      ctx.fillStyle='#b0d7c7';
+      for(let i=0;i<count;i++){
+        const spread=3+Math.floor(pose.tension*(4+i*2));
+        const yy=py+((i&1)?1:-1)*spread,xx=px+scale*16+(i%3)*3;
+        ctx.fillRect(Math.round(xx),Math.round(yy),i%3===0?2:1,1);
+      }
+    }
   }
-  return {world,actor,catchFish};
+  function landed(now,x,y,weight,age){
+    if(age<0||age>780)return;
+    const t=age/780,scale=weight===1000000?2:1,s=fish[Number(weight===1000000)][Math.floor(age/95)%5];
+    const px=x+55*(1-t),py=y+18*(1-t)-Math.sin(Math.PI*t)*28;
+    blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
+    if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
+  }
+  return {world,town,actor,catchFish,fishingPose,landed};
 }

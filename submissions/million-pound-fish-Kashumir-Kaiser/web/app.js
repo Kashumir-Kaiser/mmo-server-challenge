@@ -280,6 +280,8 @@ function game(m) {
     );
   }
   if (m.type === "payout") {
+    // Cosmetic landing only for a server-confirmed personal catch.
+    if (m.winner === me) visualLanding = {weight:m.weight, at:performance.now()};
     finish();
     note(
       m.winner === me
@@ -392,34 +394,49 @@ setInterval(() => {
     $("neighbors").textContent = "No other anglers within 40 units.";
 }, 250);
 const art = createWorldArt(ctx, mask);
-let visualX = x, visualY = y, visualDx = 0, visualDy = 0, visualAt = -Infinity;
+let visualLanding = null, visualFight = null;
+const selfMotion = {dir:0,distance:0,moving:false};
+const peerMotion = new WeakMap();
+function motionAt(state,px,py,now) {
+  const dx=px-(state.x??px),dy=py-(state.y??py),d=Math.hypot(dx,dy);
+  if(d>.01 && d<100){
+    state.dir=Math.abs(dx)>Math.abs(dy)?(dx<0?1:2):dy<0?3:0;
+    state.distance=(state.distance+d*1.28)%26;
+    state.at=now;
+  } else if(d>=100){state.distance=0;state.at=-Infinity;}
+  state.x=px;state.y=py;state.moving=now-(state.at??-Infinity)<170;
+  return state;
+}
 function scene(now) {
   const W = 384, H = 256, scale = 1.28,
     ox = Math.round(W / 2 - x * scale),
     oy = Math.round(H / 2 - y * scale);
   art.world(now, x, y, layer);
-  // Authoritative positions and existing interpolation; motion is visual only.
+  art.town(now,x,y,layer);
+  // Existing interpolation and authoritative coordinates are untouched.
   for (const [, p] of peers) {
     if (p.x == null) continue;
-    const t = Math.min(1, (now - p.at) / 100),
-      moving = now - p.at < 220;
-    art.actor(
-      ox + (p.oldX + (p.x - p.oldX) * t) * scale,
-      oy + (p.oldY + (p.y - p.oldY) * t) * scale,
-      p.flags, false, p.flags >> 2 ? p.name : "", now,
-      moving ? p.x - p.oldX : 0, moving ? p.y - p.oldY : 0,
-    );
+    const t = Math.max(0,Math.min(1,(now - p.at) / 100));
+    const px=p.oldX+(p.x-p.oldX)*t,py=p.oldY+(p.y-p.oldY)*t;
+    let state=peerMotion.get(p);
+    if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
+    art.actor(ox+px*scale,oy+py*scale,p.flags,false,p.flags>>2?p.name:"",now,0,0,motionAt(state,px,py,now));
   }
-  if (x !== visualX || y !== visualY) {
-    visualDx = x - visualX; visualDy = y - visualY;
-    visualX = x; visualY = y; visualAt = now;
+  let pose=null;
+  if(fight){
+    if(!visualFight||visualFight.owner!==fight.owner||visualFight.weight!==fight.weight)
+      visualFight={owner:fight.owner,weight:fight.weight,at:now,remaining:fight.remaining,pulseAt:-Infinity};
+    if(fight.remaining<visualFight.remaining)visualFight.pulseAt=now;
+    visualFight.remaining=fight.remaining;
+    pose=art.fishingPose(now,fight.weight,now-visualFight.at,layer,visualFight.pulseAt);
+    art.catchFish(now,W/2,H/2,fight.weight,pose);
+  }else visualFight=null;
+  art.actor(W/2,H/2,layer|((fight?.members.find((r)=>r[0]===me)?.[1]||0)<<2),
+    true,me?"You":"",now,0,0,motionAt(selfMotion,x,y,now),pose);
+  if(visualLanding){
+    art.landed(now,W/2,H/2,visualLanding.weight,now-visualLanding.at);
+    if(now-visualLanding.at>780)visualLanding=null;
   }
-  art.actor(W / 2, H / 2,
-    layer | ((fight?.members.find((r) => r[0] === me)?.[1] || 0) << 2),
-    true, me ? "You" : "", now,
-    now - visualAt < 220 ? visualDx : 0,
-    now - visualAt < 220 ? visualDy : 0);
-  if (fight) art.catchFish(now, W / 2, H / 2, fight.weight);
   const bearing = (tx, ty) => {
     const directions = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
     return directions[

@@ -7,8 +7,17 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
 - Warm timber cottages with four roof palettes, lit windows, chimneys and porches.
 - Planked piers, crates, barrels, signposts, rocks, flowers and coastal trees.
 - Seafoam shoreline edges, grassy islands, turquoise sea and a dark deep-lake palette.
-- Four-direction angler and skiff sprites; walking, swim-kick, wake, bobber,
-  ripple and fish-tail loops. Helpers and intruders retain role-color cues.
+- Four-direction, eight-frame distance-driven walking cycles with persistent facing,
+  separate near/far legs, counter-swing arms, and contact/passing poses.
+- Five fishing body poses: windup, cast, brace, hard pull, recovery. Rod curvature,
+  line slack, fish tail cadence, spray, and skiff rocking scale with the server's
+  fish weight. Round progress briefly strengthens the reeling pose. A landing
+  arc is triggered only by the server-confirmed personal payout.
+- Seven decorative village occupations: fishmonger, rodsmith, innkeeper,
+  harbormaster, elder, dockhand, villager. Occupation silhouettes, props, short
+  deterministic walking paths and work loops; nearby-only golden NPC labels.
+  These are not joinable entities, shops, quests, or server actors.
+- Skiff wake, swim-kick and water ripples. Helpers and intruders retain role colors.
 - Large, separately colored million-pound fish. All effects are decorative.
 - Settlement props are deterministic and noninteractive. They never change
   walkability, hotspots, layer permissions, positions or catches.
@@ -30,6 +39,7 @@ Run with Node 22+ from the submission directory:
     node tools/check-art.mjs
 
 This headless mock checks all actor layers/roles/directions, ordinary/boss fish,
-150 terrain transitions, bounds and the canvas allocation ceiling.
+150 terrain transitions, all 64 villages over 11 seconds, all nine walk poses,
+weight-scaled fishing phases, landing, bounds and the canvas allocation ceiling.
 It does not measure browser FPS or replace live visual/multiplayer testing.
 Use the existing README bridge instructions to play in a browser.
