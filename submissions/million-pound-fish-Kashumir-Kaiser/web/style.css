@@ -55,3 +55,63 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #npc-dialogue small {display:block;margin-top:6px;color:#82654c;font:600 9px monospace;letter-spacing:.025em;}
 
 .fight-options{display:flex;gap:5px;margin-top:6px}.fight-options button{font-size:.74rem;padding:2px 6px}
+
+/* Brass, sea-glass and dark timber: fishing presentation only. */
+#fight-hud{position:absolute;z-index:3;top:10px;left:10px;width:min(390px,calc(100% - 20px));padding:8px 10px;background:#123439f5;border:2px solid #759b91;box-shadow:3px 3px #10292c99,inset 0 0 0 1px #284f53;pointer-events:none}
+#fight-hud header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#fight-title{display:block;color:#acc9bc;text-transform:uppercase;letter-spacing:.12em;font-size:10px}
+#fight-weight{display:block;color:#ffedc4;font:700 23px/1.05 Georgia,serif;font-variant-numeric:tabular-nums}
+#fight-pulls{color:#f2cb88;background:#2f5050;padding:5px 8px;border:1px solid #6d9690;font-size:11px;white-space:nowrap}
+#fight-hud.legend{border-color:#d6ab65;box-shadow:3px 3px #142b30,inset 0 0 0 1px #8d7148}
+#fight-hud.legend #fight-title{color:#f4cd86}
+#fight-phases{display:grid;grid-template-columns:repeat(3,1fr);gap:3px;margin-top:6px}
+#fight-phases span{padding:3px 2px;text-align:center;color:#99b0a5;background:#203f44;font-size:10px;border:1px solid #46666a}
+#fight-phases [data-phase=current]{color:#142d30;background:#f0c781;border-color:#ffe6a6;font-weight:bold}
+#fight-phases [data-phase=done]{color:#d2ecbc;background:#365f56;border-color:#7ba792}
+#fight-contrib{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 8px;margin:6px 0 0;padding:0;list-style:none}
+.crew-card{position:relative;display:flex;align-items:center;gap:3px;justify-content:space-between;padding:2px 4px 5px;min-width:0;background:#24484b;border-left:2px solid var(--role,#f0ca88);font-size:10px}
+.crew-card[data-role=helper]{--role:#91cbab}.crew-card[data-role=intruder]{--role:#f09886}
+.crew-card span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#ecdfbd}
+.crew-card b{font-variant-numeric:tabular-nums;color:var(--role,#f0ca88)}
+.crew-card i{position:absolute;bottom:0;left:0;max-width:100%;height:2px;background:var(--role,#f0ca88)}
+#check{width:min(262px,calc(100% - 12px));max-height:calc(100% - 12px);overflow:auto;background:#18383df7;border:2px solid #c6a575;box-shadow:0 0 0 2px #183337,4px 5px #102a2c99;padding:9px 11px;scrollbar-width:thin}
+.check-head{display:flex;gap:8px;align-items:center;border-bottom:1px solid #547674;padding-bottom:6px}
+.check-emblem{width:20px;height:20px;border:2px solid #d6b67f;background:#254c50;box-shadow:inset 0 0 0 3px #18363b;position:relative}
+.check-emblem:after{content:"";position:absolute;inset:5px;border:2px solid #e8c88c}
+[data-kind=strike] .check-emblem{border-radius:50%}[data-kind=strike] .check-emblem:after{border-radius:50%;background:#e8c88c}
+[data-kind=trace] .check-emblem:after{inset:4px;border-width:0 0 2px 2px;transform:rotate(-45deg)}
+[data-kind=memory] .check-emblem:after{inset:5px;transform:rotate(45deg)}
+#check-title{font-family:Georgia,serif;font-size:16px}
+#cue{min-height:1.35em;margin:6px 0;color:#e8e6cd;font-size:12px}
+#check[data-state=hit]{border-color:#a7d7a0}#check[data-state=hit] #cue{color:#c3edbb}
+#check[data-state=miss]{border-color:#e49985}#check[data-state=miss] #cue{color:#ffc1aa}
+#check[data-state=memorize]{border-color:#f6d592}
+#check-pattern{display:flex;gap:5px;justify-content:center;margin:4px 0 6px}
+#check-pattern span{display:grid;place-items:center;width:24px;height:23px;background:#d7b77c;color:#18373a;border:1px solid #f5d99e;box-shadow:1px 2px #132f32;font:bold 13px monospace}
+#gauge{height:22px;margin:10px 6px 11px;background:repeating-linear-gradient(90deg,#335c61 0,#335c61 calc(12.5% - 1px),#6f8e87 calc(12.5% - 1px),#6f8e87 12.5%);border:2px solid #799b94;box-shadow:inset 0 0 0 2px #18393c}
+#gauge i{left:35.9375%;width:28.125%;background:#d3bd78;border-left:1px solid #f7e3aa;border-right:1px solid #f7e3aa}
+#gauge b{height:30px;width:3px;top:-6px;background:#fff1bd;box-shadow:0 0 0 1px #42352a;transform:translateX(-50%)}
+#pads{gap:4px}
+#pads button{min-height:29px;border:1px solid #7e9e95;background:#284e52;color:#f3e3bd;box-shadow:inset 0 -3px #18383c;font:700 14px monospace}
+#pads button.lit{background:#d9ba78;color:#20383b;border-color:#fff1bd;box-shadow:inset 0 -3px #a3854f}
+#pads button:active{transform:translateY(1px)}
+#check-progress{display:flex;justify-content:center;gap:5px;margin:5px 0}
+#check-progress i{width:7px;height:7px;background:#365a5c;border:1px solid #71968c;transform:rotate(45deg)}
+#check-progress .filled{background:#e4c98c;border-color:#fbe1a5}
+#strike{width:100%;font-weight:bold;box-shadow:inset 0 -3px #a3834d}
+#strike kbd{color:#335151}
+.check-time-track{height:4px;margin-top:7px;background:#0f2c31;overflow:hidden}
+#check-time{display:block;height:100%;background:#91b5a3;transform-origin:left}
+.fight-options{justify-content:space-between}
+#catch-result{position:absolute;z-index:5;left:50%;top:12px;transform:translateX(-50%);display:flex;align-items:center;gap:10px;padding:9px 13px;width:max-content;max-width:calc(100% - 24px);background:#173b40f5;border:2px solid #c4ac78;box-shadow:3px 4px #15343b99;pointer-events:none;animation:catch-in .28s ease-out}
+#catch-result canvas{width:100px;height:auto;background:#234d50;border:1px solid #7a9d92}
+#catch-result strong,#catch-result b,#catch-result span,#catch-result small{display:block}
+#catch-result strong{font:700 18px Georgia,serif;color:#ffdf9e}
+#catch-result b{font-size:17px;color:#fff0ce}
+#catch-result span{font-size:12px}
+#catch-result[data-tone=loss]{border-color:#d99582}#catch-result[data-tone=loss] strong{color:#ffc4ab}
+#catch-result[data-tone=share]{border-color:#91bdad}
+#catch-result[data-tone=win]{border-color:#f3cb80}
+@keyframes catch-in{from{opacity:0;transform:translate(-50%,-8px)}to{opacity:1;transform:translate(-50%,0)}}
+@media(max-height:480px){#fight-hud{padding:4px 6px;top:5px}#fight-weight{font-size:19px}#fight-contrib{margin-top:3px;gap:2px 5px}#fight-phases{margin-top:3px}#check{padding:5px 8px}#pads button{min-height:23px;padding:1px}.check-head{padding-bottom:3px}#cue{margin:3px 0}#check-pattern{margin:2px 0 3px}#check-pattern span{height:19px}#check-progress{margin:3px 0}}
+@media(prefers-reduced-motion:reduce){#catch-result{animation:none}}

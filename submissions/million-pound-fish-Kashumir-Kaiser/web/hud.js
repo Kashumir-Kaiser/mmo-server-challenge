@@ -88,7 +88,9 @@ export function localMap(canvas,mask){
 export function positionCheck(box,scene,spot){
   const width=scene.clientWidth,height=scene.clientHeight;
   const margin=6,roomX=Math.max(0,width-box.offsetWidth-margin*2);
-  const roomY=Math.max(0,height-box.offsetHeight-margin*2);
+  const hud=scene.querySelector("#fight-hud");
+  const maxTop=Math.max(margin,height-box.offsetHeight-margin);
+  const top=hud&&!hud.hidden?Math.min(maxTop,hud.offsetTop+hud.offsetHeight+margin):margin;
   box.style.left=(margin+Math.round(spot[0]*roomX))+"px";
-  box.style.top=(margin+Math.round(spot[1]*roomY))+"px";
+  box.style.top=(top+Math.round(spot[1]*(maxTop-top)))+"px";
 }

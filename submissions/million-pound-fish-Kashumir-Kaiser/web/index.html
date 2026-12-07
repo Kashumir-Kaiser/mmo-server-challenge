@@ -24,7 +24,21 @@
   </div>
   <div id="dpad" aria-label="Movement"><button data-key="w" aria-label="North">↑</button><button data-key="a" aria-label="West">←</button><button data-key="s" aria-label="South">↓</button><button data-key="d" aria-label="East">→</button></div>
   <div id="npc-dialogue" role="status" hidden><strong id="npc-name"></strong><span id="npc-line"></span><small>E · Continue</small></div>
-  <div id="check" hidden><strong id="check-title">Strike</strong><p id="cue"></p><div id="gauge" hidden><i></i><b></b></div><div id="pads"></div><button id="strike">Strike <kbd>Space</kbd></button><div class="fight-options"><button id="fight-crew">Crew <kbd>P</kbd></button><button id="leave-line">Leave <kbd>Esc</kbd></button></div></div>
+  <aside id="fight-hud" aria-label="Fishing encounter" hidden>
+    <header><div><small id="fight-title">Fish on the line</small><strong id="fight-weight">0 lb</strong></div><b id="fight-pulls">0 pulls left</b></header>
+    <div id="fight-phases" aria-label="Boss phases" hidden><span>Sounding</span><span>Crosscurrent</span><span>Final ascent</span></div>
+    <ol id="fight-contrib" aria-label="Crew contributions"></ol>
+  </aside>
+  <div id="check" hidden>
+    <header class="check-head"><span class="check-emblem" aria-hidden="true"></span><strong id="check-title">Strike</strong></header>
+    <p id="cue"></p><div id="check-pattern" aria-label="Pattern" hidden><span></span><span></span><span></span></div>
+    <div id="gauge" hidden><i></i><b></b></div><div id="pads"></div>
+    <div id="check-progress" aria-label="Inputs recorded" hidden><i></i><i></i><i></i></div>
+    <button id="strike">Strike <kbd>Space</kbd></button>
+    <div class="check-time-track" aria-label="Input window"><i id="check-time"></i></div>
+    <div class="fight-options"><button id="fight-crew">Crew <kbd>P</kbd></button><button id="leave-line">Leave <kbd>Esc</kbd></button></div>
+  </div>
+  <aside id="catch-result" role="status" hidden><canvas id="catch-art" width="114" height="60" aria-hidden="true"></canvas><div><strong id="catch-title"></strong><b id="catch-weight"></b><span id="catch-detail"></span><small id="catch-score"></small></div></aside>
   <section id="panel" role="dialog" aria-labelledby="panel-title" hidden>
     <header><h2 id="panel-title"></h2><button id="close" aria-label="Close panel">× <kbd>Esc</kbd></button></header>
     <div id="inventory" hidden>

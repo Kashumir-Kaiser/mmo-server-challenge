@@ -1,5 +1,6 @@
 // Client-only pixel art. All artwork is rasterized once into a shared atlas.
 // Nothing here reads/writes network state, collision, or game rules.
+import { fishFamily } from './fish-visuals.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -8,7 +9,7 @@ const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w
 
 export function createWorldArt(ctx, mask) {
   let W = 384, H = 256;
-  const atlas = canvas(512,512), a = atlas.getContext('2d');
+  const atlas = canvas(512,640), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
   function sprite(w,h,paint) {
     if(ax+w>atlas.width){ax=0;ay+=row;row=0;}
@@ -456,17 +457,46 @@ export function createWorldArt(ctx, mask) {
     r(3+i,3,6,1,'#73b3ac');r(16-i,3,6,1,'#73b3ac');
     r(0+i,7,5,1,'#5b9fa0');r(22-i,7,5,1,'#5b9fa0');r(7,10+i,12,1,'#92c3b4');
   }));
-  const fish=Array.from({length:2},(_,boss)=>Array.from({length:5},(_,f)=>sprite(38,20,(rawR,rawP)=>{
-    // Face the line (left), with asymmetric tail strokes.
+  // Four ordinary silhouettes and one unique boss; all five animated frames.
+  const fish=Array.from({length:5},(_,family)=>Array.from({length:5},(_,f)=>sprite(38,20,(rawR,rawP)=>{
     const r=(x,y,w,h,c)=>rawR(38-x-w,y,w,h,c),p=(points,c)=>rawP(points.map(([x,y])=>[38-x,y]),c);
-    const dark=boss?'#263e50':'#326169',mid=boss?'#557781':'#679b91',light=boss?'#96ab9d':'#d1bd7d',belly=boss?'#7f9692':'#a5b997';
-    const t=[0,2,4,1,-2][f];
-    p([[1,4+t],[10,8],[15,6],[20,3],[29,4],[36,8],[37,11],[33,15],[24,17],[17,16],[10,12],[1,16-t],[4,10]],dark);
-    p([[10,9],[17,6],[25,5],[31,6],[35,9],[34,13],[30,15],[21,15],[15,12]],mid);
-    p([[15,11],[24,12],[33,11],[31,14],[23,15],[17,13]],belly);p([[17,7],[21,2],[25,3],[25,6]],dark);p([[19,13],[24,18],[26,14]],dark);
-    r(21,7,7,1,light);r(18,9,5,1,light);r(25,10,3,1,dark);r(31,7,2,2,'#203740');r(31,7,1,1,'#f5d18a');r(35,11,2,1,dark);
-    if(boss){r(25,4,3,1,'#d4b27c');r(15,8,1,2,light);r(22,10,1,1,light);}
+    const [dark,mid,light,belly]=[
+      ['#326169','#679b91','#d1bd7d','#a5b997'],
+      ['#294b62','#568aa6','#b9d4d5','#d1dcc9'],
+      ['#744b45','#be765f','#e7b77f','#f1ce9f'],
+      ['#3c5353','#759968','#b7c47e','#ccd3a1'],
+      ['#263e50','#557781','#d4b27c','#7f9692']
+    ][family],t=[0,2,4,1,-2][f];
+    if(family===1){ // long silver dart
+      p([[1,4+t],[9,8],[17,7],[28,6],[34,8],[38,10],[34,12],[28,14],[17,13],[9,12],[1,16-t],[4,10]],dark);
+      p([[10,9],[22,8],[30,8],[35,10],[30,12],[20,12],[11,11]],mid);
+      p([[15,8],[21,3],[24,7],[25,8]],dark);p([[17,12],[22,16],[25,13]],dark);
+      r(17,9,13,1,light);r(19,11,10,1,belly);r(32,9,2,2,'#203740');r(32,9,1,1,'#f4dfb0');
+    }else if(family===2){ // broad copper body
+      p([[1,3+t],[10,8],[15,3],[24,1],[31,3],[37,8],[37,12],[31,17],[24,19],[15,17],[10,12],[1,17-t],[4,10]],dark);
+      p([[11,9],[17,4],[24,3],[30,5],[35,9],[34,13],[29,16],[22,17],[16,14]],mid);
+      p([[16,11],[24,13],[34,11],[31,15],[25,17],[20,16]],belly);
+      for(const x of [18,23,28]){r(x,5,2,6,light);r(x+1,11,1,2,dark);}
+      r(32,7,2,2,'#203740');r(32,7,1,1,'#fff0b8');
+    }else if(family===3){ // moss-colored spiny fish
+      p([[1,4+t],[10,8],[14,6],[16,2],[19,5],[22,1],[24,5],[27,2],[30,6],[35,7],[38,10],[34,14],[26,17],[17,16],[10,12],[1,16-t],[4,10]],dark);
+      p([[10,9],[16,7],[26,6],[33,8],[35,11],[30,14],[22,15],[16,13]],mid);
+      p([[16,11],[24,12],[33,11],[29,14],[22,15],[18,13]],belly);
+      for(const [x,y] of [[17,8],[22,6],[26,9],[20,12],[29,12]])r(x,y,2,1,light);
+      r(32,8,2,2,'#203740');r(32,8,1,1,'#f5d18a');
+    }else{
+      p([[1,4+t],[10,8],[15,6],[20,3],[29,4],[36,8],[37,11],[33,15],[24,17],[17,16],[10,12],[1,16-t],[4,10]],dark);
+      p([[10,9],[17,6],[25,5],[31,6],[35,9],[34,13],[30,15],[21,15],[15,12]],mid);
+      p([[15,11],[24,12],[33,11],[31,14],[23,15],[17,13]],belly);p([[17,7],[21,2],[25,3],[25,6]],dark);p([[19,13],[24,18],[26,14]],dark);
+      r(21,7,7,1,light);r(18,9,5,1,light);r(25,10,3,1,dark);r(31,7,2,2,'#203740');r(31,7,1,1,'#f5d18a');r(35,11,2,1,dark);
+      if(family===4){r(25,4,3,1,light);r(15,8,1,2,light);r(22,10,1,1,light);p([[12,8],[15,3],[19,6]],dark);}
+    }
   })));
+  function fishPortrait(target,weight){
+    const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
+    const s=fish[fishFamily(weight)][0],scale=Math.max(1,Math.min(3,Math.floor(Math.min(target.width/s.w,target.height/s.h))));
+    blit(g,s,(target.width-s.w*scale)/2,(target.height-s.h*scale)/2,scale);
+  }
 
   // The bounded chunk cache keeps static terrain/decoration off the frame's draw loop.
   const chunks=new Map(),pool=[];let submerged=false;
@@ -751,7 +781,7 @@ export function createWorldArt(ctx, mask) {
   }
   function catchFish(now,x,y,weight,pose=fishingPose(now,weight,now%60000,1)){
     if(pose.cast||pose.extension<.6)return;
-    const boss=Number(weight===1000000),s=fish[boss][pose.tail],scale=pose.scale;
+    const s=fish[fishFamily(weight)][pose.tail],scale=pose.scale;
     const px=x+pose.dx,py=y+pose.dy;
     blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     // Fin and tail spray strengthens with the visual pull. No particle objects.
@@ -767,10 +797,10 @@ export function createWorldArt(ctx, mask) {
   }
   function landed(now,x,y,weight,age){
     if(age<0||age>780)return;
-    const t=age/780,scale=weight===1000000?2:1,s=fish[Number(weight===1000000)][Math.floor(age/95)%5];
+    const t=age/780,scale=weight===1000000?2:1,s=fish[fishFamily(weight)][Math.floor(age/95)%5];
     const px=x+55*(1-t),py=y+18*(1-t)-Math.sin(Math.PI*t)*28;
     blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
   }
-  return {world,town,npcNear,actor,catchFish,fishingPose,castPose,landed};
+  return {world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait};
 }

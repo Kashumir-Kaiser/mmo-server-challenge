@@ -54,7 +54,7 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
 
 ## Rendering budget
 - Existing 384 x 256 logical pixel canvas; browser CSS scales it.
-- One 512 x 512 procedurally rasterized sprite atlas (~1 MiB RGBA).
+- One 512 x 640 procedurally rasterized sprite atlas (1.25 MiB RGBA).
 - One 480 x 480 shared shoreline texture (900 KiB raw RGBA). Replaces the
   per-cell distance, trigonometry and scanline calculations on chunk cache
   misses with at most one additional texture blit per coast cell. The
@@ -84,3 +84,10 @@ bounds and the canvas
 allocation ceiling.
 It does not measure browser FPS or replace live visual/multiplayer testing.
 Use the existing README bridge instructions to play in a browser.
+
+## Fishing presentation (gameplay branch)
+- Persistent encounter HUD displays authoritative weight, remaining pulls, boss phase and crew score shares, with owner/helper/intruder role colors. It is separate from the seeded check placement; the placement reserves the HUD's height where possible.
+- Brass-themed strike gauge (valid band exactly 23–41 of the 64-unit needle), trace marks and memory reveal/recall visuals. The existing check.js, input logs, server ticks, deadlines, shuffle and command opcodes are unchanged. No answer is shown during memory recall. Local check prediction is explicitly labeled; only server messages produce final result cards.
+- Four deterministic ordinary fish silhouettes and a unique boss sprite, each with five tail frames; family depends on weight only and has no effect on value, species or rewards. The existing atlas is extended vertically, not an additional canvas.
+- Server-confirmed payout displays a fish portrait, weight, contribution and creel/share outcome. Line endings display the actual server reason, including voluntary departure. Result cards expire after 4.2 seconds or when a new encounter begins.
+- Run `node tools/check-fishing-ui.mjs` for reveal/recall, check states, score shares and outcome display checks, alongside `node tools/check-art.mjs` and `node tools/check-parity.mjs`.

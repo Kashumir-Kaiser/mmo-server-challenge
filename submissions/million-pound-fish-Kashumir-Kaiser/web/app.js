@@ -1,6 +1,7 @@
 import { createWorldArt, CAST_MS } from "./art.js";
 import { localMap, paintIcons, portraitLayout, positionCheck, sizeScene } from "./hud.js";
-import { sequence, needle, quality, checkPosition } from "./check.js";
+import { checkPosition } from "./check.js";
+import { createFishingUI } from "./fishing-ui.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -40,9 +41,10 @@ function resize(){
   if(fight)positionCheck($("check"),$("scene"),checkSpot);
 }
 window.addEventListener("resize",resize);
-new ResizeObserver(()=>{
+const checkResize=new ResizeObserver(()=>{
   if(fight)positionCheck($("check"),$("scene"),checkSpot);
-}).observe($("check"));
+});
+checkResize.observe($("check"));checkResize.observe($("fight-hud"));
 resize();
 const harbor=()=>({x:Math.floor(x/1250)*1250,y:Math.floor(y/1250)*1250});
 function atShop(){
@@ -134,7 +136,7 @@ function connect() {
     lastMove = "";
     buffer = new Uint8Array();
     finish();
-    visualCastAt=-Infinity; visualFight=null; visualLanding=null; closeTalk();
+    visualCastAt=-Infinity; visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
     invite = 0;
     $("invite").replaceChildren();
     inventory=null;layer=0;showPanel(null);
@@ -222,6 +224,7 @@ function read(op, v) {
 }
 function finish() {
   fight = null;
+  fishingUI.finish();
   $("scene").classList.remove("fighting");
   $("check").hidden = true;
   $("standings").hidden = true;
@@ -305,6 +308,7 @@ function game(m) {
     if(fresh&&keys.size){keys.clear();move();}
     fight = m;
     $("check").hidden = false;
+    fishingUI.begin(m,me,nameFor,fresh);
     $("standings").hidden = false;
     $("invite").replaceChildren();
     $("activity").textContent =
@@ -345,6 +349,7 @@ function game(m) {
     // Cosmetic landing only for a server-confirmed personal catch.
     if (m.winner === me) visualLanding = {weight:m.weight, at:performance.now()};
     finish();
+    fishingUI.showResult(m,me,nameFor,performance.now());
     note(
       m.winner === me
         ? "Landed! Your " +
@@ -359,6 +364,7 @@ function game(m) {
   }
   if (m.type === "ended") {
     finish();
+    fishingUI.showResult(m,me,nameFor,performance.now());
     note(m.text);
   }
 }
@@ -486,6 +492,8 @@ setInterval(() => {
     $("neighbors").textContent = "No other anglers in sight.";
 }, 250);
 const art = createWorldArt(ctx, mask);
+const nameFor=id=>id===me?"You":peers.get(id)?.name||"Angler "+id;
+const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weight));
 let visualLanding = null, visualFight = null, visualCastAt = -Infinity;
 const dialogue=$("npc-dialogue"), talkButton=$("talk");
 let talking=null,lastBubblePosition="";
@@ -612,31 +620,8 @@ function scene(now) {
   $("boat").textContent=layer===1?"Go ashore · B":"Board · B";
   $("deep").hidden=!(cell&4);
   $("deep").textContent=layer===2?"Surface · V":"Dive · V";
-  if (fight) {
-    const t = elapsed(),
-      s = sequence(fight.seed);
-    $("cue").textContent = sent
-      ? quality(fight.kind, fight.seed, log, t)
-        ? "Check landed · waiting for the crew"
-        : "Missed · waiting for the crew"
-      : t < 0
-        ? "Get ready…"
-        : fight.kind === 0
-          ? "Strike when the needle enters the green band."
-          : fight.kind === 1
-            ? "Trace the trail: " + s.map((n) => n + 1).join(" → ")
-            : t < 20
-              ? "Memorize: " + s.map((n) => n + 1).join(" · ")
-              : "Repeat the pattern from memory.";
-    $("gauge").querySelector("b").style.left =
-      (needle(fight.seed, Math.max(0, t)) / 64) * 100 + "%";
-    [...$("pads").children].forEach((b, i) =>
-      b.classList.toggle(
-        "lit",
-        !sent && fight.kind === 1 && s[log.length] === i,
-      ),
-    );
-  }
+  if(fight)fishingUI.update(fight,elapsed(),log,sent);
+  fishingUI.frame(now);
   requestAnimationFrame(scene);
 }
 requestAnimationFrame(scene);

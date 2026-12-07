@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createWorldArt, CAST_MS} from '../web/art.js';
+import {fishFamily} from '../web/fish-visuals.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(480*480).fill(null);
 const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
-const fake=(isShore=false)=>({save:noop,restore:noop,translate:finite,beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(480,y+h);v++)for(let u=Math.max(0,x);u<Math.min(480,x+w);u++)coastPixels[v*480+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===480)shoreBlits++;}});
+const fake=(isShore=false)=>({clearRect:finite,save:noop,restore:noop,translate:finite,beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(480,y+h);v++)for(let u=Math.max(0,x);u<Math.min(480,x+w);u++)coastPixels[v*480+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===480)shoreBlits++;}});
 globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===480){shoreCanvases++;return fake(true);}return fake();}};return c}};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
@@ -34,6 +35,9 @@ for(let layer=0;layer<3;layer++)for(const weight of [1,350,12000,1000000])for(le
   a.catchFish(age,192,128,weight,pose);a.actor(192,128,layer|4,true,'You',age,0,0,null,pose);
   a.landed(age,192,128,weight,age);
 }
+const familyWeights=new Map();for(let w=1;w<1000;w++)familyWeights.set(fishFamily(w),w);
+assert.equal(familyWeights.size,4);familyWeights.set(4,1000000);
+for(const w of familyWeights.values()){a.fishPortrait({width:114,height:60,getContext:()=>fake()},w);const pose=a.fishingPose(1500,w,1500,1);a.catchFish(1500,192,128,w,pose);a.landed(400,192,128,w,400);}
 // All seven character roles must be reachable over their short patrol cycles.
 const cx=24.5*25,cy=cx;
 const positions=[[200,-4],[55,-15],[-49,-22],[275,0],[-24,24],[141,7],[-22,-5]];
