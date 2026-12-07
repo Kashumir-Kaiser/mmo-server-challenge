@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Local, reproducible A/B holds; does not run or alter the official workflow."""
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import time
+
+ENTRY = Path(__file__).resolve().parents[1]
+ROOT = ENTRY.parents[1]
+DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
+           "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
+           "TIDE_RX_BATCH": "1"}
+PROFILES = {
+    "default": {},
+    "scalar": {"TIDE_AOI": "scalar"},
+    "avx2": {"TIDE_AOI": "avx2"},
+    "avx512": {"TIDE_AOI": "avx512"},
+    "radix": {"TIDE_GRID_SORT": "radix"},
+    "binary": {"TIDE_GRID_LOOKUP": "binary"},
+    "rx-single": {"TIDE_RX_BATCH": "0"},
+    "movement-reference": {"TIDE_MOVEMENT": "reference"},
+    "reference": {"TIDE_AOI": "scalar", "TIDE_GRID_LOOKUP": "binary",
+                  "TIDE_MOVEMENT": "reference", "TIDE_RX_BATCH": "0"},
+    "baseline": {},  # optional older binary, not the reference profile
+}
+STAGE = re.compile(
+    r"tick (\d+) online (\d+) fanout p99 (\d+)us candidates/tick (\d+) "
+    r"bytes/player/s (\d+) tx drops (\d+) work p95/p99 (\d+)/(\d+)us "
+    r"input/sim/grid/wake p99 (\d+)/(\d+)/(\d+)/(\d+)us "
+    r"schedule_late p99 (\d+)us work_overruns (\d+)/100"
+)
+STAGE_KEYS = ("tick", "online", "fanout_p99_us", "candidates_per_tick",
+              "server_bytes_player_s", "tx_drops", "work_p95_us", "work_p99_us",
+              "input_p99_us", "sim_p99_us", "grid_p99_us", "wake_p99_us",
+              "late_p99_us", "overruns")
+
+def stage_summary(log, count, secs):
+    rows = [dict(zip(STAGE_KEYS, map(int, match.groups())))
+            for match in STAGE.finditer(log)]
+    # Last requested hold-length of five-second reports at >=99% population.
+    # Window medians are descriptive, NOT percentiles over all individual ticks.
+    eligible = [r for r in rows if r["online"] * 100 >= count * 99]
+    rows = eligible[-max(1, secs // 5):]
+    out = {"stage_windows": len(rows)}
+    if not rows:
+        return out
+    for k in ("fanout_p99_us", "work_p95_us", "work_p99_us", "input_p99_us",
+              "sim_p99_us", "grid_p99_us", "wake_p99_us", "late_p99_us",
+              "candidates_per_tick"):
+        out["median_window_" + k] = statistics.median(r[k] for r in rows)
+    out["max_window_work_p99_us"] = max(r["work_p99_us"] for r in rows)
+    out["work_overruns_in_windows"] = sum(r["overruns"] for r in rows)
+    out["last_tx_drops_cumulative"] = rows[-1]["tx_drops"]
+    return out
+
+def classify(report, code, count):
+    if code == 3 or report.get("void"):
+        return "void"
+    if not report:
+        return "no-report"
+    if code != 0 or not report.get("valid"):
+        return "invalid"
+    return "pass" if report.get("score") == count else "fail"
+
+def preflight(port):
+    sockets = []
+    try:
+        for p in range(port, port + 16):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sockets.append(s)
+            s.bind(("127.0.0.1", p))
+    finally:
+        for s in sockets:
+            s.close()
+
+def wait_ready(proc, port):
+    deadline = time.monotonic() + 30
+    wanted = set(range(port, port + 16))
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        # Linux / WSL. Verify every expected UDP socket is bound; referee
+        # checks HELLO and the actual protocol independently.
+        table = Path("/proc/net/udp").read_text().splitlines()[1:]
+        bound = {int(line.split()[1].rsplit(":", 1)[1], 16) for line in table}
+        if wanted <= bound:
+            return True
+        time.sleep(0.1)
+    return False
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+def run_case(args, profile, seed, out):
+    out.mkdir()
+    server = args.baseline_server if profile == "baseline" else args.server
+    env = os.environ.copy()
+    # Never let the caller's previous A/B settings leak into a new trial.
+    for k in DEFAULT:
+        env.pop(k, None)
+    settings = {} if profile == "baseline" else {**DEFAULT, **PROFILES[profile]}
+    env.update(settings)
+    env["HOTSPOT_SEED"] = str(seed)
+    bot_seed = seed ^ 0x5A17C0DE
+    scmd = [str(server), "--bind", "127.0.0.1", "--port", str(args.port),
+            "--ports", "16", "--terrain", str(args.terrain), "--transport", "udp"]
+    if args.workers is not None:
+        scmd += ["--workers", str(args.workers)]
+    if args.senders is not None:
+        scmd += ["--senders", str(args.senders)]
+    bcmd = [str(args.bot), "--host", "127.0.0.1", "--port", str(args.port),
+            "--ports", "16", "--seed", str(seed), "--bot-seed", str(bot_seed),
+            "--transport", "udp", "--terrain", str(args.terrain), "--mode", "hold",
+            "--count", str(args.count), "--secs", str(args.secs),
+            "--warmup", args.warmup, "--out", str(out / "referee.json")]
+    if args.bot_threads is not None:
+        bcmd += ["--threads", str(args.bot_threads)]
+    (out / "config.json").write_text(json.dumps({
+        "profile": profile, "seed": seed, "bot_seed": bot_seed,
+        "settings": settings, "server": scmd, "bot": bcmd,
+        "server_sha256": digest(server), "bot_sha256": digest(args.bot),
+        "terrain_sha256": digest(args.terrain),
+    }, indent=2) + "\n")
+    row = {"profile": profile, "seed": seed, "count": args.count,
+           "seconds": args.secs, "warmup": args.warmup}
+    code = None
+    preflight(args.port)
+    with (out / "server.log").open("w") as server_log:
+        proc = subprocess.Popen(scmd, cwd=ENTRY, env=env,
+                                stdout=server_log, stderr=subprocess.STDOUT)
+        try:
+            if not wait_ready(proc, args.port):
+                row["status"] = "startup-failed"
+            else:
+                with (out / "bot.log").open("w") as bot_log:
+                    # Official-style ramp warmup is one minute per 1000 bots.
+                    timeout = args.secs + (args.count // 1000 + 2) * 60 + 180
+                    try:
+                        code = subprocess.run(bcmd, stdout=bot_log,
+                                              stderr=subprocess.STDOUT,
+                                              timeout=timeout).returncode
+                    except subprocess.TimeoutExpired:
+                        row["status"] = "timeout"
+        finally:
+            stop(proc)
+    row["bot_exit"] = code
+    report = {}
+    if (out / "referee.json").exists():
+        try:
+            report = json.loads((out / "referee.json").read_text())
+        except (ValueError, OSError):
+            row["status"] = "bad-report"
+    row.setdefault("status", classify(report, code, args.count))
+    row["score"] = report.get("score")
+    row["odds_conclusive"] = report.get("odds_conclusive")
+    row["bytes_per_player_s"] = report.get("bytes_per_player_s")
+    steps = report.get("steps", [])
+    if steps:
+        step = steps[-1]
+        for k in ("tick_p95", "tick_p99", "input_p95", "input_p99",
+                  "visibility", "missed", "drops"):
+            row[k] = step.get(k)
+        row["failures"] = "; ".join(step.get("failures", []))
+    row.update(stage_summary((out / "server.log").read_text(errors="replace"),
+                             args.count, args.secs))
+    (out / "summary.json").write_text(json.dumps(row, indent=2) + "\n")
+    return row
+
+def positive(s):
+    n = int(s)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return n
+
+def self_test():
+    s = "tick 100 online 200 fanout p99 101us candidates/tick 300 bytes/player/s 42 tx drops 0 work p95/p99 500/900us input/sim/grid/wake p99 40/50/60/10us schedule_late p99 100us work_overruns 0/100"
+    a = stage_summary(s, 200, 300)
+    assert a["stage_windows"] == 1 and a["median_window_grid_p99_us"] == 60
+    assert stage_summary(s, 500, 300) == {"stage_windows": 0}
+    assert classify({"valid": True, "score": 200}, 0, 200) == "pass"
+    assert classify({"valid": True, "score": 0}, 0, 200) == "fail"
+    assert classify({"void": True}, 0, 200) == "void"
+    assert classify({}, 2, 200) == "no-report"
+    assert classify({"valid": False, "score": 200}, 2, 200) == "invalid"
+    print("Parser self-test: PASS")
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--self-test", action="store_true")
+    p.add_argument("--profiles", nargs="+", choices=PROFILES,
+                   default=["default", "reference"])
+    p.add_argument("--seeds", nargs="+", type=positive, default=[42])
+    p.add_argument("--count", type=positive, default=2000)
+    p.add_argument("--secs", type=positive, default=300)
+    p.add_argument("--warmup", choices=["ramp", "instant"], default="ramp")
+    p.add_argument("--port", type=positive, default=7300)
+    p.add_argument("--workers", type=positive)
+    p.add_argument("--senders", type=int)
+    p.add_argument("--bot-threads", type=positive)
+    p.add_argument("--server", type=Path, default=ENTRY / "target/release/tide-server")
+    p.add_argument("--baseline-server", type=Path)
+    p.add_argument("--bot", type=Path, default=ROOT / "target/release/tide-bot")
+    p.add_argument("--terrain", type=Path, default=ENTRY / "terrain.txt")
+    p.add_argument("--out", type=Path,
+                   default=ENTRY / "results/optimization" /
+                   dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    args = p.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    if not sys.platform.startswith("linux"):
+        p.error("use Linux or WSL2 for this runner")
+    if args.port > 65520 or (args.senders is not None and args.senders < 0):
+        p.error("port must leave room for 16 sockets; senders cannot be negative")
+    if len(set(args.seeds)) != len(args.seeds) or len(set(args.profiles)) != len(args.profiles):
+        p.error("seeds and profiles must be unique within a run")
+    if any(s >= 1 << 64 for s in args.seeds):
+        p.error("seed must fit u64")
+    if "baseline" in args.profiles and args.baseline_server is None:
+        p.error("baseline profile requires --baseline-server")
+    for name in ("server", "baseline_server", "bot", "terrain", "out"):
+        path = getattr(args, name)
+        if path is not None:
+            path = path.resolve()
+            setattr(args, name, path)
+            if name != "out" and not path.is_file():
+                p.error(f"missing {name}: {path}")
+    args.out.mkdir(parents=True, exist_ok=False)
+    print("LOCAL comparison only: server and load generator share this machine.")
+    print(f"Results: {args.out}", flush=True)
+    rows = []
+    for i, seed in enumerate(args.seeds):
+        # Reverse the order on alternating seeds to reduce systematic bias.
+        profiles = args.profiles if i % 2 == 0 else args.profiles[::-1]
+        for profile in profiles:
+            print(f"{profile}, seed={seed}: starting fresh hold", flush=True)
+            row = run_case(args, profile, seed, args.out / f"{seed}-{profile}")
+            rows.append(row)
+            fields = list(dict.fromkeys(k for r in rows for k in r))
+            with (args.out / "summary.csv").open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            print(f"{profile}, seed={seed}: {row['status']}; "
+                  f"score={row.get('score')}, p99={row.get('tick_p99')} ms",
+                  flush=True)
+            time.sleep(2)
+    return 0 if all(r["status"] == "pass" for r in rows) else 1
+
+if __name__ == "__main__":
+    sys.exit(main())

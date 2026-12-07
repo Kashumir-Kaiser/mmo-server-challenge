@@ -152,3 +152,55 @@ The job then failed because the minimal install does not expose rustdoc.
 The build gate explicitly selects --lib --bins, so it exercises the same
 unit regressions without running unrelated documentation tests. Subsequent
 changes still need their own clean-box test/conformance results.
+
+## Phase 3 validation and performance handoff
+
+Run 47869448148 on 3483f9b passed both CI jobs, including the clean Ubuntu
+24.04 submission build and referee check. The release build took 16.11 s
+and release test compilation 11.20 s; 25 unit tests passed, 3 ignored
+microbenchmarks. At 200 players the 120-second check reported 100% visibility
+(222,900 checks), 0 wrong movements (481,147), 1 ms tick-jitter p95/p99,
+45/46 ms input p95/p99, and zero missed ticks/drops. This is conformance,
+not capacity or proof of speedup.
+
+Use tools/bench.py on Linux or WSL2 to compare actual server backends.
+Build the organizer's referee once from the repository root and build this
+submission:
+
+    cargo build --release --locked -p tide-bot
+    cd submissions/million-pound-fish-Kashumir-Kaiser
+    bash build.sh
+    python3 tools/bench.py --self-test
+    python3 tools/bench.py --count 2000 --profiles default reference --seeds 42 617
+
+To isolate individual switches:
+
+    python3 tools/bench.py --count 2000 --profiles default scalar avx512 radix binary rx-single movement-reference --seeds 42 617
+
+Each trial starts a new server, uses the same terrain and paired hotspot/bot
+seeds, requests a 300 s hold after standard warmup, and records the unmodified
+referee JSON, server/bot logs, executable hashes, exact arguments and
+summary.csv under results/optimization. Trial order reverses on alternating
+seeds. Use --warmup instant only for deliberately harsher stress tests, not
+for official-style comparisons. The default 2000-player load is a starting
+point, not a capacity estimate; reduce it if the local load generator voids.
+A passing exit code alone is insufficient: check report validity and score.
+A void is not a server failure. The stage statistics summarize per-window
+percentiles; they are not whole-run percentiles. Same-host CPU/network
+contention means local results cannot establish the official AWS score.
+The server's internal game RNG is not forced deterministic.
+
+The reference profile disables the newer SIMD/direct-lookup/movement/RX
+switches, but still has the redesigned membership and send path. To compare
+against the original branch architecture, build the old d961e46 submission
+in a separate worktree and pass its executable as --baseline-server PATH
+with --profiles default baseline. Use the same current upstream referee
+and terrain. Only compare equivalent game rules. The harness is development
+tooling, not called by the official build or server. It has not yet been
+run end-to-end.
+
+Before investing in assembly, generated-C FFI or further memory-layout
+changes, run the above comparisons and a real 300 s load hold; select
+defaults from measured results on target-like hardware. Lean proofs still
+need a Lean toolchain (tools/verify-core.sh). Keep gameplay moving on its
+own branch while performance validation proceeds independently.
