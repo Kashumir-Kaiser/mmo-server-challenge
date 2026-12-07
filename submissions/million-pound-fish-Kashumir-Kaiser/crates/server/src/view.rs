@@ -1,5 +1,5 @@
 //! Stable subject phases and cache-friendly visibility snapshots.
-use crate::{game::Player, kernels::{candidate_masks, LANES}};
+use crate::{game::Player, kernels::{Dispatch, LANES}};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use tide::proto::*;
@@ -20,10 +20,51 @@ struct Record {
     flags: u8,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum GridSort {
+    Comparison,
+    Radix,
+}
+
+impl Default for GridSort {
+    fn default() -> Self {
+        match std::env::var("TIDE_GRID_SORT").as_deref().unwrap_or("comparison") {
+            "comparison" => Self::Comparison,
+            "radix" => Self::Radix,
+            value => panic!("unknown TIDE_GRID_SORT={value}; use comparison or radix"),
+        }
+    }
+}
+
+// The key range is 0..640000 (< 2^20). Two stable 10-bit passes are
+// sufficient; only 1024 counters rather than the whole cell key space.
+fn radix_pass(src: &[Record], dst: &mut [Record], shift: u32) {
+    let mut offsets = [0usize; 1024];
+    for p in src { offsets[((p.key >> shift) & 1023) as usize] += 1; }
+    let mut at = 0;
+    for n in &mut offsets { let count = *n; *n = at; at += count; }
+    for p in src {
+        let i = ((p.key >> shift) & 1023) as usize;
+        dst[offsets[i]] = *p;
+        offsets[i] += 1;
+    }
+}
+
+fn radix_sort(records: &mut [Record], scratch: &mut Vec<Record>) {
+    if records.len() < 2 { return; }
+    debug_assert!(records.iter().all(|p| p.key < 1 << 20));
+    scratch.resize(records.len(), records[0]);
+    radix_pass(records, scratch, 0);
+    radix_pass(scratch, records, 10);
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
     records: Vec<Record>,
+    radix_scratch: Vec<Record>,
+    sort: GridSort,
+    kernel: Dispatch,
     keys: Vec<u32>,
     xs: Vec<f32>,
     ys: Vec<f32>,
@@ -33,6 +74,13 @@ pub struct Grid {
     rows: Vec<usize>,
 }
 impl Grid {
+    pub fn configuration(&self) -> (&'static str, &'static str) {
+        (self.kernel.name(), match self.sort {
+            GridSort::Comparison => "comparison",
+            GridSort::Radix => "radix",
+        })
+    }
+
     pub fn rebuild(&mut self, players: &[Option<Player>]) {
         self.records.clear();
         for (slot, p) in players.iter().enumerate().filter_map(|(i,p)| Some((i,p.as_ref()?))) {
@@ -42,7 +90,10 @@ impl Grid {
                 x: p.x, y: p.y, flags: p.flags(),
             });
         }
-        self.records.par_sort_unstable_by_key(|p| p.key);
+        match self.sort {
+            GridSort::Comparison => self.records.par_sort_unstable_by_key(|p| p.key),
+            GridSort::Radix => radix_sort(&mut self.records, &mut self.radix_scratch),
+        }
         self.keys.clear();
         self.xs.clear();
         self.ys.clear();
@@ -151,7 +202,7 @@ impl View {
                 // Enumeration preserves grid order and thus the wire runs.
                 for base in (a..b).step_by(LANES) {
                     let end_at = (base + LANES).min(b);
-                    let (mut outer, entry) = candidate_masks(
+                    let (mut outer, entry) = grid.kernel.masks(
                         &grid.xs[base..end_at], &grid.ys[base..end_at],
                         p.x, p.y, radius * radius,
                     );
@@ -215,6 +266,64 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn random_records(n: usize, crowded: bool) -> Vec<Record> {
+        let mut rng = tide::rng::SplitMix64(42);
+        (0..n).map(|slot| {
+            let phase = (slot % 4) as u32;
+            let (x,y) = if crowded {
+                (190 + rng.below(21), 190 + rng.below(21))
+            } else {
+                (rng.below(400), rng.below(400))
+            };
+            Record { key: (phase * 400 + y) * 400 + x, slot, id: slot as u32 + 1,
+                x: x as f32 * 25., y: y as f32 * 25., flags: phase as u8 }
+        }).collect()
+    }
+
+    #[test]
+    fn radix_preserves_records_and_orders_all_keys() {
+        let mut scratch = Vec::new();
+        for n in [0, 1, 2, 16, 1000, 16384] {
+            for crowded in [false,true] {
+                let mut records = random_records(n,crowded);
+                if n >= 2 { records[0].key = 639999; records[1].key = 0; }
+                let mut expected = records.clone();
+                expected.sort_by_key(|p| p.key); // stable tie order
+                radix_sort(&mut records, &mut scratch);
+                for (a,b) in records.iter().zip(&expected) {
+                    assert_eq!((a.key,a.slot,a.id,a.x.to_bits(),a.y.to_bits(),a.flags),
+                        (b.key,b.slot,b.id,b.x.to_bits(),b.y.to_bits(),b.flags));
+                }
+                assert_eq!(records.len(), expected.len());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run with --ignored --nocapture"]
+    fn benchmark_grid_sort() {
+        use std::{hint::black_box,time::Instant};
+        for n in [2000, 10000, 20000, 50000] {
+            for crowded in [false, true] {
+                let initial = random_records(n,crowded);
+                let mut records = initial.clone();
+                let mut scratch = initial.clone();
+                for radix in [false,true,true,false] {
+                    let start = Instant::now();
+                    for _ in 0..100 {
+                        records.copy_from_slice(&initial);
+                        if radix { radix_sort(&mut records, &mut scratch); }
+                        else { records.par_sort_unstable_by_key(|p| p.key); }
+                        black_box(&records);
+                    }
+                    assert!(records.windows(2).all(|w| w[0].key <= w[1].key));
+                    eprintln!("grid_sort radix={radix} crowded={crowded} n={n} us/rebuild={:.2}",
+                        start.elapsed().as_secs_f64()*1e6/100.);
+                }
+            }
+        }
+    }
 
     #[test]
     fn membership_matches_set_across_dense_and_sparse_boundaries() {

@@ -52,3 +52,46 @@ This commit contains regression tests but has not been benchmarked.
 ## Receive batching
 
 Linux receives up to 16 datagrams per `recvmmsg` call with reusable 64 KiB slots. Source addresses, packet boundaries, ordering and existing per-session limits are retained. The original `recv_from` path remains on other platforms and can be selected on Linux using `TIDE_RX_BATCH=0` for A/B comparisons (also used if the kernel reports ENOSYS). GRO is intentionally not enabled. Regression tests compare visibility with a naive reference over movement, layers and ID churn, and exercise receive batching on loopback. All tests still require a Rust toolchain to execute.
+
+## Phase 2: x86 SIMD and grid sorting experiments
+
+- TIDE_AOI=auto (default): AVX2 on supported x86-64 hosts, otherwise scalar.
+  TIDE_AOI=scalar, avx2, avx512 selects a specific backend. Unsupported
+  explicit requests fail instead of executing unsupported instructions.
+  The AVX-512 path requires AVX-512F and AVX2 for the short-range fallback.
+  Both kernels use subtract, multiply, add, inclusive ordered compare;
+  no FMA, no approximate math, and no full-width load on a partial slice.
+- TIDE_GRID_SORT=comparison (default) or radix. The 640,000 possible keys
+  fit in 20 bits. Two 10-bit stable radix passes reuse a scratch vector and
+  need 1024 counters per pass. Equal-key order can differ from the old
+  unstable comparison sort; record identity and wire semantics do not.
+- Startup logs identify both backends. Existing receive batching can still
+  be disabled with TIDE_RX_BATCH=0.
+- Run isolated benchmarks (release, repeat on the same machine):
+  
+      cargo test --release --locked benchmark_aoi_kernels -- --ignored --nocapture
+      cargo test --release --locked benchmark_grid_sort -- --ignored --nocapture
+
+  Then run the real bot tests on fresh processes with each configuration:
+  scalar/comparison, avx2/comparison, avx512/comparison, avx2/radix.
+  Compare total tick work, grid p99, fanout p99, client jitter and score.
+  The microbenchmarks include tail lanes and crowded/spread keys, but not
+  membership, packet I/O or the entire tick; they do not predict capacity.
+- Regression coverage exercises every supported SIMD backend and every
+  tail size, exact boundaries, random coordinates, both spatial sort paths
+  and stable radix payload association. No measured speedup is claimed.
+
+## Upstream benchmark audit (80d274a)
+
+The new benchmark workflow changes orchestration, not the frozen core or
+protocol. It checks 200 bots for 120 seconds, ramps by 1,000/minute (last 45
+seconds judged, 500 half-step), then starts fresh processes for 300-second
+holds. It uses new HOTSPOT_SEED and bot seeds, the upstream bot binary, the
+submitted terrain file, a clean Ubuntu 24.04 c6in.2xlarge, 16 UDP ports,
+and the organizer's Linux tuning. Build must finish within 600 seconds;
+install within 1800 seconds; optional setup within 600 seconds (sysctl
+only). All code and build inputs must live inside this submission.
+Runtime defaults must work with only PORT and HOTSPOT_SEED set. Do not
+special-case the load generator, rely on fixed seeds, modify upstream files,
+or require a previous run's state. The official workflow captures recent
+server logs, so keep the stage timing line compact.

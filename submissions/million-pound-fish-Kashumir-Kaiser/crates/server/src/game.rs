@@ -78,6 +78,9 @@ fn reject(out: &mut Vec<u8>, op: u8, reason: u8) {
 impl World {
     pub fn new(seed: u64, map: TerrainMap) -> Self {
         let big = HotspotPath::new(seed, &map);
+        let grid = Grid::default();
+        let (aoi, sort) = grid.configuration();
+        eprintln!("visibility aoi={aoi} grid_sort={sort}");
         Self {
             tick: 0,
             rng: SplitMix64(
@@ -88,7 +91,7 @@ impl World {
             ),
             map,
             big,
-            grid: Grid::default(),
+            grid,
             fish: Worker::new(
                 seed ^ SystemTime::now()
                     .duration_since(UNIX_EPOCH)

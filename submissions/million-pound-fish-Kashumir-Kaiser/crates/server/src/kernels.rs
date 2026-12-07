@@ -1,5 +1,4 @@
-//! Scalar reference for visibility range classification; the fixed-width
-//! interface permits a later AVX2/AVX-512 or generated C implementation.
+//! Visibility range classification: scalar reference and dispatched x86 SIMD.
 pub const LANES: usize = 16;
 pub const ENTRY_SQ: f32 = 150.0 * 150.0;
 
@@ -25,9 +24,188 @@ pub fn candidate_masks(xs: &[f32], ys: &[f32], px: f32, py: f32, radius_sq: f32)
     (outer, entry)
 }
 
+// All selection happens outside the hot loop. Auto deliberately starts with
+// AVX2, not AVX-512: wider vectors may change the all-core frequency.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kernel {
+    Scalar,
+    Avx2,
+    Avx512,
+}
+
+impl Kernel {
+    fn supported(self) -> bool {
+        match self {
+            Self::Scalar => true,
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2 => std::is_x86_feature_detected!("avx2"),
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512 => std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx2"),
+            #[cfg(not(target_arch = "x86_64"))]
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn masks(self, xs: &[f32], ys: &[f32], px: f32, py: f32, radius_sq: f32) -> (u16, u16) {
+        // These are also the safety bounds for the native loads below.
+        assert_eq!(xs.len(), ys.len());
+        assert!(xs.len() <= LANES);
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Only the validated dispatch type can call a feature-specific
+            // function. Tests and benchmarks use select() too.
+            if self == Self::Avx512 && xs.len() == 16 {
+                // SAFETY: dispatcher verified AVX-512F, and both slices
+                // contain 16 readable floats. loadu has no alignment condition.
+                return unsafe { x86::mask16(xs.as_ptr(), ys.as_ptr(), px, py, radius_sq) };
+            }
+            if self != Self::Scalar && xs.len() >= 8 {
+                let mut out = (0u16, 0u16);
+                let blocks = xs.len() / 8;
+                for j in 0..blocks {
+                    let i = j * 8;
+                    // SAFETY: dispatcher verified AVX2; these full blocks are
+                    // within both slices, including the final full block.
+                    let (a,b) = unsafe { x86::mask8(xs[i..].as_ptr(), ys[i..].as_ptr(), px, py, radius_sq) };
+                    out.0 |= (a as u16) << i;
+                    out.1 |= (b as u16) << i;
+                }
+                let i = blocks * 8;
+                if i < xs.len() {
+                    let (a,b) = candidate_masks(&xs[i..], &ys[i..], px, py, radius_sq);
+                    out.0 |= a << i;
+                    out.1 |= b << i;
+                }
+                return out;
+            }
+        }
+        candidate_masks(xs, ys, px, py, radius_sq)
+    }
+}
+
+// Keep construction of a feature-specific kernel private. A caller cannot
+// bypass the runtime feature check by constructing a public enum variant.
+#[derive(Clone, Copy, Debug)]
+pub struct Dispatch(Kernel);
+impl Dispatch {
+    pub fn select(request: &str) -> Result<Self, String> {
+        let k = match request {
+            "auto" => if Kernel::Avx2.supported() { Kernel::Avx2 } else { Kernel::Scalar },
+            "scalar" => Kernel::Scalar,
+            "avx2" => Kernel::Avx2,
+            "avx512" => Kernel::Avx512,
+            _ => return Err(format!("unknown TIDE_AOI={request}; use auto, scalar, avx2 or avx512")),
+        };
+        if !k.supported() { return Err(format!("TIDE_AOI={request} is not supported by this CPU/OS")); }
+        Ok(Self(k))
+    }
+
+    #[inline]
+    pub fn masks(self, xs: &[f32], ys: &[f32], px: f32, py: f32, radius_sq: f32) -> (u16, u16) {
+        self.0.masks(xs, ys, px, py, radius_sq)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self.0 { Kernel::Scalar => "scalar", Kernel::Avx2 => "avx2", Kernel::Avx512 => "avx512" }
+    }
+}
+
+impl Default for Dispatch {
+    fn default() -> Self {
+        let requested = std::env::var("TIDE_AOI").unwrap_or_else(|_| "auto".into());
+        Self::select(&requested).unwrap_or_else(|e| panic!("{e}"))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::ENTRY_SQ;
+    use std::arch::x86_64::*;
+
+    // Match the scalar operation order exactly; no reciprocal approximation,
+    // no fused multiply-add, no reading past the end of a slice.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn mask8(xs: *const f32, ys: *const f32, px: f32, py: f32, r2: f32) -> (u8, u8) {
+        let dx = _mm256_sub_ps(_mm256_loadu_ps(xs), _mm256_set1_ps(px));
+        let dy = _mm256_sub_ps(_mm256_loadu_ps(ys), _mm256_set1_ps(py));
+        let d = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
+        let outer = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(d, _mm256_set1_ps(r2))) as u8;
+        let entry = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(d, _mm256_set1_ps(ENTRY_SQ))) as u8;
+        (outer, entry & outer)
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn mask16(xs: *const f32, ys: *const f32, px: f32, py: f32, r2: f32) -> (u16, u16) {
+        let dx = _mm512_sub_ps(_mm512_loadu_ps(xs), _mm512_set1_ps(px));
+        let dy = _mm512_sub_ps(_mm512_loadu_ps(ys), _mm512_set1_ps(py));
+        let d = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
+        let outer = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d, _mm512_set1_ps(r2));
+        let entry = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d, _mm512_set1_ps(ENTRY_SQ));
+        (outer, entry & outer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dispatch_boundaries_in_full_and_partial_vectors() {
+        let xs = [0., 49.999, 50., 50.001, 149.999, 150., 150.001, 155.,
+            155.001, -50., -150., -155., 90., 120., 93., 124.];
+        let ys = [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 120., 90., 124., 93.];
+        for name in ["scalar", "avx2", "avx512"] {
+            let Ok(kernel) = Dispatch::select(name) else { continue };
+            for n in 0..=LANES {
+                for r2 in [2500., 24025.] {
+                    assert_eq!(kernel.masks(&xs[..n], &ys[..n], 0., 0., r2),
+                        candidate_masks(&xs[..n], &ys[..n], 0., 0., r2), "{name} n={n}");
+                }
+            }
+        }
+        assert!(Dispatch::select("typo").is_err());
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run with --ignored --nocapture"]
+    fn benchmark_aoi_kernels() {
+        use std::{hint::black_box, time::Instant};
+        let mut rng = tide::rng::SplitMix64(42);
+        let inputs: Vec<_> = (0..8192).map(|j| {
+            let mut xs = [0.; LANES];
+            let mut ys = [0.; LANES];
+            for i in 0..LANES {
+                xs[i] = 5000. + (rng.f64() as f32 - 0.5) * 350.;
+                ys[i] = 5000. + (rng.f64() as f32 - 0.5) * 350.;
+            }
+            // Mix full blocks and tails, both radii.
+            (xs, ys, if j % 4 == 0 { 1 + j % 15 } else { 16 },
+                if j % 3 == 0 { 2500. } else { 24025. })
+        }).collect();
+        let expected = inputs.iter().map(|(x,y,n,r)| {
+            let (a,b) = candidate_masks(&x[..*n], &y[..*n], 5000., 5000., *r);
+            a as u64 + ((b as u64) << 16)
+        }).sum::<u64>() * 128;
+        let count = inputs.iter().map(|v| v.2).sum::<usize>() * 128;
+        for name in ["scalar", "avx2", "avx512"] {
+            let Ok(kernel) = Dispatch::select(name) else { continue };
+            for _ in 0..3 {
+                let start = Instant::now();
+                let mut checksum = 0u64;
+                for _ in 0..128 {
+                    for (x,y,n,r) in black_box(&inputs) {
+                        let (a,b) = kernel.masks(&x[..*n], &y[..*n], 5000., 5000., *r);
+                        checksum += a as u64 + ((b as u64) << 16);
+                    }
+                }
+                assert_eq!(black_box(checksum), expected);
+                eprintln!("aoi={} candidates={} ns/candidate={:.3}", name, count,
+                    start.elapsed().as_secs_f64() * 1e9 / count as f64);
+            }
+        }
+    }
+
     #[test]
     fn inclusive_boundaries_and_partial_vectors() {
         let xs = [0., 49.999, 50., 50.001, 149.999, 150., 150.001, 155., 155.001];
@@ -39,6 +217,8 @@ mod tests {
     }
     #[test]
     fn scalar_masks_match_original_arithmetic() {
+        let variants: Vec<_> = ["scalar", "avx2", "avx512"].into_iter()
+            .filter_map(|name| Dispatch::select(name).ok()).collect();
         let mut rng = tide::rng::SplitMix64(42);
         for n in 0..=LANES {
             for _ in 0..1000 {
@@ -61,6 +241,10 @@ mod tests {
                         }
                     }
                     assert_eq!((outer, entry), want);
+                    for kernel in &variants {
+                        assert_eq!(kernel.masks(&xs[..n], &ys[..n], px, py, radius * radius),
+                            want, "{} n={n} radius={radius}", kernel.name());
+                    }
                 }
             }
         }
