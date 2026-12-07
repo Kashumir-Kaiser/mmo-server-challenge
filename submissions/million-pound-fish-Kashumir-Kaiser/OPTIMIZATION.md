@@ -95,3 +95,7 @@ Runtime defaults must work with only PORT and HOTSPOT_SEED set. Do not
 special-case the load generator, rely on fixed seeds, modify upstream files,
 or require a previous run's state. The official workflow captures recent
 server logs, so keep the stage timing line compact.
+
+## Lean and generated C prototype
+
+See verified/README.md and tools/verify-core.sh. The Lean specification models integer constants, Boolean visibility, phase scheduling and frame capacity; its emitter includes scalar, AVX2 and AVX-512 C kernels with explicit intrinsics. The checked-in C header is the expected emitter output. The development-only verification script checks proof elaboration, generated output, JSON constants and C parity. The production build remains Rust-only; no runtime Lean dependency or native C FFI claim. Proofs and generated parity must be run before describing this as verified.
