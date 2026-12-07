@@ -15,6 +15,7 @@
 
 mod fish;
 mod game;
+mod kernels;
 mod net;
 mod udp;
 mod view;

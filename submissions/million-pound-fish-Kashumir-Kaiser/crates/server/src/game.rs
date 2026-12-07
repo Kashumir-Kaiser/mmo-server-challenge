@@ -353,32 +353,59 @@ impl World {
         totals
     }
 }
+// Stage timing measures actual server work (not client-side tick jitter).
+// Fixed 100-tick windows, with nearest-rank p95 and p99.
+fn micros(d: Duration) -> u64 { d.as_micros() as u64 }
+
 pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     let mut deadline = Instant::now();
     let mut scratch = Vec::new();
-    let mut samples = Vec::with_capacity(100);
+    let mut samples = Vec::<[u64; 7]>::with_capacity(100);
     let (mut candidates, mut bytes) = (0, 0);
     loop {
+        let start = Instant::now();
         for io in &ios {
             std::mem::swap(&mut *io.inbox.lock().unwrap(), &mut scratch);
-            for ev in scratch.drain(..) {
-                w.event(ev)
-            }
+            for ev in scratch.drain(..) { w.event(ev) }
         }
+        let input_done = Instant::now();
         w.simulate();
+        let sim_done = Instant::now();
         w.grid.rebuild(&w.players);
-        let start = Instant::now();
+        let grid_done = Instant::now();
         let (b, c) = w.fanout(&stats);
-        samples.push(start.elapsed().as_micros());
+        let fan_done = Instant::now();
         bytes += b;
         candidates += c;
-        for io in &ios {
-            io.tick_flush()
-        }
+        for io in &ios { io.tick_flush() }
         w.tick += 1;
+        let done = Instant::now();
+        samples.push([
+            micros(input_done - start),
+            micros(sim_done - input_done),
+            micros(grid_done - sim_done),
+            micros(fan_done - grid_done),
+            micros(done - fan_done),
+            micros(done - start),
+            micros(start.saturating_duration_since(deadline)),
+        ]);
         if samples.len() == 100 {
-            samples.sort_unstable();
-            eprintln!("tick {} online {} fanout p99 {}us candidates/tick {} bytes/player/s {} tx drops {}",w.tick,w.ids.len(),samples[98],candidates/100,bytes/5/w.ids.len().max(1) as u64,stats.tx_drops.load(Ordering::Relaxed));
+            let mut p95 = [0; 7];
+            let mut p99 = [0; 7];
+            let mut values = [0; 100];
+            for stage in 0..7 {
+                for (i, s) in samples.iter().enumerate() { values[i] = s[stage]; }
+                values.sort_unstable();
+                p95[stage] = values[94];
+                p99[stage] = values[98];
+            }
+            let overruns = samples.iter().filter(|s| s[5] > 50_000).count();
+            eprintln!(
+                "tick {} online {} fanout p99 {}us candidates/tick {} bytes/player/s {} tx drops {} work p95/p99 {}/{}us input/sim/grid/wake p99 {}/{}/{}/{}us schedule_late p99 {}us work_overruns {}/100",
+                w.tick, w.ids.len(), p99[3], candidates / 100,
+                bytes / 5 / w.ids.len().max(1) as u64, stats.tx_drops.load(Ordering::Relaxed),
+                p95[5], p99[5], p99[0], p99[1], p99[2], p99[4], p99[6], overruns
+            );
             samples.clear();
             bytes = 0;
             candidates = 0;
