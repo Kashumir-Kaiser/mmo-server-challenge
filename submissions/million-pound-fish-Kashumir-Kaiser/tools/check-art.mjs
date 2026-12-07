@@ -9,7 +9,8 @@ const fake=(isShore=false)=>({save:noop,restore:noop,translate:finite,beginPath:
 globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===480){shoreCanvases++;return fake(true);}return fake();}};return c}};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
-const a=createWorldArt(fake(),mask);
+const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
+const a=createWorldArt(fake(),mask,village);
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
 // Pixel-level classification checks the actual raster, including decals.
@@ -36,10 +37,10 @@ for(let layer=0;layer<3;layer++)for(const weight of [1,350,12000,1000000])for(le
 }
 // All seven character roles must be reachable over their short patrol cycles.
 const cx=24.5*25,cy=cx;
-const positions=[[200,-4],[55,-15],[-49,-22],[275,0],[-24,24],[141,7],[-22,-5]];
+const positions=village.people;
 for(let job=0;job<7;job++){
   const [bx,by]=positions[job];let found=false;
-  for(let t=0;t<11000;t+=151){
+  for(let t=0;t<32000;t+=151){
     a.town(t,cx+bx,cy+by,0);
     const n=a.npcNear(cx+bx,cy+by,job,0);
     if(n){assert.equal(n.job,job);assert(n.character.name);assert.equal(n.character.lines.length,2);
@@ -48,6 +49,17 @@ for(let job=0;job<7;job++){
   }
   assert(found,'NPC not reachable: '+job);
 }
+let prior=null,entered=false,left=false;
+for(let time=0;time<62000;time+=50){
+  const kai=a.town(time,cx+95,cy,0,true).find(n=>n.job===5);
+  assert(kai,'Dockhand disappeared along a continuous route');
+  assert(mask(Math.floor(kai.wx/25),Math.floor(kai.wy/25))&1);
+  if(prior!==null)assert(Math.abs(kai.wx-prior)<1.1,'Dockhand jumped');
+  if(kai.wx>=cx+180)entered=true;
+  if(entered&&kai.wx<=cx+15)left=true;
+  prior=kai.wx;
+}
+assert(left,'Dockhand must leave the pier and reach the green');
 a.town(0,cx,cy,2);assert.equal(a.npcNear(cx,cy),null);
 a.town(0,cx,cy,0);assert.equal(a.npcNear(cx+1000,cy+1000),null);
 for(let layer=0;layer<3;layer++){

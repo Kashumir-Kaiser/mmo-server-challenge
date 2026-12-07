@@ -6,7 +6,7 @@ export const CAST_MS = 760;
 const hash = (x,y) => (Math.imul(x+17, 374761393) ^ Math.imul(y+31, 668265263)) >>> 0;
 const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w,height:h});
 
-export function createWorldArt(ctx, mask) {
+export function createWorldArt(ctx, mask, village) {
   let W = 384, H = 256;
   const atlas = canvas(512,512), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
@@ -185,7 +185,7 @@ export function createWorldArt(ctx, mask) {
     r(11,12,6,7,'#8a654b');r(77,14,4,4,'#805c43');
   });
   // Seven original NPC homes, baked into static terrain chunks.
-  const homeSlots=[[8,-1],[2,-2],[-2,-2],[3,-1],[-2,2],[4,1],[0,-2]];
+  const homeSlots=village.homes;
   const homes=homeSlots.map((_,job)=>sprite(32,32,(r,p)=>{
     const dark='#513f39',timber='#8c674c',cream='#ead6ac',glass='#699c9a',light='#efd78b';
     r(2,28,28,3,'#71844f');
@@ -241,7 +241,11 @@ export function createWorldArt(ctx, mask) {
   const tree=Array.from({length:3},(_,v)=>sprite(17,23,(r,p)=>{
     const c=['#3e6550','#507b59','#679368','#8eaf75'];
     r(4,20,12,2,'#6b8452');r(7,15,3,7,'#705b43');r(7,16,1,5,'#ac875b');
-    if(v===2){p([[8,1],[13,4],[16,10],[15,15],[11,18],[4,18],[1,14],[1,8],[4,3]],c[0]);p([[8,2],[13,5],[14,11],[10,15],[4,15],[3,10],[4,5]],c[1]);r(6,4,4,2,c[3]);r(4,8,4,2,c[2]);r(9,11,4,2,c[2]);}
+    if(v===1){
+      p([[1,8],[4,4],[9,2],[13,4],[16,8],[16,14],[12,18],[5,18],[1,14]],'#526b4a');
+      p([[2,8],[6,4],[11,4],[15,8],[13,14],[5,15],[2,12]],'#91a858');
+      r(3,8,6,2,'#b2bf72');for(const [x,y] of [[4,10],[10,7],[12,12]]){r(x,y,3,3,'#b85c48');r(x,y,1,1,'#f1ab79');}
+    }else if(v===2){p([[8,1],[13,4],[16,10],[15,15],[11,18],[4,18],[1,14],[1,8],[4,3]],c[0]);p([[8,2],[13,5],[14,11],[10,15],[4,15],[3,10],[4,5]],c[1]);r(6,4,4,2,c[3]);r(4,8,4,2,c[2]);r(9,11,4,2,c[2]);}
     else for(let i=0;i<3;i++){const y=1+i*5,b=4+i*2;p([[8,y],[8+b,y+8],[8+b,y+10],[8-b,y+10],[8-b,y+8]],c[0]);p([[8,y+1],[8+b-2,y+8],[8-b+1,y+8]],c[1]);p([[8,y+1],[8,y+8],[8-b+1,y+8]],c[2]);}
     r(7,2,1,2,c[3]);
   }));
@@ -480,6 +484,52 @@ export function createWorldArt(ctx, mask) {
       for(const [wx,wy,dir,phase] of tile.waves)c.waves.push([sx+wx,sy+wy,1,dir,(phase+(hash(Math.floor(x/50),Math.floor(y/50))%6))%6]);
     }else if((m&2)&&!tile?.band&&h%3===0)c.waves.push([sx+h%11,sy+4+((h>>>8)%20),0,0,h>>>12]);
   }
+  const key=(x,y)=>x+","+y;
+  const roads=new Set();
+  for(const [x0,y0,x1,y1] of village.roads){
+    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++)roads.add(key(x,y));
+  }
+  const beds=new Set(village.beds.map(([x,y])=>key(x,y)));
+  const groves=new Map(village.trees.map(([x,y,kind])=>[key(x,y),kind]));
+  const boards=new Set(village.signs.map(([x,y])=>key(x,y)));
+  function paintVillage(g,x,y,sx,sy,seed){
+    const cell=key(x,y);
+    const rect=(dx,dy,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+dx,sy+dy,w,h);};
+    if(roads.has(cell)){
+      const west=roads.has(key(x-1,y)),east=roads.has(key(x+1,y));
+      const north=roads.has(key(x,y-1)),south=roads.has(key(x,y+1));
+      for(const [inset,color] of [[0,'#988d63'],[1,'#c9b98b']]){
+        const lo=9+inset,hi=23-inset;
+        rect(west?0:lo,lo,(east?32:hi)-(west?0:lo),hi-lo,color);
+        rect(lo,north?0:lo,hi-lo,(south?32:hi)-(north?0:lo),color);
+      }
+      rect(13,15,3,1,'#b09f79');
+    }
+    if(x===-2&&y===1){
+      rect(4,18,22,8,'#738554');rect(7,14,15,9,'#6d756b');
+      rect(8,16,13,5,'#afaaa0');rect(10,17,4,1,'#dbcaab');
+      rect(8,8,2,9,'#79583d');rect(19,8,2,9,'#79583d');
+      rect(6,7,17,3,'#6c5140');rect(8,5,13,2,'#a76b50');rect(10,4,9,1,'#d08e63');
+      rect(14,10,1,7,'#c8b28a');
+    }
+    if(x===-1&&y===2)for(const top of [5,20]){
+      rect(5,top,15,2,'#70543b');rect(5,top+2,15,2,'#cda778');
+      rect(7,top+4,2,2,'#654f3a');rect(16,top+4,2,2,'#654f3a');
+    }
+    const house=homeSlots.findIndex(([hx,hy])=>hx===x&&hy===y);
+    if(house>=0){blit(g,homes[house],sx,sy);return;}
+    if(groves.has(cell)){blit(g,tree[groves.get(cell)],sx+7,sy+5);return;}
+    if(beds.has(cell)){
+      rect(2,3,28,7,'#876647');rect(3,4,26,5,'#674f3e');
+      for(let i=0;i<7;i++){
+        const bx=4+i*3,by=3+(i%2);
+        rect(bx+1,by,1,4,'#59864c');rect(bx,by-1,3,2,['#d98a84','#f5cd7d','#e5b4cd'][(seed+i)%3]);
+        rect(bx+1,by-1,1,1,'#fff0b5');
+      }
+    }
+    if(boards.has(cell))blit(g,sign,sx+1,sy+1);
+    if(x===4&&y===1)blit(g,props[0],sx+1,sy+3);
+  }
   function chunk(cx,cy){
     const key=cy*64+cx;let c=chunks.get(key);
     if(c){chunks.delete(key);chunks.set(key,c);return c;}
@@ -512,16 +562,7 @@ export function createWorldArt(ctx, mask) {
             g.fillStyle='#cbab79';g.fillRect(sx+12+k*7,sy+7-k*2,5,16+k*4);
           }
         }
-        // Keep island centers and the east approach to the pier visibly open.
-        if((dy===0&&dx>=-3&&dx<=3)||(Math.abs(dx)<=1&&Math.abs(dy)<=2)){
-          g.fillStyle='#bdaf7c';g.fillRect(sx+(dy===0?0:10),sy+(dy===0?10:0),dy===0?32:12,dy===0?12:32);
-          g.fillStyle='#d3c292';g.fillRect(sx+(dy===0?3:11),sy+(dy===0?11:3),dy===0?24:1,dy===0?1:24);
-        }
-        const home=homeSlots.findIndex(([hx,hy])=>hx===dx&&hy===dy);
-        if(home>=0)blit(g,homes[home],sx,sy);
-        else if(dx===2&&dy===1)blit(g,props[h%2],sx+9,sy+9);
-        else if(Math.abs(dx)+Math.abs(dy)>2&&Math.abs(dx)+Math.abs(dy)<=5&&!(dy===0&&dx>=0)&&h%4===0)blit(g,tree[(h>>>3)%3],sx+7,sy+4);
-        else if(h%7===0&&Math.abs(dx)+Math.abs(dy)>1&&Math.abs(dx)+Math.abs(dy)<=5)blit(g,props[2+h%2],sx+9,sy+10);
+        paintVillage(g,dx,dy,sx,sy,h);
       } else if(m===3){
         blit(g,water[0][h%4],sx,sy);
         for(const by of [2,26]){
@@ -568,60 +609,48 @@ export function createWorldArt(ctx, mask) {
   const wave=(t)=>.5-.5*Math.cos(t*2*Math.PI);
   // Every island has seven local decorative occupations. Paths are short,
   // deterministic and restricted to existing land/pier cells.
-  const townspeople=[
-    [0, 200, -4, 0, 0],    // fishmonger by the village store
-    [1, 55,-15, 0, 0],    // rodsmith by workshop porch
-    [2,-49,-22, 0, 0],    // innkeeper
-    [3,275,  0, 0, 0],    // harbormaster at pier entrance
-    [4,-24, 24, 0, 0],    // elder in square
-    [5,141,  7,46, 0],    // dockhand carries crates along lower pier
-    [6,-22, -5,42, 0],    // villager crossing the square
-  ];
   const characters=[
     {name:'Maris',role:'Fishmonger',lines:['Fresh from the tide, darling! The sea provides if you listen.','My blue awning keeps the catch cool. Bring your best fish to the pier.']},
     {name:'Bram',role:'Rodsmith',lines:['A rod is only as strong as its weakest knot.','Hear that hammer? I make gear that can stand up to the deep.']},
     {name:'Nessa',role:'Innkeeper',lines:['Salt on your boots? You must have had a fine morning.','The inn smells of seaweed bread and warm tea. Make yourself at home.']},
     {name:'Orin',role:'Ferry captain',lines:['Welcome aboard, angler. Mind the shoal bearing before you sail.','Board a skiff at the pier. The open sea is no place for wet boots.']},
-    {name:'Old Tern',role:'Elder',lines:['The ocean speaks softly, until it has something important to say.','They say a fish larger than a ship sleeps beneath the central lake.']},
+    {name:'Old Tern',role:'Village head',lines:['The ocean speaks softly, until it has something important to say.','They say a fish larger than a ship sleeps beneath the central lake.']},
     {name:'Kai',role:'Dockhand',lines:['Another crate, another tide. Good to see a new face!','The gulls steal more bait than the fish around here.']},
     {name:'Luma',role:'Villager',lines:['I collect shells with little spirals. Each one is a tiny sea story.','Look for the lavender roof. That is where I keep my treasures.']},
   ];
   const townActors=characters.map((character,job)=>({character,job,visible:false}));
-  function town(now,x,y,layer,placeSprite=null){
+  function town(now,x,y,layer,defer=false){
     for(const npc of townActors)npc.visible=false;
-    if(layer===2)return;
+    const visible=[];
+    if(layer===2)return visible;
     const ix=Math.floor(x/1250),iy=Math.floor(y/1250);
-    if(ix<0||ix>7||iy<0||iy>7)return;
+    if(ix<0||ix>7||iy<0||iy>7)return visible;
     const cx=(ix*50+24.5)*25,cy=(iy*50+24.5)*25;
-    if(Math.abs(cx-x)>360||Math.abs(cy-y)>260)return;
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE);
-    for(let i=0;i<townspeople.length;i++){
-      const [job,bx,by,dx,dy]=townspeople[i],seed=hash(ix*11+i,iy);
-      const t=((now+seed%8000)%(i===5?10400:8400))/(i===5?10400:8400);
-      let q=0,dir=0,walking=false;
-      if(dx||dy){
-        if(t<.12)q=0;
-        else if(t<.44){q=(t-.12)/.32;walking=true;}
-        else if(t<.62)q=1;
-        else if(t<.94){q=1-(t-.62)/.32;walking=true;dir=1;}
-        else dir=1;
-      }
-      const wx=cx+bx+dx*q,wy=cy+by+dy*q,m=tileMask(Math.floor(wx/25),Math.floor(wy/25));
-      if(!(m&1))continue;
-      let px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
-      if(px<-25||px>W+25||py<-25||py>H+25)continue;
-      if(placeSprite) [px,py]=placeSprite(px,py);
-      const f=walking?1+Math.floor(q*Math.abs(dx||dy)/4)%2:job<4?3+Math.floor((now+seed%900)/650)%2:0;
-      blit(ctx,towns[job][dir][f],px-12,py-23);
-      const npc=townActors[job];
-      npc.visible=true;npc.wx=wx;npc.wy=wy;npc.px=px;npc.py=py;npc.village=iy*8+ix;
-      // A nearby-only label distinguishes scenery from network players.
-      if(Math.abs(wx-x)+Math.abs(wy-y)<95){
-        ctx.font='8px monospace';ctx.textAlign='center';ctx.fillStyle='#18363b';ctx.fillText(npc.character.name,px+1,py-27);
-        ctx.fillStyle='#e5d3a7';ctx.fillText(npc.character.name,px,py-28);
-        ctx.fillStyle='#ccae70';ctx.fillRect(px-1,py-32,3,2);
-      }
+    for(const npc of townActors){
+      const [bx,by,length]=village.people[npc.job],seed=hash(ix*11+npc.job,iy);
+      // Walk the whole route at constant speed and pause only at its ends.
+      const duration=length*55,pause=1100;
+      const phase=(now+seed%12000)%(2*(duration+pause)),returning=phase>=duration+pause;
+      const progress=clamp(phase-(returning?duration+pause:0)-pause,0,duration);
+      const distance=returning?length-progress/55:progress/55;
+      const wx=cx+bx+distance,wy=cy+by;
+      const px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
+      if(px<-25||px>W+25||py<-25||py>H+25||!(tileMask(Math.floor(wx/25),Math.floor(wy/25))&1))continue;
+      const walking=progress>0&&progress<duration;
+      const frame=walking?1+Math.floor(distance/4)%2:npc.job<4?3+Math.floor((now+seed%900)/650)%2:0;
+      Object.assign(npc,{visible:true,wx,wy,px,py,village:iy*8+ix,sprite:towns[npc.job][returning&&length?1:0][frame]});
+      visible.push(npc);
+      if(!defer)drawTownActor(npc);
     }
+    return visible;
+  }
+  function drawTownActor(npc){blit(ctx,npc.sprite,npc.px-12,npc.py-23);}
+  function townLabel(npc,marker){
+    ctx.font='8px monospace';ctx.textAlign='center';
+    const label=(marker?marker+' ':'')+npc.character.name;
+    ctx.fillStyle='#18363b';ctx.fillText(label,npc.px+1,npc.py-27);
+    ctx.fillStyle=marker?'#ffdc82':'#f1deb0';ctx.fillText(label,npc.px,npc.py-28);
   }
   // At most seven reused records; local proximity and sprite hit tests.
   function npcNear(x,y,job=-1,village=-1,px=null,py=null){
@@ -772,5 +801,5 @@ export function createWorldArt(ctx, mask) {
     blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
   }
-  return {world,town,npcNear,actor,catchFish,fishingPose,castPose,landed};
+  return {world,town,drawTownActor,townLabel,npcNear,actor,catchFish,fishingPose,castPose,landed};
 }

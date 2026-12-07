@@ -1,5 +1,7 @@
 import { createWorldArt, CAST_MS } from "./art.js";
-import { localMap, paintIcons, portraitLayout, positionCheck, sizeScene } from "./hud.js";
+import { paintIcons, positionCheck, sizeScene } from "./hud.js";
+import { harborChart } from "./chart.js";
+import { fieldPack } from "./pack.js";
 import { sequence, needle, quality, checkPosition } from "./check.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -22,7 +24,10 @@ let sock,
   invite = 0;
 const peers = new Map(),
   keys = new Set();
-const terrain = (await (await fetch("terrain.txt")).text())
+const [mapText,village]=await Promise.all([
+  fetch("terrain.txt").then(r=>r.text()),fetch("village.json").then(r=>r.json())
+]);
+const terrain = mapText
   .trim()
   .split(/\r?\n/)
   .slice(2);
@@ -33,7 +38,8 @@ const mask = (cx, cy) =>
     16,
   );
 let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity;
-const minimap=localMap($("minimap"),mask);
+const chart=harborChart($("minimap"),$("big-map"),localStorage);
+const pack=fieldPack($);
 paintIcons($);
 function resize(){
   sizeScene($("sea"));
@@ -56,13 +62,42 @@ function atCaptain(){
 function showPanel(id){
   panel=id;
   $("panel").hidden=!id;
-  for(const name of ["inventory","shop","social"])$(name).hidden=name!==id;
+  for(const name of ["inventory","shop","social","chart","head-chat"])$(name).hidden=name!==id;
   if(!id){document.activeElement?.blur();return;}
   closeTalk();keys.clear();move();
-  $("panel-title").textContent={inventory:"Inventory",shop:"Pier shop",social:"Nearby anglers"}[id];
-  if(id==="inventory")act("bag",{page:0});
+  $("panel-title").textContent={inventory:"Angler’s pack",shop:"Pier shop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head"}[id];
+  if(id==="inventory"){
+    act("bag",{page:0});
+    const slot=$("inventory").querySelector('[data-slot="0"]');
+    if(slot){slot.focus({preventScroll:true});return;}
+  }
+  if(id==="chart")chart.recenter(x,y);
+  if(id==="head-chat"){headMenu();$("quest-choice").focus({preventScroll:true});return;}
   $("close").focus({preventScroll:true});
 }
+$("map-toggle").onclick=()=>{if(me&&!fight)showPanel(panel==="chart"?null:"chart");};
+$("zoom-in").onclick=()=>chart.zoom(.8);
+$("zoom-out").onclick=()=>chart.zoom(1.25);
+$("map-center").onclick=()=>chart.recenter(x,y);
+function headMenu(){
+  const status=inventory?.quest||"available";
+  const choices={
+    available:["Quest: Your first fish","Welcome to the green. Would you bring me news of your first catch? The fishing pier lies east."],
+    active:["Quest: Your first fish","Stand on the pier, cast with Space and land a fish. Then come tell me how it went."],
+    ready:["Quest: Report your first catch","You landed one! Tell me about it and take a crafting material. The fish stays in your pack."],
+    complete:["Quest: Your first fish ✓","The village has another angler. The pier workshop can put that material to good use."]
+  };
+  $("quest-choice").textContent=choices[status][0];$("head-speech").textContent=choices[status][1];
+}
+$("quest-choice").onclick=()=>{
+  const status=inventory?.quest;
+  if(status==="available"||status==="ready")act("first_fish",{turn_in:status==="ready"});
+  else headMenu();
+};
+$("help-choice").onclick=()=>{
+  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 for patterns, I for your pack, M for your chart and Esc to close. On touch, use the on-screen controls.";
+};
+$("bye-choice").onclick=()=>showPanel(null);
 $("pack").onclick=()=>showPanel(panel==="inventory"?null:"inventory");
 $("crew").onclick=()=>showPanel(panel==="social"?null:"social");
 $("close").onclick=()=>showPanel(null);
@@ -137,7 +172,7 @@ function connect() {
     visualCastAt=-Infinity; visualFight=null; visualLanding=null; closeTalk();
     invite = 0;
     $("invite").replaceChildren();
-    inventory=null;layer=0;showPanel(null);
+    chart.reset(null,mask);pack.reset();inventory=null;layer=0;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("login").querySelector("button").disabled = false;
@@ -239,19 +274,18 @@ function game(m) {
         act("resume", { token: localStorage.getItem("mpf-token") });
     }, 1500);
   }
-  if (m.type === "token") localStorage.setItem("mpf-token", m.token);
+  if (m.type === "token") {
+    localStorage.setItem("mpf-token",m.token);chart.reset(m.token,mask);
+  }
   if (m.type === "bag") {
     bagPage=m.page;
     $("page").textContent=(m.page+1)+" / "+m.pages;
     $("prev").disabled=!m.page;$("next").disabled=m.page+1>=m.pages;
-    const rows=m.items.map(([weight,value])=>{
-      const row=document.createElement("li");row.textContent=weight.toLocaleString()+" lb fish · "+value+" coins";return row;
-    });
-    $("items").replaceChildren(...rows);
-    if(!rows.length)$("items").textContent="Your creel is empty.";
+    pack.bag(m);
   }
   if (m.type === "inventory") {
-    inventory=m;
+    inventory=m;pack.update(m);
+    if(panel==="head-chat")headMenu();
     if(panel==="inventory")act("bag",{page:bagPage});
     for (const part of ["blank", "line"]) {
       const level = m[part];
@@ -266,7 +300,6 @@ function game(m) {
       $(part).disabled = level >= 4 || Boolean(m.finish);
     }
     $("cash").textContent = m.cash;
-    $("mat").textContent = m.material;
     $("catchCount").textContent = m.count;
     $("latest").textContent = m.fish
       ? "Latest catch · " +
@@ -275,8 +308,6 @@ function game(m) {
         m.fish[1] +
         " coins"
       : "Your creel is empty.";
-    $("gear").textContent =
-      "Blank " + (m.blank + 1) + " · Line " + (m.line + 1);
     $("claim").hidden = !m.finish;
     $("goal").textContent = m.finish
       ? "Commission underway. Claim it after five seconds."
@@ -410,9 +441,9 @@ for (const event of ["keydown", "keyup"])
     const k = direction(e.key.toLowerCase());
     const press=event==="keydown"&&!e.repeat;
     if(k==="escape"&&press){e.preventDefault();if(panel)showPanel(null);else if(fight)act("leave");else closeTalk();return;}
-    if(press&&(k==="p"||(!fight&&k==="i"))){
+    if(press&&(k==="p"||(!fight&&(k==="i"||k==="m")))){
       e.preventDefault();
-      const id=k==="i"?"inventory":"social";
+      const id=k==="i"?"inventory":k==="m"?"chart":"social";
       showPanel(panel===id?null:id);return;
     }
     if(panel){
@@ -421,7 +452,18 @@ for (const event of ["keydown", "keyup"])
         const idx=options.indexOf(document.activeElement);
         e.preventDefault();options[(idx+(e.shiftKey?-1:1)+options.length)%options.length]?.focus();
       }
-      if(press&&panel==="inventory"&&(k==="a"||k==="d"))$(k==="a"?"prev":"next").click();
+      if(event==="keydown"&&panel==="inventory"&&pack.navigate(k))e.preventDefault();
+      if(event==="keydown"&&panel==="chart"){
+        const step=4;
+        if(["w","s","a","d"].includes(k)){e.preventDefault();chart.pan(k==="a"?-step:k==="d"?step:0,k==="w"?-step:k==="s"?step:0);}
+        if(k==="+"||k==="=")chart.zoom(.8);
+        if(k==="-")chart.zoom(1.25);
+      }
+      if(press&&panel==="head-chat"){
+        const choices=[...$("head-choices").querySelectorAll("button")];
+        if(k==="w"||k==="s"){e.preventDefault();choices[(choices.indexOf(document.activeElement)+(k==="w"?2:1))%3].focus();}
+        if(k==="e"&&choices.includes(document.activeElement)){e.preventDefault();document.activeElement.click();}
+      }
       return;
     }
     if(fight){
@@ -447,6 +489,7 @@ window.onblur = () => {
 };
 for (const b of $("dpad").children) {
   b.onpointerdown = (e) => {
+    if(!me||panel||fight)return;
     b.setPointerCapture(e.pointerId);
     keys.add(b.dataset.key);
     move();
@@ -485,7 +528,7 @@ setInterval(() => {
   if (!nearby.length)
     $("neighbors").textContent = "No other anglers in sight.";
 }, 250);
-const art = createWorldArt(ctx, mask);
+const art = createWorldArt(ctx, mask, village);
 let visualLanding = null, visualFight = null, visualCastAt = -Infinity;
 const dialogue=$("npc-dialogue"), talkButton=$("talk");
 let talking=null,lastBubblePosition="";
@@ -494,6 +537,7 @@ function closeTalk(){
 }
 function talkTo(npc){
   if(!me||fight||layer===2||!npc){closeTalk();return;}
+  if(npc.job===4){showPanel("head-chat");return;}
   const same=talking?.job===npc.job&&talking?.village===npc.village;
   const line=same?talking.line+1:0;
   if(line>=npc.character.lines.length){closeTalk();return;}
@@ -507,6 +551,10 @@ function talkNearby(){
   const npc=talking?art.npcNear(x,y,talking.job,talking.village):art.npcNear(x,y);
   talkTo(npc);
 }
+function nearbySign(){
+  const h=harbor();
+  return village.signs.find(([dx,dy])=>Math.hypot(x-h.x-612.5-dx*25+6,y-h.y-612.5-dy*25+6)<17);
+}
 function interact(){
   if(!me||fight||panel)return;
   if(atCaptain()){
@@ -514,12 +562,13 @@ function interact(){
     else note("Captain Orin · Catch a fish, harvest it at the blue shop and claim your first blank. Then I can take you across.");
   }else if(atShop())showPanel("shop");
   else if(mask(Math.floor(x/25),Math.floor(y/25))===3)$("boat").click();
+  else if(layer===0&&nearbySign()&&!talking)note(nearbySign()[2]);
   else talkNearby();
 }
 talkButton.onclick=interact;
 dialogue.onclick=interact;
 $("sea").addEventListener("click",e=>{
-  if(!me||fight||layer===2)return;
+  if(!me||fight||layer===2||panel)return;
   const b=$("sea").getBoundingClientRect();
   if(!b.width||!b.height)return;
   const npc=art.npcNear(x,y,-1,-1,(e.clientX-b.left)*ctx.canvas.width/b.width,(e.clientY-b.top)*ctx.canvas.height/b.height);
@@ -528,10 +577,12 @@ $("sea").addEventListener("click",e=>{
 function updateTalk(){
   const near=me&&!fight&&layer!==2?art.npcNear(x,y):null;
   const edge=mask(Math.floor(x/25),Math.floor(y/25))===3;
-  const action=atCaptain()?"Ferry · E":atShop()?"Shop · E":edge?(layer?"Go ashore · E":"Board · E"):near?"Talk · E":"Interact · E";
-  talkButton.disabled=!me||(!near&&!atCaptain()&&!atShop()&&!edge);
+  const sign=layer===0&&nearbySign();
+  const action=atCaptain()?"Ferry · E":atShop()?"Shop · E":edge?(layer?"Go ashore · E":"Board · E"):sign?"Read sign · E":near?"Talk · E":"Interact · E";
+  talkButton.disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge);
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
+  if(panel==="head-chat"&&!art.npcNear(x,y,4))showPanel(null);
   if(!talking)return;
   const npc=near?art.npcNear(x,y,talking.job,talking.village):null;
   if(!npc){closeTalk();return;}
@@ -560,17 +611,19 @@ function scene(now) {
     ox = Math.round(W / 2 - x * scale),
     oy = Math.round(H / 2 - y * scale);
   art.world(now, x, y, layer);
-  const layout=portraitLayout(W/2,H/2);
-  art.town(now,x,y,layer,layout.place);
+  const villagers=art.town(now,x,y,layer,true);
+  const actors=villagers.map(npc=>({y:npc.py,id:-10+npc.job,npc}));
+  const playerSprites=[];
   // Existing interpolation and authoritative coordinates are untouched.
-  for (const [, p] of peers) {
+  for (const [id, p] of peers) {
     if (p.x == null) continue;
     const t = Math.max(0,Math.min(1,(now - p.at) / 100));
     const px=p.oldX+(p.x-p.oldX)*t,py=p.oldY+(p.y-p.oldY)*t;
     let state=peerMotion.get(p);
     if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
-    const [screenX,screenY]=layout.place(Math.round(ox+px*scale),Math.round(oy+py*scale));
-    art.actor(screenX,screenY,p.flags,false,p.name,now,0,0,motionAt(state,px,py,now));
+    const entry={x:Math.round(ox+px*scale),y:Math.round(oy+py*scale),id,flags:p.flags,
+      name:p.name,motion:motionAt(state,px,py,now),self:false};
+    actors.push(entry);playerSprites.push(entry);
   }
   let pose=null;
   if(fight){
@@ -588,16 +641,39 @@ function scene(now) {
     // The input feedback is cosmetic and expires even if the server rejects it.
     if(me&&now-visualCastAt<CAST_MS)pose=art.castPose(now,now-visualCastAt,layer);
   }
-  art.actor(W/2,H/2,layer|((fight?.members.find((r)=>r[0]===me)?.[1]||0)<<2),
-    true,me?"You":"",now,0,0,motionAt(selfMotion,x,y,now),pose);
+  const self={x:Math.round(ox+x*scale),y:Math.round(oy+y*scale),id:me,flags:layer|((fight?.members.find(r=>r[0]===me)?.[1]||0)<<2),
+    self:true,name:me?"You":"",motion:motionAt(selfMotion,x,y,now),pose};
+  actors.push(self);playerSprites.push(self);
+  actors.sort((a,b)=>a.y-b.y||a.id-b.id);
+  for(const entry of actors){
+    if(entry.npc)art.drawTownActor(entry.npc);
+    else art.actor(entry.x,entry.y,entry.flags,entry.self,entry.name,now,0,0,entry.motion,entry.pose);
+  }
+  for(const npc of villagers){
+    // Composite the covered part once, even when several players overlap it.
+    let intersects=false;
+    ctx.save();ctx.beginPath();
+    for(const p of playerSprites){
+      const half=(p.flags&3)===1?17:10,head=p.y-23;
+      if(p.y<npc.py||head>=npc.py+2||Math.abs(p.x-npc.px)>=half+12)continue;
+      ctx.rect(p.x-half,head,half*2,26);intersects=true;
+    }
+    if(intersects){ctx.clip();ctx.globalAlpha=.72;art.drawTownActor(npc);}
+    ctx.restore();
+    if(Math.hypot(x-npc.wx,y-npc.wy)<95){
+      const state=inventory?.quest;
+      art.townLabel(npc,npc.job===4?(state==="ready"?"?":state==="available"?"!":""):"");
+    }
+  }
   if(visualLanding){
     art.landed(now,W/2,H/2,visualLanding.weight,now-visualLanding.at);
     if(now-visualLanding.at>780)visualLanding=null;
   }
   updateTalk();
-  layout.labels(ctx);
   const h=harbor(),cell=mask(Math.floor(x/25),Math.floor(y/25));
-  const target=inventory?.blank
+  const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
+  const target=seekHead?{x:h.x+537.5,y:h.y+687.5,label:"Old Tern"}:
+    inventory?.quest==="active"?{x:h.x+812.5,y:h.y+612.5,label:"First catch"}:inventory?.blank
     ? layer===0?{x:h.x+887.5,y:h.y+612.5,label:"Captain Orin"}:
       layer===2?{x:hx,y:hy,label:"Shoal"}:{x:5000,y:5000,label:"Central lake"}
     : inventory?.finish||inventory?.count||inventory?.material
@@ -605,7 +681,10 @@ function scene(now) {
   $("objective").textContent=target.label;
   const angle=Math.atan2(target.y-y,target.x-x)*180/Math.PI+90;
   $("arrow").style.transform="rotate("+angle+"deg)";
-  if(now-mapAt>=140){minimap(x,y,peers,target);mapAt=now;}
+  if(now-mapAt>=100){
+    if(me)chart.discover(x,y,mask);
+    chart.render(x,y,peers,target,panel==="chart");mapAt=now;
+  }
   $("place").textContent=layer===2?"The deep lake":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
     cell===3?"Skiff mooring":layer?"Open water":(x%1250>=775&&x%1250<900&&y%1250>=600&&y%1250<625)?"Fishing pier":"Harbor island";
   $("boat").hidden=cell!==3;

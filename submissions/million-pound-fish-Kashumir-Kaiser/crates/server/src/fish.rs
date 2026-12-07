@@ -18,6 +18,9 @@ impl Place {
     fn near(self, other: Self) -> bool {
         self.layer == other.layer && (self.x - other.x).hypot(self.y - other.y) <= 40.
     }
+    fn village_head(self) -> bool {
+        self.layer == 0 && ((self.x % 1250.) - 537.5).hypot((self.y % 1250.) - 687.5) <= 44.
+    }
     fn shop(self) -> bool {
         self.layer == 0 && ((self.x % 1250.) - 812.5).hypot((self.y % 1250.) - 587.5) <= 39.
     }
@@ -39,6 +42,7 @@ pub enum Action {
     Leave,
     Check { round: u64, log: Vec<[u16; 2]> },
     Travel,
+    FirstFish { turn_in: bool },
     Bag { page: usize },
     Sell,
     Harvest,
@@ -57,6 +61,16 @@ impl Action {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FirstFish {
+    #[default]
+    Available,
+    Active,
+    Ready,
+    Complete,
+}
+
 #[derive(Default)]
 struct Gear {
     cash: u64,
@@ -64,6 +78,8 @@ struct Gear {
     blank: u8,
     line: u8,
     bag: Vec<(u32, u32)>,
+    landed: bool,
+    first_fish: FirstFish,
     craft: Option<(bool, u32)>,
 }
 struct Member {
@@ -169,7 +185,7 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -245,6 +261,22 @@ impl Fishery {
         }
         match action {
             Action::Resume { .. } => self.inventory(id),
+            Action::FirstFish { turn_in } => {
+                if !place.village_head() {
+                    return self.notice(id, "Speak to Old Tern on the village green.");
+                }
+                let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                g.first_fish = match (g.first_fish, turn_in) {
+                    (FirstFish::Available, false) if g.landed || !g.bag.is_empty() => FirstFish::Ready,
+                    (FirstFish::Available, false) => FirstFish::Active,
+                    (FirstFish::Ready, true) => {
+                        g.material += 1;
+                        FirstFish::Complete
+                    }
+                    (state, _) => state,
+                };
+                self.inventory(id)
+            }
             Action::Bag { page } => {
                 let bag = &self.accounts[&self.tokens[&id]].bag;
                 let pages = bag.len().div_ceil(8).max(1);
@@ -453,6 +485,10 @@ impl Fishery {
                 let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
                 let cash = if m.id == winner {
                     g.bag.push((f.weight, f.value));
+                    g.landed = true;
+                    if g.first_fish == FirstFish::Active {
+                        g.first_fish = FirstFish::Ready;
+                    }
                     0
                 } else {
                     let v = if m.score as u64 * 20 >= total {
@@ -648,6 +684,33 @@ mod tests {
             assert_ne!(game.fights.remove(&id).unwrap().kind, order[2]);
         }
         assert_eq!(openings.len(), 6);
+    }
+
+    #[test]
+    fn first_fish_credits_the_catch_and_rewards_once_at_the_head() {
+        let mut game = Fishery::default();
+        let mut rng = SplitMix64(42);
+        let head = Place { x: 537.5, y: 687.5, ..dock() };
+        let quest = |turn_in| Action::FirstFish { turn_in };
+        game.act(1, dock(), None, quest(false), 0, false, &mut rng);
+        let token = game.tokens[&1].clone();
+        assert!(game.accounts[&token].first_fish == FirstFish::Available);
+        game.act(1, head, None, quest(false), 1, false, &mut rng);
+        assert!(game.accounts[&token].first_fish == FirstFish::Active);
+        game.act(1, dock(), None, Action::Cast, 2, false, &mut rng);
+        let f = game.fights.get_mut(&1).unwrap();
+        f.remaining = 1;
+        f.members[0].answer = Some((10, 150));
+        game.resolve(1, 20, &mut rng);
+        assert!(game.accounts[&token].first_fish == FirstFish::Ready);
+        game.act(1, dock(), None, Action::Sell, 21, false, &mut rng);
+        game.act(1, dock(), None, quest(true), 22, false, &mut rng);
+        assert_eq!(game.accounts[&token].material, 0);
+        for tick in [23, 24] {
+            game.act(1, head, None, quest(true), tick, false, &mut rng);
+        }
+        assert!(game.accounts[&token].first_fish == FirstFish::Complete);
+        assert_eq!(game.accounts[&token].material, 1);
     }
 
     #[test]

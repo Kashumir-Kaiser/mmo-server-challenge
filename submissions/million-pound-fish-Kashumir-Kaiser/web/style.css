@@ -55,3 +55,20 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #npc-dialogue small {display:block;margin-top:6px;color:#82654c;font:600 9px monospace;letter-spacing:.025em;}
 
 .fight-options{display:flex;gap:5px;margin-top:6px}.fight-options button{font-size:.74rem;padding:2px 6px}
+
+.map-frame{pointer-events:auto;cursor:zoom-in}.map-frame kbd{display:block;text-align:center}
+#panel:has(#chart:not([hidden])){width:min(740px,94vw)}
+#big-map{display:block;width:min(100%,82dvh);height:auto;margin:auto;touch-action:none;cursor:grab;background:#283b40}
+#big-map:active{cursor:grabbing}.chart-controls{display:flex;justify-content:center;gap:8px;margin-top:8px}
+#head-choices{display:grid;gap:6px;margin-top:14px}#head-choices button{text-align:left}
+#head-speech{min-height:3em}#head-choices button::before{content:"› ";color:#f4c782}
+#panel:has(#inventory:not([hidden])){color-scheme:light;width:min(408px,94vw);color:#493321;background:#e6c994;border:4px solid #75482f;box-shadow:inset 0 0 0 2px #f8dda5,0 0 0 2px #3d3027,4px 6px 0 #20333588;padding:14px 19px}
+#panel:has(#inventory:not([hidden])) header{border-color:#b88b5c}#inventory h3{font:700 .82rem monospace;letter-spacing:.045em;color:#684733;margin:10px 0 5px}
+#inventory .purse{display:flex;justify-content:space-between}.coin::before{content:"";display:inline-block;width:.72em;height:.72em;margin-right:.35em;background:#edbd49;border:2px solid #a77831;box-shadow:inset 1px 1px #ffe5a0}
+.slot-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}#equipment{grid-template-columns:repeat(3,minmax(0,1fr));width:75%}#inventory #items{padding:0}
+#inventory .item-slot{position:relative;border:2px solid #98714a;border-radius:0;background:#cbab77;box-shadow:inset 2px 2px #b68f5c,inset -2px -2px #f5d59d;height:clamp(36px,6.5dvh,54px);padding:2px}
+#inventory .item-slot[aria-pressed=true],#inventory .item-slot:focus-visible{background:#f0d49e;outline:2px solid #785132;outline-offset:-3px}
+.item-slot canvas,.item-card canvas{width:32px;height:32px}.item-slot b{position:absolute;bottom:0;right:3px;color:#fff3ce;text-shadow:1px 1px #49331e;font:700 .85rem monospace}
+#inventory .pages{margin:7px 0;color:#705334;font:600 .75rem monospace}.pages button,#panel:has(#inventory:not([hidden])) header button{background:#a77a4e;border-color:#755035;color:#fff0cb}
+.item-card{display:flex;align-items:center;gap:10px;min-height:55px;background:#f4ddb2;border:2px solid #bd955f;padding:5px 8px}
+#item-preview{width:36px;flex:none}#inventory .item-card p{margin:1px 0;font-size:.78rem}

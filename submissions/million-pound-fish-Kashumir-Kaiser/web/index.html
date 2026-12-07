@@ -10,7 +10,7 @@
 <main id="scene" aria-label="Million-Pound Fish">
   <canvas id="sea" width="384" height="256" aria-label="Archipelago and nearby anglers"></canvas>
   <div class="location"><small id="connection">OFFLINE</small><strong id="place">Port waters</strong></div>
-  <div class="map-frame"><canvas id="minimap" width="90" height="90" aria-label="Local map showing land, buildings, boats and anglers"></canvas><b>N</b></div>
+  <button class="map-frame" id="map-toggle" title="Open chart (M)" aria-label="Open exploration chart (M)"><canvas id="minimap" width="90" height="90" aria-label="Local map showing land, buildings, boats and anglers"></canvas><b>N</b><kbd>M</kbd></button>
   <nav id="tools" aria-label="Angler tools">
     <button id="pack" aria-label="Inventory (I)" title="Inventory · I"><canvas width="12" height="12"></canvas><kbd>I</kbd></button>
     <button id="crew" aria-label="Nearby anglers (P)" title="Nearby anglers · P"><canvas width="12" height="12"></canvas><kbd>P</kbd></button>
@@ -28,10 +28,18 @@
   <section id="panel" role="dialog" aria-labelledby="panel-title" hidden>
     <header><h2 id="panel-title"></h2><button id="close" aria-label="Close panel">× <kbd>Esc</kbd></button></header>
     <div id="inventory" hidden>
-      <div class="stats"><span><b id="catchCount">0</b> fish</span><span><b id="cash">0</b> coins</span><span><b id="mat">0</b> materials</span></div>
-      <p id="gear"></p><ul id="items"></ul>
-      <div class="pages"><button id="prev">←</button><span id="page"></span><button id="next">→</button></div>
+      <div class="purse"><span><b id="catchCount">0</b> fish</span><span class="coin"><b id="cash">0</b> coins</span></div>
+      <h3>Equipment &amp; supplies</h3><div id="equipment" class="slot-grid"></div>
+      <h3>Creel</h3><div id="items" class="slot-grid"></div>
+      <div class="pages"><button id="prev" aria-label="Previous page">◀</button><span id="page"></span><button id="next" aria-label="Next page">▶</button></div>
+      <div class="item-card"><span id="item-preview"></span><div><strong id="item-name"></strong><p id="item-detail"></p></div></div>
     </div>
+    <div id="chart" hidden><canvas id="big-map" width="400" height="300" aria-label="Explored waters"></canvas>
+      <div class="chart-controls"><button id="zoom-out" aria-label="Zoom out">−</button><button id="map-center">Center on me</button><button id="zoom-in" aria-label="Zoom in">+</button></div>
+      <p>Drag or use arrow keys to pan. Scroll or use + / − to zoom.</p></div>
+    <div id="head-chat" hidden><p id="head-speech"></p><div id="head-choices">
+      <button id="quest-choice"></button><button id="help-choice">Ask for help (controls)</button><button id="bye-choice">Goodbye</button>
+    </div></div>
     <div id="shop" hidden>
       <p id="latest"></p><div class="buttons"><button id="sell">Sell catch</button><button id="harvest">Harvest catch</button></div>
       <h3>Rod workshop</h3><div class="buttons"><button id="blank">Improve blank</button><button id="line">Improve line</button><button id="claim" hidden>Claim commission</button></div><p id="goal"></p>
