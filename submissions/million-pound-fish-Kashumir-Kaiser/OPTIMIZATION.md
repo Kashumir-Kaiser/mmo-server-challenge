@@ -144,3 +144,11 @@ See verified/README.md and tools/verify-core.sh. The Lean specification models i
 - These changes remain subject to the release test gate and real bot
   conformance/capacity runs. The fixed descriptor path removes allocations
   by construction, but no wall-clock improvement has been established.
+
+Phase 3 validation note: f0a3d08 compiled on the clean Ubuntu CI box in
+19.85 seconds; release unit compilation took 12.84 seconds. All 22 unit
+regressions passed (10 common, 12 server; 3 microbenchmarks ignored).
+The job then failed because the minimal install does not expose rustdoc.
+The build gate explicitly selects --lib --bins, so it exercises the same
+unit regressions without running unrelated documentation tests. Subsequent
+changes still need their own clean-box test/conformance results.
