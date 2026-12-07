@@ -1,0 +1,4 @@
+target/
+*.log
+results/
+/web/terrain.txt

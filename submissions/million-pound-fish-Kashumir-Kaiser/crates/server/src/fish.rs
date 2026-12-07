@@ -1,0 +1,682 @@
+//! Event-driven fishing. Only active rounds have deadlines; commissions settle on claim.
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    io::Read,
+};
+use tide::rng::SplitMix64;
+
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub x: f32,
+    pub y: f32,
+    pub layer: u8,
+    pub still: bool,
+}
+impl Place {
+    fn near(self, other: Self) -> bool {
+        self.layer == other.layer && (self.x - other.x).hypot(self.y - other.y) <= 40.
+    }
+    fn dock(self) -> bool {
+        ((self.x % 1250.) - 812.5).hypot((self.y % 1250.) - 612.5) <= 40.
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Action {
+    Resume { token: Option<String> },
+    Cast,
+    Invite { target: u32 },
+    Join { target: u32 },
+    Leave,
+    Check { round: u64, log: Vec<[u16; 2]> },
+    Sell,
+    Harvest,
+    Craft { part: String },
+    Claim,
+}
+pub fn command(bytes: &[u8]) -> Option<Action> {
+    serde_json::from_slice(bytes).ok()
+}
+impl Action {
+    pub fn target(&self) -> Option<u32> {
+        match self {
+            Self::Invite { target } | Self::Join { target } => Some(*target),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Gear {
+    cash: u64,
+    material: u32,
+    blank: u8,
+    line: u8,
+    bag: Vec<(u32, u32)>,
+    craft: Option<(bool, u32)>,
+}
+struct Member {
+    id: u32,
+    role: u8,
+    score: u32,
+    answer: Option<(u16, u16)>,
+    breaks: u8,
+}
+struct Fight {
+    owner: u32,
+    place: Place,
+    members: Vec<Member>,
+    invites: HashSet<u32>,
+    departed: HashSet<u32>,
+    weight: u32,
+    value: u32,
+    remaining: u32,
+    round: u64,
+    seed: u16,
+    kind: u8,
+    start: u32,
+    end: u32,
+    turn: u32,
+    phase: u8,
+}
+#[derive(Default)]
+pub struct Fishery {
+    fights: HashMap<u32, Fight>,
+    pub roles: HashMap<u32, (u32, u8)>,
+    pub changed: Vec<u32>,
+    pub out: Vec<(u32, Value)>,
+    next_round: u64,
+    deadlines: BTreeMap<(u32, u64), u32>,
+    accounts: HashMap<String, Gear>,
+    tokens: HashMap<u32, String>,
+    online: HashSet<String>,
+    waiting: HashSet<u32>,
+}
+
+fn token() -> String {
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .expect("OS random");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+// The three checks use server ticks and integer inputs. Duration ranks valid submissions.
+fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u16)> {
+    let last = log.last()?[0];
+    if last as u32 > elapsed + 1
+        || last > 120
+        || last < 3
+        || log.windows(2).any(|w| w[1][0] <= w[0][0])
+    {
+        return None;
+    }
+    let quality = match kind {
+        0 if log.len() == 1 && log[0][1] == 0 => {
+            let pos = (last as i32 * 3 + seed as i32) % 64;
+            let diff = (pos - 32).unsigned_abs();
+            if diff > 9 {
+                return None;
+            }
+            150 - diff as u16 * 6
+        }
+        1 | 2 if log.len() == 3 => {
+            for (i, [t, v]) in log.iter().enumerate() {
+                if *v != ((seed >> (3 * i)) % 9) || *t < if kind == 2 { 20 } else { 2 } {
+                    return None;
+                }
+            }
+            150 - last.min(90) / 2
+        }
+        _ => return None,
+    };
+    Some((last, quality))
+}
+
+impl Fishery {
+    pub fn role(&self, id: u32) -> u8 {
+        self.roles.get(&id).map_or(0, |m| m.1)
+    }
+    pub fn deep(&self, id: u32) -> bool {
+        self.tokens
+            .get(&id)
+            .and_then(|t| self.accounts.get(t))
+            .is_some_and(|g| g.blank > 0)
+    }
+    fn notice(&mut self, id: u32, text: &str) {
+        self.out.push((id, json!({"type":"notice","text":text})))
+    }
+    fn inventory(&mut self, id: u32) {
+        let g = &self.accounts[&self.tokens[&id]];
+        self.out.push((id,json!({"type":"inventory","cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+    }
+    fn broadcast(&mut self, f: &Fight) {
+        let ranks: Vec<_> = f
+            .members
+            .iter()
+            .map(|m| [m.id, m.role as u32, m.score])
+            .collect();
+        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight});
+        for m in &f.members {
+            self.out.push((m.id, msg.clone()))
+        }
+    }
+    fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
+        self.next_round += 1;
+        f.round = self.next_round;
+        f.turn += 1;
+        f.seed = rng.below(65_536) as u16;
+        f.kind = if f.weight == 1_000_000 {
+            f.phase
+        } else {
+            ((f.turn - 1) % 3) as u8
+        };
+        f.start = tick + 8;
+        f.end = f.start + 124;
+        for m in &mut f.members {
+            m.answer = None
+        }
+        self.deadlines.insert((f.end, f.round), f.owner);
+        self.broadcast(&f);
+        self.fights.insert(f.owner, f);
+    }
+    pub fn act(
+        &mut self,
+        id: u32,
+        place: Place,
+        target_place: Option<Place>,
+        action: Action,
+        tick: u32,
+        shoal: bool,
+        rng: &mut SplitMix64,
+    ) {
+        if !self.tokens.contains_key(&id) {
+            if let Action::Resume { token: Some(key) } = &action {
+                if self.online.contains(key) {
+                    self.waiting.insert(id);
+                    self.out.push((id, json!({"type":"busy"})));
+                    return;
+                }
+                self.waiting.remove(&id);
+            }
+            if self.waiting.contains(&id) {
+                return;
+            }
+
+            let restored = match &action {
+                Action::Resume { token: Some(t) }
+                    if self.accounts.contains_key(t) && !self.online.contains(t) =>
+                {
+                    Some(t.clone())
+                }
+                _ => None,
+            };
+            let key = restored.unwrap_or_else(token);
+            self.accounts.entry(key.clone()).or_default();
+            self.online.insert(key.clone());
+            self.tokens.insert(id, key.clone());
+            self.out.push((id, json!({"type":"token","token":key})));
+            if !matches!(action, Action::Resume { .. }) {
+                self.inventory(id)
+            }
+        }
+        match action {
+            Action::Resume { .. } => self.inventory(id),
+            Action::Cast => {
+                if self.roles.contains_key(&id)
+                    || !place.still
+                    || (!place.dock() && place.layer == 0)
+                {
+                    return self.notice(id, "Stop at a pier or cast from a boat.");
+                }
+                if self.fights.values().any(|f| place.near(f.place)) {
+                    return self.notice(
+                        id,
+                        "A line is already in the water here. Select the angler to join.",
+                    );
+                }
+                let boss = place.layer == 2;
+                let weight = if boss {
+                    1_000_000
+                } else {
+                    10 + rng.below(if shoal { 4000 } else { 400 })
+                };
+                let f = Fight {
+                    owner: id,
+                    place,
+                    members: vec![Member {
+                        id,
+                        role: 1,
+                        score: 10,
+                        answer: None,
+                        breaks: 0,
+                    }],
+                    invites: HashSet::new(),
+                    departed: HashSet::new(),
+                    weight,
+                    value: if boss { 10_000 } else { 10 + weight / 4 },
+                    remaining: if boss { 4 } else { 3 },
+                    round: 0,
+                    seed: 0,
+                    kind: 0,
+                    start: 0,
+                    end: 0,
+                    turn: 0,
+                    phase: 0,
+                };
+                self.roles.insert(id, (id, 1));
+                self.changed.push(id);
+                self.round(f, tick, rng);
+            }
+            Action::Invite { target } => {
+                let Some(f) = self.fights.get_mut(&id) else {
+                    return;
+                };
+                if self.roles.contains_key(&target)
+                    || f.departed.contains(&target)
+                    || !target_place.is_some_and(|p| p.near(place))
+                    || f.members.len() + f.invites.len() >= 5
+                {
+                    return self.notice(id, "No nearby open slot.");
+                }
+                f.invites.insert(target);
+                self.out.push((target, json!({"type":"invite","owner":id})));
+                self.notice(id, "A helper slot is reserved.");
+            }
+            Action::Join { target } => {
+                if self.roles.contains_key(&id) || !place.still {
+                    return self.notice(id, "Stand still to join a fight.");
+                }
+                let Some(mut f) = self.fights.remove(&target) else {
+                    return self.notice(id, "That line is gone.");
+                };
+                if !place.near(f.place)
+                    || f.departed.contains(&id)
+                    || (!f.invites.contains(&id) && f.members.len() + f.invites.len() >= 5)
+                {
+                    self.fights.insert(target, f);
+                    return self.notice(id, "That spot is full or out of reach.");
+                }
+                let role = if f.invites.remove(&id) { 2 } else { 3 };
+                f.remaining += 1;
+                f.members.push(Member {
+                    id,
+                    role,
+                    score: 0,
+                    answer: None,
+                    breaks: 0,
+                });
+                self.roles.insert(id, (target, role));
+                self.changed.push(id);
+                self.broadcast(&f);
+                self.fights.insert(target, f);
+            }
+            Action::Leave => self.leave(id),
+            Action::Check { round, log } => {
+                let Some(&(owner, _)) = self.roles.get(&id) else {
+                    return;
+                };
+                let f = self.fights.get_mut(&owner).unwrap();
+                if round != f.round || tick < f.start || tick > f.end {
+                    return;
+                }
+                let member = f.members.iter_mut().find(|m| m.id == id).unwrap();
+                if member.answer.is_some() {
+                    return;
+                }
+                member.answer =
+                    Some(verify(f.kind, f.seed, &log, tick - f.start).unwrap_or((u16::MAX, 0)));
+                if f.members.iter().all(|m| m.answer.is_some()) {
+                    self.resolve(owner, tick, rng)
+                }
+            }
+            Action::Sell | Action::Harvest | Action::Craft { .. } | Action::Claim => {
+                if !place.dock() {
+                    return self.notice(id, "Return to a pier workshop.");
+                }
+                let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                match action {
+                    Action::Sell | Action::Harvest => {
+                        let Some((weight, value)) = g.bag.pop() else {
+                            return self.notice(id, "Your creel is empty.");
+                        };
+                        if matches!(action, Action::Sell) {
+                            g.cash += value as u64
+                        } else {
+                            g.material += 1 + weight / 200
+                        }
+                    }
+                    Action::Craft { part } => {
+                        let blank = part == "blank";
+                        let level = if blank { g.blank } else { g.line };
+                        if (!blank && part != "line")
+                            || g.craft.is_some()
+                            || level >= 4
+                            || g.cash < level as u64 * 10
+                            || g.material < 1 + level as u32
+                        {
+                            return self.notice(
+                                id,
+                                "Check the workshop price and claim any finished commission.",
+                            );
+                        }
+                        g.material -= 1 + level as u32;
+                        g.cash -= level as u64 * 10;
+                        g.craft = Some((blank, tick + 100))
+                    }
+                    Action::Claim => match g.craft {
+                        Some((blank, end)) if tick >= end => {
+                            if blank {
+                                g.blank += 1
+                            } else {
+                                g.line += 1
+                            }
+                            g.craft = None
+                        }
+                        _ => return self.notice(id, "Commission is not ready."),
+                    },
+                    _ => unreachable!(),
+                }
+                self.inventory(id)
+            }
+        }
+    }
+    fn resolve(&mut self, owner: u32, tick: u32, rng: &mut SplitMix64) {
+        let mut f = self.fights.remove(&owner).unwrap();
+        self.deadlines.remove(&(f.end, f.round));
+        let mut ranks: Vec<_> = (0..f.members.len()).collect();
+        ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
+        for (rank, i) in ranks.into_iter().enumerate() {
+            let m = &mut f.members[i];
+            let g = &self.accounts[&self.tokens[&m.id]];
+            if let Some((_, q)) = m.answer.filter(|a| a.1 > 0) {
+                m.score += [100, 70, 50, 35, 25][rank] * q as u32 / 100;
+                f.remaining = f.remaining.saturating_sub(1 + g.blank as u32)
+            } else {
+                m.breaks += 1;
+            }
+        }
+        if f.remaining == 0 && f.weight == 1_000_000 && f.phase < 2 {
+            f.phase += 1;
+            f.remaining = 4 + (f.members.len() - 1) as u32;
+            self.round(f, tick, rng);
+            return;
+        }
+        if f.remaining == 0 {
+            let winner = f
+                .members
+                .iter()
+                .filter(|m| m.role != 2)
+                .max_by_key(|m| {
+                    (
+                        m.score,
+                        m.id == owner,
+                        std::cmp::Reverse(f.members.iter().position(|x| x.id == m.id).unwrap()),
+                    )
+                })
+                .unwrap()
+                .id;
+            let total = f.members.iter().map(|m| m.score as u64).sum::<u64>().max(1);
+            for m in &f.members {
+                let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
+                let cash = if m.id == winner {
+                    g.bag.push((f.weight, f.value));
+                    0
+                } else {
+                    let v = if m.score as u64 * 20 >= total {
+                        (f.value as u64 * m.score as u64 / (2 * total)).max(1)
+                    } else {
+                        0
+                    };
+                    g.cash += v;
+                    v
+                };
+                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"score":m.score,"cash":cash})));
+                self.inventory(m.id);
+                self.roles.remove(&m.id);
+                self.changed.push(m.id);
+            }
+        } else if f.members[0].breaks >= 3 + self.accounts[&self.tokens[&owner]].line {
+            self.finish(f, "The owner's line snapped.");
+        } else {
+            f.members.retain(|m| {
+                if m.breaks < 3 + self.accounts[&self.tokens[&m.id]].line {
+                    return true;
+                }
+                f.departed.insert(m.id);
+                self.roles.remove(&m.id);
+                self.changed.push(m.id);
+                self.out
+                    .push((m.id, json!({"type":"ended","text":"Your line snapped."})));
+                false
+            });
+            self.round(f, tick, rng);
+        }
+    }
+    fn finish(&mut self, f: Fight, reason: &str) {
+        self.deadlines.remove(&(f.end, f.round));
+        for m in f.members {
+            self.roles.remove(&m.id);
+            self.changed.push(m.id);
+            self.out.push((m.id, json!({"type":"ended","text":reason})))
+        }
+    }
+    pub fn leave(&mut self, id: u32) {
+        let Some((owner, _)) = self.roles.remove(&id) else {
+            return;
+        };
+        let mut f = self.fights.remove(&owner).unwrap();
+        if id == owner {
+            self.finish(f, "The owner reeled in.");
+            return;
+        }
+        f.departed.insert(id);
+        f.members.retain(|m| m.id != id);
+        self.changed.push(id);
+        self.out
+            .push((id, json!({"type":"ended","text":"You left the fight."})));
+        self.broadcast(&f);
+        self.fights.insert(owner, f);
+    }
+    pub fn disconnect(&mut self, id: u32) {
+        self.leave(id);
+        self.waiting.remove(&id);
+        if let Some(t) = self.tokens.remove(&id) {
+            self.online.remove(&t);
+        }
+        for f in self.fights.values_mut() {
+            f.invites.remove(&id);
+        }
+    }
+    pub fn advance(&mut self, tick: u32, rng: &mut SplitMix64) {
+        while let Some((&(end, _), &owner)) = self.deadlines.first_key_value() {
+            if end > tick {
+                break;
+            }
+            self.resolve(owner, tick, rng)
+        }
+    }
+}
+
+/// The simulation publishes immutable input batches. Only the worker owns
+/// accounts and fights. A deadline wakes it even if every angler stays silent.
+pub enum Input {
+    Act(u32, Place, Option<Place>, Action, bool),
+    Leave(u32),
+    Disconnect(u32),
+}
+pub struct Reply {
+    pub frames: Vec<(u32, Vec<u8>)>,
+    pub players: Vec<(u32, u8, bool)>,
+    deadline: Option<u32>,
+}
+pub struct Worker {
+    send: std::sync::mpsc::Sender<(u32, Vec<Input>)>,
+    receive: std::sync::mpsc::Receiver<Reply>,
+    pub inputs: Vec<Input>,
+    deadline: Option<u32>,
+}
+impl Worker {
+    pub fn new(seed: u64) -> Self {
+        let (send, commands) = std::sync::mpsc::channel::<(u32, Vec<Input>)>();
+        let (results, receive) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("fishery".into())
+            .spawn(move || {
+                let mut game = Fishery::default();
+                let mut rng = SplitMix64(seed);
+                for (tick, inputs) in commands {
+                    for input in inputs {
+                        match input {
+                            Input::Act(id, place, target, action, shoal) => {
+                                game.act(id, place, target, action, tick, shoal, &mut rng);
+                                game.changed.push(id);
+                            }
+                            Input::Leave(id) => game.leave(id),
+                            Input::Disconnect(id) => game.disconnect(id),
+                        }
+                    }
+                    game.advance(tick, &mut rng);
+                    game.changed.sort_unstable();
+                    game.changed.dedup();
+                    let players = std::mem::take(&mut game.changed)
+                        .into_iter()
+                        .map(|id| (id, game.role(id), game.deep(id)))
+                        .collect();
+                    let frames = game
+                        .out
+                        .drain(..)
+                        .map(|(id, msg)| {
+                            let mut out = vec![];
+                            let at = tide::proto::begin(&mut out, 0xb1);
+                            serde_json::to_writer(&mut out, &msg).unwrap();
+                            tide::proto::end(&mut out, at);
+                            (id, out)
+                        })
+                        .collect();
+                    let deadline = game.deadlines.first_key_value().map(|(&(t, _), _)| t);
+                    if results
+                        .send(Reply {
+                            players,
+                            frames,
+                            deadline,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .expect("start fishery");
+        Self {
+            send,
+            receive,
+            inputs: vec![],
+            deadline: None,
+        }
+    }
+    pub fn reply(&mut self) -> Option<Reply> {
+        let r = self.receive.try_recv().ok()?;
+        self.deadline = r.deadline;
+        Some(r)
+    }
+    pub fn flush(&mut self, tick: u32) {
+        if self.inputs.is_empty() && !self.deadline.is_some_and(|t| t <= tick) {
+            return;
+        }
+        self.deadline = None;
+        self.send
+            .send((tick, std::mem::take(&mut self.inputs)))
+            .expect("fishery worker exited")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_vectors() {
+        let cases: Vec<(u8, u16, Vec<[u16; 2]>, u32, u16)> =
+            serde_json::from_str(include_str!("../../../tools/check-vectors.json")).unwrap();
+        for (kind, seed, inputs, elapsed, expected) in cases {
+            assert_eq!(
+                verify(kind, seed, &inputs, elapsed).map_or(0, |v| v.1),
+                expected
+            )
+        }
+    }
+    fn dock() -> Place {
+        Place {
+            x: 812.5,
+            y: 612.5,
+            layer: 0,
+            still: true,
+        }
+    }
+    #[test]
+    fn reserved_party_and_departures() {
+        let mut g = Fishery::default();
+        let mut rng = SplitMix64(0);
+        g.act(1, dock(), None, Action::Cast, 0, false, &mut rng);
+        for id in 2..=5 {
+            g.act(
+                1,
+                dock(),
+                Some(dock()),
+                Action::Invite { target: id },
+                0,
+                false,
+                &mut rng,
+            )
+        }
+        g.act(
+            6,
+            dock(),
+            Some(dock()),
+            Action::Join { target: 1 },
+            1,
+            false,
+            &mut rng,
+        );
+        assert_eq!(g.role(6), 0);
+        for id in 2..=5 {
+            g.act(
+                id,
+                dock(),
+                Some(dock()),
+                Action::Join { target: 1 },
+                1,
+                false,
+                &mut rng,
+            );
+            assert_eq!(g.role(id), 2)
+        }
+        assert_eq!(g.fights[&1].members.len(), 5);
+        g.leave(2);
+        g.act(
+            2,
+            dock(),
+            Some(dock()),
+            Action::Join { target: 1 },
+            2,
+            false,
+            &mut rng,
+        );
+        assert_eq!(g.role(2), 0);
+        g.act(
+            6,
+            dock(),
+            Some(dock()),
+            Action::Join { target: 1 },
+            2,
+            false,
+            &mut rng,
+        );
+        assert_eq!(g.role(6), 3);
+        g.disconnect(1);
+        assert!(g.roles.is_empty());
+        assert!(g.deadlines.is_empty());
+    }
+}

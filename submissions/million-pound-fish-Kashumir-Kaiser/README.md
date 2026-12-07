@@ -1,0 +1,60 @@
+# Million-Pound Fish
+
+A top-down pixel-art fishing MMO on a shared archipelago. You start at one of 64 piers with a rod and a free skiff. Land a catch alone, hire a crew, or challenge another angler for their fish. The central lake holds the million-pound fish.
+
+## Play
+
+1. Enter a name and press **Cast a line** at the starting pier. Strike in the green band, trace three numbered pads, then repeat a pattern from memory. Each round starts on a shared server tick. Moving or reeling in leaves the fight.
+2. Approach within 40 units on the same layer to join a line. The owner can reserve up to four helper slots through **Invite helper**. Accepting an invitation makes you a helper. Joining an open slot without one makes you an intruder. The standings show each angler's role and contribution.
+3. The highest-scoring owner or intruder gets the fish. The owner wins ties, then the earlier joiner. Helpers can outscore everyone and still protect the owner's catch. Other anglers with at least 5% of total contribution earn coins proportional to their share. The server ranks successful checks by recorded duration and quality. Late packets within the common deadline can still win.
+4. At the pier, **Sell fish** pays coins and **Harvest** turns the most recent catch into materials. Commission a blank to increase pulling power or a line to survive more misses. Claim after five seconds. Each first upgrade costs one material. Later upgrades also cost coins. A broken owner's line ends the fight.
+5. Board the skiff on a pier, then use **WASD**, the arrow keys, or the touch controls to sail. The Shoal bearing points toward heavier fish. Improving the blank unlocks **Dive** in the deep lake around coordinates 5000, 5000. Break through Sounding, Crosscurrent, and Final Ascent to land the million-pound fish. Surface and return to any pier to harvest or sell it.
+
+**Haul bait** plays the core USE action. Its balance is the lifetime sum of bait rewards for this connection. Fishing cash, equipment, and catches use an in-memory account restored by a browser token while the server is running. A server restart begins a fresh world.
+
+## Build and run
+
+From this entry folder, run `sudo bash install.sh` on clean Ubuntu 24.04, then run the following as a normal user.
+
+```sh
+./build.sh
+PORT=7000 HOTSPOT_SEED=42 ./run.sh
+```
+
+The entry builds with Cargo.lock, serves UDP on 16 consecutive ports and uses the committed terrain.txt. The build copies that map into web/ for the Canvas client. To change the islands, edit tools/map.py, run it with Python 3, and rebuild.
+
+For local browser play, run the organizer's bridge from a second shell. The example assumes its release binary has been built in the challenge checkout.
+
+```sh
+TIDE_SERVER=127.0.0.1:7000 ../../target/release/tide-bridge \
+  --listen 127.0.0.1:8090 --web web --data data
+```
+
+Open http://127.0.0.1:8090. The client speaks length-prefixed binary frames over same-origin /ws. Game commands and events are UTF-8 JSON on reliable extension opcodes 0xB0 and 0xB1.
+
+## Server design
+
+- The Rust simulation owns movement, layer permissions, USE balances and the seeded hotspot. Fishing runs on a separate worker. The simulation delivers commands in order with their authoritative position and tick. The worker sleeps between inputs and round deadlines. Commission completion is evaluated on claim.
+- One visibility grid covers every layer and port. Sort subjects by stable ID phase, cell row and column. Every tick scans the 50-unit near ring in all four phases and the far ring in one phase. Membership uses permanent player IDs, with exact 150-unit entry and 155-unit retention radii. Phase membership survives movement between cells.
+- Encode the 13-byte position records once in grid order. Each viewer collects contiguous ranges. The packet builder copies those ranges directly into its reusable UDP GSO buffer and uses sendmmsg to batch clients. INFO and LEAVE take the reliable lane. STATE and TICK_END use the unreliable lane with TICK_END last.
+- The same build handles browsers and bots. Nearby players discover active anglers through ordinary STATE flags. Fishing events go to their participants and invitees. Bait hauls need only the core RESULT. The tick log reports fan-out p99, candidate visits, bytes per player and UDP send drops.
+
+## Verification
+
+```sh
+cargo test --release --locked
+node tools/check-parity.mjs
+../../target/release/tide-bot --port 7000 --seed 42 --terrain terrain.txt --mode check --count 200 --secs 120
+```
+
+Rust and JavaScript consume the same replay vectors. The Rust suite covers phase crossings, slot reuse, layer-independent visibility, reservations, departures, core movement, and UDP reassembly. For the opt-in packed-copy versus scatter/gather loopback comparison, run `cargo test --release crowded_snapshot -- --ignored --nocapture`.
+
+For multiplayer acceptance, use a locally running bridge with Python 3.11+ and the websockets 16 package. Run `python3 tools/bridge_smoke.py ws://127.0.0.1:8090/ws`. It connects ordinary players until a group shares a pier, tests a helper, an intruder, a protected party and duplicate submissions, then crafts, dives, lands the boss, reconnects and sells it. Use a fresh local server for this scenario.
+
+### Local measurements
+
+With the server and the official load generator sharing a two-vCPU quota, the seed-42 ramp passed both tested steps (1,000 and 2,000). A fresh server then passed the full 300-second hold at 2,000. Tick jitter was 11 ms at p95 and 40 ms at p99. The referee reported 100.000% visibility across 13,796,912 checks and 11,995 bytes per player per second during the hold. Its whole-run bandwidth tie-break was 10,682 bytes per player per second. The local ramp was capped at 2,000. Official hardware capacity and leaderboard placement remain unmeasured.
+
+On the packed-copy microbenchmark, one dense snapshot selected 599 records in 59 spans from 4,096 players. Sending the same packet payloads twice per strategy took 13.6–18.2 ms with bulk copies and 18.1–18.2 ms with scatter/gather on loopback. The entry uses the packed path with UDP GSO.
+
+The server transport and core rules are adapted from the challenge's MIT-licensed Tidepool reference.

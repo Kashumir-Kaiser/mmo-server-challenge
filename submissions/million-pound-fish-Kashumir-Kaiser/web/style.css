@@ -1,0 +1,269 @@
+:root {
+  color-scheme: dark;
+  font-family: "Trebuchet MS", system-ui, sans-serif;
+  background: #0f2026;
+  color: #f5e9c9;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  max-width: 1460px;
+  margin: auto;
+  padding: 0 clamp(12px, 4vw, 64px) 36px;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 24px 0;
+  border-bottom: 1px solid #456064;
+  margin-bottom: 24px;
+}
+.mark {
+  background: #efb45e;
+  color: #182b31;
+  font: bold 35px/34px Georgia;
+  text-align: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+}
+h1,
+h2,
+strong {
+  font-family: Georgia, serif;
+}
+h1 {
+  font-size: clamp(23px, 3vw, 40px);
+  margin: 0;
+  letter-spacing: -0.045em;
+}
+h2 {
+  font-size: 26px;
+  margin: 7px 0 12px;
+}
+header span {
+  margin-left: auto;
+  color: #94d7bd;
+  font: 13px monospace;
+}
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 2.3fr) minmax(240px, 1fr);
+  gap: 22px;
+}
+.water,
+aside section {
+  background: #182e34;
+  border: 1px solid #3a5254;
+}
+.water {
+  align-self: start;
+}
+#scene {
+  position: relative;
+  overflow: hidden;
+  background: #27626b;
+}
+#sea {
+  display: block;
+  width: 100%;
+  image-rendering: pixelated;
+  aspect-ratio: 3/2;
+}
+.location,
+#bearing {
+  position: absolute;
+  pointer-events: none;
+  background: #142c31e8;
+  border: 1px solid #739183;
+  padding: 9px 13px;
+  top: 14px;
+  left: 14px;
+}
+.location strong {
+  display: block;
+  font-size: 19px;
+  margin-top: 3px;
+}
+#bearing {
+  top: auto;
+  left: auto;
+  right: 10px;
+  bottom: 10px;
+  font: 11px monospace;
+  color: #d2eadb;
+}
+small {
+  font: bold 10px/1.2 monospace;
+  color: #ebbd78;
+  letter-spacing: 0.18em;
+}
+.deck,
+.controls,
+.buttons,
+.stats,
+#neighbors div {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.deck {
+  justify-content: space-between;
+  margin: 20px;
+}
+.deck h2 {
+  margin: 4px 0;
+}
+.controls {
+  border-top: 1px solid #3a5254;
+  padding: 12px;
+  font-size: 11px;
+  color: #c6d6ce;
+}
+.stats {
+  justify-content: space-between;
+  padding: 10px 0;
+}
+.stats b,
+.stats span {
+  display: block;
+}
+.stats b {
+  font: 26px Georgia;
+  color: #eac082;
+}
+.stats span,
+p,
+#neighbors {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #c3d3ca;
+}
+aside {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+aside section,
+#check {
+  padding: 18px;
+}
+button,
+input {
+  font: 600 13px system-ui;
+  padding: 8px 13px;
+  border-radius: 4px;
+  border: 1px solid #627a71;
+  color: #f4ebd3;
+  background: #234047;
+}
+button {
+  cursor: pointer;
+}
+button:hover {
+  background: #345652;
+}
+button:disabled {
+  opacity: 0.45;
+}
+#cast,
+#strike,
+form button {
+  background: #efb45e;
+  color: #192b2b;
+  border-color: #f5c47d;
+}
+#notice {
+  margin: 12px 20px 18px;
+  min-height: 21px;
+}
+#login {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 22px;
+  display: grid;
+  gap: 10px;
+  background: #122b30f5;
+  border: 1px solid #bac098;
+  min-width: 240px;
+}
+#login label {
+  font-size: 12px;
+}
+#check {
+  background: #10272d;
+}
+#gauge {
+  position: relative;
+  height: 18px;
+  background: #305450;
+  margin: 14px 0;
+}
+#gauge i {
+  position: absolute;
+  left: 36%;
+  width: 28%;
+  height: 100%;
+  background: #a5be7c;
+}
+#gauge b {
+  position: absolute;
+  width: 3px;
+  height: 24px;
+  top: -3px;
+  background: #ffd78e;
+}
+#pads {
+  display: grid;
+  grid-template-columns: repeat(3, 38px);
+  gap: 4px;
+  touch-action: none;
+}
+#pads .lit {
+  background: #e1ad64;
+  color: #162a2d;
+}
+#dpad {
+  display: none;
+  touch-action: none;
+}
+#scores {
+  padding-left: 20px;
+  font-size: 13px;
+}
+#neighbors div {
+  justify-content: space-between;
+  margin: 5px 0;
+}
+#neighbors button {
+  padding: 4px 8px;
+}
+[hidden] {
+  display: none !important;
+}
+@media (max-width: 800px) {
+  main {
+    grid-template-columns: 1fr;
+  }
+  aside {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  }
+  header {
+    padding: 14px 0;
+    margin-bottom: 12px;
+  }
+}
+@media (pointer: coarse) {
+  #dpad {
+    display: flex;
+  }
+  .controls span {
+    display: none;
+  }
+}
