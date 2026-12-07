@@ -93,7 +93,7 @@ async def fish(crew, leader, boss=False):
                 log = [[last, 0]]
             else:
                 start = max(earliest, 21 if f['kind'] == 2 else 3)
-                log = [[start+i, (f['seed'] >> (3*i)) % 9] for i in range(3)]
+                log = [[start+i, (f['seed'] // (9**i)) % 9] for i in range(3)]
             logs.append((p, log))
         last = max(log[-1][0] for _, log in logs)
         await crew[0].until(lambda: crew[0].tick >= f['start'] + last)

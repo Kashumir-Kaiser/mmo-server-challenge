@@ -1,6 +1,6 @@
 import { createWorldArt, CAST_MS } from "./art.js";
 import { localMap, paintIcons, portraitLayout, positionCheck, sizeScene } from "./hud.js";
-import { sequence, needle, quality } from "./check.js";
+import { sequence, needle, quality, checkPosition } from "./check.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -296,7 +296,7 @@ function game(m) {
   if (m.type === "fight") {
     const fresh = fight?.round !== m.round;
     if (fresh) {
-      checkSpot=[Math.random(),Math.random()];
+      checkSpot=checkPosition(m.round,m.seed);
       if(panel)showPanel(null);
       $("scene").classList.add("fighting");
       log = [];
@@ -309,7 +309,7 @@ function game(m) {
     $("invite").replaceChildren();
     $("activity").textContent =
       (m.weight === 1000000
-        ? ["Sounding", "Crosscurrent", "Final ascent"][m.kind] + " · "
+        ? ["Sounding", "Crosscurrent", "Final ascent"][m.phase] + " · "
         : "") +
       m.weight.toLocaleString() +
       " lb on the line";

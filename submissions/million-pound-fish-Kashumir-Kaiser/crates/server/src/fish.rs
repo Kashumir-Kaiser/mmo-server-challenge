@@ -88,6 +88,7 @@ struct Fight {
     start: u32,
     end: u32,
     turn: u32,
+    check_order: [u8; 3],
     phase: u8,
 }
 #[derive(Default)]
@@ -112,6 +113,16 @@ fn token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 // The three checks use server ticks and integer inputs. Duration ranks valid submissions.
+fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 3] {
+    let mut order = [0, 1, 2];
+    order.swap(2, rng.below(3) as usize);
+    order.swap(1, rng.below(2) as usize);
+    if Some(order[0]) == previous {
+        order.swap(0, 1 + rng.below(2) as usize);
+    }
+    order
+}
+
 fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u16)> {
     let last = log.last()?[0];
     if last as u32 > elapsed + 1
@@ -132,7 +143,7 @@ fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u
         }
         1 | 2 if log.len() == 3 => {
             for (i, [t, v]) in log.iter().enumerate() {
-                if *v != ((seed >> (3 * i)) % 9) || *t < if kind == 2 { 20 } else { 2 } {
+                if *v != ((seed / [1, 9, 81][i]) % 9) || *t < if kind == 2 { 20 } else { 2 } {
                     return None;
                 }
             }
@@ -166,7 +177,7 @@ impl Fishery {
             .iter()
             .map(|m| [m.id, m.role as u32, m.score])
             .collect();
-        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight});
+        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight});
         for m in &f.members {
             self.out.push((m.id, msg.clone()))
         }
@@ -174,13 +185,15 @@ impl Fishery {
     fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
         self.next_round += 1;
         f.round = self.next_round;
+        let boss = f.weight == 1_000_000;
+        if !boss && f.turn > 0 && f.turn % 3 == 0 {
+            f.check_order = shuffle_checks(rng, Some(f.kind));
+        }
+        let index = if boss { f.phase as usize } else { (f.turn % 3) as usize };
+        f.kind = f.check_order[index];
         f.turn += 1;
-        f.seed = rng.below(65_536) as u16;
-        f.kind = if f.weight == 1_000_000 {
-            f.phase
-        } else {
-            ((f.turn - 1) % 3) as u8
-        };
+        // Three base-nine digits represent all 729 pad patterns exactly once.
+        f.seed = rng.below(if f.kind == 0 { 64 } else { 729 }) as u16;
         f.start = tick + 8;
         f.end = f.start + 124;
         for m in &mut f.members {
@@ -280,6 +293,7 @@ impl Fishery {
                     start: 0,
                     end: 0,
                     turn: 0,
+                    check_order: shuffle_checks(rng, None),
                     phase: 0,
                 };
                 self.roles.insert(id, (id, 1));
@@ -612,6 +626,30 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordinary_catches_use_all_six_orders_without_back_to_back_repeats() {
+        let mut game = Fishery::default();
+        let mut rng = SplitMix64(42);
+        let mut openings = HashSet::new();
+        for id in 1..=64 {
+            game.act(id, dock(), None, Action::Cast, 1, false, &mut rng);
+            let f = game.fights.remove(&id).unwrap();
+            let order = f.check_order;
+            openings.insert(order);
+            assert_eq!(f.kind, order[0]);
+            for k in [0, 1, 2] { assert!(order.contains(&k)); }
+            game.round(f, 2, &mut rng);
+            let f = game.fights.remove(&id).unwrap();
+            assert_eq!(f.kind, order[1]);
+            game.round(f, 3, &mut rng);
+            let f = game.fights.remove(&id).unwrap();
+            assert_eq!(f.kind, order[2]);
+            game.round(f, 4, &mut rng);
+            assert_ne!(game.fights.remove(&id).unwrap().kind, order[2]);
+        }
+        assert_eq!(openings.len(), 6);
+    }
+
     #[test]
     fn check_vectors() {
         let cases: Vec<(u8, u16, Vec<[u16; 2]>, u32, u16)> =
