@@ -1,6 +1,8 @@
 // Client-only pixel art. All artwork is rasterized once into a shared atlas.
 // Nothing here reads/writes network state, collision, or game rules.
 import { fishFamily } from './fish-visuals.js';
+import { createDeepArt } from './deep-art.js';
+import { createBossArt, bossPose, landingDuration } from './boss-art.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -9,7 +11,7 @@ const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w
 
 export function createWorldArt(ctx, mask) {
   let W = 384, H = 256;
-  const atlas = canvas(512,640), a = atlas.getContext('2d');
+  const atlas = canvas(512,768), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
   function sprite(w,h,paint) {
     if(ax+w>atlas.width){ax=0;ay+=row;row=0;}
@@ -457,15 +459,14 @@ export function createWorldArt(ctx, mask) {
     r(3+i,3,6,1,'#73b3ac');r(16-i,3,6,1,'#73b3ac');
     r(0+i,7,5,1,'#5b9fa0');r(22-i,7,5,1,'#5b9fa0');r(7,10+i,12,1,'#92c3b4');
   }));
-  // Four ordinary silhouettes and one unique boss; all five animated frames.
-  const fish=Array.from({length:5},(_,family)=>Array.from({length:5},(_,f)=>sprite(38,20,(rawR,rawP)=>{
+  // Four ordinary silhouettes; the leviathan has separate phase art.
+  const fish=Array.from({length:4},(_,family)=>Array.from({length:5},(_,f)=>sprite(38,20,(rawR,rawP)=>{
     const r=(x,y,w,h,c)=>rawR(38-x-w,y,w,h,c),p=(points,c)=>rawP(points.map(([x,y])=>[38-x,y]),c);
     const [dark,mid,light,belly]=[
       ['#326169','#679b91','#d1bd7d','#a5b997'],
       ['#294b62','#568aa6','#b9d4d5','#d1dcc9'],
       ['#744b45','#be765f','#e7b77f','#f1ce9f'],
-      ['#3c5353','#759968','#b7c47e','#ccd3a1'],
-      ['#263e50','#557781','#d4b27c','#7f9692']
+      ['#3c5353','#759968','#b7c47e','#ccd3a1']
     ][family],t=[0,2,4,1,-2][f];
     if(family===1){ // long silver dart
       p([[1,4+t],[9,8],[17,7],[28,6],[34,8],[38,10],[34,12],[28,14],[17,13],[9,12],[1,16-t],[4,10]],dark);
@@ -489,11 +490,12 @@ export function createWorldArt(ctx, mask) {
       p([[10,9],[17,6],[25,5],[31,6],[35,9],[34,13],[30,15],[21,15],[15,12]],mid);
       p([[15,11],[24,12],[33,11],[31,14],[23,15],[17,13]],belly);p([[17,7],[21,2],[25,3],[25,6]],dark);p([[19,13],[24,18],[26,14]],dark);
       r(21,7,7,1,light);r(18,9,5,1,light);r(25,10,3,1,dark);r(31,7,2,2,'#203740');r(31,7,1,1,'#f5d18a');r(35,11,2,1,dark);
-      if(family===4){r(25,4,3,1,light);r(15,8,1,2,light);r(22,10,1,1,light);p([[12,8],[15,3],[19,6]],dark);}
     }
   })));
+  const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit);
   function fishPortrait(target,weight){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
+    if(weight===1000000){bossArt.portrait(g,target.width,target.height);return;}
     const s=fish[fishFamily(weight)][0],scale=Math.max(1,Math.min(3,Math.floor(Math.min(target.width/s.w,target.height/s.h))));
     blit(g,s,(target.width-s.w*scale)/2,(target.height-s.h*scale)/2,scale);
   }
@@ -517,10 +519,14 @@ export function createWorldArt(ctx, mask) {
     if(chunks.size>=Math.max(LIMIT,visible)){const k=chunks.keys().next().value;pool.push(chunks.get(k));chunks.delete(k);}
     c=pool.pop()||canvas(CHUNK*TILE,CHUNK*TILE);const g=c.getContext('2d');g.imageSmoothingEnabled=false;
     if(!c.waves)c.waves=[];else c.waves.length=0;
+    if(!c.deep)c.deep=[];else c.deep.length=0;
     for(let j=0;j<CHUNK;j++)for(let i=0;i<CHUNK;i++){
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
       const dx=x%50-24,dy=y%50-24;
-      if(dy===-1 && dx>=8 && dx<=11){
+      if(submerged&&m===6){
+        deepArt.paintTile(g,sx,sy,x,y,h,c.deep);
+        waveCandidate(c,x,y,sx,sy,m,h,null);
+      }else if(dy===-1 && dx>=8 && dx<=11){
         blit(g,water[0][h%4],sx,sy);
         if(dx===8){
           blit(g,dock[h%3],sx,sy);blit(g,homes[0],sx,sy);
@@ -560,8 +566,8 @@ export function createWorldArt(ctx, mask) {
         }
       }
       else {
-        blit(g,water[submerged&&m===6?2:m===6?1:0][h%4],sx,sy);
-        const tile=submerged&&m===6?null:coastTile(x,y);
+        blit(g,water[m===6?1:0][h%4],sx,sy);
+        const tile=coastTile(x,y);
         paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
       }
@@ -582,6 +588,7 @@ export function createWorldArt(ctx, mask) {
     // Only cached candidates from visible chunks, with screen culling.
     for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++){
       const c=chunks.get(cy*64+cx),bx=cx*size+ox,by=cy*size+oy;
+      if(deep)for(const anchor of c.deep)deepArt.animate(ctx,anchor,bx,by,now,W,H);
       for(const [wx,wy,kind,dir,seed] of c.waves){
         const px=bx+wx,py=by+wy;
         if(px<-22||py<-22||px>W||py>H)continue;
@@ -693,16 +700,17 @@ export function createWorldArt(ctx, mask) {
     }
   }
   // Purely visual rhythm: no hit timing, RNG, check or physical force changes.
-  function fishingPose(now,weight,age,layer,pulseAt=-Infinity){
+  function fishingPose(now,weight,age,layer,pulseAt=-Infinity,bossStage=0,stageAge=age){
     const load=clamp(Math.log10(Math.max(1,weight))/6,0,1);
     if(age<CAST_MS)return castPose(now,age,layer);
+    if(weight===1000000)return bossPose(now,age,layer,pulseAt,bossStage,stageAge);
     const phase=Math.max(0,age-CAST_MS),cast=false;
     const rhythm=wave(phase/(1850+load*1150));
     const surge=wave(phase/(640+load*430));
     const feedback=clamp(1-(now-pulseAt)/450,0,1);
     const tension=clamp(.12+(.25+.55*load)*rhythm+.16*surge+.18*feedback,0,1);
     const f=cast?(phase<230?0:phase<430?1:2):tension>.72?3:tension>.43?2:4;
-    const scale=weight===1000000?3:load>.65?2:1;
+    const scale=load>.65?2:1;
     // Casting extends the line; a heavy fish drags outward while a reel pulse
     // briefly shortens it. The catch still comes solely from a server payout.
     const extension=cast?clamp((phase-220)/400,0,1):1;
@@ -722,7 +730,7 @@ export function createWorldArt(ctx, mask) {
     ctx.quadraticCurveTo(midX,midY,tipX,tipY);ctx.stroke();
     ctx.fillStyle='#c8d3b7';ctx.fillRect(Math.round(gripX)-1,Math.round(gripY)+1,3,3);
     if(pose.f===0)return;
-    const endX=px+pose.dx-(local?pose.scale*17:0),endY=py+pose.dy;
+    const endX=px+pose.dx-(local?(pose.hookOffset??pose.scale*17):0),endY=py+pose.dy;
     ctx.strokeStyle=pal===2?'#e6ab97':'#dcdac1';ctx.beginPath();ctx.moveTo(tipX,tipY);
     if(pose.tension>.6)ctx.lineTo(endX,endY);
     else ctx.quadraticCurveTo((tipX+endX)/2,Math.max(tipY,endY)+5*(1-pose.tension),endX,endY);
@@ -781,6 +789,7 @@ export function createWorldArt(ctx, mask) {
   }
   function catchFish(now,x,y,weight,pose=fishingPose(now,weight,now%60000,1)){
     if(pose.cast||pose.extension<.6)return;
+    if(weight===1000000){bossArt.drawEncounter(ctx,x,y,pose);return;}
     const s=fish[fishFamily(weight)][pose.tail],scale=pose.scale;
     const px=x+pose.dx,py=y+pose.dy;
     blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
@@ -796,8 +805,9 @@ export function createWorldArt(ctx, mask) {
     }
   }
   function landed(now,x,y,weight,age){
-    if(age<0||age>780)return;
-    const t=age/780,scale=weight===1000000?2:1,s=fish[fishFamily(weight)][Math.floor(age/95)%5];
+    if(age<0||age>landingDuration(weight))return;
+    if(weight===1000000){bossArt.landed(ctx,x,y,age);return;}
+    const t=age/780,scale=1,s=fish[fishFamily(weight)][Math.floor(age/95)%5];
     const px=x+55*(1-t),py=y+18*(1-t)-Math.sin(Math.PI*t)*28;
     blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}

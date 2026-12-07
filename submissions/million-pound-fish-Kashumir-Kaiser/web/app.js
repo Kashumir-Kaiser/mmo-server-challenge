@@ -1,4 +1,6 @@
 import { createWorldArt, CAST_MS } from "./art.js";
+import { lakeDepthName } from "./deep-art.js";
+import { landingDuration } from "./boss-art.js";
 import { localMap, paintIcons, portraitLayout, positionCheck, sizeScene } from "./hud.js";
 import { checkPosition } from "./check.js";
 import { createFishingUI } from "./fishing-ui.js";
@@ -584,12 +586,13 @@ function scene(now) {
   if(fight){
     if(!visualFight||visualFight.owner!==fight.owner||visualFight.weight!==fight.weight){
       const ownCast=fight.owner===me&&now-visualCastAt<2000;
-      visualFight={owner:fight.owner,weight:fight.weight,at:ownCast?visualCastAt:now-CAST_MS,remaining:fight.remaining,pulseAt:-Infinity};
+      visualFight={owner:fight.owner,weight:fight.weight,at:ownCast?visualCastAt:now-CAST_MS,remaining:fight.remaining,pulseAt:-Infinity,stage:fight.phase,stageAt:now};
       visualCastAt=-Infinity;closeTalk();
     }
+    if(fight.phase!==visualFight.stage){visualFight.stage=fight.phase;visualFight.stageAt=now;visualFight.pulseAt=now;}
     if(fight.remaining<visualFight.remaining)visualFight.pulseAt=now;
     visualFight.remaining=fight.remaining;
-    pose=art.fishingPose(now,fight.weight,now-visualFight.at,layer,visualFight.pulseAt);
+    pose=art.fishingPose(now,fight.weight,now-visualFight.at,layer,visualFight.pulseAt,visualFight.stage,now-visualFight.stageAt);
     art.catchFish(now,W/2,H/2,fight.weight,pose);
   }else{
     visualFight=null;
@@ -600,7 +603,7 @@ function scene(now) {
     true,me?"You":"",now,0,0,motionAt(selfMotion,x,y,now),pose);
   if(visualLanding){
     art.landed(now,W/2,H/2,visualLanding.weight,now-visualLanding.at);
-    if(now-visualLanding.at>780)visualLanding=null;
+    if(now-visualLanding.at>landingDuration(visualLanding.weight))visualLanding=null;
   }
   updateTalk();
   layout.labels(ctx);
@@ -614,7 +617,7 @@ function scene(now) {
   const angle=Math.atan2(target.y-y,target.x-x)*180/Math.PI+90;
   $("arrow").style.transform="rotate("+angle+"deg)";
   if(now-mapAt>=140){minimap(x,y,peers,target);mapAt=now;}
-  $("place").textContent=layer===2?"The deep lake":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+  $("place").textContent=layer===2?lakeDepthName(x,y):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
     cell===3?"Skiff mooring":layer?"Open water":(x%1250>=775&&x%1250<900&&y%1250>=600&&y%1250<625)?"Fishing pier":"Harbor island";
   $("boat").hidden=cell!==3;
   $("boat").textContent=layer===1?"Go ashore · B":"Board · B";

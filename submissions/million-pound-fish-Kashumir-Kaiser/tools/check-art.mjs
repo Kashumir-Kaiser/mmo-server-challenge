@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createWorldArt, CAST_MS} from '../web/art.js';
 import {fishFamily} from '../web/fish-visuals.js';
+import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
+import {landingDuration} from '../web/boss-art.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(480*480).fill(null);
 const noop=()=>{};
@@ -38,6 +40,24 @@ for(let layer=0;layer<3;layer++)for(const weight of [1,350,12000,1000000])for(le
 const familyWeights=new Map();for(let w=1;w<1000;w++)familyWeights.set(fishFamily(w),w);
 assert.equal(familyWeights.size,4);familyWeights.set(4,1000000);
 for(const w of familyWeights.values()){a.fishPortrait({width:114,height:60,getContext:()=>fake()},w);const pose=a.fishingPose(1500,w,1500,1);a.catchFish(1500,192,128,w,pose);a.landed(400,192,128,w,400);}
+// All four underwater depth zones and transitions, using the real terrain.
+assert.equal(lakeDepth(200,200),11);assert.equal(lakeDepth(232,200),0);
+for(const [cell,name] of [[231,'Sunlit shelf'],[220,'Kelp gardens'],[212,'Twilight reef'],[201,'Abyssal basin']]){
+  assert.equal(lakeDepthName(cell*25,5000),name);
+  a.world(0,cell*25,5000,2);const before=maskReads;
+  for(let t=0;t<2400;t+=93)a.world(t,cell*25,5000,2);
+  assert.equal(maskReads,before,'Warm underwater wildlife must not query terrain');
+  a.world(0,cell*25,5000,1);a.world(0,cell*25,5000,2);
+}
+// Phase-specific boss pose, actor/line, sprite, and extended confirmed landing.
+for(let stage=0;stage<3;stage++)for(let layer=0;layer<3;layer++)for(let t=0;t<5000;t+=71){
+  const pose=a.fishingPose(t+CAST_MS,1000000,t+CAST_MS,layer,t,stage,t);
+  assert.equal(pose.bossStage,stage);assert(pose.tension>=0&&pose.tension<=1);
+  assert(pose.dx>pose.hookOffset&&pose.tail>=0&&pose.tail<5);
+  a.catchFish(t,192,128,1000000,pose);a.actor(192,128,layer|4,true,'You',t,0,0,null,pose);
+}
+assert.equal(landingDuration(350),780);assert.equal(landingDuration(1000000),1800);
+for(let t=0;t<=1800;t+=43)a.landed(t,192,128,1000000,t);
 // All seven character roles must be reachable over their short patrol cycles.
 const cx=24.5*25,cy=cx;
 const positions=[[200,-4],[55,-15],[-49,-22],[275,0],[-24,24],[141,7],[-22,-5]];

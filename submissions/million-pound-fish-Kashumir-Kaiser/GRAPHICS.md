@@ -48,13 +48,13 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
   fights reuse the upper-body art at seated height; a foreground gunwale
   overlaps the legs. No standing angler pose is used on a skiff.
 - Swim-kick and water ripples. Helpers and intruders retain role colors.
-- Large, separately colored million-pound fish. All effects are decorative.
+- Four underwater depth zones and a three-phase, separately drawn leviathan. All effects are decorative.
 - Settlement props are deterministic and noninteractive. They never change
   walkability, hotspots, layer permissions, positions or catches.
 
 ## Rendering budget
 - Existing 384 x 256 logical pixel canvas; browser CSS scales it.
-- One 512 x 640 procedurally rasterized sprite atlas (1.25 MiB RGBA).
+- One 512 x 768 procedurally rasterized sprite atlas (1.5 MiB RGBA).
 - One 480 x 480 shared shoreline texture (900 KiB raw RGBA). Replaces the
   per-cell distance, trigonometry and scanline calculations on chunk cache
   misses with at most one additional texture blit per coast cell. The
@@ -91,3 +91,10 @@ Use the existing README bridge instructions to play in a browser.
 - Four deterministic ordinary fish silhouettes and a unique boss sprite, each with five tail frames; family depends on weight only and has no effect on value, species or rewards. The existing atlas is extended vertically, not an additional canvas.
 - Server-confirmed payout displays a fish portrait, weight, contribution and creel/share outcome. Line endings display the actual server reason, including voluntary departure. Result cards expire after 4.2 seconds or when a new encounter begins.
 - Run `node tools/check-fishing-ui.mjs` for reveal/recall, check states, score shares and outcome display checks, alongside `node tools/check-art.mjs` and `node tools/check-parity.mjs`.
+
+## Underwater and legendary encounter (gameplay branch)
+- Central lake diving uses the authoritative diveable terrain cells only. Twelve muted seabed shades form four named visual depth zones: Sunlit shelf, Kelp gardens, Twilight reef and Abyssal basin. Depth labels are presentation, not new gameplay regions or physical depth.
+- Static sediment, rocks, coral, sea stars and small bioluminescent colonies are cached in ordinary terrain chunks. Animated kelp, three-fish schools, caustic glints and drifting motes use deterministic, tile-bounded anchors. Surface art and all terrain masks are unchanged. No extra canvas or server entities.
+- A 76 x 38 pixel leviathan has five tail silhouettes in each of three phase palettes (15 frames). Sounding uses a dark, slow sinking silhouette; Crosscurrent adds fast lateral sweeps and current streaks; Final ascent lifts the brighter golden-crested body through rings and particles. Server phase transitions drive the visuals; remaining pulls, input timing, fight mechanics and prizes are unchanged. The rod connects to the new snout position.
+- A server-confirmed personal boss payout plays a 1.8-second legendary landing with a rising arc, concentric rings and golden spray. Ordinary landings remain 780 ms. The catch card uses the same leviathan artwork.
+- The headless art checks now cover all four depth labels, repeated surface/dive transitions, warm-cache terrain reads, all three boss phases on every layer, and the extended landing.
