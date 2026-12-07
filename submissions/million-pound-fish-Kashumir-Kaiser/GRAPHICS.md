@@ -4,10 +4,10 @@ This branch changes the browser presentation only. The authoritative terrain,
 Rust workspace, bot protocol, build, and challenge transport remain unchanged.
 
 ## Art direction
-- Seven original coastal homes: striped fish market, soot-stained forge,
+- Seven original coastal homes (four regional roof/foliage palette families): striped fish market, soot-stained forge,
   lantern-lit inn, flag-and-cupola harbor office, mossy elder cottage, patched
   net shed and lavender shell cottage. Sandy paths link the courtyard and pier.
-  All structures remain static scenery.
+  All structures remain noninteractive scenery; tall objects sort by their foot position.
 - Planked piers, crates, barrels, signposts, rocks, flowers and coastal trees.
 - Textured, progressively layered beaches: grass transition, dry sand, wet sand,
   and submerged sand shelves fading into the turquoise sea. A continuous,
@@ -42,7 +42,7 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
   players can press E, use Talk, or click/tap the sprite to open a small
   parchment speech bubble; it closes on distance, Escape, or fishing.
   These are not joinable entities, functional shops, quests, or server actors.
-  All 64 villages reuse the same seven character/home archetypes.
+  All 64 villages reuse the seven functional archetypes but have unique names, regional palettes, flags and foliage.
 - Four-direction seated skiff sprites, bent knees, two rowing body poses,
   moving oars, direction-offset wakes and subtle hull bobbing. Casts and
   fights reuse the upper-body art at seated height; a foreground gunwale
@@ -54,7 +54,7 @@ Rust workspace, bot protocol, build, and challenge transport remain unchanged.
 
 ## Rendering budget
 - Existing 384 x 256 logical pixel canvas; browser CSS scales it.
-- One 512 x 768 procedurally rasterized sprite atlas (1.5 MiB RGBA).
+- One 512 x 896 procedurally rasterized sprite atlas (1.75 MiB RGBA).
 - One 480 x 480 shared shoreline texture (900 KiB raw RGBA). Replaces the
   per-cell distance, trigonometry and scanline calculations on chunk cache
   misses with at most one additional texture blit per coast cell. The
@@ -98,3 +98,10 @@ Use the existing README bridge instructions to play in a browser.
 - A 76 x 38 pixel leviathan has five tail silhouettes in each of three phase palettes (15 frames). Sounding uses a dark, slow sinking silhouette; Crosscurrent adds fast lateral sweeps and current streaks; Final ascent lifts the brighter golden-crested body through rings and particles. Server phase transitions drive the visuals; remaining pulls, input timing, fight mechanics and prizes are unchanged. The rod connects to the new snout position.
 - A server-confirmed personal boss payout plays a 1.8-second legendary landing with a rising arc, concentric rings and golden spray. Ordinary landings remain 780 ms. The catch card uses the same leviathan artwork.
 - The headless art checks now cover all four depth labels, repeated surface/dive transitions, warm-cache terrain reads, all three boss phases on every layer, and the extended landing.
+
+## Living coastal world (gameplay branch)
+- A continuous decorative twelve-minute day/night cycle uses epoch time for approximate cross-client agreement. Dawn and dusk blend warm hues into daytime and blue nighttime; the small location clock names the phase. This is not server time and never affects checks, AI, catches or movement. Underwater colors retain their independent depth palette.
+- The 64 island IDs map to unique names and four regional palettes (Driftwood, Coral, Juniper and Moonstone). Distinct roof accents, path hues, foliage and flags preserve the blue shop, house roles, terrain layout and collision cells. No new interactable shops or NPCs are implied.
+- Three canopy wind frames, tethered flags, rising forge smoke, warm window glows and pier/plaza lanterns, coastal gulls and moonlit water streaks animate from cached world anchors. Flora, tall scenery and boats/characters render using stable foot-depth ordering. Character names and crowd labels render afterward for readability.
+- Terrain chunks keep ground and coast only where objects need independent depth order. Cached scenery records are culled and reused; the underwater cache and coastline parity checks remain intact. No new network packets or canvas allocations.
+- Headless tests cover 64 unique identities, all four palette families, daylight phase continuity, sorted draw ordering, each village during all four lighting phases, and the previous rendering/fishing checks.

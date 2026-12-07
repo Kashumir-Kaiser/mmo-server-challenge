@@ -4,6 +4,7 @@ import {createWorldArt, CAST_MS} from '../web/art.js';
 import {fishFamily} from '../web/fish-visuals.js';
 import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
 import {landingDuration} from '../web/boss-art.js';
+import {DAY_MS,islandIdentity,coastalLight,depthOrder} from '../web/coastal-art.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(480*480).fill(null);
 const noop=()=>{};
@@ -58,6 +59,26 @@ for(let stage=0;stage<3;stage++)for(let layer=0;layer<3;layer++)for(let t=0;t<50
 }
 assert.equal(landingDuration(350),780);assert.equal(landingDuration(1000000),1800);
 for(let t=0;t<=1800;t+=43)a.landed(t,192,128,1000000,t);
+// Island identities, regional palettes, bounded light and actual sorted draws.
+const names=new Set(),regions=new Set();
+for(let y=0;y<8;y++)for(let x=0;x<8;x++){const v=islandIdentity(x,y);names.add(v.name);regions.add(v.theme);assert.equal(v.id,y*8+x);}
+assert.equal(names.size,64);assert.equal(regions.size,4);
+assert.equal(coastalLight(0).period,'Night');assert.equal(coastalLight(DAY_MS*.24).period,'Dawn');
+assert.equal(coastalLight(DAY_MS*.50).period,'Day');assert.equal(coastalLight(DAY_MS*.76).period,'Dusk');
+assert.equal(coastalLight(0).color,coastalLight(DAY_MS).color);
+for(let t=0;t<DAY_MS;t+=521){const v=coastalLight(t);assert(v.alpha>=0&&v.alpha<=.37);assert(v.night>=0&&v.night<=1);}
+const sortTrace=[];a.drawDepth([{y:100,draw:()=>sortTrace.push('tree')},{y:80,draw:()=>sortTrace.push('behind')},{y:120,draw:()=>sortTrace.push('front')}]);
+assert.equal(sortTrace.join(','),'behind,tree,front');assert.equal(depthOrder([{y:2},{y:1}])[0].y,1);
+let observed=new Set();
+for(let i=0;i<64;i++){
+  const x=(i%8*50+24.5)*25,y=(Math.floor(i/8)*50+24.5)*25;
+  for(const clock of [0,DAY_MS*.24,DAY_MS*.5,DAY_MS*.76]){
+    const items=a.world(clock,x,y,0,true,clock);for(const item of items)observed.add(item.kind);
+    const labels=[];a.town(clock,x,y,0,null,(y,draw)=>items.push({y,draw}),labels);
+    a.drawDepth(items);a.finishWorld();for(const label of labels)label();
+  }
+}
+assert(observed.has('home')&&observed.has('tree')&&observed.has('lamp'));
 // All seven character roles must be reachable over their short patrol cycles.
 const cx=24.5*25,cy=cx;
 const positions=[[200,-4],[55,-15],[-49,-22],[275,0],[-24,24],[141,7],[-22,-5]];

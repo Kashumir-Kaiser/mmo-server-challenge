@@ -1,6 +1,7 @@
 import { createWorldArt, CAST_MS } from "./art.js";
 import { lakeDepthName } from "./deep-art.js";
 import { landingDuration } from "./boss-art.js";
+import { islandIdentity } from "./coastal-art.js";
 import { localMap, paintIcons, portraitLayout, positionCheck, sizeScene } from "./hud.js";
 import { checkPosition } from "./check.js";
 import { createFishingUI } from "./fishing-ui.js";
@@ -569,9 +570,10 @@ function scene(now) {
   const W = ctx.canvas.width, H = ctx.canvas.height, scale = 1.28,
     ox = Math.round(W / 2 - x * scale),
     oy = Math.round(H / 2 - y * scale);
-  art.world(now, x, y, layer);
+  const items=art.world(now,x,y,layer,true,Date.now()),labels=[];
+  const enqueue=(y,draw)=>items.push({y,draw});
   const layout=portraitLayout(W/2,H/2);
-  art.town(now,x,y,layer,layout.place);
+  art.town(now,x,y,layer,layout.place,enqueue,labels);
   // Existing interpolation and authoritative coordinates are untouched.
   for (const [, p] of peers) {
     if (p.x == null) continue;
@@ -580,7 +582,8 @@ function scene(now) {
     let state=peerMotion.get(p);
     if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
     const [screenX,screenY]=layout.place(Math.round(ox+px*scale),Math.round(oy+py*scale));
-    art.actor(screenX,screenY,p.flags,false,p.name,now,0,0,motionAt(state,px,py,now));
+    const motion=motionAt(state,px,py,now);
+    if(screenX>=-40&&screenX<=W+40&&screenY>=-40&&screenY<=H+40)enqueue(screenY,()=>art.actor(screenX,screenY,p.flags,false,p.name,now,0,0,motion,null,labels));
   }
   let pose=null;
   if(fight){
@@ -599,12 +602,16 @@ function scene(now) {
     // The input feedback is cosmetic and expires even if the server rejects it.
     if(me&&now-visualCastAt<CAST_MS)pose=art.castPose(now,now-visualCastAt,layer);
   }
-  art.actor(W/2,H/2,layer|((fight?.members.find((r)=>r[0]===me)?.[1]||0)<<2),
-    true,me?"You":"",now,0,0,motionAt(selfMotion,x,y,now),pose);
+  const motion=motionAt(selfMotion,x,y,now);
+  enqueue(H/2,()=>art.actor(W/2,H/2,layer|((fight?.members.find((r)=>r[0]===me)?.[1]||0)<<2),
+    true,me?"You":"",now,0,0,motion,pose,labels));
+  art.drawDepth(items);
   if(visualLanding){
     art.landed(now,W/2,H/2,visualLanding.weight,now-visualLanding.at);
     if(now-visualLanding.at>landingDuration(visualLanding.weight))visualLanding=null;
   }
+  art.finishWorld();
+  for(const label of labels)label();
   updateTalk();
   layout.labels(ctx);
   const h=harbor(),cell=mask(Math.floor(x/25),Math.floor(y/25));
@@ -617,8 +624,10 @@ function scene(now) {
   const angle=Math.atan2(target.y-y,target.x-x)*180/Math.PI+90;
   $("arrow").style.transform="rotate("+angle+"deg)";
   if(now-mapAt>=140){minimap(x,y,peers,target);mapAt=now;}
+  const island=islandIdentity(Math.floor(x/1250),Math.floor(y/1250)),light=art.lightState();
   $("place").textContent=layer===2?lakeDepthName(x,y):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
-    cell===3?"Skiff mooring":layer?"Open water":(x%1250>=775&&x%1250<900&&y%1250>=600&&y%1250<625)?"Fishing pier":"Harbor island";
+    cell===3?"Skiff mooring":layer?"Open water":(x%1250>=775&&x%1250<900&&y%1250>=600&&y%1250<625)?"Fishing pier":island.name;
+  $("island-time").textContent=layer===2?"Underwater":(layer===0||cell===3?island.region+" · ":"")+light.period+" · "+light.time;
   $("boat").hidden=cell!==3;
   $("boat").textContent=layer===1?"Go ashore · B":"Board · B";
   $("deep").hidden=!(cell&4);

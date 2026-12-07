@@ -115,3 +115,8 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 @keyframes catch-in{from{opacity:0;transform:translate(-50%,-8px)}to{opacity:1;transform:translate(-50%,0)}}
 @media(max-height:480px){#fight-hud{padding:4px 6px;top:5px}#fight-weight{font-size:19px}#fight-contrib{margin-top:3px;gap:2px 5px}#fight-phases{margin-top:3px}#check{padding:5px 8px}#pads button{min-height:23px;padding:1px}.check-head{padding-bottom:3px}#cue{margin:3px 0}#check-pattern{margin:2px 0 3px}#check-pattern span{height:19px}#check-progress{margin:3px 0}}
 @media(prefers-reduced-motion:reduce){#catch-result{animation:none}}
+
+/* Compact decorative local clock, below the location rather than game controls. */
+#island-time{color:#b6cdc1;font-size:10px;letter-spacing:.015em;margin-top:2px}
+#tools{top:94px}
+@media(max-width:550px){#tools{top:88px}}

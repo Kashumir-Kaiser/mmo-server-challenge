@@ -1,0 +1,117 @@
+// Cosmetic island identity, sun cycle and village animation. None of these
+// functions changes the terrain, time on the server, or interaction ranges.
+export const DAY_MS=12*60*1000;
+const themes=[
+  {name:'Driftwood',roof:'#bb916c',leaves:['#496b4d','#648857','#81a468','#a8bd79'],flag:'#d4ad72',flower:'#f1d38e',path:'#c5b489'},
+  {name:'Coral',roof:'#bd756a',leaves:['#42695b','#568973','#75a88a','#b2c79b'],flag:'#e79d89',flower:'#edb1a4',path:'#c9ae91'},
+  {name:'Juniper',roof:'#629286',leaves:['#34594c','#46765d','#629268','#a0b783'],flag:'#9cc6a2',flower:'#d1cf8d',path:'#b8b88c'},
+  {name:'Moonstone',roof:'#8b91b1',leaves:['#3e6264','#557b7a','#769b91','#aac3b3'],flag:'#b7b0d4',flower:'#d6b8d8',path:'#b9b4aa'}
+];
+export const coastalThemes=themes;
+const prefixes=['Salt','Gull','Pearl','Drift','Cedar','Coral','Moon','Amber'];
+const suffixes=['haven','wick','cove','reach','port','bay','stead','point'];
+const islands=Array.from({length:64},(_,id)=>{
+  const x=id%8,y=Math.floor(id/8),theme=(x+3*y+Math.floor(x/2))%4;
+  return {id,name:prefixes[x]+suffixes[y],theme,region:themes[theme].name};
+});
+export function islandIdentity(ix,iy){
+  return islands[Math.max(0,Math.min(7,Math.floor(iy)))*8+Math.max(0,Math.min(7,Math.floor(ix)))];
+}
+function rgb(c){return [1,3,5].map(i=>parseInt(c.slice(i,i+2),16));}
+export function coastalMix(a,b,amount){
+  const u=rgb(a),v=rgb(b);return '#'+u.map((n,i)=>Math.round(n+(v[i]-n)*amount).toString(16).padStart(2,'0')).join('');
+}
+// Twelve real minutes per decorative 24-hour day. Epoch-based, so nearby
+// clients see approximately the same light without new game packets.
+const sunKeys=[
+  [0,[26,43,81],.37,1],[.17,[26,43,81],.37,1],
+  [.23,[231,147,103],.19,.22],[.32,[245,220,160],0,0],
+  [.68,[245,220,160],0,0],[.76,[225,131,92],.22,.35],
+  [.85,[38,53,85],.34,.95],[1,[26,43,81],.37,1]
+];
+export function coastalLight(clock){
+  const f=((clock%DAY_MS)+DAY_MS)%DAY_MS/DAY_MS;
+  let i=0;while(i<sunKeys.length-2&&f>sunKeys[i+1][0])i++;
+  const [a,c,alpha,n]=sunKeys[i],[b,d,beta,m]=sunKeys[i+1],u=(f-a)/(b-a),t=u*u*(3-2*u);
+  const color='rgb('+c.map((v,j)=>Math.round(v+(d[j]-v)*t)).join(',')+')';
+  const hour=Math.floor(f*24),minute=Math.floor(f*1440)%60;
+  return {color,alpha:alpha+(beta-alpha)*t,night:n+(m-n)*t,
+    period:f<.20||f>=.84?'Night':f<.30?'Dawn':f<.70?'Day':'Dusk',
+    time:String(hour).padStart(2,'0')+':'+String(minute).padStart(2,'0')};
+}
+export function depthOrder(items){
+  // Stable tie-break: scenery enqueued first; actors at the same baseline
+  // stand in front. Only the rendered foot coordinate determines ordering.
+  return items.sort((a,b)=>a.y-b.y);
+}
+function alpha(g,n,paint){
+  const before=g.globalAlpha??1;g.globalAlpha=before*n;paint();g.globalAlpha=before;
+}
+export function createCoastalArt(){
+  const windowPositions=[
+    [[7,23],[19,23]],[[8,19]],[[15,6],[7,15],[22,15],[7,22],[23,22]],
+    [[16,4],[9,18],[24,18]],[[8,18],[22,18]],[],[[7,18],[22,18]]
+  ];
+  function r(g,x,y,w,h,c){g.fillStyle=c;g.fillRect(Math.round(x),Math.round(y),w,h);}
+  function glow(g,x,y,intensity,size=1){
+    if(intensity<.025)return;
+    alpha(g,intensity*.11,()=>{r(g,x-5*size,y-3*size,11*size,7*size,'#f2bd72');r(g,x-3*size,y-5*size,7*size,11*size,'#f2bd72');});
+    alpha(g,intensity*.45,()=>r(g,x-2,y-2,5,5,'#f4bd69'));
+    alpha(g,intensity,()=>{r(g,x-1,y-1,3,3,'#f8d78a');r(g,x,y-1,1,2,'#fff0b6');});
+  }
+  function shadow(g,x,y,w,light){
+    const offset=light.period==='Dawn'?-4:light.period==='Dusk'?5:2;
+    alpha(g,.22,()=>{r(g,x-w/2+offset,y-2,w,4,'#293e3d');r(g,x-w/2+3+offset,y-3,Math.max(2,w-6),6,'#293e3d');});
+  }
+  function home(g,x,y,job,theme,light,now,seed){
+    const flicker=.86+.14*Math.sin(now*.006+seed%31);
+    for(const [u,v] of windowPositions[job])glow(g,x+u,y+v,light.night*flicker);
+    if(job===1){
+      // Staggered chimney puffs drift up and fade without crossing interaction geometry.
+      for(let i=0;i<4;i++){
+        const t=((now+seed%900+i*580)%2320)/2320;
+        const u=x+24+Math.round(t*12+Math.sin(t*7)*2),v=y-1-Math.round(t*19),s=2+Math.floor(t*3);
+        alpha(g,(1-t)*.58,()=>{r(g,u,v,s+2,s,'#c2c9bc');r(g,u+1,v-1,s,s+1,'#d3d5c3');});
+      }
+    }
+    if(job===3){
+      // Flag is tethered to the existing pole, its free edge ripples.
+      const f=Math.floor(now/220+seed%5)%4,bend=[0,1,2,1][f],c=themes[theme].flag;
+      r(g,x+2,y+2,5,5,c);r(g,x+7,y+2+bend,4,5-bend,c);r(g,x+2,y+4,5,1,'#496e74');r(g,x+7,y+4+bend,4,1,'#496e74');
+    }
+  }
+  function lantern(g,x,y,light,now,seed){
+    shadow(g,x+4,y+16,9,light);
+    r(g,x+3,y+4,2,12,'#534a3e');r(g,x+3,y+6,1,10,'#b18d64');
+    r(g,x+1,y+14,6,2,'#7d664b');r(g,x,y+1,8,5,'#493d39');
+    r(g,x+1,y,6,1,'#ba986b');r(g,x+1,y+2,6,3,'#d5b674');
+    glow(g,x+4,y+3,light.night*(.9+.1*Math.sin(now*.009+seed%13)));
+  }
+  function flowers(g,x,y,theme){
+    const c=themes[theme].flower;
+    r(g,x+2,y+9,10,4,'#708752');
+    for(let i=0;i<4;i++){
+      const u=x+3+i*2,v=y+5+i%2*2;r(g,u,v,1,6,'#4e7959');r(g,u-1,v,3,2,i%2?c:'#f1dfb3');r(g,u,v,1,1,'#e3b66f');
+    }
+  }
+  function surface(g,anchor,bx,by,now,light,w,h){
+    const x=bx+anchor.x,y=by+anchor.y,seed=anchor.seed;
+    if(x<-32||y<-32||x>w||y>h)return;
+    if(anchor.kind==='gull'){
+      if(light.night>.7)return;
+      const t=now/1000+seed%71,u=x+10+Math.round(Math.sin(t*.42)*9),v=y+9+Math.round(Math.cos(t*.31)*5);
+      const wing=Math.floor(now/160+seed%7)%4;
+      alpha(g,.26,()=>{r(g,u-3,v+9,7,1,'#254955');r(g,u-1,v+10,3,1,'#254955');});
+      const a=[-2,-1,0,1][wing],b=[0,1,1,0][wing];
+      r(g,u-1,v,3,2,'#f0e7cf');r(g,u-3,v+a,2,1,'#dedbc8');r(g,u+2,v+a,2,1,'#dedbc8');
+      r(g,u-5,v+a+b,2,1,'#63817d');r(g,u+4,v+a+b,2,1,'#63817d');r(g,u+2,v+1,1,1,'#c8a56d');
+    }else if(light.night>.25){
+      const f=Math.floor(now/300+seed%11),u=x+5+f%8,v=y+8+(seed%12),len=3+f%5;
+      alpha(g,light.night*.54,()=>{r(g,u,v,len,1,'#a3c2cf');r(g,u+3,v+4,len+2,1,'#82a8b6');});
+    }
+  }
+  function tint(g,w,h,light){
+    if(light.alpha>.002)alpha(g,light.alpha,()=>r(g,0,0,w,h,light.color));
+  }
+  return {home,lantern,flowers,shadow,surface,tint};
+}
