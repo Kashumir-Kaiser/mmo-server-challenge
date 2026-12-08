@@ -2,6 +2,7 @@
 // functions changes the terrain, time on the server, or interaction ranges.
 import { districtCenter } from './world-layout.js';
 import {paintFlag} from './ambient-art.js';
+import {sunProjection,paintActorShadow} from './shadow-art.js';
 export const DAY_MS=12*60*1000;
 const themes=[
   {name:'Driftwood',roof:'#bb916c',leaves:['#496b4d','#648857','#81a468','#a8bd79'],flag:'#d4ad72',flower:'#f1d38e',path:'#c5b489'},
@@ -33,7 +34,7 @@ export function coastalLight(clock){
   const hour=Math.floor(f*24),minute=Math.floor(f*1440)%60;
   // Lamps switch on only during the night phase, fading at its edges.
   const lamp=f>=.84?Math.min(1,(f-.84)/.02):f<.20?Math.min(1,(.20-f)/.025):0;
-  return {color,alpha:alpha+(beta-alpha)*t,night:n+(m-n)*t,lamp,
+  return {color,alpha:alpha+(beta-alpha)*t,night:n+(m-n)*t,lamp,sun:sunProjection(f),
     period:f<.20||f>=.84?'Night':f<.30?'Dawn':f<.70?'Day':'Dusk',
     time:String(hour).padStart(2,'0')+':'+String(minute).padStart(2,'0')};
 }
@@ -84,9 +85,10 @@ export function createCoastalArt(){
     alpha(g,intensity*.45,()=>r(g,x-2,y-2,5,5,'#f4bd69'));
     alpha(g,intensity,()=>{r(g,x-1,y-1,3,3,'#f8d78a');r(g,x,y-1,1,2,'#fff0b6');});
   }
-  function shadow(g,x,y,w,light){
-    const offset=light.period==='Dawn'?-4:light.period==='Dusk'?5:2;
-    alpha(g,.22,()=>{r(g,x-w/2+offset,y-2,w,4,'#293e3d');r(g,x-w/2+3+offset,y-3,Math.max(2,w-6),6,'#293e3d');});
+  function shadow(g,x,y,w,light,height=0){
+    if(height)paintActorShadow(g,x,y,w,height,light.sun);
+    // The tight contact shadow grounds the feet even when the sun is down.
+    alpha(g,.16+light.night*.05,()=>{r(g,x-w/2,y-2,w,4,'#293e3d');r(g,x-w/2+3,y-3,Math.max(2,w-6),6,'#293e3d');});
   }
   function home(g,x,y,job,theme,light,now,seed){
     const flicker=.86+.14*Math.sin(now*.006+seed%31);

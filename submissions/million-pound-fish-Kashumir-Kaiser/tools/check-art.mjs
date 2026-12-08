@@ -13,17 +13,18 @@ import {coastalThemes} from '../web/coastal-art.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from '../web/vegetation-art.js';
 import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame,paintFlag,drawWindTree} from '../web/ambient-art.js';
-import {CENTRAL_ISLANDS,centralCell} from '../web/central-islands.js';
+import {CENTRAL_ISLANDS,centralCell,centralBounds} from '../web/central-islands.js';
 import {masterHomeAt} from '../web/masters.js';
+import {sunProjection,projectedPolygons,createShadowPlan,rasterizeShadowChunk,paintShadowChunk,paintActorShadow} from '../web/shadow-art.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
 import {paintBeach,beachTransition} from '../web/island-art.js';
-import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter,ISLAND_BOUNDS,oceanRock} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(512*1024).fill(null);
 const atlasRects=[],boardBlits=[],gullPaints=[];let atlasOrigin=[0,0],boardSource=null;
 const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
-const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(!isAtlas&&!isShore&&this.fillStyle==='#f6edda')gullPaints.push(a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(1024,y+h);v++)for(let u=Math.max(0,x);u<Math.min(512,x+w);u++)coastPixels[v*512+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===512&&a[0]?.height===1024)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
+const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,closePath:noop,fill:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(!isAtlas&&!isShore&&this.fillStyle==='#f6edda')gullPaints.push(a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(1024,y+h);v++)for(let u=Math.max(0,x);u<Math.min(512,x+w);u++)coastPixels[v*512+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===512&&a[0]?.height===1024)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
 globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===512&&c.height===1024){shoreCanvases++;return fake(true);}return fake(false,c.width===512&&c.height===1280);}};return c}};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
@@ -303,6 +304,52 @@ const ambientKeys=ambientItems.filter(i=>i.key.startsWith('ambient:')).map(i=>i.
 assert(ambientKeys.includes('ambient:'+buoyAnchor.id));assert.equal(new Set(ambientKeys).size,ambientKeys.length);
 for(const item of ambientItems.filter(i=>i.key.startsWith('ambient:')))item.draw();
 assert(!a.world(1200,buoyAnchor.x/1.28,buoyAnchor.y/1.28,2,true,DAY_MS*.5).some(i=>i.key.startsWith('ambient:')));
+// Direction, height, caster union, and shadow caching use real pixel masks.
+const sunrise=sunProjection(.24),noon=sunProjection(.52),sunset=sunProjection(.80);
+assert(sunrise.dx<0&&sunset.dx>0);
+assert(Math.hypot(sunrise.dx,sunrise.dy)>Math.hypot(noon.dx,noon.dy)*3);
+assert(Math.hypot(sunset.dx,sunset.dy)>Math.hypot(noon.dx,noon.dy)*3);
+assert.equal(sunProjection(0).alpha,0);assert.equal(sunProjection(.9).alpha,0);
+for(let f=0;f<1;f+=.001){const s=sunProjection(f);assert(s.alpha>=0&&s.alpha<=.29);assert(Math.hypot(s.dx,s.dy)<=1.8);}
+const tall={kind:'house',x:260,y:100,h:50,rx:12,ry:8};
+const short={...tall,h:15},sun={phase:1,dx:1.4,dy:.25,alpha:.25};
+const rightmost=(c)=>Math.max(...projectedPolygons(c,sun).flat().map(p=>p[0]));
+assert(rightmost(tall)-rightmost(short)>40);
+const isolated={bins:new Map([[0,[tall]],[1,[tall]]]),relief:new Uint8Array(160000)};
+const actual=rasterizeShadowChunk(isolated,1,0,sun);
+const duplicate={...isolated,bins:new Map([[0,[tall,tall]],[1,[tall,tall]]])};
+assert.deepEqual(actual,rasterizeShadowChunk(duplicate,1,0,sun),'No stacked opacity on intersecting shadows');
+const boundaryPlan={...isolated,bins:new Map([[0,[{...tall,x:230}]],[1,[{...tall,x:230}]]])};
+const west=rasterizeShadowChunk(boundaryPlan,0,0,sun),east=rasterizeShadowChunk(boundaryPlan,1,0,sun);
+assert(west.some((n,i)=>i%4===0&&n+west[i+2]===256));assert(east.some((n,i)=>i%4===0&&n===0));
+const shadowPlan=createShadowPlan({vegetation:veg.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt});
+const shadowKinds=new Set(shadowPlan.all.map(c=>c.kind));
+for(const k of ['tree','palm','schooltree','house','pole','cliff','sea'])assert(shadowKinds.has(k),'Missing shadow caster '+k);
+for(const c of shadowPlan.all)if(c.kind==='cliff'||c.kind==='sea')assert.equal(mask(Math.floor(c.x/32),Math.floor(c.y/32)),0);
+for(const kind of ['cliff','sea']){const h=shadowPlan.all.filter(c=>c.kind===kind).map(c=>c.h);assert(Math.max(...h)>Math.min(...h),'Relief heights must vary');}
+const shadowChunk={shadowPhase:-1},shadowCalls=[];
+const shadowContext={globalAlpha:.8,fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger));assert(w>0&&h>0);assert.equal(this.globalAlpha,.8*sun.alpha);shadowCalls.push([x,y,w,h]);}};
+paintShadowChunk(shadowContext,shadowChunk,isolated,1,0,0,0,sun);
+assert(shadowCalls.length>0);assert.equal(shadowContext.globalAlpha,.8);
+const cached=shadowChunk.shadowRuns;
+paintShadowChunk(shadowContext,shadowChunk,isolated,1,0,-10,-20,sun);
+assert.equal(shadowChunk.shadowRuns,cached,'Camera movement must reuse cached shadow raster');
+paintShadowChunk(shadowContext,shadowChunk,isolated,1,0,0,0,{...sun,phase:2});
+assert.notEqual(shadowChunk.shadowRuns,cached);
+const actorContext={globalAlpha:.6,beginPath(){},moveTo:finite,lineTo:finite,closePath(){},fill(){assert(this.globalAlpha>0&&this.globalAlpha<.6);}};
+paintActorShadow(actorContext,0,0,12,23,sun);assert.equal(actorContext.globalAlpha,.6);
+// Raster rectangles are nonoverlapping and clipped to each 256px chunk.
+for(const [k,list] of shadowPlan.bins){
+ const cx=k%64,cy=Math.floor(k/64);
+ if((cx+cy)%5)continue;
+ const mask=new Uint8Array(128*128);
+ const runs=rasterizeShadowChunk(shadowPlan,cx,cy,sunrise);
+ for(let i=0;i<runs.length;i+=4){
+  const [x,y,w,h]=runs.slice(i,i+4);assert(x>=0&&y>=0&&w>0&&h>0&&x+w<=256&&y+h<=256);
+  assert(!(x%2||y%2||w%2||h%2));
+  for(let v=y/2;v<(y+h)/2;v++)for(let u=x/2;u<(x+w)/2;u++){const k=v*128+u;assert.equal(mask[k],0);mask[k]=1;}
+ }
+}
 // Island identities, regional palettes, bounded light and actual sorted draws.
 const names=new Set(),regions=new Set();
 for(const [x,y] of STARTER_SECTORS){const v=islandIdentity(x,y);names.add(v.name);regions.add(v.theme);assert.equal(v.id,y*3+x);}

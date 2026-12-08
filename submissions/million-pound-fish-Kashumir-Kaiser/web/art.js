@@ -11,6 +11,7 @@ import { createVillageFillArt, cottageLook } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from './vegetation-art.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame} from './ambient-art.js';
+import {createShadowPlan,paintShadowChunk} from './shadow-art.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter } from './world-layout.js';
 import { paintBeach, beachTransition, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralHeight,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
@@ -524,6 +525,7 @@ export function createWorldArt(ctx, mask, village) {
   const tileMask=(x,y)=>inside(x,y)?mask(x,y):0;
   const vegetation=createVegetationPlan(tileMask),seenVegetation=new Set();
   const ambientPlan=createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,tileMask,cottageLook,masterHomeAt),seenAmbient=new Set();
+  const shadowPlan=createShadowPlan({vegetation:vegetation.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt});
   function understory(g,sx,sy,x,y,zone,theme){
     const density=vegetationDensity(x,y,vegetation.near(x,y));
     paintUnderstory((u,v,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,h);},x,y,zone,theme,density);
@@ -635,6 +637,7 @@ export function createWorldArt(ctx, mask, village) {
     const span=CHUNK*TILE, visible=(Math.ceil(W/span)+1)*(Math.ceil(H/span)+1);
     if(chunks.size>=Math.max(LIMIT,visible)){const k=chunks.keys().next().value;pool.push(chunks.get(k));chunks.delete(k);}
     c=pool.pop()||canvas(CHUNK*TILE,CHUNK*TILE);const g=c.getContext('2d');g.imageSmoothingEnabled=false;
+    c.shadowPhase=-1;c.shadowRuns=null;
     if(!c.waves)c.waves=[];else c.waves.length=0;
     if(!c.deep)c.deep=[];else c.deep.length=0;
     if(!c.scenery)c.scenery=[];else c.scenery.length=0;
@@ -738,6 +741,9 @@ export function createWorldArt(ctx, mask, village) {
     const x0=Math.max(0,Math.floor(-ox/size)),x1=Math.min(49,Math.floor((W-1-ox)/size));
     const y0=Math.max(0,Math.floor(-oy/size)),y1=Math.min(49,Math.floor((H-1-oy)/size));
     for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)ctx.drawImage(chunk(cx,cy),cx*size+ox,cy*size+oy);
+    // Project over ground before any characters or scenery; static shadow
+    // rasters share the existing chunk lifetime and do not need canvases.
+    if(!deep&&light.sun.alpha>.002)for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)paintShadowChunk(ctx,chunks.get(cy*64+cx),shadowPlan,cx,cy,ox,oy,light.sun);
     skyView=deep?null:{now,x,y,ox,oy,W,H};
     if(skyView)schoolArt.ocean.sky(ctx,now,x,y,ox,oy,W,H,light.night,true);
     const seaPhase=Math.floor(now/220);
@@ -869,7 +875,7 @@ export function createWorldArt(ctx, mask, village) {
     }
     return visible;
   }
-  function drawTownActor(npc){coastArt.shadow(ctx,npc.px,npc.py,npc.job===9||npc.job===10?8:12,light);if(npc.master)masterArt.drawActor(ctx,npc.master,npc.px,npc.py,npc.now);else paintTownActivity(ctx,npc,(x,y)=>blit(ctx,npc.sprite,x,y));}
+  function drawTownActor(npc){coastArt.shadow(ctx,npc.px,npc.py,npc.job===9||npc.job===10?8:12,light,npc.job===9||npc.job===10?17:npc.master?29:23);if(npc.master)masterArt.drawActor(ctx,npc.master,npc.px,npc.py,npc.now);else paintTownActivity(ctx,npc,(x,y)=>blit(ctx,npc.sprite,x,y));}
   function townLabel(npc,marker){
     ctx.font='8px monospace';ctx.textAlign='center';
     const label=npc.character.name;
@@ -1024,7 +1030,7 @@ export function createWorldArt(ctx, mask, village) {
       }
       paintSplash(ctx,px,py,t,now);
     }else {
-    if(walkLayer(layer))coastArt.shadow(ctx,px,py,12,light);
+    if(walkLayer(layer))coastArt.shadow(ctx,px,py,12,light,22);
     if(layer===2){blit(ctx,diver[pal][fishing?2:dir][Math.floor(now/220)%2],px-10,py-18);customHat=[px-2,py-16];}
     else if(layer===1){
       const boatDir=fishing?2:dir,by=py+rock,step=Math.floor(now/190)%3;
