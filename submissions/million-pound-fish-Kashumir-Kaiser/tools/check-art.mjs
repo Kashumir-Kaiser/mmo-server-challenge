@@ -4,7 +4,9 @@ import {createWorldArt, CAST_MS} from '../web/art.js';
 import {fishFamily,SPECIES} from '../web/fish-visuals.js';
 import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
 import {landingDuration} from '../web/boss-art.js';
-import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,GULL_COUNT,waveMotion} from '../web/coastal-art.js';
+import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,GULL_COUNT,waveMotion,ellipseRuns} from '../web/coastal-art.js';
+import {createSceneryIndex,visibleScenery} from '../web/scenery-index.js';
+import {offshoreBird,visibleOffshoreBirds} from '../web/ocean-art.js';
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
@@ -240,6 +242,38 @@ assert.equal(domesticCounts.chicken,9);assert.equal(domesticCounts.cat,5);assert
 const seenPets=new Set(),allPets=[];
 for(const k of domestic.bins.keys())allPets.push(...domesticItems(domestic,k%64,Math.floor(k/64),seenPets,0,0,12800,12800,DAY_MS*.5));
 assert.equal(allPets.length,domestic.all.length);assert.equal(seenPets.size,domestic.all.length);
+// Tall scenery and light-only extents must survive a chunk boundary
+// without requesting their supporting terrain canvas.
+const index=createSceneryIndex([
+ {kind:'schoolhome',x:240,y:256},
+ {kind:'cottage',x:250,y:240},
+ {kind:'lamp',x:268,y:247},
+ {kind:'palm',x:240,y:236,w:48,h:58,foot:53,vegetationId:99}
+]);
+const seenIndex=new Set();
+const edgeItems=visibleScenery(index,0,0,seenIndex,0,-232,256,24);
+assert(edgeItems.some(v=>v.item.kind==='schoolhome'&&v.body),'Roof outside its root chunk disappeared');
+assert(edgeItems.some(v=>v.item.kind==='lamp'&&!v.body),'Offscreen lamp glow disappeared');
+const nextItems=visibleScenery(index,1,0,seenIndex,0,-232,300,24);
+assert(!nextItems.some(v=>v.item.kind==='palm'),'Canopy drawn twice');
+assert.equal(seenIndex.size,new Set([...edgeItems,...nextItems].map(v=>v.item.id)).size);
+for(const [rx,ry] of [[22,12],[16,9],[9,5],[9,9],[5,5]]){
+ const runs=ellipseRuns(rx,ry),actual=new Set(),expected=new Set();
+ for(let v=-ry;v<=ry;v++){const u=Math.floor(rx*Math.sqrt(Math.max(0,1-(v/ry)**2)));for(let x=-u;x<=u;x++)expected.add(x+','+v);}
+ for(const [x,y,w,h] of runs)for(let v=y;v<y+h;v++)for(let u=x;u<x+w;u++){const k=u+','+v;assert(!actual.has(k));actual.add(k);}
+ assert.deepEqual(actual,expected);assert(runs.length<=ry*2+1);
+}
+for(let t=0;t<20000;t+=431)for(const [left,top,right,bottom] of [[0,0,300,200],[690,695,1200,1200],[3000,4000,4700,5100],[9200,9100,10000,10000]]){
+ const expected=[];
+ for(let y=0;y<14;y++)for(let x=0;x<14;x++)for(let b=0;b<3;b++){
+  const q=offshoreBird(t,x*720,y*720,b);
+  if(q.wx>=left-20&&q.wx<=right+20&&q.wy>=top-20&&q.wy<=bottom+38)expected.push(q);
+ }
+ assert.deepEqual(visibleOffshoreBirds(t,left,top,right,bottom),expected,'Flock search dropped a visible bird');
+}
+const emptyShadow={bins:new Map(),relief:new Uint8Array(160000)};
+assert.equal(rasterizeShadowChunk(emptyShadow,0,0,sunProjection(.4)).length,0);
+assert.equal(rasterizeShadowChunk(emptyShadow,0,0,sunProjection(.4)),rasterizeShadowChunk(emptyShadow,1,1,sunProjection(.7)),'Empty shadow storage is shared');
 const a=createWorldArt(fake(),mask,village);
 const samplePet=domestic.all.find(p=>p.kind==='chicken'),petPose=domesticPose(samplePet,DAY_MS*.5);
 const petItems=a.world(1000,petPose.x/1.28,petPose.y/1.28,0,true,DAY_MS*.5);
@@ -635,6 +669,10 @@ for(const layer of [0,1,2]){
     a.actor(192,128,layer|4,true,'You',age,0,0,null,pose);
   }
 }
+// Warm NPC motion uses only its prevalidated authored walking cells.
+const townWarmReads=maskReads;
+for(let t=0;t<3000;t+=73)a.town(t,cx,cy,0,true);
+assert.equal(maskReads,townWarmReads,'NPC motion queried the terrain');
 // Warm chunks must not re-query terrain masks for the wave overlay.
 a.world(0,cx,cy,0);
 const warmReads=maskReads;

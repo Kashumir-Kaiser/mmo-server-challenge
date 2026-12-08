@@ -84,3 +84,16 @@ export function offshoreBird(now,x,y,bird=0){
  const wx=a*span+span/2+Math.cos(phase)*210+bird*16,wy=b*span+span/2+Math.sin(phase)*180+bird*12;
  return {wx,wy,alt:25+bird*3,facing:Math.sin(phase)>0?-1:1,frame:Math.floor(now/115+bird*2)%8,heading:phase};
 }
+
+ // The flock grid is fixed in world space. Select only circuits whose
+ // possible positions can overlap the current viewport, at any zoom.
+export function visibleOffshoreBirds(now,left,top,right,bottom){
+ const span=720,out=[];
+ const x0=Math.max(0,Math.ceil((left-20-602)/span)),x1=Math.min(13,Math.floor((right+20-150)/span));
+ const y0=Math.max(0,Math.ceil((top-20-564)/span)),y1=Math.min(13,Math.floor((bottom+38-180)/span));
+ for(let b=y0;b<=y1;b++)for(let a=x0;a<=x1;a++)for(let bird=0;bird<3;bird++){
+  const pose=offshoreBird(now,a*span,b*span,bird);
+  if(pose.wx>=left-20&&pose.wx<=right+20&&pose.wy>=top-20&&pose.wy<=bottom+38)out.push(pose);
+ }
+ return out;
+}

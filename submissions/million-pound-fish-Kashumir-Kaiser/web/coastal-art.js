@@ -73,6 +73,19 @@ export function depthOrder(items){
 function alpha(g,n,paint){
   const before=g.globalAlpha??1;g.globalAlpha=before*n;paint();g.globalAlpha=before;
 }
+// Merge identical adjacent rows of each stepped light ellipse. This is
+// pixel-identical to drawing all rows individually, but with fewer calls.
+export function ellipseRuns(rx,ry){
+ const runs=[];
+ for(let v=-ry;v<=ry;v++){
+  const u=Math.floor(rx*Math.sqrt(Math.max(0,1-(v/ry)**2))),last=runs.at(-1);
+  if(last&&last[0]===-u&&last[2]===u*2+1)last[3]++;
+  else runs.push([-u,v,u*2+1,1]);
+ }
+ return runs;
+}
+const lampEllipses=[[22,12,'#e5a45b',.11,16],[16,9,'#f1bb6f',.14,16],[9,5,'#f6ce87',.18,16],[9,9,'#f4bd72',.13,3],[5,5,'#fbd893',.20,3]]
+ .map(([rx,ry,color,intensity,y])=>({runs:ellipseRuns(rx,ry),color,intensity,y}));
 export function createCoastalArt(){
   const windowPositions=[
     [[7,23],[19,23]],[[8,19]],[[15,6],[7,15],[22,15],[7,22],[23,22]],
@@ -88,11 +101,16 @@ export function createCoastalArt(){
   function shadow(g,x,y,w,light,height=0){
     if(height)paintActorShadow(g,x,y,w,height,light.sun);
     // The tight contact shadow grounds the feet even when the sun is down.
-    alpha(g,.16+light.night*.05,()=>{r(g,x-w/2,y-2,w,4,'#293e3d');r(g,x-w/2+3,y-3,Math.max(2,w-6),6,'#293e3d');});
+    alpha(g,.16+light.night*.05,()=>{
+      // Disjoint rows avoid a doubled-opacity rectangle in the middle.
+      r(g,x-w/2,y-2,w,4,'#293e3d');
+      r(g,x-w/2+3,y-3,Math.max(2,w-6),1,'#293e3d');r(g,x-w/2+3,y+2,Math.max(2,w-6),1,'#293e3d');
+    });
   }
   function home(g,x,y,job,theme,light,now,seed){
-    const flicker=.86+.14*Math.sin(now*.006+seed%31);
-    for(const [u,v] of windowPositions[job])glow(g,x+u,y+v,light.night*flicker);
+    if(light.night>.025){const flicker=.86+.14*Math.sin(now*.006+seed%31);
+      for(const [u,v] of windowPositions[job])glow(g,x+u,y+v,light.night*flicker);
+    }
     // Chimneys are rendered by the world-anchored ambient index, including
     // when a plume is visible but its source building is offscreen.
     if(job===3)paintFlag(g,x+2,y+2,now,seed,light.wind??.5,themes[theme].flag,'#496e74');
@@ -120,19 +138,10 @@ export function createCoastalArt(){
     // Pixel-stepped ellipses retain the game's low-resolution aesthetic.
     const before=g.globalCompositeOperation??'source-over';
     g.globalCompositeOperation='screen';
-    function ellipse(cx,cy,rx,ry,color,intensity){
-      alpha(g,power*intensity,()=>{
-        for(let v=-ry;v<=ry;v++){
-          const u=Math.floor(rx*Math.sqrt(Math.max(0,1-(v/ry)**2)));
-          r(g,cx-u,cy+v,u*2+1,1,color);
-        }
-      });
-    }
-    ellipse(x+4,y+16,22,12,'#e5a45b',.11);
-    ellipse(x+4,y+16,16,9,'#f1bb6f',.14);
-    ellipse(x+4,y+16,9,5,'#f6ce87',.18);
-    ellipse(x+4,y+3,9,9,'#f4bd72',.13);
-    ellipse(x+4,y+3,5,5,'#fbd893',.20);
+    for(const e of lampEllipses)alpha(g,power*e.intensity,()=>{
+      g.fillStyle=e.color;
+      for(const [u,v,w,h] of e.runs)g.fillRect(Math.round(x+4+u),Math.round(y+e.y+v),w,h);
+    });
     g.globalCompositeOperation=before;
   }
   function flowers(g,x,y,theme){

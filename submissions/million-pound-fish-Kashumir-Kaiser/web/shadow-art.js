@@ -131,13 +131,17 @@ function rasterPolygon(p,mask,bx,by,relief){
   }
  }
 }
+const EMPTY_SHADOW=new Uint16Array(0);
 export function rasterizeShadowChunk(plan,cx,cy,sun){
- const mask=new Uint8Array(N*N),bx=cx*SPAN,by=cy*SPAN;
- for(const c of plan.bins.get(cy*64+cx)||[]){
+ const casters=plan.bins.get(cy*64+cx);if(!casters?.length)return EMPTY_SHADOW;
+ let mask=null;const bx=cx*SPAN,by=cy*SPAN;
+ for(const c of casters){
   const dx=c.h*sun.dx,dy=c.h*sun.dy,pad=Math.max(c.rx,c.ry)*1.7+4;
   if(Math.max(c.x,c.x+dx)+pad<bx||Math.min(c.x,c.x+dx)-pad>bx+SPAN||Math.max(c.y,c.y+dy)+pad<by||Math.min(c.y,c.y+dy)-pad>by+SPAN)continue;
+  if(!mask)mask=new Uint8Array(N*N);
   for(const p of projectedPolygons(c,sun))rasterPolygon(p,mask,bx,by,c.kind==='cliff'||c.kind==='sea'?plan.relief:null);
  }
+ if(!mask)return EMPTY_SHADOW;
  // Coalesce identical consecutive spans into disjoint rectangles. The
  // same cached mask is composited once; intersecting casters never stack.
  const runs=[];let previous=new Map();
@@ -157,7 +161,8 @@ export function rasterizeShadowChunk(plan,cx,cy,sun){
 export function paintShadowChunk(g,chunk,plan,cx,cy,ox,oy,sun){
  if(!sun||sun.alpha<=.002)return;
  if(chunk.shadowPhase!==sun.phase){chunk.shadowRuns=rasterizeShadowChunk(plan,cx,cy,sun);chunk.shadowPhase=sun.phase;}
- const runs=chunk.shadowRuns,prev=g.globalAlpha??1;
+ const runs=chunk.shadowRuns;if(!runs.length)return;
+ const prev=g.globalAlpha??1;
  g.globalAlpha=prev*sun.alpha;g.fillStyle='#283b40';
  try{for(let i=0;i<runs.length;i+=4)g.fillRect(cx*SPAN+ox+runs[i],cy*SPAN+oy+runs[i+1],runs[i+2],runs[i+3]);}
  finally{g.globalAlpha=prev;}
