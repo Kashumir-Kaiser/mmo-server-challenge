@@ -32,10 +32,11 @@ pub struct Player {
     last_use: Option<u32>,
     boat: bool,
     deep: bool,
+    ferry: bool,
 }
 impl Player {
     pub fn flags(&self) -> u8 {
-        self.layer | self.role << 2
+        self.layer | self.role << 2 | if self.layer==1&&self.ferry&&self.role==0{16}else{0}
     }
     fn place(&self) -> Place {
         Place {
@@ -145,6 +146,7 @@ impl World {
             last_use: None,
             boat: false,
             deep: false,
+            ferry: false,
         });
     }
     fn event(&mut self, event: NetEv) {
@@ -267,12 +269,13 @@ impl World {
                     self.views[slot].events.extend_from_slice(&frame)
                 }
             }
-            for (id, role, boat, deep) in reply.players {
+            for (id, role, boat, deep, ferry) in reply.players {
                 if let Some(&slot) = self.ids.get(&id) {
                     let p = self.players[slot].as_mut().unwrap();
                     p.role = role;
                     p.boat = boat;
-                    p.deep = deep
+                    p.deep = deep;
+                    p.ferry = ferry
                 }
             }
             // Extension replies never write player positions or layers.

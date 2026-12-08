@@ -1,6 +1,7 @@
 // Fixed-size shared environment atlas. Landscape tiles are baked into
 // existing terrain chunks. Props and houses are single cached blits.
 import {CENTRAL_ISLANDS,centralCell} from './central-islands.js';
+import {createOceanArt} from './ocean-art.js';
 const styles=[
  {wall:'#e0b483',shade:'#a87957',roof:'#a73f36',hi:'#dc8351',edge:'#693d32',trim:'#f1c16c',stone:'#b5a08b',path:'#a96042'},
  {wall:'#e0e5cf',shade:'#adbaa6',roof:'#36786c',hi:'#8cb69b',edge:'#375d55',trim:'#d7d8ab',stone:'#97b0a7',path:'#a5bab0'},
@@ -123,11 +124,12 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
 }
 export function createSchoolArt(){
  const atlas=Object.assign(document.createElement('canvas'),{width:512,height:512}),g=atlas.getContext('2d');
- let slot=0;const bake=(paint)=>{const x=(slot%16)*32,y=Math.floor(slot++/16)*48;const r=(a,b,w,h,c)=>{g.fillStyle=c;g.fillRect(x+a,y+b,w,h);};paint(r,(pts,c)=>rasterPoly(r,pts,c));return {x,y,w:32,h:48};};
+ let slot=0;const bake=(paint)=>{const x=(slot%16)*32,y=Math.floor(slot++/16)*48;const r=(a,b,w,h,c)=>{const l=Math.max(0,a),t=Math.max(0,b),rr=Math.min(32,a+w),bb=Math.min(48,b+h);if(rr<=l||bb<=t)return;g.fillStyle=c;g.fillRect(x+l,y+t,rr-l,bb-t);};paint(r,(pts,c)=>rasterPoly(r,pts,c));return {x,y,w:32,h:48};};
  const houses=styles.map((s,t)=>Array.from({length:7},(_,j)=>bake((r,p)=>paintHouse(r,p,t,j))));
  const trees=styles.map((s,t)=>bake((r,p)=>paintTree(r,p,t)));
  const props=styles.map((s,t)=>Object.fromEntries([...new Set(CENTRAL_ISLANDS[t].features.map(a=>a[2]))].filter(k=>k!=='pond').map(k=>[k,bake((r,p)=>feature(r,p,k,t))])));
- if(slot>160)throw Error('School atlas overflow');
+ if(slot>128)throw Error('School atlas overflow');
+ const ocean=createOceanArt(atlas,g,Math.ceil(slot/16)*48);
  const draw=(ctx,s,x,y)=>ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y-16,s.w,s.h);
- return {house:(ctx,t,j,x,y)=>draw(ctx,houses[t][j]??houses[t][0],x,y),tree:(ctx,t,x,y)=>draw(ctx,trees[t],x,y),feature:(ctx,t,k,x,y)=>{const s=props[t][k];if(s)draw(ctx,s,x,y);},slots:slot};
+ return {ocean,house:(ctx,t,j,x,y)=>draw(ctx,houses[t][j]??houses[t][0],x,y),tree:(ctx,t,x,y)=>draw(ctx,trees[t],x,y),feature:(ctx,t,k,x,y)=>{const s=props[t][k];if(s)draw(ctx,s,x,y);},slots:slot};
 }

@@ -9,12 +9,13 @@ import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalA
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { villageFill, createVillageFillArt } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
-import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell } from './world-layout.js';
+import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock } from './world-layout.js';
 import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
 import {NPCS,masterPosition,masterHomeAt} from './masters.js';
 import {createMasterArt} from './master-art.js';
 import {createSchoolArt,paintSchoolGround} from './school-art.js';
+import {reefCell,paintReef,paintOceanRock,offshoreBird} from './ocean-art.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -512,7 +513,7 @@ export function createWorldArt(ctx, mask, village) {
     blit(g,s,x,y,scale);g.fillStyle=hatStyles[visualIndex(style,4)].color;g.fillRect(x+7*scale,y+2*scale,3*scale,scale);
   }
   const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt(),palms=createPalmArt(sprite);
-  let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0;
+  let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0,skyView=null;
   function fishPortrait(target,weight,species){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
     if(weight===1000000){bossArt.portrait(g,target.width,target.height);return;}
@@ -531,7 +532,7 @@ export function createWorldArt(ctx, mask, village) {
     if(submerged&&m===6){if(h%4===0)c.waves.push([sx+h%22,sy+4+((h>>>8)%22),2,0,h>>>12]);return;}
     if(tile?.waves.length&&!tile.land&&!(m&9)){
       for(const [wx,wy,dir,phase] of tile.waves)c.waves.push([sx+wx,sy+wy,1,dir,(phase+(hash(Math.floor(x/50),Math.floor(y/50))%6))%6]);
-    }else if((m&2)&&!tile?.band&&h%3===0){
+    }else if((m&2)&&!tile?.band&&h%3!==1){
       // Long travel lanes are baked only where the adjacent cell is also
       // open water and within this chunk. Keep the entire crest off land.
       const next=sx<=(CHUNK-2)*TILE?tileMask(x+1,y):0;
@@ -629,7 +630,8 @@ export function createWorldArt(ctx, mask, village) {
       const d=districtCell(x,y),dx=d?x-d.cx:999,dy=d?y-d.cy:999,coastal=!!d?.coastal,theme=d?islandIdentity(d.ix,d.iy).theme:0;
       const decor=(kind,u,v,extra={})=>c.scenery.push({kind,x:sx+u,y:sy+v,theme,seed:h,...extra});
       const region=centralCell(x,y);
-      if(region&&m!==10){
+      if(oceanRock(x,y)){paintOceanRock(g,sx,sy,x,y,h);}
+      else if(region&&m!==10){
         const i=region.island,kind=region.kind,t=i.theme,beach=centralBeach(x,y),tile=coastTile(x,y);
         if(kind==='pier'){
           blit(g,x===i.cx+i.edge+5?boarding:dock[h%3],sx,sy);
@@ -693,6 +695,7 @@ export function createWorldArt(ctx, mask, village) {
         if(m===6)paintTrenchSurface(g,sx,sy,x,y,h);else blit(g,water[0][h%4],sx,sy);
         const tile=coastTile(x,y);
         paintCoast(g,x,y,sx,sy,tile,m);
+        if(!submerged&&m===2&&!tile?.band&&reefCell(x,y))paintReef(g,sx,sy,x,y,h);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
         if(!submerged&&m===2&&bossNear((x+.5)*25,(y+.5)*25,1)){
           g.fillStyle='#c69f62';g.fillRect(sx+7+h%12,sy+9,4,1);g.fillStyle='#edd29b';g.fillRect(sx+12,sy+20,2,2);
@@ -716,6 +719,8 @@ export function createWorldArt(ctx, mask, village) {
     const x0=Math.max(0,Math.floor(-ox/size)),x1=Math.min(49,Math.floor((W-1-ox)/size));
     const y0=Math.max(0,Math.floor(-oy/size)),y1=Math.min(49,Math.floor((H-1-oy)/size));
     for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)ctx.drawImage(chunk(cx,cy),cx*size+ox,cy*size+oy);
+    skyView=deep?null:{now,x,y,ox,oy,W,H};
+    if(skyView)schoolArt.ocean.sky(ctx,now,x,y,ox,oy,W,H,light.night,true);
     const seaPhase=Math.floor(now/220);
     // Gulls are tied to island circuits, not the current chunk. Check only
     // sectors whose flight envelopes can intersect the viewport.
@@ -723,6 +728,12 @@ export function createWorldArt(ctx, mask, village) {
       for(const [ix,iy] of HARBOR_SECTORS)for(let bird=0;bird<GULL_COUNT;bird++){
         const pose=gullPose(now,ix,iy,bird),px=ox+pose.wx*SCALE,py=oy+pose.wy*SCALE;
         if(px<-20||px>W+20||py<-20||py>H+40)continue;
+        visibleGulls.push({px,py,pose});coastArt.gullShadow(ctx,px,py,pose,light);
+      }
+      // Flocks over all central schools and open water, not just the starter quays.
+      for(let ix=-1;ix<=1;ix++)for(let iy=-1;iy<=1;iy++)for(let b=0;b<3;b++){
+        const pose=offshoreBird(now,x+ix*720,y+iy*720,b),px=ox+pose.wx*SCALE,py=oy+pose.wy*SCALE;
+        if(px<-24||px>W+24||py<-24||py>H+48)continue;
         visibleGulls.push({px,py,pose});coastArt.gullShadow(ctx,px,py,pose,light);
       }
     }
@@ -777,6 +788,7 @@ export function createWorldArt(ctx, mask, village) {
   function drawDepth(items){for(const item of depthOrder(items))item.draw();}
   function finishWorld(){
     if(submerged)return;
+    if(skyView){const s=skyView;schoolArt.ocean.sky(ctx,s.now,s.x,s.y,s.ox,s.oy,s.W,s.H,light.night,false);}
     for(const g of visibleGulls)coastArt.gull(ctx,g.px,g.py,g.pose,light);
     coastArt.tint(ctx,W,H,light);
     for(const lamp of visibleLamps)coastArt.lampLight(ctx,lamp.x,lamp.y,light,lightNow,lamp.seed);
@@ -950,9 +962,10 @@ export function createWorldArt(ctx, mask, village) {
   }
   function actor(px,py,flags,self,name,now,dx=0,dy=0,motion=null,pose=null,labels=null,appearance=null){
     if(px<-40||px>W+40||py<-40||py>H+40)return;
-    const layer=flags&3,role=flags>>2,pal=role===3?2:self?1:role===2?3:0;
+    const layer=flags&3,role=(flags>>2)&3,pal=role===3?2:self?1:role===2?3:0;
     const moving=motion?motion.moving:Math.abs(dx)+Math.abs(dy)>.01;
     const dir=motion?motion.dir:!moving?0:Math.abs(dx)>Math.abs(dy)?(dx<0?1:2):dy<0?3:0;
+    if(layer===1&&(flags&16)&&role===0&&!pose){schoolArt.ocean.ferry(ctx,px,py,dir,now,moving,self);return;}
     const idle=idleFrame(now,self?0:Math.round(px+py)%97);
     const f=moving?1+(motion?Math.floor(motion.distance/3.25)%8:Math.floor(now/90)%8):[0,9,10][idle];
     px=Math.round(px);py=Math.round(py);

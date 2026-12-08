@@ -1,6 +1,7 @@
 // Display-only crowd separation and foreground occlusion. Never feed these
 // coordinates into movement, hit tests, charts, fishing or network packets.
-export function actorBounds(x,y,layer,fishing=false){
+export function actorBounds(x,y,layer,fishing=false,ferry=false){
+  if(ferry&&layer===1)return {left:x-56,top:y-42,right:x+56,bottom:y+22};
   const half=layer===1?18:fishing?15:11,height=layer===1?24:layer===2?23:27;
   return {left:x-half,top:y-height,right:x+half,bottom:y+5};
 }

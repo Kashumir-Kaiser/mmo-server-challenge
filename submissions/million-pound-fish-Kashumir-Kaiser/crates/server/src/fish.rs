@@ -323,6 +323,9 @@ impl Fishery {
         self.tokens.get(&id).and_then(|t| self.accounts.get(t))
             .is_some_and(|g| g.first_fish == FirstFish::Complete && g.blank > 0)
     }
+    pub fn ferry(&self,id:u32)->bool{
+        self.tokens.get(&id).and_then(|t|self.accounts.get(t)).is_some_and(|g|g.ferry_ticket.is_some())
+    }
     fn notice(&mut self, id: u32, text: &str) {
         self.out.push((id, json!({"type":"notice","text":text})))
     }
@@ -958,7 +961,7 @@ pub enum Input {
 }
 pub struct Reply {
     pub frames: Vec<(u32, Vec<u8>)>,
-    pub players: Vec<(u32, u8, bool, bool)>,
+    pub players: Vec<(u32, u8, bool, bool, bool)>,
     deadline: Option<u32>,
 }
 pub struct Worker {
@@ -992,7 +995,7 @@ impl Worker {
                     game.changed.dedup();
                     let players = std::mem::take(&mut game.changed)
                         .into_iter()
-                        .map(|id| (id, game.role(id), game.boat(id), game.deep(id)))
+                        .map(|id| (id, game.role(id), game.boat(id), game.deep(id), game.ferry(id)))
                         .collect();
                     let frames = game
                         .out

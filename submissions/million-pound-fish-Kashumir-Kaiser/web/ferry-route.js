@@ -28,7 +28,11 @@ export function planFerryRoute(mask,start,goal){
     if(a&&z&&a.layer===b.layer&&z.layer===b.layer&&((z.x===a.x&&a.x===b.x)||(z.y===a.y&&a.y===b.y)))route[route.length-1]=b;
     else route.push(b);
   }
-  return route;
+  // Smooth water legs along direct, obstacle-clear diagonals. Keep a safety
+  // margin around rock and shore cells, plus the original shared-cell switches.
+  const clear=(a,b)=>{const d=Math.hypot(b.x-a.x,b.y-a.y),steps=Math.max(1,Math.ceil(d/8));for(let i=0;i<=steps;i++){const u=a.x+(b.x-a.x)*i/steps,v=a.y+(b.y-a.y)*i/steps;for(const [dx,dy] of [[0,0],[-7,-7],[-7,7],[7,-7],[7,7]])if(!(mask(cell(u+dx),cell(v+dy))&2))return false;}return true;};
+  const smooth=[];for(let i=0;i<route.length;){const a=route[i];smooth.push(a);if(a.layer!==1){i++;continue;}let last=i;while(last+1<route.length&&route[last+1].layer===1)last++;let j=last;while(j>i+1&&!clear(a,route[j]))j--;i=Math.max(i+1,j);}
+  return smooth;
 }
 export function createFerryNavigator(mask,start,goal){
   const route=planFerryRoute(mask,start,goal);if(!route)return null;

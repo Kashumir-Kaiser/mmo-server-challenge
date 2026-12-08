@@ -37,10 +37,10 @@ export function mapMarker(px,py,margin=5){
   return {x:45+dx*k,y:45+dy*k,outside:true,angle:Math.atan2(dy,dx)};
 }
 export function nearbyInfo(p,x,y,layer,fight,me){
-  const role=p.flags>>2,peerLayer=p.flags&3;
+  const role=(p.flags>>2)&3,peerLayer=p.flags&3;
   const inRange=peerLayer===layer&&Math.hypot(p.x-x,p.y-y)<=40;
   const action=inRange?(!fight&&role===1?'join':fight?.owner===me&&role===0?'invite':null):null;
-  return {role:['Angler','Owner','Helper','Intruder'][role]||'Angler',peerLayer:['Land','Skiff','Diving','Island'][peerLayer]||'Unknown',inRange,action};
+  return {role:['Angler','Owner','Helper','Intruder'][role]||'Angler',peerLayer:(peerLayer===1&&(p.flags&16)?'Ferry':['Land','Skiff','Diving','Island'][peerLayer])||'Unknown',inRange,action};
 }
 export function commissionInfo(inventory,tick){
   const end=inventory?.finish;

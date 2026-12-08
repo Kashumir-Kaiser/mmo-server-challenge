@@ -1013,9 +1013,9 @@ function scene(now) {
   });
   for(const p of crowd.display){
     const pxCell=Math.floor((p.wx+p.dx/scale)/25),pyCell=Math.floor((p.wy+p.dy/scale)/25);
-    items.push({y:p.y,key:'player:'+p.id,bounds:actorBounds(p.x,p.y,p.layer,Boolean(p.flags>>2)),
+    items.push({y:p.y,key:'player:'+p.id,bounds:actorBounds(p.x,p.y,p.layer,Boolean((p.flags>>2)&3),Boolean(p.flags&16)),
       draw:()=>art.actor(p.x,p.y,p.flags,false,'',now,0,0,p.dx||p.dy?{...p.movement,mooring:isSlipCell(pxCell,pyCell)}:p.movement)});
-    labels.push(()=>drawPlayerLabel(ctx,p.name,p.x,p.y-(p.layer===1?25:30)));
+    labels.push(()=>drawPlayerLabel(ctx,p.name,p.x,p.y-(p.flags&16?52:p.layer===1?25:30)));
   }
   let pose=null;
   if(fight){
@@ -1030,9 +1030,9 @@ function scene(now) {
     const age=castRequest.age(now);
     if(me&&age!==null)pose=art.castPose(now,age,layer);
   }
-  const selfFlags=layer|((fight?.members.find(r=>r[0]===me)?.[1]||0)<<2);
+  const selfFlags=layer|((fight?.members.find(r=>r[0]===me)?.[1]||0)<<2)|(layer===1&&inventory?.ferry_ticket!=null&&!fight?16:0);
   const drawSelf=()=>art.actor(W/2,H/2,selfFlags,true,'',now,0,0,motion,pose,null,{hat,blank:inventory?.blank,line:inventory?.line});
-  const focus={y:H/2,bounds:actorBounds(W/2,H/2,layer,!!pose)};
+  const focus={y:H/2,bounds:actorBounds(W/2,H/2,layer,!!pose,Boolean(selfFlags&16))};
   items.push({y:H/2,self:true,draw:drawSelf});
   // Foot-Y order remains correct. Fade only later-drawn objects that overlap
   // our body, with a clipped reinforcement pass for dense overlapping covers.
@@ -1053,7 +1053,7 @@ function scene(now) {
   art.finishWorld();
   for(const label of labels)label();
   drawCrowdCounts(ctx,crowd.overflow);
-  if(me){drawLocalMarker(ctx,W/2,H/2,layer);drawPlayerLabel(ctx,'You',W/2,H/2-(layer===1?25:30),true);}
+  if(me){drawLocalMarker(ctx,W/2,H/2,layer);drawPlayerLabel(ctx,'You',W/2,H/2-(selfFlags&16?52:layer===1?25:30),true);}
   updateTalk();
   const h=harbor(),d=district(),cell=mask(Math.floor(x/25),Math.floor(y/25));
   const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
