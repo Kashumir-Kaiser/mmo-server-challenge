@@ -5,6 +5,7 @@ import { createDeepArt } from './deep-art.js';
 import { createBossArt, bossPose, landingDuration } from './boss-art.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
+import { villageFill, createVillageFillArt } from './village-fill.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -13,7 +14,7 @@ const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w
 
 export function createWorldArt(ctx, mask, village) {
   let W = 384, H = 256;
-  const atlas = canvas(512,1024), a = atlas.getContext('2d');
+  const atlas = canvas(512,1152), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
   function sprite(w,h,paint) {
     if(ax+w>atlas.width){ax=0;ay+=row;row=0;}
@@ -552,6 +553,7 @@ export function createWorldArt(ctx, mask, village) {
   }
   // Main's shared village coordinates are authoritative for scenery and NPC
   // routes. Region colors and ornamentation never alter those coordinates.
+  const fill=villageFill(village),fillArt=createVillageFillArt(sprite,blit);
   const key=(x,y)=>x+','+y,roads=new Set();
   for(const [x0,y0,x1,y1] of village.roads){
     for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++)roads.add(key(x,y));
@@ -588,6 +590,17 @@ export function createWorldArt(ctx, mask, village) {
         rect(bx+1,by-1,1,1,'#fff0b5');
       }
     }
+    if(fill.plots.has(cell)){
+      const variant=(fill.plots.get(cell)+(seed>>>12))%4;
+      rect(11,27,10,5,palette.path);
+      decor('cottage',2,0,{variant});
+      // Side-yard details remain inside the same cosmetic plot.
+      decor(seed%2?'barrel':'crate',seed%2?0:24,20);
+      if(seed%3!==0)decor('fence',4,0);
+    }
+    const lamp=fill.lamps.get(cell);
+    if(lamp&&!boards.has(cell))decor('lamp',...lamp);
+    if(beds.has(cell))decor('fence',4,10);
     if(boards.has(cell))decor('sign',1,1);
     if(x===4&&y===1)decor('prop',1,3,{variant:0});
     // Lamps flank the green, crossroads and cottage lane, off the road.
@@ -690,7 +703,7 @@ export function createWorldArt(ctx, mask, village) {
         for(const item of c.scenery){
           const px=bx+item.x,py=by+item.y;
           if(px<-34||py<-34||px>W+8||py>H+25)continue;
-          const foot=py+({home:29,ferry:28,tree:22,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10}[item.kind]);
+          const foot=py+({home:29,ferry:28,tree:22,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]);
           if(item.kind==='home'||item.kind==='tree'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='home'?16:9),foot,item.kind==='home'?25:13,light);
           sceneItems.push({y:foot,kind:item.kind,draw:()=>{
             if(item.kind==='home'){blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}
@@ -701,6 +714,7 @@ export function createWorldArt(ctx, mask, village) {
             else if(item.kind==='sign')blit(ctx,sign,px,py);
             else if(item.kind==='lamp')coastArt.lantern(ctx,px,py,light,now,item.seed);
             else if(item.kind==='well'||item.kind==='bench')drawVillageFixture(item.kind,px,py,now);
+            else fillArt.draw(ctx,item,px,py,light);
           }});
         }
       }

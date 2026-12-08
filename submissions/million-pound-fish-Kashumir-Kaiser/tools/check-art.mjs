@@ -6,6 +6,7 @@ import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
 import {landingDuration} from '../web/boss-art.js';
 import {DAY_MS,islandIdentity,coastalLight,depthOrder} from '../web/coastal-art.js';
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
+import {villageFill,cottagePlots} from '../web/village-fill.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(480*480).fill(null);
 const noop=()=>{};
@@ -15,6 +16,9 @@ globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
+const fill=villageFill(village);
+assert.equal(fill.plots.size,cottagePlots.length);
+for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++)for(const [x,y] of cottagePlots)assert.equal(mask(ix*50+24+x,iy*50+24+y),1);
 const a=createWorldArt(fake(),mask,village);
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
@@ -80,7 +84,7 @@ for(let i=0;i<64;i++){
     a.drawDepth(items);a.finishWorld();for(const npc of villagers)a.townLabel(npc,npc.job===4?"!":"");
   }
 }
-assert(observed.has('home')&&observed.has('tree')&&observed.has('lamp')&&observed.has('well')&&observed.has('bench'));
+assert(observed.has('home')&&observed.has('tree')&&observed.has('lamp')&&observed.has('well')&&observed.has('bench')&&observed.has('cottage')&&observed.has('fence')&&(observed.has('barrel')||observed.has('crate')));
 // All seven character roles must be reachable over their short patrol cycles.
 const cx=24.5*25,cy=cx;
 const positions=village.people;

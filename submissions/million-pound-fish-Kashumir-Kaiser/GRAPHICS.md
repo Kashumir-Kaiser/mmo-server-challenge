@@ -128,3 +128,6 @@ Use the existing README bridge instructions to play in a browser.
 - Main's continuous dockhand route regression is retained alongside prior graphics regression checks. Server and terrain files are copied exactly from main.
 
 - Run `node tools/check-village-ui.mjs` for the merged explored-chart and keyboard-pack integration regression.
+
+## Residential fill
+Eight cosmetic residential plots per village, four regional cottage/shed silhouettes, lit windows, yard crates/barrels, garden fencing and additional roadside lamps. Placement excludes shared roads, occupied plots and NPC route cells; all cottage plots are verified as walkable land in all 64 villages. Existing server collision is intentionally unchanged, so filler structures are decorative and not solid. Atlas 512 x 1152; no additional canvas objects.
