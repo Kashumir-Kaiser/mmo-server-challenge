@@ -421,3 +421,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #head-portrait,#ferry-portrait,#merchant-portrait,#smith-portrait{width:64px;height:72px;image-rendering:pixelated;background:#29494c;border:1px solid #b3ad89;flex:none;}#npc-dialogue{width:min(314px,calc(100% - 24px));left:clamp(min(157px,50%),var(--npc-x,50%),max(calc(100% - 157px),50%));}
 
 #dev-button{background:#684f38;color:#ffe0a5;border-color:#e6b970;font-weight:800;}#dev-panel .dev-warning{padding:8px;border:1px solid #bc9567;background:#59483b;color:#ffe1a6;font-size:.86em;line-height:1.45;}#dev-panel .dev-preset{display:flex;flex-direction:column;align-items:flex-start;text-align:left;width:100%;margin:6px 0;padding:8px 10px;gap:3px;}#dev-panel .dev-preset small{font-size:.78em;font-weight:400;line-height:1.4;opacity:.9;}#dev-jump{width:100%;margin-top:6px;}#dev-feedback{min-height:1.2em;color:#e5cb95;}
+
+.legend-forest{background:#456d4e}.legend-head{background:#edcd83}.legend-market{background:#d2aa70}.legend-ferry{background:#a4cfde}.legend-fish{background:#90d4ad}.legend-boarding{background:#e1c48e}

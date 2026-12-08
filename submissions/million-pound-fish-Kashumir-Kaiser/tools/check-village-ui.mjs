@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import {harborChart} from '../web/chart.js';
+import {harborChart,starterChartGround,starterChartServices,STARTER_CHART_COLORS} from '../web/chart.js';
+import {STARTER_TOWN,cellCenter} from '../web/world-layout.js';
 import {fieldPack} from '../web/pack.js';
 const noop=()=>{};
 let active=null,atlas=null;
@@ -38,6 +39,19 @@ chart.save();assert(saved.has('mpf-chart-v6-angler-a'));
 chart.reset('angler-b',mask);mini.calls.length=0;chart.render(5000,5000,new Map([[1,known]]),known,false,0);
 assert.equal(mini.calls.filter(c=>c[0]==='#91dfd2').length,0,'Different token has no explored cells');
 const before=reads;chart.reset('angler-a',mask);assert.equal(reads-before,13,'Saved exploration reloads exactly');
+// The new village markers do not reveal locations through fog.
+const headMarker=starterChartServices.find(s=>s.kind==='head');
+chart.reset('marker-test',mask);mini.calls.length=0;
+chart.render(headMarker.x,headMarker.y,new Map(),null,false);
+assert(!mini.calls.some(c=>c[0]===STARTER_CHART_COLORS.head));
+chart.discover(headMarker.x,headMarker.y,mask);mini.calls.length=0;
+chart.render(headMarker.x,headMarker.y,new Map(),null,true);
+assert(mini.calls.some(c=>c[0]===STARTER_CHART_COLORS.head));
+for(const [x,y] of STARTER_TOWN.forest)assert.equal(starterChartGround(x,y),STARTER_CHART_COLORS.forest);
+for(const [x,y,k] of STARTER_TOWN.props)if(k==='home'||k==='cottage')assert.equal(starterChartGround(x,y),STARTER_CHART_COLORS.building);
+assert.equal(starterChartServices.filter(s=>s.kind==='head').length,3);
+assert.equal(starterChartServices.filter(s=>s.kind==='ferry').length,3);
+assert.equal(starterChartServices.filter(s=>s.kind==='boarding').length,4);
 let portraits=0;const pack=fieldPack(find,{fishPortrait(){portraits++;}});
 pack.reset();assert.equal(find('equipment').children.length,3);assert.equal(find('items').children.length,8);
 pack.update({blank:2,line:1,material:3});assert.equal(find('equipment').children[2].children[1].textContent,3);

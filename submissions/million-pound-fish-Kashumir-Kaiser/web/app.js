@@ -9,6 +9,7 @@ import { villagePlace } from "./village-ground.js";
 import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFootprints } from "./character-art.js";
 import { paintIcons, positionCheck, sizeScene } from "./hud.js";
 import { harborChart } from "./chart.js";
+import {createStarterGuide} from "./starter-guide.js";
 import { fieldPack } from "./pack.js";
 import { checkPosition, checkLimit, CHECK_NAMES } from "./check.js";
 import { createAdvancedChecks } from "./advanced-checks.js";
@@ -64,7 +65,7 @@ let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity,
 let devMode=false,devPending=null,devSpeed=1;
 const skillUI=createSkillUI($,(op,args)=>act(op,args));skillUI.reset();
 const advancedChecks=createAdvancedChecks($,()=>fight,()=>elapsed(),()=>log,()=>sent,submitCheck);advancedChecks.reset();
-const chart=harborChart($("minimap"),$("big-map"),localStorage);
+const chart=harborChart($("minimap"),$("big-map"),localStorage),starterGuide=createStarterGuide(mask);
 paintIcons($);
 $("map-toggle").onclick=()=>{if(me&&!fight)showPanel(panel==="chart"?null:"chart");};
 $("zoom-in").onclick=()=>chart.zoom(.8);
@@ -1141,11 +1142,13 @@ function scene(now) {
     if(panel==='skills')skillUI.renderTree(now);
   }
   if(now-mapAt>=140){
-    const head=nearestStarterService(x,y,'head'),fish=nearestStarterService(x,y,'fishing'),captain=nearestStarterService(x,y,'captain'),boarding=nearestStarterService(x,y,'boarding');
-    let target=seekHead?{...head,label:head.name+" · Village head"}:
-      inventory?.quest==="active"?{...fish,label:fish.name}:
-      inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{...captain,label:captain.name+" · Ferry"}:{...boarding,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
-        {...head,label:head.name+" · Village head"};
+    let walkingGuide=null,target={...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"};
+    if(layer===0){
+      const kind=seekHead?'head':inventory?.quest==="active"?'fishing':inventory?.boat?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?'captain':'boarding'):'head';
+      walkingGuide=starterGuide.route(x,y,kind);
+      const goal=walkingGuide?.goal??nearestStarterService(x,y,kind);
+      target={...goal,label:walkingGuide?goal.name:kind==='head'?goal.name+" · Village head":kind==='captain'?goal.name+" · Ferry":goal.name};
+    }
     const localMaster=central&&masterForIsland(central.id);
     if(layer===3&&localMaster){
       const guide=schoolGuide(inventory,localMaster,tick);
@@ -1166,9 +1169,10 @@ function scene(now) {
       target=layer===1?{...bossPosition(localBoss),label:localBoss.name+" · Challenge"}:layer===3?{...centralBoarding(localRegion),label:"Board skiff · "+localBoss.name}:target;
     }
     if(ferryRide){const goal=ferryGoal(ferryRide.destination);if(goal)target={...goal,label:"Ferry · "+ferryName(ferryRide.destination)};}
-    const bearing=bearingInfo(x,y,target);
+    const walking=walkingGuide&&!ferryRide&&layer===0;
+    const bearing=bearingInfo(x,y,walking?walkingGuide.waypoint:target);
     $("objective").textContent=target.label;$("bearing-direction").textContent=bearing.compass;
-    $("bearing-distance").textContent=bearing.distance.toLocaleString()+" units";
+    $("bearing-distance").textContent=(walking?walkingGuide.distance:bearing.distance).toLocaleString()+(walking?" units on foot":" units");
     $("arrow").style.transform="rotate("+bearing.degrees+"deg)";
     if(me)chart.discover(x,y,mask);
     chart.render(x,y,peers,target,panel==="chart",layer);mapAt=now;
@@ -1178,7 +1182,7 @@ function scene(now) {
   if(ferryRide||inventory?.ferry_ticket!=null)renderFerryControls();
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
-  $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+  $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?villagePlace(cx,cy,"Ternhaven")+" · Market":atCaptain()?nearestStarterService(x,y,"captain").name+" · Ferry landing":
     layer===1?cell===6?ABYSS_NAME:bossNear(x,y,layer)?bossNear(x,y,layer).name+" · Challenge waters":centralShoalAt(x,y,layer)?centralShoalAt(x,y,layer).short+" · Rare shoal":centralWaterRegion(x,y)?.name??"Open water":fishingPier(x,y)?"Fishing pier":shoreFishingAt(x,y)?"Shore fishing":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+villagePlace(cx,cy,island.name);
   $("island-time").textContent=layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?ISLAND_NAME+" · ":"")+light.period+" · "+light.time+" · "+light.weather.label;
   $("boat").hidden=boardingLayer(cell,layer)===null;

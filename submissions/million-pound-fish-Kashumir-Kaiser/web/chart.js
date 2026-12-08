@@ -1,5 +1,5 @@
 // A shared explored-cell atlas drives both map views. Panning only samples it.
-import {oceanRock,arterialRoad,pierPart} from './world-layout.js';
+import {oceanRock,arterialRoad,pierPart,forestCell,starterProp,STARTER_TOWN,cellCenter} from './world-layout.js';
 import { beachBand, ridgeHeight, palmCell } from './world-layout.js';
 import {centralCell,centralBeach,CENTRAL_ISLANDS,centralShoal} from './central-islands.js';
 import {masterHomeAt} from './masters.js';
@@ -8,6 +8,24 @@ import { trenchDepth, trenchSurfaceColors } from './island-art.js';
 const GRID=400,CELL=25,FOG="#1d343f";
 const colors=["#98765a","#b4c28c","#427c86","#e2ca98","","","#2e5369"];
 const clamp=(n,lo,hi)=>Math.max(lo,Math.min(hi,n));
+export const STARTER_CHART_COLORS={forest:'#456d4e',building:'#98765a',market:'#d2aa70',head:'#edcd83',ferry:'#a4cfde',fish:'#90d4ad',boarding:'#e1c48e'};
+const services=[];
+for(const s of STARTER_TOWN.settlements){
+ services.push({...cellCenter(s.head),kind:'head',label:s.name},{...cellCenter(s.market),kind:'market'},{...cellCenter(s.captain),kind:'ferry'});
+}
+for(const p of STARTER_TOWN.extraMarkets)services.push({...cellCenter(p),kind:'market'});
+for(const d of STARTER_TOWN.docks){
+ if(d.fish)services.push({...cellCenter([d.start,d.row]),kind:'fish'});
+ services.push({...cellCenter([d.end,d.row+1]),kind:'boarding'});
+}
+export const starterChartServices=Object.freeze(services);
+export function starterChartGround(x,y){
+ const p=starterProp(x,y)?.[2];
+ if(forestCell(x,y)||p==='tree')return STARTER_CHART_COLORS.forest;
+ if(p==='home'||p==='cottage')return STARTER_CHART_COLORS.building;
+ if(p==='stall')return STARTER_CHART_COLORS.market;
+ return null;
+}
 export function harborChart(mini,chart,storage){
   const atlas=document.createElement("canvas");
   atlas.width=atlas.height=GRID;
@@ -19,7 +37,7 @@ export function harborChart(mini,chart,storage){
     if(!dirty||!key)return;
     try{storage.setItem(key,btoa(String.fromCharCode(...seen)));dirty=false;}catch{}
   }
-  function paint(x,y,mask){const m=mask(x,y),height=ridgeHeight(x,y),c=centralCell(x,y);ink.fillStyle=oceanRock(x,y)?'#85969a':c?(c.kind==='slip'?'#e2ca98':c.kind==='pier'?'#b18f62':c.kind==='home'?(masterHomeAt(x,y)?'#e5bb70':'#98765a'):c.kind==='tree'?'#466e53':c.kind==='rock'?'#92928a':c.kind==='feature'?(c.feature==='pond'?'#589789':'#c9b18a'):c.kind==='road'?c.island.colors[2]:centralBeach(x,y)?'#e6cc98':c.island.colors[0]):pierPart(x,y)==='pier'?'#bd9867':arterialRoad(x,y)?'#c9b489':m===6?trenchSurfaceColors[trenchDepth(x,y)]:height>=10?'#aaa89b':height>=5?'#898a78':height>0?'#819161':palmCell(x,y)?'#557e53':m===1&&beachBand(x,y)?'#e6cc98':colors[m];ink.fillRect(x,y,1,1);}
+  function paint(x,y,mask){const m=mask(x,y),height=ridgeHeight(x,y),c=centralCell(x,y);ink.fillStyle=oceanRock(x,y)?'#85969a':c?(c.kind==='slip'?'#e2ca98':c.kind==='pier'?'#b18f62':c.kind==='home'?(masterHomeAt(x,y)?'#e5bb70':'#98765a'):c.kind==='tree'?'#466e53':c.kind==='rock'?'#92928a':c.kind==='feature'?(c.feature==='pond'?'#589789':'#c9b18a'):c.kind==='road'?c.island.colors[2]:centralBeach(x,y)?'#e6cc98':c.island.colors[0]):pierPart(x,y)==='pier'?'#bd9867':arterialRoad(x,y)?'#c9b489':starterChartGround(x,y)|| (m===6?trenchSurfaceColors[trenchDepth(x,y)]:height>=10?'#aaa89b':height>=5?'#898a78':height>0?'#819161':palmCell(x,y)?'#557e53':m===1&&beachBand(x,y)?'#e6cc98':colors[m]);ink.fillRect(x,y,1,1);}
   function reset(token,mask){
     save();key=token?"mpf-chart-v6-"+token:"";last=-1;dirty=false;
     seen=new Uint8Array(GRID*GRID/8);ink.fillStyle=FOG;ink.fillRect(0,0,GRID,GRID);
@@ -70,6 +88,20 @@ export function harborChart(mini,chart,storage){
       if(px<0||px>=canvas.width||py<0||py>=canvas.height)return;
       if(outline){pen.fillStyle=outline;pen.fillRect(Math.round(px-size/2-1),Math.round(py-size/2-1),size+2,size+2);}
       pen.fillStyle=color;pen.fillRect(Math.round(px-size/2),Math.round(py-size/2),size,size);
+    }
+    // Service glyphs only appear on actually explored cells. Village names
+    // are reserved for the expanded, sufficiently zoomed-in chart.
+    for(const s of starterChartServices){
+      if(!known(s.x,s.y))continue;
+      const [px,py]=pos(s.x,s.y);
+      if(px<2||py<2||px>=canvas.width-2||py>=canvas.height-2)continue;
+      dot(s.x,s.y,STARTER_CHART_COLORS[s.kind],s.kind==='head'?6:4,'#263d40');
+      if(canvas===chart&&s.label&&scale>=2&&typeof pen.fillText==='function'){
+        pen.font='bold 10px monospace';pen.textAlign='center';
+        const w=s.label.length*6+4,cx=clamp(Math.round(px),w/2,canvas.width-w/2),y=Math.max(13,Math.round(py)-7);
+        pen.fillStyle='#19383de8';pen.fillRect(cx-w/2,y-10,w,13);
+        pen.fillStyle='#f2e0b6';pen.fillText(s.label,cx,y);
+      }
     }
     for(const i of CENTRAL_ISLANDS){const p=centralShoal(i);dot(p.x,p.y,'#9ad6ad',4,'#315e62');}
     for(const b of BOSSES){const p=bossPosition(b);dot(p.x,p.y,'#efbb75',6,'#634a3b');}
