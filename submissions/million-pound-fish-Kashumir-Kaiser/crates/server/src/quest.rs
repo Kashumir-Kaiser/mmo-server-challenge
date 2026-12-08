@@ -191,6 +191,15 @@ impl Book{
     }
     pub fn unlocks(&self)->u16{self.unlocks}
     pub fn permits(&self)->u8{self.permits}
+    #[cfg(feature="devtools")]
+    pub(crate) fn dev_complete(&mut self){
+        *self=Self::default();
+        for (i,q) in catalog().iter().enumerate(){
+            self.progress[i]=Progress{state:State::Complete,counts:[q.objectives[0].goal,q.objectives.get(1).map_or(0,|o|o.goal)],cycle:1,available_at:0};
+            if let Some(id)=q.unlock{self.unlocks|=1u16<<(id-1);}
+            if q.permit{self.permits|=1u8<<(q.master-1);}
+        }
+    }
     pub fn completed(&self,id:u8)->bool{id.checked_sub(1).and_then(|i|self.progress.get(i as usize)).is_some_and(|p|p.state==State::Complete)}
     #[cfg(test)]
     pub(crate) fn test_max_snapshot(&mut self){

@@ -61,6 +61,10 @@ pub enum Action {
     EquipSkill { slot:u8, skill:u8 },
     UseSkill { round:u64, skill:u8 },
     Claim,
+    #[cfg(feature="devtools")]
+    DevPreset { preset:crate::dev::Preset },
+    #[cfg(feature="devtools")]
+    DevJump { destination:u8 },
 }
 pub fn command(bytes: &[u8]) -> Option<Action> {
     serde_json::from_slice(bytes).ok()
@@ -151,6 +155,8 @@ pub struct Fishery {
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
+    #[cfg(feature="devtools")]
+    dev_mode:bool,
 }
 
 fn token() -> String {
@@ -174,6 +180,36 @@ fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 4] {
     order
 }
 impl Gear {
+    #[cfg(feature="devtools")]
+    fn dev_supplies(&mut self){
+        self.cash=1_000_000;
+        self.material=10_000;
+        self.regional_parts=[1_000;4];
+    }
+    #[cfg(feature="devtools")]
+    fn dev_progression()->Self{
+        let mut g=Self{first_fish:FirstFish::Complete,..Self::default()};
+        g.dev_supplies();
+        g
+    }
+    #[cfg(feature="devtools")]
+    fn dev_everything()->Self{
+        let mut g=Self::dev_progression();
+        g.blank=4;g.line=4;g.landed=true;
+        g.species_seen=(1u32<<crate::species::COUNT)-1;
+        g.blueprints=15;
+        g.master_quests.dev_complete();
+        let unlocked=crate::skills::unlocked(g.master_quests.completed_mask());
+        for id in 1..=4{
+            g.fittings.forge(id,g.blueprints,g.blank,g.line,&mut g.cash,&mut g.material,&mut g.regional_parts).expect("dev fitting");
+            g.skill_loadout.equip(id-1,id+8,unlocked).expect("dev technique");
+            g.bosses.clear(crate::bosses::definition(id).expect("dev boss"));
+        }
+        g.fittings.equip(1).expect("dev active fitting");
+        g.bag=(1..=crate::species::COUNT as u8).filter_map(crate::species::dev_sample).collect();
+        g.dev_supplies();
+        g
+    }
     fn quest_gear(&self)->crate::quest::GearView{
         crate::quest::GearView{license:self.first_fish==FirstFish::Complete,blank:self.blank,line:self.line,species_seen:self.species_seen,fittings:self.fittings.owned(),boss_cleared:self.bosses.cleared()}
     }
@@ -395,16 +431,60 @@ impl Fishery {
                 _ => None,
             };
             let key = restored.unwrap_or_else(token);
+            #[cfg(not(feature="devtools"))]
             self.accounts.entry(key.clone()).or_default();
+            #[cfg(feature="devtools")]
+            {
+                let dev_mode=self.dev_mode;
+                self.accounts.entry(key.clone()).or_insert_with(||if dev_mode{Gear::dev_everything()}else{Gear::default()});
+            }
             self.online.insert(key.clone());
             self.tokens.insert(id, key.clone());
             self.out.push((id, json!({"type":"token","token":key})));
+            #[cfg(feature="devtools")]
+            if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
                 self.inventory(id)
             }
         }
         match action {
             Action::Resume { .. } => self.inventory(id),
+            #[cfg(feature="devtools")]
+            Action::DevPreset { preset } => {
+                if !self.dev_mode{return self.notice(id,"Developer mode disabled.");}
+                if self.roles.contains_key(&id)||!place.still{return self.notice(id,"Dev: Stop and leave your line first.");}
+                use crate::dev::Preset;
+                if matches!(preset,Preset::Fresh)&&place.layer!=0{return self.notice(id,"Dev: Jump to Ternhaven before resetting to a new player.");}
+                if matches!(preset,Preset::Progression)&&place.layer==2{return self.notice(id,"Dev: Surface or jump to a harbor before resetting progression.");}
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                if matches!(preset,Preset::Bosses){
+                    g.bosses=crate::bosses::Record::default();
+                    self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
+                }
+                let (ferry_order,supply_orders)=(g.ferry_order,g.supply_orders);
+                *g=match preset{
+                    Preset::Everything=>Gear::dev_everything(),
+                    Preset::Progression=>Gear::dev_progression(),
+                    Preset::Fresh=>Gear::default(),
+                    Preset::Bosses=>unreachable!(),
+                };
+                // Keep order generations monotonic across test resets.
+                g.ferry_order=ferry_order;g.supply_orders=supply_orders;
+                self.inventory(id);self.notice(id,match preset{
+                    Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
+                    Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
+                    Preset::Fresh=>"Dev: Fresh player progression restored.",
+                    Preset::Bosses=>unreachable!(),
+                });
+            }
+            #[cfg(feature="devtools")]
+            Action::DevJump { destination:_ } => {
+                if !self.dev_mode{return;}
+                // Only the dev simulation path moves the player; this merely
+                // cancels any stale ferry ticket after that validated move.
+                self.accounts.get_mut(&self.tokens[&id]).unwrap().ferry_ticket=None;
+                self.inventory(id);self.notice(id,"Dev: Arrived at test location.");
+            }
             Action::FirstFish { turn_in } => {
                 if !place.village_head() {
                     return self.notice(id, "Speak to Old Tern on the village green.");
@@ -978,6 +1058,8 @@ impl Worker {
             .name("fishery".into())
             .spawn(move || {
                 let mut game = Fishery::default();
+                #[cfg(feature="devtools")]
+                {game.dev_mode=crate::dev::enabled();}
                 let mut rng = SplitMix64(seed);
                 for (tick, inputs) in commands {
                     for input in inputs {
@@ -1497,6 +1579,44 @@ mod tests {
         frame["count"]=json!(u64::MAX);
         let bytes=serde_json::to_vec(&frame).unwrap().len()+3;
         assert!(bytes<=tide::udp::REL_MAX,"inventory frame {bytes} exceeds REL_MAX");
+    }
+    #[cfg(feature="devtools")]
+    #[test]
+    fn dev_presets_unlock_and_reset_without_ordinary_account_changes(){
+        use crate::dev::Preset;
+        let mut game=Fishery{dev_mode:true,..Fishery::default()};
+        let mut rng=SplitMix64(100);
+        game.act(1,dock(),None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        let g=&game.accounts[&key];
+        assert_eq!(g.cash,1_000_000);assert_eq!(g.material,10_000);
+        assert_eq!(g.regional_parts,[1_000;4]);assert_eq!((g.blank,g.line),(4,4));
+        assert_eq!(g.bag.len(),crate::species::COUNT);
+        assert_eq!(g.species_seen,(1u32<<crate::species::COUNT)-1);
+        assert_eq!(g.fittings.owned(),15);assert_eq!(g.blueprints,15);
+        assert_eq!(crate::skills::unlocked(g.master_quests.completed_mask()),4095);
+        assert_eq!(g.skill_loadout.slots(),[9,10,11,12]);
+        assert_eq!(g.master_quests.permits(),15);assert!(g.master_quests.completed(42));
+        assert_eq!(g.bosses.cleared(),15);assert!(game.boat(1)&&game.deep(1));
+        game.act(1,dock(),None,Action::DevPreset{preset:Preset::Bosses},1,false,&mut rng);
+        assert_eq!(game.accounts[&key].bosses.cleared(),0);assert_eq!(game.accounts[&key].master_quests.permits(),15);
+        game.act(1,dock(),None,Action::DevPreset{preset:Preset::Progression},2,false,&mut rng);
+        assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&key].master_quests.permits(),0);
+        game.act(1,dock(),None,Action::DevPreset{preset:Preset::Fresh},3,false,&mut rng);
+        assert!(!game.boat(1));assert_eq!(game.accounts[&key].cash,0);
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},4,false,&mut rng);
+        assert!(!game.boat(2));assert_eq!(game.accounts[&key].cash,0);
+        game.act(2,dock(),None,Action::DevPreset{preset:Preset::Everything},5,false,&mut rng);
+        assert!(game.deep(2));assert_eq!(game.accounts[&key].bag.len(),crate::species::COUNT);
+        let mut normal=Fishery::default();
+        normal.act(1,dock(),None,Action::DevPreset{preset:Preset::Everything},0,false,&mut rng);
+        assert!(!normal.boat(1));assert_eq!(normal.accounts[&normal.tokens[&1]].cash,0);
+    }
+    #[cfg(not(feature="devtools"))]
+    #[test]
+    fn normal_binary_rejects_developer_operations(){
+        assert!(command(br#"{"op":"dev_preset","preset":"everything"}"#).is_none());
+        assert!(command(br#"{"op":"dev_jump","destination":1}"#).is_none());
     }
     #[test]
     fn check_vectors() {

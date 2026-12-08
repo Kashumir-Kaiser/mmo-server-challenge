@@ -67,6 +67,14 @@ pub fn select(region:Option<u8>,shoal:bool,boss:bool,rng:&mut SplitMix64)->Catch
     }
     Catch{species:chosen.id,weight,value:10+weight/4,pulls:3}
 }
+#[cfg(feature="devtools")]
+pub(crate) fn dev_sample(id:u8)->Option<(u32,u32,u8)>{
+    let s=definition(id)?;
+    if id==LEVIATHAN{return Some((1_000_000,10_000,id));}
+    if let Some(b)=crate::bosses::by_species(id){return Some((b.weight,b.value,id));}
+    let weight=s.min+(s.max-s.min)/2;
+    Some((weight,(10+weight/4)*s.price/100,id))
+}
 pub fn regional_shoal(x:f32,y:f32,layer:u8)->bool{
     layer==1&&crate::harbor::islands().iter().any(|i|{
         let dx=x-(i.cx+i.edge+9) as f32*25.-12.5;let dy=y-i.cy as f32*25.-12.5;

@@ -223,6 +223,23 @@ impl World {
                 let Some(action) = crate::fish::command(&bytes) else {
                     return;
                 };
+                #[cfg(feature="devtools")]
+                if let crate::fish::Action::DevJump{destination}=&action {
+                    let target=crate::dev::destination(*destination);
+                    if !crate::dev::enabled(){return;}
+                    let Some((x,y,layer))=target else{return;};
+                    let allowed=self.map.allowed_at(x,y,layer)&&(self.map.is_free(layer)||match layer{1|3=>p.boat,2=>p.deep,_=>false});
+                    if !allowed{
+                        let i=begin(out,0xb1);
+                        serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: Unlock the required travel layer first."})).unwrap();
+                        end(out,i);return;
+                    }
+                    // This is deliberately compiled out of scored builds.
+                    self.fish.inputs.push(Input::Leave(id));
+                    p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
+                    self.fish.inputs.push(Input::Act(id,p.place(),None,action,false));
+                    return;
+                }
                 if matches!(
                     action,
                     crate::fish::Action::Cast | crate::fish::Action::CastBoss { .. } | crate::fish::Action::Join { .. }

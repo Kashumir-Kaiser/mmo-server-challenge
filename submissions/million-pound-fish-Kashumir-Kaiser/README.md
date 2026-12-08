@@ -38,6 +38,16 @@ TIDE_SERVER=127.0.0.1:7000 ../../target/release/tide-bridge \
 
 Open http://127.0.0.1:8090. The client speaks length-prefixed binary frames over same-origin /ws. Game commands and events are UTF-8 JSON on reliable extension opcodes 0xB0 and 0xB1.
 
+## Local developer sandbox
+
+Run `bash dev.sh` from this submission directory, then open **http://127.0.0.1:8091**. The script starts a separate loopback-only UDP server on ports 7100–7115 and the local browser bridge, building the latter if needed. Ctrl+C stops both. The normal `build.sh` and `run.sh` are unchanged, and the developer executable is built into `target/devtools`, not the scored executable directory.
+
+New sandbox accounts receive 1,000,000 coins, 10,000 materials, 1,000 parts of each region, level-5 blank and line, all 12 techniques, all 4 fittings and blueprints, all 21 fish discoveries and one sample of each fish, all completed quests and boss permits, first-clear records and the endgame title. Repeatable commissions are immediately available. Reconnecting does not replenish or overwrite a previously selected preset.
+
+The DEV menu offers Everything (replace/replenish the test account), Funded progression (licensed skiff and supplies, but normal school and gear progression), Fresh start (only at Ternhaven on layer 0), Reset bosses (clear regional first-clear records and cooldowns), and jumps to all five islands, four challenge waters and the Leviathan Trench. Debug jumps still require unlocked layers and valid destination terrain, and cancel active passage tickets. All data is temporary and local; the normal fishing verifier, core USE balance and movement remain unchanged in normal builds.
+
+`bash dev.sh --server-only` runs only the dev server; `DEV_PORT` and `DEV_WEB_PORT` override the isolated default ports. The optional developer feature requires an explicit `--dev --bind 127.0.0.1` and rejects public binds; normal binaries do not deserialize developer operations. Run `cargo test --release --locked -p tide-server --features devtools --target-dir target/devtools` for the feature-specific tests. Never use this build for competition checks or hold benchmarks.
+
 ## Server design
 
 - The Rust simulation owns movement, layer permissions, USE balances and the seeded hotspot. Fishing runs on a separate worker. The simulation delivers commands in order with their authoritative position and tick. The worker sleeps between inputs and round deadlines. Commission completion is evaluated on claim.
