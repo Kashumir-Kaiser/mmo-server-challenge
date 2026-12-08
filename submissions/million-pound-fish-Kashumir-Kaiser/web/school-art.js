@@ -127,6 +127,16 @@ export function paintGroundPatch(r,cx,cy,rx,ry,colors,seed){
  }
 }
 const gardenSoils=[['#9d8955','#b6a06a','#d1bb7e'],['#678f7a','#819b79','#b2c795'],['#548b5c','#72945c','#a1b877'],['#53665e','#708174','#a1a796']];
+// Road entrances share the exact palette and width of the adjoining path.
+export function paintPlazaApproach(r,side,style){
+  for(const [inset,c] of [[0,style.edge],[2,style.path],[4,style.stone]]){
+    const lo=8+inset,wide=16-2*inset;
+    if(side==='n'){r(lo,0,wide,10,c);r(lo-2,8,wide+4,4,c);}
+    else if(side==='s'){r(lo,22,wide,10,c);r(lo-2,20,wide+4,4,c);}
+    else if(side==='w'){r(0,lo,10,wide,c);r(8,lo-2,4,wide+4,c);}
+    else if(side==='e'){r(22,lo,10,wide,c);r(20,lo-2,4,wide+4,c);}
+  }
+}
 export function paintSchoolGround(g,sx,sy,x,y,region,seed){
  const i=region.island,t=i.theme,s=styles[t],dx=x-i.cx,dy=y-i.cy;
  const r=(a,b,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+a,sy+b,w,h);};
@@ -139,6 +149,10 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
     else if(t===2){if(Math.abs(a)%36<3||Math.abs(b)%36<3)c=s.edge;else if(Math.abs(a)<8||Math.abs(b)<8||Math.abs(a-b)<4||Math.abs(a+b)<4)c=s.trim;else if(d<65&&d>59)c=s.roof;}
     else {const border=Math.max(Math.abs(a),Math.abs(b));if(border>100||d<81&&d>76)c=s.trim;else if(Math.abs(a-(b<0?b*.45+22:b*.45-22))<9&&Math.abs(b)<71||Math.abs(b)<7&&Math.abs(a)<26)c=s.trim;else if(d<76)c='#485969';}
     r(u,v,2,2,c);
+   }
+   for(const [side,a,b] of [['n',0,-1],['s',0,1],['w',-1,0],['e',1,0]]){
+    const neighbor=centralCell(x+a,y+b);
+    if(neighbor?.island===i&&['road','pier'].includes(neighbor.kind)&&!neighbor.plaza)paintPlazaApproach(r,side,s);
    }
   }else{
    const path=(a,b)=>{const c=centralCell(a,b);return c?.island===i&&['road','pier'].includes(c.kind);};
