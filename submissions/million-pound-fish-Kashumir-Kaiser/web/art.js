@@ -3,6 +3,7 @@
 import { fishFamily } from './fish-visuals.js';
 import villageServices from './village-services.json' with {type:'json'};
 import taverns from './taverns.json' with {type:'json'};
+import specialistData from './specialists.json' with {type:'json'};
 import {createSpeciesArt} from './species-art.js';
 import { createDeepArt } from './deep-art.js';
 import { createBossArt, bossPose, regionalBossPose, drawRegionalWake, landingDuration } from './boss-art.js';
@@ -862,12 +863,14 @@ export function createWorldArt(ctx, mask, village) {
     for(let v=Math.min(y,Y);v<=Math.max(y,Y);v++)for(let u=Math.min(x,X);u<=Math.max(x,X);u++)
       if(tileMask(u,v)&1)townWalkable.add(v*400+u);
   }
-  const townActors=STARTER_TOWN.actors.map(n=>({character:n.name?{name:n.name,role:n.role,lines:n.lines}:characters[n.job],job:n.job,village:100+n.id,schedule:schedules.get(n.id),visible:false}));
+  const starterSpecialists=new Map(specialistData.sites.filter(d=>d.layer===0).map(d=>[d.actor,d]));
+  const townActors=STARTER_TOWN.actors.map(n=>({character:n.name?{name:n.name,role:n.role,lines:n.lines}:characters[n.job],job:n.job,village:100+n.id,specialist:starterSpecialists.get(n.id),schedule:schedules.get(n.id),visible:false}));
   townActors.push(...CENTRAL_ISLANDS.flatMap(i=>[
     {character:{name:'Harbor captain',role:'Ferry captain',lines:['Choose your next island or return to Ternhaven.']},job:3,village:12+i.id,position:centralPort(i)},
     {character:{name:villageServices.villages[i.id].merchant,role:villageServices.villages[i.id].role,lines:[villageServices.villages[i.id].specialty,'Bring the exact fish requested by our local artisans to earn their trust.']},job:0,village:12+i.id,position:centralShop(i)}
   ]));
   townActors.push(...taverns.inns.filter(d=>d.layer===3).map(d=>({character:{name:d.host,role:'Innkeeper',lines:['Welcome to '+d.name+'. The travelers’ board has news and provisions.']},job:2,village:d.actor,position:{x:(d.cell[0]+.5)*25,y:(d.cell[1]+.5)*25}})));
+  townActors.push(...specialistData.sites.filter(d=>d.layer===3).map(d=>({character:{name:d.host,role:d.role,lines:[d.description]},job:d.job,village:d.actor,specialist:d,position:{x:(d.cell[0]+.5)*25,y:(d.cell[1]+.5)*25}})));
   townActors.push(...NPCS.map(m=>({character:{name:m.name,role:m.title,lines:[m.greeting,m.advice]},job:m.id<=4?7:8,village:12+m.island,master:m,position:masterPosition(m)})));
   function town(now,x,y,layer,defer=false){
     for(const npc of townActors)npc.visible=false;

@@ -31,6 +31,7 @@ mod records;
 mod village;
 mod association;
 mod tavern;
+mod specialist;
 mod equipment;
 mod tackle;
 mod supplies;

@@ -105,11 +105,13 @@ impl Loadout{
         if revision!=self.revision{return Err("Loadout changed. Review your components.");}
         self.revision.checked_add(1).ok_or("Transaction limit reached.")
     }
-    pub fn forge(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{self.forge_recipe(id,revision,a,cash,material,parts,false)}
-    pub fn forge_spirit(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{self.forge_recipe(id,revision,a,cash,material,parts,true)}
-    fn forge_recipe(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4],spirit:bool)->Result<(),&'static str>{
+    pub fn forge(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{self.forge_recipe(id,revision,a,cash,material,parts,false,false)}
+    pub fn forge_spirit(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{self.forge_recipe(id,revision,a,cash,material,parts,true,false)}
+    pub fn forge_local(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{self.forge_recipe(id,revision,a,cash,material,parts,false,true)}
+    fn forge_recipe(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4],spirit:bool,local_workshop:bool)->Result<(),&'static str>{
         let next=self.next(revision)?;
         let d=definition(id).ok_or("Unknown component.")?;
+        if local_workshop&&(a.region!=d.region||d.mythic.is_some()){return Err("This workshop handles local non-mythical components only.");}
         if self.owns(id){return Err("You already own this component.");}
         if !a.license{return Err("Earn your skiff license first.");}
         if a.rank<d.min_rank||a.blank<d.min_blank||a.line<d.min_line{return Err("Cultivation or base gear requirement not met.");}
@@ -126,12 +128,15 @@ impl Loadout{
         }
         if spirit&&d.tier<2{return Err("No spirit recipe for this component.");}
         let(coins,materials,local)=if spirit{spirit_cost(d)}else{(d.coins,d.materials,d.parts)};
+        let coins=if local_workshop{crate::specialist::labor(coins)}else{coins};
         if *cash<coins||*material<materials||parts[region]<local{return Err("Not enough coins, materials or regional parts.");}
         *cash-=coins;*material-=materials;parts[region]-=local;
         if let Some(m)=&d.mythic{self.cores[region]-=m.cores;self.abyssal-=m.essence;}
         self.owned|=1u16<<(id-1);self.revision=next;Ok(())
     }
-    pub fn refine(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{
+    pub fn refine(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{self.refine_recipe(id,revision,a,cash,material,parts,false)}
+    pub fn refine_local(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{self.refine_recipe(id,revision,a,cash,material,parts,true)}
+    fn refine_recipe(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4],local_workshop:bool)->Result<(),&'static str>{
         let next=self.next(revision)?;
         let d=definition(id).ok_or("Unknown component.")?;
         if !self.owns(id){return Err("Craft this component first.");}
@@ -144,8 +149,9 @@ impl Loadout{
         // A core proves a qualifying clear; the boss record is also checked,
         // so reset-mode accounts can exercise the gate without losing stock.
         if r.cores>0&&a.boss_cleared&(1u8<<region)==0{return Err("Defeat the local guardian for masterwork refinement.");}
-        if *cash<r.coins||*material<r.materials||parts[region]<r.parts||self.cores[region]<r.cores{return Err("Not enough coins, materials, regional parts or guardian cores.");}
-        *cash-=r.coins;*material-=r.materials;parts[region]-=r.parts;self.cores[region]-=r.cores;
+        let coins=if local_workshop{crate::specialist::labor(r.coins)}else{r.coins};
+        if *cash<coins||*material<r.materials||parts[region]<r.parts||self.cores[region]<r.cores{return Err("Not enough coins, materials, regional parts or guardian cores.");}
+        *cash-=coins;*material-=r.materials;parts[region]-=r.parts;self.cores[region]-=r.cores;
         let shift=(id-1)*2;
         self.refinement=(self.refinement&!(3u32<<shift))|(u32::from(level+1)<<shift);
         self.revision=next;Ok(())
@@ -199,6 +205,28 @@ mod tests{
         assert_eq!(l.success(119,false,100,3),(100,3));
         assert_eq!(l.success(120,false,100,3),(100,4));assert_eq!(l.reel_saving(),1);
         l.equip(0,0,2).unwrap();assert_eq!(l.success(150,false,100,3),(100,3));
+    }
+    #[test]
+    fn specialist_discount_changes_only_coin_cost_and_preserves_gates(){
+        let mut l=Loadout::default();let(mut cash,mut mat,mut parts)=(5000,200,[100;4]);
+        let a=access();
+        for denied in [Access{license:false,..a},Access{rank:3,..a},Access{blank:2,..a},Access{line:2,..a},Access{region:2,..a},Access{blueprints:0,..a},Access{boss_cleared:0,..a}]{
+            assert!(l.forge_local(3,0,denied,&mut cash,&mut mat,&mut parts).is_err());
+        }
+        assert!(l.forge_local(4,0,a,&mut cash,&mut mat,&mut parts).is_err());
+        assert!(l.forge_local(13,0,a,&mut cash,&mut mat,&mut parts).is_err());
+        assert_eq!((cash,mat,parts),(5000,200,[100;4]));
+        l.forge_local(3,0,a,&mut cash,&mut mat,&mut parts).unwrap();
+        assert_eq!((cash,mat,parts),(4010,172,[88,100,100,100]));
+        assert!(l.forge_local(3,0,a,&mut cash,&mut mat,&mut parts).is_err());
+        l.refine_local(3,1,a,&mut cash,&mut mat,&mut parts).unwrap();
+        assert_eq!((cash,mat,parts[0]),(3686,154,82));
+        l.refine_local(3,2,a,&mut cash,&mut mat,&mut parts).unwrap();
+        assert!(l.refine_local(3,3,a,&mut cash,&mut mat,&mut parts).is_err());
+        l.award_core(1);
+        assert!(l.refine_local(3,4,Access{boss_cleared:0,..a},&mut cash,&mut mat,&mut parts).is_err());
+        l.refine_local(3,4,a,&mut cash,&mut mat,&mut parts).unwrap();
+        assert_eq!(l.level(3),3);
     }
     #[test]
     fn refinement_pays_once_and_masterwork_needs_a_guardian_core(){

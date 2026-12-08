@@ -35,13 +35,16 @@ impl Rig{
         if revision!=self.revision{return Err("Skiff loadout changed. Review your equipment.");}
         self.revision.checked_add(1).ok_or("Transaction limit reached.")
     }
-    pub fn buy(&mut self,id:u8,revision:u32,licensed:bool,rank:u8,cash:&mut u64,materials:&mut u32)->Result<(),&'static str>{
+    pub fn buy(&mut self,id:u8,revision:u32,licensed:bool,rank:u8,cash:&mut u64,materials:&mut u32)->Result<(),&'static str>{self.buy_at(id,revision,licensed,rank,cash,materials,false)}
+    pub fn buy_local(&mut self,id:u8,revision:u32,licensed:bool,rank:u8,cash:&mut u64,materials:&mut u32)->Result<(),&'static str>{self.buy_at(id,revision,licensed,rank,cash,materials,true)}
+    fn buy_at(&mut self,id:u8,revision:u32,licensed:bool,rank:u8,cash:&mut u64,materials:&mut u32,local:bool)->Result<(),&'static str>{
         let next=self.next(revision)?;
         let d=item(id).ok_or("Unknown skiff item.")?;
         if !licensed||rank<d.min_rank{return Err("Skiff license or cultivation requirement not met.");}
         if self.owns(id){return Err("You already own this skiff item.");}
-        if *cash<d.coins||*materials<d.materials{return Err("Not enough coins or materials.");}
-        *cash-=d.coins;*materials-=d.materials;self.owned|=1u8<<(id-1);self.revision=next;Ok(())
+        let coins=if local{crate::specialist::labor(d.coins)}else{d.coins};
+        if *cash<coins||*materials<d.materials{return Err("Not enough coins or materials.");}
+        *cash-=coins;*materials-=d.materials;self.owned|=1u8<<(id-1);self.revision=next;Ok(())
     }
     pub fn equip(&mut self,slot:u8,id:u8,revision:u32,licensed:bool)->Result<(),&'static str>{
         let next=self.next(revision)?;
@@ -80,6 +83,19 @@ mod tests{
         assert_eq!(b.effects(1).rare,5);
         for l in [0,2,3]{assert_eq!(b.effects(l).rare,0);}
         assert!(b.equip(0,0,3,true).is_err());b.equip(0,0,4,true).unwrap();assert_eq!(b.snapshot(),(17,0,5,5));
+    }
+    #[test]
+    fn shipyard_discount_retains_rank_material_and_revision_gates(){
+        let mut b=Rig::default();let(mut cash,mut mat)=(500,10);
+        assert!(b.buy_local(1,0,false,8,&mut cash,&mut mat).is_err());
+        assert!(b.buy_local(1,0,true,1,&mut cash,&mut mat).is_err());
+        assert!(b.buy_local(1,1,true,8,&mut cash,&mut mat).is_err());
+        assert_eq!((cash,mat),(500,10));
+        b.buy_local(1,0,true,2,&mut cash,&mut mat).unwrap();
+        assert_eq!((cash,mat,b.snapshot()),(266,0,(1,0,0,1)));
+        assert!(b.buy_local(2,1,true,8,&mut cash,&mut mat).is_err());
+        b.equip(0,1,1,true).unwrap();
+        assert_eq!(b.snapshot(),(1,1,0,2));
     }
     #[test]
     fn utilities_are_exclusive_and_trim_never_has_effects(){

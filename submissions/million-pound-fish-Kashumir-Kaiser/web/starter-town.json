@@ -3081,8 +3081,8 @@
     [
       371,
       368,
-      "cottage",
-      3
+      "home",
+      0
     ],
     [
       375,
@@ -4020,6 +4020,21 @@
       ],
       "lines": [
         "Sit a while. The travelers' board has current fishing rumors and expedition provisions."
+      ]
+    },
+    {
+      "id": 34,
+      "job": 5,
+      "name": "Sela",
+      "role": "Bait mixer",
+      "path": [
+        [
+          371,
+          369
+        ]
+      ],
+      "lines": [
+        "Turn harvested materials into ordinary fishing chum and lures."
       ]
     }
   ],

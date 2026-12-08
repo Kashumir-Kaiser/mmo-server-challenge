@@ -58,6 +58,7 @@ pub enum Action {
     VillageBoard { region:u8, request:u32 },
     AssociationBoard { region:u8, request:u32 },
     TavernBoard { inn:u8, request:u32 },
+    SpecialistWork { site:u8, service:crate::specialist::Service, target:u8, revision:u32, request:u32 },
     BuyChart { inn:u8, request:u32 },
     BuyInnMeal { inn:u8, window:u32, revision:u32, request:u32 },
     JoinAssociation { region:u8, request:u32 },
@@ -235,6 +236,21 @@ fn harvest_materials(weight: u32, species: u8) -> u32 {
 }
 
 impl Gear {
+    fn start_commission(&mut self,part:&str,tick:u32)->Result<(),&'static str>{
+        let blank=part=="blank";
+        let level=if blank{self.blank}else{self.line};
+        let cost=crate::balance::upgrade(level).ok_or("This component is fully upgraded.")?;
+        if (!blank&&part!="line")||self.craft.is_some(){return Err("Choose a component and claim any finished commission first.");}
+        if self.cash<cost.coins||self.material<cost.materials{return Err("Not enough coins or materials for this upgrade.");}
+        self.cash-=cost.coins;self.material-=cost.materials;self.craft=Some((blank,tick.saturating_add(100)));Ok(())
+    }
+    fn collect_commission(&mut self,tick:u32)->Result<(),&'static str>{
+        let Some((blank,_end))=self.craft.filter(|(_,end)|tick>=*end)else{return Err("Commission is not ready.");};
+        if blank{self.blank+=1;}else{self.line+=1;}
+        self.craft=None;let gear=self.quest_gear();self.master_quests.credit(crate::quest::Event::Equipment(gear));Ok(())
+    }
+    fn commission_revision(&self)->u32{u32::from(self.blank)|(u32::from(self.line)<<8)}
+
     fn line_limit(&self)->u8{self.progression.line_limit(self.line).saturating_add(self.tackle.line_capacity())}
     fn starting_focus(&self,layer:u8)->u8{self.progression.starting_focus().saturating_add(self.tackle.start_focus()).saturating_add(self.skiff.effects(layer).focus).min(crate::skills::MAX_FOCUS)}
     fn combat_line(&self,layer:u8)->crate::combat::Line{
@@ -745,6 +761,64 @@ impl Fishery {
                 if result.is_ok(){self.inventory(id);}
                 self.atlas_records(id,region,request);
                 match result{Ok(())=>self.notice(id,"Atlas: Collection reward claimed."),Err(reason)=>self.notice(id,&format!("Atlas: {reason}"))}
+            }
+            Action::SpecialistWork{site,service,target,revision,request}=>{
+                use crate::specialist::{Kind,Service};
+                let d=crate::specialist::site(site);
+                let denied=match d{
+                    None=>Some("Unknown specialist."),
+                    Some(d) if !place.still||self.roles.contains_key(&id)||!crate::specialist::near(d,place.x,place.y,place.layer)=>Some("Stand still near the correct specialist outside fishing."),
+                    Some(d) if !crate::specialist::allowed(d.kind,service)=>Some("This specialist does not offer that service."),
+                    _=>None
+                };
+                if let Some(message)=denied{self.out.push((id,json!({"type":"specialist_result","site":site,"request":request,"ok":false,"message":message})));return;}
+                let d=d.unwrap();
+                let result=(||->Result<&'static str,&'static str>{
+                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let license=g.first_fish==FirstFish::Complete;
+                    if d.kind!=Kind::Rod&&!license{return Err("Earn your skiff license first.");}
+                    match service{
+                        Service::Commission=>{
+                            if revision!=g.commission_revision(){return Err("Rod changed. Review your commission.");}
+                            let part=match target{1=>"blank",2=>"line",_=>return Err("Unknown rod component.")};
+                            g.start_commission(part,tick)?;Ok("Rod commission started.")
+                        }
+                        Service::Collect=>{
+                            if target!=0||revision!=g.commission_revision(){return Err("Rod changed. Review your commission.");}
+                            g.collect_commission(tick)?;Ok("Rod commission collected.")
+                        }
+                        Service::Forge|Service::Refine=>{
+                            let a=crate::tackle::Access{license,rank:g.progression.rank,blank:g.blank,line:g.line,blueprints:g.blueprints,boss_cleared:g.bosses.cleared(),region:d.region};
+                            if matches!(service,Service::Forge){g.tackle.forge_local(target,revision,a,&mut g.cash,&mut g.material,&mut g.regional_parts)?;Ok("Local component forged. Equip it at any market.")}
+                            else{g.tackle.refine_local(target,revision,a,&mut g.cash,&mut g.material,&mut g.regional_parts)?;Ok("Local component refined.")}
+                        }
+                        Service::Produce=>{
+                            let r=crate::specialist::recipe(target).filter(|r|r.kind==d.kind).ok_or("Unknown recipe at this workshop.")?;
+                            if g.progression.rank<r.rank{return Err("Cultivation rank too low.");}
+                            if g.cash<r.coins||g.material<r.materials{return Err("Not enough coins or materials.");}
+                            g.supplies.association_pack(r.item,r.quantity,revision,g.progression.rank)?;
+                            g.cash-=r.coins;g.material-=r.materials;Ok("Supplies prepared.")
+                        }
+                        Service::BuySkiff|Service::InstallSkiff=>{
+                            if g.ferry_ticket.is_some(){return Err("Finish or discard your ferry ticket first.");}
+                            if matches!(service,Service::BuySkiff){g.skiff.buy_local(target,revision,license,g.progression.rank,&mut g.cash,&mut g.material)?;Ok("Skiff item purchased.")}
+                            else{
+                                let (slot,item)=match target{0=>(0,0),8=>(1,0),1..=4=>(0,target),5..=7=>(1,target),_=>return Err("Unknown skiff item.")};
+                                g.skiff.equip(slot,item,revision,license)?;Ok("Skiff loadout updated.")
+                            }
+                        }
+                    }
+                })();
+                // Reuse canonical snapshots: no specialist account data or periodic traffic.
+                self.inventory(id);
+                match service{
+                    Service::Produce=>self.supplies(id),
+                    Service::Forge|Service::Refine=>self.relics(id),
+                    Service::BuySkiff|Service::InstallSkiff=>self.skiff(id),
+                    _=>{}
+                }
+                let(ok,message)=match result{Ok(m)=>(true,m),Err(m)=>(false,m)};
+                self.out.push((id,json!({"type":"specialist_result","site":site,"request":request,"ok":ok,"message":message})));
             }
             Action::TavernBoard{inn,request}=>{
                 let Some(d)=crate::tavern::inn(inn)else{return self.notice(id,"Inn: Unknown tavern.");};
@@ -1284,34 +1358,9 @@ impl Fishery {
                         }
                     }
                     Action::Craft { part } => {
-                        let blank = part == "blank";
-                        let level = if blank { g.blank } else { g.line };
-                        let Some(cost) = crate::balance::upgrade(level) else {
-                            return self.notice(id, "Workshop: This component is fully upgraded.");
-                        };
-                        if (!blank && part != "line") || g.craft.is_some() {
-                            return self.notice(id, "Workshop: Choose a component and claim any finished commission first.");
-                        }
-                        if g.cash < cost.coins || g.material < cost.materials {
-                            return self.notice(id, "Workshop: Not enough coins or materials for this upgrade.");
-                        }
-                        g.material -= cost.materials;
-                        g.cash -= cost.coins;
-                        g.craft = Some((blank, tick.saturating_add(100)))
+                        if let Err(reason)=g.start_commission(part.as_str(),tick){return self.notice(id,&format!("Workshop: {reason}"));}
                     }
-                    Action::Claim => match g.craft {
-                        Some((blank, end)) if tick >= end => {
-                            if blank {
-                                g.blank += 1
-                            } else {
-                                g.line += 1
-                            }
-                            g.craft = None;
-                            let gear=g.quest_gear();
-                            g.master_quests.credit(crate::quest::Event::Equipment(gear));
-                        }
-                        _ => return self.notice(id, "Commission is not ready."),
-                    },
+                    Action::Claim => if let Err(reason)=g.collect_commission(tick){return self.notice(id,reason);},
                     _ => unreachable!(),
                 }
                 self.inventory(id);if spirit_changed{self.spirit(id);}
@@ -2253,6 +2302,37 @@ mod tests {
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
+    fn specialist_work_reuses_progression_stock_and_revision_gates(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(438);
+        let place=|id|{let d=crate::specialist::site(id).unwrap();let(x,y)=crate::specialist::position(d);Place{x,y,layer:d.layer,still:true}};
+        use crate::specialist::Service;
+        let rod=place(0);game.act(1,rod,None,Action::Resume{token:None},0,false,&mut rng);let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.cash=1000;g.material=100;}
+        game.act(1,rod,None,Action::SpecialistWork{site:0,service:Service::Commission,target:1,revision:0,request:1},1,false,&mut rng);
+        game.act(1,rod,None,Action::SpecialistWork{site:0,service:Service::Collect,target:0,revision:0,request:2},100,false,&mut rng);
+        assert_eq!(game.accounts[&key].blank,0);
+        game.act(1,rod,None,Action::SpecialistWork{site:0,service:Service::Collect,target:0,revision:0,request:3},101,false,&mut rng);
+        assert_eq!(game.accounts[&key].blank,1);assert_eq!(game.accounts[&key].material,99);
+        game.act(1,rod,None,Action::SpecialistWork{site:0,service:Service::Commission,target:1,revision:0,request:4},102,false,&mut rng);
+        assert!(game.accounts[&key].craft.is_none());
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=4;}
+        let bait=place(1);let med=place(3);let forge=place(2);let ship=place(4);
+        game.act(1,med,None,Action::SpecialistWork{site:1,service:Service::Produce,target:1,revision:0,request:5},103,false,&mut rng);
+        game.act(1,bait,None,Action::SpecialistWork{site:1,service:Service::Produce,target:4,revision:0,request:6},104,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0;crate::supplies::COUNT]);
+        game.act(1,bait,None,Action::SpecialistWork{site:1,service:Service::Produce,target:1,revision:0,request:7},105,false,&mut rng);
+        game.act(1,bait,None,Action::SpecialistWork{site:1,service:Service::Produce,target:1,revision:0,request:8},106,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[0],3);assert_eq!(game.accounts[&key].cash,980);
+        game.act(1,forge,None,Action::SpecialistWork{site:2,service:Service::Forge,target:4,revision:0,request:9},107,false,&mut rng);
+        assert_eq!(game.accounts[&key].tackle.snapshot(4).0,0);
+        game.act(1,forge,None,Action::SpecialistWork{site:2,service:Service::Forge,target:1,revision:0,request:10},108,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,908);assert_eq!(game.accounts[&key].tackle.snapshot(4).0,1);
+        game.act(1,ship,None,Action::SpecialistWork{site:4,service:Service::BuySkiff,target:1,revision:0,request:11},109,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,674);
+        game.act(1,ship,None,Action::SpecialistWork{site:4,service:Service::InstallSkiff,target:1,revision:1,request:12},110,false,&mut rng);
+        assert_eq!(game.accounts[&key].skiff.snapshot(),(1,1,0,2));
     }
     #[test]
     fn inn_chart_is_not_discovery_and_meals_are_revision_safe(){

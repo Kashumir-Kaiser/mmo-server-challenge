@@ -5,6 +5,8 @@ import {centralCell,centralBeach,CENTRAL_ISLANDS,centralShoal} from './central-i
 import {masterHomeAt} from './masters.js';
 import {BOSSES,bossPosition} from './boss-catalog.js';
 import { trenchDepth, trenchSurfaceColors } from './island-art.js';
+import specialistData from './specialists.json' with {type:'json'};
+import taverns from './taverns.json' with {type:'json'};
 const GRID=400,CELL=25,FOG="#1d343f";
 const colors=["#98765a","#b4c28c","#427c86","#e2ca98","","","#2e5369"];
 const clamp=(n,lo,hi)=>Math.max(lo,Math.min(hi,n));
@@ -104,6 +106,8 @@ export function harborChart(mini,chart,storage){
       }
     }
     for(const i of CENTRAL_ISLANDS){const p=centralShoal(i);dot(p.x,p.y,'#9ad6ad',4,'#315e62');}
+    for(const d of specialistData.sites){const p=cellCenter(d.cell);dot(p.x,p.y,'#dbb38b',5,'#263d40');}
+    for(const d of taverns.inns){const p=cellCenter(d.cell);dot(p.x,p.y,'#b5a6d1',5,'#263d40');}
     for(const b of BOSSES){const p=bossPosition(b);dot(p.x,p.y,'#efbb75',6,'#634a3b');}
     for(const s of sightings)if(s.active)dot(s.x,s.y,s.hunt.species>=52?'#f6d77d':'#d5a6f0',7,'#4e375c');
     for(const s of fields)dot(s.x,s.y,s.survey?'#f0c878':s.secret?'#ceaff2':s.frenzy?'#f2d37b':'#9adacd',s.survey?6:s.frenzy?7:5,'#375763',!!s.survey);

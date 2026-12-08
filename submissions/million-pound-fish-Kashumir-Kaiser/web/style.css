@@ -479,3 +479,7 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .association-services>summary{color:#b9dec9}.association-card[data-ready=true]{border-left:3px solid #9fcba1}.association-card p{font-size:.85em;margin:4px 0}#association-name{color:#e6d2a5;margin:8px 0}#association-rank{color:#b9e2ca}#association-feedback,#association-chapters{font-size:.82em;color:#c7decf}#association-refresh{margin-top:7px}
 
 #inn-chat .inn-rumor{padding:9px 11px;background:#25474b;border-left:3px solid #c5ab77;border-radius:5px;color:#f0e3c6;line-height:1.5}#inn-chart-card{border-left:3px solid #d2b67b}#inn-refresh{margin-top:9px}#inn-feedback,#inn-report{font-size:.85em;color:#c7decf}
+
+.specialist-card[data-ready=true]{border-left:3px solid #9fcba1}.specialist-card p{font-size:.85em;margin:4px 0}#specialist-resources,#specialist-feedback{font-size:.85em;color:#c7decf}#specialist-offers .fitting-card{margin:6px 0}
+
+.legend-specialist{background:#dbb38b!important}.legend-inn{background:#b5a6d1!important}
