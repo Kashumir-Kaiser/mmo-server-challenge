@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import {MASTERS} from '../web/masters.js';
-import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolSummary,questStory} from '../web/master-quest-ui.js';
+import {MASTERS,GUESTS} from '../web/masters.js';
+import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolSummary,questStory,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability} from '../web/master-quest-ui.js';
 assert.equal(QUESTS.length,44);
 const snapshot={school_quests:QUESTS.map(q=>[q.prerequisites.length?0:1,0,0,0,0])};
 for(const m of MASTERS){
@@ -53,3 +53,25 @@ for(const m of MASTERS){
  assert(schoolReward(main[4]).includes('boss permit'));
 }
 console.log('All four five-chapter stories, side quests, main-story priority, skill guidance and permit indicators passed.');
+
+const guestState={boat:true,cash:200,supply_orders:0,school_quests:QUESTS.map(q=>[0,0,0,0,0])};
+for(const g of GUESTS){
+ const qs=questsForMaster(g.id);
+ assert.equal(qs.length,2);
+ assert(qs.every(q=>q.master===g.island&&questGiver(q)===g.id&&q.category==='side'&&!q.permit&&!q.unlock));
+ assert(qs.every(q=>q.prerequisites.every(id=>id<q.id)));
+ assert.equal(guestSummary(guestState,g).done,0);
+}
+const hermit=GUESTS[1],hidden=questById(42);
+assert.equal(visibleQuests(guestState,hermit.id).length,1);
+assert.equal(earnedTitle(guestState),null);
+guestState.school_quests[41]=[1,0,0,0,0];assert(visibleQuests(guestState,hermit.id).includes(hidden));
+guestState.school_quests[41]=[3,4,1,0,0];assert.equal(schoolFocus(guestState,hermit).id,42);assert.equal(earnedTitle(guestState),null);
+guestState.school_quests[41]=[4,4,1,1,0];assert.equal(earnedTitle(guestState),'Four Tides Adept');
+assert(!supplyAvailability(guestState).ready);
+guestState.school_quests[36]=[4,2,0,1,0];
+assert(supplyAvailability(guestState).ready);assert.equal(supplyAvailability(guestState).order,0);
+assert(!supplyAvailability(guestState,false).ready);assert(!supplyAvailability(guestState,true,true).ready);assert(!supplyAvailability(guestState,true,false,true).ready);assert(!supplyAvailability({...guestState,cash:84}).ready);
+assert.equal(supplyAvailability({...guestState,supply_orders:1}).order,1);
+assert(!supplyAvailability({...guestState,supply_orders:0xffffffff}).ready);
+console.log('Eight guest quests, correct givers, hidden quest reveal, title and replay-safe supply order UI gates passed.');
