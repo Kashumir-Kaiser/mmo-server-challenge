@@ -71,11 +71,11 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
     if(!dirty&&lastTick===tick&&lastSent===sent)return;
     dirty=false;lastTick=tick;lastSent=sent;
     const slots=Array.from({length:4},(_,i)=>skillAvailability(inventory,state,fight,me,tick,sent,i,!!pending));
-    const key=JSON.stringify([state?.focus,state?.streak,state?.ward,state?.damage,state?.armed,slots.map(a=>[a.skill?.id,a.ready,a.reason,a.seconds]),feedback]);
+    const key=JSON.stringify([state?.focus,state?.streak,state?.ward,state?.damage,state?.damage_limit,state?.armed,slots.map(a=>[a.skill?.id,a.ready,a.reason,a.seconds]),feedback]);
     if(key===stamp)return;stamp=key;
     find('skill-focus').textContent=state?String(state.focus):'—';
     find('skill-focus-meter').value=state?.focus??0;
-    find('skill-wheel-status').textContent=state?(state.ward?'Ward '+state.ward+' · ':'')+'Streak '+state.streak+' · Damage '+(state.damage??0):'Learn techniques from the island masters.';
+    find('skill-wheel-status').textContent=state?(state.ward?'Ward '+state.ward+' · ':'')+'Streak '+state.streak+' · Damage '+(state.damage??0)+(Number.isInteger(state.damage_limit)?'/'+state.damage_limit:''):'Learn techniques from the island masters.';
     find('skill-feedback').textContent=feedback;
     for(let i=0;i<4;i++){
       const a=slots[i],b=find('skill-slot-'+i),s=a.skill;

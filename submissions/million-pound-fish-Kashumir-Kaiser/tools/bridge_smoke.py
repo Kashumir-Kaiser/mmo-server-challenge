@@ -339,6 +339,14 @@ async def main(url):
         assert deep.latest['progression']['record']['rank']==0
         await deep.act('breakthrough',rank=1)
         await deep.until(lambda: deep.latest['progression']['record']['rank']==1)
+        revision=deep.latest['progression']['record']['build_revision']
+        await deep.act('set_build',revision=revision,attributes=[0,3,0,0,0])
+        await deep.until(lambda: deep.latest['progression']['record']['build_revision']==revision+1)
+        await deep.act('set_build',revision=revision,attributes=[3,0,0,0,0])
+        await deep.until(lambda: 'Build changed' in deep.latest.get('notice',{}).get('text',''))
+        assert deep.latest['progression']['record']['attributes']==[0,3,0,0,0]
+        await deep.act('set_build',revision=revision+1,attributes=[0,0,0,0,0])
+        await deep.until(lambda: 'Visit a village head or market' in deep.latest.get('notice',{}).get('text',''))
         record=dict(deep.latest['progression']['record'])
         assert record['xp']==before+gain
         token = deep.latest['token']['token']
@@ -352,6 +360,9 @@ async def main(url):
         assert restored.latest['inventory']['boat'] and restored.latest['inventory']['deep']
         balance=restored.latest['inventory']['cash']
         await physical_ferry(restored,(9712.5,7637.5,0))
+        await restored.act('set_build',revision=record['build_revision'],attributes=[0,0,0,0,0])
+        await restored.until(lambda: restored.latest['progression']['record']['build_revision']==record['build_revision']+1)
+        assert restored.latest['progression']['record']['attributes']==[0,0,0,0,0]
         market = await restored.market_page()
         assert market['items'][0][0] == 1_000_000
         await restored.act('sell', revision=market['revision'], index=0)

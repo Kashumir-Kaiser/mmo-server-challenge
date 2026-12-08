@@ -396,8 +396,8 @@ impl Fishery {
         let p=&self.accounts[&self.tokens[&id]].progression;
         self.out.push((id,json!({"type":"progression","record":p})));
     }
-    fn skill_snapshot(round:u64,m:&Member)->Value{
-        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"damage":m.breaks,"misses":m.misses})
+    fn skill_snapshot(round:u64,m:&Member,g:&Gear)->Value{
+        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"damage":m.breaks,"misses":m.misses,"damage_limit":g.progression.line_limit(g.line)})
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -408,7 +408,8 @@ impl Fishery {
         let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
         for m in &f.members {
             self.out.push((m.id, msg.clone()));
-            if self.accounts[&self.tokens[&m.id]].skill_loadout.any(){self.out.push((m.id,Self::skill_snapshot(f.round,m)));}
+            let g=&self.accounts[&self.tokens[&m.id]];
+            if g.skill_loadout.any()||g.progression.attributes!=[0;5]{self.out.push((m.id,Self::skill_snapshot(f.round,m,g)));}
         }
     }
     fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
@@ -823,7 +824,7 @@ impl Fishery {
                 if let Err(reason)=m.skills.activate(&g.skill_loadout,learned,skill,role,tick){
                     return self.notice(id,&format!("Technique: {reason}"));
                 }
-                self.out.push((id,Self::skill_snapshot(f.round,m)));
+                self.out.push((id,Self::skill_snapshot(f.round,m,g)));
             }
             Action::Forge { fitting } => {
                 let Some(def)=crate::equipment::definition(fitting)else{return self.notice(id,"Workshop: Unknown fitting.");};
@@ -928,7 +929,7 @@ impl Fishery {
             let armed=m.skills.armed;
             // No unlocked/equipped techniques: preserve the old calculation.
             let mut effect=crate::skills::Outcome::default();
-            if g.skill_loadout.any(){
+            if g.skill_loadout.any()||g.progression.attributes!=[0;5]{
                 effect=m.skills.resolve(q);
                 if q>0 { m.skills.focus=m.skills.focus.saturating_add(g.progression.extra_focus()).min(crate::skills::MAX_FOCUS); }
             }

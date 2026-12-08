@@ -8,7 +8,7 @@ assert(SKILLS.every(s=>/^\p{Script=Han}$/u.test(s.glyph)),'Every technique glyph
 assert.deepEqual(SKILL_KEYS,['q','r','f','t']);
 for(let i=1;i<=4;i++){assert.equal(skillsForSchool(i).length,3);for(const s of skillsForSchool(i)){assert.equal(questById(s.quest).master,i);assert.equal(skillById(s.id),s);assert(learnedSkill({learned_skills:1<<(s.id-1)},s.id));}}
 const inv={learned_skills:4095,skill_slots:[1,5,7,10]},fight={round:42,start:100,kind:2,members:[[1,1,0],[2,2,0]]};
-const state={round:42,focus:60,ready:[0,0,0,0],armed:0,streak:0,ward:0,damage:0};
+const state={round:42,focus:60,ready:[0,0,0,0],armed:0,streak:0,ward:0,damage:0,damage_limit:5};
 assert(validSkillState(state));assert(!validSkillState({...state,focus:101}));assert(!validSkillState({...state,ready:[0]}));
 const check=(slot,st=state,tick=100,sent=false,who=1,pending=false)=>skillAvailability(inv,st,fight,who,tick,sent,slot,pending);
 assert(check(0).ready);assert.equal(check(1).reason,'Needs 2 consecutive hits');assert(check(1,{...state,streak:2}).ready);
@@ -26,7 +26,7 @@ let now=0;const packets=[],ui=createSkillUI($,(op,args)=>packets.push([op,args])
 ui.reset();ui.receiveInventory(inv);ui.renderTree();assert.equal($('skill-schools').children.length,4);assert.equal($('skill-learned').textContent,'12 / 12 learned');
 ui.begin(fight,1);ui.update(100,false);assert(!ui.activate(0));assert(!ui.stateMessage({...state,round:41}));
 assert(ui.stateMessage(state));ui.update(100,false);assert(ui.activate(0));assert(!ui.activate(0));assert.deepEqual(packets,[['use_skill',{round:42,skill:1}]]);
-assert.equal($('skill-focus').textContent,'60');ui.stateMessage({...state,focus:40,armed:1,ready:[200,0,0,0]});ui.update(101,false);
+assert.equal($('skill-focus').textContent,'60');assert.equal($('skill-wheel-status').textContent,'Streak 0 · Damage 0/5');ui.stateMessage({...state,focus:40,armed:1,ready:[200,0,0,0]});ui.update(101,false);
 assert.equal($('skill-focus').textContent,'40');assert.equal($('skill-slot-0').dataset.state,'armed');
 assert(!ui.stateMessage(state),'A stale same-round snapshot cannot unspend focus');ui.update(102,false);assert.equal($('skill-focus').textContent,'40');
 assert(ui.resultMessage({round:42,skill:1,applied:true}));ui.begin({...fight,round:43},1);ui.update(120,false);assert(!ui.stateMessage(state));assert(!ui.activate(0));
