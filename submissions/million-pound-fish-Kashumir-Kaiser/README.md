@@ -1,6 +1,6 @@
 # Million-Pound Fish
 
-A top-down pixel-art fishing MMO on a shared archipelago. You start on foot in one of twelve districts of Ternhaven, a single large island in the southeast corner. Complete the first-fish quest to earn your skiff license. Land a catch alone, hire a crew, or challenge another angler for their fish. The Leviathan Trench in the far northwest holds the million-pound fish. The southeastern starter island features irregular coastlines, broad tropical beaches, palm groves and the Windward Highlands. Four central islands introduce future fishing schools: Dragonhook (power), Yin-Yang (control), Jade Current (cooperation), and Stormfang (competition). Their masters and questlines are planned, not yet implemented.
+A top-down pixel-art fishing MMO on a shared archipelago. You start on foot in one of twelve districts of Ternhaven, a single large island in the southeast corner. Complete the first-fish quest to earn your skiff license. Land a catch alone, hire a crew, or challenge another angler for their fish. The Leviathan Trench in the far northwest holds the million-pound fish. The southeastern starter island features irregular coastlines, broad tropical beaches, palm groves and the Windward Highlands. Four central islands host fishing schools: Dragonhook (power), Yin-Yang (control), Jade Current (cooperation), and Stormfang (competition). Each has a named master, distinct residence and introductory training quest. Advanced techniques and full story questlines are future work.
 
 ## Play
 
@@ -9,6 +9,8 @@ A top-down pixel-art fishing MMO on a shared archipelago. You start on foot in o
 3. The highest-scoring owner or intruder gets the fish. The owner wins ties, then the earlier joiner. Helpers can outscore everyone and still protect the owner's catch. Other anglers with at least 5% of total contribution earn coins proportional to their share. The server ranks successful checks by recorded duration and quality. Late packets within the common deadline can still win.
 4. Press **I** to inspect your creel. Press **E** beside the blue-awning pier shop to trade. **Sell catch** pays coins and **Harvest** turns the most recent catch into materials. Commission a blank to increase pulling power or a line to survive more misses. Claim after five seconds. Each first upgrade costs one material. Later upgrades also cost coins. A broken owner's line ends the fight.
 5. Until the first-fish quest is completed, only foot travel is permitted. Earn your skiff license by reporting your catch to Old Tern. Follow the main avenues east to one of four quays, then press **B** or **E** at a marked boarding slip to launch your skiff, or speak to Captain Orin with **E** and pay 25 fishing coins for a crossing to any of the four central islands. Visit their markets and piers, sail between islands, or use a captain to return to Ternhaven free of charge. The skiff license also unlocks the central islands' separate walking layer. Sail northwest to the Leviathan Trench (center 1050,1050); claim a rod-blank upgrade after the quest to unlock diving with **V**. The ferry does not bypass the voyage to the trench. Ternhaven is continuous walking terrain; all surrounding sea is on the locked skiff layer. No bridges or causeways cross the world. The four central islands use locked layer 3 (land mask `8`, slip mask `A`), preserving free layer 0 on Ternhaven. All allowed terrain/layer states remain connected by legitimate boarding slips. The compass points to the next objective and the local minimap marks your position, other anglers and nearby objectives. Use the pier shop to harvest or sell your catch.
+
+6. On a central island, follow the compass to its master and press **E** to accept the introductory training quest. Complete the objective from a regional pier or a skiff within 900 world units of that island center, then return to that master to claim coins and crafting materials. Press **I → Quests** to check all four school quests. Progress is recorded on the server, survives token reconnects during the same server process, and is unaffected by selling catches. No quest rewards change core USE balances.
 
 **Haul bait** plays the core USE action. Its balance is the lifetime sum of bait rewards for this connection. Fishing cash, equipment, and catches use an in-memory account restored by a browser token while the server is running. A server restart begins a fresh world.
 
@@ -44,6 +46,12 @@ Open http://127.0.0.1:8090. The client speaks length-prefixed binary frames over
 ```sh
 cargo test --release --locked
 node tools/check-parity.mjs
+node tools/check-starter-map.mjs
+node tools/check-central-layout.mjs
+node tools/check-quest-dock.mjs
+node tools/check-masters.mjs
+node tools/check-master-quests.mjs
+node tools/check-art.mjs
 ../../target/release/tide-bot --port 7000 --seed 42 --terrain terrain.txt --mode check --count 200 --secs 120
 ```
 

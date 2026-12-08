@@ -54,13 +54,14 @@
     <header class="panel-heading"><div><small class="panel-kicker">ANGLER'S COMPANION</small><h2 id="panel-title"></h2></div><button id="close" aria-label="Close panel">× <kbd>Esc</kbd></button></header>
     <div id="inventory" hidden>
       <div class="stats ledger-stats"><span><small>CREEL</small><b id="catchCount">0</b><small>fish</small></span><span><small>PURSE</small><b id="cash">0</b><small>coins</small></span><span><small>SUPPLIES</small><b id="mat">0</b><small>materials</small></span></div>
-      <nav class="ledger-tabs" aria-label="Inventory sections"><button type="button" data-ledger="creel" aria-pressed="true">Creel</button><button type="button" data-ledger="journal" aria-pressed="false">Journal</button><button type="button" data-ledger="appearance" aria-pressed="false">Angler</button></nav>
+      <nav class="ledger-tabs" aria-label="Inventory sections"><button type="button" data-ledger="creel" aria-pressed="true">Creel</button><button type="button" data-ledger="journal" aria-pressed="false">Journal</button><button type="button" data-ledger="appearance" aria-pressed="false">Angler</button><button type="button" data-ledger="quests" aria-pressed="false">Quests</button></nav>
       <div id="ledger-creel">
         <div class="gear-display"><canvas id="gear-art" width="64" height="34" aria-hidden="true"></canvas><div><p id="gear"></p><small id="gear-material"></small></div></div>
         <div class="section-title"><h3>Equipment &amp; supplies</h3><small>WASD · select</small></div><div id="equipment" class="slot-grid"></div><div class="section-title"><h3>Fresh catches</h3><small>Newest first</small></div><div id="items" class="slot-grid"></div><p id="creel-empty" class="empty-ledger">Your creel is empty. Cast a line from the pier.</p>
         <div class="pages"><button id="prev" aria-label="Previous creel page" disabled>←</button><span id="page">1 / 1</span><button id="next" aria-label="Next creel page" disabled>→</button></div>
       <div class="item-card"><span id="item-preview"></span><div><strong id="item-name"></strong><p id="item-detail"></p></div></div></div>
       <div id="ledger-journal" hidden><div class="section-title"><h3>Fishing journal</h3><small>This connection only</small></div><div class="journal-stats"><div><small>Personal catches</small><b id="journal-caught">0</b></div><div><small>Heaviest landed</small><b id="journal-best">—</b></div><div><small>Crew catches</small><b id="journal-shares">0</b></div><div><small>Share coins</small><b id="journal-coins">0</b></div></div><p id="journal-legend" class="legend-record"></p><p id="journal-empty" class="empty-ledger">Confirmed fishing results will appear here.</p><ol id="journal-entries"></ol></div>
+      <div id="ledger-quests" hidden><div class="section-title"><h3>School training</h3><small>Account progress</small></div><p class="muted-note">Visit each master on their island to accept and claim training rewards.</p><div id="school-quest-list"></div></div>
       <div id="ledger-appearance" hidden><h3>Your angler</h3><div class="appearance-picker"><canvas id="inventory-portrait" width="40" height="46" aria-hidden="true"></canvas><div><small>Hat accent · local appearance</small><div id="inventory-hats" class="hat-options" role="group" aria-label="Hat accent"></div></div></div><p class="muted-note">Cosmetic choice saved on this device. Multiplayer role colors stay the same.</p></div>
     </div>
     <div id="skills" hidden>
@@ -76,7 +77,7 @@
     <div id="master-chat" hidden>
       <div class="merchant-banner master-banner"><canvas id="master-portrait" width="72" height="84" aria-hidden="true"></canvas><div><small id="master-title"></small><h3 id="master-name"></h3><p id="master-technique"></p></div></div>
       <p id="master-speech" class="master-speech"></p>
-      <div class="quest-card master-quest"><div class="section-title"><strong id="master-quest-title"></strong><small id="master-quest-status"></small></div><p id="master-quest-objective"></p><small id="master-quest-reward"></small><button type="button" id="master-quest-action" hidden>Accept quest</button><p id="master-quest-feedback" role="status" aria-live="polite"></p></div>
+      <div class="quest-card master-quest"><div class="section-title"><strong id="master-quest-title"></strong><small id="master-quest-status"></small></div><p id="master-quest-objective"></p><div class="master-progress-row"><progress id="master-progress" max="1" value="0"></progress><small id="master-progress-label"></small></div><small id="master-quest-reward"></small><button type="button" id="master-quest-action" hidden>Accept quest</button><p id="master-quest-feedback" role="status" aria-live="polite"></p></div>
       <div class="buttons"><button type="button" id="master-advice">Ask for advice</button><button type="button" id="master-bye">Goodbye</button></div>
     </div>
     <div id="ferry" hidden>

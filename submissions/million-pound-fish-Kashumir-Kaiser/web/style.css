@@ -333,3 +333,11 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .master-quest p{margin:8px 0;}
 .master-quest button{margin-top:10px;width:100%;}
 .ferry-master:not([hidden]){display:flex;align-items:center;gap:10px;margin:10px 0;}
+
+.master-progress-row{display:flex;align-items:center;gap:10px;margin:8px 0;}
+.master-progress-row progress{flex:1;accent-color:#93c79f;min-width:0;}
+.school-ledger-row{padding:11px 0;border-bottom:1px solid #416268;}
+.school-ledger-row small{display:block;margin:4px 0;color:#b9c9ac;}
+.school-ledger-row p{font-size:.85em;margin:4px 0;}
+.school-ledger-row[data-state=ready] small{color:#efd38a;}
+.school-ledger-row[data-state=complete] small{color:#9fcea0;}

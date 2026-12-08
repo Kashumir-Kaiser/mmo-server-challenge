@@ -14,6 +14,7 @@
 //!                 `none` = the open map. Pass the same file to tide-bot --terrain.
 
 mod fish;
+mod quest;
 mod harbor;
 mod game;
 mod net;
