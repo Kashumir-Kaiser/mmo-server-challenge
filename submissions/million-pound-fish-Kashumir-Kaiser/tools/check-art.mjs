@@ -11,6 +11,7 @@ import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/sch
 import {cottageLook,paintCottage} from '../web/village-fill.js';
 import {coastalThemes} from '../web/coastal-art.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from '../web/vegetation-art.js';
+import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
 import {paintBeach,beachTransition} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
@@ -291,6 +292,32 @@ for(const [cx,cy] of [[377,305],[388,305],[370,295],[382,330],[335,321],[344,346
   }
 }
 assert(observed.has('home')&&observed.has('tree')&&observed.has('lamp')&&observed.has('well')&&observed.has('bench')&&observed.has('cottage')&&observed.has('fence')&&(observed.has('barrel')||observed.has('crate')));
+// Work pauses and travel use the same deterministic, continuous road routes.
+const schedules=compileTownSchedules(STARTER_TOWN.actors),actions=new Set();
+for(const [id,s] of schedules){
+ let last=townActivityPose(s,0);
+ for(let t=97;t<=s.duration+97;t+=97){
+  const pose=townActivityPose(s,t);
+  assert(Math.hypot(pose.wx-last.wx,pose.wy-last.wy)<=s.speed*.097+1e-6,'NPC jumps between activities');
+  assert.equal(mask(Math.floor(pose.wx/25),Math.floor(pose.wy/25)),1,'NPC leaves authored roads');
+  last=pose;actions.add(pose.activity);
+ }
+ for(const q of s.segments){
+  for(let t=0;t<Math.min(9000,q.end-q.start);t+=137){
+   let body=0,strokes=0;
+   paintTownActivity({fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isFinite));assert(x>=-45&&y>=-45&&x+w<=45&&y+h<=45);strokes++;}}, {px:0,py:0,dir:q.dir,job:s.job,activity:q.activity,activityAge:t},()=>body++);
+   assert.equal(body,1);assert(strokes<160);
+  }
+ }
+}
+for(const k of ['market','forge','serve','signal','story','load','shells','ballThrow','ballCatch','water','fruit','rest','provisions','saw','hop','butterfly','fish'])assert(actions.has(k),'Missing '+k);
+const finn=schedules.get(7),poppy=schedules.get(8);
+for(let t=0;t<6400;t+=100){
+ const a=townActivityPose(finn,t),b=townActivityPose(poppy,t);
+ assert.equal(a.activity,'ballThrow');assert.equal(b.activity,'ballCatch');assert.equal(b.wx-a.wx,25);assert.equal(a.wy,b.wy);
+}
+const fisher=schedules.get(16),fishing=fisher.segments.find(q=>q.activity==='fish');
+assert(fishing.end-fishing.start>=16000);assert.equal(mask(Math.floor(fishing.a.x/25),Math.floor(fishing.a.y/25)+1),2,'Fishing stop must have adjacent water');
 // All new people are visible on their authored routes and can be clicked.
 assert.equal(a.town(0,1862.5,1862.5,0,true).length,0,'No phantom villages in empty sectors');
 const {x:cx,y:cy}=cellCenter([377,305]);

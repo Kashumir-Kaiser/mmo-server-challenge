@@ -17,6 +17,7 @@ import {NPCS,masterPosition,masterHomeAt} from './masters.js';
 import {createMasterArt} from './master-art.js';
 import {createSchoolArt,paintSchoolGround,paintGroundPatch} from './school-art.js';
 import {paintCivilian} from './civilian-art.js';
+import {compileTownSchedules,townActivityPose,serviceActivity,paintTownActivity} from './town-activity.js';
 import {reefCell,paintReef,paintOceanRock,offshoreBird} from './ocean-art.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
@@ -828,7 +829,8 @@ export function createWorldArt(ctx, mask, village) {
     {name:'Kai',role:'Dockhand',lines:['Another crate, another tide. Good to see a new face!','The gulls steal more bait than the fish around here.']},
     {name:'Luma',role:'Villager',lines:['I collect shells with little spirals. Each one is a tiny sea story.','Look for the lavender roof. That is where I keep my treasures.']},
   ];
-  const townActors=STARTER_TOWN.actors.map(n=>({character:n.name?{name:n.name,role:n.role,lines:n.lines}:characters[n.job],job:n.job,village:100+n.id,path:n.path.map(cellCenter),visible:false}));
+  const schedules=compileTownSchedules(STARTER_TOWN.actors);
+  const townActors=STARTER_TOWN.actors.map(n=>({character:n.name?{name:n.name,role:n.role,lines:n.lines}:characters[n.job],job:n.job,village:100+n.id,schedule:schedules.get(n.id),visible:false}));
   townActors.push(...CENTRAL_ISLANDS.flatMap(i=>[
     {character:{name:'Harbor captain',role:'Ferry captain',lines:['Choose your next island or return to Ternhaven.']},job:3,village:12+i.id,position:centralPort(i)},
     {character:{name:'Island merchant',role:'Fishmonger',lines:['Sell your catches or commission better fishing gear here.']},job:0,village:12+i.id,position:centralShop(i)}
@@ -844,26 +846,21 @@ export function createWorldArt(ctx, mask, village) {
         if(layer!==3)continue;
         const {x:wx,y:wy}=npc.position,px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
         if(px<-25||px>W+25||py<-25||py>H+25)continue;
-        Object.assign(npc,{visible:true,wx,wy,px,py,now,sprite:npc.master?null:towns[npc.job][0][3+Math.floor(now/650)%2]});
+        Object.assign(npc,{visible:true,wx,wy,px,py,now,dir:0,activity:npc.master?'idle':serviceActivity(npc.job),activityAge:now,sprite:npc.master?null:towns[npc.job][0][3+Math.floor(now/650)%2]});
         visible.push(npc);if(!defer)drawTownActor(npc);continue;
       }
       if(layer!==0)continue;
-      const path=npc.path,seed=hash(npc.village,39),speed=npc.job===9||npc.job===10?28:npc.job===13?11:18;
-      let length=0;for(let i=1;i<path.length;i++)length+=Math.hypot(path[i].x-path[i-1].x,path[i].y-path[i-1].y);
-      const duration=length/speed*1000,pause=1600,phase=(now+seed%18000)%(2*(duration+pause)),returning=phase>=duration+pause;
-      const elapsed=clamp(phase-(returning?duration+pause:0)-pause,0,duration),distance=returning?length-elapsed*speed/1000:elapsed*speed/1000;
-      let remaining=distance,wx=path[0].x,wy=path[0].y,dir=0;
-      for(let j=1;j<path.length;j++){const a=path[j-1],b=path[j],d=Math.hypot(b.x-a.x,b.y-a.y);if(remaining<=d||j===path.length-1){const t=d?clamp(remaining/d,0,1):0;wx=a.x+(b.x-a.x)*t;wy=a.y+(b.y-a.y)*t;dir=Number((b.x<a.x)!==returning);break;}remaining-=d;}
+      const pose=townActivityPose(npc.schedule,now),{wx,wy,dir,walking,activity,age}=pose;
       const px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
-      if(px<-25||px>W+25||py<-25||py>H+25||!(tileMask(Math.floor(wx/25),Math.floor(wy/25))&1))continue;
-      const walking=elapsed>0&&elapsed<duration,frame=walking?1+Math.floor(distance/4)%2:npc.job<5?3+Math.floor((now+seed%900)/650)%2:0;
-      Object.assign(npc,{visible:true,wx,wy,px,py,now,sprite:towns[npc.job]?.[dir][frame]??towns[6][dir][frame]});
+      if(px<-48||px>W+48||py<-48||py>H+48||!(tileMask(Math.floor(wx/25),Math.floor(wy/25))&1))continue;
+      const frame=walking?pose.frame:npc.job<5?3+Math.floor(age/650)%2:0;
+      Object.assign(npc,{visible:true,wx,wy,px,py,now,dir,activity,activityAge:age,sprite:towns[npc.job]?.[dir][frame]??towns[6][dir][frame]});
       visible.push(npc);
       if(!defer)drawTownActor(npc);
     }
     return visible;
   }
-  function drawTownActor(npc){coastArt.shadow(ctx,npc.px,npc.py,npc.job===9||npc.job===10?8:12,light);if(npc.master)masterArt.drawActor(ctx,npc.master,npc.px,npc.py,npc.now);else blit(ctx,npc.sprite,npc.px-12,npc.py-23);}
+  function drawTownActor(npc){coastArt.shadow(ctx,npc.px,npc.py,npc.job===9||npc.job===10?8:12,light);if(npc.master)masterArt.drawActor(ctx,npc.master,npc.px,npc.py,npc.now);else paintTownActivity(ctx,npc,(x,y)=>blit(ctx,npc.sprite,x,y));}
   function townLabel(npc,marker){
     ctx.font='8px monospace';ctx.textAlign='center';
     const label=npc.character.name;
