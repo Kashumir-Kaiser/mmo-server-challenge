@@ -59,6 +59,7 @@ node tools/check-species.mjs
 node tools/check-fittings.mjs
 node tools/check-skills.mjs
 node tools/check-bosses.mjs
+node tools/check-ferry.mjs
 node tools/check-art.mjs
 ../../target/release/tide-bot --port 7000 --seed 42 --terrain terrain.txt --mode check --count 200 --secs 120
 ```
@@ -95,3 +96,7 @@ Four guests at existing reachable island homes offer eight optional quests, sepa
 The guest stories appear in the existing quest dialogue and ledger. Guest residences have distinct cached pixel art, and the hidden story is not listed while locked. The NPC sprite atlas is now 256×352 (352 KiB raw RGBA); its canvas count is unchanged.
 
 Ferry ticket purchases and arrival acknowledgements use monotonically increasing order IDs. The fishery worker never modifies a player's coordinates. The browser navigates legal terrain and switches layers only at compatible cells; manually sailing remains free.
+
+### Release validation
+
+From the submission directory, run `sh tools/check-release.sh` (Node.js 22+, installed Rust toolchain). This runs all JavaScript regression scripts followed by the locked release Rust tests. Optionally pass the URL of a fresh locally running bridge to also exercise the multiplayer smoke scenario. The smoke test now validates physical ferry travel, ticket idempotence, destination acknowledgement and the normal movement speed bound. Official conformance and hold measurements must still be run using the organizer's bot; earlier performance results do not establish the expanded game's current score.

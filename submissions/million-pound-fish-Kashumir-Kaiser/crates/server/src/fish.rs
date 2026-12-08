@@ -1480,6 +1480,22 @@ mod tests {
         assert!(!Place{x:1250.+812.5,y:1250.+612.5,..dock()}.dock());
     }
     #[test]
+    fn maximum_inventory_snapshot_fits_reliable_lane(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(88);
+        game.act(1,dock(),None,Action::Resume{token:None},0,false,&mut rng);
+        let g=game.accounts.get_mut(&game.tokens[&1]).unwrap();
+        g.master_quests.test_max_snapshot();
+        g.first_fish=FirstFish::Complete;g.cash=u64::MAX;g.material=u32::MAX;
+        g.blank=4;g.line=4;g.supply_orders=u32::MAX;g.ferry_order=u32::MAX;g.ferry_ticket=Some(4);
+        g.regional_parts=[u32::MAX;4];g.species_seen=(1<<21)-1;g.blueprints=15;g.bag.push((1_000_000,10_000,17));g.craft=Some((true,u32::MAX));
+        for b in 1..=4{let def=crate::bosses::definition(b).unwrap();g.bosses.begin(def,u32::MAX);g.bosses.clear(def);g.skill_loadout.equip(b-1,b+8,4095).unwrap();}
+        game.inventory(1);
+        let mut frame=game.out.last().unwrap().1.clone();
+        frame["count"]=json!(u64::MAX);
+        let bytes=serde_json::to_vec(&frame).unwrap().len()+3;
+        assert!(bytes<=tide::udp::REL_MAX,"inventory frame {bytes} exceeds REL_MAX");
+    }
+    #[test]
     fn check_vectors() {
         let cases: Vec<(u8, u16, Vec<[u16; 2]>, u32, u16)> =
             serde_json::from_str(include_str!("../../../tools/check-vectors.json")).unwrap();

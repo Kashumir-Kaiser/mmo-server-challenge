@@ -1,7 +1,8 @@
 """Exercise real game sessions against a local official bridge (pip install websockets)."""
 import argparse
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, deque
+from pathlib import Path
 import json
 import struct
 import math
@@ -41,15 +42,20 @@ class Angler:
                 if op == 129:
                     self.id, self.tick, self.x, self.y = struct.unpack_from('<IIff', body)
                 elif op == 135:
-                    self.tick, _, self.x, self.y, _, self.layer = struct.unpack_from('<IIffBB', body)
+                    tick, _, x, y, _, layer = struct.unpack_from('<IIffBB', body)
+                    if tick < self.tick:
+                        continue
+                    if tick > self.tick and self.id:
+                        assert math.hypot(x-self.x,y-self.y) <= 5*(tick-self.tick)+0.05, 'Non-core movement detected'
+                    self.tick, self.x, self.y, self.layer = tick, x, y, layer
                 elif op == 136:
                     self.latest['reject'] = tuple(body)
                 elif op == 177:
                     event = json.loads(body)
                     self.latest[event['type']] = event
 
-    async def until(self, predicate):
-        async with asyncio.timeout(12):
+    async def until(self, predicate, timeout=12):
+        async with asyncio.timeout(timeout):
             while not predicate():
                 if self.reader.done():
                     await self.reader
@@ -74,7 +80,7 @@ class Angler:
                 continue
             sign = 1. if target > current else -1.
             await self.core(2, 'ff', sign if axis == 'x' else 0., sign if axis == 'y' else 0.)
-            await self.until(lambda: (getattr(self, axis)-target)*sign >= -2.5)
+            await self.until(lambda: (getattr(self, axis)-target)*sign >= -2.5, timeout=12+abs(target-current)/100)
             await self.core(2, 'ff', 0., 0.)
             await asyncio.sleep(.15)
 
@@ -86,6 +92,47 @@ class Angler:
             # The reference bridge closes UDP and TCP immediately on a close frame.
             pass
 
+def ferry_waypoints(start, goal):
+    """Four-neighbour terrain search; compact straight legs, preserve switches."""
+    rows = (Path(__file__).resolve().parents[1] / 'terrain.txt').read_text().splitlines()[2:]
+    cell = lambda v: max(0, min(399, int(v//25)))
+    root = (cell(start[0]), cell(start[1]), start[2])
+    end = (cell(goal[0]), cell(goal[1]), goal[2])
+    queue = deque([root])
+    prev = {root: None}
+    while queue and end not in prev:
+        x, y, layer = current = queue.popleft()
+        neighbors = [(x-1,y,layer),(x+1,y,layer),(x,y-1,layer),(x,y+1,layer)]
+        neighbors += [(x,y,l) for l in (0,1,3) if l != layer]
+        for n in neighbors:
+            a,b,l = n
+            if 0<=a<400 and 0<=b<400 and n not in prev and int(rows[b][a],16)&(1<<l):
+                prev[n] = current
+                queue.append(n)
+    assert end in prev, 'No physical ferry route'
+    raw = []
+    while end is not None:
+        raw.append(end)
+        end = prev[end]
+    route = []
+    for b in reversed(raw):
+        if len(route)>=2:
+            z,a = route[-2:]
+            if z[2]==a[2]==b[2] and (z[0]==a[0]==b[0] or z[1]==a[1]==b[1]):
+                route[-1]=b
+                continue
+        route.append(b)
+    return [((x+.5)*25,(y+.5)*25,l) for x,y,l in route]
+
+async def physical_ferry(player, goal):
+    for x,y,layer in ferry_waypoints((player.x,player.y,player.layer),goal):
+        await player.walk(x,y)
+        if player.layer != layer:
+            await player.core(4,'B',layer)
+            await player.until(lambda:player.layer==layer)
+    assert player.layer==goal[2] and math.hypot(player.x-goal[0],player.y-goal[1])<=26
+    await player.core(2,'ff',0.,0.)
+    await asyncio.sleep(.15)
 
 FLOW_TEMPLATES = [[5,11,0,1,2,3,7,6,10,11,15,14,13,12,8,9,5,4],[5,11,0,4,5,1,2,3,7,6,10,11,15,14,13,9,8,12],[6,11,0,4,8,12,13,14,15,11,7,6,10,9,5,1,2,3],[4,10,1,0,4,8,12,13,14,15,11,7,3,2,6,10,9,5],[4,9,2,3,7,11,15,14,10,6,5,1,0,4,8,12,13,9],[5,11,3,2,1,0,4,8,12,13,9,5,6,7,11,15,14,10],[4,9,3,7,11,15,14,10,6,5,9,13,12,8,4,0,1,2],[4,9,4,8,12,13,14,15,11,7,3,2,6,10,9,5,1,0],[5,10,6,5,9,13,12,8,4,0,1,2,3,7,11,10,14,15],[4,10,8,12,13,14,15,11,7,6,10,9,5,4,0,1,2,3],[4,9,11,15,14,13,12,8,4,5,9,10,6,7,3,2,1,0],[4,10,14,15,11,7,3,2,1,0,4,5,6,10,9,13,12,8]]
 def flow_solution(seed):
@@ -220,7 +267,7 @@ async def main(url):
         await deep.walk(hx+562.5,hy+687.5)
         await deep.walk(hx+562.5,hy+612.5)
         await deep.walk(hx+887.5,hy+612.5)
-        await deep.act('travel',destination=4)
+        await deep.act('travel',destination=4,order=deep.latest['inventory']['ferry_order'])
         await deep.until(lambda: 'Complete Old Tern' in deep.latest.get('notice',{}).get('text',''))
         await deep.walk(hx+912.5,hy+612.5)
         await deep.walk(hx+912.5,hy+637.5)
@@ -257,9 +304,22 @@ async def main(url):
             await deep.until(lambda:deep.latest['inventory']['count']<count)
         cash=deep.latest['inventory']['cash']
         await deep.walk(hx+887.5,hy+612.5)
-        await deep.act('travel',destination=4)
-        await deep.until(lambda: deep.layer == 3 and deep.x == 5537.5 and deep.y == 2312.5)
+        start=(deep.x,deep.y,deep.layer)
+        order=deep.latest['inventory']['ferry_order']
+        await deep.act('travel',destination=4,order=order)
+        await deep.until(lambda: deep.latest['inventory']['ferry_ticket']==4)
+        assert (deep.x,deep.y,deep.layer)==start, 'Ticket purchase must not teleport'
         assert deep.latest['inventory']['cash']==cash-25
+        await deep.act('travel',destination=4,order=order)
+        await asyncio.sleep(.3)
+        assert deep.latest['inventory']['cash']==cash-25, 'Duplicate ticket charged twice'
+        await deep.act('finish_travel',order=order+1,cancel=False)
+        await asyncio.sleep(.3)
+        assert deep.latest['inventory']['ferry_ticket']==4, 'Remote arrival accepted'
+        await physical_ferry(deep,(5537.5,2312.5,3))
+        await deep.act('finish_travel',order=order+1,cancel=False)
+        await deep.until(lambda:deep.latest['inventory']['ferry_ticket'] is None)
+        print('Physical ferry crossing, duplicate ticket and destination arrival verified.',flush=True)
         # Central land is locked layer 3, connected to the sea only at slips.
         await deep.core(4, 'B', 2)
         await deep.until(lambda: deep.latest.get('reject')==(4,16))

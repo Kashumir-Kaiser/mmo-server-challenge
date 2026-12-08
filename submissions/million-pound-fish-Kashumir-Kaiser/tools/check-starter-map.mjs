@@ -38,7 +38,7 @@ for(const [ix,iy] of STARTER_SECTORS){
   for(const [x0,y0,x1,y1] of village.roads)for(let u=x0;u<=x1;u++)for(let v=y0;v<=y1;v++)assert(Number(rows[y+v][x+u])&1,'Blocked road');
   for(const [px,py,len] of village.people)for(let i=0;i<=len;i++)assert(Number(rows[Math.floor((wy+py)/25)][Math.floor((wx+px+i)/25)])&1,'NPC route blocked');
 }
-assert.equal(rows[180][200],'2','Ferry arrival is navigable but not diveable');
+assert.equal(rows[180][200],'2','Central open water is navigable but not diveable');
 assert.equal(rows[ABYSS_CELL.y][ABYSS_CELL.x],'6');assert.equal(rows[200][200],'2');
 assert(palms>=150&&summits>=400&&beaches>=2000&&foothills>=1800&&deep===3625);
 console.log('Tropical terrain: '+palms+' solid palms, '+summits+' solid summits, '+beaches+' walkable beach cells, '+foothills+' foothill cells, '+deep+' northwest dive cells.');

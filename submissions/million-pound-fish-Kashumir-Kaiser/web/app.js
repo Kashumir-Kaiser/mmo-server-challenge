@@ -195,6 +195,7 @@ function connect() {
     invite = 0;
     $("invite").replaceChildren();
     questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("enter-harbor").disabled = false;
@@ -260,6 +261,7 @@ function read(op, v) {
       hy = f(8);
       break;
     case 135:
+      if(u(0)<tick)break;
       tick = u(0);
       x = f(8);
       y = f(12);
@@ -837,7 +839,7 @@ function renderFerryControls(){
   const ticket=inventory?.ferry_ticket,active=Number.isInteger(ticket)&&ticket>=0&&ticket<=4;
   $("ferry-resume").hidden=!active||!!fight;
   $("ferry-resume").disabled=!me||!!ferryFinish||layer===2;
-  $("ferry-resume").textContent=ferryRide?'Pause ferry':'Resume ferry';
+  const label=ferryRide?'Pause ferry':'Resume ferry';if($("ferry-resume").textContent!==label)$("ferry-resume").textContent=label;
   $("ferry-discard").hidden=!active||!!fight||!!ferryRide;
   $("ferry-discard").disabled=!!ferryFinish;
 }

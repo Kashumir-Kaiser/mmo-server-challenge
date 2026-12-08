@@ -19,7 +19,6 @@ export const COAST_PROFILE=[[244,322,328],[249,308,344],[257,294,353],[265,283,3
 export const RIDGE_PEAKS=[[296,279,12,15],[292,300,12,16],[305,321,11,16],[294,344,13,16],[283,358,11,12]];
 export const ABYSS_CELL={x:42,y:42,radius:34};
 export const ABYSS_CENTER={x:ABYSS_CELL.x*25,y:ABYSS_CELL.y*25};
-export const FERRY_ARRIVAL={x:5000,y:4500};
 export const ABYSS_NAME="The Leviathan Trench";
 const coastRows=Array.from({length:400},(_,y)=>{
   if(y<COAST_PROFILE[0][0]||y>COAST_PROFILE.at(-1)[0])return null;

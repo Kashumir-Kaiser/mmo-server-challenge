@@ -193,6 +193,13 @@ impl Book{
     pub fn permits(&self)->u8{self.permits}
     pub fn completed(&self,id:u8)->bool{id.checked_sub(1).and_then(|i|self.progress.get(i as usize)).is_some_and(|p|p.state==State::Complete)}
     #[cfg(test)]
+    pub(crate) fn test_max_snapshot(&mut self){
+        for (i,q) in catalog().iter().enumerate(){
+            self.progress[i]=Progress{state:State::Complete,counts:[q.objectives[0].goal,q.objectives.get(1).map_or(0,|o|o.goal)],cycle:if q.repeat_ticks>0{u32::MAX}else{1},available_at:if q.repeat_ticks>0{u32::MAX}else{0}};
+        }
+        self.unlocks=u16::MAX;self.permits=15;
+    }
+    #[cfg(test)]
     pub(crate) fn test_complete(&mut self,id:u8){self.progress[(id-1) as usize].state=State::Complete;}
     #[cfg(test)]
     pub(crate) fn test_grant_permit(&mut self,id:u8){assert!((1..=4).contains(&id));self.permits|=1u8<<(id-1);}

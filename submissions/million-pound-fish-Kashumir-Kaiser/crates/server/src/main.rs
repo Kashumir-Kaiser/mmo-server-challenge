@@ -13,6 +13,8 @@
 //!   --terrain P   core terrain map (docs/CORE.md -> Terrain), default terrain.txt;
 //!                 `none` = the open map. Pass the same file to tide-bot --terrain.
 
+#![recursion_limit = "256"]
+
 mod fish;
 mod quest;
 mod species;
