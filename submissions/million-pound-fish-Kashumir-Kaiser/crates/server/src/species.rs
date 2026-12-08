@@ -1,0 +1,116 @@
+//! Fish catalog and deterministic regional selection. Only evaluated at cast.
+use serde::Deserialize;
+use std::sync::OnceLock;
+use tide::rng::SplitMix64;
+
+pub const COUNT:usize=17;
+pub const LEVIATHAN:u8=17;
+#[derive(Debug,Deserialize)]
+pub struct Species{
+    pub id:u8,
+    pub region:u8,
+    chance:u32,
+    shoal_chance:u32,
+    pub min:u32,
+    pub max:u32,
+    pub pulls:u32,
+    price:u32,
+    pub part_yield:u8,
+}
+fn catalog()->&'static [Species;COUNT]{
+    static TABLE:OnceLock<[Species;COUNT]>=OnceLock::new();
+    TABLE.get_or_init(||{
+        let defs:[Species;COUNT]=serde_json::from_str(include_str!("../../../web/species.json")).expect("species catalog");
+        for (i,s) in defs.iter().enumerate(){
+            assert_eq!(s.id as usize,i+1);assert!(s.region<=5);
+            assert!(s.min>0&&s.min<=s.max&&s.pulls>0);
+            assert!((100..=200).contains(&s.price));
+        }
+        for r in 0..=5{
+            assert_eq!(defs.iter().filter(|s|s.region==r).map(|s|s.chance).sum::<u32>(),100);
+            assert_eq!(defs.iter().filter(|s|s.region==r).map(|s|s.shoal_chance).sum::<u32>(),100);
+        }
+        for s in &defs[4..16]{assert!((1..=3).contains(&s.part_yield));}
+        defs
+    })
+}
+pub fn definition(id:u8)->Option<&'static Species>{
+    id.checked_sub(1).and_then(|i|catalog().get(i as usize))
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Catch{pub species:u8,pub weight:u32,pub value:u32,pub pulls:u32}
+pub fn select(region:Option<u8>,shoal:bool,boss:bool,rng:&mut SplitMix64)->Catch{
+    let defs=catalog();
+    if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:4};}
+    if let Some(r @ 1..=4)=region{
+        let start=4+(r as usize-1)*3;
+        let mut roll=rng.below(100);
+        let mut chosen=&defs[start+2];
+        for s in &defs[start..start+3]{
+            let chance=if shoal{s.shoal_chance}else{s.chance};
+            if roll<chance{chosen=s;break;}
+            roll-=chance;
+        }
+        let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
+        return Catch{species:chosen.id,weight,value:(10+weight/4)*chosen.price/100,pulls:chosen.pulls};
+    }
+    // Preserve the old uniform starter/open-water weight, cash and RNG draw.
+    // Partition that single draw into four named species by percentile.
+    let limit=if shoal{4000}else{400};
+    let roll=rng.below(limit);let weight=10+roll;
+    let mut percentile=roll*100/limit;
+    let mut chosen=&defs[3];
+    for s in &defs[..4]{
+        if percentile<s.chance{chosen=s;break;}
+        percentile-=s.chance;
+    }
+    Catch{species:chosen.id,weight,value:10+weight/4,pulls:3}
+}
+pub fn regional_drop(id:u8)->Option<(usize,u32)>{
+    let s=definition(id)?;
+    if (1..=4).contains(&s.region){Some(((s.region-1) as usize,s.part_yield as u32))}else{None}
+}
+pub fn blueprint(id:u8)->u8{
+    let Some(s)=definition(id)else{return 0;};
+    if (1..=4).contains(&s.region)&&s.part_yield==3{1u8<<(s.region-1)}else{0}
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn original_weights_and_rng_are_preserved(){
+        for shoal in [false,true]{
+            let mut a=SplitMix64(99);let mut b=SplitMix64(99);
+            let mut seen=0u32;
+            for _ in 0..10000{
+                let fish=select(None,shoal,false,&mut a);
+                let weight=10+b.below(if shoal{4000}else{400});
+                assert_eq!(fish.weight,weight);assert_eq!(fish.value,10+weight/4);assert_eq!(fish.pulls,3);
+                seen|=1u32<<(fish.species-1);
+            }
+            assert_eq!(seen,15);
+        }
+    }
+    #[test]
+    fn regional_catalog_weights_rarity_and_drops(){
+        for region in 1..=4{
+            for shoal in [false,true]{
+                let mut rng=SplitMix64(31);let mut counts=[0u32;3];
+                for _ in 0..20000{
+                    let f=select(Some(region),shoal,false,&mut rng);
+                    let s=definition(f.species).unwrap();assert_eq!(s.region,region);
+                    assert!((s.min..=s.max).contains(&f.weight));assert_eq!(f.pulls,s.pulls);
+                    assert_eq!(regional_drop(f.species),Some(((region-1) as usize,s.part_yield as u32)));
+                    counts[(s.part_yield-1) as usize]+=1;
+                    assert_eq!(blueprint(f.species),if s.part_yield==3{1<<(region-1)}else{0});
+                }
+                assert!(counts[0]>counts[1]&&counts[1]>counts[2]);
+                let target=if shoal{3000i32}else{1400};
+                assert!((counts[2] as i32-target).abs()<400);
+            }
+        }
+        let boss=select(None,false,true,&mut SplitMix64(1));
+        assert_eq!(boss,Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:4});
+        assert_eq!(regional_drop(LEVIATHAN),None);assert_eq!(blueprint(LEVIATHAN),0);
+    }
+}

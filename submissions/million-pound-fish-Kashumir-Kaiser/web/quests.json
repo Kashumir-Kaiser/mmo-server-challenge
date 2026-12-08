@@ -185,7 +185,8 @@
         "min_weight": 300,
         "max_misses": 0,
         "min_score": 0,
-        "label": "Land 1 fish weighing at least 300 lb without any failed checks in this school's waters."
+        "label": "Land one Emberfin Carp (at least 300 lb) without a failed check in Dragonhook waters.",
+        "species": 6
       }
     ],
     "coins": 65,
@@ -208,6 +209,14 @@
         "max_misses": 0,
         "min_score": 0,
         "label": "Land 3 fish weighing at least 200 lb without any failed checks in this school's waters."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 9,
+        "min_weight": 0,
+        "max_misses": 0,
+        "label": "Land one Silver Taiji Koi without a failed check in Yin-Yang waters."
       }
     ],
     "coins": 65,
@@ -231,7 +240,8 @@
       {
         "kind": "harvest",
         "goal": 3,
-        "label": "Harvest 3 catches at this island's market."
+        "label": "Harvest three Jade Shoalfish at Jade Current's market.",
+        "species": 11
       }
     ],
     "coins": 65,
@@ -259,7 +269,8 @@
         "min_weight": 350,
         "max_misses": 0,
         "min_score": 0,
-        "label": "Land 1 fish weighing at least 350 lb without any failed checks in this school's waters."
+        "label": "Land one Thunderjaw Pike (at least 350 lb) without a failed check in Stormfang waters.",
+        "species": 15
       }
     ],
     "coins": 65,

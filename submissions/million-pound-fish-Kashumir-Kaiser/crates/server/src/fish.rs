@@ -83,7 +83,11 @@ struct Gear {
     material: u32,
     blank: u8,
     line: u8,
-    bag: Vec<(u32, u32)>,
+    // Keep weight and value at the first two wire positions for older clients.
+    bag: Vec<(u32, u32, u8)>,
+    species_seen:u32,
+    regional_parts:[u32;4],
+    blueprints:u8,
     landed: bool,
     first_fish: FirstFish,
     master_quests: crate::quest::Book,
@@ -108,6 +112,8 @@ struct Fight {
     departed: HashSet<u32>,
     weight: u32,
     value: u32,
+    species:u8,
+    region:Option<u8>,
     remaining: u32,
     round: u64,
     seed: u16,
@@ -306,7 +312,7 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -314,7 +320,7 @@ impl Fishery {
             .iter()
             .map(|m| [m.id, m.role as u32, m.score])
             .collect();
-        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight});
+        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species});
         for m in &f.members {
             self.out.push((m.id, msg.clone()))
         }
@@ -461,11 +467,8 @@ impl Fishery {
                     );
                 }
                 let boss = place.layer == 2;
-                let weight = if boss {
-                    1_000_000
-                } else {
-                    10 + rng.below(if shoal { 4000 } else { 400 })
-                };
+                let region=crate::quest::region(place.x,place.y,place.layer);
+                let fish=crate::species::select(region,shoal,boss,rng);
                 let f = Fight {
                     owner: id,
                     place,
@@ -478,9 +481,11 @@ impl Fishery {
                     }],
                     invites: HashSet::new(),
                     departed: HashSet::new(),
-                    weight,
-                    value: if boss { 10_000 } else { 10 + weight / 4 },
-                    remaining: if boss { 4 } else { 3 },
+                    weight:fish.weight,
+                    value:fish.value,
+                    species:fish.species,
+                    region,
+                    remaining:fish.pulls,
                     round: 0,
                     seed: 0,
                     kind: 0,
@@ -561,15 +566,16 @@ impl Fishery {
                 let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 match action {
                     Action::Sell | Action::Harvest => {
-                        let Some((weight, value)) = g.bag.pop() else {
+                        let Some((weight, value, species)) = g.bag.pop() else {
                             return self.notice(id, "Your creel is empty.");
                         };
                         if matches!(action, Action::Sell) {
                             g.cash += value as u64
                         } else {
-                            g.material += 1 + weight / 200;
+                            g.material = g.material.saturating_add(1 + weight / 200);
+                            if let Some((region,amount))=crate::species::regional_drop(species){g.regional_parts[region]=g.regional_parts[region].saturating_add(amount);}
                             if let Some(island)=crate::quest::shop_region(place.x,place.y,place.layer){
-                                g.master_quests.credit(crate::quest::Event::Harvest{island,weight});
+                                g.master_quests.credit(crate::quest::Event::Harvest{island,weight,species});
                             }
                         }
                     }
@@ -646,11 +652,13 @@ impl Fishery {
                 .unwrap()
                 .id;
             let total = f.members.iter().map(|m| m.score as u64).sum::<u64>().max(1);
-            let region=crate::quest::region(f.place.x,f.place.y,f.place.layer);
+            let region=f.region;
             for m in &f.members {
                 let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
                 let cash = if m.id == winner {
-                    g.bag.push((f.weight, f.value));
+                    g.bag.push((f.weight, f.value, f.species));
+                    g.species_seen|=1u32<<(f.species-1);
+                    g.blueprints|=crate::species::blueprint(f.species);
                     g.landed = true;
                     if g.first_fish == FirstFish::Active {
                         g.first_fish = FirstFish::Ready;
@@ -666,9 +674,9 @@ impl Fishery {
                     v
                 };
                 if let Some(island)=region {
-                    g.master_quests.credit(crate::quest::Event::Catch{island,catch:crate::quest::CatchEvent{won:m.id==winner,owner_won:winner==owner,weight:f.weight,breaks:m.breaks,role:m.role,score:m.score,total}});
+                    g.master_quests.credit(crate::quest::Event::Catch{island,catch:crate::quest::CatchEvent{won:m.id==winner,owner_won:winner==owner,weight:f.weight,species:f.species,breaks:m.breaks,role:m.role,score:m.score,total}});
                 }
-                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"score":m.score,"cash":cash})));
+                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash})));
                 self.inventory(m.id);
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
@@ -917,6 +925,33 @@ mod tests {
         game.act(2,at_master,None,action(true),54,false,&mut rng);
         assert_eq!(game.accounts[&token].cash,25);
         assert_eq!(game.accounts[&token].material,2);
+    }
+    #[test]
+    fn regional_species_creel_and_harvest_are_authoritative(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(88);
+        let (x,y,layer)=crate::harbor::arrival(1).unwrap();
+        let pier=Place{x,y,layer,still:true};
+        game.act(1,pier,None,Action::Resume{token:None},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        game.accounts.get_mut(&token).unwrap().first_fish=FirstFish::Complete;
+        game.act(1,pier,None,Action::Cast,1,false,&mut rng);
+        let f=game.fights.get_mut(&1).unwrap();
+        assert_eq!(f.region,Some(1));
+        f.species=7;f.weight=1800;f.value=621;f.remaining=1;f.members[0].answer=Some((10,100));
+        game.resolve(1,20,&mut rng);
+        let g=&game.accounts[&token];
+        assert_eq!(g.bag.last(),Some(&(1800,621,7)));
+        assert_eq!(g.species_seen,1<<6);assert_eq!(g.blueprints,1);
+        let i=&crate::harbor::islands()[0];
+        let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Harvest,21,false,&mut rng);
+        game.act(1,shop,None,Action::Harvest,22,false,&mut rng);
+        let g=&game.accounts[&token];
+        assert!(g.bag.is_empty());assert_eq!(g.material,10);assert_eq!(g.regional_parts,[3,0,0,0]);
+        game.disconnect(1);
+        game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},23,false,&mut rng);
+        assert_eq!(game.accounts[&token].regional_parts,[3,0,0,0]);
+        assert_eq!(game.accounts[&token].blueprints,1);
     }
     #[test]
     fn retired_trace_never_scores() {

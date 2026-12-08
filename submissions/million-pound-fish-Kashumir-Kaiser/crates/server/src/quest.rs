@@ -14,6 +14,7 @@ struct Objective{
     kind:Kind,
     goal:u8,
     #[serde(default)] min_weight:u32,
+    #[serde(default)] species:Option<u8>,
     #[serde(default)] max_misses:Option<u8>,
     #[serde(default)] min_score:u32,
     #[serde(default)] min_blank:u8,
@@ -64,7 +65,7 @@ fn catalog()->&'static [Quest;COUNT]{
             assert_eq!(q.id as usize,i+1);
             assert!(definition(q.master).is_some());
             assert!((1..=2).contains(&q.objectives.len()));
-            assert!(q.objectives.iter().all(|o|o.goal>0&&o.min_blank<=4&&o.min_line<=4));
+            assert!(q.objectives.iter().all(|o|o.goal>0&&o.min_blank<=4&&o.min_line<=4&&o.species.map_or(true,|id|crate::species::definition(id).is_some())));
             assert!(q.min_blank<=4&&q.min_line<=4);
             assert!(q.prerequisites.iter().all(|&id|id>0&&id<q.id&&defs[id as usize-1].repeat_ticks==0));
             if let Some(id)=q.unlock{
@@ -121,6 +122,7 @@ pub struct CatchEvent{
     pub won:bool,
     pub owner_won:bool,
     pub weight:u32,
+    pub species:u8,
     pub breaks:u8,
     pub role:u8,
     pub score:u32,
@@ -129,7 +131,7 @@ pub struct CatchEvent{
 #[derive(Clone,Copy)]
 pub enum Event{
     Catch{island:u8,catch:CatchEvent},
-    Harvest{island:u8,weight:u32},
+    Harvest{island:u8,weight:u32,species:u8},
     Equipment(GearView),
 }
 #[derive(Debug,PartialEq,Eq)]
@@ -197,13 +199,13 @@ impl Book{
                 if p.counts[slot]>=o.goal{continue;}
                 let amount=match (o.kind,event){
                     (Kind::Catch,Event::Catch{island:here,catch:c}) if here==island&&c.won
-                        &&c.weight>=o.min_weight&&c.score>=o.min_score
+                        &&c.weight>=o.min_weight&&c.score>=o.min_score&&o.species.map_or(true,|id|id==c.species)
                         &&o.max_misses.map_or(true,|n|c.breaks<=n)=>1,
                     (Kind::CrewOrSolo,Event::Catch{island:here,catch:c}) if here==island=>{
                         if c.role==2&&c.owner_won&&c.score>0&&c.score as u64*20>=c.total{o.goal}
                         else if c.won{1}else{0}
                     },
-                    (Kind::Harvest,Event::Harvest{island:here,weight}) if here==island&&weight>=o.min_weight=>1,
+                    (Kind::Harvest,Event::Harvest{island:here,weight,species}) if here==island&&weight>=o.min_weight&&o.species.map_or(true,|id|id==species)=>1,
                     (Kind::Equipment,Event::Equipment(g)) if g.blank>=o.min_blank&&g.line>=o.min_line=>o.goal,
                     _=>0,
                 };
@@ -220,7 +222,7 @@ impl Book{
 mod tests{
     use super::*;
     fn gear()->GearView{GearView{license:true,blank:1,line:1}}
-    fn caught()->CatchEvent{CatchEvent{won:true,owner_won:true,weight:400,breaks:0,role:1,score:150,total:150}}
+    fn caught()->CatchEvent{CatchEvent{won:true,owner_won:true,weight:400,species:6,breaks:0,role:1,score:150,total:150}}
     fn catch(b:&mut Book,island:u8,c:CatchEvent){b.credit(Event::Catch{island,catch:c});}
     fn accept(b:&mut Book,id:u8,cycle:u32,tick:u32,g:GearView){assert_eq!(b.interact(quest(id).unwrap(),cycle,false,tick,g),Ok(None));}
     fn claim(b:&mut Book,id:u8,cycle:u32,tick:u32,g:GearView)->Reward{b.interact(quest(id).unwrap(),cycle,true,tick,g).unwrap().unwrap()}
@@ -282,8 +284,8 @@ mod tests{
         catch(&mut b,3,CatchEvent{won:false,role:2,score:5,total:100,..caught()});
         claim(&mut b,3,0,1,g);accept(&mut b,7,0,2,g);
         catch(&mut b,3,caught());catch(&mut b,3,caught());
-        b.credit(Event::Harvest{island:1,weight:400});assert_eq!(b.snapshot(g)[6][1],0);
-        b.credit(Event::Harvest{island:3,weight:400});b.credit(Event::Harvest{island:3,weight:400});
+        b.credit(Event::Harvest{island:1,weight:400,species:11});assert_eq!(b.snapshot(g)[6][1],0);
+        b.credit(Event::Harvest{island:3,weight:400,species:11});b.credit(Event::Harvest{island:3,weight:400,species:11});
         assert_eq!(b.snapshot(g)[6][0],3);
         catch(&mut b,4,CatchEvent{weight:349,..caught()});assert_eq!(b.snapshot(g)[3][1],0);
         catch(&mut b,4,caught());assert_eq!(b.snapshot(g)[3][0],3);
