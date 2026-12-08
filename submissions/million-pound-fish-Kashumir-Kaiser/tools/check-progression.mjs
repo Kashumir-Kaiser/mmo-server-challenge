@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {RANKS,rankView,createProgressionUI} from '../web/progression-ui.js';
+import {RANKS,rankView,buildView,createProgressionUI} from '../web/progression-ui.js';
 assert.equal(RANKS.length,9);
 for(let i=0;i<RANKS.length;i++){
   const r=RANKS[i];assert.equal(r.id,i);
@@ -24,4 +24,19 @@ ui.receive({...base,xp:100,rank:1,best:200,catches:3});assert($('rank-breakthrou
 assert.equal($('rank-name').textContent,'Apprentice · Điếu Đồ');
 ui.receive({...base,rank:8,xp:16000,best:1000000});assert($('rank-breakthrough').hidden);
 ui.reset();assert.equal($('rank-name').textContent,'Novice · Tân Thủ');
-console.log('Nine cultivation ranks, dual milestone gates, pending state and reconnect reset passed.');
+const build={...base,rank:8,xp:16000,attributes:[4,4,4,4,4],build_revision:3};
+assert.equal(buildView(build).free,4);
+assert.deepEqual(buildView({...build,attributes:[8,8,8,0,0]}).effects.slice(0,3),['+2 pulls at quality 110+','+24% contribution','+2 line damage capacity']);
+ui.receive(build);assert(!$('attribute-add-0').disabled);
+$('attribute-add-0').onclick();$('attribute-add-0').onclick();
+assert.deepEqual(actions.at(-1),{op:'set_build',revision:3,attributes:[5,4,4,4,4]});
+assert($('attribute-add-0').disabled);
+ui.receive({...build,attributes:[5,4,4,4,4],build_revision:4});
+$('attribute-reset').onclick();
+assert.deepEqual(actions.at(-1),{op:'set_build',revision:4,attributes:[0,0,0,0,0]});
+ui.notice('Rank: Visit a village head or market to refund points.');
+assert(!$('attribute-reset').disabled);
+ui.receive({...build,attributes:[8,8,8,0,0],build_revision:5});
+assert($('attribute-add-3').disabled);assert($('attribute-add-0').disabled);
+ui.reset();assert($('attribute-reset').disabled);
+console.log('Nine ranks, milestone gates, attribute budget, allocation, refund and replay UI passed.');

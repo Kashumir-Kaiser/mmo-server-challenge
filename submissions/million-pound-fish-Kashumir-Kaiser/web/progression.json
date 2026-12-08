@@ -90,5 +90,16 @@
   "weight_step": 200,
   "weight_bonus_cap": 12,
   "first_discovery_pct": 50,
-  "minimum_share_pct": 5
+  "minimum_share_pct": 5,
+  "attributes": {
+    "points_per_rank": 3,
+    "cap": 8,
+    "strength_step": 4,
+    "strength_quality": 110,
+    "control_pct": 3,
+    "endurance_step": 4,
+    "focus_start": 3,
+    "focus_regen_step": 2,
+    "luck_pct": 1
+  }
 }

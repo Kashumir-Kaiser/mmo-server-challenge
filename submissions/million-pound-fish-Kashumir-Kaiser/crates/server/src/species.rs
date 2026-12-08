@@ -41,18 +41,21 @@ pub fn definition(id:u8)->Option<&'static Species>{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Catch{pub species:u8,pub weight:u32,pub value:u32,pub pulls:u32}
+#[cfg(test)]
 pub fn select(region:Option<u8>,shoal:bool,boss:bool,rng:&mut SplitMix64)->Catch{
+    select_with_luck(region,shoal,boss,0,rng)
+}
+pub fn select_with_luck(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,rng:&mut SplitMix64)->Catch{
     let defs=catalog();
     if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)};}
     if let Some(r @ 1..=4)=region{
         let start=4+(r as usize-1)*3;
-        let mut roll=rng.below(100);
-        let mut chosen=&defs[start+2];
-        for s in &defs[start..start+3]{
-            let chance=if shoal{s.shoal_chance}else{s.chance};
-            if roll<chance{chosen=s;break;}
-            roll-=chance;
-        }
+        let roll=rng.below(100);
+        let common=if shoal{defs[start].shoal_chance}else{defs[start].chance};
+        let uncommon=if shoal{defs[start+1].shoal_chance}else{defs[start+1].chance};
+        // Shift percentage points from common to rare, not extra RNG draws.
+        let common=common.saturating_sub(rare_bonus.min(20));
+        let chosen=&defs[start+if roll<common{0}else if roll<common+uncommon{1}else{2}];
         let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
         return Catch{species:chosen.id,weight,value:(10+weight/4)*chosen.price/100,pulls:crate::balance::regional_pulls(chosen.pulls,chosen.min,chosen.max,weight)};
     }
@@ -118,6 +121,27 @@ mod tests{
                 assert!(!regional_shoal(x+dx,y,3));
             }
             assert!(!regional_shoal(x+75.1,y,1));
+        }
+    }
+    #[test]
+    fn luck_moves_common_odds_to_rare_without_affecting_open_water(){
+        for shoal in [false,true] {
+            let mut a=SplitMix64(42);let mut b=SplitMix64(42);
+            for _ in 0..1000 {assert_eq!(select_with_luck(None,shoal,false,8,&mut a),select(None,shoal,false,&mut b));}
+            for region in 1..=4 {
+                let mut a=SplitMix64(43);let mut b=SplitMix64(43);
+                let mut common=0;let mut rare=0;
+                for _ in 0..10000 {
+                    let old=select(Some(region),shoal,false,&mut a);
+                    let new=select_with_luck(Some(region),shoal,false,8,&mut b);
+                    let start=5+(region-1)*3;
+                    if old.species==start { common+=1; }
+                    if new.species==start { common-=1; }
+                    if new.species==start+2 { rare+=1; }
+                    if old.species==start+2 { rare-=1; }
+                }
+                assert!(common>500&&common<1100);assert!(rare>500&&rare<1100);
+            }
         }
     }
     #[test]

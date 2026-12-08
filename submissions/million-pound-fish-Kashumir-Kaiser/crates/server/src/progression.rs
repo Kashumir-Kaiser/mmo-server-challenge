@@ -9,6 +9,18 @@ struct Rank {
     weight: u32,
 }
 #[derive(Deserialize)]
+pub struct AttributeRules {
+    pub points_per_rank:u8,
+    pub cap:u8,
+    strength_step:u8,
+    strength_quality:u16,
+    control_pct:u32,
+    endurance_step:u8,
+    focus_start:u8,
+    focus_regen_step:u8,
+    luck_pct:u32,
+}
+#[derive(Deserialize)]
 struct Catalog {
     ranks: [Rank; 9],
     species_xp: [u32; crate::species::COUNT],
@@ -16,6 +28,7 @@ struct Catalog {
     weight_bonus_cap: u32,
     first_discovery_pct: u32,
     minimum_share_pct: u32,
+    attributes: AttributeRules,
 }
 fn catalog() -> &'static Catalog {
     static DATA: OnceLock<Catalog> = OnceLock::new();
@@ -27,6 +40,11 @@ fn catalog() -> &'static Catalog {
         assert!(c.species_xp.iter().all(|&v| v > 0 && v <= 10_000));
         assert!(c.weight_step > 0 && c.weight_bonus_cap <= 100 && c.first_discovery_pct <= 100);
         assert!((1..=100).contains(&c.minimum_share_pct));
+        let a=&c.attributes;
+        assert!(a.points_per_rank>0 && a.points_per_rank<=8 && a.cap>0 && a.cap<=16);
+        assert!(a.strength_step>0 && a.endurance_step>0 && a.focus_regen_step>0 && a.strength_quality<=150);
+        assert!(u32::from(a.cap)*a.control_pct<=100 && u32::from(a.cap)*a.luck_pct<=20);
+        assert!(u16::from(a.cap)*u16::from(a.focus_start)<=40);
         c
     })
 }
@@ -39,6 +57,8 @@ pub struct Record {
     pub shares: u32,
     pub best: u32,
     pub crew_best: u32,
+    pub attributes: [u8;5],
+    pub build_revision: u32,
 }
 #[derive(Clone, Copy)]
 pub struct Credit {
@@ -68,6 +88,32 @@ pub fn reward(e: Credit) -> u32 {
     (base * (20 + 60 * share_pct / 100) / 100).max(1)
 }
 impl Record {
+    pub fn points(&self) -> u16 {
+        u16::from(self.rank) * u16::from(catalog().attributes.points_per_rank)
+    }
+    pub fn set_build(&mut self, revision:u32, attributes:[u8;5], can_refund:bool) -> Result<(), &'static str> {
+        if revision!=self.build_revision { return Err("Build changed. Try again with the updated allocation."); }
+        if attributes.iter().any(|&v|v>catalog().attributes.cap) ||
+            attributes.iter().map(|&v|u16::from(v)).sum::<u16>()>self.points() {
+            return Err("Not enough attribute points or attribute cap exceeded.");
+        }
+        if attributes.iter().zip(self.attributes).any(|(&new,old)|new<old) && !can_refund {
+            return Err("Visit a village head or market to refund points.");
+        }
+        if attributes==self.attributes { return Err("Build is unchanged."); }
+        let next=self.build_revision.checked_add(1).ok_or("Build revision limit reached.")?;
+        self.attributes=attributes; self.build_revision=next;
+        Ok(())
+    }
+    pub fn strength_pulls(&self, quality:u16)->u32 {
+        let a=&catalog().attributes;
+        if quality>=a.strength_quality && quality>0 { u32::from(self.attributes[0]/a.strength_step) } else { 0 }
+    }
+    pub fn control_pct(&self)->u32 { u32::from(self.attributes[1])*catalog().attributes.control_pct }
+    pub fn line_limit(&self,line:u8)->u8 { 3+line+self.attributes[2]/catalog().attributes.endurance_step }
+    pub fn starting_focus(&self)->u8 { crate::skills::START_FOCUS.saturating_add(self.attributes[3].saturating_mul(catalog().attributes.focus_start)).min(crate::skills::MAX_FOCUS) }
+    pub fn extra_focus(&self)->u8 { self.attributes[3]/catalog().attributes.focus_regen_step }
+    pub fn rare_bonus(&self)->u32 { u32::from(self.attributes[4])*catalog().attributes.luck_pct }
     pub fn credit(&mut self, e: Credit) -> u32 {
         let earned = reward(e);
         if earned == 0 { return 0; }
@@ -93,13 +139,30 @@ impl Record {
     #[cfg(feature="devtools")]
     pub fn dev_everything() -> Self {
         let last = catalog().ranks.last().unwrap();
-        Self { xp: last.xp, rank: last.id, catches: crate::species::COUNT as u32, shares: 0, best: last.weight, crew_best: 0 }
+        Self { xp: last.xp, rank: last.id, catches: crate::species::COUNT as u32, shares: 0, best: last.weight, ..Self::default() }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     fn sample() -> Credit { Credit { species:1, weight:200, role:1, score:110, total:110, won:true, owner_won:true, discovery:false } }
+    #[test]
+    fn allocation_budget_replay_refund_and_effects() {
+        let mut p=Record::default();
+        assert!(p.set_build(0,[1,0,0,0,0],true).is_err());
+        p.rank=8;assert_eq!(p.points(),24);
+        assert!(p.set_build(0,[9,0,0,0,0],true).is_err());
+        assert!(p.set_build(0,[8,8,8,1,0],true).is_err());
+        p.set_build(0,[8,8,8,0,0],false).unwrap();
+        assert_eq!(p.strength_pulls(109),0);assert_eq!(p.strength_pulls(110),2);
+        assert_eq!(p.control_pct(),24);assert_eq!(p.line_limit(4),9);
+        assert!(p.set_build(0,[8,8,8,0,0],true).is_err());
+        assert!(p.set_build(1,[0,0,0,8,8],false).is_err());
+        p.set_build(1,[0,0,0,8,8],true).unwrap();
+        assert_eq!(p.starting_focus(),84);assert_eq!(p.extra_focus(),4);assert_eq!(p.rare_bonus(),8);
+        assert_eq!(p.line_limit(4),7);assert_eq!(p.strength_pulls(150),0);
+        assert_eq!(p.build_revision,2);
+    }
     #[test]
     fn credit_is_bounded_and_requires_real_contribution() {
         let e=sample();
