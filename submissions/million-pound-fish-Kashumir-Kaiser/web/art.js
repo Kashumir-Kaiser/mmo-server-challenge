@@ -9,6 +9,7 @@ import { villageFill, createVillageFillArt } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell } from './world-layout.js';
 import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
+import {CENTRAL_ISLANDS,centralCell,centralShape,centralBounds,centralBeach,centralPort,centralShop,walkLayer} from './central-islands.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -104,17 +105,18 @@ export function createWorldArt(ctx, mask, village) {
       sg.fillRect(px+u,py+v,1,1);
     }
   }
-  for(let y=ISLAND_BOUNDS.top-2;y<=Math.min(399,ISLAND_BOUNDS.bottom+2);y++)for(let x=ISLAND_BOUNDS.left-2;x<=Math.min(399,ISLAND_BOUNDS.right+2);x++){
-    if(pierPart(x,y))continue;
+  const dryShape=(x,y)=>mainland(x,y)||Boolean(centralShape(x,y));
+  for(const bounds of [ISLAND_BOUNDS,...centralBounds])for(let y=Math.max(0,bounds.top-2);y<=Math.min(399,bounds.bottom+2);y++)for(let x=Math.max(0,bounds.left-2);x<=Math.min(399,bounds.right+2);x++){
+    if(pierPart(x,y)||['pier','slip'].includes(centralCell(x,y)?.kind))continue;
     let pattern=0;
-    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)if(mainland(x+i,y+j))pattern|=1<<((j+1)*3+i+1);
+    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)if(dryShape(x+i,y+j))pattern|=1<<((j+1)*3+i+1);
     if(pattern===0||pattern===511)continue;
     bakeCoast(pattern);
     const dry=Boolean(pattern&16),waves=[];
     if(!dry&&hash(x,y)%3===0){
       let best=-1,score=-Infinity;
       for(let i=0;i<8;i++){
-        const d=mainland(x+nearX[i],y+nearY[i])?(i<4?2:1):-1;
+        const d=dryShape(x+nearX[i],y+nearY[i])?(i<4?2:1):-1;
         if(d>score){score=d;best=i;}
       }
       if(best>=0&&score>0)waves.push([6,6,best,hash(x,y)%6]);
@@ -123,7 +125,7 @@ export function createWorldArt(ctx, mask, village) {
   }
   function coastTile(x,y){return coastTiles.get(y*400+x)||null;}
   function paintCoast(g,x,y,sx,sy,tile,m){
-    if(tile?.band&&tile.land===(m===1||m===0)&&m!==3){
+    if(tile?.band&&tile.land===(m===1||m===8||m===0)&&m!==3&&m!==10){
       g.drawImage(shore,(tile.pattern%16)*TILE,Math.floor(tile.pattern/16)*TILE,TILE,TILE,sx,sy,TILE,TILE);
     }
   }
@@ -520,7 +522,7 @@ export function createWorldArt(ctx, mask, village) {
   // No terrain-mask queries or contour calculation in the frame loop.
   function waveCandidate(c,x,y,sx,sy,m,h,tile){
     if(submerged&&m===6){if(h%4===0)c.waves.push([sx+h%22,sy+4+((h>>>8)%22),2,0,h>>>12]);return;}
-    if(tile?.waves.length&&!tile.land&&!(m&1)){
+    if(tile?.waves.length&&!tile.land&&!(m&9)){
       for(const [wx,wy,dir,phase] of tile.waves)c.waves.push([sx+wx,sy+wy,1,dir,(phase+(hash(Math.floor(x/50),Math.floor(y/50))%6))%6]);
     }else if((m&2)&&!tile?.band&&h%3===0){
       // Long travel lanes are baked only where the adjacent cell is also
@@ -619,7 +621,39 @@ export function createWorldArt(ctx, mask, village) {
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
       const d=districtCell(x,y),dx=d?x-d.cx:999,dy=d?y-d.cy:999,coastal=!!d?.coastal,theme=d?islandIdentity(d.ix,d.iy).theme:0;
       const decor=(kind,u,v,extra={})=>c.scenery.push({kind,x:sx+u,y:sy+v,theme,seed:h,...extra});
-      if(submerged&&m===6){
+      const region=centralCell(x,y);
+      if(region&&m!==10){
+        const i=region.island,kind=region.kind,t=i.theme,beach=centralBeach(x,y),tile=coastTile(x,y);
+        if(kind==='pier'){
+          blit(g,x===i.cx+i.edge+5?boarding:dock[h%3],sx,sy);
+          if(x===i.cx+i.edge+1)decor('sign',4,2,{theme:t});
+          if(x===i.cx+i.edge+2)decor('lamp',3,-14,{theme:t});
+        }else{
+          if(region.height>0)paintHighland(g,sx,sy,x,y,h,region.height);
+          else if(beach)paintBeach(g,sx,sy,x,y,h,beach);
+          else {
+            g.fillStyle=i.colors[0];g.fillRect(sx,sy,TILE,TILE);
+            g.fillStyle=i.colors[1];for(let a=0;a<5;a++)g.fillRect(sx+2+(h+a*17)%27,sy+2+((h>>>8)+a*11)%27,2,1);
+          }
+          paintCoast(g,x,y,sx,sy,tile,m);
+          if(kind==='road'){
+            g.fillStyle=i.colors[2];
+            if(region.plaza)g.fillRect(sx+1,sy+1,30,30);
+            else {
+              if(y===i.cy||y===i.cy-2||y===i.cy+4)g.fillRect(sx,sy+9,32,14);
+              if(x===i.cx)g.fillRect(sx+9,sy,14,32);
+            }
+            if(region.plaza&&x===i.cx&&y===i.cy){
+              g.fillStyle=['#a4523c','#e8e6cf','#3e806a','#465b68'][t];g.fillRect(sx+5,sy+5,22,22);
+              g.fillStyle=['#e9c069','#364b50','#e8d6a5','#c5c7ba'][t];g.fillRect(sx+10,sy+9,12,14);
+              g.fillStyle=i.colors[2];g.fillRect(sx+14,sy+12,4,8);
+            }
+          }
+          if(kind==='home')decor('home',0,0,{job:region.job,theme:t});
+          else if(kind==='tree')decor(t===2?'palm':'tree',t===2?0:6,t===2?-12:5,{theme:t,variant:t===3?0:2});
+          else if(kind==='land'&&!beach&&!region.height&&h%23===0)decor('flower',7,12,{theme:t});
+        }
+      }else if(submerged&&m===6){
         deepArt.paintTile(g,sx,sy,x,y,h,c.deep);
         waveCandidate(c,x,y,sx,sy,m,h,null);
       }else if(coastal&&dy===-1 && dx>=8 && dx<=11){
@@ -652,7 +686,7 @@ export function createWorldArt(ctx, mask, village) {
         }
         if(m===1)paintRoad(g,x,y,sx,sy,h,theme);
         if(d)paintVillage(g,dx,dy,sx,sy,h,theme,decor);
-      } else if(m===3){
+      } else if(m===3||m===10){
         blit(g,water[0][h%4],sx,sy);
         g.fillStyle='#a2c7b4';
         for(const u of [2,10,18,26]){g.fillRect(sx+u,sy+2,4,1);g.fillRect(sx+u,sy+29,4,1);}
@@ -758,12 +792,22 @@ export function createWorldArt(ctx, mask, village) {
   ];
   const guide={name:'Harbor guide',role:'Town guide',lines:['Follow the main avenue east to the fishing quay.','Finish Old Tern’s quest before launching a boat or paying the ferry captain.']};
   const townActors=STARTER_SECTORS.flatMap(([ix,iy])=>characters.map((character,job)=>({character:job===3&&ix!==2?guide:character,job,ix,iy,village:iy*3+ix,visible:false})));
+  townActors.push(...CENTRAL_ISLANDS.flatMap(i=>[
+    {character:{name:'Harbor captain',role:'Ferry captain',lines:['Choose your next island or return to Ternhaven.']},job:3,village:12+i.id,position:centralPort(i)},
+    {character:{name:'Island merchant',role:'Fishmonger',lines:['Sell your catches or commission better fishing gear here.']},job:0,village:12+i.id,position:centralShop(i)}
+  ]));
   function town(now,x,y,layer,defer=false){
     for(const npc of townActors)npc.visible=false;
     const visible=[];
     if(layer===2)return visible;
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE);
     for(const npc of townActors){
+      if(npc.position){
+        const {x:wx,y:wy}=npc.position,px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
+        if(px<-25||px>W+25||py<-25||py>H+25)continue;
+        Object.assign(npc,{visible:true,wx,wy,px,py,sprite:towns[npc.job][0][3+Math.floor(now/650)%2]});
+        visible.push(npc);if(!defer)drawTownActor(npc);continue;
+      }
       const {ix,iy}=npc,{x:cx,y:cy}=districtCenter(ix,iy);
       if(Math.abs(cx-x)>W/(2*SCALE)+340||Math.abs(cy-y)>H/(2*SCALE)+200)continue;
       const [bx,by,length]=village.people[npc.job],seed=hash(ix*11+npc.job,iy);
@@ -818,7 +862,7 @@ export function createWorldArt(ctx, mask, village) {
     const angle=t<235?(-65-88*back):(-153+139*(swing*swing*(3-2*swing)));
     const flight=clamp((t-355)/330,0,1);
     return {cast:true,frame,f:0,load:0,tension:0,scale:1,extension:flight,phase:t,waitAge,
-      angle:angle*Math.PI/180,dx:12+29*flight,dy:(layer===2?13:layer===0?36:26)*flight-24*Math.sin(Math.PI*flight)+Math.sin(waitAge/350)*1.1,tail:0};
+      angle:angle*Math.PI/180,dx:12+29*flight,dy:(layer===2?13:walkLayer(layer)?36:26)*flight-24*Math.sin(Math.PI*flight)+Math.sin(waitAge/350)*1.1,tail:0};
   }
   function castRod(px,py,layer,pose,look=equipmentLook()){
     const {blank:gear,line}=look;
@@ -857,7 +901,7 @@ export function createWorldArt(ctx, mask, village) {
     const extension=cast?clamp((phase-220)/400,0,1):1;
     return {tension,load,f,scale,extension,feedback,phase,
       dx:(26+(16+18*load)*rhythm-7*feedback)*extension+12,
-      dy:(layer===2?13:layer===0?40:28)+(surge-.5)*(4+load*10),
+      dy:(layer===2?13:walkLayer(layer)?40:28)+(surge-.5)*(4+load*10),
       tail:Math.floor(phase/(105+load*60))%5};
   }
   function rod(px,py,pal,layer,pose,local,look=equipmentLook()){
@@ -910,7 +954,7 @@ export function createWorldArt(ctx, mask, village) {
     const transition=!fishing?transitionPose(motion?.transition,now):null;
     const style=self?visualIndex(appearance?.hat,4):0,look=self?equipmentLook(appearance?.blank,appearance?.line):equipmentLook();
     let customHat=null;
-    if(motion?.mooring&&layer===0&&!transition){
+    if(motion?.mooring&&walkLayer(layer)&&!transition){
       // The on-foot layer in the shared water slip is a boarding float.
       ctx.fillStyle='#37656c';ctx.fillRect(px-8,py-3,17,8);
       ctx.fillStyle='#73513b';ctx.fillRect(px-8,py-4,16,6);
@@ -936,7 +980,7 @@ export function createWorldArt(ctx, mask, village) {
       }
       paintSplash(ctx,px,py,t,now);
     }else {
-    if(layer===0)coastArt.shadow(ctx,px,py,12,light);
+    if(walkLayer(layer))coastArt.shadow(ctx,px,py,12,light);
     if(layer===2){blit(ctx,diver[pal][fishing?2:dir][Math.floor(now/220)%2],px-10,py-18);customHat=[px-2,py-16];}
     else if(layer===1){
       const boatDir=fishing?2:dir,by=py+rock,step=Math.floor(now/190)%3;

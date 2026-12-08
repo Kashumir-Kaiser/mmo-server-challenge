@@ -15,6 +15,7 @@ import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
 import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
+import {centralAt,centralPort,centralShopAt,centralPier,boardingLayer,walkLayer} from "./central-islands.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -74,7 +75,7 @@ const harbor=()=>nearestHarbor(x,y);
 const district=()=>nearestDistrict(x,y);
 function atShop(){
   const d=districtAt(x,y);
-  return layer===0&&!!d&&Math.hypot(x-d.x-200,y-d.y+25)<=39;
+  return centralShopAt(x,y,layer)||layer===0&&!!d&&Math.hypot(x-d.x-200,y-d.y+25)<=39;
 }
 function atCaptain(){
   const d=districtAt(x,y);
@@ -485,8 +486,9 @@ function updateCastControls(){
 }
 $("cast").onclick = startCast;
 $("boat").onclick = () => {
-  if(layer===0&&!inventory?.boat){note("Finish Old Tern’s first-fish quest to unlock your skiff.");return;}
-  if(mask(Math.floor(x/25),Math.floor(y/25))===3)core(4,5,v=>v.setUint8(4,layer===1?0:1));
+  if(!inventory?.boat){note("Finish Old Tern’s first-fish quest to unlock your skiff.");return;}
+  const next=boardingLayer(mask(Math.floor(x/25),Math.floor(y/25)),layer);
+  if(next!==null)core(4,5,v=>v.setUint8(4,next));
   else note("Board or land in the marked water slip just south of the pier tip.");
 };
 $("deep").onclick = () => {if(layer!==2&&!inventory?.deep){note("Complete the quest and upgrade your rod blank before diving.");return;}core(4,5,v=>v.setUint8(4,layer===2?1:2));};
@@ -596,7 +598,7 @@ const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weigh
 const harborUI=createHarborUI($,art);
 const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
 questUI.reset();
-const journalPlace=()=>layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):layer===1?abyssCell(Math.floor(x/25),Math.floor(y/25))?ABYSS_NAME:"Open water":ISLAND_NAME+" · "+islandIdentity(district().ix,district().iy).name;
+const journalPlace=()=>layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):layer===1?abyssCell(Math.floor(x/25),Math.floor(y/25))?ABYSS_NAME:"Open water":layer===3?(centralAt(x,y)?.name??"Central islands"):ISLAND_NAME+" · "+islandIdentity(district().ix,district().iy).name;
 harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);art.npcPortrait($("ferry-portrait"),3,0);
 let visualLanding = null, visualFight = null;
 const castRequest=createCastRequest();
@@ -664,7 +666,7 @@ $("ferry-go").onclick=()=>{
 function interact(){
   if(!me||fight||panel)return;
   // The four marked harbor slips are the only shared land/skiff cells.
-  if(mask(Math.floor(x/25),Math.floor(y/25))===3)$("boat").click();
+  if(boardingLayer(mask(Math.floor(x/25),Math.floor(y/25)),layer)!==null)$("boat").click();
   else if(atCaptain())meetCaptain();
   else if(atShop())showPanel("shop");
   else if(atVillageHead(x,y,layer))showPanel("head-chat");
@@ -682,10 +684,10 @@ $("sea").addEventListener("click",e=>{
 });
 function updateTalk(){
   const near=me&&!fight&&layer!==2?art.npcNear(x,y):null;
-  const edge=mask(Math.floor(x/25),Math.floor(y/25))===3;
+  const edge=boardingLayer(mask(Math.floor(x/25),Math.floor(y/25)),layer)!==null;
   const sign=layer===0&&nearbySign();
   const head=atVillageHead(x,y,layer);
-  const action=edge?(layer?"Go ashore · E":inventory?.boat?"Board · E":"Skiff locked · E"):atCaptain()?"Ferry · E":atShop()?"Shop · E":head?"Old Tern · Quest · E":sign?"Read sign · E":near?"Talk · E":"Interact · E";
+  const action=edge?(layer===1?"Go ashore · E":inventory?.boat?"Board · E":"Skiff locked · E"):atCaptain()?"Ferry · E":atShop()?"Shop · E":head?"Old Tern · Quest · E":sign?"Read sign · E":near?"Talk · E":"Interact · E";
   talkButton.disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge&&!head);
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
@@ -725,7 +727,7 @@ function scene(now) {
     oy = Math.round(H / 2 - y * scale);
   const items=art.world(now,x,y,layer,true,Date.now()),labels=[];
   const motion=motionAt(selfMotion,x,y,now,layer,me?footprints:null);
-  if(layer===0)footprints.draw(ctx,now,ox,oy,scale,W,H);
+  if(walkLayer(layer))footprints.draw(ctx,now,ox,oy,scale,W,H);
   const villagers=art.town(now,x,y,layer,true),players=[];
   for(const npc of villagers)items.push({y:npc.py,key:'npc:'+npc.village+':'+npc.job,bounds:actorBounds(npc.px,npc.py,0),draw:()=>art.drawTownActor(npc)});
   // Reserve our real screen position first. Only overlapping remote
@@ -789,7 +791,8 @@ function scene(now) {
   updateTalk();
   const h=harbor(),d=district(),cell=mask(Math.floor(x/25),Math.floor(y/25));
   const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
-  const target=seekHead?{x:d.x-75,y:d.y+75,label:"Old Tern"}:
+  const central=centralAt(x,y);
+  const target=layer===3&&central?{...centralPort(central),label:central.short+" · Fishing pier"}:seekHead?{x:d.x-75,y:d.y+75,label:"Old Tern"}:
     inventory?.quest==="active"?{x:h.x+200,y:h.y,label:"Eastern fishing pier"}:
     inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{x:h.x+275,y:h.y,label:"Ferry to central waters"}:{x:h.x+300,y:h.y+25,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
       {x:d.x-75,y:d.y+75,label:"Old Tern"};
@@ -804,11 +807,11 @@ function scene(now) {
   if(panel==="shop")harborUI.commission(inventory,tick);
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
-  $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
-    layer?cell===6?ABYSS_NAME:"Open water":fishingPier(x,y)?"Fishing pier":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+island.name;
-  $("island-time").textContent=layer===2?"Underwater":(starterAt(x,y)&&(layer===0||slip)?island.region+" · ":"")+light.period+" · "+light.time;
-  $("boat").hidden=cell!==3;
-  $("boat").disabled=layer===0&&!inventory?.boat;
+  $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+    layer===1?cell===6?ABYSS_NAME:"Open water":fishingPier(x,y)?"Fishing pier":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+island.name;
+  $("island-time").textContent=layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?island.region+" · ":"")+light.period+" · "+light.time;
+  $("boat").hidden=boardingLayer(cell,layer)===null;
+  $("boat").disabled=!inventory?.boat;
   $("boat").textContent=layer===1?"Go ashore · B":inventory?.boat?"Board · B":"Skiff locked";
   $("deep").hidden=!(cell&4);
   $("deep").disabled=layer!==2&&!inventory?.deep;

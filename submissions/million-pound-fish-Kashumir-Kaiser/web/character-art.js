@@ -29,7 +29,7 @@ export function recordLayer(state,layer,now,jump=false){
   if(jump||state.layer===undefined){state.layer=layer;state.transition=null;return;}
   if(state.layer!==layer){
     const from=state.layer;state.layer=layer;
-    state.transition=Math.abs(from-layer)===1?{from,to:layer,at:now}:null;
+    state.transition=(Math.abs(from-layer)===1&&from!==3&&layer!==3||(from===1&&layer===3)||(from===3&&layer===1))?{from,to:layer,at:now}:null;
   }
   if(state.transition&&now-state.transition.at>=transitionDuration(state.transition))state.transition=null;
 }
@@ -47,14 +47,14 @@ export function createFootprints(){
   function clear(){marks.length=0;carried=0;foot=0;}
   function advance(ax,ay,bx,by,layer,now,mask){
     const dx=bx-ax,dy=by-ay,d=Math.hypot(dx,dy);
-    if(layer!==0||d>=100){carried=0;return;}
+    if((layer!==0&&layer!==3)||d>=100){carried=0;return;}
     if(d<.01)return;
     const interval=6.5;
     for(let n=interval-carried;n<=d;n+=interval){
       const u=ax+dx*n/d,v=ay+dy*n/d,cx=Math.floor(u/25),cy=Math.floor(v/25);
       // Only sand/grass on authoritative land; no plank or building prints.
       const tx=cx%50-24,ty=cy%50-24;
-      if(cx<0||cx>=400||cy<0||cy>=400||mask(cx,cy)!==1||tx>=7)continue;
+      if(cx<0||cx>=400||cy<0||cy>=400||mask(cx,cy)!==(layer===3?8:1)||tx>=7)continue;
       const edge=Math.max(Math.abs(tx),Math.abs(ty)),sand=edge>=5;
       const side=foot++%2===0?1:-1;
       marks.push({x:u-dy/d*side*1.7,y:v+dx/d*side*1.7,at:now,sand,wet:edge>=6,dir:Math.abs(dx)>Math.abs(dy)?1:0});

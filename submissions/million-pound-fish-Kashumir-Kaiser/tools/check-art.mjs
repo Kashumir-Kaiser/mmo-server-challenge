@@ -99,9 +99,9 @@ for(let v=0;v<1024;v++)for(let u=0;u<512;u++){
 assert(parityPixels>10000,'Insufficient shoreline coverage');
 console.log('Coast collision parity passed for '+parityPixels+' painted pixels.');
 for(let n=0;n<150;n++){a.world(n*17,(n*183)%10000,(n*317)%10000,n%3);a.town(n*17,(n*183)%10000,(n*317)%10000,n%3);}
-for(let layer=0;layer<3;layer++)for(let role=0;role<4;role++)for(let dir=0;dir<4;dir++)for(let f=0;f<9;f++)a.actor(192,128,layer|(role<<2),false,'Test',1234,0,0,{dir,distance:f*3.25,moving:f!==8});
+for(let layer=0;layer<4;layer++)for(let role=0;role<4;role++)for(let dir=0;dir<4;dir++)for(let f=0;f<9;f++)a.actor(192,128,layer|(role<<2),false,'Test',1234,0,0,{dir,distance:f*3.25,moving:f!==8});
 for(const [ix,iy] of STARTER_SECTORS)for(let time=0;time<11000;time+=257)a.town(time,districtCenter(ix,iy).x,districtCenter(ix,iy).y,0);
-for(let layer=0;layer<3;layer++)for(const weight of [1,350,12000,1000000])for(let age=0;age<5000;age+=79){
+for(let layer=0;layer<4;layer++)for(const weight of [1,350,12000,1000000])for(let age=0;age<5000;age+=79){
   const pose=a.fishingPose(age,weight,age,layer,age-100);
   assert(pose.tension>=0&&pose.tension<=1);
   a.catchFish(age,192,128,weight,pose);a.actor(192,128,layer|4,true,'You',age,0,0,null,pose);
@@ -129,7 +129,7 @@ for(let y=244;y<=398;y++)for(let x=254;x<=394;x++){
 }
 assert(foundPalm&&foundPeak&&foundBeach);
 // Phase-specific boss pose, actor/line, sprite, and extended confirmed landing.
-for(let stage=0;stage<3;stage++)for(let layer=0;layer<3;layer++)for(let t=0;t<5000;t+=71){
+for(let stage=0;stage<3;stage++)for(let layer=0;layer<4;layer++)for(let t=0;t<5000;t+=71){
   const pose=a.fishingPose(t+CAST_MS,1000000,t+CAST_MS,layer,t,stage,t);
   assert.equal(pose.bossStage,stage);assert(pose.tension>=0&&pose.tension<=1);
   assert(pose.dx>pose.hookOffset&&pose.tail>=0&&pose.tail<5);
@@ -197,7 +197,7 @@ for(let time=0;time<62000;time+=50){
 assert(left,'Dockhand must leave the pier and reach the green');
 a.town(0,cx,cy,2);assert.equal(a.npcNear(cx,cy),null);
 a.town(0,cx,cy,0);assert.equal(a.npcNear(cx+1000,cy+1000),null);
-for(let layer=0;layer<3;layer++){
+for(let layer=0;layer<4;layer++){
   const frames=new Set();
   for(let t=0;t<=CAST_MS;t+=17){
     const p=a.castPose(t,t,layer);
@@ -239,10 +239,10 @@ for(let from=0;from<3;from++)for(let to=0;to<3;to++)if(Math.abs(from-to)===1){
   recordLayer(motion,to,100+duration);assert.equal(motion.transition,null);
   recordLayer(motion,from,100+duration+1,true);assert.equal(motion.transition,null);
 }
-for(let dir=0;dir<4;dir++)for(let layer=0;layer<3;layer++)for(let t=0;t<4500;t+=197)a.actor(192,128,layer,true,'You',t,0,0,{dir,distance:0,moving:false},null,null,{hat:dir});
+for(let dir=0;dir<4;dir++)for(let layer=0;layer<4;layer++)for(let t=0;t<4500;t+=197)a.actor(192,128,layer,true,'You',t,0,0,{dir,distance:0,moving:false},null,null,{hat:dir});
 for(let i=0;i<5;i++)for(let j=0;j<5;j++){
   const look=equipmentLook(i,j);assert(look.blank.shaft&&look.line.color);paintGear({width:64,height:34,getContext:()=>fake()},i,j);
-  for(let layer=0;layer<3;layer++){
+  for(let layer=0;layer<4;layer++){
     a.actor(192,128,layer,true,'You',400,0,0,null,a.castPose(400,400,layer),null,{hat:i%4,blank:i,line:j});
     a.actor(192,128,layer|4,true,'You',1500,0,0,null,a.fishingPose(1500,350,1500,layer),null,{hat:i%4,blank:i,line:j});
   }
