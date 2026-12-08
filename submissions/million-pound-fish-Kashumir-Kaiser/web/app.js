@@ -854,6 +854,7 @@ function resumeFerry(){
   keys.clear();moveVector(0,0);
   const nav=createFerryNavigator(mask,{x,y,layer},goal);
   if(!nav){note('No legal passage from here. Sail or walk to a harbor first.');return;}
+  closeTalk();
   ferryRide={destination,order:inventory.ferry_order,nav,position:[x,y,layer],progressAt:tick,stoppedAt:null,layerSentAt:-Infinity};
   renderFerryControls();
   note('Ferry to '+ferryName(destination)+' · about '+Math.ceil(ferryDistance(nav.route,{x,y})/100)+' seconds of sailing and walking. Esc or movement pauses.');
@@ -935,7 +936,7 @@ function interact(){
 talkButton.onclick=interact;
 dialogue.onclick=interact;
 $("sea").addEventListener("click",e=>{
-  if(!me||fight||layer===2||panel)return;
+  if(!me||fight||layer===2||panel||ferryRide)return;
   const b=$("sea").getBoundingClientRect();
   if(!b.width||!b.height)return;
   const npc=art.npcNear(x,y,-1,-1,(e.clientX-b.left)*ctx.canvas.width/b.width,(e.clientY-b.top)*ctx.canvas.height/b.height);

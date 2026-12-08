@@ -25,10 +25,11 @@ export function coversFocus(item,focus){
 // reservation and spatial buckets keep crowds from becoming quadratic.
 export function arrangePlayers(players,self,canPlace=()=>true){
   const grid=new Map(),display=[],overflow=new Map(),cell=36;
+  const range=(self?.flags&16)||players.some(p=>p.flags&16)?2:1;
   const key=(x,y)=>Math.floor(x/cell)+','+Math.floor(y/cell);
   const conflicts=(x,y,layer,flags)=>{
     const u=Math.floor(x/cell),v=Math.floor(y/cell);
-    const range=2;for(let j=-range;j<=range;j++)for(let i=-range;i<=range;i++){
+    for(let j=-range;j<=range;j++)for(let i=-range;i<=range;i++){
       for(const other of grid.get((u+i)+','+(v+j))||[]){
         const boat=layer===1||other.layer===1;
         const ferry=Boolean((flags|other.flags)&16);if(Math.abs(other.x-x)<(ferry?72:boat?30:17)&&Math.abs(other.y-y)<(ferry?32:13))return true;
