@@ -244,3 +244,28 @@ Merged gameplay e548d3d into optimization without conflicting files.
 - Run node tools/check-render-hotpaths.mjs plus all gameplay browser checks.
   No art, animation timing, visible range, actor limits, or server rules
   deliberately reduced.
+
+## Phase 4 continued: compiled fishing board and typed hot messages
+
+- The 96 knotwork boards (12 templates x 8 symmetries) are materialized
+  at compile time as endpoint-color and opposite-endpoint tables. A
+  16-entry neighbor bitmask table checks adjacency with one bit test.
+  Every seed's board and all adjacency pairs are checked against the
+  old transformations, alongside the existing gameplay vector tests.
+- Fight, inventory and bag messages serialize typed borrowed/fixed arrays
+  directly to the framed JSON stream; no intermediate JSON object graph,
+  heap ranks or bag-page vector. The last party recipient takes ownership
+  of the encoded frame. Wire JSON keys/value types and item order tested.
+
+### Browser measurement (753992f)
+
+Fetched committed JS functions and compared against gameplay e548d3d in
+an isolated V8 runtime. The fragmentation, terrain and exact placement
+parity tests passed. Three warmed trials, 100 layouts each, alternating
+order; all 200,000 actors accounted for in each trial. Median time for
+2,000 coincident anglers: 5,747 ms old / 110 ms new (52.2x). Spread
+2,000-angler synthetic grid: 6,104 ms old / 4,640 ms new (1.32x).
+These are isolated layout timings, not browser FPS or server scores.
+The combined merge 84bf8d9 passed 28 unit tests and the 200-player
+referee check (100% visibility, 285,026 checks; 0 movement errors,
+481,050 checks). New revisions require their own conformance results.

@@ -1,6 +1,6 @@
 //! Event-driven fishing. Only active rounds have deadlines; commissions settle on claim.
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Read,
@@ -178,7 +178,7 @@ pub struct Fishery {
     random: Option<std::fs::File>,
 }
 
-fn frame(msg: Value) -> Vec<u8> {
+fn frame(msg: impl serde::Serialize) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
     let at = tide::proto::begin(&mut out, 0xb1);
     serde_json::to_writer(&mut out, &msg).unwrap();
@@ -231,49 +231,98 @@ const FLOW_TEMPLATES: [[u8; 18]; 12] = [
     [4, 9, 11, 15, 14, 13, 12, 8, 4, 5, 9, 10, 6, 7, 3, 2, 1, 0],
     [4, 10, 14, 15, 11, 7, 3, 2, 1, 0, 4, 5, 6, 10, 9, 13, 12, 8],
 ];
-fn flow_pairs(seed: u16) -> [[u16; 2]; 3] {
-    let n = seed as usize;
-    let t = FLOW_TEMPLATES[n % FLOW_TEMPLATES.len()];
-    let symmetry = (n / FLOW_TEMPLATES.len()) % 8;
-    let transform = |cell: u8| -> u16 {
-        let mut x = (cell % 4) as u16;
-        let mut y = (cell / 4) as u16;
-        if symmetry & 4 != 0 { x = 3 - x; }
-        for _ in 0..(symmetry & 3) { (x, y) = (3 - y, x); }
-        y * 4 + x
-    };
-    let a = t[0] as usize;
-    let b = t[1] as usize;
-    [[transform(t[2]), transform(t[a+1])],
-     [transform(t[a+2]), transform(t[b+1])],
-     [transform(t[b+2]), transform(t[17])]]
+// There are exactly 12 templates x 8 symmetries. Precompute the board's
+// endpoint colors and opposite endpoints at compile time (~3 KiB).
+// No runtime transform, scan of endpoint pairs or division for adjacency.
+const FLOW_COUNT: usize = FLOW_TEMPLATES.len() * 8;
+#[derive(Clone, Copy)]
+struct FlowBoard {
+    color: [u8;16],
+    target: [u8;16],
 }
+const fn transform_cell(cell: u8, symmetry: usize) -> u8 {
+    let mut x = cell % 4;
+    let mut y = cell / 4;
+    if symmetry & 4 != 0 { x = 3 - x; }
+    let mut i = 0;
+    while i < (symmetry & 3) {
+        let old_x = x;
+        x = 3 - y;
+        y = old_x;
+        i += 1;
+    }
+    y * 4 + x
+}
+const fn flow_boards() -> [FlowBoard; FLOW_COUNT] {
+    let empty = FlowBoard { color: [3;16], target: [0;16] };
+    let mut boards = [empty; FLOW_COUNT];
+    let mut n = 0;
+    while n < FLOW_COUNT {
+        let t = FLOW_TEMPLATES[n % FLOW_TEMPLATES.len()];
+        let symmetry = n / FLOW_TEMPLATES.len();
+        let a = t[0] as usize;
+        let b = t[1] as usize;
+        let pairs = [[t[2],t[a+1]],[t[a+2],t[b+1]],[t[b+2],t[17]]];
+        let mut c = 0;
+        while c < 3 {
+            let p = transform_cell(pairs[c][0],symmetry) as usize;
+            let q = transform_cell(pairs[c][1],symmetry) as usize;
+            boards[n].color[p] = c as u8;
+            boards[n].color[q] = c as u8;
+            boards[n].target[p] = q as u8;
+            boards[n].target[q] = p as u8;
+            c += 1;
+        }
+        n += 1;
+    }
+    boards
+}
+const FLOW_BOARDS: [FlowBoard; FLOW_COUNT] = flow_boards();
+
+const fn neighbor_masks() -> [u16;16] {
+    let mut masks = [0u16;16];
+    let mut c = 0usize;
+    while c < 16 {
+        if c % 4 != 0 { masks[c] |= 1 << (c - 1); }
+        if c % 4 != 3 { masks[c] |= 1 << (c + 1); }
+        if c >= 4 { masks[c] |= 1 << (c - 4); }
+        if c < 12 { masks[c] |= 1 << (c + 4); }
+        c += 1;
+    }
+    masks
+}
+const NEIGHBORS: [u16;16] = neighbor_masks();
+
 fn flow_valid(seed: u16, log: &[[u16; 2]]) -> bool {
     if log.len() != 16 { return false; }
-    let pairs = flow_pairs(seed);
+    let board = &FLOW_BOARDS[seed as usize % FLOW_COUNT];
     let mut seen = 0u16;
-    let mut active: Option<(usize, u16, u16)> = None;
+    let mut color = 3u8; // no active path
+    let mut target = 0u16;
+    let mut prev = 0usize;
     let mut done = 0u8;
     for &[_, cell] in log {
-        if cell >= 16 || seen & (1u16 << cell) != 0 { return false; }
-        seen |= 1u16 << cell;
-        let endpoint = pairs.iter().position(|p| p.contains(&cell));
-        if let Some((color, target, prev)) = active {
-            if (prev % 4).abs_diff(cell % 4) + (prev / 4).abs_diff(cell / 4) != 1 { return false; }
+        if cell >= 16 { return false; }
+        let bit = 1u16 << cell;
+        if seen & bit != 0 { return false; }
+        seen |= bit;
+        let endpoint = board.color[cell as usize];
+        if color != 3 {
+            if NEIGHBORS[prev] & bit == 0 { return false; }
             if cell == target {
-                active = None; done |= 1 << color;
-            } else {
-                if endpoint.is_some() { return false; }
-                active = Some((color, target, cell));
+                done |= 1 << color;
+                color = 3;
+            } else if endpoint != 3 {
+                return false;
             }
         } else {
-            let Some(color) = endpoint else { return false; };
-            if done & (1 << color) != 0 { return false; }
-            let target = if pairs[color][0] == cell { pairs[color][1] } else { pairs[color][0] };
-            active = Some((color, target, cell));
+            if endpoint == 3 || done & (1 << endpoint) != 0 { return false; }
+            color = endpoint;
+            target = board.target[cell as usize] as u16;
         }
+        prev = cell as usize;
     }
-    active.is_none() && done == 7 && seen == u16::MAX
+    color == 3 && done == 7 && seen == u16::MAX
 }
 // Four independently seeded zones, each with a small timing variation.
 // Same seed produces the same schedule for every participant.
@@ -336,6 +385,44 @@ fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u
     Some((last, quality))
 }
 
+// Serialize hot messages straight from fixed-size/borrowed data. The JSON
+// keys and value types match the existing extension; field order is not a rule.
+#[derive(serde::Serialize)]
+struct InventoryMessage<'a> {
+    #[serde(rename = "type")]
+    tag: &'static str,
+    quest: FirstFish,
+    cash: u64,
+    material: u32,
+    blank: u8,
+    line: u8,
+    count: usize,
+    fish: Option<&'a (u32,u32)>,
+    finish: Option<u32>,
+}
+#[derive(serde::Serialize)]
+struct FightMessage<'a> {
+    #[serde(rename = "type")]
+    tag: &'static str,
+    owner: u32,
+    members: &'a [[u32;3]],
+    round: u64,
+    seed: u16,
+    kind: u8,
+    phase: u8,
+    start: u32,
+    end: u32,
+    remaining: u32,
+    weight: u32,
+}
+#[derive(serde::Serialize)]
+struct BagMessage<'a> {
+    #[serde(rename = "type")]
+    tag: &'static str,
+    page: usize,
+    pages: usize,
+    items: &'a [(u32,u32)],
+}
 impl Fishery {
     fn token(&mut self) -> String {
         let mut buf = [0u8; 16];
@@ -377,17 +464,25 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,frame(json!({"type":"inventory","quest":g.first_fish,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)}))));
+        self.out.push((id, frame(InventoryMessage {
+            tag: "inventory", quest: g.first_fish, cash: g.cash,
+            material: g.material, blank: g.blank, line: g.line,
+            count: g.bag.len(), fish: g.bag.last(), finish: g.craft.map(|v|v.1),
+        })));
     }
     fn broadcast(&mut self, f: &Fight) {
-        let ranks: Vec<_> = f
-            .members
-            .iter()
-            .map(|m| [m.id, m.role as u32, m.score])
-            .collect();
-        let msg = frame(json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight}));
-        for m in &f.members {
-            self.out.push((m.id, msg.clone()))
+        let mut ranks = [[0u32;3];5];
+        for (row,m) in ranks.iter_mut().zip(&f.members) {
+            *row = [m.id,m.role as u32,m.score];
+        }
+        let msg = frame(FightMessage {
+            tag: "fight", owner: f.owner, members: &ranks[..f.members.len()],
+            round: f.round, seed: f.seed, kind: f.kind, phase: f.phase,
+            start: f.start, end: f.end, remaining: f.remaining, weight: f.weight,
+        });
+        if let Some((last,rest)) = f.members.split_last() {
+            for m in rest { self.out.push((m.id,msg.clone())); }
+            self.out.push((last.id,msg));
         }
     }
     fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
@@ -467,8 +562,15 @@ impl Fishery {
                 let bag = &self.accounts[&self.tokens[&id]].bag;
                 let pages = bag.len().div_ceil(8).max(1);
                 let page = page.min(pages - 1);
-                let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
-                self.out.push((id, frame(json!({"type":"bag","page":page,"pages":pages,"items":items}))));
+                let mut items = [(0u32,0u32);8];
+                let mut len = 0;
+                for &item in bag.iter().rev().skip(page * 8).take(8) {
+                    items[len] = item;
+                    len += 1;
+                }
+                self.out.push((id, frame(BagMessage {
+                    tag: "bag", page, pages, items: &items[..len],
+                })));
             }
             Action::Travel => {} // The world handles movement on the simulation thread.
             Action::Cast => {
@@ -837,6 +939,68 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn reference_flow_pairs(seed: u16) -> [[u16; 2]; 3] {
+        let n = seed as usize;
+        let t = FLOW_TEMPLATES[n % FLOW_TEMPLATES.len()];
+        let symmetry = (n / FLOW_TEMPLATES.len()) % 8;
+        let transform = |cell: u8| -> u16 {
+            let mut x = (cell % 4) as u16;
+            let mut y = (cell / 4) as u16;
+            if symmetry & 4 != 0 { x = 3 - x; }
+            for _ in 0..(symmetry & 3) { (x, y) = (3 - y, x); }
+            y * 4 + x
+        };
+        let a = t[0] as usize;
+        let b = t[1] as usize;
+        [[transform(t[2]), transform(t[a+1])],
+         [transform(t[a+2]), transform(t[b+1])],
+         [transform(t[b+2]), transform(t[17])]]
+    }
+
+    #[test]
+    fn compile_time_flow_tables_match_all_seeds() {
+        for seed in 0..=u16::MAX {
+            let reference = reference_flow_pairs(seed);
+            let board = &FLOW_BOARDS[seed as usize % FLOW_COUNT];
+            for cell in 0..16u16 {
+                let color = reference.iter().position(|p| p.contains(&cell));
+                assert_eq!(board.color[cell as usize],color.map_or(3,|c| c as u8));
+                if let Some(c) = color {
+                    let other = if reference[c][0] == cell { reference[c][1] } else { reference[c][0] };
+                    assert_eq!(board.target[cell as usize] as u16,other);
+                }
+                for to in 0..16u16 {
+                    let near = (cell % 4).abs_diff(to % 4) + (cell / 4).abs_diff(to / 4) == 1;
+                    assert_eq!(NEIGHBORS[cell as usize] & (1 << to) != 0,near);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_hot_messages_preserve_json_schema_and_ordered_items() {
+        fn decode(bytes: &[u8]) -> serde_json::Value {
+            assert_eq!(u16::from_le_bytes([bytes[0],bytes[1]]) as usize,bytes.len()-2);
+            assert_eq!(bytes[2],0xb1);
+            serde_json::from_slice(&bytes[3..]).unwrap()
+        }
+        let mut g = Fishery::default();
+        let mut rng = SplitMix64(81);
+        g.act(1,dock(),None,Action::Cast,0,false,&mut rng);
+        let f = &g.fights[&1];
+        let fight = decode(&g.out.last().unwrap().1);
+        assert_eq!(fight,json!({"type":"fight","owner":1,"members":[[1,1,10]],
+            "round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,
+            "start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight}));
+        let inventory = g.out.iter().map(|(_,b)|decode(b)).find(|v|v["type"]=="inventory").unwrap();
+        assert_eq!(inventory,json!({"type":"inventory","quest":"available","cash":0,
+            "material":0,"blank":0,"line":0,"count":0,"fish":null,"finish":null}));
+        g.accounts.get_mut(&g.tokens[&1]).unwrap().bag = (0..10).map(|i|(i,i+100)).collect();
+        g.act(1,dock(),None,Action::Bag { page: 1 },1,false,&mut rng);
+        assert_eq!(decode(&g.out.last().unwrap().1),json!({"type":"bag","page":1,"pages":2,
+            "items":[[1,101],[0,100]]}));
+    }
+
     #[test]
     fn cast_index_matches_scan_at_edges_and_after_removals() {
         let mut rng = SplitMix64(84);
