@@ -1968,6 +1968,90 @@ mod tests {
         for id in 1..=2{let g=&game.accounts[&game.tokens[&id]];assert_eq!(g.bosses.cleared(),0);assert_eq!(g.tackle.refinement_snapshot().1,[0;4]);assert!(g.bag.is_empty());assert_eq!(game.role(id),0);}
     }
     #[test]
+    fn heartgrip_refunds_focus_only_for_verified_counter(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(146);
+        let i=&crate::harbor::islands()[2];
+        let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=6;g.blank=4;g.line=4;
+            g.cash=10000;g.material=200;g.regional_parts=[100;4];g.blueprints=4;g.bosses.clear(crate::bosses::definition(3).unwrap());
+            for _ in 0..3{assert!(g.tackle.award_core(3));}assert!(g.tackle.award_abyssal());
+            g.master_quests.test_complete(1);g.skill_loadout.equip(0,1,1).unwrap();
+        }
+        game.act(1,shop,None,Action::ForgeComponent{component:12,revision:4},1,false,&mut rng);
+        for rev in 5..=7{game.act(1,shop,None,Action::RefineComponent{component:12,revision:rev},rev,false,&mut rng);}
+        game.act(1,shop,None,Action::ForgeComponent{component:16,revision:8},8,false,&mut rng);
+        game.act(1,shop,None,Action::EquipComponent{slot:3,component:16,revision:9},9,false,&mut rng);
+        let deep=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,deep,None,Action::Cast,10,false,&mut rng);
+        {let f=game.fights.get_mut(&1).unwrap();assert_eq!(f.members[0].skills.focus,72);assert_eq!(f.members[0].combat.endurance_max,118);
+            f.attack=crate::combat::Attack::Dive;let m=&mut f.members[0];m.skills.focus=40;m.combat.select(crate::combat::Tactic::Release);m.answer=Some((10,150));}
+        game.resolve(1,30,&mut rng);
+        {let f=game.fights.get_mut(&1).unwrap();assert_eq!(f.members[0].skills.focus,63);assert!(f.members[0].combat.opening);
+            f.attack=crate::combat::Attack::Dive;let m=&mut f.members[0];m.combat.select(crate::combat::Tactic::Release);m.answer=Some((u16::MAX,0));}
+        game.resolve(1,50,&mut rng);assert_eq!(game.fights[&1].members[0].skills.focus,63);
+    }
+    #[test]
+    fn leviathan_relics_require_qualified_surviving_contribution_and_repeat_clears(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(144);
+        let deep=Place{x:1050.,y:1050.,layer:2,still:true};
+        for id in 1..=4{
+            game.act(id,deep,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
+            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+        }
+        let key=game.tokens[&1].clone();
+        for (round,tick) in [1u32,100].into_iter().enumerate(){
+            game.act(1,deep,None,Action::Cast,tick,false,&mut rng);
+            assert_eq!(game.fights[&1].species,crate::species::LEVIATHAN);
+            for id in [2,3]{game.act(1,deep,Some(deep),Action::Invite{target:id},tick+1,false,&mut rng);game.act(id,deep,None,Action::Join{target:1},tick+2,false,&mut rng);}
+            game.act(4,deep,None,Action::Join{target:1},tick+3,false,&mut rng);
+            {let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;f.attack=crate::combat::Attack::Steady;
+                for m in &mut f.members{m.score=if m.id==1{1000}else if m.id==3{0}else{100};
+                    m.answer=Some(if m.id==3{(u16::MAX,0)}else{(10+m.id as u16,150)});}
+            }
+            game.resolve(1,tick+20,&mut rng);
+            for id in 1..=4{
+                let g=&game.accounts[&game.tokens[&id]];let qualified=id<=2;
+                assert_eq!(g.tackle.relic_snapshot(),if qualified{(15,round as u8+1,round as u32+1)}else{(0,0,0)});
+                let payout=&game.out.iter().rev().find(|(who,v)|*who==id&&v["type"]=="payout").unwrap().1;
+                assert_eq!(payout["abyssal_essence"],qualified);
+                assert_eq!(payout["new_schematics"],qualified&&round==0);
+            }
+        }
+        game.disconnect(1);game.act(5,deep,None,Action::Resume{token:Some(key.clone())},130,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==5&&v["type"]=="relics"&&v["record"]==json!([15,2,2])));
+    }
+    #[test]
+    fn mythical_component_crafting_and_equipping_are_market_bound_and_atomic(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(145);
+        let i=&crate::harbor::islands()[0];
+        let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=6;g.blank=4;g.line=4;
+            g.cash=10000;g.material=200;g.regional_parts=[100;4];g.blueprints=1;g.bosses.clear(crate::bosses::definition(1).unwrap());
+            for _ in 0..3{assert!(g.tackle.award_core(1));}
+            for _ in 0..2{assert!(g.tackle.award_abyssal());}
+        }
+        game.act(1,shop,None,Action::ForgeComponent{component:13,revision:5},1,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,10000);
+        game.act(1,shop,None,Action::ForgeComponent{component:3,revision:5},2,false,&mut rng);
+        for rev in 6..=8{game.act(1,shop,None,Action::RefineComponent{component:3,revision:rev},rev,false,&mut rng);}
+        game.act(1,dock(),None,Action::ForgeComponent{component:13,revision:9},9,false,&mut rng);
+        assert_eq!(game.accounts[&key].tackle.relic_snapshot(),(15,2,9));
+        game.act(1,shop,None,Action::ForgeComponent{component:13,revision:9},10,false,&mut rng);
+        game.act(1,shop,None,Action::ForgeComponent{component:13,revision:9},11,false,&mut rng);
+        game.act(1,shop,None,Action::EquipComponent{slot:0,component:13,revision:10},12,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.regional_parts[0]),(3860,36,26));
+        assert_eq!(g.tackle.snapshot(6),(4100,[13,0,0,0],11,6));assert_eq!(g.tackle.refinement_snapshot(),(48,[0;4]));
+        assert_eq!(g.tackle.relic_snapshot(),(15,1,11));
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},13,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="relics"&&v["record"]==json!([15,1,11])));
+        assert_eq!(game.accounts[&key].tackle.success(120,true,100,5),(100,7));
+    }
+    #[test]
     fn ordinary_and_leviathan_final_round_require_surviving_lines() {
         for species in [1, crate::species::LEVIATHAN] {
             for owner_snaps in [true, false] {
@@ -1997,6 +2081,8 @@ mod tests {
                 assert_eq!(owner.bag.len(), if owner_snaps { 0 } else { 1 });
                 assert!(rival.bag.is_empty());
                 assert_eq!(rival.cash, 0);
+                assert_eq!(rival.tackle.relic_snapshot(),(0,0,0));
+                assert_eq!(owner.tackle.relic_snapshot().1,u8::from(species==crate::species::LEVIATHAN&&!owner_snaps));
                 assert!(!game.out.iter().any(|(id, m)| *id == 2 && m["type"] == "payout"));
             }
         }

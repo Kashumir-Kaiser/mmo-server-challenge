@@ -81,6 +81,7 @@ assert(ui.receiveRelics([15,2,20]));myth=$('tackle-list').children[0].children[5
 assert.deepEqual(actions.at(-1),{op:'forge_component',component:13,revision:20});
 m={...m,kit:[8191,[3,0,0,0],21,6],refine:[0xffffff,[1,3,3,3]]};ui.render(m,1);assert(ui.receiveRelics([15,1,21]));
 assert(!ui.receiveRelics([15,2,20]));assert($('guardian-cores').textContent.includes('Leviathan essence ×1'));
+const newView=$('tackle-list').children;assert(ui.receiveRelics([15,1,21]));assert.equal($('tackle-list').children,newView);
 myth=$('tackle-list').children[0].children[5];assert.equal(myth.children[3].textContent,'Equip');myth.children[3].onclick();
 assert.deepEqual(actions.at(-1),{op:'equip_component',slot:0,component:13,revision:21});
 m={...m,kit:[8191,[13,0,0,0],22,6]};ui.render(m,1);ui.receiveRelics([15,1,22]);assert($('tackle-summary').textContent.includes('Abyssal Tidewheel'));assert.equal($('tackle-list').children[0].children[5].children.length,4);

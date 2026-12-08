@@ -78,9 +78,9 @@ export function createTackleUI($,send,clock=()=>performance.now()){
       return section;
     }));
   }
-  function notice(text){if(!text.startsWith('Tackle:'))return;pending=null;stamp='';$('tackle-feedback').textContent=text.slice(7).trim();if(lastInventory)render(lastInventory,lastRegion);}
+  function notice(text){if(!text.startsWith('Tackle:'))return;pending=null;stamp='';$('tackle-feedback').textContent=text.slice(7).trim();if(lastInventory&&lastInventory===latestInventory)render(lastInventory,lastRegion);}
   function tick(m,region,now=clock()){if(m!==lastInventory||region!==lastRegion||(pending&&now-pending.at>8000))render(m,region,now);}
-  function receiveRelics(record){if(!validRelics(record)||relics&&record[2]<relics[2])return false;relics=record;summaryStamp=null;summary(latestInventory);if(lastInventory===latestInventory&&lastInventory)render(lastInventory,lastRegion);return true;}
+  function receiveRelics(record){if(!validRelics(record)||relics&&record[2]<relics[2])return false;if(relics&&record.every((v,i)=>v===relics[i]))return true;relics=record;summaryStamp=null;summary(latestInventory);if(lastInventory===latestInventory&&lastInventory)render(lastInventory,lastRegion);return true;}
   function reset(){pending=null;stamp='';lastInventory=null;lastRegion=0;summaryStamp=null;relics=null;$('tackle-feedback').textContent='';summary(null);}
   return {render,summary,notice,reset,tick,receiveRelics};
 }
