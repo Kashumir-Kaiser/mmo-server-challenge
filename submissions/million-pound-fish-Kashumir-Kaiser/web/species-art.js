@@ -76,6 +76,11 @@ export function createSpeciesArt(){
         else{p([[11,9],[13,3],[16,7]],accent);p([[25,7],[29,1],[31,8]],accent);r(27,11,4,1,accent);r(25,13,3,1,accent);}
         r(eye[0]-2,eye[1]+3,3,1,accent);
       }
+      // Cultivation-era giants have luminous crests, scutes or horns.
+      if(s.id===50){r(29,11,8,1,accent);r(31,13,6,1,accent);r(33,15,4,1,accent);p([[12,7],[16,1],[20,7]],accent);}
+      if(s.id===51){p([[8,8],[2,0],[0,3],[5,9]],accent);r(17,6,3,5,ink);r(18,7,1,3,belly);r(25,9,4,3,accent);}
+      if(s.id===52){for(const [u,v] of [[12,7],[17,5],[22,5],[27,7]]){r(u,v,3,3,ink);r(u+1,v,2,1,accent);}p([[25,6],[28,0],[31,6]],accent);}
+      if(s.id===53){p([[25,7],[29,0],[32,7]],accent);p([[16,7],[19,0],[22,7]],accent);r(30,12,5,1,ink);r(31,13,1,1,belly);r(33,13,1,1,belly);}
       // Each regional boss has an individual silhouette detail.
       if(s.boss===1){p([[25,6],[26,0],[29,0],[30,6]],accent);p([[32,6],[35,2],[35,8]],accent);r(14,10,10,1,belly);}
       if(s.boss===2){r(16,6,4,3,ink);r(24,10,5,3,ink);r(18,7,1,1,belly);r(26,11,1,1,belly);p([[7,8],[3,1],[1,0],[3,8]],accent);}

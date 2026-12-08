@@ -5,6 +5,7 @@ import {createSpeciesArt} from './species-art.js';
 import { createDeepArt } from './deep-art.js';
 import { createBossArt, bossPose, regionalBossPose, drawRegionalWake, landingDuration } from './boss-art.js';
 import {bossBySpecies,bossNear} from './boss-catalog.js';
+import {roamerBySpecies} from './roamer-ui.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { createVillageFillArt, cottageLook } from './village-fill.js';
@@ -952,7 +953,7 @@ export function createWorldArt(ctx, mask, village) {
     const load=clamp(Math.log10(Math.max(1,weight))/6,0,1);
     if(age<CAST_MS)return castPose(now,age,layer);
     if(weight===1000000)return bossPose(now,age,layer,pulseAt,bossStage,stageAge);
-    if(bossBySpecies(species))return regionalBossPose(now,age,layer,pulseAt,bossStage,stageAge,species);
+    if(bossBySpecies(species)||roamerBySpecies(species))return regionalBossPose(now,age,layer,pulseAt,bossStage,stageAge,species);
     const phase=Math.max(0,age-CAST_MS),cast=false;
     const rhythm=wave(phase/(1850+load*1150));
     const surge=wave(phase/(640+load*430));
@@ -1083,7 +1084,7 @@ export function createWorldArt(ctx, mask, village) {
     if(weight===1000000){bossArt.drawEncounter(ctx,x,y,pose);return;}
     const s=fish[fishFamily(weight)][pose.tail],scale=pose.scale;
     const px=x+pose.dx,py=y+pose.dy;
-    if(bossBySpecies(species))drawRegionalWake(ctx,px,py,pose,species);
+    if(bossBySpecies(species)||roamerBySpecies(species))drawRegionalWake(ctx,px,py,pose,species);
     if(!speciesArt.centered(ctx,species,pose.tail,px,py,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     // Fin and tail spray strengthens with the visual pull. No particle objects.
     if(pose.tension>.4){
@@ -1099,7 +1100,7 @@ export function createWorldArt(ctx, mask, village) {
   function landed(now,x,y,weight,age,species){
     if(age<0||age>landingDuration(weight,species))return;
     if(weight===1000000){bossArt.landed(ctx,x,y,age);return;}
-    const t=age/landingDuration(weight,species),scale=bossBySpecies(species)?2:1,s=fish[fishFamily(weight)][Math.floor(age/95)%5];
+    const t=age/landingDuration(weight,species),scale=roamerBySpecies(species)?3:bossBySpecies(species)?2:1,s=fish[fishFamily(weight)][Math.floor(age/95)%5];
     const px=x+55*(1-t),py=y+18*(1-t)-Math.sin(Math.PI*t)*28;
     if(!speciesArt.centered(ctx,species,Math.floor(age/95)%5,px,py,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}

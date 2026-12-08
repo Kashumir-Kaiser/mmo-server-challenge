@@ -87,6 +87,7 @@ export function createProgressionUI($,send){
   for(let school=1;school<=4;school++)$('mastery-equip-'+school).onclick=()=>stance(school);
   $('mastery-clear').onclick=()=>stance(0);
   return {
+    record(){return record;},
     receive(p){record=p;pending=false;render();},
     reset(){record=null;pending=false;$('rank-feedback').textContent='';render();},
     notice(text){if(!text.startsWith('Rank:'))return;pending=false;$('rank-feedback').textContent=text.slice(5).trim();render();}

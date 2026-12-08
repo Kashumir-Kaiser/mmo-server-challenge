@@ -2,6 +2,7 @@
 import { sequence, needle, quality, checkLimit, MEMORY_HIDE_TICK, MEMORY_INPUT_TICK } from "./check.js";
 import {fishName,speciesById} from "./fish-visuals.js";
 import {bossBySpecies,bossPhase} from './boss-catalog.js';
+import {roamerBySpecies} from './roamer-ui.js';
 import {SKILLS} from './skill-catalog.js';
 export function perfectedNames(mask){return mask?SKILLS.filter(s=>(mask>>>(s.id-1))&1).map(s=>s.evolution.name):[];}
 // A STATE packet may advance the tick before the next animation frame.
@@ -44,7 +45,7 @@ export function crewRows(members,me,nameFor){
 export function resultPresentation(m,me,nameFor){
   if(m.type==="ended")return {tone:m.text.includes("snapped")?"loss":"neutral",title:m.text.includes("snapped")?"Line snapped":"Line ended",detail:m.text,weight:null,score:null};
   const win=m.winner===me;
-  return {tone:win?"win":"share",title:win?(m.weight===1000000?"LEGEND LANDED":"Catch secured"):"Catch landed",detail:win?"Added to your creel":nameFor(m.winner)+" landed it · "+m.cash.toLocaleString()+" coins for you",weight:m.weight,score:m.score};
+  return {tone:win?"win":"share",title:win?(m.weight===1000000?"LEGEND LANDED":roamerBySpecies(m.species)?"GIANT LANDED":"Catch secured"):"Catch landed",detail:win?"Added to your creel":nameFor(m.winner)+" landed it · "+m.cash.toLocaleString()+" coins for you",weight:m.weight,score:m.score};
 }
 export function createFishingUI($,drawPortrait){
   const hud=$("fight-hud"),check=$("check"),result=$("catch-result");
@@ -73,16 +74,16 @@ export function createFishingUI($,drawPortrait){
       $("cue").textContent="Get ready…";
       $("check-progress").hidden=true;
     }
-    const regional=bossBySpecies(m.species),boss=m.weight===1000000||!!regional;
+    const regional=bossBySpecies(m.species),roamer=roamerBySpecies(m.species),boss=m.weight===1000000||!!regional||!!roamer;
     hud.classList.toggle("legend",boss);
-    const rule=$("fight-boss-rule");rule.hidden=!regional;rule.textContent=bossPhase(m)?.description??'';
+    const rule=$("fight-boss-rule");rule.hidden=!regional&&!roamer;rule.textContent=roamer?.phases[m.phase]?.description??bossPhase(m)?.description??'';
     const species=speciesById(m.species);
     $("fight-title").textContent=species?.name??(boss?"Million-Pound Fish":"Fish on the line");
     hud.dataset.rarity=species?.rarity??"";
     $("fight-weight").textContent=m.weight.toLocaleString()+" lb";
     $("fight-pulls").textContent=m.combat?m.remaining+" stamina":m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
     $("fight-phases").hidden=!boss;
-    phases.forEach((p,i)=>{p.textContent=regional?.phases[i].name??['Sounding','Crosscurrent','Final ascent'][i];p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
+    phases.forEach((p,i)=>{p.textContent=roamer?.phases[i].name??regional?.phases[i].name??['Sounding','Crosscurrent','Final ascent'][i];p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
     const rows=crewRows(m.members,me,nameFor).map(r=>{
       const row=document.createElement("li");
       row.className="crew-card";row.dataset.role=r.role.toLowerCase();

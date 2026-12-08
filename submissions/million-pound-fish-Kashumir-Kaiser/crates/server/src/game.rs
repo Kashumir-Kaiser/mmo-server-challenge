@@ -261,7 +261,7 @@ impl World {
                 }
                 if matches!(
                     action,
-                    crate::fish::Action::Cast | crate::fish::Action::CastBoss { .. } | crate::fish::Action::Join { .. }
+                    crate::fish::Action::Cast | crate::fish::Action::CastBoss { .. } | crate::fish::Action::CastRoamer { .. } | crate::fish::Action::Join { .. }
                 ) {
                     p.armed = true
                 }

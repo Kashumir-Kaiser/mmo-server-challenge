@@ -40,6 +40,7 @@ pub enum Action {
     Resume { token: Option<String> },
     Cast,
     CastBoss { boss:u8 },
+    CastRoamer { species:u8, window:u32 },
     Invite { target: u32 },
     Join { target: u32 },
     Leave,
@@ -156,6 +157,7 @@ struct Fight {
     value: u32,
     species:u8,
     region:Option<u8>,
+    roamer_window:Option<u32>,
     remaining: u32,
     phase_max:u32,
     combat:Option<crate::combat::Profile>,
@@ -175,6 +177,8 @@ pub struct Fishery {
     pub changed: Vec<u32>,
     pub out: Vec<(u32, Value)>,
     next_round: u64,
+    // Last successfully landed sighting per species; retained across account reconnects.
+    roamer_claimed:[Option<u32>;4],
     deadlines: BTreeMap<(u32, u64), u32>,
     accounts: HashMap<String, Gear>,
     tokens: HashMap<u32, String>,
@@ -206,6 +210,7 @@ fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 4] {
 }
 fn harvest_materials(weight: u32, species: u8) -> u32 {
     if species == crate::species::LEVIATHAN { 40 }
+    else if let Some(h)=crate::roamers::by_species(species) { h.materials }
     else if crate::bosses::by_species(species).is_some() { 25 }
     else { (1 + weight / 200).min(20) }
 }
@@ -251,6 +256,9 @@ impl Gear {
         g.bag=(1..=crate::species::COUNT as u8).filter_map(crate::species::dev_sample).collect();
         g.dev_supplies();
         g
+    }
+    fn can_hunt(&self,h:&crate::roamers::Hunt)->Result<(),&'static str>{
+        crate::roamers::can_hunt(h,self.first_fish==FirstFish::Complete,self.progression.rank,self.blank,self.line,self.bosses.cleared(),self.progression.school_tier(h.region))
     }
     fn quest_gear(&self)->crate::quest::GearView{
         crate::quest::GearView{license:self.first_fish==FirstFish::Complete,blank:self.blank,line:self.line,species_seen:crate::species::quest_discoveries(self.species_seen,self.ecology_seen),fittings:self.fittings.owned(),boss_cleared:self.bosses.cleared()}
@@ -734,8 +742,10 @@ impl Fishery {
                 self.inventory(id);
                 self.notice(id,if cancel{"Ferry: Ticket discarded."}else{"Ferry: Arrived at your destination."});
             }
-            cast @ (Action::Cast | Action::CastBoss{..}) => {
-                let requested=match cast{Action::CastBoss{boss}=>Some(boss),_=>None};
+            cast @ (Action::Cast | Action::CastBoss{..} | Action::CastRoamer{..}) => {
+                let requested=match &cast{Action::CastBoss{boss}=>Some(*boss),_=>None};
+                let hunt=match &cast{Action::CastRoamer{species,window}=>Some((*species,*window)),_=>None};
+                let mut roamer_window=None;
                 if self.roles.contains_key(&id)
                     || !place.still
                     || (!place.dock() && (place.layer == 0 || place.layer == 3))
@@ -753,7 +763,17 @@ impl Fishery {
                     let Some(zone)=crate::species::depth_zone(place.x,place.y)else{return self.notice(id,"Dive: Fish inside the Leviathan Trench.");};Some(zone)
                 }else{None};
                 let mut bait_spent=0;
-                let fish=if let Some(id_boss)=requested{
+                let fish=if let Some((species,window))=hunt{
+                    let Some(h)=crate::roamers::by_species(species)else{return self.notice(id,"Giant hunt: Unknown fish.");};
+                    let Some(s)=crate::roamers::sighting(h,tick)else{return self.notice(id,"Giant hunt: The fish has moved on.");};
+                    if s.window!=window||!crate::roamers::near(s,place.x,place.y,place.layer)||region!=Some(h.region){return self.notice(id,"Giant hunt: Follow the current sighting and stop nearby.");}
+                    if self.roamer_claimed[(species-50) as usize].is_some_and(|w|w>=window){return self.notice(id,"Giant hunt: This sighting has already been landed. Track the next migration.");}
+                    if self.fights.values().any(|f|f.species==species){return self.notice(id,"Giant hunt: Another crew has hooked this fish. Join their line or wait.");}
+                    let g=&self.accounts[&self.tokens[&id]];
+                    if let Err(reason)=g.can_hunt(h){return self.notice(id,&format!("Giant hunt: {reason}"));}
+                    roamer_window=Some(window);
+                    crate::species::Catch{species,weight:h.weight,value:h.value,pulls:h.phases[0].pulls}
+                }else if let Some(id_boss)=requested{
                     let Some(b)=crate::bosses::definition(id_boss)else{return self.notice(id,"Boss challenge: Unknown challenge.");};
                     if !crate::bosses::near(b,place.x,place.y,place.layer)||region!=Some(b.id){
                         return self.notice(id,"Boss challenge: Sail to the marked challenge waters and stop.");
@@ -802,6 +822,7 @@ impl Fishery {
                     value:fish.value,
                     species:fish.species,
                     region,
+                    roamer_window,
                     remaining:fish.pulls,
                     phase_max:fish.pulls,
                     combat:crate::combat::Profile::for_species(fish.species),
@@ -857,6 +878,9 @@ impl Fishery {
                         return self.notice(id,&format!("Boss challenge: {reason}"));
                     }
                     g.bosses.begin(b,tick);
+                }
+                if let Some(h)=crate::roamers::by_species(f.species){
+                    if let Err(reason)=self.accounts[&self.tokens[&id]].can_hunt(h){self.fights.insert(target,f);return self.notice(id,&format!("Giant hunt: {reason}"));}
                 }
                 let role = if f.invites.remove(&id) { 2 } else { 3 };
                 f.remaining += 1;
@@ -1121,7 +1145,8 @@ impl Fishery {
         let mut ranks: Vec<_> = (0..f.members.len()).collect();
         ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
         let regional_boss=crate::bosses::by_species(f.species);
-        let phase=regional_boss.map(|b|&b.phases[f.phase as usize]);
+        let roamer=crate::roamers::by_species(f.species);
+        let phase=regional_boss.map(|b|&b.phases[f.phase as usize]).or_else(||roamer.map(|h|&h.phases[f.phase as usize]));
         let productive=|m:&Member|m.answer.is_some_and(|a|a.1>0)&&(f.combat.is_none()||m.combat.productive());
         let paired_hit=f.members.iter().any(|m|m.id==owner&&productive(m))&&f.members.iter().any(|m|m.role==2&&productive(m));
         let (crew_pct,owner_guard)=f.members.iter().fold((0u32,false),|(bonus,guard),m|{
@@ -1201,7 +1226,7 @@ impl Fishery {
         }
         if let Some(p)=phase{if paired_hit{f.remaining=f.remaining.saturating_sub(p.crew_bonus);}}
         // All encounters settle line damage before advancing or paying out.
-        let boss = regional_boss.is_some() || f.species == crate::species::LEVIATHAN;
+        let boss = regional_boss.is_some() || roamer.is_some() || f.species == crate::species::LEVIATHAN;
         if f.members[0].breaks >= self.accounts[&self.tokens[&owner]].line_limit() {
             self.finish(f, if boss { "The boss snapped the owner's line." } else { "The owner's line snapped." });
             return;
@@ -1219,9 +1244,10 @@ impl Fishery {
             let countered=f.members.iter().any(|m|m.combat.reaction==crate::combat::Reaction::Countered);
             f.remaining=crate::combat::recover_stamina(f.attack,f.remaining,f.phase_max,countered);
         }
-        if f.remaining==0&&regional_boss.is_some()&&f.phase<2{
+        if f.remaining==0&&(regional_boss.is_some()||roamer.is_some())&&f.phase<2{
             f.phase+=1;
-            f.remaining=regional_boss.unwrap().phases[f.phase as usize].pulls+(f.members.len()-1) as u32;
+            let pulls=if let Some(h)=roamer{h.phases[f.phase as usize].pulls}else{regional_boss.unwrap().phases[f.phase as usize].pulls};
+            f.remaining=pulls+(f.members.len()-1) as u32;
             f.phase_max=f.remaining;
             f.combat_turn=0;
             self.round(f,tick,rng);return;
@@ -1235,6 +1261,7 @@ impl Fishery {
             return;
         }
         if f.remaining == 0 {
+            if let Some(window)=f.roamer_window{self.roamer_claimed[(f.species-50) as usize]=Some(window);}
             let winner = f
                 .members
                 .iter()
@@ -2044,6 +2071,40 @@ mod tests {
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
+    fn roaming_hunt_is_window_bound_shared_and_gated(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(237);
+        let h=crate::roamers::by_species(50).unwrap();let s=crate::roamers::sighting(h,0).unwrap();
+        let at=Place{x:s.x,y:s.y,layer:1,still:true};
+        let cast=||Action::CastRoamer{species:50,window:s.window};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        game.act(1,at,None,cast(),1,false,&mut rng);assert!(!game.fights.contains_key(&1));
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;g.progression.rank=7;g.progression.school_xp=[150;4];g.bosses.clear(crate::bosses::definition(1).unwrap());}
+        game.act(1,at,None,Action::CastRoamer{species:50,window:1},2,false,&mut rng);assert!(!game.fights.contains_key(&1));
+        game.act(1,Place{x:at.x+100.,..at},None,cast(),3,false,&mut rng);assert!(!game.fights.contains_key(&1));
+        game.act(1,at,None,Action::Cast,4,false,&mut rng);assert!(game.fights[&1].species<50);game.leave(1);
+        game.act(1,at,None,cast(),5,false,&mut rng);assert_eq!(game.fights[&1].species,50);
+        game.leave(1);assert_eq!(game.roamer_claimed,[None;4]); // failure can retry
+        game.act(1,at,None,cast(),6,false,&mut rng);
+        game.act(2,at,None,Action::Resume{token:None},7,false,&mut rng);
+        game.act(2,at,None,Action::Join{target:1},8,false,&mut rng);assert_eq!(game.fights[&1].members.len(),1);
+        let key2=game.tokens[&2].clone();
+        {let g=game.accounts.get_mut(&key2).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;g.progression.rank=7;g.progression.school_xp=[150;4];g.bosses.clear(crate::bosses::definition(1).unwrap());}
+        game.act(2,at,None,Action::CastRoamer{species:50,window:s.window},9,false,&mut rng);assert!(!game.fights.contains_key(&2));
+        for phase in 0..3{
+            let f=game.fights.get_mut(&1).unwrap();assert_eq!(f.phase,phase);f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));
+            game.resolve(1,20+u32::from(phase)*20,&mut rng);
+            if phase<2{assert_eq!(game.fights[&1].remaining,h.phases[phase as usize+1].pulls);}
+        }
+        assert_eq!(game.roamer_claimed[0],Some(s.window));
+        let g=&game.accounts[&key];assert_eq!(g.bag.last(),Some(&(h.weight,h.value,50)));
+        assert_eq!(g.ecology_seen,1<<28);assert_eq!(g.bosses.cleared(),1);assert_eq!(g.tackle.relic_snapshot().0,0);
+        game.act(2,at,None,cast(),100,false,&mut rng);assert!(!game.fights.contains_key(&2));
+        game.disconnect(1);game.act(3,at,None,Action::Resume{token:Some(key)},101,false,&mut rng);
+        game.act(3,at,None,cast(),102,false,&mut rng);assert!(!game.fights.contains_key(&3));
+        game.act(3,at,None,Action::CastRoamer{species:50,window:1},4801,false,&mut rng);assert_eq!(game.fights[&3].species,50);
     }
     #[test]
     fn regional_challenge_requires_permit_and_never_spawns_as_an_ordinary_cast(){

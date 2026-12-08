@@ -27,9 +27,9 @@ assert(!ui.receive({round:8,source:'supply',combat:snapshot}));
 ui.begin({round:10,combat:{...snapshot,recovery:[0,0]}});
 assert(ui.receive({round:10,source:'supply',combat:{...snapshot,recovery:[1,1],line:{...snapshot.line,tension:0}}}));
 ui.begin({round:10,combat:{...snapshot,recovery:[0,0]}});assert.equal($('combat-tension').value,0);
-assert.equal(COMBAT_PROFILES.length,29);
-assert.equal(new Set(COMBAT_PROFILES.map(p=>p.species)).size,29);
-for(const p of COMBAT_PROFILES){assert.equal(p.phases.length,p.species>=17&&p.species<=21?3:1);for(const pattern of p.phases){assert(pattern.length>0);for(const attack of pattern){assert(attack!=='steady'&&Object.hasOwn(ATTACKS,attack));}}}
+assert.equal(COMBAT_PROFILES.length,33);
+assert.equal(new Set(COMBAT_PROFILES.map(p=>p.species)).size,33);
+for(const p of COMBAT_PROFILES){assert.equal(p.phases.length,(p.species>=17&&p.species<=21||p.species>=50)?3:1);for(const pattern of p.phases){assert(pattern.length>0);for(const attack of pattern){assert(attack!=='steady'&&Object.hasOwn(ATTACKS,attack));}}}
 assert(!validCombat({...snapshot,attack:'unknown'}));
 assert(!validCombat({...snapshot,line:{...snapshot.line,opening:'yes'}}));
 for(const attack of ['surge','dive','armor','lightning','siphon','rend','mend']){
@@ -43,4 +43,4 @@ assert(!$('combat-opening').hidden);assert.equal($('combat-reaction').textConten
 ui.begin({round:201,combat:{...snapshot,line:{...snapshot.line,reaction:'exposed'}}});
 assert($('combat-opening').hidden);assert.equal($('combat-reaction').textContent,'Opening exploited: +1 damage.');
 ui.reset();assert($('combat-hud').hidden);
-console.log('Advanced combat resource snapshots, 29 species profiles, attack telegraphs, openings, tactic locks and stale confirmations passed.');
+console.log('Advanced combat resource snapshots, 33 species profiles, attack telegraphs, openings, tactic locks and stale confirmations passed.');

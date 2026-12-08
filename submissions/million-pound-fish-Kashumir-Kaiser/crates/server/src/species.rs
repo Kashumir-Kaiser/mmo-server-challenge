@@ -6,7 +6,7 @@ use tide::rng::SplitMix64;
 pub const BASE_COUNT:usize=21;
 pub const TIDE_COUNT:usize=33;
 pub const MUTATION_COUNT:usize=41;
-pub const COUNT:usize=49;
+pub const COUNT:usize=53;
 const TIDE_MASK:u32=(1u32<<(TIDE_COUNT-BASE_COUNT))-1;
 pub const BASE_MASK:u32=(1u32<<BASE_COUNT)-1;
 pub const EXTRA_MASK:u32=u32::MAX>>(32-(COUNT-BASE_COUNT));
@@ -26,6 +26,7 @@ pub struct Species{
     #[serde(default)] pub tide:Option<u8>,
     #[serde(default)] pub mutation_of:Option<u8>,
     #[serde(default)] pub depth_band:Option<u8>,
+    #[serde(default)] pub roamer:bool,
 }
 fn catalog()->&'static [Species;COUNT]{
     static TABLE:OnceLock<[Species;COUNT]>=OnceLock::new();
@@ -61,6 +62,7 @@ fn catalog()->&'static [Species;COUNT]{
                 assert!(s.max<10_000);
             }
         }
+        for s in &defs[49..]{assert!(s.roamer&&s.min==s.max&&s.min>18_000&&s.max<1_000_000);assert_eq!((s.chance,s.shoal_chance),(0,0));assert!(s.part_yield>=6&&s.depth_band.is_none()&&s.mutation_of.is_none()&&s.parent.is_none());}
         defs
     })
 }
@@ -69,10 +71,10 @@ pub fn definition(id:u8)->Option<&'static Species>{
 }
 // Keep the original inventory mask intact; new discoveries have their own mask.
 pub fn discovered(base:u32,extra:u32,id:u8)->bool{
-    match id{1..=21=>base&(1u32<<(id-1))!=0,22..=49=>extra&(1u32<<(id-22))!=0,_=>false}
+    match id{1..=21=>base&(1u32<<(id-1))!=0,22..=53=>extra&(1u32<<(id-22))!=0,_=>false}
 }
 pub fn discover(base:&mut u32,extra:&mut u32,id:u8){
-    match id{1..=21=>*base|=1u32<<(id-1),22..=49=>*extra|=1u32<<(id-22),_=>{}}
+    match id{1..=21=>*base|=1u32<<(id-1),22..=53=>*extra|=1u32<<(id-22),_=>{}}
 }
 pub fn family(id:u8)->u8{if id<=BASE_COUNT as u8{id}else{definition(id).and_then(|s|s.parent).unwrap_or(id)}}
 pub fn quest_discoveries(base:u32,extra:u32)->u32{base|((extra&TIDE_MASK)<<4)}
@@ -212,6 +214,7 @@ pub(crate) fn dev_sample(id:u8)->Option<(u32,u32,u8)>{
     let s=definition(id)?;
     if id==LEVIATHAN{return Some((1_000_000,10_000,id));}
     if let Some(b)=crate::bosses::by_species(id){return Some((b.weight,b.value,id));}
+    if let Some(h)=crate::roamers::by_species(id){return Some((h.weight,h.value,id));}
     let weight=s.min+(s.max-s.min)/2;
     Some((weight,sale_value(s,weight),id))
 }
@@ -357,7 +360,7 @@ mod tests{
         let(mut base,mut extra)=(0,0);
         for id in 1..=COUNT as u8{assert!(!discovered(base,extra,id));discover(&mut base,&mut extra,id);assert!(discovered(base,extra,id));}
         assert_eq!((base,extra),(BASE_MASK,EXTRA_MASK));
-        for id in [0,50,255]{discover(&mut base,&mut extra,id);assert!(!discovered(base,extra,id));}
+        for id in [0,54,255]{discover(&mut base,&mut extra,id);assert!(!discovered(base,extra,id));}
         assert_eq!(quest_discoveries(0,1<<11),1<<15);assert!(!discovered(0,1<<11,16));assert!(discovered(0,1<<11,33));
         assert!(discovered(0,1<<19,41));assert_eq!(quest_discoveries(0,1<<19),0);
         assert!(discovered(0,1<<27,49));assert_eq!(quest_discoveries(0,1<<27),0);

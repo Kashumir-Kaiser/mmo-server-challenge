@@ -406,6 +406,89 @@
           "siphon"
         ]
       ]
+    },
+    {
+      "species": 50,
+      "intensity": 3,
+      "name": "Mountain-Breaking Catfish",
+      "phases": [
+        [
+          "surge",
+          "siphon"
+        ],
+        [
+          "armor",
+          "rend"
+        ],
+        [
+          "siphon",
+          "surge",
+          "rend"
+        ]
+      ]
+    },
+    {
+      "species": 51,
+      "intensity": 3,
+      "name": "Moon-Devouring Mirror Koi",
+      "phases": [
+        [
+          "dive",
+          "siphon"
+        ],
+        [
+          "mend",
+          "armor"
+        ],
+        [
+          "mend",
+          "dive",
+          "siphon"
+        ]
+      ]
+    },
+    {
+      "species": 52,
+      "intensity": 4,
+      "name": "Ancient Golden Dragon Sturgeon",
+      "phases": [
+        [
+          "armor",
+          "surge"
+        ],
+        [
+          "mend",
+          "siphon",
+          "armor"
+        ],
+        [
+          "rend",
+          "mend",
+          "surge"
+        ]
+      ]
+    },
+    {
+      "species": 53,
+      "intensity": 4,
+      "name": "Heaven-Splitting Shark King",
+      "phases": [
+        [
+          "lightning",
+          "dive"
+        ],
+        [
+          "rend",
+          "siphon",
+          "lightning"
+        ],
+        [
+          "rend",
+          "lightning",
+          "mend",
+          "surge"
+        ]
+      ]
     }
   ]
 }

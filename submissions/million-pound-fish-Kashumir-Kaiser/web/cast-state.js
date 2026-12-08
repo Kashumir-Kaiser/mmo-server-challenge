@@ -19,7 +19,7 @@ export function createCastRequest(){
     confirm(own){const result=own?at:null;at=null;return result;},
     reject(text){
       if(at===null||!(text==='Stop at a pier or cast from a boat.'||text==='Stop at a shore or pier, or cast from a boat.'||
-        text==='A line is already in the water here. Select the angler to join.'||text.startsWith('Boss challenge:')))return false;
+        text==='A line is already in the water here. Select the angler to join.'||text.startsWith('Boss challenge:')||text.startsWith('Giant hunt:')||text.startsWith('Dive:')))return false;
       at=null;return true;
     },
     expire(now){if(at!==null&&now-at>=CAST_REPLY_LIMIT){at=null;return true;}return false;},

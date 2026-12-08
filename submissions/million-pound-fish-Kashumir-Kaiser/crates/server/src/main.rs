@@ -24,6 +24,7 @@ mod combat;
 mod quest;
 mod species;
 mod conditions;
+mod roamers;
 mod equipment;
 mod tackle;
 mod supplies;

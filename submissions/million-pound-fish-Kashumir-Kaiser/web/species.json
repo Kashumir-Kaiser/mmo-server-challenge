@@ -1120,5 +1120,97 @@
     "pattern": "scales",
     "behavior": "Dense golden scutes shield the fish; interrupt recovery and counter its huge surges.",
     "depth_band": 3
+  },
+  {
+    "id": 50,
+    "region": 1,
+    "name": "Mountain-Breaking Catfish",
+    "rarity": "Elite",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 22000,
+    "max": 22000,
+    "pulls": 26,
+    "price": 100,
+    "part_yield": 6,
+    "shape": 0,
+    "colors": [
+      "#442e38",
+      "#a45d4b",
+      "#e3c69d",
+      "#ffb467"
+    ],
+    "pattern": "horn",
+    "behavior": "A monstrous catfish that twists the rod with crushing weight and drains stamina through its whiskers.",
+    "roamer": true
+  },
+  {
+    "id": 51,
+    "region": 2,
+    "name": "Moon-Devouring Mirror Koi",
+    "rarity": "Elite",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 36000,
+    "max": 36000,
+    "pulls": 30,
+    "price": 100,
+    "part_yield": 7,
+    "shape": 0,
+    "colors": [
+      "#252d49",
+      "#7973b4",
+      "#e4e4f1",
+      "#bde8ff"
+    ],
+    "pattern": "patch",
+    "behavior": "A huge spirit koi that drains strength and rebuilds its mirrored scales unless the angler disrupts its rhythm.",
+    "roamer": true
+  },
+  {
+    "id": 52,
+    "region": 3,
+    "name": "Ancient Golden Dragon Sturgeon",
+    "rarity": "Legendary",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 120000,
+    "max": 120000,
+    "pulls": 36,
+    "price": 100,
+    "part_yield": 8,
+    "shape": 3,
+    "colors": [
+      "#453a34",
+      "#b48740",
+      "#f0dfad",
+      "#ffe27b"
+    ],
+    "pattern": "scales",
+    "behavior": "An ancient golden sturgeon with dragon-like armored scutes. Allied anglers can break its formation.",
+    "roamer": true
+  },
+  {
+    "id": 53,
+    "region": 4,
+    "name": "Heaven-Splitting Shark King",
+    "rarity": "Legendary",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 380000,
+    "max": 380000,
+    "pulls": 42,
+    "price": 100,
+    "part_yield": 10,
+    "shape": 6,
+    "colors": [
+      "#30273f",
+      "#64528f",
+      "#ced0e8",
+      "#ffcf74"
+    ],
+    "pattern": "lightning",
+    "behavior": "A colossal shark king whose lightning, jaws and sudden dives challenge perfected techniques.",
+    "roamer": true
   }
 ]

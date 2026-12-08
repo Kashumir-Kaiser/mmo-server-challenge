@@ -1,6 +1,7 @@
 import { createWorldArt, CAST_MS } from "./art.js";
 import { depthFishingName,depthFishingHint,depthZone } from './depth-ecology.js';
 import { serverClock,conditionHint,conditionView } from './conditions-ui.js';
+import { ROAMERS,roamerBySpecies,roamerViews,roamerView,roamerNear,roamerGate,roamerTrackLabel,paintRoamerSighting } from './roamer-ui.js';
 import { landingDuration } from "./boss-art.js";
 import {createFerryNavigator,ferryDistance} from './ferry-route.js';
 import {DEV_LOCATIONS,canDevJump,canDevPreset} from './dev-ui.js';
@@ -240,7 +241,7 @@ function connect() {
   };
   ws.onclose = () => {
     me = 0;devMode=false;devPending=null;devSpeed=1;$("dev-speed").value="1";$("dev-weather").value="auto";art.setWeatherOverride("auto");$("dev-button").hidden=true;$("dev-feedback").textContent="";
-    peers.clear();visibility.reset();
+    peers.clear();visibility.reset();$("roamer-track").value="0";
     keys.clear();
     lastMove = "";
     buffer = new Uint8Array();
@@ -589,17 +590,18 @@ function castStatus(){
   const moving=!!ferryRide||Number(keys.has("d"))!==Number(keys.has("a"))||Number(keys.has("s"))!==Number(keys.has("w"));
   return castAvailability(x,y,layer,moving);
 }
-function startCast(bossId=0){
+function startCast(bossId=0,hunt=null){
   if(!me||sock?.readyState!==1||panel||ferryRide)return;
   if(fight){act("leave");return;}
   if(castRequest.pending())return;
   const status=castStatus();
   if(status!=="ready"){note(castNotice[status]);return;}
   if(bossId){const b=bossNear(x,y,layer);if(b?.id!==bossId||!bossAvailability(inventory,b,tick).ready)return;}
+  if(hunt){const s=roamerNear(x,y,layer,tick);if(s?.hunt.species!==hunt.hunt.species||s.window!==hunt.window||!roamerGate(s.hunt,inventory,progressionUI.record()).ready)return;}
   if(!castRequest.begin(performance.now()))return;
   closeTalk();
   // Send immediately. The server's check deadlines remain unchanged.
-  if(bossId)act("cast_boss",{boss:bossId});else act("cast");
+  if(hunt)act("cast_roamer",{species:hunt.hunt.species,window:hunt.window});else if(bossId)act("cast_boss",{boss:bossId});else act("cast");
   updateCastControls();
 }
 function updateCastControls(){
@@ -612,6 +614,9 @@ function updateCastControls(){
   const challenge=$("boss-challenge"),b=bossNear(x,y,layer),gate=bossAvailability(inventory,b,tick,status!=="ready");
   challenge.hidden=!b||!!fight;challenge.disabled=!me||pending||!!fight||!gate.ready;
   if(b){const name=gate.seconds?"Challenge · "+gate.seconds+"s":bossPermitted(inventory,b)?"Challenge boss":"Boss permit required";if(challenge.textContent!==name)challenge.textContent=name;challenge.title=b.name+" · "+gate.reason;}
+  const huntButton=$("roamer-challenge"),s=roamerNear(x,y,layer,tick),huntGate=roamerGate(s?.hunt,inventory,progressionUI.record());
+  huntButton.hidden=!s||!!fight;huntButton.disabled=!me||pending||!!fight||status!=="ready"||!huntGate.ready;
+  if(s){const name=huntGate.ready?"Hunt giant fish":huntGate.reason;if(huntButton.textContent!==name)huntButton.textContent=name;huntButton.title=s.hunt.name+" · "+huntGate.reason;}
   if(!fight){
     const activity=ferryRide?"Ferry to "+ferryName(ferryRide.destination):pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast":status==="moving"?"Stop moving to cast":"Explore the island · fish from shore, piers or boats";
     if($("activity").textContent!==activity)$("activity").textContent=activity;
@@ -619,6 +624,10 @@ function updateCastControls(){
 }
 $("cast").onclick = ()=>startCast();
 $("boss-challenge").onclick=()=>{const b=bossNear(x,y,layer);if(b)startCast(b.id);};
+$("roamer-challenge").onclick=()=>{const s=roamerNear(x,y,layer,tick);if(s)startCast(0,s);};
+const huntTrack=$("roamer-track");
+for(const h of ROAMERS){const option=document.createElement("option");option.value=String(h.species);option.textContent=h.name;huntTrack.append(option);}
+huntTrack.onchange=()=>{mapAt=-Infinity;};
 $("boat").onclick = () => {
   if(ferryRide)return;
   if(!inventory?.boat){note("Finish the village first-fish quest to unlock your skiff.");return;}
@@ -1125,6 +1134,7 @@ function scene(now) {
   // local angler gets priority if a crowded view reaches the draw budget.
   const boats=[];if((selfFlags&3)===1)boats.push({x:W/2,y:H/2,flags:selfFlags,movement:motion,pose});
   for(const p of crowd.display)if(p.layer===1)boats.push(p);
+  if(me&&layer===1){for(const s of roamerViews(tick))if(fight?.species!==s.hunt.species)paintRoamerSighting(ctx,s,ox,oy,scale,W,H,now);}
   art.drawBoatReflections(boats,now);
   if(fight)art.catchFish(now,W/2,H/2,fight.weight,pose,fight.species);
   const drawSelf=()=>art.actor(W/2,H/2,selfFlags,true,'',now,0,0,motion,pose,null,{hat,blank:inventory?.blank,line:inventory?.line,skiffTrim:skiffUI.trimColor()});
@@ -1196,6 +1206,7 @@ function scene(now) {
     if(localBoss&&bossPermitted(inventory,localBoss)&&!bossCleared(inventory,localBoss)){
       target=layer===1?{...bossPosition(localBoss),label:localBoss.name+" · Challenge"}:layer===3?{...centralBoarding(localRegion),label:"Board skiff · "+localBoss.name}:target;
     }
+    if(layer===1&&inventory?.boat&&!fight){const tracked=roamerView(roamerBySpecies(Number(huntTrack.value)),tick);if(tracked)target={x:tracked.x,y:tracked.y,label:roamerTrackLabel(tracked)};}
     if(ferryRide){const goal=ferryGoal(ferryRide.destination);if(goal)target={...goal,label:"Ferry · "+ferryName(ferryRide.destination)};}
     const walking=walkingGuide&&!ferryRide&&layer===0;
     const bearing=bearingInfo(x,y,walking?walkingGuide.waypoint:target);
@@ -1203,7 +1214,7 @@ function scene(now) {
     $("bearing-distance").textContent=(walking?walkingGuide.distance:bearing.distance).toLocaleString()+(walking?" units on foot":" units");
     $("arrow").style.transform="rotate("+bearing.degrees+"deg)";
     if(me)chart.discover(x,y,mask);
-    chart.render(x,y,peers,target,panel==="chart",layer);mapAt=now;
+    chart.render(x,y,peers,target,panel==="chart",layer,roamerViews(tick));mapAt=now;
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
   if(devPending&&now-devPending.at>8000){devPending=null;$("dev-feedback").textContent="No confirmation. Check your account before retrying.";if(devMode)renderDev();}

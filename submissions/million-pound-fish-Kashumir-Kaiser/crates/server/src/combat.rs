@@ -30,10 +30,10 @@ fn catalog()->&'static Catalog{
             assert!((1..=crate::species::COUNT as u8).contains(&p.species));
             let bit=1u64<<(p.species-1);assert_eq!(seen&bit,0);seen|=bit;
             assert!((1..=4).contains(&p.intensity));
-            assert_eq!(p.phases.len(),if (17..=21).contains(&p.species){3}else{1});
+            assert_eq!(p.phases.len(),if (17..=21).contains(&p.species)||(50..=53).contains(&p.species){3}else{1});
             assert!(p.phases.iter().all(|v|!v.is_empty()&&v.len()<=4&&v.iter().all(|&a|a!=Attack::Steady)));
         }
-        assert_eq!(c.profiles.len(),29);
+        assert_eq!(c.profiles.len(),33);
         c
     })
 }
