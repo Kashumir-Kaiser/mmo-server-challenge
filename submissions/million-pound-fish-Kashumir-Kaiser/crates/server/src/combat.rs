@@ -66,14 +66,16 @@ pub struct Line {
     pub reaction:Reaction,
     #[serde(skip)] reel_saving:u8,
     #[serde(skip)] reel_relief:u8,
+    #[serde(skip)] attack_relief:u8,
 }
 impl Line {
     #[cfg(test)]
     pub fn new(endurance_points:u8)->Self{Self::with_tackle(endurance_points,0,0,0)}
     pub fn with_tackle(endurance_points:u8,extra_endurance:u8,reel_saving:u8,reel_relief:u8)->Self{
         let max=100+endurance_points.min(8)*5+extra_endurance.min(24);
-        Self{tension:20,endurance:max,endurance_max:max,tactic:Tactic::Reel,chosen:false,last_overload:false,last_exhausted:false,opening:false,reaction:Reaction::None,reel_saving:reel_saving.min(3),reel_relief:reel_relief.min(6)}
+        Self{tension:20,endurance:max,endurance_max:max,tactic:Tactic::Reel,chosen:false,last_overload:false,last_exhausted:false,opening:false,reaction:Reaction::None,reel_saving:reel_saving.min(3),reel_relief:reel_relief.min(6),attack_relief:0}
     }
+    pub fn with_attack_relief(mut self,relief:u8)->Self{self.attack_relief=relief.min(6);self}
     pub fn select(&mut self,tactic:Tactic)->bool{
         if self.chosen{return false;}
         self.tactic=tactic;self.chosen=true;true
@@ -135,7 +137,8 @@ impl Line {
                 };
                 // Shared Line's verified helper protection reduces incoming
                 // attack tension, never the base tension or overload damage.
-                self.tension=self.tension.saturating_add(tension.saturating_sub(if supported{8}else{0}));
+                let reduction=(if supported{8u8}else{0}).saturating_add(if quality>0{self.attack_relief}else{0});
+                self.tension=self.tension.saturating_add(tension.saturating_sub(reduction));
                 self.endurance=self.endurance.saturating_sub(fatigue);
                 if attack==Attack::Armor{r.pulls=r.pulls.min(1);}
                 self.reaction=Reaction::Pressured;
@@ -153,6 +156,19 @@ pub struct Resolution{pub pulls:u32,pub score_pct:u32,pub damage:u8}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn mythical_spool_reduces_uncountered_attack_only_on_verified_hit(){
+        let p=Profile::for_species(17).unwrap();
+        let mut base=Line::new(0);let mut relic=base.with_attack_relief(6);
+        base.settle_attack(p,Attack::Surge,150,5,false);relic.settle_attack(p,Attack::Surge,150,5,false);
+        assert_eq!(base.tension-relic.tension,6);
+        let mut a=Line::new(0);let mut b=a.with_attack_relief(6);
+        assert_eq!(a.settle_attack(p,Attack::Lightning,0,0,false),b.settle_attack(p,Attack::Lightning,0,0,false));assert_eq!(a.tension,b.tension);
+        let mut a=Line::new(0);let mut b=a.with_attack_relief(6);
+        a.select(Tactic::Brace);b.select(Tactic::Brace);
+        assert_eq!(a.settle_attack(p,Attack::Surge,150,5,false),b.settle_attack(p,Attack::Surge,150,5,false));assert_eq!(a.tension,b.tension);
+        assert!(b.opening);assert_eq!(b.reaction,Reaction::Countered);
+    }
     #[test]
     fn refined_component_caps_do_not_reduce_miss_pressure(){
         let p=Profile::for_species(17).unwrap();let mut l=Line::with_tackle(8,255,255,255);

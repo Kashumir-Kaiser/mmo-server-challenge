@@ -210,7 +210,7 @@ impl Gear {
     fn line_limit(&self)->u8{self.progression.line_limit(self.line).saturating_add(self.tackle.line_capacity())}
     fn starting_focus(&self)->u8{self.progression.starting_focus().saturating_add(self.tackle.start_focus()).min(crate::skills::MAX_FOCUS)}
     fn combat_line(&self)->crate::combat::Line{
-        crate::combat::Line::with_tackle(self.progression.attributes[2],self.tackle.endurance(),self.tackle.reel_saving(),self.tackle.reel_relief())
+        crate::combat::Line::with_tackle(self.progression.attributes[2],self.tackle.endurance(),self.tackle.reel_saving(),self.tackle.reel_relief()).with_attack_relief(self.tackle.attack_relief())
     }
     fn learned_skills(&self)->u32{crate::skills::learned(&self.master_quests,&self.progression)}
     #[cfg(feature="devtools")]
@@ -416,6 +416,10 @@ impl Fishery {
         let g = &self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
+    fn relics(&mut self,id:u32){
+        let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
+        self.out.push((id,json!({"type":"relics","record":record})));
+    }
     fn supplies(&mut self,id:u32){
         let stock=self.accounts[&self.tokens[&id]].supplies.snapshot();
         self.out.push((id,json!({"type":"supplies","record":stock})));
@@ -511,11 +515,11 @@ impl Fishery {
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
                 self.progression(id);
-                self.inventory(id);self.supplies(id);
+                self.inventory(id);self.supplies(id);self.relics(id);
             }
         }
         match action {
-            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); }
+            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); }
             Action::SetStance { revision, school } => {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
@@ -572,7 +576,7 @@ impl Fishery {
                 };
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);
-                self.progression(id);self.inventory(id);self.supplies(id);self.notice(id,match preset{
+                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
                     Preset::Fresh=>"Dev: Fresh player progression restored.",
@@ -951,9 +955,9 @@ impl Fishery {
                 let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 let a=crate::tackle::Access{license:g.first_fish==FirstFish::Complete,rank:g.progression.rank,blank:g.blank,line:g.line,blueprints:g.blueprints,boss_cleared:g.bosses.cleared(),region:crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0)};
                 if let Err(reason)=g.tackle.forge(component,revision,a,&mut g.cash,&mut g.material,&mut g.regional_parts){
-                    self.inventory(id);return self.notice(id,&format!("Tackle: {reason}"));
+                    self.inventory(id);self.relics(id);return self.notice(id,&format!("Tackle: {reason}"));
                 }
-                self.inventory(id);self.notice(id,"Tackle: Component crafted. Equip it at any market.");
+                self.inventory(id);self.relics(id);self.notice(id,"Tackle: Component crafted. Equip it at any market.");
             }
             Action::RefineComponent { component,revision } => {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
@@ -962,10 +966,10 @@ impl Fishery {
                 let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 let a=crate::tackle::Access{license:g.first_fish==FirstFish::Complete,rank:g.progression.rank,blank:g.blank,line:g.line,blueprints:g.blueprints,boss_cleared:g.bosses.cleared(),region:crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0)};
                 if let Err(reason)=g.tackle.refine(component,revision,a,&mut g.cash,&mut g.material,&mut g.regional_parts){
-                    self.inventory(id);return self.notice(id,&format!("Tackle: {reason}"));
+                    self.inventory(id);self.relics(id);return self.notice(id,&format!("Tackle: {reason}"));
                 }
                 let level=g.tackle.level(component);
-                self.inventory(id);self.notice(id,&format!("Tackle: Refinement +{level} completed."));
+                self.inventory(id);self.relics(id);self.notice(id,&format!("Tackle: Refinement +{level} completed."));
             }
             Action::EquipComponent { slot,component,revision } => {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
@@ -973,9 +977,9 @@ impl Fishery {
                 }
                 let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 if let Err(reason)=g.tackle.equip(slot,component,revision){
-                    self.inventory(id);return self.notice(id,&format!("Tackle: {reason}"));
+                    self.inventory(id);self.relics(id);return self.notice(id,&format!("Tackle: {reason}"));
                 }
-                self.inventory(id);self.notice(id,"Tackle: Component loadout updated.");
+                self.inventory(id);self.relics(id);self.notice(id,"Tackle: Component loadout updated.");
             }
             Action::Forge { fitting } => {
                 let Some(def)=crate::equipment::definition(fitting)else{return self.notice(id,"Workshop: Unknown fitting.");};
@@ -1116,6 +1120,9 @@ impl Fishery {
                     let result=m.combat.settle_attack(profile,f.attack,q,effective,m.id==owner&&owner_guard);
                     // A repair can only address damage incurred earlier.
                     m.breaks=m.breaks.saturating_add(result.damage);
+                    if m.combat.reaction==crate::combat::Reaction::Countered{
+                        m.skills.focus=m.skills.focus.saturating_add(g.tackle.counter_focus()).min(crate::skills::MAX_FOCUS);
+                    }
                     // Release never awards contribution or pull damage, even
                     // when a phase bonus or offensive technique is prepared.
                     if !m.combat.productive()&&(effect.score_pct>0||effect.pulls>0||crate::skills::is_crew_score(armed)){effect.applied=false;}
@@ -1214,6 +1221,11 @@ impl Fishery {
                 };
                 let mut first_clear=false;
                 let mut guardian_core=0;
+                let mut abyssal_essence=false;let mut new_schematics=false;
+                if f.species==crate::species::LEVIATHAN&&(m.score>(if m.role==1{10}else{0}))&&(m.id==winner||(m.role==2&&winner==owner&&m.score as u64*20>=total)){
+                    let known=g.tackle.relic_snapshot().0!=0;
+                    abyssal_essence=g.tackle.award_abyssal();new_schematics=abyssal_essence&&!known;
+                }
                 if let Some(b)=regional_boss{
                     if m.id==winner||(m.role==2&&winner==owner&&m.score>0&&m.score as u64*20>=total){
                         first_clear=g.bosses.clear(b);
@@ -1244,9 +1256,10 @@ impl Fishery {
                 let mastery_changed=g.progression.credit_mastery(credit,m.applied_skills,learned);
                 let perfected=if mastery_changed{g.progression.mastered_mask(m.applied_skills)&!mastered_before}else{0};
                 let changed=mastery_changed||before!=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
-                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp,"perfected":perfected,"guardian_core":guardian_core})));
+                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp,"perfected":perfected,"guardian_core":guardian_core,"abyssal_essence":abyssal_essence,"new_schematics":new_schematics})));
                 if changed { self.progression(m.id); }
                 self.inventory(m.id);
+                if guardian_core!=0||abyssal_essence{self.relics(m.id);}
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
             }
@@ -2525,6 +2538,11 @@ mod tests {
         assert!(serde_json::to_vec(frame).unwrap().len()+3<=tide::udp::REL_MAX);
     }
     #[test]
+    fn maximum_relic_snapshot_fits_reliable_lane(){
+        let frame=json!({"type":"relics","record":[15,99,u32::MAX]});
+        assert!(serde_json::to_vec(&frame).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
     fn maximum_inventory_snapshot_fits_reliable_lane(){
         let mut game=Fishery::default();let mut rng=SplitMix64(88);
         game.act(1,dock(),None,Action::Resume{token:None},0,false,&mut rng);
@@ -2537,7 +2555,7 @@ mod tests {
         for b in 1..=4{let def=crate::bosses::definition(b).unwrap();g.bosses.begin(def,u32::MAX);g.bosses.clear(def);g.skill_loadout.equip(b-1,b+20,crate::skills::ALL_MASK).unwrap();}
         game.inventory(1);
         let mut frame=game.out.last().unwrap().1.clone();
-        frame["count"]=json!(u64::MAX);frame["kit"]=json!([4095,[3,6,9,12],u32::MAX,8]);frame["refine"]=json!([0x00ff_ffff,[99;4]]);
+        frame["count"]=json!(u64::MAX);frame["kit"]=json!([65535,[13,14,15,16],u32::MAX,8]);frame["refine"]=json!([0x00ff_ffff,[99;4]]);
         let bytes=serde_json::to_vec(&frame).unwrap().len()+3;
         assert!(bytes<=tide::udp::REL_MAX,"inventory frame {bytes} exceeds REL_MAX");
     }
@@ -2555,7 +2573,8 @@ mod tests {
         assert_eq!(g.bag.len(),crate::species::COUNT);
         assert_eq!(g.species_seen,(1u32<<crate::species::COUNT)-1);
         assert_eq!(g.fittings.owned(),15);assert_eq!(g.blueprints,15);
-        assert_eq!(g.tackle.snapshot(8),(4095,[0;4],0,8));
+        assert_eq!(g.tackle.snapshot(8),(65535,[0;4],0,8));
+        assert_eq!(g.tackle.relic_snapshot(),(15,99,0));
         assert_eq!(g.tackle.refinement_snapshot(),(0,[99;4]));
         assert_eq!(g.supplies.snapshot().stock,[99;crate::supplies::COUNT]);
         assert_eq!(g.learned_skills(),crate::skills::ALL_MASK);
@@ -2571,6 +2590,7 @@ mod tests {
         assert_eq!(game.accounts[&key].progression.xp,0);
         assert_eq!(game.accounts[&key].tackle.snapshot(0).0,0);
         assert_eq!(game.accounts[&key].tackle.refinement_snapshot(),(0,[0;4]));
+        assert_eq!(game.accounts[&key].tackle.relic_snapshot().0,0);assert_eq!(game.accounts[&key].tackle.relic_snapshot().1,0);
         assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0;crate::supplies::COUNT]);
         assert_eq!(game.accounts[&key].progression.school_xp,[0;4]);assert_eq!(game.accounts[&key].progression.technique_xp,[0;crate::skills::COUNT]);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Fresh},3,false,&mut rng);

@@ -382,6 +382,7 @@ function game(m) {
   if (m.type === 'market_bag') marketUI.receive(m);
   if (m.type === 'progression') {progressionUI.receive(m.record);skillUI.receiveProgression(m.record);if(panel==='skills')skillUI.renderTree();}
   if(m.type==='supplies')suppliesUI.receive(m.record);
+  if(m.type==='relics')tackleUI.receiveRelics(m.record);
   if (m.type === "inventory") {
     inventory=m;tackleUI.summary(m);suppliesUI.receiveInventory(m);
     if(devMode)renderDev();

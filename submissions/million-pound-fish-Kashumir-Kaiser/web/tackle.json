@@ -671,5 +671,112 @@
         "description": "+14 starting focus · +16 maximum advanced endurance"
       }
     ]
+  },
+  {
+    "id": 13,
+    "name": "Abyssal Tidewheel",
+    "slot": 0,
+    "tier": 3,
+    "rarity": "Mythical",
+    "region": 1,
+    "coins": 2400,
+    "materials": 40,
+    "parts": 20,
+    "min_rank": 6,
+    "min_blank": 4,
+    "min_line": 4,
+    "effects": {
+      "pulls": 1,
+      "quality": 120,
+      "opening_pulls": 1,
+      "opening_quality": 120,
+      "reel_saving": 2
+    },
+    "description": "+1 pull at quality 120+, another +1 during an opening at quality 120+; -2 advanced Reel endurance cost",
+    "mythic": {
+      "prerequisite": 3,
+      "cores": 2,
+      "essence": 1,
+      "schematic": "Dragon of the Abyss Schematic"
+    }
+  },
+  {
+    "id": 14,
+    "name": "Starfall Fang",
+    "slot": 1,
+    "tier": 3,
+    "rarity": "Mythical",
+    "region": 4,
+    "coins": 2600,
+    "materials": 45,
+    "parts": 20,
+    "min_rank": 6,
+    "min_blank": 4,
+    "min_line": 4,
+    "effects": {
+      "score_pct": 12,
+      "quality": 110,
+      "opening_score_pct": 24,
+      "opening_quality": 110
+    },
+    "description": "+12% contribution at quality 110+; during an opening at quality 110+, a further +24% contribution",
+    "mythic": {
+      "prerequisite": 6,
+      "cores": 2,
+      "essence": 1,
+      "schematic": "Falling Star Schematic"
+    }
+  },
+  {
+    "id": 15,
+    "name": "Abyssal Silk Spool",
+    "slot": 2,
+    "tier": 3,
+    "rarity": "Mythical",
+    "region": 2,
+    "coins": 2400,
+    "materials": 40,
+    "parts": 20,
+    "min_rank": 6,
+    "min_blank": 4,
+    "min_line": 4,
+    "effects": {
+      "damage_limit": 2,
+      "reel_relief": 4,
+      "attack_relief": 6
+    },
+    "description": "+2 line damage capacity; -4 base Reel tension; on a verified hit, reduce incoming uncountered attack tension by up to 6",
+    "mythic": {
+      "prerequisite": 9,
+      "cores": 2,
+      "essence": 1,
+      "schematic": "Sea Without Shore Schematic"
+    }
+  },
+  {
+    "id": 16,
+    "name": "Leviathan Heartgrip",
+    "slot": 3,
+    "tier": 3,
+    "rarity": "Mythical",
+    "region": 3,
+    "coins": 2600,
+    "materials": 45,
+    "parts": 20,
+    "min_rank": 6,
+    "min_blank": 4,
+    "min_line": 4,
+    "effects": {
+      "focus": 12,
+      "endurance": 18,
+      "counter_focus": 8
+    },
+    "description": "+12 starting focus; +18 maximum advanced endurance; recover up to 8 focus on a verified counterattack",
+    "mythic": {
+      "prerequisite": 12,
+      "cores": 2,
+      "essence": 1,
+      "schematic": "Heart of the Deep Schematic"
+    }
   }
 ]
