@@ -16,6 +16,8 @@ import {FOREST_W,FOREST_H,paintForestTree} from '../web/forest-art.js';
 import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen,villagePlace,paintMarketGround} from '../web/village-ground.js';
 import {coastalThemes} from '../web/coastal-art.js';
 import {createDomesticPlan,domesticPose,domesticItems,paintDomesticAnimal,paintDomesticFixture} from '../web/domestic-art.js';
+import {createWildlifePlan,wildPose,visibleWildlife,paintWildlife} from '../web/wildlife-art.js';
+import {paintQuayDetail} from '../web/quay-art.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory,createForestCover,paintWildGround} from '../web/vegetation-art.js';
 import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame,paintFlag,drawWindTree} from '../web/ambient-art.js';
@@ -261,6 +263,34 @@ assert.equal(villagePlace(386,330,'Other'),'Ferry Landing');
 assert.equal(villagePlace(345,329,'Other'),'Orchard Hamlet');
 assert.equal(villagePlace(345,346,'Other'),'Garden Hamlet');
 assert.equal(villagePlace(20,20,'Other'),'Other');
+// Wildlife must use validated habitat paths and remain absent at night.
+{
+ const wild=createWildlifePlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart);
+ assert.deepEqual(wild.all,createWildlifePlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart).all);
+ const counts={};
+ for(const a of wild.all){
+  counts[a.kind]=(counts[a.kind]||0)+1;
+  assert.equal(wildPose(a,0).state,'sleep');
+  for(const s of a.segments)for(let i=0;i<=10;i++){
+   const t=a.dawn+(s.start+(s.end-s.start)*i/10)/(a.duration*a.cycles)*(a.dusk-a.dawn),p=wildPose(a,t),x=Math.floor(p.x/32),y=Math.floor(p.y/32);
+   assert.equal(mask(x,y),1);assert(!rural.groundAt(x,y)&&!rural.plotAt(x,y)&&!pierPart(x,y)&&!ridgeHeight(x,y));
+   if(a.kind==='rabbit')assert(!beachBand(x,y));else assert(beachBand(x,y)>0);
+  }
+  for(const state of ['walk','peck','graze','burrow'])for(let f=0;f<4;f++)for(const dir of [-1,1]){
+   let n=0;
+   paintWildlife({fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger)&&w>0&&h>0&&x>=-16&&x+w<=16&&y>=-19&&y+h<=4);n++;}},a,{state,frame:f,dir},0,0);assert(n>5&&n<30);
+  }
+ }
+ assert.equal(counts.crab,14);assert.equal(counts.sandpiper,12);assert.equal(counts.rabbit,12);
+ const seenWild=new Set(),visible=[];
+ for(const k of wild.bins.keys())visible.push(...visibleWildlife(wild,k%64,Math.floor(k/64),seenWild,0,0,12800,12800,DAY_MS*.5));
+ assert.equal(visible.length,wild.all.length);assert.equal(seenWild.size,wild.all.length);
+ for(const k of wild.bins.keys())assert(!visibleWildlife(wild,k%64,Math.floor(k/64),new Set(),0,0,12800,12800,0).length);
+ for(const d of STARTER_TOWN.docks)for(let x=d.start;x<=d.end;x++)paintQuayDetail((u,v,w,h,c)=>{
+  assert([u,v,w,h].every(Number.isInteger)&&u>=0&&v>=0&&u+w<=32&&v+h<=32&&w>0&&h>0);
+  assert(v+h<=8||v>=24,'Quay clutter on the walking lane');
+ },d,x);
+}
 // Household animals stay on real routes and return to their home at night.
 const domestic=createDomesticPlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart);
 assert.deepEqual(domestic.all,createDomesticPlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart).all);
