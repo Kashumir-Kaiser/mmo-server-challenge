@@ -1,0 +1,99 @@
+// Original, small pixel-art interpretations. No animation frames or external
+// game sprites are bundled. Four characters, three idle poses, two portraits
+// and four distinctive halls are rasterized once into a separate 256x176 atlas.
+import {MASTERS} from './masters.js';
+export function createMasterArt(){
+  const atlas=Object.assign(document.createElement('canvas'),{width:256,height:176});
+  const g=atlas.getContext('2d');g.imageSmoothingEnabled=false;
+  const rect=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h);};
+  function art(m,ox,oy,scale,frame,portrait=false){
+    const p=m.palette,ink='#2b3537',id=m.id,bob=frame===1?-1:0;
+    const r=(x,y,w,h,c)=>rect(ox+x*scale,oy+y*scale,w*scale,h*scale,c);
+    const y=bob;
+    // Boots and layered clothing; two broad-shouldered, one slender, one elder.
+    if(!portrait){
+      r(6,22,12,4,ink);r(7,21,4,4,p.pants);r(13,21,4,4,p.pants);
+      r(5,25,7,2,ink);r(13,25,6,2,ink);
+      r(6,14+y,12,9-y,ink);r(7,15+y,10,7-y,p.body);
+      r(7,15+y,2,6,p.light);r(8,20,8,1,p.trim);
+      if(id===1||id===4){
+        r(3,14+y,4,7,ink);r(4,15+y,3,5,p.skin);
+        r(17,14+y,4,7,ink);r(17,15+y,3,5,p.skin);
+        r(5,16+y,1,3,p.shade);r(19,16+y,1,3,p.shade);
+      }else{
+        r(4,15+y,4,6,p.body);r(5,16+y,2,3,p.light);r(5,21+y,3,2,p.skin);
+        r(16,15+y,4,6,p.body);r(17,21+y,2,2,p.skin);
+      }
+      if(id===2){r(10,14+y,2,7,p.trim);r(12,15+y,2,6,p.light);r(6,22,12,2,p.body);}
+      if(id===3){r(7,17+y,3,3,p.trim);r(8,18+y,1,1,p.body);r(15,16+y,4,4,p.pants);}
+      if(id===4){r(8,15+y,8,2,p.trim);r(11,17+y,2,5,p.trim);}
+      // A personal rod, no extra simulated entity.
+      const rx=id===2?3:21;
+      r(rx,5+(frame===1?1:0),1,20,'#423d35');r(rx,7,1,4,p.trim);r(rx+1,17,2,2,ink);
+    }else{
+      r(4,17,16,10,p.body);r(5,18,14,2,p.light);r(10,21,4,5,p.trim);
+      r(2,24,20,2,ink);
+    }
+    // Four distinct head silhouettes, drawn rather than copied.
+    r(5,4+y,14,10,ink);r(6,6+y,12,7,p.skin);
+    r(7,7+y,10,6,p.skin);r(6,9+y,2,3,p.shade);r(16,9+y,2,3,p.shade);
+    r(9,12+y,6,2,p.skin);
+    if(id===1){
+      r(5,3+y,14,5,p.hair);r(7,1+y,10,3,p.hair);r(8,2+y,6,1,p.hairLight);
+      r(5,6+y,2,3,p.hair);r(16,5+y,3,2,p.hair);r(7,7+y,4,1,ink);r(13,7+y,4,1,ink);
+      r(9,12+y,6,1,p.shade);
+    }else if(id===2){
+      r(5,3+y,14,5,p.hair);r(7,1+y,10,3,p.hairLight);r(5,7+y,2,5,p.hair);r(17,7+y,2,5,p.hair);
+      r(7,7+y,4,1,p.hairLight);r(13,7+y,4,1,p.hairLight);
+      r(8,12+y,8,2,p.hair);r(10,14+y,4,3,p.hair);r(11,15+y,2,3,p.hairLight);
+    }else if(id===3){
+      r(5,3+y,14,5,p.hair);r(7,1+y,5,3,p.hair);r(12,2+y,5,2,p.hairLight);r(5,6+y,5,2,p.hair);
+      r(7,7+y,4,1,p.hair);r(13,7+y,4,1,p.hair);r(10,12+y,4,1,ink);r(9,11+y,1,1,ink);r(14,11+y,1,1,ink);
+    }else{
+      r(5,3+y,14,5,p.hair);r(7,1+y,8,3,p.hair);r(11,y,4,3,p.hair);r(15,2+y,3,4,p.hairLight);
+      r(5,5+y,3,4,p.hair);r(16,6+y,3,4,p.hair);r(7,8+y,4,1,ink);r(13,7+y,4,1,ink);
+      r(10,12+y,4,1,p.shade);
+    }
+    if(frame===2){r(8,9+y,3,1,ink);r(13,9+y,3,1,ink);}
+    else {r(9,9+y,2,2,ink);r(13,9+y,2,2,ink);r(9,9+y,1,1,'#f3e7cc');r(13,9+y,1,1,'#f3e7cc');}
+    if(portrait&&frame===1){r(9,12+y,6,2,ink);r(10,12+y,4,1,'#f4ddc1');}
+  }
+  function hall(m,ox,oy){
+    const p=m.palette,id=m.id,r=(x,y,w,h,c)=>rect(ox+x,oy+y,w,h,c);
+    const ink='#423c37',wood='#8a674e';
+    r(1,29,30,2,'#526d56');r(3,14,26,15,ink);r(4,15,24,13,p.wall);
+    r(5,15,2,13,wood);r(25,15,2,13,wood);r(10,20,12,9,ink);r(12,21,8,8,wood);
+    r(15,22,1,6,p.trim);r(17,24,1,1,'#eedc9e');
+    for(const x of [6,23]){r(x,18,4,5,ink);r(x+1,19,2,3,'#a8c9bb');}
+    // Stepped roof silhouette with overhanging eaves.
+    for(let y=0;y<8;y++){const inset=Math.max(0,10-y*2);r(inset,5+y,32-2*inset,1,y===7?ink:p.roof);}
+    r(0,12,32,2,p.roofLight);r(2,14,28,1,ink);
+    for(const x of [1,27]){r(x,10,4,2,p.roof);r(x,9,2,1,p.roofLight);}
+    r(9,3,14,2,ink);r(11,2,10,1,p.roofLight);
+    // School emblems and distinct fittings: dragon, taiji, tackle, lightning.
+    r(11,7,10,6,ink);r(12,8,8,4,p.symbol);
+    if(id===1){r(13,9,2,2,p.roof);r(16,8,3,1,p.roof);r(17,10,2,1,p.roof);r(1,20,2,8,p.trim);r(29,20,2,8,p.trim);}
+    if(id===2){r(13,8,3,4,p.wall);r(14,8,3,2,p.symbol);r(16,10,2,2,p.wall);r(0,26,7,3,'#77937e');r(25,26,7,3,'#77937e');}
+    if(id===3){r(13,9,6,1,p.roof);r(15,8,2,4,p.roof);r(1,23,6,6,wood);r(2,24,4,1,p.trim);r(25,25,6,4,wood);}
+    if(id===4){r(17,8,2,1,p.roof);r(15,9,3,1,p.roof);r(13,10,3,1,p.roof);r(1,23,5,6,'#879495');r(26,23,5,6,'#879495');}
+    r(8,29,16,2,'#bfa580');
+  }
+  for(const m of MASTERS){
+    const y=(m.id-1)*44;
+    for(let f=0;f<3;f++)art(m,f*24,y+8,1,f);
+    // Portraits use integer 1x pixels enlarged at the destination.
+    art(m,80,y+4,1,0,true);art(m,112,y+4,1,1,true);
+    hall(m,148,y+4);
+  }
+  function drawActor(ctx,m,x,y,now){
+    const t=(now+m.id*613)%4200,f=t>4020?2:Math.floor(t/650)%2;
+    ctx.drawImage(atlas,f*24,(m.id-1)*44+8,24,28,Math.round(x)-12,Math.round(y)-27,24,28);
+  }
+  function portrait(canvas,m,expression=0){
+    const ctx=canvas.getContext('2d');ctx.imageSmoothingEnabled=false;ctx.clearRect(0,0,canvas.width,canvas.height);
+    const scale=Math.max(1,Math.floor(Math.min(canvas.width/24,canvas.height/28))),w=24*scale,h=28*scale;
+    ctx.drawImage(atlas,expression?112:80,(m.id-1)*44+4,24,28,Math.floor((canvas.width-w)/2),Math.floor((canvas.height-h)/2),w,h);
+  }
+  function drawHall(ctx,m,x,y){ctx.drawImage(atlas,148,(m.id-1)*44+4,32,32,x,y,32,32);}
+  return {drawActor,portrait,drawHall};
+}

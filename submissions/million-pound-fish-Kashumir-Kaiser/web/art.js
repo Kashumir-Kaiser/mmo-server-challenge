@@ -10,6 +10,8 @@ import { sceneryBounds } from './visibility.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell } from './world-layout.js';
 import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralShape,centralBounds,centralBeach,centralPort,centralShop,walkLayer} from './central-islands.js';
+import {MASTERS,masterPosition,masterHomeAt} from './masters.js';
+import {createMasterArt} from './master-art.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -18,6 +20,7 @@ const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w
 
 export function createWorldArt(ctx, mask, village) {
   let W = 384, H = 256;
+  const masterArt=createMasterArt();
   const atlas = canvas(512,1280), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
   function sprite(w,h,paint) {
@@ -649,7 +652,7 @@ export function createWorldArt(ctx, mask, village) {
               g.fillStyle=i.colors[2];g.fillRect(sx+14,sy+12,4,8);
             }
           }
-          if(kind==='home')decor('home',0,0,{job:region.job,theme:t});
+          if(kind==='home')decor('home',0,0,{job:region.job,theme:t,master:masterHomeAt(x,y)});
           else if(kind==='tree')decor(t===2?'palm':'tree',t===2?0:6,t===2?-12:5,{theme:t,variant:t===3?0:2});
           else if(kind==='land'&&!beach&&!region.height&&h%23===0)decor('flower',7,12,{theme:t});
         }
@@ -738,7 +741,7 @@ export function createWorldArt(ctx, mask, village) {
           const foot=py+({home:29,ferry:28,tree:22,palm:42,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]);
           if(item.kind==='home'||item.kind==='tree'||item.kind==='palm'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='home'||item.kind==='palm'?16:9),foot,item.kind==='home'?25:item.kind==='palm'?21:13,light);
           sceneItems.push({y:foot,kind:item.kind,key:'scenery:'+item.kind+':'+(px-ox)+':'+(py-oy),bounds:sceneryBounds(item.kind,px,py),draw:()=>{
-            if(item.kind==='home'){blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}
+            if(item.kind==='home'){if(item.master)masterArt.drawHall(ctx,item.master,px,py);else {blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}}
             else if(item.kind==='ferry')ctx.drawImage(atlas,ferry.x+item.part*32,ferry.y,32,32,px,py,32,32);
             else if(item.kind==='tree')blit(ctx,tree[item.theme][item.variant][Math.floor((now+item.seed%600)/380)%3],px,py);
             else if(item.kind==='palm')blit(ctx,palms[Math.floor((now+item.seed%900)/470)%3],px,py);
@@ -796,6 +799,7 @@ export function createWorldArt(ctx, mask, village) {
     {character:{name:'Harbor captain',role:'Ferry captain',lines:['Choose your next island or return to Ternhaven.']},job:3,village:12+i.id,position:centralPort(i)},
     {character:{name:'Island merchant',role:'Fishmonger',lines:['Sell your catches or commission better fishing gear here.']},job:0,village:12+i.id,position:centralShop(i)}
   ]));
+  townActors.push(...MASTERS.map(m=>({character:{name:m.name,role:m.title,lines:[m.greeting,m.advice]},job:7,village:12+m.island,master:m,position:masterPosition(m)})));
   function town(now,x,y,layer,defer=false){
     for(const npc of townActors)npc.visible=false;
     const visible=[];
@@ -805,7 +809,7 @@ export function createWorldArt(ctx, mask, village) {
       if(npc.position){
         const {x:wx,y:wy}=npc.position,px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
         if(px<-25||px>W+25||py<-25||py>H+25)continue;
-        Object.assign(npc,{visible:true,wx,wy,px,py,sprite:towns[npc.job][0][3+Math.floor(now/650)%2]});
+        Object.assign(npc,{visible:true,wx,wy,px,py,now,sprite:npc.master?null:towns[npc.job][0][3+Math.floor(now/650)%2]});
         visible.push(npc);if(!defer)drawTownActor(npc);continue;
       }
       const {ix,iy}=npc,{x:cx,y:cy}=districtCenter(ix,iy);
@@ -827,7 +831,7 @@ export function createWorldArt(ctx, mask, village) {
     }
     return visible;
   }
-  function drawTownActor(npc){coastArt.shadow(ctx,npc.px,npc.py,12,light);blit(ctx,npc.sprite,npc.px-12,npc.py-23);}
+  function drawTownActor(npc){coastArt.shadow(ctx,npc.px,npc.py,12,light);if(npc.master)masterArt.drawActor(ctx,npc.master,npc.px,npc.py,npc.now);else blit(ctx,npc.sprite,npc.px-12,npc.py-23);}
   function townLabel(npc,marker){
     ctx.font='8px monospace';ctx.textAlign='center';
     const label=npc.character.name;
@@ -847,7 +851,7 @@ export function createWorldArt(ctx, mask, village) {
       if(!npc.visible||(job>=0&&npc.job!==job)||(village>=0&&npc.village!==village))continue;
       if(px!==null){
         const body=Math.abs(px-npc.px)<=15&&py>=npc.py-32&&py<=npc.py+5;
-        const questMarker=npc.job===4&&Math.abs(px-npc.px)<=8&&py>=npc.py-45&&py<=npc.py-32;
+        const questMarker=(npc.job===4||npc.master)&&Math.abs(px-npc.px)<=8&&py>=npc.py-45&&py<=npc.py-32;
         if(!body&&!questMarker)continue;
       }
       const d=(npc.wx-x)**2+(npc.wy-y)**2;
@@ -1033,5 +1037,5 @@ export function createWorldArt(ctx, mask, village) {
     blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
   }
-  return {world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
+  return {masterPortrait:masterArt.portrait,world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
 }

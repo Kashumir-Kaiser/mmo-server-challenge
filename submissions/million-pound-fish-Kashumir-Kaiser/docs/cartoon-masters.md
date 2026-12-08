@@ -1,0 +1,18 @@
+# Câu Cá Vạn Cân / 楚新钓 — character adaptation notes
+
+The four school masters are inspired by characters in the animation created by 楚新钓. All pixel sprites, residences, dialogue and quest concepts in this submission are newly authored interpretations. No footage, screenshots, sound, game assets or meme faces from the original are bundled.
+
+Character names:
+- Biểu Ca (表哥): Eighteen Forms, power; original technique family 降鱼十八钓.
+- Khương Lão (姜佬 / 姜老): Taiji, control; 太极钓法.
+- Biểu Đệ (表弟): cooperation in our game. Crew school and its dialogue are original adaptations, not a claim about canon.
+- Long Điếu Hải (龙钓海): competitive challenger in our game. School and dialogue are original adaptations.
+
+Sources:
+- Creator's episode 129, the cousins' duel: https://www.bilibili.com/video/BV17s421u7pw/
+- Creator's episode list including episode 127 (Eighteen Forms): https://www.bilibili.com/list/1504456933?bvid=BV1qm42157eF&oid=1605417697
+- Interview discussing the creator and cousins: https://i.ifeng.com/c/8cKuUFAPauu
+- Episode 392, Elder Jiang: https://www.douyin.com/video/7557266437295836467
+- Episode 340, Long Diaohai: https://www.douyin.com/video/7524184554865708329
+
+Visual appearance is a stylized interpretation rather than a frame-accurate reconstruction. The game has not obtained a license for the original character IP. Confirm permission or replace the named characters with original ones before public competition distribution. The art source code itself does not rely on third-party assets.

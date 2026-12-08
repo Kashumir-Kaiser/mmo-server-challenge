@@ -324,3 +324,12 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .ferry-select-label{display:block;margin:12px 0 4px;font-size:.85em;font-weight:bold;}
 .ferry-select{width:100%;padding:10px;border:1px solid #78958e;border-radius:5px;background:#24454b;color:#f6e8c4;font:inherit;}
 .ferry-select:focus-visible{outline:2px solid #e8bc75;outline-offset:2px;}
+
+/* Central school masters. Original cached pixel portraits. */
+.master-banner{align-items:center;gap:12px;}
+.master-banner canvas,.ferry-master canvas{image-rendering:pixelated;background:#233d40;border:1px solid #9aab8a;flex:none;}
+.master-speech{border-left:2px solid #ceba83;padding:8px 12px;background:#1e383a;line-height:1.55;}
+.master-quest{display:block;cursor:default;}
+.master-quest p{margin:8px 0;}
+.master-quest button{margin-top:10px;width:100%;}
+.ferry-master:not([hidden]){display:flex;align-items:center;gap:10px;margin:10px 0;}
