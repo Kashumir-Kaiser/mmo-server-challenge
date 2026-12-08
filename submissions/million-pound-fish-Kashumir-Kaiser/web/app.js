@@ -14,7 +14,7 @@ import { fieldPack } from "./pack.js";
 import { checkPosition, checkLimit, CHECK_NAMES } from "./check.js";
 import { createAdvancedChecks } from "./advanced-checks.js";
 import { createFishingUI } from "./fishing-ui.js";
-import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
+import { createHarborUI, createMarketUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
@@ -96,6 +96,7 @@ function atCaptain(){return ferryOrigin()!==null;}
 let ferryPending=null,ferryRide=null,ferryFinish=null,lastFerryOrigin=null,activeMaster=null,activeQuestId=null,masterPending=null,questRefreshAt=-Infinity,schoolLedgerStamp="",supplyPending=null;
 function showPanel(id){
   if(id==="dev-panel"&&!devMode)return;
+  if(panel==='shop'&&id!=='shop')marketUI.close();
   panel=id;
   $("panel").hidden=!id;
   for(const name of ["inventory","shop","social","chart","head-chat","skills","ferry","master-chat","dev-panel"])$(name).hidden=name!==id;
@@ -104,7 +105,7 @@ function showPanel(id){
   $("panel").dataset.panel=id;
   if(id==="skills"){$("skill-timer-note").hidden=!fight;skillUI.renderTree();}
   if(id==="ferry")renderFerry();
-  if(id==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);
+  if(id==="shop"){equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);marketUI.open();}
   if(id==="master-chat")renderMaster();
   if(id==="dev-panel")renderDev();
   $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Village head",skills:"Skill tree",ferry:"Inter-island ferry","master-chat":activeMaster?.name??"Fishing master","dev-panel":"Local testing tools"}[id];
@@ -373,6 +374,7 @@ function game(m) {
     $("page").textContent=(m.page+1)+" / "+m.pages;
     $("creel-empty").hidden=m.items.length!==0;pack.bag(m);
   }
+  if (m.type === 'market_bag') marketUI.receive(m);
   if (m.type === "inventory") {
     inventory=m;
     if(devMode)renderDev();
@@ -400,6 +402,7 @@ function game(m) {
     if(panel==="ferry")renderFerry();
     if(panel==="shop")equipmentUI.render(m,layer===3?centralAt(x,y)?.id??0:0);
     harborUI.inventory(m);pack.update(m);
+    if(panel==='shop')marketUI.refresh();
     if(panel==="inventory")act("bag",{page:bagPage});
     for (const part of ["blank", "line"]) {
       const level = m[part];
@@ -412,13 +415,6 @@ function game(m) {
     $("cash").textContent = m.cash.toLocaleString();
     $("mat").textContent = m.material.toLocaleString();
     $("catchCount").textContent = m.count.toLocaleString();
-    $("latest").textContent = m.fish
-      ? fishName(m.fish[0],m.fish[2])+" · " +
-        m.fish[0].toLocaleString() +
-        " lb · " +
-        m.fish[1] +
-        " coins"
-      : "Your creel is empty.";
     $("gear").textContent =
       "Blank " + (m.blank + 1) + " · Line " + (m.line + 1);
     updateGearArt();
@@ -435,6 +431,7 @@ function game(m) {
       devPending=null;$("dev-feedback").textContent=m.text.slice(5);renderDev();
       if(jumped&&panel==="dev-panel"){showPanel(null);footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.transition=null;mapAt=-Infinity;}
     }
+    marketUI.notice(m.text);
     castRequest.reject(m.text);
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
@@ -612,7 +609,7 @@ $("boat").onclick = () => {
 };
 $("deep").onclick = () => {if(ferryRide)return;if(layer!==2&&!inventory?.deep){note("Complete the quest and upgrade your rod blank before diving.");return;}core(4,5,v=>v.setUint8(4,layer===2?1:2));};
 $("use").onclick = () => core(3, 4);
-for (const id of ["sell", "harvest", "claim"]) $(id).onclick = () => act(id);
+$("claim").onclick = () => act("claim");
 for (const part of ["blank", "line"])
   $(part).onclick = () => act("craft", { part });
 const direction = (k) =>
@@ -719,6 +716,7 @@ const fishingUI=createFishingUI($,(canvas,weight,species)=>art.fishPortrait(canv
 const speciesUI=createSpeciesUI($,art);
 const equipmentUI=createEquipmentUI($,act);
 const harborUI=createHarborUI($,art);
+const marketUI=createMarketUI($,harborUI.marketCatch,act);
 const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
 questUI.reset();
 const journalPlace=()=>layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):layer===1?abyssCell(Math.floor(x/25),Math.floor(y/25))?ABYSS_NAME:centralWaterRegion(x,y)?.name??"Open water":layer===3?(centralAt(x,y)?.name??"Central islands"):ISLAND_NAME+" · "+villagePlace(Math.floor(x/25),Math.floor(y/25),islandIdentity(district().ix,district().iy).name);

@@ -48,6 +48,47 @@ export function commissionInfo(inventory,tick){
   const remaining=Math.max(0,end-tick);
   return {active:true,ready:remaining===0,seconds:Math.ceil(remaining/20),progress:Math.max(0,Math.min(1,1-remaining/100))};
 }
+// Market pages are immutable snapshots; a server revision binds each transaction.
+export function createMarketUI($,preview,send){
+  let active=false,request=0,page=0,snapshot=null,selected=null,pending=false;
+  const option=(value,label)=>{const el=document.createElement('option');el.value=String(value);el.textContent=label;return el;};
+  function render(){
+    const select=$('market-select'),fish=selected===null?null:snapshot?.items[selected];
+    select.replaceChildren(option('','Choose a catch'),...(snapshot?.items||[]).map((f,i)=>option(i,fishName(f[0],f[2])+' · '+f[0].toLocaleString()+' lb')));
+    select.value=selected===null?'':String(selected);
+    select.disabled=!snapshot||!snapshot.items.length||pending;
+    $('market-prev').disabled=!snapshot||page===0||pending;
+    $('market-next').disabled=!snapshot||page+1>=snapshot.pages||pending;
+    $('market-page').textContent=snapshot?(page+1)+' / '+snapshot.pages:'…';
+    $('sell').disabled=$('harvest').disabled=!fish||pending;
+    preview(fish);
+  }
+  function load(target=page){
+    if(!active)return;
+    page=Math.max(0,target);snapshot=null;selected=null;pending=false;
+    request=(request+1)>>>0;render();send('market_bag',{page,request});
+  }
+  function trade(op){
+    if(!active||pending||selected===null||!snapshot?.items[selected])return;
+    const args={revision:snapshot.revision,index:snapshot.page*8+selected};
+    pending=true;render();$('market-feedback').textContent='Awaiting market confirmation…';send(op,args);
+  }
+  $('market-select').onchange=()=>{
+    const raw=$('market-select').value,i=Number(raw);
+    selected=raw!==''&&Number.isInteger(i)&&snapshot?.items[i]?i:null;render();
+  };
+  $('market-prev').onclick=()=>{if(snapshot&&page>0&&!pending)load(page-1);};
+  $('market-next').onclick=()=>{if(snapshot&&page+1<snapshot.pages&&!pending)load(page+1);};
+  $('sell').onclick=()=>trade('sell');$('harvest').onclick=()=>trade('harvest');
+  return {
+    open(){active=true;$('market-feedback').textContent='';load(0);},
+    close(){active=false;snapshot=null;selected=null;pending=false;render();},
+    refresh(){if(active){if(pending)$('market-feedback').textContent='Creel updated. Select your next catch.';load();}},
+    receive(m){if(!active||m.request!==request)return;snapshot=m;page=m.page;selected=null;pending=false;render();},
+    notice(text){if(!active||!text.startsWith('Market:'))return;$('market-feedback').textContent=text.slice(7).trim();if(pending)load();}
+  };
+}
+
 export function createHarborUI($,art){
   const journal=makeJournal(),thumbs=new Map();
   function thumbnail(weight,species){
@@ -97,12 +138,16 @@ export function createHarborUI($,art){
     $('journal-entries').replaceChildren(...rows);
   }
   function record(m,me,place,now){journal.record(m,me,place,now);renderJournal();}
+  function marketCatch(fish){
+    $('shop-catch-image').replaceChildren(...(fish?[thumbnail(fish[0],fish[2])]:[]));
+    $('shop-catch-card').classList.toggle('empty',!fish);
+    $('latest').textContent=fish?fishName(fish[0],fish[2])+' · '+fish[0].toLocaleString()+' lb · '+fish[1].toLocaleString()+' coins':'Choose a catch from your creel.';
+    $('market-yield').textContent=fish?'Harvest: '+fish[3]+' materials'+(fish[4]?' + '+fish[4]+' regional parts':''):'';
+  }
   function inventory(m){
     $('shop-cash').textContent=m.cash.toLocaleString();
     $('shop-mat').textContent=m.material.toLocaleString();
     $('shop-count').textContent=m.count.toLocaleString();
-    $('shop-catch-image').replaceChildren(...(m.fish?[thumbnail(m.fish[0],m.fish[2])]:[]));
-    $('shop-catch-card').classList.toggle('empty',!m.fish);
     for(const name of ['blank','line']){
       const level=m[name],steps=$('tier-'+name).children;
       for(let i=0;i<steps.length;i++)steps[i].dataset.tier=i<=level?'owned':'next';
@@ -129,5 +174,5 @@ export function createHarborUI($,art){
     for(const id of ['cash','mat','catchCount','shop-cash','shop-mat','shop-count'])$(id).textContent='0';
     $('latest').textContent='Your creel is empty.';$('commission').hidden=true;$('claim').hidden=true;lastCommission='';
   }
-  return {creel,record,inventory,commission,reset,renderJournal};
+  return {creel,record,inventory,commission,reset,renderJournal,marketCatch};
 }

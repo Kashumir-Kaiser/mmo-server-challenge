@@ -50,8 +50,9 @@ pub enum Action {
     MasterQuest { quest:u8, cycle:u32, turn_in:bool },
     BuySupplies { order:u32 },
     Bag { page: usize },
-    Sell,
-    Harvest,
+    MarketBag { page: usize, request: u32 },
+    Sell { revision: u32, index: usize },
+    Harvest { revision: u32, index: usize },
     Craft { part: String },
     Forge { fitting:u8 },
     EquipFitting { fitting:u8 },
@@ -95,6 +96,8 @@ struct Gear {
     line: u8,
     // Keep weight and value at the first two wire positions for older clients.
     bag: Vec<(u32, u32, u8)>,
+    // Changes on every catch, trade and dev reset; stale positional requests cannot spend another fish.
+    bag_revision: u32,
     species_seen:u32,
     regional_parts:[u32;4],
     blueprints:u8,
@@ -466,7 +469,7 @@ impl Fishery {
                     g.bosses=crate::bosses::Record::default();
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
-                let (ferry_order,supply_orders)=(g.ferry_order,g.supply_orders);
+                let (ferry_order,supply_orders,bag_revision)=(g.ferry_order,g.supply_orders,g.bag_revision);
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
@@ -474,7 +477,7 @@ impl Fishery {
                     Preset::Bosses=>unreachable!(),
                 };
                 // Keep order generations monotonic across test resets.
-                g.ferry_order=ferry_order;g.supply_orders=supply_orders;
+                g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);
                 self.inventory(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
@@ -557,6 +560,19 @@ impl Fishery {
                 let page = page.min(pages - 1);
                 let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
                 self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
+            }
+            Action::MarketBag { page, request } => {
+                if !place.shop() || !place.still || self.roles.contains_key(&id) {
+                    return self.notice(id, "Market: Stand still at a market outside a fishing encounter.");
+                }
+                let g = &self.accounts[&self.tokens[&id]];
+                let pages = g.bag.len().div_ceil(8).max(1);
+                let page = page.min(pages - 1);
+                let items: Vec<_> = g.bag.iter().rev().skip(page * 8).take(8).map(|&(w,v,s)|
+                    (w,v,s,harvest_materials(w,s),crate::species::regional_drop(s).map_or(0,|(_,amount)|amount))
+                ).collect();
+                self.out.push((id,json!({"type":"market_bag","request":request,"revision":g.bag_revision,
+                    "page":page,"pages":pages,"items":items})));
             }
             Action::Travel { destination,order } => {
                 let Some(origin)=place.port() else {return self.notice(id, "Ferry: Meet the ferry captain on foot at the pier.");};
@@ -786,17 +802,25 @@ impl Fishery {
                 if let Err(reason)=g.fittings.equip(fitting){return self.notice(id,&format!("Workshop: {reason}"));}
                 self.inventory(id);self.notice(id,if fitting==0{"Workshop: Fitting removed."}else{"Workshop: Fitting equipped."});
             }
-            Action::Sell | Action::Harvest | Action::Craft { .. } | Action::Claim => {
-                if !place.shop() {
-                    return self.notice(id, "Visit the blue-awning shop at the pier.");
+            Action::Sell { .. } | Action::Harvest { .. } | Action::Craft { .. } | Action::Claim => {
+                if !place.shop() || !place.still || self.roles.contains_key(&id) {
+                    return self.notice(id, "Market: Stand still at a market outside a fishing encounter.");
                 }
                 let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 match action {
-                    Action::Sell | Action::Harvest => {
-                        let Some((weight, value, species)) = g.bag.pop() else {
-                            return self.notice(id, "Your creel is empty.");
+                    Action::Sell { revision, index } | Action::Harvest { revision, index } => {
+                        if revision != g.bag_revision {
+                            return self.notice(id, "Market: Creel changed. Select the catch again.");
+                        }
+                        let Some(next) = g.bag_revision.checked_add(1) else {
+                            return self.notice(id, "Market: Transaction limit reached.");
                         };
-                        if matches!(action, Action::Sell) {
+                        let Some(slot) = g.bag.len().checked_sub(1).and_then(|last| last.checked_sub(index)) else {
+                            return self.notice(id, "Market: That catch is no longer available.");
+                        };
+                        let (weight, value, species) = g.bag.remove(slot);
+                        g.bag_revision = next;
+                        if matches!(action, Action::Sell { .. }) {
                             g.cash = g.cash.saturating_add(value as u64)
                         } else {
                             g.material = g.material.saturating_add(harvest_materials(weight, species));
@@ -936,6 +960,7 @@ impl Fishery {
                 let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
                 let mut cash = if m.id == winner {
                     g.bag.push((f.weight, f.value, f.species));
+                    g.bag_revision = g.bag_revision.saturating_add(1);
                     g.species_seen|=1u32<<(f.species-1);
                     g.blueprints|=crate::species::blueprint(f.species);
                     let gear=g.quest_gear();g.master_quests.credit(crate::quest::Event::Equipment(gear));
@@ -1170,7 +1195,7 @@ mod tests {
         f.members[0].answer = Some((10, 150));
         game.resolve(1, 20, &mut rng);
         assert!(game.accounts[&token].first_fish == FirstFish::Ready);
-        game.act(1, dock(), None, Action::Sell, 21, false, &mut rng);
+        game.act(1, dock(), None, Action::Sell { revision: 1, index: 0 }, 21, false, &mut rng);
         game.act(1, dock(), None, quest(true), 22, false, &mut rng);
         assert_eq!(game.accounts[&token].material, 0);
         for tick in [23, 24] {
@@ -1227,14 +1252,72 @@ mod tests {
         assert_eq!(g.species_seen,1<<6);assert_eq!(g.blueprints,1);
         let i=&crate::harbor::islands()[0];
         let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
-        game.act(1,shop,None,Action::Harvest,21,false,&mut rng);
-        game.act(1,shop,None,Action::Harvest,22,false,&mut rng);
+        game.act(1,shop,None,Action::Harvest { revision: 1, index: 0 },21,false,&mut rng);
+        game.act(1,shop,None,Action::Harvest { revision: 1, index: 0 },22,false,&mut rng);
         let g=&game.accounts[&token];
         assert!(g.bag.is_empty());assert_eq!(g.material,10);assert_eq!(g.regional_parts,[3,0,0,0]);
         game.disconnect(1);
         game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},23,false,&mut rng);
         assert_eq!(game.accounts[&token].regional_parts,[3,0,0,0]);
         assert_eq!(game.accounts[&token].blueprints,1);
+    }
+    #[test]
+    fn market_selection_is_revision_bound_and_reconnect_safe() {
+        let mut game=Fishery::default();
+        let mut rng=SplitMix64(90);
+        let shop=dock();
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        let g=game.accounts.get_mut(&token).unwrap();
+        g.bag=vec![(100,35,1),(200,60,1),(300,85,2)];
+        g.bag_revision=7;
+        game.act(1,shop,None,Action::MarketBag{page:0,request:9},1,false,&mut rng);
+        let reply=&game.out.last().unwrap().1;
+        assert_eq!(reply["request"],9);assert_eq!(reply["revision"],7);
+        assert_eq!(reply["items"][1],json!([200,60,1,2,0]));
+        let sell=||Action::Sell{revision:7,index:1};
+        game.act(1,Place{still:false,..shop},None,sell(),2,false,&mut rng);
+        assert_eq!(game.accounts[&token].bag.len(),3);
+        game.act(1,shop,None,Action::Sell{revision:7,index:usize::MAX},3,false,&mut rng);
+        assert_eq!(game.accounts[&token].cash,0);
+        game.act(1,shop,None,sell(),4,false,&mut rng);
+        assert_eq!(game.accounts[&token].bag,vec![(100,35,1),(300,85,2)]);
+        assert_eq!(game.accounts[&token].cash,60);
+        game.act(1,shop,None,sell(),5,false,&mut rng);
+        assert_eq!(game.accounts[&token].cash,60);
+        game.disconnect(1);
+        game.act(2,shop,None,Action::Resume{token:Some(token.clone())},6,false,&mut rng);
+        game.act(2,shop,None,sell(),7,false,&mut rng);
+        assert_eq!(game.accounts[&token].bag_revision,8);
+        game.act(2,shop,None,Action::Cast,8,false,&mut rng);
+        game.act(2,shop,None,Action::Harvest{revision:8,index:1},9,false,&mut rng);
+        assert_eq!(game.accounts[&token].material,0);
+        let f=game.fights.get_mut(&2).unwrap();
+        f.remaining=1;f.members[0].answer=Some((10,150));
+        game.resolve(2,20,&mut rng);
+        game.act(2,shop,None,Action::Harvest{revision:8,index:1},21,false,&mut rng);
+        assert_eq!(game.accounts[&token].bag_revision,9);
+        assert_eq!(game.accounts[&token].material,0);
+        game.act(2,shop,None,Action::Harvest{revision:9,index:2},22,false,&mut rng);
+        assert_eq!(game.accounts[&token].material,1);
+        assert_eq!(game.accounts[&token].bag.len(),2);
+        assert_eq!(game.accounts[&token].bag_revision,10);
+    }
+    #[test]
+    fn market_page_is_bounded_and_legacy_unaddressed_sales_rejected() {
+        assert!(command(br#"{"op":"sell"}"#).is_none());
+        assert!(command(br#"{"op":"harvest"}"#).is_none());
+        let mut game=Fishery::default();let mut rng=SplitMix64(91);let shop=dock();
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let g=game.accounts.get_mut(&game.tokens[&1]).unwrap();
+        g.bag=(1..=19).map(|w|(w,w,1)).collect();g.bag_revision=19;
+        game.act(1,shop,None,Action::MarketBag{page:usize::MAX,request:1},1,false,&mut rng);
+        let reply=&game.out.last().unwrap().1;
+        assert_eq!(reply["page"],2);assert_eq!(reply["pages"],3);
+        assert_eq!(reply["items"].as_array().unwrap().len(),3);
+        assert_eq!(reply["items"][2][0],1);
+        game.act(1,shop,None,Action::Sell{revision:19,index:18},2,false,&mut rng);
+        assert_eq!(game.accounts[&game.tokens[&1]].bag[0].0,2);
     }
     #[test]
     fn forge_is_regional_equip_is_safe_and_guard_does_not_hide_misses(){

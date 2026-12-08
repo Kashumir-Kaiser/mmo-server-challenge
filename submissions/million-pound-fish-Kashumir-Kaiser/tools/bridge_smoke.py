@@ -68,6 +68,12 @@ class Angler:
     async def act(self, op, **args):
         await self.send(176, json.dumps(dict(op=op, **args)).encode())
 
+    async def market_page(self, page=0):
+        request = self.latest.get('market_bag', {}).get('request', 0) + 1
+        await self.act('market_bag', page=page, request=request)
+        await self.until(lambda: self.latest.get('market_bag', {}).get('request') == request)
+        return self.latest['market_bag']
+
     async def core(self, op, fmt, *args):
         self.seq += 1
         await self.send(op, struct.pack('<I'+fmt, self.seq, *args))
@@ -275,7 +281,8 @@ async def main(url):
                 await deep.until(lambda:'fight' in deep.latest)
                 await fish([deep],deep)
             count=deep.latest['inventory']['count']
-            await deep.act('sell')
+            market = await deep.market_page()
+            await deep.act('sell', revision=market['revision'], index=0)
             await deep.until(lambda:deep.latest['inventory']['count']<count)
         cash=deep.latest['inventory']['cash']
         await physical_ferry(deep,(9787.5,8262.5,0))
@@ -324,8 +331,15 @@ async def main(url):
         assert restored.latest['inventory']['boat'] and restored.latest['inventory']['deep']
         balance=restored.latest['inventory']['cash']
         await physical_ferry(restored,(9712.5,7637.5,0))
-        await restored.act('sell')
+        market = await restored.market_page()
+        assert market['items'][0][0] == 1_000_000
+        await restored.act('sell', revision=market['revision'], index=0)
         await restored.until(lambda: restored.latest['inventory']['cash'] == balance+10_000)
+        remaining = restored.latest['inventory']['count']
+        await restored.act('sell', revision=market['revision'], index=0)
+        await restored.until(lambda: 'Creel changed' in restored.latest.get('notice', {}).get('text', ''))
+        assert restored.latest['inventory']['count'] == remaining
+        assert restored.latest['inventory']['cash'] == balance+10_000
         print('All three boss phases landed, reconnect restored the trophy, sale credited exactly once.')
     finally:
         await asyncio.gather(*(p.close() for p in players), return_exceptions=True)
