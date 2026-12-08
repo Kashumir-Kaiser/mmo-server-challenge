@@ -47,7 +47,8 @@ pub enum Action {
     Join { target: u32 },
     Leave,
     Check { round: u64, log: Vec<[u16; 2]> },
-    Travel { destination: u8 },
+    Travel { destination: u8, order: u32 },
+    FinishTravel { order: u32, cancel: bool },
     FirstFish { turn_in: bool },
     MasterQuest { quest:u8, cycle:u32, turn_in:bool },
     BuySupplies { order:u32 },
@@ -105,7 +106,8 @@ struct Gear {
     check_order: [u8; 4],
     check_cursor: usize,
     last_check: Option<u8>,
-    last_travel: Option<u32>,
+    ferry_order:u32,
+    ferry_ticket:Option<u8>,
 }
 struct Member {
     id: u32,
@@ -149,7 +151,6 @@ pub struct Fishery {
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
-    transfers: Vec<(u32,u8)>,
 }
 
 fn token() -> String {
@@ -327,7 +328,7 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn skill_snapshot(round:u64,m:&Member)->Value{
         json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"damage":m.breaks,"misses":m.misses})
@@ -467,7 +468,7 @@ impl Fishery {
                 let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
                 self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
             }
-            Action::Travel { destination } => {
+            Action::Travel { destination,order } => {
                 let Some(origin)=place.port() else {return self.notice(id, "Meet the ferry captain on foot at the pier.");};
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id, "Stop at the ferry captain before departing.");
@@ -480,17 +481,36 @@ impl Fishery {
                 if g.first_fish != FirstFish::Complete {
                     return self.notice(id, "Complete Old Tern's first-fish quest before leaving.");
                 }
-                if g.last_travel.is_some_and(|last| tick.saturating_sub(last) < 40) {
-                    return self.notice(id,"The ferry is still docking. Try again in a moment.");
+                if g.ferry_ticket.is_some(){
+                    self.inventory(id);
+                    return self.notice(id,"Ferry: Resume or discard your existing ticket first.");
                 }
+                if order!=g.ferry_order{
+                    self.inventory(id);
+                    return self.notice(id,"Ferry: Ticket order changed. Reopen the passage office.");
+                }
+                let Some(next)=g.ferry_order.checked_add(1)else{return self.notice(id,"Ferry: Ticket limit reached.");};
                 if g.cash < fare {
                     return self.notice(id, "Sell catches to afford the 25-coin ferry fare.");
                 }
                 g.cash -= fare;
-                g.last_travel = Some(tick);
-                self.transfers.push((id,destination));
+                g.ferry_order=next;
+                g.ferry_ticket=Some(destination);
                 self.inventory(id);
-                self.notice(id, "Passage accepted. Welcome aboard.");
+                self.notice(id, "Ferry: Passage accepted. Follow the physical crossing.");
+            }
+            Action::FinishTravel { order,cancel } => {
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let Some(destination)=g.ferry_ticket else{return self.inventory(id);};
+                if g.ferry_order!=order{return self.inventory(id);}
+                if !cancel&&(!place.still||place.port()!=Some(destination)||self.roles.contains_key(&id)){
+                    return self.notice(id,"Ferry: Stop beside the destination captain to complete passage.");
+                }
+                // An arrival only closes a ticket, and cannot move or unlock
+                // a player. Cancellation does not refund a consumed fare.
+                g.ferry_ticket=None;
+                self.inventory(id);
+                self.notice(id,if cancel{"Ferry: Ticket discarded."}else{"Ferry: Arrived at your destination."});
             }
             cast @ (Action::Cast | Action::CastBoss{..}) => {
                 let requested=match cast{Action::CastBoss{boss}=>Some(boss),_=>None};
@@ -939,7 +959,6 @@ pub enum Input {
 pub struct Reply {
     pub frames: Vec<(u32, Vec<u8>)>,
     pub players: Vec<(u32, u8, bool, bool)>,
-    pub transfers: Vec<(u32,u8)>,
     deadline: Option<u32>,
 }
 pub struct Worker {
@@ -990,7 +1009,6 @@ impl Worker {
                     if results
                         .send(Reply {
                             players,
-                            transfers: std::mem::take(&mut game.transfers),
                             frames,
                             deadline,
                         })
@@ -1423,45 +1441,42 @@ mod tests {
     }
     #[test]
     fn starter_progression_and_paid_ferry() {
-        let mut game = Fishery::default();
-        let mut rng = SplitMix64(9);
-        let head = Place {x:9437.5,y:7712.5,..dock()};
-        let captain = Place {x:9787.5,..dock()};
-        game.act(1, captain, None, Action::Travel { destination:1 }, 0, false, &mut rng);
-        let token = game.tokens[&1].clone();
-        assert!(!game.boat(1)); assert!(!game.deep(1)); assert!(game.transfers.is_empty());
-        game.act(1, head, None, Action::FirstFish{turn_in:false}, 1, false, &mut rng);
-        game.act(1, dock(), None, Action::Cast, 2, false, &mut rng);
-        let f = game.fights.get_mut(&1).unwrap();
-        f.remaining=1; f.members[0].answer=Some((10,150));
-        game.resolve(1,20,&mut rng);
-        assert!(!game.boat(1));
+        let mut game=Fishery::default();let mut rng=SplitMix64(9);
+        let head=Place{x:9437.5,y:7712.5,..dock()};
+        let captain=Place{x:9787.5,..dock()};
+        let buy=|destination,order|Action::Travel{destination,order};
+        let finish=|order,cancel|Action::FinishTravel{order,cancel};
+        game.act(1,captain,None,buy(1,0),0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        assert!(!game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&token].ferry_ticket,None);
+        game.act(1,head,None,Action::FirstFish{turn_in:false},1,false,&mut rng);
+        game.act(1,dock(),None,Action::Cast,2,false,&mut rng);
+        let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));
+        game.resolve(1,20,&mut rng);assert!(!game.boat(1));
         game.act(1,head,None,Action::FirstFish{turn_in:true},21,false,&mut rng);
-        assert!(game.boat(1)); assert!(!game.deep(1));
-        game.act(1,captain,None,Action::Travel { destination:1 },22,false,&mut rng);
-        assert!(game.transfers.is_empty());
+        assert!(game.boat(1));assert!(!game.deep(1));
+        game.act(1,captain,None,buy(1,0),22,false,&mut rng);assert_eq!(game.accounts[&token].ferry_ticket,None);
         game.accounts.get_mut(&token).unwrap().cash=50;
-        game.act(1,captain,None,Action::Travel { destination:1 },23,false,&mut rng);
-        game.act(1,captain,None,Action::Travel { destination:1 },24,false,&mut rng);
-        assert_eq!(game.transfers,vec![(1,1)]);
-        assert_eq!(game.accounts[&token].cash,25);
-        let (x,y,layer)=crate::harbor::arrival(1).unwrap();
-        let central=Place{x,y,layer,still:true};
-        game.act(1,central,None,Action::Travel{destination:1},64,false,&mut rng);
-        game.act(1,central,None,Action::Travel{destination:255},65,false,&mut rng);
-        assert_eq!(game.transfers.len(),1);
-        game.act(1,central,None,Action::Travel{destination:2},66,false,&mut rng);
-        assert_eq!(game.accounts[&token].cash,0);
-        assert_eq!(game.transfers,vec![(1,1),(1,2)]);
-        let (x,y,layer)=crate::harbor::arrival(2).unwrap();
-        game.act(1,Place{x,y,layer,still:true},None,Action::Travel{destination:0},107,false,&mut rng);
-        assert_eq!(game.transfers,vec![(1,1),(1,2),(1,0)]);
-        assert_eq!(game.accounts[&token].cash,0);
-        game.accounts.get_mut(&token).unwrap().blank=1;
-        assert!(game.deep(1));
-        game.disconnect(1);
-        game.act(2,head,None,Action::Resume{token:Some(token)},150,false,&mut rng);
-        assert!(game.boat(2)); assert!(game.deep(2));
+        game.act(1,captain,None,buy(1,0),23,false,&mut rng);
+        game.act(1,captain,None,buy(1,0),24,false,&mut rng);
+        assert_eq!(game.accounts[&token].ferry_ticket,Some(1));assert_eq!(game.accounts[&token].ferry_order,1);assert_eq!(game.accounts[&token].cash,25);
+        game.act(1,captain,None,finish(1,false),25,false,&mut rng);assert_eq!(game.accounts[&token].ferry_ticket,Some(1));
+        // Reconnect at the starter spawn: the purchased crossing remains available.
+        game.disconnect(1);game.act(2,head,None,Action::Resume{token:Some(token.clone())},26,false,&mut rng);
+        assert_eq!(game.accounts[&token].ferry_ticket,Some(1));
+        let (x,y,layer)=crate::harbor::arrival(1).unwrap();let central=Place{x,y,layer,still:true};
+        game.act(2,central,None,finish(1,false),64,false,&mut rng);assert_eq!(game.accounts[&token].ferry_ticket,None);
+        game.act(2,central,None,buy(1,1),65,false,&mut rng);
+        game.act(2,central,None,buy(255,1),66,false,&mut rng);
+        game.act(2,central,None,buy(2,0),67,false,&mut rng);assert_eq!(game.accounts[&token].cash,25);
+        game.act(2,central,None,buy(2,1),68,false,&mut rng);
+        assert_eq!(game.accounts[&token].cash,0);assert_eq!(game.accounts[&token].ferry_ticket,Some(2));
+        game.act(2,central,None,finish(1,true),69,false,&mut rng);assert_eq!(game.accounts[&token].ferry_ticket,Some(2));
+        let (x,y,layer)=crate::harbor::arrival(2).unwrap();let second=Place{x,y,layer,still:true};
+        game.act(2,second,None,finish(2,false),107,false,&mut rng);
+        game.act(2,second,None,buy(0,2),108,false,&mut rng);assert_eq!(game.accounts[&token].ferry_ticket,Some(0));assert_eq!(game.accounts[&token].cash,0);
+        game.act(2,second,None,finish(3,true),109,false,&mut rng);assert_eq!(game.accounts[&token].ferry_ticket,None);
+        game.accounts.get_mut(&token).unwrap().blank=1;assert!(game.deep(2));
         assert!(!Place{x:1250.+812.5,y:1250.+612.5,..dock()}.dock());
     }
     #[test]

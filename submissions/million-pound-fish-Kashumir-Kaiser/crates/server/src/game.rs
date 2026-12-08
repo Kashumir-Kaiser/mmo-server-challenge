@@ -275,15 +275,7 @@ impl World {
                     p.deep = deep
                 }
             }
-            for (id,destination) in reply.transfers {
-                if let (Some(&slot),Some((x,y,layer))) = (self.ids.get(&id),crate::harbor::arrival(destination)) {
-                    let p = self.players[slot].as_mut().unwrap();
-                    if p.boat && self.map.allowed_at(x,y,layer) {
-                        p.x=x; p.y=y; p.layer=layer; p.dir=(0.,0.); p.role=0; p.armed=false;
-                        self.fish.inputs.push(Input::Leave(id));
-                    }
-                }
-            }
+            // Extension replies never write player positions or layers.
         }
         self.fish.flush(self.tick);
     }
