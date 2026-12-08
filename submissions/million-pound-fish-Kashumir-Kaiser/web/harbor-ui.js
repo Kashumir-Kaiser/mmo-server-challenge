@@ -2,6 +2,7 @@
 // not an authoritative lifetime record or replacement for the creel.
 import { fishArtKey,fishName,speciesById } from './fish-visuals.js';
 import {upgradeCost,canUpgrade,rodDescription} from './balance.js';
+import {ingredientFor} from './spirit-ui.js';
 export function makeJournal(limit=40){
   let rows=[],caught=0,crew=0,ended=0,best=0,coins=0,legends=0;
   function reset(){rows=[];caught=0;crew=0;ended=0;best=0;coins=0;legends=0;}
@@ -143,7 +144,8 @@ export function createHarborUI($,art){
     $('shop-catch-image').replaceChildren(...(fish?[thumbnail(fish[0],fish[2])]:[]));
     $('shop-catch-card').classList.toggle('empty',!fish);
     $('latest').textContent=fish?fishName(fish[0],fish[2])+' · '+fish[0].toLocaleString()+' lb · '+fish[1].toLocaleString()+' coins':'Choose a catch from your creel.';
-    $('market-yield').textContent=fish?'Harvest: '+fish[3]+' materials'+(fish[4]?' + '+fish[4]+' regional parts':''):'';
+    const ingredient=fish&&ingredientFor(fish[2]);
+    $('market-yield').textContent=fish?'Harvest: '+fish[3]+' materials'+(fish[4]?' + '+fish[4]+' regional parts':'')+(ingredient?' + 1 '+ingredient.name+' (if stock has room)':''):'';
   }
   function inventory(m){
     $('shop-cash').textContent=m.cash.toLocaleString();

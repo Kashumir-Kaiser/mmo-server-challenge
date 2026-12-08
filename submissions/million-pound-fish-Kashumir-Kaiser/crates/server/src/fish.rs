@@ -66,6 +66,7 @@ pub enum Action {
     BuySkiffItem { item:u8, revision:u32 },
     EquipSkiffItem { slot:u8, item:u8, revision:u32 },
     BuySupply { item:u8, quantity:u8, revision:u32 },
+    CraftSpirit { recipe:u8, revision:u32, target_revision:u32 },
     SelectBait { item:u8, revision:u32 },
     Recover { item:u8, revision:u32, round:u64 },
     EquipSkill { slot:u8, skill:u8 },
@@ -121,6 +122,7 @@ struct Gear {
     fittings:crate::equipment::Loadout,
     tackle:crate::tackle::Loadout,
     supplies:crate::supplies::Stock,
+    spirit:crate::spirit::Stock,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -253,7 +255,7 @@ impl Gear {
         }
         g.fittings.equip(1).expect("dev active fitting");
         g.tackle=crate::tackle::Loadout::dev_everything();
-        g.supplies=crate::supplies::Stock::dev_everything();
+        g.supplies=crate::supplies::Stock::dev_everything();g.spirit=crate::spirit::Stock::dev_everything();
         g.skiff=crate::skiff::Rig::dev_everything();
         g.bag=(1..=crate::species::COUNT as u8).filter_map(crate::species::dev_sample).collect();
         g.dev_supplies();
@@ -448,6 +450,10 @@ impl Fishery {
         let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
         self.out.push((id,json!({"type":"relics","record":record})));
     }
+    fn spirit(&mut self,id:u32){
+        let record=self.accounts[&self.tokens[&id]].spirit.snapshot();
+        self.out.push((id,json!({"type":"spirit","record":record})));
+    }
     fn supplies(&mut self,id:u32){
         let stock=self.accounts[&self.tokens[&id]].supplies.snapshot();
         self.out.push((id,json!({"type":"supplies","record":stock})));
@@ -543,11 +549,11 @@ impl Fishery {
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
                 self.progression(id);
-                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);
+                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);
             }
         }
         match action {
-            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id); }
+            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id); }
             Action::SetStance { revision, school } => {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
@@ -596,15 +602,17 @@ impl Fishery {
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
+                let spirit_revision=g.spirit.revision;
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
                     Preset::Fresh=>Gear::default(),
                     Preset::Bosses=>unreachable!(),
                 };
+                g.spirit.revision=spirit_revision.saturating_add(1);
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
-                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.notice(id,match preset{
+                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
                     Preset::Fresh=>"Dev: Fresh player progression restored.",
@@ -793,7 +801,7 @@ impl Fishery {
                 }else{
                     let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                     let eligible=if let Some(z)=dive_zone{z!=crate::species::LEVIATHAN_LAIR}else{region.is_some_and(|r|(1..=4).contains(&r))};
-                    let bias=if let Some((item,bias))=g.supplies.take_bait(eligible){bait_spent=item;bias}else{Default::default()};
+                    let bias=if let Some((item,bias))=g.supplies.take_bait_at(eligible,if dive_zone.is_some(){None}else{region}){bait_spent=item;bias}else{Default::default()};
                     let local_shoal=crate::species::regional_shoal(place.x,place.y,place.layer);
                     let mutations=crate::species::mutation_eligible(place.layer,local_shoal,g.progression.rank,g.blank);
                     let environment=crate::conditions::cast_bonus(tick,place.x,place.y,region,dive_zone);
@@ -811,7 +819,7 @@ impl Fishery {
                                 }
                             }
                         }
-                        crate::species::select_field(region,shoal||local_shoal,false,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),mutations,environment,event,secret,rng)
+                        crate::species::select_field(region,shoal||local_shoal,false,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),mutations,environment,event,secret,crate::supplies::spirit_region(bait_spent)==region&&region.is_some(),rng)
                     }
                 };
                 let f = Fight {
@@ -1000,6 +1008,30 @@ impl Fishery {
                 }
                 self.skiff(id);self.notice(id,"Skiff: Loadout updated.");
             }
+            Action::CraftSpirit{recipe,revision,target_revision}=>{
+                if !place.shop()||!place.still||self.roles.contains_key(&id){return self.notice(id,"Spirit: Stand still at the home market outside fishing.");}
+                let Some(r)=crate::spirit::recipe(recipe)else{return self.notice(id,"Spirit: Unknown recipe.");};
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let region=crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0);
+                let license=g.first_fish==FirstFish::Complete;
+                let result=(||->Result<(),&'static str>{
+                    let next=g.spirit.prepare(r,revision,region,license,g.progression.rank)?;
+                    match r.kind{
+                        crate::spirit::Kind::Bait=>{
+                            if g.cash<r.coins||g.material<r.materials{return Err("Not enough coins or materials.");}
+                            g.supplies.craft_bait(r.target,r.output,target_revision)?;
+                            g.cash-=r.coins;g.material-=r.materials;
+                        }
+                        crate::spirit::Kind::Component=>{
+                            let a=crate::tackle::Access{license,rank:g.progression.rank,blank:g.blank,line:g.line,blueprints:g.blueprints,boss_cleared:g.bosses.cleared(),region};
+                            g.tackle.forge_spirit(r.target,target_revision,a,&mut g.cash,&mut g.material,&mut g.regional_parts)?;
+                        }
+                    }
+                    g.spirit.consume(r,next);Ok(())
+                })();
+                self.inventory(id);self.spirit(id);self.supplies(id);self.relics(id);
+                match result{Ok(())=>self.notice(id,"Spirit: Recipe completed."),Err(reason)=>self.notice(id,&format!("Spirit: {reason}"))}
+            }
             Action::BuySupply { item,quantity,revision } => {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
                     return self.notice(id,"Supplies: Buy supplies at a market while stationary, outside a fight.");
@@ -1096,6 +1128,7 @@ impl Fishery {
                     return self.notice(id, "Market: Stand still at a market outside a fishing encounter.");
                 }
                 let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let mut spirit_changed=false;
                 match action {
                     Action::Sell { revision, index } | Action::Harvest { revision, index } => {
                         if revision != g.bag_revision {
@@ -1113,6 +1146,7 @@ impl Fishery {
                             g.cash = g.cash.saturating_add(value as u64)
                         } else {
                             g.material = g.material.saturating_add(harvest_materials(weight, species));
+                            spirit_changed=g.spirit.harvest(species);
                             if let Some((region,amount))=crate::species::regional_drop(species){g.regional_parts[region]=g.regional_parts[region].saturating_add(amount);}
                             if let Some(island)=crate::quest::shop_region(place.x,place.y,place.layer){
                                 g.master_quests.credit(crate::quest::Event::Harvest{island,weight,species});
@@ -1150,7 +1184,7 @@ impl Fishery {
                     },
                     _ => unreachable!(),
                 }
-                self.inventory(id)
+                self.inventory(id);if spirit_changed{self.spirit(id);}
             }
         }
     }
@@ -1865,7 +1899,7 @@ mod tests {
         game.resolve(1,60,&mut rng);
         let round=game.fights[&1].round;
         game.act(1,deep,None,Action::Recover{item:5,revision:7,round},61,false,&mut rng);
-        assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0,4,0,0,4,4]);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0,4,0,0,4,4,0,0,0,0]);
         game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},62,false,&mut rng);
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="supplies"&&v["record"]["revision"]==7));
     }
@@ -2087,6 +2121,32 @@ mod tests {
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
+    fn spirit_harvest_and_craft_are_atomic_and_reconnect_safe(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(342);
+        let i=&crate::harbor::islands()[0];let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=8;g.cash=10000;g.material=100;g.blank=4;g.line=4;g.blueprints=15;g.regional_parts=[100;4];g.bag=vec![(800,200,23),(6000,1000,54),(6000,1000,54)];}
+        game.act(1,shop,None,Action::Harvest{revision:0,index:2},1,false,&mut rng);
+        game.act(1,shop,None,Action::Harvest{revision:0,index:2},2,false,&mut rng);
+        assert_eq!(game.accounts[&key].spirit.revision,1);
+        let craft=Action::CraftSpirit{recipe:1,revision:1,target_revision:0};
+        game.act(1,shop,None,craft,3,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[6],3);
+        game.act(1,shop,None,Action::CraftSpirit{recipe:1,revision:1,target_revision:0},4,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[6],3);
+        game.act(1,shop,None,Action::Harvest{revision:1,index:0},5,false,&mut rng);
+        game.act(1,shop,None,Action::Harvest{revision:2,index:0},6,false,&mut rng);
+        let g=&game.accounts[&key];let before=(g.cash,g.material,g.regional_parts,g.spirit.revision);
+        game.act(1,shop,None,Action::CraftSpirit{recipe:5,revision:4,target_revision:0},7,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.regional_parts,g.spirit.revision),before);
+        game.accounts.get_mut(&key).unwrap().bosses.clear(crate::bosses::definition(1).unwrap());
+        game.act(1,shop,None,Action::CraftSpirit{recipe:5,revision:4,target_revision:0},8,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!(g.cash,before.0-825);assert_eq!(g.material,before.1-21);assert_eq!(g.regional_parts[0],before.2[0]-6);assert_eq!(g.spirit.revision,5);assert_eq!(g.tackle.snapshot(8).0,4);
+        game.disconnect(1);game.act(2,shop,None,Action::Resume{token:Some(key)},9,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="spirit"&&v["record"]["revision"]==5));
     }
     #[test]
     fn hidden_ground_discovery_and_exclusive_catch_persist(){
@@ -3013,6 +3073,7 @@ mod tests {
         assert_eq!(g.skiff.snapshot(),(127,0,0,0));
         assert_eq!(g.tackle.refinement_snapshot(),(0,[99;4]));
         assert_eq!(g.supplies.snapshot().stock,[99;crate::supplies::COUNT]);
+        assert_eq!(serde_json::to_value(g.spirit.snapshot()).unwrap()["stock"],json!(vec![99;12]));
         assert_eq!(g.learned_skills(),crate::skills::ALL_MASK);
         assert_eq!(g.skill_loadout.slots(),[9,10,11,12]);
         assert_eq!(g.master_quests.permits(),15);assert!(g.master_quests.completed(42));

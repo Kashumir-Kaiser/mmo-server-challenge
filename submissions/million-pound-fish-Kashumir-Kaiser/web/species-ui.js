@@ -6,6 +6,7 @@ import {CENTRAL_ISLANDS,centralShoal} from './central-islands.js';
 import {shoalConditionLine} from './conditions-ui.js';
 import {roamerBySpecies,roamerRequirement,roamerTrackLabel,roamerViews} from './roamer-ui.js';
 import {FIELD_GROUNDS,groundKnown,groundRequirement,migrationViews,migrationLabel} from './field-ui.js';
+import {ingredientFor} from './spirit-ui.js';
 export function speciesRows(inventory,extra=0,field=0){
   const seen=inventory?.species_seen??0;
   return SPECIES.map(s=>({species:s,known:isDiscovered(seen,s.id,extra,field),habitat:HABITATS[s.region],weight:fishWeightRange(s)}));
@@ -42,6 +43,7 @@ export function createSpeciesUI($,art){
         if(s.roamer){el.dataset.roamer='true';detail.textContent+=' · Migrating giant';hint.textContent=s.behavior+' · '+roamerRequirement(roamerBySpecies(s.id));}
         if(s.secret){const g=FIELD_GROUNDS[s.region-1];el.dataset.secret='true';detail.textContent+=' · Hidden cultivation ground';hint.textContent=(groundKnown(g,grounds)?g.name+' · 20% exclusive catch':g.clue)+' · '+groundRequirement(g)+(row.known?' · '+s.behavior:'');}
         if(boss)hint.textContent=(bossCleared(m,boss)?'Challenge cleared':bossPermitted(m,boss)?'Permit earned · challenge offshore':'Complete all five school chapters')+' · '+(row.known?'Specimen recorded':'Win the catch to record the specimen');
+        const ingredient=ingredientFor(s.id);if(ingredient&&row.known)hint.textContent+=' · Harvest: '+ingredient.name+' ×1';
         info.append(title,detail,hint);el.append(portrait,info);section.append(el);
       }
       return section;

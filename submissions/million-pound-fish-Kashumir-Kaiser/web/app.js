@@ -36,6 +36,7 @@ import {createEquipmentUI,fittingById} from './equipment-ui.js';
 import {createTackleUI} from './tackle-ui.js';
 import {createSkiffUI} from './skiff-ui.js';
 import {createSuppliesUI} from './supplies-ui.js';
+import {createSpiritUI} from './spirit-ui.js';
 import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,QUEST_CATEGORIES,categoryName,questStory,schoolSummary,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability,validTideContractRows,mergeQuestSnapshots} from './master-quest-ui.js';
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -115,7 +116,7 @@ function showPanel(id){
   $("panel").dataset.panel=id;
   if(id==="skills"){$("skill-timer-note").hidden=!fight;skillUI.renderTree();}
   if(id==="ferry")renderFerry();
-  if(id==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region);tackleUI.render(inventory,region);marketUI.open();}
+  if(id==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region);tackleUI.render(inventory,region);spiritUI.render(inventory,region);marketUI.open();}
   if(id==="master-chat")renderMaster();
   if(id==="dev-panel")renderDev();
   $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Village head",skills:"Skill tree",ferry:"Inter-island ferry","master-chat":activeMaster?.name??"Fishing master","dev-panel":"Local testing tools"}[id];
@@ -250,7 +251,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
@@ -386,8 +387,9 @@ function game(m) {
   }
   if (m.type === 'market_bag') marketUI.receive(m);
   if (m.type === 'progression') {progressionUI.receive(m.record);skillUI.receiveProgression(m.record);if(panel==='skills')skillUI.renderTree();}
-  if(m.type==='supplies')suppliesUI.receive(m.record);
-  if(m.type==='relics')tackleUI.receiveRelics(m.record);
+  if(m.type==='supplies'){suppliesUI.receive(m.record);spiritUI.receiveSupplies(m.record);}
+  if(m.type==='relics'){tackleUI.receiveRelics(m.record);spiritUI.receiveRelics(m.record);}
+  if(m.type==='spirit')spiritUI.receive(m.record);
   if(m.type==='skiff')skiffUI.receive(m.record);
   if(m.type==='ecology'&&speciesUI.receive(m.seen,m.field_seen??0,m.grounds??0)&&panel==='inventory'&&ledgerTab==='species')speciesUI.render(inventory);
   if(m.type==='tide_contracts')tideContractRows=validTideContractRows(m.rows)?m.rows:null;
@@ -417,7 +419,7 @@ function game(m) {
       renderMasterProgress();
     }
     if(panel==="ferry")renderFerry();
-    if(panel==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(m,region);tackleUI.render(m,region);}
+    if(panel==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(m,region);tackleUI.render(m,region);spiritUI.render(m,region);}
     harborUI.inventory(m);pack.update(m);
     if(panel==='shop')marketUI.refresh();
     if(panel==="inventory")act("bag",{page:bagPage});
@@ -455,6 +457,7 @@ function game(m) {
     if(m.text.startsWith("Tackle:"))tackleUI.notice(m.text);
     if(m.text.startsWith("Skiff:"))skiffUI.notice(m.text);
     if(m.text.startsWith("Supplies:"))suppliesUI.notice(m.text);
+    if(m.text.startsWith("Spirit:"))spiritUI.notice(m.text);
     if(m.text.startsWith("Workshop:")){equipmentUI.notice(m.text);if(panel==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);}
     if(m.text.startsWith('Tackle merchant:')){supplyPending=null;$("guest-supply-feedback").textContent=m.text.slice(16).trim();if(panel==='master-chat')renderSupply();}
     if(panel==='master-chat'&&m.text.startsWith('School training:')){masterPending=null;$("master-quest-feedback").textContent=m.text.slice(17).trim();renderMasterProgress();}
@@ -752,6 +755,7 @@ const equipmentUI=createEquipmentUI($,act);
 const tackleUI=createTackleUI($,act);
 const skiffUI=createSkiffUI($,act);skiffUI.reset();
 const suppliesUI=createSuppliesUI($,act);suppliesUI.reset();
+const spiritUI=createSpiritUI($,act);spiritUI.reset();
 const harborUI=createHarborUI($,art);
 const marketUI=createMarketUI($,harborUI.marketCatch,act);
 const progressionUI=createProgressionUI($,act);progressionUI.reset();
@@ -1175,7 +1179,7 @@ function scene(now) {
       renderMasterProgress();
     }
     if(panel==='inventory'&&ledgerTab==='quests')renderSchoolLedger();
-    if(panel==='shop'){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region,now);tackleUI.tick(inventory,region,now);}
+    if(panel==='shop'){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region,now);tackleUI.tick(inventory,region,now);spiritUI.render(inventory,region,now);}
     if(panel==='skills')skillUI.renderTree(now);
     if(panel==='inventory'&&ledgerTab==='species')speciesUI.updateTides(tick);
     const tidalRegion=layer===1?centralWaterRegion(x,y):layer===3?central:null;

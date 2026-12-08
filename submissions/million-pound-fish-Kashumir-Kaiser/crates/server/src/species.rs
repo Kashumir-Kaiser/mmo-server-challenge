@@ -134,9 +134,9 @@ pub fn select_cast(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:cr
 }
 #[cfg(test)]
 pub fn select_conditioned(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,environment:u32,rng:&mut SplitMix64)->Catch{
-    select_field(region,shoal,boss,rare_bonus,bait,tide,mutations,environment,0,None,rng)
+    select_field(region,shoal,boss,rare_bonus,bait,tide,mutations,environment,0,None,false,rng)
 }
-pub fn select_field(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,environment:u32,event:u32,secret:Option<u8>,rng:&mut SplitMix64)->Catch{
+pub fn select_field(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,environment:u32,event:u32,secret:Option<u8>,spirit_bait:bool,rng:&mut SplitMix64)->Catch{
     let defs=catalog();
     if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)};}
     if let Some(r @ 1..=4)=region{
@@ -152,7 +152,7 @@ pub fn select_field(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:c
         // Two disjoint points at the bottom of a shoal's rare band. Tide
         // specimens occupy its upper third, so they never lose probability.
         let mutation=mutations&&shoal&&band==2&&width>=6&&roll-lower<2;
-        let exclusive=secret.filter(|&id|id==FIELD_START+r-1&&roll<crate::field::secret_chance());
+        let exclusive=secret.filter(|&id|id==FIELD_START+r-1&&roll<crate::field::secret_chance()*if spirit_bait{2}else{1});
         let chosen=&defs[if let Some(id)=exclusive{(id-1) as usize}else if mutation{TIDE_COUNT+(r as usize-1)*2+(roll-lower) as usize}else if variant{BASE_COUNT+(r as usize-1)*3+band}else{start+band}];
         let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
         return Catch{species:chosen.id,weight,value:sale_value(chosen,weight),pulls:crate::balance::regional_pulls(chosen.pulls,chosen.min,chosen.max,weight)};
@@ -369,6 +369,26 @@ mod tests{
         assert_eq!(a.0,b.0);
     }
     #[test]
+    fn spirit_bait_doubles_exclusive_roll_without_extra_rng(){
+        let bait=crate::supplies::Bias{uncommon:0,rare:18};
+        for region in 1..=4{
+            let (mut a,mut b)=(SplitMix64(344),SplitMix64(344));
+            let id=FIELD_START+region-1;let mut plain=0i32;let mut enhanced=0i32;
+            for _ in 0..10000{
+                let x=select_field(Some(region),false,false,0,bait,None,false,0,0,Some(id),false,&mut a);
+                let y=select_field(Some(region),false,false,0,bait,None,false,0,0,Some(id),true,&mut b);
+                if x.species==id{plain+=1;assert_eq!(y.species,id);}
+                if y.species==id{enhanced+=1;}else{assert_eq!(x,y);}
+            }
+            assert!((plain-2000).abs()<250);assert!((enhanced-4000).abs()<300);assert_eq!(a.0,b.0);
+        }
+        let (mut a,mut b)=(SplitMix64(345),SplitMix64(345));
+        for _ in 0..1000{
+            assert_eq!(select_field(Some(1),true,false,0,bait,Some(1),true,0,0,None,false,&mut a),select_field(Some(1),true,false,0,bait,Some(1),true,0,0,None,true,&mut b));
+        }
+        assert_eq!(a.0,b.0);
+    }
+    #[test]
     fn field_events_preserve_rng_and_secret_fish_are_exactly_regional(){
         let bait=crate::supplies::Bias::default();
         assert_eq!(field_odds(65,28,0,bait,0,8),(57,28));
@@ -376,13 +396,13 @@ mod tests{
         for region in 1..=4{
             let(mut a,mut b)=(SplitMix64(311),SplitMix64(311));let mut secrets=0i32;let mut old=0i32;let mut boosted=0i32;
             for _ in 0..10000{
-                let x=select_field(Some(region),false,false,0,bait,None,false,0,0,Some(FIELD_START+region-1),&mut a);
+                let x=select_field(Some(region),false,false,0,bait,None,false,0,0,Some(FIELD_START+region-1),false,&mut a);
                 let y=select_conditioned(Some(region),false,false,0,bait,None,false,0,&mut b);
                 if x.species>=FIELD_START{
                     assert_eq!(x.species,FIELD_START+region-1);assert_eq!(family(x.species),x.species);
                     assert_eq!(blueprint(x.species),0);secrets+=1;
                 }else{assert_eq!(x,y);}
-                let x=select_field(Some(region),false,false,0,bait,None,false,0,18,None,&mut a);
+                let x=select_field(Some(region),false,false,0,bait,None,false,0,18,None,false,&mut a);
                 let y=select_conditioned(Some(region),false,false,0,bait,None,false,0,&mut b);
                 if x.species==7+(region-1)*3{boosted+=1;}if y.species==7+(region-1)*3{old+=1;}
                 assert!(x.species<FIELD_START);

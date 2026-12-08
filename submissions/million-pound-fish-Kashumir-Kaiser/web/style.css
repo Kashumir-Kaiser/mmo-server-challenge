@@ -469,3 +469,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #roamer-challenge:not(:disabled){background:#51466d;border-color:#bfa0ef;color:#f7e4ff}.species-card[data-roamer]{border-left:2px solid #d5b379}.species-card[data-rarity=Elite] small,[data-rarity=Elite] #fight-title{color:#d6b7f1}[data-rarity=Legendary] #fight-title{color:#f4ce83}#roamer-sightings{line-height:1.55;color:#dfc9f2}
 
 #local-field:empty{display:none}#local-field,#migration-sightings{color:#b9e4d1}#migration-sightings{line-height:1.55}.species-card[data-secret]{border-left:2px solid #c2a8e3}.species-card[data-rarity=Secret] small,[data-rarity=Secret] #fight-title{color:#d6b6ff}
+
+.spirit-card[data-kind=bait]{border-left:2px solid #8ccdb6}.spirit-card[data-kind=component]{border-left:2px solid #c9a4df}#spirit-summary{color:#d6c4eb;line-height:1.45}

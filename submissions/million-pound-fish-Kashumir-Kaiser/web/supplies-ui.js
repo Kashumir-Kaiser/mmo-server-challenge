@@ -4,7 +4,7 @@ export const supplyById=id=>ITEMS[id-1]?.id===id?ITEMS[id-1]:null;
 export function validStock(s){
   return !!s&&Array.isArray(s.stock)&&s.stock.length===ITEMS.length&&s.stock.every(n=>Number.isInteger(n)&&n>=0&&n<=STOCK_MAX)&&Number.isInteger(s.revision)&&s.revision>=0&&s.revision<=0xffffffff&&(s.bait===0||supplyById(s.bait)?.kind==='bait'&&s.stock[s.bait-1]>0);
 }
-export function canBuy(m,s,d,quantity){return !!m?.boat&&!!s&&[1,5].includes(quantity)&&(m.kit?.[3]??0)>=d.min_rank&&m.cash>=d.coins*quantity&&s.stock[d.id-1]+quantity<=STOCK_MAX;}
+export function canBuy(m,s,d,quantity){return !d.spirit_region&&!!m?.boat&&!!s&&[1,5].includes(quantity)&&(m.kit?.[3]??0)>=d.min_rank&&m.cash>=d.coins*quantity&&s.stock[d.id-1]+quantity<=STOCK_MAX;}
 export function createSuppliesUI($,send,clock=()=>performance.now()){
   let stock=null,inventory=null,pending=null,round=null,recovery=null,limit=RECOVERY_LIMIT,closed=false,stamp='',fightStamp='';
   function readLimit(c){return c?.recovery_limit===RECOVERY_LIMIT+1?RECOVERY_LIMIT+1:RECOVERY_LIMIT;}
@@ -35,9 +35,9 @@ export function createSuppliesUI($,send,clock=()=>performance.now()){
     $('bait-select').value=String(stock?.bait??0);$('bait-select').disabled=!stock||!!pending||round!==null;
     $('supply-list').replaceChildren(...ITEMS.map(d=>{
       const card=document.createElement('article'),title=document.createElement('strong'),desc=document.createElement('p'),cost=document.createElement('small'),buttons=document.createElement('div');
-      card.className='fitting-card supply-card';title.textContent=d.name+' · ×'+(stock?.stock[d.id-1]??0);desc.textContent=d.description;cost.textContent=d.coins+' coins each · Rank '+(d.min_rank+1);
+      card.className='fitting-card supply-card';title.textContent=d.name+' · ×'+(stock?.stock[d.id-1]??0);desc.textContent=d.description;cost.textContent=d.spirit_region?'Craft at its home island market · Rank '+(d.min_rank+1):d.coins+' coins each · Rank '+(d.min_rank+1);
       buttons.className='supply-actions';
-      for(const qty of [1,5]){const b=document.createElement('button');b.type='button';b.textContent='Buy '+qty+' · '+d.coins*qty+'c';b.disabled=!!pending||round!==null||!canBuy(inventory,stock,d,qty);b.onclick=()=>buy(d.id,qty);buttons.append(b);}
+      for(const qty of d.spirit_region?[]:[1,5]){const b=document.createElement('button');b.type='button';b.textContent='Buy '+qty+' · '+d.coins*qty+'c';b.disabled=!!pending||round!==null||!canBuy(inventory,stock,d,qty);b.onclick=()=>buy(d.id,qty);buttons.append(b);}
       card.append(title,desc,cost,buttons);return card;
     }));
     $('shop-bait').textContent='Selected bait: '+selected;

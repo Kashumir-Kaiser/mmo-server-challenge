@@ -2,7 +2,7 @@
 //! All stock changes are checked and revision-bound; no periodic work.
 use serde::{Deserialize,Serialize};
 use std::sync::OnceLock;
-pub const COUNT:usize=6;
+pub const COUNT:usize=10;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize)]
 #[serde(rename_all="snake_case")]
 enum Kind{Bait,Focus,Endurance,Tension}
@@ -14,6 +14,7 @@ struct Item{
     #[serde(default)] uncommon:u32,
     #[serde(default)] rare:u32,
     #[serde(default)] amount:u8,
+    #[serde(default)] spirit_region:u8,
 }
 #[derive(Deserialize)]
 struct Catalog{max_stock:u8,encounter_limit:u8,items:[Item;COUNT]}
@@ -23,16 +24,17 @@ fn catalog()->&'static Catalog{
         let c:Catalog=serde_json::from_str(include_str!("../../../web/supplies.json")).expect("supply catalog");
         assert_eq!((c.max_stock,c.encounter_limit),(99,2));
         for (i,d) in c.items.iter().enumerate(){
-            assert_eq!(d.id as usize,i+1);assert!(!d.name.is_empty()&&d.coins>0&&d.min_rank<=8);
+            assert_eq!(d.id as usize,i+1);assert!(!d.name.is_empty()&&d.min_rank<=8);assert_eq!(d.coins==0,i>=6);assert_eq!(d.spirit_region,if i>=6{(i-5) as u8}else{0});
             if d.kind==Kind::Bait{
-                assert!(i<3&&d.amount==0&&d.uncommon+d.rare>0&&d.uncommon+d.rare<=18);
-            }else{assert!(i>=3&&d.uncommon==0&&d.rare==0&&(1..=35).contains(&d.amount));}
+                assert!((i<3||i>=6)&&d.amount==0&&d.uncommon+d.rare>0&&d.uncommon+d.rare<=18);
+            }else{assert!((3..6).contains(&i)&&d.uncommon==0&&d.rare==0&&(1..=35).contains(&d.amount));}
         }
         c
     })
 }
 fn item(id:u8)->Option<&'static Item>{id.checked_sub(1).and_then(|i|catalog().items.get(i as usize))}
 pub fn name(id:u8)->Option<&'static str>{item(id).map(|d|d.name.as_str())}
+pub fn spirit_region(id:u8)->Option<u8>{item(id).and_then(|d|(d.spirit_region!=0).then_some(d.spirit_region))}
 #[derive(Default,Debug)]
 pub struct Stock{counts:[u8;COUNT],selected:u8,pub revision:u32}
 #[derive(Clone,Copy,Debug,Serialize)]
@@ -46,6 +48,7 @@ impl Stock{
     pub fn buy(&mut self,id:u8,quantity:u8,revision:u32,licensed:bool,rank:u8,cash:&mut u64)->Result<(),&'static str>{
         let next=self.next(revision)?;
         let d=item(id).ok_or("Unknown supply.")?;
+        if d.spirit_region!=0{return Err("Craft this spirit bait at its home market.");}
         if !licensed||rank<d.min_rank{return Err("Skiff license or cultivation requirement not met.");}
         if !matches!(quantity,1|5){return Err("Buy one item or a pack of five.");}
         let slot=&mut self.counts[(id-1) as usize];
@@ -53,6 +56,13 @@ impl Stock{
         let cost=d.coins*u64::from(quantity);
         if *cash<cost{return Err("Not enough coins.");}
         *cash-=cost;*slot=count;self.revision=next;Ok(())
+    }
+    pub fn craft_bait(&mut self,id:u8,quantity:u8,revision:u32)->Result<(),&'static str>{
+        let next=self.next(revision)?;
+        if spirit_region(id).is_none()||quantity!=3{return Err("Unknown spirit bait recipe.");}
+        let slot=&mut self.counts[(id-1) as usize];
+        let count=slot.checked_add(quantity).filter(|&n|n<=catalog().max_stock).ok_or("Supply stack is full.")?;
+        *slot=count;self.revision=next;Ok(())
     }
     pub fn select(&mut self,id:u8,revision:u32)->Result<(),&'static str>{
         let next=self.next(revision)?;
@@ -65,9 +75,12 @@ impl Stock{
     }
     // Called only after cast validation; ordinary regional and depth-zone casts spend
     // bait. Losing or abandoning that encounter does not refund the bait.
-    pub fn take_bait(&mut self,eligible:bool)->Option<(u8,Bias)>{
+    #[cfg(test)]
+    pub fn take_bait(&mut self,eligible:bool)->Option<(u8,Bias)>{self.take_bait_at(eligible,None)}
+    pub fn take_bait_at(&mut self,eligible:bool,region:Option<u8>)->Option<(u8,Bias)>{
         if !eligible{return None;}
         let id=self.selected;let d=item(id)?;
+        if d.spirit_region!=0&&region!=Some(d.spirit_region){return None;}
         if d.kind!=Kind::Bait{return None;}
         let next=self.revision.checked_add(1)?;
         let slot=&mut self.counts[(id-1) as usize];
@@ -107,6 +120,18 @@ impl Uses{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn craft_only_bait_is_regional_and_revision_safe(){
+        let mut s=Stock::default();let mut cash=1000;
+        assert!(s.buy(7,1,0,true,8,&mut cash).is_err());assert_eq!(cash,1000);
+        assert!(s.craft_bait(1,3,0).is_err());assert!(s.craft_bait(7,5,0).is_err());
+        s.craft_bait(7,3,0).unwrap();assert!(s.craft_bait(7,3,0).is_err());
+        s.select(7,1).unwrap();assert!(s.take_bait_at(true,Some(2)).is_none());
+        assert!(s.take_bait_at(true,None).is_none());assert!(s.take_bait_at(false,Some(1)).is_none());
+        assert_eq!(s.take_bait_at(true,Some(1)),Some((7,Bias{uncommon:0,rare:18})));
+        assert_eq!(s.counts[6],2);assert_eq!(s.revision,3);
+        s.counts[6]=98;assert!(s.craft_bait(7,3,3).is_err());
+    }
     #[test]
     fn purchases_and_bait_spending_are_bounded_and_replay_safe(){
         let mut s=Stock::default();let mut cash=1000;

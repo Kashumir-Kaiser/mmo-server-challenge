@@ -70,6 +70,7 @@ fn catalog()->&'static [Component;COUNT]{
         defs
     })
 }
+pub fn spirit_cost(d:&Component)->(u64,u32,u32){((d.coins*3).div_ceil(4),(d.materials*3).div_ceil(4),d.parts.div_ceil(2))}
 pub fn definition(id:u8)->Option<&'static Component>{id.checked_sub(1).and_then(|i|catalog().get(i as usize))}
 #[derive(Clone,Copy)]
 pub struct Access{
@@ -104,7 +105,9 @@ impl Loadout{
         if revision!=self.revision{return Err("Loadout changed. Review your components.");}
         self.revision.checked_add(1).ok_or("Transaction limit reached.")
     }
-    pub fn forge(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{
+    pub fn forge(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{self.forge_recipe(id,revision,a,cash,material,parts,false)}
+    pub fn forge_spirit(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{self.forge_recipe(id,revision,a,cash,material,parts,true)}
+    fn forge_recipe(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4],spirit:bool)->Result<(),&'static str>{
         let next=self.next(revision)?;
         let d=definition(id).ok_or("Unknown component.")?;
         if self.owns(id){return Err("You already own this component.");}
@@ -121,8 +124,10 @@ impl Loadout{
             if !self.owns(m.prerequisite)||self.level(m.prerequisite)!=REFINE_MAX{return Err("Create the required +3 legendary masterwork first.");}
             if self.cores[region]<m.cores||self.abyssal<m.essence{return Err("Not enough guardian cores or Leviathan essence.");}
         }
-        if *cash<d.coins||*material<d.materials||parts[region]<d.parts{return Err("Not enough coins, materials or regional parts.");}
-        *cash-=d.coins;*material-=d.materials;parts[region]-=d.parts;
+        if spirit&&d.tier<2{return Err("No spirit recipe for this component.");}
+        let(coins,materials,local)=if spirit{spirit_cost(d)}else{(d.coins,d.materials,d.parts)};
+        if *cash<coins||*material<materials||parts[region]<local{return Err("Not enough coins, materials or regional parts.");}
+        *cash-=coins;*material-=materials;parts[region]-=local;
         if let Some(m)=&d.mythic{self.cores[region]-=m.cores;self.abyssal-=m.essence;}
         self.owned|=1u16<<(id-1);self.revision=next;Ok(())
     }
