@@ -10,6 +10,7 @@ import { checkPosition } from "./check.js";
 import { createFishingUI } from "./fishing-ui.js";
 import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
+import { atVillageHead, createQuestUI } from "./quest-ui.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -82,29 +83,11 @@ function showPanel(id){
   $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head"}[id];
   if(id==="inventory"){selectLedger("creel");act("bag",{page:0});const slot=$("inventory").querySelector('[data-slot="0"]');if(slot){slot.focus({preventScroll:true});return;}}
   if(id==="chart"){chart.recenter(x,y);mapAt=-Infinity;}
-  if(id==="head-chat"){headMenu();$("quest-choice").focus({preventScroll:true});return;}
+  if(id==="head-chat"){headMenu();($("quest-choice").disabled?$("help-choice"):$("quest-choice")).focus({preventScroll:true});return;}
   $("close").focus({preventScroll:true});
 }
-function headMenu(){
-  const status=inventory?.quest||"available";
-  const choices={
-    available:["Quest: Your first fish","Welcome to the green. Would you bring me news of your first catch? The fishing pier lies east."],
-    active:["Quest: Your first fish","Stand on the pier, cast with Space and land a fish. Then come tell me how it went."],
-    ready:["Quest: Report your first catch","You landed one! Tell me about it and take a crafting material. The fish stays in your pack."],
-    complete:["Quest: Your first fish ✓","The village has another angler. The pier workshop can put that material to good use."]
-  };
-  const entry=choices[status]||choices.available;
-  $("quest-choice").textContent=entry[0];$("head-speech").textContent=entry[1];
-  $("quest-status").textContent={available:"Available",active:"In progress",ready:"Ready to report",complete:"Completed"}[status]||"Available";
-  $("quest-status").dataset.state=status;
-  const steps=$("quest-steps").children;const step=["available","active","ready","complete"].indexOf(status);
-  for(let i=0;i<steps.length;i++)steps[i].dataset.state=i<step?"done":i===step?"current":"next";
-}
-$("quest-choice").onclick=()=>{
-  const status=inventory?.quest;
-  if(status==="available"||status==="ready")act("first_fish",{turn_in:status==="ready"});
-  else headMenu();
-};
+function headMenu(){questUI.open();}
+$("quest-choice").onclick=()=>questUI.click();
 $("help-choice").onclick=()=>{
   $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 for patterns, I for your pack, M for your chart and Esc to close. On touch, use the on-screen controls.";
 };
@@ -183,7 +166,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    chart.reset(null,mask);inventory=null;layer=0;bagPage=0;harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("enter-harbor").disabled = false;
@@ -301,7 +284,8 @@ function game(m) {
   }
   if (m.type === "inventory") {
     inventory=m;
-    harborUI.inventory(m);pack.update(m);if(panel==="head-chat")headMenu();
+    questUI.receive(m.quest);
+    harborUI.inventory(m);pack.update(m);
     if(panel==="inventory")act("bag",{page:bagPage});
     for (const part of ["blank", "line"]) {
       const level = m[part];
@@ -333,6 +317,7 @@ function game(m) {
   }
   if (m.type === "notice") {
     castRequest.reject(m.text);
+    questUI.notice(m.text);
     note(m.text);
   }
   if (m.type === "invite") {
@@ -481,7 +466,7 @@ function updateCastControls(){
 $("cast").onclick = startCast;
 $("boat").onclick = () => {
   if(mask(Math.floor(x/25),Math.floor(y/25))===3)core(4,5,v=>v.setUint8(4,layer===1?0:1));
-  else note("Board or land at the marked water beside the pier tip.");
+  else note("Board or land at the marked wooden boarding platform at the pier tip.");
 };
 $("deep").onclick = () => core(4, 5, (v) => v.setUint8(4, layer === 2 ? 1 : 2));
 $("use").onclick = () => core(3, 4);
@@ -515,8 +500,8 @@ for (const event of ["keydown", "keyup"])
         if(k==="-")chart.zoom(1.25);
       }
       if(press&&panel==="head-chat"){
-        const choices=[...$("head-choices").querySelectorAll("button")];
-        if(k==="w"||k==="s"){e.preventDefault();choices[(choices.indexOf(document.activeElement)+(k==="w"?2:1))%3].focus();}
+        const choices=[$("quest-choice"),$("help-choice"),$("bye-choice")].filter(b=>!b.disabled);
+        if(k==="w"||k==="s"){e.preventDefault();const i=choices.indexOf(document.activeElement);choices[(i+(k==="w"?choices.length-1:1)+choices.length)%choices.length]?.focus();}
         if(k==="e"&&choices.includes(document.activeElement)){e.preventDefault();document.activeElement.click();}
       }
       return;
@@ -588,6 +573,8 @@ const pack=fieldPack($,art);pack.reset();
 const nameFor=id=>id===me?"You":peers.get(id)?.name||"Angler "+id;
 const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weight));
 const harborUI=createHarborUI($,art);
+const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
+questUI.reset();
 const journalPlace=()=>layer===2?lakeDepthName(x,y):layer===1?"Open water":islandIdentity(Math.floor(x/1250),Math.floor(y/1250)).name;
 harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);
 let visualLanding = null, visualFight = null;
@@ -617,7 +604,7 @@ function closeTalk(){
 }
 function talkTo(npc){
   if(!me||fight||layer===2||!npc){closeTalk();return;}
-  if(npc.job===4){showPanel("head-chat");return;}
+  if(npc.job===4){if(atVillageHead(x,y,layer))showPanel("head-chat");else note("Move closer to Old Tern on the village green.");return;}
   const same=talking?.job===npc.job&&talking?.village===npc.village;
   const line=same?talking.line+1:0;
   if(line>=npc.character.lines.length){closeTalk();return;}
@@ -636,13 +623,18 @@ function nearbySign(){
   const h=harbor();
   return village.signs.find(([dx,dy])=>Math.hypot(x-h.x-612.5-dx*25+6,y-h.y-612.5-dy*25+6)<17);
 }
+function meetCaptain(){
+  if(inventory?.blank){keys.clear();move();act("travel");closeTalk();}
+  else note("Captain Orin · Catch a fish, harvest it at the blue shop and claim your first blank. Then I can take you across.");
+}
 function interact(){
   if(!me||fight||panel)return;
-  if(atCaptain()){
-    if(inventory?.blank){keys.clear();move();act("travel");closeTalk();}
-    else note("Captain Orin · Catch a fish, harvest it at the blue shop and claim your first blank. Then I can take you across.");
-  }else if(atShop())showPanel("shop");
-  else if(mask(Math.floor(x/25),Math.floor(y/25))===3)$("boat").click();
+  // The dual-layer platform has its own interaction, even where the
+  // captain's proximity radius overlaps its western half.
+  if(mask(Math.floor(x/25),Math.floor(y/25))===3)$("boat").click();
+  else if(atCaptain())meetCaptain();
+  else if(atShop())showPanel("shop");
+  else if(atVillageHead(x,y,layer))showPanel("head-chat");
   else if(layer===0&&nearbySign()&&!talking)note(nearbySign()[2]);
   else talkNearby();
 }
@@ -653,17 +645,19 @@ $("sea").addEventListener("click",e=>{
   const b=$("sea").getBoundingClientRect();
   if(!b.width||!b.height)return;
   const npc=art.npcNear(x,y,-1,-1,(e.clientX-b.left)*ctx.canvas.width/b.width,(e.clientY-b.top)*ctx.canvas.height/b.height);
-  if(npc?.job===3&&atCaptain()||npc?.job===0&&atShop())interact();else if(npc)talkTo(npc);else if(talking)closeTalk();
+  if(npc?.job===3&&atCaptain())meetCaptain();else if(npc?.job===0&&atShop())showPanel("shop");else if(npc)talkTo(npc);else if(talking)closeTalk();
 });
 function updateTalk(){
   const near=me&&!fight&&layer!==2?art.npcNear(x,y):null;
   const edge=mask(Math.floor(x/25),Math.floor(y/25))===3;
   const sign=layer===0&&nearbySign();
-  const action=atCaptain()?"Ferry · E":atShop()?"Shop · E":edge?(layer?"Go ashore · E":"Board · E"):sign?"Read sign · E":near?"Talk · E":"Interact · E";
-  talkButton.disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge);
+  const head=atVillageHead(x,y,layer);
+  const action=edge?(layer?"Go ashore · E":"Board · E"):atCaptain()?"Ferry · E":atShop()?"Shop · E":head?"Old Tern · Quest · E":sign?"Read sign · E":near?"Talk · E":"Interact · E";
+  talkButton.disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge&&!head);
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
-  if(panel==="head-chat"&&!art.npcNear(x,y,4))showPanel(null);
+  if(panel==="head-chat"&&!head)showPanel(null);
+  if(panel==="head-chat")questUI.frame();
   if(!talking)return;
   const npc=near?art.npcNear(x,y,talking.job,talking.village):null;
   if(!npc){closeTalk();return;}
@@ -763,8 +757,8 @@ function scene(now) {
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
   const island=islandIdentity(Math.floor(x/1250),Math.floor(y/1250)),light=art.lightState();
-  $("place").textContent=layer===2?lakeDepthName(x,y):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
-    cell===3?"Skiff mooring":layer?"Open water":(x%1250>=775&&x%1250<900&&y%1250>=600&&y%1250<625)?"Fishing pier":island.name;
+  $("place").textContent=layer===2?lakeDepthName(x,y):cell===3?"Skiff boarding platform":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+    layer?"Open water":(x%1250>=775&&x%1250<900&&y%1250>=600&&y%1250<625)?"Fishing pier":island.name;
   $("island-time").textContent=layer===2?"Underwater":(layer===0||cell===3?island.region+" · ":"")+light.period+" · "+light.time;
   $("boat").hidden=cell!==3;
   $("boat").textContent=layer===1?"Go ashore · B":"Board · B";

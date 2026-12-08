@@ -9,10 +9,11 @@ import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose
 import {villageFill,cottagePlots} from '../web/village-fill.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(480*480).fill(null);
+const atlasRects=[],boardBlits=[];let atlasOrigin=[0,0],boardSource=null;
 const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
-const fake=(isShore=false)=>({clearRect:finite,save:noop,restore:noop,translate:finite,beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(480,y+h);v++)for(let u=Math.max(0,x);u<Math.min(480,x+w);u++)coastPixels[v*480+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===480)shoreBlits++;}});
-globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===480){shoreCanvases++;return fake(true);}return fake();}};return c}};
+const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(480,y+h);v++)for(let u=Math.max(0,x);u<Math.min(480,x+w);u++)coastPixels[v*480+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===480)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
+globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===480){shoreCanvases++;return fake(true);}return fake(false,c.width===512&&c.height===1152);}};return c}};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
@@ -22,6 +23,21 @@ for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++)for(const [x,y] of cottagePlots)as
 const a=createWorldArt(fake(),mask,village);
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
+// Verify the actual atlas raster and actual terrain chunk blits, not just
+// the intended geometry. The whole walkable boarding tile must be wood.
+boardSource=a.boardingSprite();
+assert.equal(boardSource.w,32);assert.equal(boardSource.h,32);
+assert(atlasRects.some(([ox,oy,x,y,w,h])=>ox===boardSource.x&&oy===boardSource.y&&x===0&&y===0&&w===32&&h===32),"Boarding tile fully covered by base");
+for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++){
+  const cx=ix*50+36,cy=iy*50+24;
+  assert.equal(mask(cx,cy),3);
+  assert.equal(mask(cx-1,cy),1);
+  assert.equal(mask(cx+1,cy)&1,0);
+  const before=boardBlits.length;
+  a.world(0,(cx+.5)*25,(cy+.5)*25,0);
+  assert(boardBlits.slice(before).some(([x,y,w,h])=>x===(cx%8)*32&&y===(cy%8)*32&&w===32&&h===32),"Full boarding tile blitted at "+ix+","+iy);
+}
+console.log('Full-size wooden boarding platforms verified on all 64 islands.');
 // Pixel-level classification checks the actual raster, including decals.
 const dry=new Set(['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#d9c58d','#b9b77a','#a4ad70','#fff0c4','#bba77f','#e9d7a6','#b69d7e']);
 const wet=new Set(['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a','#a4cbb2','#6ba89b']);
@@ -106,6 +122,7 @@ for(let job=0;job<7;job++){
     const n=a.npcNear(cx+bx,cy+by,job,0);
     if(n){assert.equal(n.job,job);assert(n.character.name);assert.equal(n.character.lines.length,2);
       assert.equal(a.npcNear(cx+bx,cy+by,job,0,n.px,n.py-10),n);
+      if(job===4)assert.equal(a.npcNear(cx+bx,cy+by,job,0,n.px,n.py-39),n,"Quest marker is clickable");
       assert.equal(a.npcNear(cx+bx,cy+by,job,1),null);found=true;break;}
   }
   assert(found,'NPC not reachable: '+job);

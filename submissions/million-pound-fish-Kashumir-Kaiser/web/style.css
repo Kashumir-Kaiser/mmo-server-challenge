@@ -254,3 +254,18 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #item-preview{width:86px;flex:none}#item-preview canvas{width:100%;height:46px;object-fit:contain;image-rendering:pixelated;background:#193a40}
 .item-card strong{color:#f4dbaa}.item-card p{margin:2px 0;color:#bdd0c0;font-size:.78rem}
 @media(max-width:440px){#items.slot-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.item-slot canvas{height:28px}.item-slot small{font-size:8px}.chart-legend{gap:7px}}
+
+/* The entire quest card is a native button. Give it a clear action target,
+   keep feedback inside the panel, and prevent background inputs leaking through. */
+#panel[data-panel=head-chat]{pointer-events:auto;z-index:8}
+#quest-choice.quest-card{display:block;width:100%;text-align:left;background:#27494d;border:2px solid #bca77c;color:#f1ddb1;padding:9px 12px;cursor:pointer;touch-action:manipulation}
+#quest-choice.quest-card:not(:disabled):hover,#quest-choice.quest-card:focus-visible{background:#355b5a;border-color:#ffe0a2}
+#quest-choice.quest-card:disabled{cursor:wait;opacity:.75}
+#quest-choice .section-title{margin:0 0 6px}
+#quest-steps>span{padding:5px 2px;background:#18373c;border:1px solid #527573;text-align:center;font-size:10px;color:#a8bfb1}
+#quest-steps [data-state=current]{background:#e1bd80;border-color:#ffe0a2;color:#263d40;font-weight:bold}
+#quest-steps [data-state=done]{background:#42695f;border-color:#95b89b;color:#d3e5c3}
+#quest-action{display:block;margin-top:9px;padding:8px;background:#e1bd80;border:1px solid #ffe0a2;text-align:center;color:#263d40;font-weight:bold}
+#quest-action::before{content:"› "}
+#quest-feedback{color:#cbe0af;min-height:1.2em;font-size:.8rem}
+#head-choices button{touch-action:manipulation}

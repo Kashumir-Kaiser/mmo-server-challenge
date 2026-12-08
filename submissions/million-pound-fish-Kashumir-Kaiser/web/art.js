@@ -181,6 +181,24 @@ export function createWorldArt(ctx, mask, village) {
     r(0,26,32,2,'#8b6348');r(0,28,32,1,'#d4a97a');
     for(const y of [0,24]){r(1,y,4,6,'#4e4537');r(1,y,3,2,'#e1c18d');r(2,y+3,2,1,'#c99d6a');}
   }));
+  // The last mask=3 cell is walkable on foot AND navigable by skiff.
+  // Draw its entire 32x32 footprint, including a distinctive boarding edge.
+  const boarding=sprite(32,32,r=>{
+    r(0,0,32,32,'#73513b');r(0,0,32,1,'#d0a97a');r(0,31,32,1,'#c99f72');
+    for(let i=0;i<8;i++){
+      const x=i*4;r(x,2,3,26,['#c29b70','#d2ae80','#b58d63'][i%3]);
+      r(x,2,3,1,'#e5c298');r(x+1,7+(i*7)%15,2,1,'#986f4d');
+    }
+    // Distinguish the lower boarding float from the normal fishing pier.
+    r(0,27,32,3,'#956d4e');r(0,28,32,1,'#e1b783');
+    r(28,1,3,30,'#8c6247');r(29,2,1,28,'#ddb47f');
+    for(const x of [2,25])for(const y of [1,24]){
+      r(x,y,4,7,'#534537');r(x,y,4,2,'#e2c18d');r(x+1,y+3,2,1,'#c99d6a');
+    }
+    // A small, painted boarding chevron and rope cleat.
+    r(15,12,2,8,'#f3d395');r(17,14,3,2,'#f3d395');r(20,16,3,2,'#f3d395');r(17,18,3,2,'#f3d395');
+    r(4,14,6,2,'#5c5b4f');r(6,13,2,4,'#b2aa90');
+  });
   const ferry=sprite(96,32,(r,p)=>{
     p([[0,15],[8,7],[75,7],[95,16],[78,28],[10,28]],'#493e38');
     p([[3,15],[11,9],[75,9],[90,16],[76,24],[10,24]],'#c49a66');
@@ -662,11 +680,7 @@ export function createWorldArt(ctx, mask, village) {
         }
         paintVillage(g,dx,dy,sx,sy,h,theme,decor);
       } else if(m===3){
-        blit(g,water[0][h%4],sx,sy);
-        for(const by of [2,26]){
-          g.fillStyle='#594a3b';g.fillRect(sx+3,sy+by,4,5);
-          g.fillStyle='#efd5a3';g.fillRect(sx+3,sy+by,4,2);
-        }
+        blit(g,boarding,sx,sy);
       }
       else {
         blit(g,water[m===6?1:0][h%4],sx,sy);
@@ -798,7 +812,11 @@ export function createWorldArt(ctx, mask, village) {
     let best=null,score=44*44;
     for(const npc of townActors){
       if(!npc.visible||(job>=0&&npc.job!==job)||(village>=0&&npc.village!==village))continue;
-      if(px!==null&&(Math.abs(px-npc.px)>15||py<npc.py-32||py>npc.py+5))continue;
+      if(px!==null){
+        const body=Math.abs(px-npc.px)<=15&&py>=npc.py-32&&py<=npc.py+5;
+        const questMarker=npc.job===4&&Math.abs(px-npc.px)<=8&&py>=npc.py-45&&py<=npc.py-32;
+        if(!body&&!questMarker)continue;
+      }
       const d=(npc.wx-x)**2+(npc.wy-y)**2;
       if(d<=score){best=npc;score=d;}
     }
@@ -974,5 +992,5 @@ export function createWorldArt(ctx, mask, village) {
     blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
   }
-  return {world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,npcPortrait,anglerPortrait,drawTownActor,townLabel};
+  return {world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
 }
