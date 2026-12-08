@@ -4,7 +4,7 @@ import {createWorldArt, CAST_MS} from '../web/art.js';
 import {fishFamily} from '../web/fish-visuals.js';
 import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
 import {landingDuration} from '../web/boss-art.js';
-import {DAY_MS,islandIdentity,coastalLight,depthOrder} from '../web/coastal-art.js';
+import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt} from '../web/coastal-art.js';
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {villageFill,cottagePlots} from '../web/village-fill.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
@@ -72,6 +72,17 @@ assert.equal(names.size,64);assert.equal(regions.size,4);
 assert.equal(coastalLight(0).period,'Night');assert.equal(coastalLight(DAY_MS*.24).period,'Dawn');
 assert.equal(coastalLight(DAY_MS*.50).period,'Day');assert.equal(coastalLight(DAY_MS*.76).period,'Dusk');
 assert.equal(coastalLight(0).color,coastalLight(DAY_MS).color);
+const lamps=createCoastalArt();
+for(const fraction of [.24,.50,.76,.82,0,.10,.90]){
+  const light=coastalLight(DAY_MS*fraction),calls=[],g={globalAlpha:1,globalCompositeOperation:'source-over',fillStyle:'',fillRect(...args){finite(...args);calls.push([this.fillStyle,this.globalAlpha,this.globalCompositeOperation,...args]);}};
+  lamps.lantern(g,20,20,light,500,3);
+  const base=calls.length;lamps.lampLight(g,20,20,light,500,3);
+  assert(calls.some(c=>c[0]==='#40585e'),'Lamp housing stays visible');
+  if(light.period==='Night'){assert(calls.some(c=>c[0]==='#fff0b6'));assert(calls.length>base);assert(calls.slice(base).every(c=>c[2]==='screen'));}
+  else {assert(!calls.some(c=>c[0]==='#fff0b6'));assert.equal(calls.length,base,'No daytime glow');}
+  assert.equal(g.globalAlpha,1);assert.equal(g.globalCompositeOperation,'source-over');
+}
+
 for(let t=0;t<DAY_MS;t+=521){const v=coastalLight(t);assert(v.alpha>=0&&v.alpha<=.37);assert(v.night>=0&&v.night<=1);}
 const sortTrace=[];a.drawDepth([{y:100,draw:()=>sortTrace.push('tree')},{y:80,draw:()=>sortTrace.push('behind')},{y:120,draw:()=>sortTrace.push('front')}]);
 assert.equal(sortTrace.join(','),'behind,tree,front');assert.equal(depthOrder([{y:2},{y:1}])[0].y,1);
@@ -122,6 +133,18 @@ for(let layer=0;layer<3;layer++){
   assert.equal(frames.size,6);
 }
 assert(!a.fishingPose(CAST_MS,350,CAST_MS,0).cast);
+for(const layer of [0,1,2]){
+  for(const age of [CAST_MS,CAST_MS+100,CAST_MS+1000,CAST_MS+6000]){
+    const pose=a.castPose(age,age,layer);
+    assert.equal(pose.frame,5);assert.equal(pose.extension,1);assert.equal(pose.waitAge,age-CAST_MS);
+    a.actor(192,128,layer,true,'You',age,0,0,null,pose);
+  }
+  for(const age of [CAST_MS,CAST_MS+1000,CAST_MS+20000]){
+    const pose=a.fishingPose(age,350,age,layer);
+    assert(!pose.cast);assert.equal(pose.extension,1);
+    a.actor(192,128,layer|4,true,'You',age,0,0,null,pose);
+  }
+}
 // Warm chunks must not re-query terrain masks for the wave overlay.
 a.world(0,cx,cy,0);
 const warmReads=maskReads;

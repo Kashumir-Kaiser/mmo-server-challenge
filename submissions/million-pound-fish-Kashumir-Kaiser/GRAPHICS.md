@@ -131,3 +131,8 @@ Use the existing README bridge instructions to play in a browser.
 
 ## Residential fill
 Eight cosmetic residential plots per village, four regional cottage/shed silhouettes, lit windows, yard crates/barrels, garden fencing and additional roadside lamps. Placement excludes shared roads, occupied plots and NPC route cells; all cottage plots are verified as walkable land in all 64 villages. Existing server collision is intentionally unchanged, so filler structures are decorative and not solid. Atlas 512 x 1152; no additional canvas objects.
+
+## Casting and streetlight corrections
+- Streetlight structures are always visible. Glass is visibly unlit outside the night phase; night-only power fades at the night boundaries. Pixel-stepped warm pools illuminate scenery and nearby actors after the blue night tint using screen compositing. No new canvas or gameplay light mechanic.
+- Local cast eligibility mirrors server Place::dock's half-open rectangle and the still requirement. The same guard serves Space and the cast button. Invalid locations no longer send cast requests or trigger a fake animation. A single pending request holds the final cast pose and bobber after the 760 ms swing; explicit rejection, disconnect or an eight-second no-reply timeout clears it. An accepted fight preserves the original cast timestamp across rounds, and keeps rod/line artwork until authoritative payout/ended. Server rules and deadlines are unchanged. Pier line endpoints are shifted out toward water.
+- Run node tools/check-cast-state.mjs and node tools/check-art.mjs for cast boundary, request lifecycle, sustained rod poses, night-only illumination and rendering regressions.

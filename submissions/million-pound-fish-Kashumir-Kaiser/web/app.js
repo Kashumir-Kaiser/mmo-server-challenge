@@ -9,6 +9,7 @@ import { fieldPack } from "./pack.js";
 import { checkPosition } from "./check.js";
 import { createFishingUI } from "./fishing-ui.js";
 import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
+import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -179,7 +180,7 @@ function connect() {
     lastMove = "";
     buffer = new Uint8Array();
     finish();
-    visualCastAt=-Infinity; visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
+    visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
     invite = 0;
     $("invite").replaceChildren();
     chart.reset(null,mask);inventory=null;layer=0;bagPage=0;harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
@@ -269,6 +270,7 @@ function read(op, v) {
 }
 function finish() {
   fight = null;
+  castRequest.clear();visualFight=null;
   fishingUI.finish();
   $("scene").classList.remove("fighting");
   $("check").hidden = true;
@@ -278,6 +280,7 @@ function finish() {
 }
 function game(m) {
   if (m.type === "busy") {
+    castRequest.clear();
     note(
       "Your creel is active in another connection. Waiting for it to close…",
     );
@@ -328,7 +331,10 @@ function game(m) {
         ? "Meet Captain Orin at the ferry for the central lake crossing."
         : "Harvest a catch and improve your blank to unlock the deep lake.";
   }
-  if (m.type === "notice") note(m.text);
+  if (m.type === "notice") {
+    castRequest.reject(m.text);
+    note(m.text);
+  }
   if (m.type === "invite") {
     invite = m.owner;
     note("Helper invitation received. Press P to answer.");
@@ -338,6 +344,14 @@ function game(m) {
     const card=document.createElement("div");card.className="invitation-card";const text=document.createElement("span");text.textContent=nameFor(m.owner)+" invited you to help.";card.append(text,b);$("invite").replaceChildren(card);
   }
   if (m.type === "fight") {
+    const now=performance.now();
+    // A confirmed line is independent of the finite casting gesture. Keep
+    // the original cast timestamp across all subsequent round broadcasts.
+    if(!fight||!visualFight||visualFight.owner!==m.owner||visualFight.weight!==m.weight){
+      const began=castRequest.confirm(m.owner===me);
+      visualFight={owner:m.owner,weight:m.weight,at:began??now-CAST_MS,remaining:m.remaining,pulseAt:-Infinity,stage:m.phase,stageAt:now};
+      visualLanding=null;closeTalk();
+    }
     const fresh = fight?.round !== m.round;
     if (fresh) {
       checkSpot=checkPosition(m.round,m.seed);
@@ -436,10 +450,33 @@ for (let i = 0; i < 9; i++) {
   };
   $("pads").append(b);
 }
+function castStatus(){
+  const moving=Number(keys.has("d"))!==Number(keys.has("a"))||Number(keys.has("s"))!==Number(keys.has("w"));
+  return castAvailability(x,y,layer,moving);
+}
 function startCast(){
-  if(me && !fight){visualCastAt=performance.now();closeTalk();}
-  // Send the original server action immediately, never wait for the animation.
-  act(fight ? "leave" : "cast");
+  if(!me||sock?.readyState!==1||panel)return;
+  if(fight){act("leave");return;}
+  if(castRequest.pending())return;
+  const status=castStatus();
+  if(status!=="ready"){note(castNotice[status]);return;}
+  if(!castRequest.begin(performance.now()))return;
+  closeTalk();
+  // Send immediately. The server's check deadlines remain unchanged.
+  act("cast");
+  updateCastControls();
+}
+function updateCastControls(){
+  const button=$("cast"),status=castStatus(),pending=castRequest.pending();
+  const disabled=!me||(!fight&&(pending||status!=="ready"));
+  const label=fight?"Leave line":pending?"Casting…":status==="location"?"Find a fishing pier":status==="moving"?"Stop to cast":"Cast a line";
+  if(button.disabled!==disabled)button.disabled=disabled;
+  if(button.textContent!==label)button.textContent=label;
+  button.title=fight?"Leave the current line":pending?"Awaiting server confirmation":castNotice[status]||"Cast a line (Space)";
+  if(!fight){
+    const activity=pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast":status==="moving"?"Stop moving to cast":"Explore the harbor · fishing from piers and boats";
+    if($("activity").textContent!==activity)$("activity").textContent=activity;
+  }
 }
 $("cast").onclick = startCast;
 $("boat").onclick = () => {
@@ -553,7 +590,8 @@ const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weigh
 const harborUI=createHarborUI($,art);
 const journalPlace=()=>layer===2?lakeDepthName(x,y):layer===1?"Open water":islandIdentity(Math.floor(x/1250),Math.floor(y/1250)).name;
 harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);
-let visualLanding = null, visualFight = null, visualCastAt = -Infinity;
+let visualLanding = null, visualFight = null;
+const castRequest=createCastRequest();
 const footprints=createFootprints();
 let hat=0;try{hat=visualIndex(Number(localStorage.getItem('mpf-hat')),hatStyles.length);}catch{}
 function updateGearArt(){
@@ -676,20 +714,16 @@ function scene(now) {
   }
   let pose=null;
   if(fight){
-    if(!visualFight||visualFight.owner!==fight.owner||visualFight.weight!==fight.weight){
-      const ownCast=fight.owner===me&&now-visualCastAt<2000;
-      visualFight={owner:fight.owner,weight:fight.weight,at:ownCast?visualCastAt:now-CAST_MS,remaining:fight.remaining,pulseAt:-Infinity,stage:fight.phase,stageAt:now};
-      visualCastAt=-Infinity;closeTalk();
-    }
+    // Fight state was established by the server message, not by animation time.
     if(fight.phase!==visualFight.stage){visualFight.stage=fight.phase;visualFight.stageAt=now;visualFight.pulseAt=now;}
     if(fight.remaining<visualFight.remaining)visualFight.pulseAt=now;
     visualFight.remaining=fight.remaining;
     pose=art.fishingPose(now,fight.weight,now-visualFight.at,layer,visualFight.pulseAt,visualFight.stage,now-visualFight.stageAt);
     art.catchFish(now,W/2,H/2,fight.weight,pose);
   }else{
-    visualFight=null;
-    // The input feedback is cosmetic and expires even if the server rejects it.
-    if(me&&now-visualCastAt<CAST_MS)pose=art.castPose(now,now-visualCastAt,layer);
+    if(castRequest.expire(now))note("No casting confirmation received. Try again.");
+    const age=castRequest.age(now);
+    if(me&&age!==null)pose=art.castPose(now,age,layer);
   }
   enqueue(H/2,()=>art.actor(W/2,H/2,layer|((fight?.members.find((r)=>r[0]===me)?.[1]||0)<<2),
     true,me?"You":"",now,0,0,motion,pose,labels,{hat,blank:inventory?.blank,line:inventory?.line}));
@@ -736,6 +770,7 @@ function scene(now) {
   $("boat").textContent=layer===1?"Go ashore · B":"Board · B";
   $("deep").hidden=!(cell&4);
   $("deep").textContent=layer===2?"Surface · V":"Dive · V";
+  updateCastControls();
   if(fight)fishingUI.update(fight,elapsed(),log,sent);
   fishingUI.frame(now);
   requestAnimationFrame(scene);

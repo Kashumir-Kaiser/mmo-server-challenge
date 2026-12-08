@@ -35,7 +35,9 @@ export function coastalLight(clock){
   const [a,c,alpha,n]=sunKeys[i],[b,d,beta,m]=sunKeys[i+1],u=(f-a)/(b-a),t=u*u*(3-2*u);
   const color='rgb('+c.map((v,j)=>Math.round(v+(d[j]-v)*t)).join(',')+')';
   const hour=Math.floor(f*24),minute=Math.floor(f*1440)%60;
-  return {color,alpha:alpha+(beta-alpha)*t,night:n+(m-n)*t,
+  // Lamps switch on only during the night phase, fading at its edges.
+  const lamp=f>=.84?Math.min(1,(f-.84)/.02):f<.20?Math.min(1,(.20-f)/.025):0;
+  return {color,alpha:alpha+(beta-alpha)*t,night:n+(m-n)*t,lamp,
     period:f<.20||f>=.84?'Night':f<.30?'Dawn':f<.70?'Day':'Dusk',
     time:String(hour).padStart(2,'0')+':'+String(minute).padStart(2,'0')};
 }
@@ -80,12 +82,43 @@ export function createCoastalArt(){
       r(g,x+2,y+2,5,5,c);r(g,x+7,y+2+bend,4,5-bend,c);r(g,x+2,y+4,5,1,'#496e74');r(g,x+7,y+4+bend,4,1,'#496e74');
     }
   }
+  function lampPower(light,now,seed){
+    return light.lamp*(.94+.06*Math.sin(now*.009+seed%13));
+  }
   function lantern(g,x,y,light,now,seed){
+    const power=lampPower(light,now,seed);
     shadow(g,x+4,y+16,9,light);
     r(g,x+3,y+4,2,12,'#534a3e');r(g,x+3,y+6,1,10,'#b18d64');
     r(g,x+1,y+14,6,2,'#7d664b');r(g,x,y+1,8,5,'#493d39');
-    r(g,x+1,y,6,1,'#ba986b');r(g,x+1,y+2,6,3,'#d5b674');
-    glow(g,x+4,y+3,light.night*(.9+.1*Math.sin(now*.009+seed%13)));
+    r(g,x+1,y,6,1,'#ba986b');
+    // Cold unlit glass, not a permanently yellow lamp.
+    r(g,x+1,y+2,6,3,'#40585e');r(g,x+2,y+2,1,2,'#82968e');
+    if(power>.002){
+      alpha(g,power,()=>{r(g,x+1,y+2,6,3,'#e9bb71');r(g,x+3,y+2,2,3,'#fff0b6');});
+    }
+  }
+  function lampLight(g,x,y,light,now,seed){
+    const power=lampPower(light,now,seed);
+    if(power<.002)return;
+    // Apply AFTER the scene's blue night tint. Screen compositing illuminates
+    // the existing ground, objects and characters instead of covering them.
+    // Pixel-stepped ellipses retain the game's low-resolution aesthetic.
+    const before=g.globalCompositeOperation??'source-over';
+    g.globalCompositeOperation='screen';
+    function ellipse(cx,cy,rx,ry,color,intensity){
+      alpha(g,power*intensity,()=>{
+        for(let v=-ry;v<=ry;v++){
+          const u=Math.floor(rx*Math.sqrt(Math.max(0,1-(v/ry)**2)));
+          r(g,cx-u,cy+v,u*2+1,1,color);
+        }
+      });
+    }
+    ellipse(x+4,y+16,22,12,'#e5a45b',.11);
+    ellipse(x+4,y+16,16,9,'#f1bb6f',.14);
+    ellipse(x+4,y+16,9,5,'#f6ce87',.18);
+    ellipse(x+4,y+3,9,9,'#f4bd72',.13);
+    ellipse(x+4,y+3,5,5,'#fbd893',.20);
+    g.globalCompositeOperation=before;
   }
   function flowers(g,x,y,theme){
     const c=themes[theme].flower;
@@ -113,5 +146,5 @@ export function createCoastalArt(){
   function tint(g,w,h,light){
     if(light.alpha>.002)alpha(g,light.alpha,()=>r(g,0,0,w,h,light.color));
   }
-  return {home,lantern,flowers,shadow,surface,tint};
+  return {home,lantern,lampLight,flowers,shadow,surface,tint};
 }

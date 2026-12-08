@@ -531,7 +531,7 @@ export function createWorldArt(ctx, mask, village) {
     blit(g,s,x,y,scale);g.fillStyle=hatStyles[visualIndex(style,4)].color;g.fillRect(x+7*scale,y+2*scale,3*scale,scale);
   }
   const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt();
-  let light=coastalLight(0);
+  let light=coastalLight(0),visibleLamps=[],lightNow=0;
   function fishPortrait(target,weight){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
     if(weight===1000000){bossArt.portrait(g,target.width,target.height);return;}
@@ -683,7 +683,7 @@ export function createWorldArt(ctx, mask, village) {
   }
   function world(now,x,y,layer,defer=false,clock=now){
     W=ctx.canvas?.width||384; H=ctx.canvas?.height||256;
-    light=coastalLight(clock);
+    light=coastalLight(clock);lightNow=now;visibleLamps.length=0;
     const sceneItems=[];
     const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
@@ -703,6 +703,7 @@ export function createWorldArt(ctx, mask, village) {
         for(const item of c.scenery){
           const px=bx+item.x,py=by+item.y;
           if(px<-34||py<-34||px>W+8||py>H+25)continue;
+          if(item.kind==='lamp'&&light.lamp>0)visibleLamps.push({x:px,y:py,seed:item.seed});
           const foot=py+({home:29,ferry:28,tree:22,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]);
           if(item.kind==='home'||item.kind==='tree'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='home'?16:9),foot,item.kind==='home'?25:13,light);
           sceneItems.push({y:foot,kind:item.kind,draw:()=>{
@@ -732,7 +733,11 @@ export function createWorldArt(ctx, mask, village) {
     return sceneItems;
   }
   function drawDepth(items){for(const item of depthOrder(items))item.draw();}
-  function finishWorld(){if(!submerged)coastArt.tint(ctx,W,H,light);}
+  function finishWorld(){
+    if(submerged)return;
+    coastArt.tint(ctx,W,H,light);
+    for(const lamp of visibleLamps)coastArt.lampLight(ctx,lamp.x,lamp.y,light,lightNow,lamp.seed);
+  }
   function lightState(){return light;}
 
   const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
@@ -800,13 +805,13 @@ export function createWorldArt(ctx, mask, village) {
     return best;
   }
   function castPose(now,age,layer){
-    const t=clamp(age,0,CAST_MS);
+    const t=clamp(age,0,CAST_MS),waitAge=Math.max(0,age-CAST_MS);
     const frame=t<90?0:t<235?1:t<320?2:t<420?3:t<570?4:5;
     const back=clamp(t/235,0,1),swing=clamp((t-235)/185,0,1);
     const angle=t<235?(-65-88*back):(-153+139*(swing*swing*(3-2*swing)));
     const flight=clamp((t-355)/330,0,1);
-    return {cast:true,frame,f:0,load:0,tension:0,scale:1,extension:flight,phase:t,
-      angle:angle*Math.PI/180,dx:12+29*flight,dy:(layer===2?13:26)*flight-24*Math.sin(Math.PI*flight),tail:0};
+    return {cast:true,frame,f:0,load:0,tension:0,scale:1,extension:flight,phase:t,waitAge,
+      angle:angle*Math.PI/180,dx:12+29*flight,dy:(layer===2?13:layer===0?36:26)*flight-24*Math.sin(Math.PI*flight)+Math.sin(waitAge/350)*1.1,tail:0};
   }
   function castRod(px,py,layer,pose,look=equipmentLook()){
     const {blank:gear,line}=look;
@@ -822,7 +827,7 @@ export function createWorldArt(ctx, mask, village) {
     ctx.fillStyle='#ef9d72';ctx.fillRect(Math.round(endX)-1,Math.round(endY)-1,3,3);
     ctx.fillStyle='#fff0c5';ctx.fillRect(Math.round(endX),Math.round(endY)-2,1,2);
     if(pose.phase>=685&&layer!==2){
-      const spread=Math.floor((pose.phase-685)/15);
+      const spread=pose.waitAge>0?Math.floor(pose.waitAge/110)%7:Math.floor((pose.phase-685)/15);
       ctx.fillStyle='#b6dcd0';ctx.fillRect(Math.round(endX)-4-spread,Math.round(endY)+1,3,1);
       ctx.fillRect(Math.round(endX)+2+spread,Math.round(endY)+1,3,1);
       ctx.fillRect(Math.round(endX),Math.round(endY)-4,1,2);
@@ -845,7 +850,7 @@ export function createWorldArt(ctx, mask, village) {
     const extension=cast?clamp((phase-220)/400,0,1):1;
     return {tension,load,f,scale,extension,feedback,phase,
       dx:(26+(16+18*load)*rhythm-7*feedback)*extension+12,
-      dy:(layer===2?13:28)+(surge-.5)*(4+load*10),
+      dy:(layer===2?13:layer===0?40:28)+(surge-.5)*(4+load*10),
       tail:Math.floor(phase/(105+load*60))%5};
   }
   function rod(px,py,pal,layer,pose,local,look=equipmentLook()){
