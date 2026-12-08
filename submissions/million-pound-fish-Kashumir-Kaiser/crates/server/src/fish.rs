@@ -178,6 +178,12 @@ fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 4] {
     }
     order
 }
+fn harvest_materials(weight: u32, species: u8) -> u32 {
+    if species == crate::species::LEVIATHAN { 40 }
+    else if crate::bosses::by_species(species).is_some() { 25 }
+    else { (1 + weight / 200).min(20) }
+}
+
 impl Gear {
     #[cfg(feature="devtools")]
     fn dev_supplies(&mut self){
@@ -495,7 +501,7 @@ impl Fishery {
                     (FirstFish::Available, false) if g.landed || !g.bag.is_empty() => FirstFish::Ready,
                     (FirstFish::Available, false) => FirstFish::Active,
                     (FirstFish::Ready, true) => {
-                        g.material += 1;
+                        g.material = g.material.saturating_add(1);
                         FirstFish::Complete
                     }
                     (state, _) => state,
@@ -791,9 +797,9 @@ impl Fishery {
                             return self.notice(id, "Your creel is empty.");
                         };
                         if matches!(action, Action::Sell) {
-                            g.cash += value as u64
+                            g.cash = g.cash.saturating_add(value as u64)
                         } else {
-                            g.material = g.material.saturating_add(1 + weight / 200);
+                            g.material = g.material.saturating_add(harvest_materials(weight, species));
                             if let Some((region,amount))=crate::species::regional_drop(species){g.regional_parts[region]=g.regional_parts[region].saturating_add(amount);}
                             if let Some(island)=crate::quest::shop_region(place.x,place.y,place.layer){
                                 g.master_quests.credit(crate::quest::Event::Harvest{island,weight,species});
@@ -884,27 +890,27 @@ impl Fishery {
             }
         }
         if let Some(p)=phase{if paired_hit{f.remaining=f.remaining.saturating_sub(p.crew_bonus);}}
-        // Regional bosses must survive the final counterattack as well as reel in.
-        if regional_boss.is_some(){
-            if f.members[0].breaks>=3+self.accounts[&self.tokens[&owner]].line{
-                self.finish(f,"The boss snapped the owner's line.");return;
-            }
-            // Eliminate snapped lines before phase transitions or final
-            // payout. A high score cannot override a failed survival check.
-            let departed=&mut f.departed;
-            f.members.retain(|m|{
-                if m.breaks<3+self.accounts[&self.tokens[&m.id]].line{return true;}
-                departed.insert(m.id);self.roles.remove(&m.id);self.changed.push(m.id);
-                self.out.push((m.id,json!({"type":"ended","text":"The boss snapped your line."})));
-                false
-            });
+        // All encounters settle line damage before advancing or paying out.
+        let boss = regional_boss.is_some() || f.species == crate::species::LEVIATHAN;
+        if f.members[0].breaks >= 3 + self.accounts[&self.tokens[&owner]].line {
+            self.finish(f, if boss { "The boss snapped the owner's line." } else { "The owner's line snapped." });
+            return;
         }
+        let departed = &mut f.departed;
+        f.members.retain(|m| {
+            if m.breaks < 3 + self.accounts[&self.tokens[&m.id]].line { return true; }
+            departed.insert(m.id);
+            self.roles.remove(&m.id);
+            self.changed.push(m.id);
+            self.out.push((m.id, json!({"type":"ended","text":if boss {"The boss snapped your line."} else {"Your line snapped."}})));
+            false
+        });
         if f.remaining==0&&regional_boss.is_some()&&f.phase<2{
             f.phase+=1;
             f.remaining=regional_boss.unwrap().phases[f.phase as usize].pulls+(f.members.len()-1) as u32;
             self.round(f,tick,rng);return;
         }
-        if f.remaining == 0 && f.weight == 1_000_000 && f.phase < 2 {
+        if f.remaining == 0 && f.species == crate::species::LEVIATHAN && f.phase < 2 {
             f.phase += 1;
             f.remaining = 4 + (f.members.len() - 1) as u32;
             self.round(f, tick, rng);
@@ -944,7 +950,7 @@ impl Fishery {
                     } else {
                         0
                     };
-                    g.cash += v;
+                    g.cash = g.cash.saturating_add(v);
                     v
                 };
                 let mut first_clear=false;
@@ -971,20 +977,7 @@ impl Fishery {
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
             }
-        } else if f.members[0].breaks >= 3 + self.accounts[&self.tokens[&owner]].line {
-            self.finish(f, "The owner's line snapped.");
         } else {
-            f.members.retain(|m| {
-                if m.breaks < 3 + self.accounts[&self.tokens[&m.id]].line {
-                    return true;
-                }
-                f.departed.insert(m.id);
-                self.roles.remove(&m.id);
-                self.changed.push(m.id);
-                self.out
-                    .push((m.id, json!({"type":"ended","text":"Your line snapped."})));
-                false
-            });
             self.round(f, tick, rng);
         }
     }
@@ -1490,6 +1483,49 @@ mod tests {
         }
         game.resolve(1,20,&mut rng);assert!(!game.fights.contains_key(&1));
         for id in 1..=2{let g=&game.accounts[&game.tokens[&id]];assert_eq!(g.bosses.cleared(),0);assert!(g.bag.is_empty());assert_eq!(game.role(id),0);}
+    }
+    #[test]
+    fn ordinary_and_leviathan_final_round_require_surviving_lines() {
+        for species in [1, crate::species::LEVIATHAN] {
+            for owner_snaps in [true, false] {
+                let mut game = Fishery::default();
+                let mut rng = SplitMix64(102);
+                let at = dock();
+                game.act(1, at, None, Action::Cast, 0, false, &mut rng);
+                game.act(2, at, None, Action::Join { target: 1 }, 1, false, &mut rng);
+                {
+                    let f = game.fights.get_mut(&1).unwrap();
+                    f.species = species;
+                    f.weight = if species == crate::species::LEVIATHAN { 1_000_000 } else { 100 };
+                    f.phase = 2;
+                    f.remaining = 1;
+                    f.members[1].score = 10_000;
+                    let snapped = if owner_snaps { 0 } else { 1 };
+                    f.members[snapped].breaks = 2;
+                    f.members[snapped].answer = Some((u16::MAX, 0));
+                    f.members[1-snapped].answer = Some((10, 150));
+                }
+                game.resolve(1, 20, &mut rng);
+                assert!(!game.fights.contains_key(&1));
+                assert_eq!(game.role(1), 0);
+                assert_eq!(game.role(2), 0);
+                let owner = &game.accounts[&game.tokens[&1]];
+                let rival = &game.accounts[&game.tokens[&2]];
+                assert_eq!(owner.bag.len(), if owner_snaps { 0 } else { 1 });
+                assert!(rival.bag.is_empty());
+                assert_eq!(rival.cash, 0);
+                assert!(!game.out.iter().any(|(id, m)| *id == 2 && m["type"] == "payout"));
+            }
+        }
+    }
+    #[test]
+    fn giant_harvests_have_bounded_material_yields() {
+        assert_eq!(harvest_materials(100, 1), 1);
+        assert_eq!(harvest_materials(1800, 7), 10);
+        assert_eq!(harvest_materials(4000, 4), 20);
+        assert_eq!(harvest_materials(u32::MAX, 4), 20);
+        for species in 18..=21 { assert_eq!(harvest_materials(18_000, species), 25); }
+        assert_eq!(harvest_materials(1_000_000, crate::species::LEVIATHAN), 40);
     }
     #[test]
     fn guest_quest_and_merchant_are_location_and_replay_gated(){
