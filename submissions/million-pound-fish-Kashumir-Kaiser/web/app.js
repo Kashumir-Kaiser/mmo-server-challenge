@@ -997,7 +997,7 @@ function scene(now) {
   for(const npc of villagers)items.push({y:npc.py,key:'npc:'+npc.village+':'+npc.job,bounds:actorBounds(npc.px,npc.py,0),draw:()=>art.drawTownActor(npc)});
   // Reserve our real screen position first. Only overlapping remote
   // portraits move visually; all network and interaction coordinates remain exact.
-  const self={x:W/2,y:H/2,layer,id:me};
+  const self={x:W/2,y:H/2,layer,id:me,flags:layer===1&&inventory?.ferry_ticket!=null&&!fight?16:0};
   for(const [id,p] of peers){
     if(id===me||!Number.isFinite(p.x)||!Number.isFinite(p.y))continue;
     const t=Math.max(0,Math.min(1,(now-p.at)/100));
@@ -1005,7 +1005,7 @@ function scene(now) {
     if(!Number.isFinite(px)||!Number.isFinite(py))continue;
     let state=peerMotion.get(p);if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
     const movement=motionAt(state,px,py,now,p.flags&3),screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
-    if(screenX>=-40&&screenX<=W+40&&screenY>=-40&&screenY<=H+40)players.push({id,x:screenX,y:screenY,wx:px,wy:py,layer:p.flags&3,flags:p.flags,name:p.name,movement});
+    if(screenX>=-64&&screenX<=W+64&&screenY>=-64&&screenY<=H+64)players.push({id,x:screenX,y:screenY,wx:px,wy:py,layer:p.flags&3,flags:p.flags,name:p.name,movement});
   }
   const crowd=arrangePlayers(players,self,(p,dx,dy)=>{
     const wx=p.wx+dx/scale,wy=p.wy+dy/scale;

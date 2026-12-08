@@ -106,3 +106,5 @@ From the submission directory, run `sh tools/check-release.sh` (Node.js 22+, ins
 Four distinct terrain-linked settlements now have school-specific courtyard mosaics, roof silhouettes, gardens, solid landmarks and vegetation. Additional plot and feature cells are shared by `map.py` and the browser; NPC stands, ferry ports and fishing piers remain in their previous positions. Props and architecture use one fixed shared environment atlas, without new server-side NPC simulation.
 
 The ocean contains 83 navigational rock formations and submerged reef shelves, with wider moving swells, cloud shadows, drifting clouds and offshore bird flocks. Paid passages use a distinct passenger ferry sprite shared through a spare game-defined player flag; water legs are shortened with clearance-tested diagonal routing. The competition fixes movement at 100 units/s, so the journey is not an instant fast travel mechanic.
+
+Dialogue portraits are now dedicated 64×72 busts for the eight named NPCs and seven town occupations, with two expressions each. The portrait atlas and environment atlas are fixed-size caches; no additional per-frame sprite generation occurs.

@@ -483,30 +483,7 @@ export function createWorldArt(ctx, mask, village) {
       r(21,7,7,1,light);r(18,9,5,1,light);r(25,10,3,1,dark);r(31,7,2,2,'#203740');r(31,7,1,1,'#f5d18a');r(35,11,2,1,dark);
     }
   })));
-  const portraits=townTypes.map(([shade,body,hat],job)=>Array.from({length:2},(_,expression)=>sprite(32,32,(r,p)=>{
-    const skin=job===5?'#b88868':'#e4b58d',hair=['#704f42','#614a43','#825448','#65584d','#d4d6c4','#463d39','#785d73'][job];
-    r(0,0,32,32,'#3e6263');r(2,2,28,28,'#567a77');r(3,3,26,1,'#7d9890');
-    p([[4,32],[5,24],[11,20],[21,20],[27,24],[28,32]],shade);r(10,25,12,7,body);r(13,21,6,5,skin);
-    r(7,8,18,14,hair);r(9,8,14,13,skin);r(7,13,3,5,skin);r(22,13,3,5,skin);r(9,18,2,3,'#bd8768');r(21,18,2,3,'#bd8768');
-    r(11,12,3,1,hair);r(18,12,3,1,hair);r(12,14,2,2,'#344a4e');r(18,14,2,2,'#344a4e');r(15,16,2,2,'#c38a6b');
-    r(13,19,6,1,'#9d6154');if(expression){r(14,19,4,1,'#f4d1a4');r(12,18,1,1,'#9d6154');r(19,18,1,1,'#9d6154');}
-    if(job===4){p([[9,17],[12,19],[16,18],[20,19],[23,17],[21,25],[16,28],[11,24]],'#d4d6c4');r(14,20,4,1,'#9d6154');r(10,5,12,4,'#d4d6c4');}
-    else if(job===2){p([[6,9],[8,4],[15,2],[22,4],[26,10],[23,12],[9,11]],hat);r(7,10,3,12,hair);r(23,10,2,12,hair);r(12,6,8,1,'#f4d3a3');}
-    else {p([[5,10],[8,4],[23,4],[27,10],[27,12],[5,12]],shade);r(9,4,14,5,hat);r(7,10,19,2,body);if(job===3){r(14,5,4,4,'#f3d38d');r(15,6,2,2,'#fff1b3');}}
-    if(job<=2){r(10,25,12,7,job===1?'#986b52':'#dac6a1');r(11,25,1,7,'#b49c76');}
-    if(job===0){r(3,27,7,3,'#8ab7b3');r(3,26,2,5,'#649593');r(8,27,1,1,'#f2d8a1');}
-    if(job===1){r(24,23,2,9,'#c49a69');r(21,23,8,3,'#778e90');}
-    if(job===2){r(4,25,6,5,'#edd6aa');r(3,30,9,1,'#c69d70');}
-    if(job===3){r(14,25,4,1,'#eed08e');r(15,24,2,4,'#eed08e');}
-    if(job===4){r(26,23,2,9,'#b59b6e');r(24,23,4,2,'#b59b6e');}
-    if(job===5){r(4,25,7,7,'#a87a4e');r(5,26,5,1,'#e4bf86');}
-    if(job===6){r(22,25,7,7,'#c8a67a');r(24,23,3,3,'#e3d4bf');}
-  })));
-  function npcPortrait(target,job,expression=0){
-    const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
-    const s=portraits[visualIndex(job,7)][visualIndex(expression,2)],scale=Math.max(1,Math.floor(Math.min(target.width/32,target.height/32)));
-    blit(g,s,(target.width-32*scale)/2,(target.height-32*scale)/2,scale);
-  }
+  const npcPortrait=masterArt.townPortrait;
   function anglerPortrait(target,style=0){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
     const s=people[1][0][0],scale=Math.max(1,Math.floor(Math.min(target.width/s.w,target.height/s.h))),x=Math.floor((target.width-s.w*scale)/2),y=Math.floor((target.height-s.h*scale)/2);
@@ -961,7 +938,7 @@ export function createWorldArt(ctx, mask, village) {
     }
   }
   function actor(px,py,flags,self,name,now,dx=0,dy=0,motion=null,pose=null,labels=null,appearance=null){
-    if(px<-40||px>W+40||py<-40||py>H+40)return;
+    const pad=flags&16?64:40;if(px<-pad||px>W+pad||py<-pad||py>H+pad)return;
     const layer=flags&3,role=(flags>>2)&3,pal=role===3?2:self?1:role===2?3:0;
     const moving=motion?motion.moving:Math.abs(dx)+Math.abs(dy)>.01;
     const dir=motion?motion.dir:!moving?0:Math.abs(dx)>Math.abs(dy)?(dx<0?1:2):dy<0?3:0;

@@ -46,3 +46,26 @@ export function paintDialogueBust(rect,p,id,expression=0){
  else if(expression){r(28,41,9,2,dark);r(30,41,5,1,'#f4e0c3');}
  if(id===1||id===4)r(19,33,1,5,shadow);
 }
+
+const townPalettes=[
+ ['#6e4f3f','#a17858','#e0b38c','#ac775c','#538f8d','#9ec7b5','#e8ca89','#a98762','#bf9e71'],
+ ['#54443d','#806150','#d3a47d','#a56f58','#8d6048','#c0966d','#e6c58f','#795945','#b5a183'],
+ ['#805341','#ab785b','#e6b58c','#b17a64','#a46f70','#dbb0a0','#efd6a8','#965e65','#bc9a88'],
+ ['#5c5145','#8d8071','#d8ad83','#aa775f','#45677e','#87adb8','#e4c782','#344c61','#9bb7b3'],
+ ['#deded0','#f6efda','#dcac84','#a97759','#64877d','#9fb6a0','#dfc894','#667b69','#a1b39c'],
+ ['#3c3632','#695348','#bc8968','#93644d','#9a7550','#d4ae76','#e5cb98','#785839','#bfa16d'],
+ ['#68556f','#9b7b96','#ebbc97','#b47d70','#786e9d','#b4a9ce','#edd6aa','#746785','#b6aec4']
+].map(([hair,hairLight,skin,shade,body,light,trim,roof,roofLight])=>({hair,hairLight,skin,shade,body,light,trim,roof,roofLight}));
+export function paintTownBust(rect,job,expression=0){
+ const id=[7,5,3,5,2,1,3][job]??3,p=townPalettes[job]??townPalettes[0];
+ paintDialogueBust(rect,p,id,expression);
+ const r=rect;
+ // Occupational accessories on the portrait, not on a generic recolor.
+ if(job===0){r(10,53,6,19,'#d5c399');r(48,53,6,19,'#d5c399');r(16,62,32,10,'#c6b38b');r(18,63,28,2,'#ead4aa');r(19,66,8,6,'#a5b6ab');}
+ if(job===1){r(9,54,7,18,'#654a3b');r(47,54,7,18,'#654a3b');r(19,64,25,8,'#96734e');r(52,50,4,22,'#9c7956');r(46,49,13,5,'#77878a');r(47,49,11,1,'#b1bbb5');}
+ if(job===2){r(12,11,3,27,p.hair);r(47,12,3,26,p.hair);r(10,36,6,10,p.hairLight);r(48,36,6,9,p.hairLight);r(11,60,6,4,'#ecd0a3');r(46,60,6,4,'#ecd0a3');}
+ if(job===3){r(9,15,46,4,'#283d4e');r(16,8,32,7,'#344f65');r(18,8,28,2,'#7896a4');r(28,9,8,5,'#e0bf74');r(31,9,2,5,'#f2d590');r(11,56,7,3,'#e3c47e');r(46,56,7,3,'#e3c47e');r(13,60,3,3,'#e3c47e');r(49,60,3,3,'#e3c47e');}
+ if(job===4){r(12,10,5,9,'#dad8c9');r(47,10,5,9,'#dad8c9');r(50,49,3,23,'#866746');r(46,48,10,4,'#b79b6c');}
+ if(job===5){r(7,53,7,16,'#9d7957');r(49,53,7,16,'#9d7957');r(9,59,5,2,'#e3bd7e');r(49,59,5,2,'#e3bd7e');}
+ if(job===6){r(12,15,4,10,p.hair);r(48,14,4,11,p.hair);r(15,20,3,3,'#e8ccad');r(45,19,3,3,'#e8ccad');r(12,61,7,5,'#b3b9b4');r(13,62,5,3,'#f2d3c1');}
+}

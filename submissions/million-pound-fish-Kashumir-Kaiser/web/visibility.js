@@ -26,12 +26,12 @@ export function coversFocus(item,focus){
 export function arrangePlayers(players,self,canPlace=()=>true){
   const grid=new Map(),display=[],overflow=new Map(),cell=36;
   const key=(x,y)=>Math.floor(x/cell)+','+Math.floor(y/cell);
-  const conflicts=(x,y,layer)=>{
+  const conflicts=(x,y,layer,flags)=>{
     const u=Math.floor(x/cell),v=Math.floor(y/cell);
-    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
+    const range=2;for(let j=-range;j<=range;j++)for(let i=-range;i<=range;i++){
       for(const other of grid.get((u+i)+','+(v+j))||[]){
         const boat=layer===1||other.layer===1;
-        if(Math.abs(other.x-x)<(boat?30:17)&&Math.abs(other.y-y)<13)return true;
+        const ferry=Boolean((flags|other.flags)&16);if(Math.abs(other.x-x)<(ferry?72:boat?30:17)&&Math.abs(other.y-y)<(ferry?32:13))return true;
       }
     }
     return false;
@@ -40,13 +40,13 @@ export function arrangePlayers(players,self,canPlace=()=>true){
   if(self)reserve(self);
   const offsets=[[0,0],[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,1],[-2,0],[2,0]];
   for(const p of [...players].sort((a,b)=>a.id-b.id)){
-    const sx=p.layer===1||self?.layer===1?36:22,sy=29;
+    const ferry=Boolean((p.flags|self?.flags)&16),sx=ferry?74:p.layer===1||self?.layer===1?36:22,sy=ferry?36:29;
     let placed=null;
     // Only substantially overlapping portraits move, not ordinary depth overlaps.
     for(const [i,j] of offsets){
       const dx=i*sx,dy=j*sy,x=p.x+dx,y=p.y+dy;
       if((dx||dy)&&!canPlace(p,dx,dy))continue;
-      if(conflicts(x,y,p.layer))continue;
+      if(conflicts(x,y,p.layer,p.flags))continue;
       placed={...p,x,y,dx,dy};reserve(placed);display.push(placed);break;
     }
     if(!placed){

@@ -121,7 +121,7 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 
 /* Pixel portraits and local character cosmetics. */
 #npc-dialogue{display:flex;gap:8px;width:min(264px,calc(100% - 24px));left:clamp(min(132px,50%),var(--npc-x,50%),max(calc(100% - 132px),50%))}
-#npc-portrait{width:48px;height:48px;flex:none;border:1px solid #87654b;background:#527675}
+#npc-portrait{width:64px;height:72px;flex:none;border:1px solid #87654b;background:#527675}
 .npc-copy{min-width:0;flex:1}
 .appearance-picker,.gear-display{display:flex;align-items:center;gap:10px;padding:7px 8px;background:#214248;border:1px solid #52716f;margin:5px 0}
 .appearance-picker canvas{width:40px;height:46px;flex:none;background:#31565a;border:1px solid #7b9790}
@@ -414,3 +414,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .guest-supply{margin:10px 0;border-color:#a7895f;background:#314643;}.guest-supply button{width:100%;margin-top:6px;}#guest-supply-feedback{font-size:.85em;}#school-title{color:#f0d394;}
 
 #ferry-resume{border-color:#d4b47a;background:#395b5c;color:#f2d6a1;}#ferry-discard{font-size:.8em;}
+
+#head-portrait,#ferry-portrait,#merchant-portrait,#smith-portrait{width:64px;height:72px;image-rendering:pixelated;background:#29494c;border:1px solid #b3ad89;flex:none;}#npc-dialogue{width:min(314px,calc(100% - 24px));left:clamp(min(157px,50%),var(--npc-x,50%),max(calc(100% - 157px),50%));}

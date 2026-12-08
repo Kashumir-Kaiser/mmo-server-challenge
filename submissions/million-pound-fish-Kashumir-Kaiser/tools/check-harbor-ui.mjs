@@ -14,6 +14,8 @@ for(const [x,y] of [[0,0],[9999,9999],[5000,5000]])for(const overview of [false,
 }
 assert.equal(mapMarker(45,45).outside,false);for(const [x,y] of [[-500,45],[900,45],[45,-800],[45,900],[-700,-800]]){const m=mapMarker(x,y);assert(m.outside&&m.x>=5-1e-8&&m.x<=85+1e-8&&m.y>=5-1e-8&&m.y<=85+1e-8);}
 assert.equal(nearbyInfo({x:40,y:0,flags:4},0,0,0,null,1).action,'join');
+assert.equal(nearbyInfo({x:10,y:0,flags:17},0,0,1,null,1).peerLayer,'Ferry');
+assert.equal(nearbyInfo({x:10,y:0,flags:17},0,0,1,null,1).role,'Angler');
 assert.equal(nearbyInfo({x:41,y:0,flags:4},0,0,0,null,1).action,null);
 assert.equal(nearbyInfo({x:10,y:0,flags:5},0,0,0,null,1).action,null);
 assert.equal(nearbyInfo({x:10,y:0,flags:0},0,0,0,{owner:1},1).action,'invite');
