@@ -14,7 +14,12 @@
     "roles": 14,
     "streak": 0,
     "description": "Your next verified successful check awards 25% more contribution.",
-    "quest": 1
+    "quest": 1,
+    "evolution": {
+      "name": "Iron Mountain Stance",
+      "description": "40% extra contribution instead of 25%.",
+      "bonus": 40
+    }
   },
   {
     "id": 2,
@@ -31,7 +36,12 @@
     "roles": 14,
     "streak": 0,
     "description": "Absorb one line-damage penalty if this check fails. The miss still counts for quests.",
-    "quest": 2
+    "quest": 2,
+    "evolution": {
+      "name": "Returning Taiji Deflection",
+      "description": "Guard normal miss damage and regain 8 focus on a miss; the recorded miss and other damage remain.",
+      "guard_refund": 8
+    }
   },
   {
     "id": 3,
@@ -48,7 +58,12 @@
     "roles": 6,
     "streak": 0,
     "description": "As owner or invited helper, earn 15% more contribution on your next verified hit.",
-    "quest": 3
+    "quest": 3,
+    "evolution": {
+      "name": "Jade Flow Resonance",
+      "description": "25% personal contribution instead of 15%.",
+      "bonus": 25
+    }
   },
   {
     "id": 4,
@@ -65,7 +80,12 @@
     "roles": 10,
     "streak": 0,
     "description": "As owner or intruder, gain 35% more contribution on a verified check of quality 100 or higher.",
-    "quest": 4
+    "quest": 4,
+    "evolution": {
+      "name": "Storm-Eye Precision",
+      "description": "50% contribution at quality 100+ instead of 35%.",
+      "bonus": 50
+    }
   },
   {
     "id": 5,
@@ -82,7 +102,12 @@
     "roles": 14,
     "streak": 2,
     "description": "After two consecutive successful checks, remove one extra pull on the next verified hit.",
-    "quest": 5
+    "quest": 5,
+    "evolution": {
+      "name": "Twin Dragon Coil",
+      "description": "Two extra pulls instead of one; still requires a two-hit streak.",
+      "bonus": 2
+    }
   },
   {
     "id": 6,
@@ -99,7 +124,12 @@
     "roles": 14,
     "streak": 0,
     "description": "A successful check repairs one previous line-damage penalty, without erasing the recorded miss.",
-    "quest": 6
+    "quest": 6,
+    "evolution": {
+      "name": "Great Returning Current",
+      "description": "Repair up to two existing line damage instead of one.",
+      "bonus": 2
+    }
   },
   {
     "id": 7,
@@ -116,7 +146,12 @@
     "roles": 4,
     "streak": 0,
     "description": "Invited helper only. A verified hit protects the owner from one line-damage penalty in the same round.",
-    "quest": 7
+    "quest": 7,
+    "evolution": {
+      "name": "Shared Line Resonance",
+      "description": "Retain normal owner protection. A productive verified helper hit also grants allied hits 10% contribution.",
+      "crew_score": 10
+    }
   },
   {
     "id": 8,
@@ -133,7 +168,12 @@
     "roles": 10,
     "streak": 1,
     "description": "Gain 20% more contribution per previous consecutive success (maximum three, or 60%) on your next verified hit.",
-    "quest": 8
+    "quest": 8,
+    "evolution": {
+      "name": "Thundercloud Ascent",
+      "description": "25% contribution per previous streak hit (maximum 75%).",
+      "bonus": 25
+    }
   },
   {
     "id": 9,
@@ -150,7 +190,12 @@
     "roles": 14,
     "streak": 0,
     "description": "A verified hit doubles its contribution and removes two additional pulls.",
-    "quest": 9
+    "quest": 9,
+    "evolution": {
+      "name": "Heaven's Gate Unsealed",
+      "description": "Double contribution and three extra pulls instead of two.",
+      "extra_pulls": 1
+    }
   },
   {
     "id": 10,
@@ -167,7 +212,12 @@
     "roles": 14,
     "streak": 0,
     "description": "Protect yourself from one line-damage penalty in each of this round and the next. Misses still count.",
-    "quest": 10
+    "quest": 10,
+    "evolution": {
+      "name": "Threefold Taiji Ward",
+      "description": "Guard normal miss damage for this round and the next two; misses and other damage count.",
+      "bonus": 3
+    }
   },
   {
     "id": 11,
@@ -184,7 +234,12 @@
     "roles": 6,
     "streak": 0,
     "description": "As owner or invited helper, a verified hit boosts all allied successful contributions by 25% this round. No stacking; intruders are excluded.",
-    "quest": 11
+    "quest": 11,
+    "evolution": {
+      "name": "Jade Armada Harmony",
+      "description": "35% allied contribution instead of 25%; does not stack.",
+      "bonus": 35
+    }
   },
   {
     "id": 12,
@@ -201,7 +256,12 @@
     "roles": 10,
     "streak": 0,
     "description": "Quality 120+ grants 80% more contribution. A failed check instead inflicts one additional line-damage penalty.",
-    "quest": 12
+    "quest": 12,
+    "evolution": {
+      "name": "Heaven-Shattering Thunder",
+      "description": "100% contribution at quality 120+ instead of 80%. Miss penalty remains.",
+      "bonus": 100
+    }
   },
   {
     "id": 13,
@@ -223,7 +283,12 @@
     "mastery": 10,
     "prerequisite": 5,
     "proficiency": 5,
-    "chain": 5
+    "chain": 5,
+    "evolution": {
+      "name": "Coiling Dragon Continuum",
+      "description": "Three extra pulls instead of two, with the same chain and quality requirements.",
+      "bonus": 3
+    }
   },
   {
     "id": 14,
@@ -245,7 +310,12 @@
     "mastery": 10,
     "prerequisite": 6,
     "proficiency": 5,
-    "chain": 6
+    "chain": 6,
+    "evolution": {
+      "name": "Tide of Renewal",
+      "description": "Repair up to three existing damage instead of two, after Returning Current.",
+      "bonus": 3
+    }
   },
   {
     "id": 15,
@@ -267,7 +337,12 @@
     "mastery": 10,
     "prerequisite": 3,
     "proficiency": 5,
-    "chain": 3
+    "chain": 3,
+    "evolution": {
+      "name": "Interlocking Jade Rivers",
+      "description": "45% allied contribution instead of 35%, after Jade Current Rhythm.",
+      "bonus": 45
+    }
   },
   {
     "id": 16,
@@ -289,7 +364,12 @@
     "mastery": 10,
     "prerequisite": 8,
     "proficiency": 5,
-    "chain": 8
+    "chain": 8,
+    "evolution": {
+      "name": "Thunder Across the Horizon",
+      "description": "90% contribution instead of 75%, after Rising Thunder.",
+      "bonus": 90
+    }
   },
   {
     "id": 17,
@@ -312,7 +392,12 @@
     "prerequisite": 5,
     "proficiency": 15,
     "advanced": true,
-    "opening": true
+    "opening": true,
+    "evolution": {
+      "name": "Dragon Heart Breaker",
+      "description": "Three extra pulls instead of two when exploiting a personal opening.",
+      "bonus": 3
+    }
   },
   {
     "id": 18,
@@ -334,7 +419,12 @@
     "mastery": 30,
     "prerequisite": 6,
     "proficiency": 15,
-    "advanced": true
+    "advanced": true,
+    "evolution": {
+      "name": "Breathing of the Silent Sea",
+      "description": "Remove up to 35 existing tension instead of 25.",
+      "bonus": 35
+    }
   },
   {
     "id": 19,
@@ -356,7 +446,12 @@
     "mastery": 30,
     "prerequisite": 7,
     "proficiency": 15,
-    "advanced": true
+    "advanced": true,
+    "evolution": {
+      "name": "Restoring Harbor Tide",
+      "description": "Restore up to 32 existing endurance instead of 22.",
+      "bonus": 32
+    }
   },
   {
     "id": 20,
@@ -379,7 +474,12 @@
     "prerequisite": 8,
     "proficiency": 15,
     "advanced": true,
-    "opening": true
+    "opening": true,
+    "evolution": {
+      "name": "Lightning Beyond Reflection",
+      "description": "100% contribution instead of 80%, with the same opening and quality requirements.",
+      "bonus": 100
+    }
   },
   {
     "id": 21,
@@ -401,7 +501,13 @@
     "mastery": 75,
     "prerequisite": 9,
     "proficiency": 15,
-    "advanced": true
+    "advanced": true,
+    "evolution": {
+      "name": "Nine Dragons Overturn Heaven",
+      "description": "Four extra pulls and 65% contribution instead of three and 50%.",
+      "bonus": 65,
+      "extra_pulls": 1
+    }
   },
   {
     "id": 22,
@@ -423,7 +529,12 @@
     "mastery": 75,
     "prerequisite": 10,
     "proficiency": 15,
-    "advanced": true
+    "advanced": true,
+    "evolution": {
+      "name": "Ocean of Absolute Stillness",
+      "description": "Remove up to 45 existing tension instead of 35 and repair one previous line damage.",
+      "bonus": 45
+    }
   },
   {
     "id": 23,
@@ -444,7 +555,12 @@
     "rank": 4,
     "mastery": 75,
     "prerequisite": 11,
-    "proficiency": 15
+    "proficiency": 15,
+    "evolution": {
+      "name": "Myriad Lines, One Ocean",
+      "description": "55% allied contribution instead of 45%; does not stack.",
+      "bonus": 55
+    }
   },
   {
     "id": 24,
@@ -466,7 +582,12 @@
     "mastery": 75,
     "prerequisite": 12,
     "proficiency": 15,
-    "advanced": true
+    "advanced": true,
+    "evolution": {
+      "name": "Thunder Verdict of Heaven",
+      "description": "Double contribution and three extra pulls instead of two. Misses still inflict two extra damage.",
+      "extra_pulls": 1
+    }
   },
   {
     "id": 25,
@@ -489,7 +610,12 @@
     "mastery": 30,
     "prerequisite": 5,
     "proficiency": 15,
-    "advanced": true
+    "advanced": true,
+    "evolution": {
+      "name": "Mountain Road — Immovable Peak",
+      "description": "Four extra pulls instead of three. Still adds 10 tension.",
+      "bonus": 4
+    }
   },
   {
     "id": 26,
@@ -515,7 +641,12 @@
     "advanced": true,
     "secondary_school": 4,
     "secondary_mastery": 30,
-    "forbidden": true
+    "forbidden": true,
+    "evolution": {
+      "name": "Forbidden Sundering of the Mountain",
+      "description": "Five extra pulls instead of four. All original backlash remains.",
+      "bonus": 5
+    }
   },
   {
     "id": 27,
@@ -540,7 +671,12 @@
     "proficiency": 15,
     "advanced": true,
     "secondary_school": 2,
-    "secondary_mastery": 10
+    "secondary_mastery": 10,
+    "evolution": {
+      "name": "Breath of the Endless Voyage",
+      "description": "Recover up to 40 endurance instead of 30; still removes up to 15 tension.",
+      "bonus": 40
+    }
   },
   {
     "id": 28,
@@ -566,7 +702,12 @@
     "advanced": true,
     "secondary_school": 1,
     "secondary_mastery": 30,
-    "forbidden": true
+    "forbidden": true,
+    "evolution": {
+      "name": "Forbidden Gambit Beyond the Last Tide",
+      "description": "Double contribution and three extra pulls instead of two. All original backlash remains.",
+      "extra_pulls": 1
+    }
   },
   {
     "id": 29,
@@ -590,7 +731,12 @@
     "prerequisite": 6,
     "proficiency": 15,
     "advanced": true,
-    "opening": true
+    "opening": true,
+    "evolution": {
+      "name": "Northern Full Moon Reflection",
+      "description": "Remove up to 40 tension instead of 30 and repair one damage; still needs an opening.",
+      "bonus": 40
+    }
   },
   {
     "id": 30,
@@ -615,7 +761,12 @@
     "proficiency": 15,
     "advanced": true,
     "secondary_school": 3,
-    "secondary_mastery": 75
+    "secondary_mastery": 75,
+    "evolution": {
+      "name": "Four Tides Return to One",
+      "description": "Remove up to 50 tension instead of 40, restore up to 25 endurance and repair one previous damage.",
+      "bonus": 50
+    }
   },
   {
     "id": 31,
@@ -641,7 +792,12 @@
     "advanced": true,
     "secondary_school": 2,
     "secondary_mastery": 75,
-    "opening": true
+    "opening": true,
+    "evolution": {
+      "name": "Thread Across the Four Seas",
+      "description": "60% allied contribution instead of 50%; still requires an opening and does not stack.",
+      "bonus": 60
+    }
   },
   {
     "id": 32,
@@ -667,6 +823,11 @@
     "advanced": true,
     "secondary_school": 1,
     "secondary_mastery": 75,
-    "forbidden": true
+    "forbidden": true,
+    "evolution": {
+      "name": "Forbidden Severing of the Firmament",
+      "description": "Double contribution and five extra pulls instead of four. Original 35 tension, 30 endurance and two-damage backlash remain.",
+      "extra_pulls": 1
+    }
   }
 ]

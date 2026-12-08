@@ -127,6 +127,10 @@ impl Record {
         if self.stance!=school {return None;}
         self.school_tier(school).checked_sub(1)
     }
+    pub fn technique_mastered(&self,id:u8)->bool {
+        id.checked_sub(1).and_then(|i|self.technique_xp.get(i as usize))
+            .is_some_and(|&xp|xp>=catalog().mastery.technique_thresholds[4])
+    }
     pub fn technique_discount(&self,id:u8)->u8 {
         let m=&catalog().mastery;
         id.checked_sub(1).and_then(|i|self.technique_xp.get(i as usize))
@@ -263,6 +267,9 @@ mod tests {
         assert!(!p.credit_mastery(e,mixed,mixed));
         assert_eq!(p.technique_discount(1),4);assert_eq!(p.technique_discount(3),0);
         assert_eq!(p.technique_discount(0),0);assert_eq!(p.technique_discount(255),0);
+        assert!(p.technique_mastered(1));assert!(!p.technique_mastered(3));
+        p.technique_xp[31]=74;assert!(!p.technique_mastered(32));
+        p.technique_xp[31]=75;assert!(p.technique_mastered(32));assert!(!p.technique_mastered(0));assert!(!p.technique_mastered(255));
     }
     #[test]
     fn one_active_school_stance_and_replay_safe_switches(){

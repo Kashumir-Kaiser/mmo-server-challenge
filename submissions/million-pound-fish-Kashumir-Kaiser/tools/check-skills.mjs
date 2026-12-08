@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {SKILLS,SKILL_KEYS,skillById,learnedSkill,skillsForSchool,techniqueVisible,manualRecovered} from '../web/skill-catalog.js';
 import {questById} from '../web/master-quest-ui.js';
+import {techniqueForm} from '../web/progression-ui.js';
 import {validSkillState,skillAvailability,createSkillUI,checkPlacement} from '../web/skill-ui.js';
 assert.equal(SKILLS.length,32);
 assert.equal(new Set(SKILLS.map(s=>s.id)).size,32);
@@ -67,4 +68,24 @@ ui.receiveInventory(secretInv);ui.renderTree();assert.equal($('skill-schools').c
 assert.equal(skillAvailability(secretInv,full,fight,1,100,false,3).reason,'Advanced encounter only');
 assert(skillAvailability(secretInv,full,advancedFight,1,100,false,3).ready);
 assert.equal(SKILLS.filter(s=>s.forbidden).length,3);
-console.log('32 techniques, hidden manuals, unsigned high bit, chains, role/focus gates and forbidden loadouts passed.');
+const perfect={technique_xp:Array(32).fill(75)};
+for(const s of SKILLS){
+  assert(s.evolution?.name&&s.evolution.description);
+  assert.equal(techniqueForm(null,s).name,s.name);
+  assert(!techniqueForm({technique_xp:Array(32).fill(74)},s).evolved);
+  assert(techniqueForm(perfect,s).evolved);
+  assert.equal(techniqueForm(perfect,s).name,s.evolution.name);
+}
+assert(validSkillState({...state,ward:2}));assert(!validSkillState({...state,ward:3}));
+assert(!validSkillState({...state,evolved:true}));
+assert(validSkillState({...state,armed:1,evolved:true}));
+assert.equal(skillAvailability(secretInv,full,advancedFight,1,100,false,3,false,perfect).form.name,'Forbidden Severing of the Firmament');
+ui.receiveProgression(perfect);ui.receiveInventory(secretInv);ui.renderTree();
+assert.equal($('skill-loadout').children[3].children[1].children.at(-1).textContent,'Forbidden Severing of the Firmament');
+const cards=$('skill-schools').children.flatMap(section=>section.children.filter(c=>c.className==='technique-card'));
+assert.equal(cards.length,32);assert(cards.every(c=>c.dataset.evolved==='true'));
+ui.begin(advancedFight,1);assert(ui.stateMessage({...full,armed:32,evolved:true}));
+ui.update(100,false);assert.equal($('skill-slot-3').dataset.evolved,'true');
+assert($('skill-feedback').textContent.includes('Forbidden Severing of the Firmament'));
+assert(ui.resultMessage({round:42,skill:32,applied:true,evolved:true}));
+console.log('32 techniques, hidden manuals, unsigned high bit, perfected forms, extended wards, role/focus gates and forbidden loadouts passed.');

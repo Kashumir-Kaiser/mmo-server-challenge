@@ -13,6 +13,13 @@ pub const HIT_FOCUS:u8=15;
 #[serde(rename_all="snake_case")]
 enum Effect{Score,Guard,Pulls,Repair,OwnerGuard,StreakScore,Heaven,Ward,CrewScore,Risk,Relief,Renew,Ascension,Stillwater,RiskHeaven,Mountain,BloodPull,Breath,Gambit,PerfectCalm,Severing}
 #[derive(Debug,Deserialize)]
+struct Evolution{
+    #[serde(default)] bonus:Option<u32>,
+    #[serde(default)] extra_pulls:u32,
+    #[serde(default)] guard_refund:u8,
+    #[serde(default)] crew_score:u32,
+}
+#[derive(Debug,Deserialize)]
 pub struct Skill{
     pub id:u8,
     pub school:u8,
@@ -34,6 +41,10 @@ pub struct Skill{
     #[serde(default)] lineage:u8,
     #[serde(default)] secondary_school:u8,
     #[serde(default)] secondary_mastery:u16,
+    evolution:Evolution,
+}
+impl Skill{
+    fn bonus_at(&self,evolved:bool)->u32{if evolved{self.evolution.bonus.unwrap_or(self.bonus)}else{self.bonus}}
 }
 fn catalog()->&'static [Skill;COUNT]{
     static DATA:OnceLock<[Skill;COUNT]>=OnceLock::new();
@@ -61,6 +72,22 @@ fn catalog()->&'static [Skill;COUNT]{
             }
             assert!(s.cost>0&&s.cost<=MAX_FOCUS&&s.cooldown>0&&s.roles&!14==0&&s.roles!=0);
             assert!(s.bonus<=100&&s.quality<=150&&s.streak<=3);
+            let e=&s.evolution;
+            assert!(e.bonus.is_some()||e.extra_pulls>0||e.guard_refund>0||e.crew_score>0);
+            if let Some(b)=e.bonus{
+                assert!(b>s.bonus&&b<=100);
+                assert!(match s.effect{
+                    Effect::Pulls|Effect::Mountain|Effect::BloodPull=>b<=5,
+                    Effect::Repair|Effect::Ward=>b<=3,
+                    Effect::Relief|Effect::Renew|Effect::Breath|Effect::Stillwater|Effect::PerfectCalm=>b<=50,
+                    Effect::StreakScore=>b<=25,Effect::CrewScore=>b<=60,
+                    Effect::Score|Effect::Risk|Effect::Ascension=>true,
+                    _=>false,
+                });
+            }
+            assert!(e.extra_pulls<=1&&(e.extra_pulls==0||matches!(s.effect,Effect::Heaven|Effect::Ascension|Effect::RiskHeaven|Effect::Gambit|Effect::Severing)));
+            assert!(e.guard_refund<=8&&(e.guard_refund==0||s.effect==Effect::Guard));
+            assert!(e.crew_score<=10&&(e.crew_score==0||s.effect==Effect::OwnerGuard));
         }
         defs
     })
@@ -115,9 +142,10 @@ pub struct Encounter{
     pub ward:u8,
     // Only the immediately preceding verified, applied technique can chain.
     pub last_applied:u8,
+    pub armed_evolved:bool,
 }
 impl Default for Encounter{
-    fn default()->Self{Self{focus:START_FOCUS,ready:[0;4],armed:0,streak:0,ward:0,last_applied:0}}
+    fn default()->Self{Self{focus:START_FOCUS,ready:[0;4],armed:0,streak:0,ward:0,last_applied:0,armed_evolved:false}}
 }
 #[derive(Default,Clone,Copy,Debug)]
 pub struct Outcome{
@@ -137,7 +165,12 @@ impl Encounter{
     pub fn activate(&mut self,loadout:&Loadout,unlocked:u32,id:u8,role:u8,tick:u32)->Result<(),&'static str>{
         self.activate_with_discount(loadout,unlocked,id,role,tick,0)
     }
+    #[cfg(test)]
     pub fn activate_with_discount(&mut self,loadout:&Loadout,unlocked:u32,id:u8,role:u8,tick:u32,discount:u8)->Result<(),&'static str>{
+        self.activate_with_mastery(loadout,unlocked,id,role,tick,discount,false)
+    }
+    // Mastery comes from the authoritative account record, never a client flag.
+    pub fn activate_with_mastery(&mut self,loadout:&Loadout,unlocked:u32,id:u8,role:u8,tick:u32,discount:u8,evolved:bool)->Result<(),&'static str>{
         let s=definition(id).ok_or("Unknown technique.")?;
         if !owned(unlocked,id){return Err("Technique not learned.");}
         let slot=loadout.0.iter().position(|&v|v==id).ok_or("Technique not equipped.")?;
@@ -149,7 +182,7 @@ impl Encounter{
         if tick<self.ready[slot]{return Err("Technique is on cooldown.");}
         let cost=s.cost.saturating_sub(discount).max(1);
         if self.focus<cost{return Err("Not enough focus.");}
-        self.focus-=cost;self.ready[slot]=tick.saturating_add(s.cooldown);self.armed=id;
+        self.focus-=cost;self.ready[slot]=tick.saturating_add(s.cooldown);self.armed=id;self.armed_evolved=evolved;
         Ok(())
     }
     // Compute cooperative effects from verified answers before resolving any
@@ -158,52 +191,55 @@ impl Encounter{
         let Some(s)=definition(self.armed)else{return (0,false);};
         if quality==0||quality<s.quality{return (0,false);}
         match s.effect{
-            Effect::CrewScore=>(s.bonus,false),
-            Effect::OwnerGuard=>(0,true),
+            Effect::CrewScore=>(s.bonus_at(self.armed_evolved),false),
+            Effect::OwnerGuard=>(if self.armed_evolved{s.evolution.crew_score}else{0},true),
             _=>(0,false),
         }
     }
     pub fn resolve(&mut self,quality:u16)->Outcome{
         let id=std::mem::take(&mut self.armed);
+        let evolved=std::mem::take(&mut self.armed_evolved);
         self.last_applied=0;
         let mut o=Outcome::default();
         let hit=quality>0;
         if let Some(s)=definition(id){
             let qualified=hit&&quality>=s.quality;
+            let bonus=s.bonus_at(evolved);
             match s.effect{
-                Effect::Score if qualified=>{o.score_pct=s.bonus;o.applied=true;}
-                Effect::Guard if !hit=>{o.guard=true;o.applied=true;}
-                Effect::Pulls if qualified=>{o.pulls=s.bonus;o.applied=true;}
-                Effect::Repair if qualified=>{o.repair=s.bonus as u8;o.applied=true;}
+                Effect::Score if qualified=>{o.score_pct=bonus;o.applied=true;}
+                Effect::Guard if !hit=>{o.guard=true;o.applied=true;if evolved{self.focus=self.focus.saturating_add(s.evolution.guard_refund).min(MAX_FOCUS);}}
+                Effect::Pulls if qualified=>{o.pulls=bonus;o.applied=true;}
+                Effect::Repair if qualified=>{o.repair=bonus as u8;o.applied=true;}
                 Effect::OwnerGuard|Effect::CrewScore if qualified=>{o.applied=true;}
-                Effect::StreakScore if qualified=>{o.score_pct=s.bonus*self.streak.min(3) as u32;o.applied=true;}
-                Effect::Heaven if qualified=>{o.score_pct=s.bonus;o.pulls=2;o.applied=true;}
-                Effect::Ward=>{self.ward=s.bonus as u8;o.applied=true;}
-                Effect::Risk if qualified=>{o.score_pct=s.bonus;o.applied=true;}
+                Effect::StreakScore if qualified=>{o.score_pct=bonus*self.streak.min(3) as u32;o.applied=true;}
+                Effect::Heaven if qualified=>{o.score_pct=bonus;o.pulls=2;o.applied=true;}
+                Effect::Ward=>{self.ward=bonus as u8;o.applied=true;}
+                Effect::Risk if qualified=>{o.score_pct=bonus;o.applied=true;}
                 Effect::Risk if !hit=>{o.extra_damage=1;}
-                Effect::Relief if qualified=>{o.relief=s.bonus as u8;o.applied=true;}
-                Effect::Renew if qualified=>{o.renew=s.bonus as u8;o.applied=true;}
-                Effect::Ascension if qualified=>{o.score_pct=s.bonus;o.pulls=3;o.applied=true;}
-                Effect::Stillwater if qualified=>{o.relief=s.bonus as u8;o.repair=1;o.applied=true;}
-                Effect::RiskHeaven if qualified=>{o.score_pct=s.bonus;o.pulls=2;o.applied=true;}
+                Effect::Relief if qualified=>{o.relief=bonus as u8;o.applied=true;}
+                Effect::Renew if qualified=>{o.renew=bonus as u8;o.applied=true;}
+                Effect::Ascension if qualified=>{o.score_pct=bonus;o.pulls=3;o.applied=true;}
+                Effect::Stillwater if qualified=>{o.relief=bonus as u8;o.repair=1;o.applied=true;}
+                Effect::RiskHeaven if qualified=>{o.score_pct=bonus;o.pulls=2;o.applied=true;}
                 Effect::RiskHeaven if !hit=>{o.extra_damage=2;}
-                Effect::Mountain if qualified=>{o.pulls=s.bonus;o.strain=10;o.applied=true;}
-                Effect::Breath if qualified=>{o.renew=s.bonus as u8;o.relief=15;o.applied=true;}
-                Effect::PerfectCalm if qualified=>{o.relief=s.bonus as u8;o.renew=25;o.repair=1;o.applied=true;}
+                Effect::Mountain if qualified=>{o.pulls=bonus;o.strain=10;o.applied=true;}
+                Effect::Breath if qualified=>{o.renew=bonus as u8;o.relief=15;o.applied=true;}
+                Effect::PerfectCalm if qualified=>{o.relief=bonus as u8;o.renew=25;o.repair=1;o.applied=true;}
                 Effect::BloodPull=>{
                     o.strain=25;o.fatigue=18;
-                    if qualified{o.pulls=s.bonus;o.applied=true;}else{o.extra_damage=1;}
+                    if qualified{o.pulls=bonus;o.applied=true;}else{o.extra_damage=1;}
                 }
                 Effect::Gambit=>{
                     o.strain=20;o.fatigue=15;
-                    if qualified{o.score_pct=s.bonus;o.pulls=2;o.applied=true;}else{o.extra_damage=1;}
+                    if qualified{o.score_pct=bonus;o.pulls=2;o.applied=true;}else{o.extra_damage=1;}
                 }
                 Effect::Severing=>{
                     o.strain=35;o.fatigue=30;
-                    if qualified{o.score_pct=s.bonus;o.pulls=4;o.applied=true;}else{o.extra_damage=2;}
+                    if qualified{o.score_pct=bonus;o.pulls=4;o.applied=true;}else{o.extra_damage=2;}
                 }
                 _=>{}
             }
+            if evolved&&qualified&&o.pulls>0{o.pulls=o.pulls.saturating_add(s.evolution.extra_pulls);}
         }
         if self.ward>0{
             if !hit{o.guard=true;}
@@ -218,6 +254,52 @@ impl Encounter{
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn outcome_for(id:u8,quality:u16,evolved:bool)->(Outcome,(u32,bool),u8,u8){
+        let s=definition(id).unwrap();let mut e=Encounter::default();
+        e.focus=100;e.streak=3;e.last_applied=s.chain;
+        let mut l=Loadout::default();l.equip(0,id,ALL_MASK).unwrap();
+        let role=(1u8..=3).find(|&r|s.roles&(1u8<<r)!=0).unwrap();
+        e.activate_with_mastery(&l,ALL_MASK,id,role,0,0,evolved).unwrap();
+        assert_eq!(e.armed_evolved,evolved);
+        let team=e.team(quality);let out=e.resolve(quality);
+        assert!(!e.armed_evolved);assert_eq!(e.armed,0);
+        (out,team,e.focus,e.ward)
+    }
+    #[test]
+    fn every_mastered_technique_improves_without_removing_gates_or_backlash(){
+        for id in 1..=COUNT as u8{
+            let s=definition(id).unwrap();
+            let q=if s.effect==Effect::Guard||s.effect==Effect::Ward{0}else{150};
+            let (base,base_team,base_focus,base_ward)=outcome_for(id,q,false);
+            let (master,master_team,master_focus,master_ward)=outcome_for(id,q,true);
+            assert_eq!((master.strain,master.fatigue,master.extra_damage),(base.strain,base.fatigue,base.extra_damage),"id {id}");
+            assert!(master.applied);
+            assert!(master.pulls>base.pulls||master.score_pct>base.score_pct||master.repair>base.repair||
+                master.relief>base.relief||master.renew>base.renew||master_team.0>base_team.0||
+                master_focus>base_focus||master_ward>base_ward,"no evolution on {id}");
+            if s.quality>1{
+                let (low,team,_,_)=outcome_for(id,s.quality-1,true);
+                assert_eq!((low.pulls,low.score_pct,team.0),(0,0,0),"id {id} bypassed quality");
+            }
+        }
+        for id in [26,28,32]{
+            for q in [0,definition(id).unwrap().quality-1]{
+                let (a,_,_,_)=outcome_for(id,q,false);let (b,_,_,_)=outcome_for(id,q,true);
+                assert_eq!((a.strain,a.fatigue,a.extra_damage),(b.strain,b.fatigue,b.extra_damage));
+                assert!(!b.applied);
+            }
+        }
+    }
+    #[test]
+    fn perfected_ward_has_exactly_three_rounds_and_cannot_stack(){
+        let mut l=Loadout::default();l.equip(0,10,ALL_MASK).unwrap();let mut e=Encounter::default();
+        e.focus=100;e.activate_with_mastery(&l,ALL_MASK,10,1,0,4,true).unwrap();
+        assert!(e.resolve(0).guard);assert_eq!(e.ward,2);
+        e.focus=100;assert!(e.activate_with_mastery(&l,ALL_MASK,10,1,1000,4,true).is_err());
+        assert!(e.resolve(0).guard);assert_eq!(e.ward,1);
+        assert!(e.resolve(0).guard);assert_eq!(e.ward,0);
+        assert!(!e.resolve(0).guard);
+    }
     #[test]
     fn manuals_cross_school_requirements_and_unsigned_high_bit(){
         let mut b=crate::quest::Book::default();let mut p=crate::progression::Record::default();

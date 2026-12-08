@@ -405,7 +405,7 @@ impl Fishery {
         self.out.push((id,json!({"type":"progression","record":p})));
     }
     fn skill_snapshot(round:u64,m:&Member,g:&Gear)->Value{
-        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"last_applied":m.skills.last_applied,"damage":m.breaks,"misses":m.misses,"damage_limit":g.progression.line_limit(g.line)})
+        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"evolved":m.skills.armed_evolved,"streak":m.skills.streak,"ward":m.skills.ward,"last_applied":m.skills.last_applied,"damage":m.breaks,"misses":m.misses,"damage_limit":g.progression.line_limit(g.line)})
     }
     fn combat_snapshot(f:&Fight,m:&Member,g:&Gear)->Value{
         json!({"stamina":f.remaining,"stamina_max":f.phase_max.max(f.remaining),
@@ -876,7 +876,7 @@ impl Fishery {
                 if let Err(reason)=crate::skills::check_context(skill,f.combat.is_some(),m.combat.opening){
                     return self.notice(id,&format!("Technique: {reason}"));
                 }
-                if let Err(reason)=m.skills.activate_with_discount(&g.skill_loadout,learned,skill,role,tick,g.progression.technique_discount(skill)){
+                if let Err(reason)=m.skills.activate_with_mastery(&g.skill_loadout,learned,skill,role,tick,g.progression.technique_discount(skill),g.progression.technique_mastered(skill)){
                     return self.notice(id,&format!("Technique: {reason}"));
                 }
                 self.out.push((id,Self::skill_snapshot(f.round,m,g)));
@@ -984,6 +984,7 @@ impl Fishery {
             let g = &self.accounts[&self.tokens[&m.id]];
             let q=m.answer.map_or(0,|a|a.1);
             let armed=m.skills.armed;
+            let evolved=m.skills.armed_evolved;
             // No unlocked/equipped techniques: preserve the old calculation.
             let mut effect=crate::skills::Outcome::default();
             if g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0{
@@ -1041,7 +1042,7 @@ impl Fishery {
             }
             if armed!=0{
                 if effect.applied{m.applied_skills|=1u32<<(armed-1);if q>0{m.skills.last_applied=armed;}}
-                self.out.push((m.id,json!({"type":"skill_result","round":f.round,"skill":armed,"applied":effect.applied,"focus":m.skills.focus})));
+                self.out.push((m.id,json!({"type":"skill_result","round":f.round,"skill":armed,"applied":effect.applied,"evolved":evolved,"focus":m.skills.focus})));
             }
         }
         if let Some(p)=phase{if paired_hit{f.remaining=f.remaining.saturating_sub(p.crew_bonus);}}
@@ -1777,6 +1778,39 @@ mod tests {
         assert_eq!(game.accounts[&key].progression.technique_xp[12],8);
         assert_eq!(game.accounts[&key].progression.technique_xp[4],23);
         assert_eq!(game.accounts[&key].bag.last().unwrap().2,17);
+    }
+    #[test]
+    fn account_mastery_evolves_after_settlement_and_survives_reconnect(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(139);let at=dock();
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {
+            let g=game.accounts.get_mut(&key).unwrap();g.master_quests.test_complete(1);
+            g.skill_loadout.equip(0,1,1).unwrap();g.progression.technique_xp[0]=74;
+        }
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        let round=game.fights[&1].round;
+        game.act(1,at,None,Action::UseSkill{round,skill:1},2,false,&mut rng);
+        assert!(!game.fights[&1].members[0].skills.armed_evolved);
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.species=1;f.weight=200;f.remaining=1;
+            f.members[0].answer=Some((10,100));
+        }
+        game.resolve(1,20,&mut rng);
+        assert_eq!(game.accounts[&key].progression.technique_xp[0],75);
+        assert!(game.out.iter().any(|(id,v)|*id==1&&v["type"]=="skill_result"&&v["evolved"]==false));
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key.clone())},21,false,&mut rng);
+        game.act(2,at,None,Action::Cast,22,false,&mut rng);
+        let round=game.fights[&2].round;
+        game.act(2,at,None,Action::UseSkill{round,skill:1},23,false,&mut rng);
+        {
+            let f=game.fights.get_mut(&2).unwrap();assert!(f.members[0].skills.armed_evolved);
+            f.remaining=10;f.members[0].answer=Some((10,100));
+        }
+        game.resolve(2,40,&mut rng);
+        assert_eq!(game.fights[&2].members[0].score,150);
+        assert!(!game.fights[&2].members[0].skills.armed_evolved);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="skill_result"&&v["evolved"]==true));
     }
     #[test]
     fn forbidden_backlash_settles_before_payout_and_bit_31_earns_mastery(){

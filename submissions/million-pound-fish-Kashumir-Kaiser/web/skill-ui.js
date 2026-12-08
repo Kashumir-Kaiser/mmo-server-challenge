@@ -2,15 +2,15 @@
 import {SKILLS,SKILL_KEYS,SCHOOL_NAMES,SCHOOL_COLORS,skillById,learnedSkill,roleText,skillsForSchool,skillGroup,techniqueVisible,manualRecovered} from './skill-catalog.js';
 import {checkLimit} from './check.js';
 import {questById} from './master-quest-ui.js';
-import {schoolMastery,techniqueMastery,techniqueCost,MASTERY_TIERS,RANKS} from './progression-ui.js';
+import {schoolMastery,techniqueMastery,techniqueCost,techniqueForm,EVOLUTION_XP,MASTERY_TIERS,RANKS} from './progression-ui.js';
 export function validSkillState(s){
-  return Boolean(s&&Number.isSafeInteger(s.round)&&s.round>0&&Number.isInteger(s.focus)&&s.focus>=0&&s.focus<=100&&Array.isArray(s.ready)&&s.ready.length===4&&s.ready.every(t=>Number.isSafeInteger(t)&&t>=0)&&Number.isInteger(s.armed)&&(s.armed===0||skillById(s.armed))&&Number.isInteger(s.streak)&&s.streak>=0&&s.streak<=3&&Number.isInteger(s.ward)&&s.ward>=0&&s.ward<=1&&(s.last_applied==null||s.last_applied===0||!!skillById(s.last_applied)));
+  return Boolean(s&&Number.isSafeInteger(s.round)&&s.round>0&&Number.isInteger(s.focus)&&s.focus>=0&&s.focus<=100&&Array.isArray(s.ready)&&s.ready.length===4&&s.ready.every(t=>Number.isSafeInteger(t)&&t>=0)&&Number.isInteger(s.armed)&&(s.armed===0||skillById(s.armed))&&Number.isInteger(s.streak)&&s.streak>=0&&s.streak<=3&&Number.isInteger(s.ward)&&s.ward>=0&&s.ward<=2&&(s.evolved==null||typeof s.evolved==='boolean'&&(!s.evolved||s.armed!==0))&&(s.last_applied==null||s.last_applied===0||!!skillById(s.last_applied)));
 }
 export function skillAvailability(inventory,state,fight,me,tick,sent,slot,pending=false,progression=null){
   const id=inventory?.skill_slots?.[slot],skill=skillById(id);
   if(!skill)return {skill:null,ready:false,reason:'Empty slot',seconds:0};
-  const cost=techniqueCost(progression,skill);
-  const blocked=reason=>({skill,cost,ready:false,reason,seconds:0});
+  const cost=techniqueCost(progression,skill),form=techniqueForm(progression,skill);
+  const blocked=reason=>({skill,cost,form,ready:false,reason,seconds:0});
   if(!learnedSkill(inventory,id))return blocked('Not learned');
   if(!fight||!validSkillState(state)||state.round!==fight.round)return blocked('Waiting for server');
   const seconds=Math.max(0,Math.ceil((state.ready[slot]-tick)/20));
@@ -27,7 +27,7 @@ export function skillAvailability(inventory,state,fight,me,tick,sent,slot,pendin
   if(skill.effect==='ward'&&state.ward)return blocked('Ward already active');
   if(seconds>0)return {...blocked('Cooldown'),seconds};
   if(state.focus<cost)return blocked('Not enough focus');
-  return {skill,cost,ready:true,reason:'Ready',seconds:0};
+  return {skill,cost,form,ready:true,reason:'Ready',seconds:0};
 }
 export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   const wheel=find('skill-wheel');
@@ -51,14 +51,14 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
     // A same-round broadcast sent before activation may arrive late. The
     // server can only arm one skill, never disarm it within that round.
     if(state?.armed&&state.armed!==m.armed)return false;
-    if(m.armed!==state?.armed&&m.armed){pulse={id:m.armed,at:now,applied:false};feedback=skillById(m.armed).name+' prepared';}
+    if(m.armed!==state?.armed&&m.armed){pulse={id:m.armed,at:now,applied:false};feedback=(m.evolved?skillById(m.armed).evolution?.name:skillById(m.armed).name)+' prepared';}
     state=m;if(pending&&m.armed===pending.id)pending=null;
     dirty=true;return true;
   }
   function resultMessage(m,now=clock()){
     if(!fight||m.round!==fight.round||!skillById(m.skill))return false;
     pulse={id:m.skill,at:now,applied:!!m.applied};
-    feedback=skillById(m.skill).name+(m.applied?' · condition met':' · no bonus');
+    feedback=(m.evolved?skillById(m.skill).evolution?.name:skillById(m.skill).name)+(m.applied?' · condition met':' · no bonus');
     pending=null;dirty=true;return true;
   }
   function notice(message){
@@ -68,7 +68,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   function activate(slot){
     const a=skillAvailability(inventory,state,fight,me,lastTick,lastSent,slot,!!pending,progression);
     if(!a.ready)return false;
-    pending={id:a.skill.id,round:fight.round,at:clock()};feedback='Requesting '+a.skill.name+'…';
+    pending={id:a.skill.id,round:fight.round,at:clock()};feedback='Requesting '+a.form.name+'…';
     send('use_skill',{round:fight.round,skill:a.skill.id});dirty=true;update(lastTick,lastSent,clock());return true;
   }
   function update(tick,sent,now=clock()){
@@ -77,7 +77,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
     if(!dirty&&lastTick===tick&&lastSent===sent)return;
     dirty=false;lastTick=tick;lastSent=sent;
     const slots=Array.from({length:4},(_,i)=>skillAvailability(inventory,state,fight,me,tick,sent,i,!!pending,progression));
-    const key=JSON.stringify([state?.focus,state?.streak,state?.ward,state?.damage,state?.damage_limit,state?.armed,state?.last_applied,slots.map(a=>[a.skill?.id,a.cost,a.ready,a.reason,a.seconds]),feedback]);
+    const key=JSON.stringify([state?.focus,state?.streak,state?.ward,state?.damage,state?.damage_limit,state?.armed,state?.last_applied,state?.evolved,slots.map(a=>[a.skill?.id,a.form?.evolved,a.cost,a.ready,a.reason,a.seconds]),feedback]);
     if(key===stamp)return;stamp=key;
     find('skill-focus').textContent=state?String(state.focus):'—';
     find('skill-focus-meter').value=state?.focus??0;
@@ -89,7 +89,8 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
       b.style.setProperty('--school-color',SCHOOL_COLORS[skillGroup(s)]||'#81988c');
       b.querySelector('span').textContent=s?.glyph??'·';
       b.querySelector('small').textContent=a.seconds?a.seconds+'s':SKILL_KEYS[i].toUpperCase();
-      b.title=(s?.name??'Empty slot')+' · '+a.reason+(s?' · '+a.cost+' focus':'');b.setAttribute('aria-label',b.title);
+      b.dataset.evolved=a.form?.evolved?'true':'false';
+      b.title=(a.form?.name??'Empty slot')+' · '+a.reason+(s?' · '+a.cost+' focus':'');b.setAttribute('aria-label',b.title);
       b.onclick=()=>activate(i);
     }
   }
@@ -104,7 +105,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
       const label=document.createElement('label'),title=document.createElement('small'),select=document.createElement('select');
       title.textContent='Slot '+(slot+1)+' · '+key.toUpperCase();select.setAttribute('aria-label',title.textContent);
       const empty=document.createElement('option');empty.value='0';empty.textContent='Empty';select.append(empty);
-      for(const s of learned){const option=document.createElement('option');option.value=String(s.id);option.textContent=s.name;select.append(option);}
+      for(const s of learned){const option=document.createElement('option');option.value=String(s.id);option.textContent=techniqueForm(progression,s).name;select.append(option);}
       select.value=String(inventory?.skill_slots?.[slot]??0);select.disabled=Boolean(fight||equipPending||!inventory);
       select.onchange=()=>{
         if(fight||equipPending||!inventory)return;
@@ -129,7 +130,10 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
         const owned=learnedSkill(inventory,s.id),equipped=inventory?.skill_slots?.includes(s.id);
         card.className='technique-card';if(s.forbidden)card.dataset.forbidden='true';card.dataset.state=equipped?'equipped':owned?'learned':'locked';
         glyph.className='technique-glyph';glyph.textContent=s.glyph;name.textContent=s.name;desc.textContent=s.description;
-        const tm=techniqueMastery(progression,s.id),cost=techniqueCost(progression,s);
+        const tm=techniqueMastery(progression,s.id),cost=techniqueCost(progression,s),form=techniqueForm(progression,s);
+        const evolution=document.createElement('small');evolution.className='technique-evolution';
+        if(owned&&form.evolved){card.dataset.evolved='true';name.textContent=form.name;desc.textContent=form.description;evolution.textContent='Perfected form · '+s.name;}
+        else if(s.evolution)evolution.textContent='At '+EVOLUTION_XP+' XP · '+s.evolution.name+': '+s.evolution.description;
         details.textContent=cost+' focus'+(cost!==s.cost?' (−'+tm.discount+')':'')+' · '+(s.cooldown/20)+'s cooldown · '+roleText(s)+(s.streak?' · Streak '+s.streak:'');
         const proficiency=document.createElement('small');proficiency.textContent=owned?MASTERY_TIERS[tm.tier]+' proficiency · '+tm.xp+(tm.next===null?' XP · MAX':' / '+tm.next+' XP'):'';
         req.textContent=equipped?'Equipped':owned?'Learned':s.rank?'Requires: '+(questById(s.quest)?.title??'school trial')+(inventory?.school_quests?.[s.quest-1]?.[0]===4?' (complete)':'')+' · '+(RANKS[s.rank]?.name??'Rank '+(s.rank+1))+' (current: '+(RANKS[progression?.rank??0]?.name??'Novice')+') · school XP '+(progression?.school_xp?.[s.school-1]??0)+'/'+s.mastery+' · '+skillById(s.prerequisite).name+' XP '+(progression?.technique_xp?.[s.prerequisite-1]??0)+'/'+s.proficiency:'Complete '+(questById(s.quest)?.title??'school trial');
@@ -141,7 +145,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
         if(s.chain)details.textContent+=' · Chain after '+skillById(s.chain).name;
         if(s.opening)details.textContent+=' · Counter opening';
         else if(s.advanced)details.textContent+=' · Advanced encounter';
-        body.append(name,desc,details,proficiency,req);card.append(glyph,body);section.append(card);
+        body.append(name,desc,details,proficiency,evolution,req);card.append(glyph,body);section.append(card);
       }
       return section;
     }));

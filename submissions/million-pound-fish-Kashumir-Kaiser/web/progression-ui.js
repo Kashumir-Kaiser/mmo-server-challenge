@@ -13,6 +13,11 @@ export function schoolMastery(record,school){
 }
 export function techniqueMastery(record,id){const xp=record?.technique_xp?.[id-1]??0,tier=masteryTier(xp,MASTERY.technique_thresholds);return {xp,tier,next:MASTERY.technique_thresholds[tier+1]??null,discount:MASTERY.focus_discount[tier]};}
 export const techniqueCost=(record,skill)=>Math.max(1,skill.cost-techniqueMastery(record,skill.id).discount);
+export const EVOLUTION_XP=MASTERY.technique_thresholds.at(-1);
+export function techniqueForm(record,skill){
+  const evolved=!!skill?.evolution&&techniqueMastery(record,skill.id).xp>=EVOLUTION_XP;
+  return {evolved,name:evolved?skill.evolution.name:skill?.name??'',description:evolved?skill.evolution.description:skill?.description??''};
+}
 export function buildView(record){
   const a=record?.attributes??[0,0,0,0,0],r=ATTRIBUTE_RULES;
   const points=(record?.rank??0)*r.points_per_rank;
