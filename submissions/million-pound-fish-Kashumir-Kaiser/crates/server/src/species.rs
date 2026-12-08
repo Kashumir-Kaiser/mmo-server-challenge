@@ -99,8 +99,12 @@ pub fn select(region:Option<u8>,shoal:bool,boss:bool,rng:&mut SplitMix64)->Catch
 pub fn select_with_luck(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,rng:&mut SplitMix64)->Catch{
     select_with_bait(region,shoal,boss,rare_bonus,crate::supplies::Bias::default(),rng)
 }
+#[cfg(test)]
 fn regional_odds(common:u32,uncommon:u32,luck:u32,bait:crate::supplies::Bias)->(u32,u32){
-    let rare_shift=common.min(luck.min(20)+bait.rare.min(18));
+    conditioned_odds(common,uncommon,luck,bait,0)
+}
+fn conditioned_odds(common:u32,uncommon:u32,luck:u32,bait:crate::supplies::Bias,environment:u32)->(u32,u32){
+    let rare_shift=common.min(luck.min(20)+bait.rare.min(18)+environment.min(20));
     let uncommon_shift=(common-rare_shift).min(bait.uncommon.min(18));
     (common-rare_shift-uncommon_shift,uncommon+uncommon_shift)
 }
@@ -114,7 +118,11 @@ pub fn select_ecology(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait
 }
 pub fn mutation_eligible(layer:u8,regional_shoal:bool,rank:u8,blank:u8)->bool{layer==1&&regional_shoal&&rank>=3&&blank>=2}
 fn sale_value(s:&Species,weight:u32)->u32{if s.mutation_of.is_some(){500+weight/8}else if s.depth_band.is_some(){(100+weight/8)*s.price/100}else{(10+weight/4)*s.price/100}}
+#[cfg(test)]
 pub fn select_cast(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,rng:&mut SplitMix64)->Catch{
+    select_conditioned(region,shoal,boss,rare_bonus,bait,tide,mutations,0,rng)
+}
+pub fn select_conditioned(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,environment:u32,rng:&mut SplitMix64)->Catch{
     let defs=catalog();
     if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)};}
     if let Some(r @ 1..=4)=region{
@@ -123,7 +131,7 @@ pub fn select_cast(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:cr
         let common=if shoal{defs[start].shoal_chance}else{defs[start].chance};
         let uncommon=if shoal{defs[start+1].shoal_chance}else{defs[start+1].chance};
         // Shift percentage points from common, not extra RNG draws.
-        let (common,uncommon)=regional_odds(common,uncommon,rare_bonus,bait);
+        let (common,uncommon)=conditioned_odds(common,uncommon,rare_bonus,bait,environment);
         let (band,lower,width)=if roll<common{(0,0,common)}else if roll<common+uncommon{(1,common,uncommon)}else{(2,common+uncommon,100-common-uncommon)};
         // Only substitute inside the existing rarity band; no extra RNG draw.
         let variant=tide==Some(band as u8)&&roll-lower>=width-width/ecology().variant_divisor;
@@ -186,10 +194,14 @@ fn depth_rare_chance(base:u32,luck:u32,bait:crate::supplies::Bias)->u32{
     // Both types of specialized bait promote the rarer species in a two-fish pool.
     base+luck.min(20)+bait.uncommon.saturating_add(bait.rare).min(18)
 }
+#[cfg(test)]
 pub fn select_depth(zone:u8,luck:u32,bait:crate::supplies::Bias,rng:&mut SplitMix64)->Option<Catch>{
+    select_depth_conditioned(zone,luck,bait,0,rng)
+}
+pub fn select_depth_conditioned(zone:u8,luck:u32,bait:crate::supplies::Bias,environment:u32,rng:&mut SplitMix64)->Option<Catch>{
     if zone==LEVIATHAN_LAIR{return Some(Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)});}
     let band=depths().bands.get(zone as usize)?;
-    let rare=depth_rare_chance(band.rare_chance,luck,bait);
+    let rare=(depth_rare_chance(band.rare_chance,luck,bait)+environment.min(20)).min(100);
     let index=if rng.below(100)>=100-rare{1}else{0};
     let s=definition(band.species[index])?;
     let weight=s.min+rng.below(s.max-s.min+1);
@@ -239,6 +251,30 @@ mod tests{
             }}
         }
         assert_eq!(tide_at(0,0),None);assert_eq!(tide_at(u32::MAX,5),None);
+    }
+    #[test]
+    fn environment_shifts_only_ordinary_rarity_and_preserves_draw_count(){
+        let bait=crate::supplies::Bias{uncommon:0,rare:10};
+        assert_eq!(conditioned_odds(65,28,8,bait,20),(27,28));
+        assert_eq!(conditioned_odds(55,30,20,crate::supplies::Bias{uncommon:18,rare:18},20),(0,30));
+        for region in 1..=4{let mut a=SplitMix64(204);let mut b=SplitMix64(204);let mut old=0i32;let mut new=0i32;
+            for _ in 0..10000{
+                let x=select_conditioned(Some(region),false,false,8,bait,None,false,20,&mut a);
+                let y=select_cast(Some(region),false,false,8,bait,None,false,&mut b);
+                if x.species==7+(region-1)*3{new+=1;}if y.species==7+(region-1)*3{old+=1;}
+            }
+            assert!((new-old-2000).abs()<300);assert_eq!(a.0,b.0);
+        }
+        let(mut a,mut b)=(SplitMix64(93),SplitMix64(93));let mut old=0i32;let mut new=0i32;
+        for _ in 0..10000{
+            let x=select_depth_conditioned(0,0,bait,9,&mut a).unwrap();
+            let y=select_depth(0,0,bait,&mut b).unwrap();
+            if x.species==43{new+=1;}if y.species==43{old+=1;}
+            assert_eq!(select_conditioned(None,false,false,8,bait,None,false,20,&mut a),select_cast(None,false,false,8,bait,None,false,&mut b));
+            assert_eq!(select_conditioned(Some(1),true,true,8,bait,Some(1),true,20,&mut a),select_cast(Some(1),true,true,8,bait,Some(1),true,&mut b));
+            assert_eq!(select_depth_conditioned(LEVIATHAN_LAIR,8,bait,20,&mut a),select_depth(LEVIATHAN_LAIR,8,bait,&mut b));
+        }
+        assert!((new-old-900).abs()<200);assert_eq!(a.0,b.0);
     }
     #[test]
     fn depth_zones_match_terrain_and_keep_leviathan_at_the_center(){

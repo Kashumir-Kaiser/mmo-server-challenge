@@ -773,10 +773,11 @@ impl Fishery {
                     let bias=if let Some((item,bias))=g.supplies.take_bait(eligible){bait_spent=item;bias}else{Default::default()};
                     let local_shoal=crate::species::regional_shoal(place.x,place.y,place.layer);
                     let mutations=crate::species::mutation_eligible(place.layer,local_shoal,g.progression.rank,g.blank);
+                    let environment=crate::conditions::cast_bonus(tick,place.x,place.y,region,dive_zone);
                     if let Some(zone)=dive_zone{
-                        crate::species::select_depth(zone,g.progression.rare_bonus(),bias,rng).expect("validated depth zone")
+                        crate::species::select_depth_conditioned(zone,g.progression.rare_bonus(),bias,environment,rng).expect("validated depth zone")
                     }else{
-                        crate::species::select_cast(region,shoal||local_shoal,false,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),mutations,rng)
+                        crate::species::select_conditioned(region,shoal||local_shoal,false,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),mutations,environment,rng)
                     }
                 };
                 let f = Fight {
@@ -1581,6 +1582,29 @@ mod tests {
         assert_eq!(g.master_quests.snapshot(g.quest_gear())[44],[4,1,1,1,3626]);
     }
     #[test]
+    fn cast_conditions_are_derived_from_authoritative_position_and_tick(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(221);
+        let(x,y,layer)=crate::harbor::arrival(1).unwrap();let at=Place{x,y,layer,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
+        let tick=1;let region=crate::quest::region(x,y,layer);assert_eq!(region,Some(1));
+        let tide=crate::species::tide_at(tick,1);let env=crate::conditions::cast_bonus(tick,x,y,region,None);
+        assert!(env>=8);
+        let bait=crate::supplies::Bias::default();
+        // Choose a seed from the changed probability interval; no guess about
+        // a particular fixed seed or tide identity is needed.
+        let(seed,expected)=(0..1000u64).find_map(|seed|{
+            let a=crate::species::select_conditioned(region,false,false,0,bait,tide,false,env,&mut SplitMix64(seed));
+            let b=crate::species::select_cast(region,false,false,0,bait,tide,false,&mut SplitMix64(seed));
+            (a!=b).then_some((seed,a))
+        }).expect("conditions must change some regional rolls");
+        rng=SplitMix64(seed);
+        game.act(1,at,None,Action::Cast,tick,false,&mut rng);
+        let f=&game.fights[&1];
+        assert_eq!((f.species,f.weight,f.value,f.remaining),(expected.species,expected.weight,expected.value,expected.pulls));
+    }
+    #[test]
     fn diving_uses_authoritative_depth_bait_and_separate_discovery(){
         let mut game=Fishery::default();let mut rng=SplitMix64(176);
         let at=Place{x:1050.,y:1050.,layer:2,still:true};
@@ -2029,7 +2053,7 @@ mod tests {
         game.act(1,at,None,Action::CastBoss{boss:1},0,false,&mut rng);
         assert!(!game.fights.contains_key(&1));
         game.act(1,at,None,Action::Cast,1,false,&mut rng);
-        assert!((5..=7).contains(&game.fights[&1].species));
+        assert!((5..=7).contains(&crate::species::family(game.fights[&1].species)));
         game.leave(1);
         // Seed a completed school for the encounter test; permit gating is
         // independently exercised by bosses::tests and quest::tests.

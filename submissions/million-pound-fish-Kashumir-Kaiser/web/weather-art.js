@@ -1,5 +1,5 @@
-// Deterministic, cosmetic regional weather. The clock and spatial fields
-// are independent of the frame rate and never affect a fishing check.
+// Deterministic regional weather, matching the server's cast-time field.
+// Rendering remains independent of frame rate; local previews never affect catches.
 const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v));
 const mod=(v,n)=>((v%n)+n)%n;
 const mix=(a,b,t)=>a+(b-a)*t;

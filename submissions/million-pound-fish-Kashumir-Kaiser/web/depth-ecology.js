@@ -19,4 +19,4 @@ export function depthFishingHint(x,y){
   const z=depthZone(x,y),b=DEPTH_BANDS[z];
   return z===LAIR_ZONE?'Leviathan · Three phases · Bait not consumed':b?b.name+' · '+b.recommendation:'';
 }
-export const depthRareChance=(band,luck=0,uncommon=0,rare=0)=>band.rare_chance+Math.min(20,Math.max(0,luck))+Math.min(18,Math.max(0,uncommon)+Math.max(0,rare));
+export const depthRareChance=(band,luck=0,uncommon=0,rare=0,environment=0)=>Math.min(100,band.rare_chance+Math.min(20,Math.max(0,luck))+Math.min(18,Math.max(0,uncommon)+Math.max(0,rare))+Math.min(20,Math.max(0,environment)));

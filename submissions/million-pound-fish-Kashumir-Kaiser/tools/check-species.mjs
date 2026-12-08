@@ -32,7 +32,7 @@ const ui=createSpeciesUI($,{fishPortrait(){}});
 ui.render({species_seen:0});assert.equal($('species-count').textContent,'0 / 49 discovered');
 assert(ui.receive(1<<11));ui.render({species_seen:0});assert.equal($('species-count').textContent,'1 / 49 discovered');
 assert(!ui.receive(EXTRA_SPECIES_MASK+1));assert(!ui.receive(-1));assert(!ui.receive(1.5));
-ui.updateTides(0);assert($('species-tides').textContent.includes('Dragonhook · Rising tide 3:00'));
+ui.updateTides(0);assert($('species-tides').textContent.includes('Dragonhook · Rising tide 3:00'));assert($('species-conditions').textContent.includes('Dragonhook'));assert($('species-conditions').textContent.includes(' pp'));
 ui.updateTides(3600);assert($('species-tides').textContent.includes('Dragonhook · High tide 3:00'));
 const list=$('species-list').children;ui.render({species_seen:0});assert.equal($('species-list').children,list);
 ui.reset();ui.render({species_seen:0});assert.equal($('species-count').textContent,'0 / 49 discovered');

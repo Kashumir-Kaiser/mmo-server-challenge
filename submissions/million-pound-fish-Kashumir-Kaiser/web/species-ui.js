@@ -2,12 +2,14 @@ import {SPECIES,isDiscovered,HABITATS,PART_NAMES,fishWeightRange,fishShoalWeight
 import {bossBySpecies,bossPermitted,bossCleared} from './boss-catalog.js';
 import {TIDE_NAMES,tideView,tideTime} from './ecology-ui.js';
 import {DEPTH_BANDS} from './depth-ecology.js';
+import {CENTRAL_ISLANDS,centralShoal} from './central-islands.js';
+import {shoalConditionLine} from './conditions-ui.js';
 export function speciesRows(inventory,extra=0){
   const seen=inventory?.species_seen??0;
   return SPECIES.map(s=>({species:s,known:isDiscovered(seen,s.id,extra),habitat:HABITATS[s.region],weight:fishWeightRange(s)}));
 }
 export function createSpeciesUI($,art){
-  let stamp=null,extra=0,tideStamp='';
+  let stamp=null,extra=0,tideStamp='',conditionStamp='';
   function render(m){
     const key=JSON.stringify([m?.species_seen??0,extra,m?.regional_parts??[0,0,0,0],m?.blueprints??0,m?.boss_permits??0,m?.boss_cleared??0]);
     if(key===stamp)return;stamp=key;
@@ -41,6 +43,9 @@ export function createSpeciesUI($,art){
     }));
   }
   function receive(seen){if(!Number.isInteger(seen)||seen<0||seen>EXTRA_SPECIES_MASK)return false;if(extra!==seen){extra=seen;stamp=null;}return true;}
-  function updateTides(tick){const key=HABITATS.slice(1,5).map((name,i)=>{const t=tideView(tick,i+1);return name+' · '+(t?t.name+' '+tideTime(t.seconds):'—');}).join(' | ');if(key!==tideStamp){tideStamp=key;$('species-tides').textContent=key;}}
-  return {render,receive,updateTides,reset(){stamp=null;extra=0;tideStamp='';}};
+  function updateTides(tick){const key=HABITATS.slice(1,5).map((name,i)=>{const t=tideView(tick,i+1);return name+' · '+(t?t.name+' '+tideTime(t.seconds):'—');}).join(' | ');if(key!==tideStamp){tideStamp=key;$('species-tides').textContent=key;}
+    const conditions=CENTRAL_ISLANDS.map(i=>shoalConditionLine(tick,i,centralShoal(i))).join(' | ');
+    if(conditions!==conditionStamp){conditionStamp=conditions;$('species-conditions').textContent=conditions;}
+  }
+  return {render,receive,updateTides,reset(){stamp=null;extra=0;tideStamp='';conditionStamp='';}};
 }

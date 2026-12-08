@@ -463,3 +463,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #local-tide:empty{display:none}#local-tide,#species-tides{color:#a9d4ca}#species-tides{line-height:1.5}.species-card[data-tide]{border-left:2px solid #6da8ac}
 
 .species-card[data-rarity=Mutated] small,[data-rarity=Mutated] #fight-title{color:#ff9dcc}.species-card[data-mutation]{border-left:2px solid #ba79be}
+
+#local-conditions:empty{display:none}#local-conditions,#species-conditions{color:#efd6a0}#species-conditions{line-height:1.5}

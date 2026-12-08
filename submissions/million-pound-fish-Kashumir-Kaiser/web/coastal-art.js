@@ -1,10 +1,11 @@
-// Cosmetic island identity, sun cycle and village animation. None of these
-// functions changes the terrain, time on the server, or interaction ranges.
+// Island identity, synchronized sun cycle and village animation. These
+// renderers never change the terrain, server time or interaction ranges.
 import { districtCenter } from './world-layout.js';
 import {paintFlag} from './ambient-art.js';
 import {flightStyle} from './gull-art.js';
 import {sunProjection,paintActorShadow} from './shadow-art.js';
-export const DAY_MS=12*60*1000;
+import conditions from './conditions.json' with {type:'json'};
+export const DAY_MS=conditions.day_ticks*conditions.tick_ms;
 const themes=[
   {name:'Driftwood',roof:'#bb916c',leaves:['#496b4d','#648857','#81a468','#a8bd79'],flag:'#d4ad72',flower:'#f1d38e',path:'#c5b489'},
   {name:'Coral',roof:'#bd756a',leaves:['#42695b','#568973','#75a88a','#b2c79b'],flag:'#e79d89',flower:'#edb1a4',path:'#c9ae91'},
@@ -19,8 +20,8 @@ function rgb(c){return [1,3,5].map(i=>parseInt(c.slice(i,i+2),16));}
 export function coastalMix(a,b,amount){
   const u=rgb(a),v=rgb(b);return '#'+u.map((n,i)=>Math.round(n+(v[i]-n)*amount).toString(16).padStart(2,'0')).join('');
 }
-// Twelve real minutes per decorative 24-hour day. Epoch-based, so nearby
-// clients see approximately the same light without new game packets.
+// Twelve real minutes per 24-hour day. The live client supplies server tick
+// time, so nearby clients share the same light without new game packets.
 const sunKeys=[
   [0,[26,43,81],.37,1],[.17,[26,43,81],.37,1],
   [.23,[231,147,103],.19,.22],[.32,[245,220,160],0,0],
