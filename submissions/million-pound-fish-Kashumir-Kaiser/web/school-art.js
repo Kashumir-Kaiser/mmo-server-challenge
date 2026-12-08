@@ -2,6 +2,7 @@
 // existing terrain chunks. Props and houses are single cached blits.
 import {CENTRAL_ISLANDS,centralCell} from './central-islands.js';
 import {createOceanArt} from './ocean-art.js';
+import {NPCS} from './masters.js';
 const styles=[
  {wall:'#e0b483',shade:'#a87957',roof:'#a73f36',hi:'#dc8351',edge:'#693d32',trim:'#f1c16c',stone:'#b5a08b',path:'#a96042'},
  {wall:'#e0e5cf',shade:'#adbaa6',roof:'#36786c',hi:'#8cb69b',edge:'#375d55',trim:'#d7d8ab',stone:'#97b0a7',path:'#a5bab0'},
@@ -13,41 +14,132 @@ function rasterPoly(r,points,c){
  const lo=Math.min(...points.map(p=>p[1])),hi=Math.max(...points.map(p=>p[1]));
  for(let y=lo;y<hi;y++){const xs=[];for(let i=0,j=points.length-1;i<points.length;j=i++){const [a,b]=points[j],[d,e]=points[i];if((b>y+.5)!==(e>y+.5))xs.push(a+(y+.5-b)*(d-a)/(e-b));}xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)r(a,y,b-a,1,c);}}
 }
-function paintHouse(r,p,t,job){
- const s=styles[t],base=41;
- r(2,base-2,28,4,'#536c59');r(4,19,24,21,s.edge);r(6,21,20,18,s.wall);
- if(t===0){
-  // Double-eaved martial halls, red columns, gold filigree.
-  p([[0,22],[4,17],[9,15],[13,8],[19,8],[23,15],[28,17],[32,22]],s.edge);
-  p([[1,20],[7,16],[11,15],[14,10],[18,10],[21,15],[25,16],[31,20]],s.roof);
-  r(2,20,28,2,s.hi);r(5,22,2,17,s.roof);r(25,22,2,17,s.roof);
-  r(11,5,10,2,s.trim);r(14,3,4,2,s.trim);r(6,24,20,1,s.trim);
- }else if(t===1){
-  // Layered upturned pavilion, pale screens and open lattice.
-  p([[0,22],[3,17],[8,18],[13,11],[19,11],[24,18],[29,17],[32,22]],s.edge);
-  p([[2,20],[8,19],[13,13],[19,13],[24,19],[30,20]],s.roof);r(2,21,28,2,s.hi);
-  p([[8,13],[12,9],[14,4],[18,4],[20,9],[24,13]],s.edge);p([[9,11],[14,6],[18,6],[23,11]],s.roof);
-  r(8,12,16,1,s.hi);r(7,24,1,15,s.shade);r(24,24,1,15,s.shade);
- }else if(t===2){
-  // Raised timber sheds with asymmetrical awnings, ropes and deck stairs.
-  r(3,36,26,4,wood);for(const x of [6,24])r(x,38,2,5,s.edge);
-  p([[0,20],[7,10],[22,7],[32,18],[32,22],[0,22]],s.edge);
-  p([[2,19],[8,11],[22,9],[30,18],[30,20],[2,20]],s.roof);
-  for(let x=6;x<29;x+=5)r(x,17,2,3,s.hi);r(1,25,30,2,s.trim);
-  for(let x=0;x<30;x+=4)r(x,27,3,4,x%8?s.roof:s.trim);
-  r(9,40,14,2,s.shade);r(7,42,18,2,s.wall);
- }else{
-  // Battlement roof, slate buttresses, narrow lighted arrow-slit windows.
-  r(3,14,26,8,s.roof);for(let x=3;x<30;x+=6)r(x,10,4,5,s.edge);
-  r(4,16,24,2,s.hi);r(2,18,5,22,s.shade);r(25,18,5,22,s.shade);
-  r(3,18,2,19,s.stone);r(27,18,2,19,s.stone);
-  for(const y of [24,30,36]){r(7,y,18,1,s.shade);r(8+(y%4),y+1,1,4,s.shade);}
+// Same camera and doorstep datum for every role. Architecture is modeled
+// as roof planes, front walls and shaded side walls, not a recolored icon.
+// A plot remains one blocked tile; only the upper silhouette extends north.
+export function paintSchoolHouse(r,p,t,job,master=null){
+ const base=styles[t],s=master?{...base,roof:master.palette.roof,hi:master.palette.roofLight,wall:master.palette.wall,trim:master.palette.symbol}:base;
+ const wood='#785b42',glass=t===3?'#536b76':'#618a83',warm='#e6bc78';
+ const box=(x,y,w,h,col=s.wall)=>{
+  r(x,y,w,h,s.edge);r(x+1,y+1,w-2,h-2,col);
+  r(x+1,y+1,2,h-2,s.hi);r(x+w-4,y+1,3,h-2,s.shade);
+  r(x+1,y+h-3,w-2,2,s.shade);
+ };
+ const window=(x,y,w=5,h=6,lit=false)=>{
+  r(x,y,w,h,s.edge);r(x+1,y+1,w-2,h-2,lit?warm:glass);
+  if(w>=5)r(x+(w>>1),y+1,1,h-2,s.shade);
+  r(x+1,y+1,w-2,1,lit?'#f4da9c':'#b2c8ba');
+ };
+ const door=(x=12,y=29,w=8,h=12)=>{
+  r(x,y,w,h,s.edge);r(x+2,y+1,w-4,h-2,wood);
+  r(x+2,y+2,1,h-3,s.shade);r(x+w-3,y+6,1,1,warm);
+ };
+ const steps=(x=11,w=10)=>{
+  r(x,40,w,2,s.edge);r(x-1,42,w+2,1,s.stone);r(x,43,w,1,s.shade);
+ };
+ // Eave end, roof ridge, front pitch, and one side pitch.
+ const roof=(x,y,w,h,mode=t)=>{
+  const R=x+w,L=x+Math.floor(w*.26),E=R-Math.floor(w*.23),mid=x+Math.floor(w*.55),b=y+h;
+  if(mode===3){
+   p([[x,y+3],[R-4,y],[R,b-4],[R,b],[x,b]],s.edge);
+   p([[x+2,y+4],[R-5,y+2],[R-3,b-4],[x+2,b-2]],s.roof);
+   r(x+2,y+4,w-8,1,s.hi);r(x,b-2,w,2,s.shade);
+   return;
+  }
+  if(mode===2){
+   p([[x,y+4],[R-5,y],[R,b-4],[R,b],[x,b]],s.edge);
+   p([[x+2,y+5],[R-6,y+2],[R-2,b-3],[x+2,b-2]],s.roof);
+   p([[R-6,y+2],[R-2,b-3],[R-5,b-3]],s.shade);
+   for(let u=x+3;u<R-4;u+=5)r(u,b-4,2,1,s.hi);
+   r(x+1,b-1,w-2,1,s.hi);return;
+  }
+  const curve=mode===1?3:1;
+  p([[x,b-curve],[x+4,b-4],[L,y+2],[E,y],[R-4,b-4],[R,b-curve],[R,b+1],[x,b+1]],s.edge);
+  p([[x+2,b-2],[L,y+3],[E,y+2],[R-2,b-2]],s.roof);
+  p([[E,y+2],[R-2,b-2],[mid,b-2],[mid,y+3]],s.shade);
+  r(L,y+1,Math.max(1,E-L),1,s.hi);
+  for(let j=y+5;j<b-2;j+=3){const q=Math.max(3,Math.floor((b-j)*w/(h*4)));r(x+q,j,Math.max(1,mid-x-q),1,s.hi);}
+  r(x+1,b-1,w-2,1,s.hi);
+ };
+ const post=(x,y,h)=>{r(x,y,3,h,s.edge);r(x+1,y,1,h,s.trim);};
+ const sign=(x,y,w=12)=>{r(x,y,w,5,s.edge);r(x+1,y+1,w-2,3,s.trim);r(x+3,y+2,w-6,1,s.roof);};
+ const crate=(x,y)=>{r(x,y,6,6,wood);r(x+1,y+1,4,4,s.stone);r(x+1,y+1,4,1,s.trim);r(x+2,y+2,1,3,wood);};
+ const lantern=(x,y)=>{r(x,y,3,5,s.edge);r(x+1,y+1,1,3,warm);};
+ // Named residences: bespoke silhouettes, still one atlas slot each.
+ if(master){
+  if(master.id<=4){
+   if(t===0){ // Power: tall double-eaved martial hall and red pillars.
+    box(4,18,24,23);roof(0,10,32,14);box(10,8,12,8);roof(6,1,20,10);
+    post(4,24,16);post(25,24,16);window(8,28,4,7,true);window(20,28,4,7,true);
+    sign(10,24);door(12,30);r(14,3,4,3,s.trim);
+   }else if(t===1){ // Control: three-tier study pavilion with a moon screen.
+    box(7,21,18,20);roof(1,13,30,11);box(10,11,12,7);roof(5,6,22,9);roof(9,0,14,8);
+    post(5,24,16);post(24,24,16);r(7,28,6,8,s.edge);r(8,29,4,6,s.wall);r(9,30,2,4,s.trim);
+    r(19,28,6,8,s.edge);r(20,29,4,6,s.wall);r(21,30,2,4,s.trim);door(12,30);
+   }else if(t===2){ // Cooperation: raised guild lodge with a deck and crane.
+    box(2,19,27,18);roof(0,10,32,12);box(8,7,14,9);roof(5,1,21,9);
+    r(1,36,30,4,wood);for(const x of [4,25])post(x,38,3);
+    window(5,25,6,6);window(21,25,6,6);door(12,26,8,11);
+    r(2,3,2,10,s.edge);r(4,3,5,3,s.trim);crate(3,34);crate(23,34);
+   }else{ // Competition: fortified record hall, tower and gold standard.
+    box(4,17,24,24);box(10,7,12,18,s.shade);roof(8,2,16,8,3);
+    for(const x of [8,14,20])r(x,0,3,5,s.edge);
+    roof(1,15,30,8,3);post(3,22,18);post(26,22,18);door(11,28,10,13);
+    window(7,26,3,7,true);window(22,26,3,7,true);r(24,4,1,10,s.trim);r(25,4,6,5,s.roof);
+   }
+   steps();return;
+  }
+  if(master.id===5){ // He: open tackle emporium, roofed stall and stock loft.
+   box(4,13,24,28);roof(1,4,30,13);window(12,18,8,5,true);
+   r(1,23,30,4,s.edge);for(let i=0;i<7;i++)r(2+i*4,23,4,3,i%2?s.trim:s.roof);
+   post(3,27,12);post(26,27,12);r(6,29,20,10,s.edge);r(7,34,18,5,wood);crate(3,34);crate(24,34);r(10,31,12,1,s.stone);
+  }else if(master.id===6){ // Beiming: secluded narrow observatory and moon arch.
+   box(9,16,14,25);roof(4,9,24,12);box(12,5,8,9);roof(8,1,16,7);
+   window(13,18,6,7);door(12,29);post(5,27,14);post(24,27,14);
+   p([[3,28],[6,23],[10,21],[22,21],[26,23],[29,28],[26,29],[23,25],[9,25],[6,29]],s.stone);
+  }else if(master.id===7){ // Ji: asymmetrical voyage workshop, chart window.
+   box(2,21,27,20);roof(0,12,32,12,2);box(4,8,10,14);roof(2,3,14,8,2);
+   window(5,12,7,6);window(17,27,9,7);door(7,30,8,11);crate(23,35);
+   r(27,2,2,21,wood);r(22,3,9,2,s.edge);r(22,5,1,8,s.trim);
+  }else{ // Diao: rival's trophy lodge with a tall side tower.
+   box(2,19,28,22);box(20,5,10,18);roof(18,0,14,8,3);roof(0,13,25,10,3);
+   door(10,29,9,12);window(23,11,4,7,true);
+   r(3,26,6,8,s.edge);r(4,27,4,4,s.trim);r(5,31,2,2,s.trim);r(4,33,4,1,s.trim);
+   r(24,24,3,13,s.edge);r(25,24,1,8,s.trim);
+  }
+  steps();return;
  }
- r(12,29,8,12,s.edge);r(14,30,4,10,wood);r(16,34,1,1,s.trim);
- for(const x of [8,22]){r(x,27,3,6,s.edge);r(x+1,28,1,4,'#d8c492');}
- if(job===0||job===1){r(4,34,5,5,wood);r(5,35,3,1,s.trim);r(23,34,6,5,wood);r(24,35,4,1,s.trim);}
- if(job===3){r(14,22,4,5,s.trim);r(15,23,2,3,s.edge);}
- if(job===4||job===6){r(1,36,4,3,s.stone);r(27,36,4,3,s.stone);}
+ // Ordinary plots use the same role catalog as the starter village.
+ if(job===0){ // market
+  box(2,23,28,17);roof(0,14,32,12);r(2,28,28,4,s.edge);
+  for(let i=0;i<7;i++)r(2+i*4,28,4,3,i%2?s.trim:s.roof);
+  post(3,32,8);post(26,32,8);r(7,32,18,5,s.edge);r(6,36,20,4,wood);
+  r(9,35,6,1,glass);r(18,35,5,1,s.stone);sign(10,24);
+ }else if(job===1){ // forge and rod workshop
+  box(3,24,26,17,s.shade);r(22,6,6,20,s.edge);r(23,7,4,17,s.stone);
+  for(let y=9;y<23;y+=4)r(23,y,4,1,s.shade);
+  r(21,5,8,3,s.edge);roof(1,16,30,11);window(6,30,6,7,true);
+  door(14,29,9,12);r(2,38,7,3,ink);r(3,36,5,2,s.stone);
+ }else if(job===2){ // inn: two floors and balcony
+  box(4,14,24,27);roof(0,6,32,12);window(7,20,6,6,true);window(19,20,6,6,true);
+  r(3,27,26,2,wood);for(let x=4;x<29;x+=4)r(x,24,1,4,s.edge);
+  window(6,31,5,6,true);window(21,31,5,6,true);door(12,30);lantern(9,28);lantern(20,28);
+ }else if(job===3){ // watch and harbor office
+  box(2,24,28,17);box(19,8,10,19,s.shade);roof(17,1,15,10);roof(0,17,24,10);
+  window(22,12,4,6);window(5,30,5,6);door(12,29);r(27,1,1,10,wood);r(28,1,4,4,s.trim);
+ }else if(job===4){ // study / residence with lattice screens
+  box(6,24,20,17);roof(1,12,30,15);
+  for(const x of [6,21]){r(x,29,5,10,s.edge);r(x+1,30,3,8,s.wall);r(x+2,30,1,8,s.shade);r(x+1,34,3,1,s.shade);}
+  door(12,30);post(3,27,14);post(26,27,14);
+ }else if(job===5){ // low service shed, visible equipment
+  box(2,28,28,13,s.shade);roof(0,19,32,12,2);
+  r(9,31,14,10,s.edge);r(10,32,12,9,wood);r(15,32,1,9,s.trim);crate(2,35);crate(24,35);
+ }else{ // smaller domestic cottage, narrow peaked roof and garden
+  box(8,24,16,17);roof(5,13,22,14);
+  window(9,30,4,6,true);door(14,31,7,10);r(3,38,4,3,wood);r(4,35,2,3,'#75905f');
+  r(25,38,4,3,wood);r(26,35,2,3,'#9ab277');
+ }
+ steps();
 }
 function paintTree(r,p,t,v){
  const s=styles[t],trunk=t===1?'#708d58':'#725942';
@@ -187,11 +279,12 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
 export function createSchoolArt(){
  const atlas=Object.assign(document.createElement('canvas'),{width:512,height:512}),g=atlas.getContext('2d');
  let slot=0;const bake=(paint)=>{const x=(slot%16)*32,y=Math.floor(slot++/16)*48;const r=(a,b,w,h,c)=>{const l=Math.max(0,a),t=Math.max(0,b),rr=Math.min(32,a+w),bb=Math.min(48,b+h);if(rr<=l||bb<=t)return;g.fillStyle=c;g.fillRect(x+l,y+t,rr-l,bb-t);};paint(r,(pts,c)=>rasterPoly(r,pts,c));return {x,y,w:32,h:48};};
- const houses=styles.map((s,t)=>Array.from({length:7},(_,j)=>bake((r,p)=>paintHouse(r,p,t,j))));
+ const houses=styles.map((s,t)=>Array.from({length:7},(_,j)=>bake((r,p)=>paintSchoolHouse(r,p,t,j))));
+ const residences=new Map(NPCS.map(m=>[m.id,bake((r,p)=>paintSchoolHouse(r,p,CENTRAL_ISLANDS.find(i=>i.id===m.island).theme,0,m))]));
  const trees=styles.map((s,t)=>bake((r,p)=>paintTree(r,p,t)));
  const props=styles.map((s,t)=>Object.fromEntries([...new Set(CENTRAL_ISLANDS[t].features.map(a=>a[2]))].filter(k=>k!=='pond').map(k=>[k,bake((r,p)=>feature(r,p,k,t))])));
  if(slot>128)throw Error('School atlas overflow');
  const ocean=createOceanArt(atlas,g,Math.ceil(slot/16)*48);
  const draw=(ctx,s,x,y)=>ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y-16,s.w,s.h);
- return {ocean,house:(ctx,t,j,x,y)=>draw(ctx,houses[t][j]??houses[t][0],x,y),tree:(ctx,t,x,y)=>draw(ctx,trees[t],x,y),feature:(ctx,t,k,x,y)=>{const s=props[t][k];if(s)draw(ctx,s,x,y);},slots:slot};
+ return {ocean,house:(ctx,t,j,x,y,master=null)=>draw(ctx,residences.get(master?.id)??houses[t][j]??houses[t][0],x,y),tree:(ctx,t,x,y)=>draw(ctx,trees[t],x,y),feature:(ctx,t,k,x,y)=>{const s=props[t][k];if(s)draw(ctx,s,x,y);},slots:slot};
 }

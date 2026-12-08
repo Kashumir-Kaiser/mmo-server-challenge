@@ -733,7 +733,7 @@ export function createWorldArt(ctx, mask, village) {
           if(item.kind==='home'||item.kind==='tree'||item.kind==='palm'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='home'||item.kind==='palm'?16:9),foot,item.kind==='home'?25:item.kind==='palm'?21:13,light);
           sceneItems.push({y:foot,kind:item.kind,key:'scenery:'+item.kind+':'+(px-ox)+':'+(py-oy),bounds:sceneryBounds(item.kind,px,py),draw:()=>{
             if(item.kind==='home'){if(item.master)masterArt.drawHall(ctx,item.master,px,py);else {blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}}
-            else if(item.kind==='schoolhome'){schoolArt.house(ctx,item.theme,item.job,px,py);if(item.master){ctx.fillStyle=item.master.palette.symbol;ctx.fillRect(px+12,py+10,8,2);}}
+            else if(item.kind==='schoolhome')schoolArt.house(ctx,item.theme,item.job,px,py,item.master);
             else if(item.kind==='schooltree')schoolArt.tree(ctx,item.theme,px,py);
             else if(item.kind==='schoolfeature')schoolArt.feature(ctx,item.theme,item.feature,px,py);
             else if(item.kind==='ferry')ctx.drawImage(atlas,ferry.x+item.part*32,ferry.y,32,32,px,py,32,32);
