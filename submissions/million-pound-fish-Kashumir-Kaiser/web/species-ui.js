@@ -1,4 +1,4 @@
-import {SPECIES,isDiscovered,HABITATS,PART_NAMES,fishWeightRange} from './fish-visuals.js';
+import {SPECIES,isDiscovered,HABITATS,PART_NAMES,fishWeightRange,fishShoalWeightRange} from './fish-visuals.js';
 export function speciesRows(inventory){
   const seen=inventory?.species_seen??0;
   return SPECIES.map(s=>({species:s,known:isDiscovered(seen,s.id),habitat:HABITATS[s.region],weight:fishWeightRange(s)}));
@@ -24,7 +24,7 @@ export function createSpeciesUI($,art){
         if(row.known)art.fishPortrait(portrait,s.min,s.id);
         else{const g=portrait.getContext('2d');g.fillStyle='#45666a';g.fillRect(20,15,36,10);g.fillRect(24,10,28,20);g.fillStyle='#d5c49b';g.font='bold 14px monospace';g.textAlign='center';g.fillText('?',38,25);}
         title.textContent=row.known?s.name:'Undiscovered fish';
-        detail.textContent=s.rarity+' · '+row.weight;
+        detail.textContent=s.rarity+' · '+row.weight+(s.region===0?' · Shoal '+fishShoalWeightRange(s):'');
         hint.textContent=row.known?s.behavior+(s.part_yield?' · '+s.part_yield+' '+PART_NAMES[s.region-1]:''):(s.region===5?'Dive in the far northwest trench.':s.region===0?'Fish in the starter harbor or open water.':'Fish near '+name+'; shoals increase rare catches.');
         info.append(title,detail,hint);el.append(portrait,info);section.append(el);
       }

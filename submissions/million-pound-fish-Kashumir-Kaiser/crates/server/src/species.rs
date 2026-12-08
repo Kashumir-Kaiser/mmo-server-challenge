@@ -98,6 +98,19 @@ mod tests{
         }
     }
     #[test]
+    fn rare_shoals_are_boat_only_and_within_regional_waters(){
+        let map=tide::map::TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
+        for i in crate::harbor::islands(){
+            let x=(i.cx+i.edge+9) as f32*25.+12.5;let y=i.cy as f32*25.+12.5;
+            for dx in [-75.,0.,75.]{
+                assert!(map.allowed_at(x+dx,y,1));assert!(regional_shoal(x+dx,y,1));
+                assert_eq!(crate::quest::region(x+dx,y,1),Some(i.id));
+                assert!(!regional_shoal(x+dx,y,3));
+            }
+            assert!(!regional_shoal(x+75.1,y,1));
+        }
+    }
+    #[test]
     fn regional_catalog_weights_rarity_and_drops(){
         for region in 1..=4{
             for shoal in [false,true]{

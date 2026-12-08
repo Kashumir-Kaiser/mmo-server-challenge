@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createWorldArt, CAST_MS} from '../web/art.js';
-import {fishFamily} from '../web/fish-visuals.js';
+import {fishFamily,SPECIES} from '../web/fish-visuals.js';
 import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
 import {landingDuration} from '../web/boss-art.js';
 import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,GULL_COUNT,waveMotion} from '../web/coastal-art.js';
@@ -110,6 +110,12 @@ for(let layer=0;layer<4;layer++)for(const weight of [1,350,12000,1000000])for(le
 const familyWeights=new Map();for(let w=1;w<1000;w++)familyWeights.set(fishFamily(w),w);
 assert.equal(familyWeights.size,4);familyWeights.set(4,1000000);
 for(const w of familyWeights.values()){a.fishPortrait({width:114,height:60,getContext:()=>fake()},w);const pose=a.fishingPose(1500,w,1500,1);a.catchFish(1500,192,128,w,pose);a.landed(400,192,128,w,400);}
+const beforeSpecies=canvases;
+for(const s of SPECIES){
+  a.fishPortrait({width:114,height:60,getContext:()=>fake()},s.min,s.id);
+  const pose=a.fishingPose(1500,s.min,1500,1);a.catchFish(1500,192,128,s.min,pose,s.id);a.landed(400,192,128,s.min,400,s.id);
+}
+assert.equal(canvases,beforeSpecies,'Species rendering must reuse cached atlases');
 // All four underwater depth zones and transitions, using the real terrain.
 assert.equal(lakeDepth(ABYSS_CELL.x,ABYSS_CELL.y),11);assert.equal(lakeDepth(ABYSS_CELL.x+ABYSS_CELL.radius,ABYSS_CELL.y),0);
 for(const [offset,name] of [[33,'Sunlit shelf'],[21,'Kelp gardens'],[13,'Twilight reef'],[1,'Abyssal basin']]){
@@ -258,5 +264,7 @@ trail.draw(fake(),100,0,0,1.28,1000,1000);trail.draw(fake(),3000,0,0,1.28,1000,1
 assert.equal(shoreCanvases,1,'One shared shoreline canvas only');
 assert.equal(shoreWrites,bakedShoreWrites,'Shoreline must never be rasterized again');
 assert(shoreBlits>0,'Shared coastline texture must be reused');
-assert(canvases<=18,'Canvas allocation cap exceeded');
+// Two fixed cached atlases were added: masters (256x176) and named fish
+// (190x320). The existing chunk pool and shoreline atlas caps stay unchanged.
+assert(canvases<=20,'Canvas allocation cap exceeded');
 console.log('Renderer smoke passed; '+canvases+' allocated canvases including atlas; '+draws+' finite draw calls.');

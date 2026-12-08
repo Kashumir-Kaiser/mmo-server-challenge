@@ -14,3 +14,10 @@ export const isDiscovered=(bits,id)=>Boolean(speciesById(id)&&(bits&(1<<(id-1)))
 export const HABITATS=['Ternhaven & open water','Dragonhook','Yin-Yang','Jade Current','Stormfang','Leviathan Trench'];
 export const PART_NAMES=['Dragon scales','Mirror pearls','Jade shell fragments','Storm spines'];
 export const fishWeightRange=s=>s.min===s.max?s.min.toLocaleString()+' lb':s.min.toLocaleString()+'–'+s.max.toLocaleString()+' lb';
+// Ternhaven retains the original 10x-expanded shoal roll rather than
+// pretending its ordinary weight bands are the maximum possible catch.
+export function fishShoalWeightRange(s){
+  if(s.region!==0)return fishWeightRange(s);
+  const min=10+(s.min-10)*10,max=10+(s.max-9)*10-1;
+  return min.toLocaleString()+'–'+max.toLocaleString()+' lb';
+}
