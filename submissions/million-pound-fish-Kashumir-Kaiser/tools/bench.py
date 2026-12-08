@@ -123,6 +123,14 @@ def run_case(args, profile, seed, out):
     for k in DEFAULT:
         env.pop(k, None)
     settings = {} if profile == "baseline" else {**DEFAULT, **PROFILES[profile]}
+    for role in ("FAN","IO","SEND","SIM","FISH"):
+        name = "TIDE_PIN_" + role
+        env.pop(name,None)
+        value = getattr(args,"pin_" + role.lower())
+        if value is not None:
+            settings[name] = value
+    for name in ("TIDE_WORKERS","TIDE_SENDERS"):
+        env.pop(name,None)
     env.update(settings)
     env["HOTSPOT_SEED"] = str(seed)
     bot_seed = seed ^ 0x5A17C0DE
@@ -139,6 +147,10 @@ def run_case(args, profile, seed, out):
             "--warmup", args.warmup, "--out", str(out / "referee.json")]
     if args.bot_threads is not None:
         bcmd += ["--threads", str(args.bot_threads)]
+    if args.server_cpus:
+        scmd = ["taskset","-c",args.server_cpus] + scmd
+    if args.bot_cpus:
+        bcmd = ["taskset","-c",args.bot_cpus] + bcmd
     (out / "config.json").write_text(json.dumps({
         "profile": profile, "seed": seed, "bot_seed": bot_seed,
         "settings": settings, "server": scmd, "bot": bcmd,
@@ -221,6 +233,10 @@ def main():
     p.add_argument("--workers", type=positive)
     p.add_argument("--senders", type=int)
     p.add_argument("--bot-threads", type=positive)
+    p.add_argument("--server-cpus", help="taskset CPU list for the server process")
+    p.add_argument("--bot-cpus", help="taskset CPU list for the load generator")
+    for role in ("fan","io","send","sim","fish"):
+        p.add_argument("--pin-"+role, help="server role-specific CPU list (Linux)")
     p.add_argument("--server", type=Path, default=ENTRY / "target/release/tide-server")
     p.add_argument("--baseline-server", type=Path)
     p.add_argument("--bot", type=Path, default=ROOT / "target/release/tide-bot")

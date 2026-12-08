@@ -306,3 +306,24 @@ referee check (100% visibility, 285,026 checks; 0 movement errors,
   membership-word --count 2000 --seeds 42 617` on compatible Linux.
   Word mode is intentionally opt-in until measured; it may not help when
   subject IDs are dispersed across membership words.
+
+## Phase 5 continued: optional CPU scheduling controls
+
+Linux affinity can be configured for individual thread roles without root,
+RT scheduling, or bypassing normal sockets. By default no thread is pinned.
+TIDE_PIN_FAN, TIDE_PIN_IO, TIDE_PIN_SEND take comma-separated CPU IDs or
+ranges; workers round-robin across the requested ordered list. TIDE_PIN_SIM
+and TIDE_PIN_FISH accept one CPU each. Every ID must be allowed by the
+inherited affinity mask. An explicit invalid configuration or failed
+syscall fails startup rather than silently misrepresenting a benchmark.
+TIDE_WORKERS and TIDE_SENDERS are environment alternatives to the existing
+command flags (flags take precedence).
+
+The A/B runner accepts --server-cpus/--bot-cpus (taskset) and --pin-fan,
+--pin-io, --pin-send, --pin-sim, --pin-fish. Record these along with workers
+and senders. To compare scheduling, choose real CPU IDs from the machine's
+allowed set (taskset -pc $$), keep the same seed, load and backends, and
+run each configuration in a separate output directory. The official
+defaults remain unpinned: 8 fan-out workers on the scoring host and inline
+sends. Do not assume logical CPU IDs correspond to physical cores, or that
+pinning wins over Linux scheduling. Use measured p99 and referee validity.

@@ -156,7 +156,10 @@ pub fn start(
         let st = stats.clone();
         std::thread::Builder::new()
             .name(format!("io-{i}"))
-            .spawn(move || io_loop(poll, h, st))?;
+            .spawn(move || {
+                crate::affinity::pin(crate::affinity::Role::Io,i);
+                io_loop(poll,h,st)
+            })?;
     }
 
     let mut lpoll = Poll::new()?;

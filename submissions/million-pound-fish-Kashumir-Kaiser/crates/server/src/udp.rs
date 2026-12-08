@@ -103,6 +103,7 @@ pub fn start(
             std::thread::Builder::new()
                 .name(format!("udp-send-{i}"))
                 .spawn(move || {
+                    crate::affinity::pin(crate::affinity::Role::Send,i);
                     for mut q in rx {
                         let sock = q[0].sock;
                         let (dropped, bytes) = send_batch(&sockets()[sock], &q);
@@ -146,7 +147,10 @@ pub fn start(
         let (st, secret) = (stats.clone(), secret.clone());
         std::thread::Builder::new()
             .name(format!("udp-{i}"))
-            .spawn(move || IoThread::new(i, sock, h, st, secret).run(poll))?;
+            .spawn(move || {
+                crate::affinity::pin(crate::affinity::Role::Io,i);
+                IoThread::new(i,sock,h,st,secret).run(poll)
+            })?;
     }
     Ok(handles)
 }

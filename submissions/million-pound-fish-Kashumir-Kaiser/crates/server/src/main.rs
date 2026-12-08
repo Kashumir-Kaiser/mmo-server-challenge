@@ -7,6 +7,8 @@
 //!   TIDE_MEMBERSHIP mask (default), lanes, or word (experimental BMI2)
 //!   TIDE_MOVEMENT specialized (default) or reference
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
+//!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)
+//!   TIDE_WORKERS / TIDE_SENDERS defaults for --workers / --senders
 //!   HOTSPOT_SEED  u64 seed for the core hotspot path (required by the rules; default 1; FRENZY_SEED also accepted)
 //!   --bind ADDR   default 0.0.0.0
 //!   --port N      first port, default 7000 (listens on N..N+16)
@@ -19,6 +21,7 @@
 //!   --terrain P   core terrain map (docs/CORE.md -> Terrain), default terrain.txt;
 //!                 `none` = the open map. Pass the same file to tide-bot --terrain.
 
+mod affinity;
 mod fish;
 mod game;
 mod kernels;
@@ -55,15 +58,22 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(cores * 2);
     let workers: usize = arg("--workers")
-        .and_then(|s| s.parse().ok())
+        .or_else(|| std::env::var("TIDE_WORKERS").ok())
+        .map(|s| s.parse().expect("workers must be a positive integer"))
         .unwrap_or(cores);
+    assert!(workers > 0, "workers must be positive");
     let udp = arg("--transport").as_deref() != Some("tcp");
-    let senders: usize = arg("--senders").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let senders: usize = arg("--senders")
+        .or_else(|| std::env::var("TIDE_SENDERS").ok())
+        .map(|s| s.parse().expect("senders must be a nonnegative integer"))
+        .unwrap_or(0);
 
     raise_fd_limit();
+    affinity::init();
     rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .thread_name(|i| format!("fan-{i}"))
+        .start_handler(|i| affinity::pin(affinity::Role::Fan,i))
         .build_global()
         .expect("rayon pool");
 
@@ -107,6 +117,9 @@ fn main() {
     }
     let world = game::World::new(seed, map);
 
+    // Pin only after creating every other worker, so they inherit the full
+    // original allowed CPU set rather than the simulation's single CPU.
+    affinity::pin(affinity::Role::Sim,0);
     game::run(world, ios, stats);
 }
 

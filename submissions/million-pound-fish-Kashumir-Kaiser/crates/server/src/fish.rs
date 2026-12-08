@@ -877,6 +877,7 @@ impl Worker {
         std::thread::Builder::new()
             .name("fishery".into())
             .spawn(move || {
+                crate::affinity::pin(crate::affinity::Role::Fish,0);
                 let mut game = Fishery::default();
                 let mut rng = SplitMix64(seed);
                 for (tick, inputs) in commands {
