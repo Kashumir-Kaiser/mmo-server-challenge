@@ -196,21 +196,29 @@ mod tests{
     #[test]
     fn deliberate_play_can_clear_every_boss_with_low_level_gear(){
         for species in 17..=21{
-            let p=Profile::for_species(species).unwrap();let mut l=Line::new(0);let mut rounds=0;
-            for phase in 0..3{
-                let mut remaining=40u32;let mut turn=0;
-                while remaining>0{
-                    rounds+=1;assert!(rounds<300,"species {species}");l.next_round();
-                    let attack=p.attack(phase,turn);turn+=1;
-                    let tactic=match attack{
-                        Attack::Surge=>Tactic::Brace,
-                        Attack::Dive|Attack::Lightning=>Tactic::Release,
-                        _ if l.endurance<20||l.tension>=70=>Tactic::Release,
-                        _=>Tactic::Reel,
-                    };l.select(tactic);
-                    let r=l.settle_attack(p,attack,120,2,false);
-                    assert_eq!(r.damage,0,"species {species}, attack {attack:?}");
-                    remaining=remaining.saturating_sub(r.pulls);
+            let p=Profile::for_species(species).unwrap();
+            let boss=crate::bosses::by_species(species);
+            for (blank,quality) in [(1,120),(4,150)]{
+                let mut l=Line::new(0);let mut rounds=0;
+                for phase in 0..3{
+                    let rule=boss.map(|b|&b.phases[phase as usize]);
+                    let mut remaining=rule.map_or_else(||crate::balance::leviathan_pulls(phase),|r|r.pulls);
+                    let base=crate::balance::rod_pulls(blank,quality);
+                    let pulls=rule.map_or(base,|r|r.effective_pulls(quality,base));
+                    let mut turn=0;
+                    while remaining>0{
+                        rounds+=1;assert!(rounds<300,"species {species}, blank {blank}");l.next_round();
+                        let attack=p.attack(phase,turn);turn+=1;
+                        let tactic=match attack{
+                            Attack::Surge=>Tactic::Brace,
+                            Attack::Dive|Attack::Lightning=>Tactic::Release,
+                            _ if l.endurance<20||l.tension>=70=>Tactic::Release,
+                            _=>Tactic::Reel,
+                        };l.select(tactic);
+                        let r=l.settle_attack(p,attack,quality,pulls,false);
+                        assert_eq!(r.damage,0,"species {species}, attack {attack:?}, blank {blank}");
+                        remaining=remaining.saturating_sub(r.pulls);
+                    }
                 }
             }
         }

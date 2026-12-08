@@ -60,3 +60,11 @@ The regional boss model assumes quality 150, so its phase bonuses apply. Leviath
 ## Next stage
 
 Introduce ranks, experience, mastery and meaningful attributes. Design those systems around verified catch events and retain the existing first-fish, school, equipment and permit gates. Avoid per-tick simulation for inactive accounts.
+
+## Stage 3 combat update
+
+The earlier tables are the pre-combat resistance baseline, not current round counts. Advanced encounters introduce personal endurance, tension, tactics, counterable telegraphs and one-round openings. The rules and species profiles are documented in the README and `web/combat.json`. Core pull budgets and regional phase quality rules remain the starting point.
+
+The automated Rust model `deliberate_play_can_clear_every_boss_with_low_level_gear` now exercises every actual boss phase, using the actual rod and phase calculations for level-2 gear at quality 120 and level-5 gear at quality 150. It chooses Brace for a Surge, Release for a Dive or Lightning, and otherwise manages energy and tension before reeling. No attributes, equipment fittings, techniques, mastery, crew, or failures are assumed. The acceptance bound is fewer than 300 verified rounds with zero overload damage. This proves a viable tactical route under the modeled inputs when the Rust test passes; it is not a measured average playtime or live-browser test. The separate multiplayer smoke scenario uses the telegraphed counters on actual fishing checks.
+
+For future technique expansion, openings are personal and nonstacking. No ability should remove the requirement to submit a valid check or grant a reward from a failed line. Evaluate the release build and full regression suite before declaring Stage 3 fully validated.
