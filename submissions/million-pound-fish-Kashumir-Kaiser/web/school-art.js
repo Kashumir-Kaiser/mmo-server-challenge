@@ -3,6 +3,7 @@
 import {CENTRAL_ISLANDS,centralCell} from './central-islands.js';
 import {createOceanArt} from './ocean-art.js';
 import {NPCS} from './masters.js';
+import {drawWindTree,paintFlag} from './ambient-art.js';
 const styles=[
  {wall:'#e0b483',shade:'#a87957',roof:'#a73f36',hi:'#dc8351',edge:'#693d32',trim:'#f1c16c',stone:'#b5a08b',path:'#a96042'},
  {wall:'#e0e5cf',shade:'#adbaa6',roof:'#36786c',hi:'#8cb69b',edge:'#375d55',trim:'#d7d8ab',stone:'#97b0a7',path:'#a5bab0'},
@@ -202,9 +203,9 @@ function feature(r,p,k,t){
  else if(k==='forge'){r(3,23,26,18,s.edge);r(6,25,20,14,s.stone);r(11,29,10,10,'#5a342c');r(13,32,6,5,'#e2783d');r(15,34,3,3,'#f5c56b');r(20,9,7,17,s.shade);r(18,8,11,3,s.edge);r(4,21,24,3,s.roof);}
  else if(k==='anvil'){r(5,31,22,10,wood);r(8,27,16,5,s.edge);p([[2,20],[30,20],[25,25],[20,26],[20,31],[12,31],[12,26],[5,25]],'#606d70');r(4,20,24,2,'#a6b6b0');}
  else if(k==='weapon'){r(4,13,3,27,wood);r(25,13,3,27,wood);r(4,20,24,2,wood);for(let x=9;x<25;x+=5){r(x,7,2,31,s.trim);r(x-1,7,4,10,s.stone);r(x,9,1,7,'#e6dfc8');}}
- else if(k==='lantern'||k==='banner'){r(14,8,3,33,wood);r(10,38,11,4,s.stone);r(9,7,15,3,s.edge);if(k==='lantern'){r(9,11,13,13,s.edge);r(10,12,11,11,t===0?'#d45642':'#c4b471');r(12,13,2,9,s.trim);r(8,24,15,2,s.trim);r(14,26,2,4,s.roof);}else{r(17,10,12,20,s.roof);p([[17,30],[29,30],[23,35]],s.roof);r(18,11,2,18,s.trim);r(22,15,5,2,s.trim);r(24,17,2,6,s.trim);}}
+ else if(k==='lantern'||k==='banner'){r(14,8,3,33,wood);r(10,38,11,4,s.stone);r(9,7,15,3,s.edge);if(k==='lantern'){r(9,11,13,13,s.edge);r(10,12,11,11,t===0?'#d45642':'#c4b471');r(12,13,2,9,s.trim);r(8,24,15,2,s.trim);r(14,26,2,4,s.roof);}else{r(16,9,13,2,s.trim);}}
  else if(k==='pagoda'){r(8,26,16,15,s.stone);for(const [y,w] of [[6,9],[15,19],[24,29]]){const x=(32-w)>>1;p([[x,y+5],[x+4,y+2],[16,y-3],[x+w-4,y+2],[x+w,y+5]],s.edge);r(x+1,y+4,w-2,2,s.roof);r(x+2,y+5,w-4,1,s.hi);r(13,y+6,6,4,s.wall);}r(12,33,8,8,s.edge);}
- else if(k==='incense'){r(8,35,16,6,s.stone);r(11,23,10,12,s.edge);p([[4,22],[10,17],[22,17],[28,22],[24,28],[8,28]],s.roof);r(10,20,12,3,s.trim);r(14,12,1,9,s.trim);r(18,11,1,10,s.trim);r(15,8,2,4,'#b5c9bf');r(18,5,3,3,'#b5c9bf');}
+ else if(k==='incense'){r(8,35,16,6,s.stone);r(11,23,10,12,s.edge);p([[4,22],[10,17],[22,17],[28,22],[24,28],[8,28]],s.roof);r(10,20,12,3,s.trim);r(14,12,1,9,s.trim);r(18,11,1,10,s.trim);r(14,11,1,1,'#deaf6d');r(18,10,1,1,'#deaf6d');}
  else if(k==='zenstone'||k==='spire'){const z=k==='spire'?5:17;p([[2,40],[4,29],[11,24],[13,z],[17,z+2],[22,22],[26,27],[31,40]],s.edge);p([[4,39],[7,29],[13,24],[15,z+2],[17,z+4],[21,26],[25,31],[28,39]],s.stone);p([[8,30],[15,z+2],[17,z+4],[15,27],[12,33]],s.hi);r(8,37,8,1,s.shade);}
  else if(k==='moonarch'){for(let y=8;y<39;y++){const v=y-24,outer=Math.sqrt(Math.max(0,16*16-v*v)),inner=Math.sqrt(Math.max(0,10*10-v*v));const a=Math.floor(outer),b=Math.ceil(inner);if(a>b){r(16-a,y,a-b,1,s.edge);r(16+b,y,a-b,1,s.edge);r(17-a,y,Math.max(0,a-b-1),1,s.stone);r(16+b,y,Math.max(0,a-b-1),1,s.stone);}}r(3,38,26,3,s.stone);}
  else if(k==='nets'){r(3,13,3,28,wood);r(26,13,3,28,wood);r(3,14,26,2,s.trim);for(let x=6;x<28;x+=5)for(let y=17;y<35;y+=5){r(x,y,1,4,s.trim);r(x,y,5,1,s.trim);}r(7,35,18,3,s.roof);}
@@ -319,5 +320,5 @@ export function createSchoolArt(){
  if(slot>128)throw Error('School atlas overflow');
  const ocean=createOceanArt(atlas,g,Math.ceil(slot/16)*48);
  const draw=(ctx,s,x,y)=>ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y-16,s.w,s.h);
- return {ocean,house:(ctx,t,j,x,y,master=null)=>draw(ctx,residences.get(master?.id)??houses[t][j]??houses[t][0],x,y),tree:(ctx,t,x,y,v=0,w=32,h=48)=>{const s=trees[t][v]??trees[t][0];ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y,w,h);},feature:(ctx,t,k,x,y)=>{const s=props[t][k];if(s)draw(ctx,s,x,y);},slots:slot};
+ return {ocean,house:(ctx,t,j,x,y,master=null)=>draw(ctx,residences.get(master?.id)??houses[t][j]??houses[t][0],x,y),tree:(ctx,t,x,y,v=0,w=32,h=48,wind=null)=>{const s=trees[t][v]??trees[t][0];if(wind===null)ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y,w,h);else drawWindTree(ctx,atlas,s,x,y,w,h,wind);},feature:(ctx,t,k,x,y,now=0,seed=0,wind=.5)=>{const s=props[t][k];if(s){draw(ctx,s,x,y);if(k==='banner')paintFlag(ctx,x+17,y-6,now,seed,wind,styles[t].roof,styles[t].trim,true);if(k==='forge'){const f=Math.floor(now/170+seed%7)%3;ctx.fillStyle='#f2bd65';ctx.fillRect(x+14,y+17-f,3,3+f);ctx.fillStyle='#ed8c49';ctx.fillRect(x+18,y+19-f,1,2);}}},slots:slot};
 }

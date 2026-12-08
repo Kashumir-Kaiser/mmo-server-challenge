@@ -1,6 +1,7 @@
 // Cosmetic island identity, sun cycle and village animation. None of these
 // functions changes the terrain, time on the server, or interaction ranges.
 import { districtCenter } from './world-layout.js';
+import {paintFlag} from './ambient-art.js';
 export const DAY_MS=12*60*1000;
 const themes=[
   {name:'Driftwood',roof:'#bb916c',leaves:['#496b4d','#648857','#81a468','#a8bd79'],flag:'#d4ad72',flower:'#f1d38e',path:'#c5b489'},
@@ -90,19 +91,9 @@ export function createCoastalArt(){
   function home(g,x,y,job,theme,light,now,seed){
     const flicker=.86+.14*Math.sin(now*.006+seed%31);
     for(const [u,v] of windowPositions[job])glow(g,x+u,y+v,light.night*flicker);
-    if(job===1){
-      // Staggered chimney puffs drift up and fade without crossing interaction geometry.
-      for(let i=0;i<4;i++){
-        const t=((now+seed%900+i*580)%2320)/2320;
-        const u=x+24+Math.round(t*12+Math.sin(t*7)*2),v=y-1-Math.round(t*19),s=2+Math.floor(t*3);
-        alpha(g,(1-t)*.58,()=>{r(g,u,v,s+2,s,'#c2c9bc');r(g,u+1,v-1,s,s+1,'#d3d5c3');});
-      }
-    }
-    if(job===3){
-      // Flag is tethered to the existing pole, its free edge ripples.
-      const f=Math.floor(now/220+seed%5)%4,bend=[0,1,2,1][f],c=themes[theme].flag;
-      r(g,x+2,y+2,5,5,c);r(g,x+7,y+2+bend,4,5-bend,c);r(g,x+2,y+4,5,1,'#496e74');r(g,x+7,y+4+bend,4,1,'#496e74');
-    }
+    // Chimneys are rendered by the world-anchored ambient index, including
+    // when a plume is visible but its source building is offscreen.
+    if(job===3)paintFlag(g,x+2,y+2,now,seed,light.wind??.5,themes[theme].flag,'#496e74');
   }
   function lampPower(light,now,seed){
     return light.lamp*(.94+.06*Math.sin(now*.009+seed%13));

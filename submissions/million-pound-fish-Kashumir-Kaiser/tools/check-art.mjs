@@ -12,6 +12,9 @@ import {cottageLook,paintCottage} from '../web/village-fill.js';
 import {coastalThemes} from '../web/coastal-art.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from '../web/vegetation-art.js';
 import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
+import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame,paintFlag,drawWindTree} from '../web/ambient-art.js';
+import {CENTRAL_ISLANDS,centralCell} from '../web/central-islands.js';
+import {masterHomeAt} from '../web/masters.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
 import {paintBeach,beachTransition} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
@@ -261,6 +264,45 @@ for(let stage=0;stage<3;stage++)for(let layer=0;layer<4;layer++)for(let t=0;t<50
 }
 assert.equal(landingDuration(350),780);assert.equal(landingDuration(1000000),1800);
 for(let t=0;t<=1800;t+=43)a.landed(t,192,128,1000000,t);
+// Environmental effects must be anchored to real scenery, remain local,
+ // restore alpha, and leave the tree foot and atlas allocation untouched.
+const ambience=createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,mask,cottageLook,masterHomeAt);
+assert.deepEqual(ambience.all,createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,mask,cottageLook,masterHomeAt).all);
+const ambientKinds=new Set(),ambientCounts=new Map();
+for(const [k,list] of ambience.bins)for(const a of list){
+ assert(ambientVisible(a,-(k%64)*256,-Math.floor(k/64)*256,256,256));
+ ambientCounts.set(a.id,(ambientCounts.get(a.id)||0)+1);
+}
+assert([...ambientCounts.values()].some(n=>n>1));
+for(const a of ambience.all){
+ ambientKinds.add(a.kind);
+ if(a.kind==='buoy')assert.equal(mask(a.cx,a.cy),2);
+ if(a.kind==='pond'||a.kind==='incense')assert.equal(centralCell(a.cx,a.cy).feature,a.kind);
+ const frames=new Set();
+ for(let t=0;t<9000;t+=127){
+  for(const night of [0,1]){
+   const calls=[],g={globalAlpha:.73,fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isFinite));assert(w>0&&h>0&&x>=-26&&x+w<=46&&y>=-42&&y+h<=22);assert(this.globalAlpha>=0&&this.globalAlpha<=.73+1e-9);calls.push([x,y,w,h,this.fillStyle,this.globalAlpha]);}};
+   paintAmbient(g,a,-a.x,-a.y,t,{night});
+   assert.equal(g.globalAlpha,.73);assert(calls.length<=16);
+   frames.add(JSON.stringify(calls));
+  }
+ }
+ assert(frames.size>3,'Ambient effect must animate');
+}
+assert.equal(ambientKinds.size,5);
+for(let t=0;t<20000;t+=123){
+ const wind=windAt(t,1000,2000);assert(wind>=0&&wind<=1);assert(Math.abs(wind-windAt(t,1032,2000))<.2);
+ assert([0,1,2].includes(windFrame(t,1000,2000,7)));
+ const calls=[];drawWindTree({drawImage(...args){calls.push(args.slice(1));}},null,{x:64,y:96,w:32,h:48},0,0,40,56,wind);
+ assert.equal(calls.length,3);assert.equal(calls[2][4],0);assert.equal(calls[2][5]+calls[2][7],56);
+ for(const vertical of [true,false])paintFlag({fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger));assert(x>=-4&&x+w<=18&&y>=-4&&y+h<=25);}},0,0,t,9,wind,'a','b',vertical);
+}
+const buoyAnchor=ambience.all.find(a=>a.kind==='buoy');
+const ambientItems=a.world(1200,buoyAnchor.x/1.28,buoyAnchor.y/1.28,1,true,DAY_MS*.5);
+const ambientKeys=ambientItems.filter(i=>i.key.startsWith('ambient:')).map(i=>i.key);
+assert(ambientKeys.includes('ambient:'+buoyAnchor.id));assert.equal(new Set(ambientKeys).size,ambientKeys.length);
+for(const item of ambientItems.filter(i=>i.key.startsWith('ambient:')))item.draw();
+assert(!a.world(1200,buoyAnchor.x/1.28,buoyAnchor.y/1.28,2,true,DAY_MS*.5).some(i=>i.key.startsWith('ambient:')));
 // Island identities, regional palettes, bounded light and actual sorted draws.
 const names=new Set(),regions=new Set();
 for(const [x,y] of STARTER_SECTORS){const v=islandIdentity(x,y);names.add(v.name);regions.add(v.theme);assert.equal(v.id,y*3+x);}
