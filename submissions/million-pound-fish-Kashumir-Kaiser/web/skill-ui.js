@@ -132,9 +132,9 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
         glyph.className='technique-glyph';glyph.textContent=s.glyph;name.textContent=s.name;desc.textContent=s.description;
         const tm=techniqueMastery(progression,s.id),cost=techniqueCost(progression,s),form=techniqueForm(progression,s);
         const evolution=document.createElement('small');evolution.className='technique-evolution';
-        if(owned&&form.evolved){card.dataset.evolved='true';name.textContent=form.name;desc.textContent=form.description;evolution.textContent='Perfected form · '+s.name;}
+        if(owned&&form.evolved){card.dataset.evolved='true';name.textContent=form.name;desc.textContent=form.description;evolution.textContent='Perfected from '+s.name+(s.forbidden?' · Original conditions: '+s.description:'');}
         else if(s.evolution)evolution.textContent='At '+EVOLUTION_XP+' XP · '+s.evolution.name+': '+s.evolution.description;
-        details.textContent=cost+' focus'+(cost!==s.cost?' (−'+tm.discount+')':'')+' · '+(s.cooldown/20)+'s cooldown · '+roleText(s)+(s.streak?' · Streak '+s.streak:'');
+        details.textContent=cost+' focus'+(cost!==s.cost?' (−'+tm.discount+')':'')+' · '+(s.cooldown/20)+'s cooldown · '+roleText(s)+(s.quality>1?' · Quality '+s.quality+'+':'')+(s.streak?' · Streak '+s.streak:'');
         const proficiency=document.createElement('small');proficiency.textContent=owned?MASTERY_TIERS[tm.tier]+' proficiency · '+tm.xp+(tm.next===null?' XP · MAX':' / '+tm.next+' XP'):'';
         req.textContent=equipped?'Equipped':owned?'Learned':s.rank?'Requires: '+(questById(s.quest)?.title??'school trial')+(inventory?.school_quests?.[s.quest-1]?.[0]===4?' (complete)':'')+' · '+(RANKS[s.rank]?.name??'Rank '+(s.rank+1))+' (current: '+(RANKS[progression?.rank??0]?.name??'Novice')+') · school XP '+(progression?.school_xp?.[s.school-1]??0)+'/'+s.mastery+' · '+skillById(s.prerequisite).name+' XP '+(progression?.technique_xp?.[s.prerequisite-1]??0)+'/'+s.proficiency:'Complete '+(questById(s.quest)?.title??'school trial');
         if(s.lineage){

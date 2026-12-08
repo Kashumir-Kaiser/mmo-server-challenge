@@ -1141,9 +1141,11 @@ impl Fishery {
                 };
                 let xp=g.progression.credit(credit);
                 let learned=g.learned_skills();
+                let mastered_before=g.progression.mastered_mask(m.applied_skills);
                 let mastery_changed=g.progression.credit_mastery(credit,m.applied_skills,learned);
+                let perfected=if mastery_changed{g.progression.mastered_mask(m.applied_skills)&!mastered_before}else{0};
                 let changed=mastery_changed||before!=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
-                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp})));
+                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp,"perfected":perfected})));
                 if changed { self.progression(m.id); }
                 self.inventory(m.id);
                 self.roles.remove(&m.id);
@@ -1798,6 +1800,7 @@ mod tests {
         }
         game.resolve(1,20,&mut rng);
         assert_eq!(game.accounts[&key].progression.technique_xp[0],75);
+        assert!(game.out.iter().any(|(id,v)|*id==1&&v["type"]=="payout"&&v["perfected"]==1));
         assert!(game.out.iter().any(|(id,v)|*id==1&&v["type"]=="skill_result"&&v["evolved"]==false));
         game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key.clone())},21,false,&mut rng);
         game.act(2,at,None,Action::Cast,22,false,&mut rng);

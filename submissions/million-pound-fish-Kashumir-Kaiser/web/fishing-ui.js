@@ -2,6 +2,8 @@
 import { sequence, needle, quality, checkLimit, MEMORY_HIDE_TICK, MEMORY_INPUT_TICK } from "./check.js";
 import {fishName,speciesById} from "./fish-visuals.js";
 import {bossBySpecies,bossPhase} from './boss-catalog.js';
+import {SKILLS} from './skill-catalog.js';
+export function perfectedNames(mask){return mask?SKILLS.filter(s=>(mask>>>(s.id-1))&1).map(s=>s.evolution.name):[];}
 // A STATE packet may advance the tick before the next animation frame.
 // Require two consecutive scene callbacks with the answer concealed, AND
 // the server's recall threshold. Never unlock from the packet handler alone.
@@ -124,7 +126,8 @@ export function createFishingUI($,drawPortrait){
     const v=resultPresentation(m,me,nameFor);
     result.dataset.tone=v.tone;
     $("catch-title").textContent=v.title;
-    $("catch-detail").textContent=v.detail+(m.xp?' · +'+m.xp.toLocaleString()+' XP':'')+(m.first_clear?" · First clear! +"+bossBySpecies(m.species).first_coins+" coins and "+bossBySpecies(m.species).first_parts+" regional parts.":"");
+    const perfected=perfectedNames(m.perfected);
+    $("catch-detail").textContent=v.detail+(perfected.length?" · Perfected: "+perfected.join(", "):"")+(m.xp?' · +'+m.xp.toLocaleString()+' XP':'')+(m.first_clear?" · First clear! +"+bossBySpecies(m.species).first_coins+" coins and "+bossBySpecies(m.species).first_parts+" regional parts.":"");
     const species=speciesById(m.species);
     $("catch-weight").textContent=v.weight===null?"":(species?species.name+" · ":"")+v.weight.toLocaleString()+" lb";
     result.dataset.rarity=species?.rarity??"";

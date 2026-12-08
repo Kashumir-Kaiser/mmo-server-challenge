@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {sequence,needle,quality,MEMORY_HIDE_TICK,MEMORY_INPUT_TICK} from '../web/check.js';
-import {checkPresentation,crewRows,resultPresentation,createMemoryGate,createFishingUI} from '../web/fishing-ui.js';
+import {checkPresentation,crewRows,resultPresentation,createMemoryGate,createFishingUI,perfectedNames} from '../web/fishing-ui.js';
 const view=(kind,t,log=[],sent=false,seed=73)=>checkPresentation({kind,seed},t,log,sent,sequence,needle,quality);
 for(let seed=0;seed<729;seed++){
   const expected=sequence(seed).map(i=>i+1);
@@ -25,7 +25,9 @@ assert.equal(resultPresentation({type:'payout',winner:1,weight:1000000,score:25,
 assert.equal(resultPresentation({type:'payout',winner:2,weight:350,score:25,cash:3},1,String).detail,'2 landed it · 3 coins for you');
 assert.equal(resultPresentation({type:'ended',text:'Your line snapped.'},1,String).tone,'loss');
 assert.equal(resultPresentation({type:'ended',text:'You left the fight.'},1,String).tone,'neutral');
-console.log('Fishing presentation checks passed.');
+assert.deepEqual(perfectedNames(0),[]);
+assert.deepEqual(perfectedNames(0x80000001),['Iron Mountain Stance','Forbidden Severing of the Firmament']);
+console.log('Fishing presentation and perfected reward checks passed.');
 
 assert.equal(MEMORY_HIDE_TICK,20);assert.equal(MEMORY_INPUT_TICK,26);
 const gate=createMemoryGate();
