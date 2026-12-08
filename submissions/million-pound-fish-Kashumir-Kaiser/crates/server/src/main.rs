@@ -19,6 +19,7 @@
 mod dev;
 mod fish;
 mod balance;
+mod progression;
 mod quest;
 mod species;
 mod equipment;

@@ -12,6 +12,7 @@ import { harborChart } from "./chart.js";
 import {createStarterGuide} from "./starter-guide.js";
 import { fieldPack } from "./pack.js";
 import {canUpgrade} from './balance.js';
+import {createProgressionUI} from './progression-ui.js';
 import { checkPosition, checkLimit, CHECK_NAMES } from "./check.js";
 import { createAdvancedChecks } from "./advanced-checks.js";
 import { createFishingUI } from "./fishing-ui.js";
@@ -241,7 +242,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
@@ -376,6 +377,7 @@ function game(m) {
     $("creel-empty").hidden=m.items.length!==0;pack.bag(m);
   }
   if (m.type === 'market_bag') marketUI.receive(m);
+  if (m.type === 'progression') progressionUI.receive(m.record);
   if (m.type === "inventory") {
     inventory=m;
     if(devMode)renderDev();
@@ -432,7 +434,7 @@ function game(m) {
       devPending=null;$("dev-feedback").textContent=m.text.slice(5);renderDev();
       if(jumped&&panel==="dev-panel"){showPanel(null);footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.transition=null;mapAt=-Infinity;}
     }
-    marketUI.notice(m.text);
+    marketUI.notice(m.text);progressionUI.notice(m.text);
     castRequest.reject(m.text);
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
@@ -718,6 +720,7 @@ const speciesUI=createSpeciesUI($,art);
 const equipmentUI=createEquipmentUI($,act);
 const harborUI=createHarborUI($,art);
 const marketUI=createMarketUI($,harborUI.marketCatch,act);
+const progressionUI=createProgressionUI($,act);progressionUI.reset();
 const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
 questUI.reset();
 const journalPlace=()=>layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):layer===1?abyssCell(Math.floor(x/25),Math.floor(y/25))?ABYSS_NAME:centralWaterRegion(x,y)?.name??"Open water":layer===3?(centralAt(x,y)?.name??"Central islands"):ISLAND_NAME+" · "+villagePlace(Math.floor(x/25),Math.floor(y/25),islandIdentity(district().ix,district().iy).name);

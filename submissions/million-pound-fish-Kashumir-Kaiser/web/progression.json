@@ -1,0 +1,94 @@
+{
+  "ranks": [
+    {
+      "id": 0,
+      "name": "Novice",
+      "title": "Tân Thủ",
+      "xp": 0,
+      "weight": 0
+    },
+    {
+      "id": 1,
+      "name": "Apprentice",
+      "title": "Điếu Đồ",
+      "xp": 80,
+      "weight": 100
+    },
+    {
+      "id": 2,
+      "name": "Adept",
+      "title": "Điếu Sĩ",
+      "xp": 250,
+      "weight": 350
+    },
+    {
+      "id": 3,
+      "name": "Master",
+      "title": "Điếu Sư",
+      "xp": 700,
+      "weight": 1000
+    },
+    {
+      "id": 4,
+      "name": "Grandmaster",
+      "title": "Điếu Tông",
+      "xp": 1600,
+      "weight": 3000
+    },
+    {
+      "id": 5,
+      "name": "Fishing King",
+      "title": "Điếu Vương",
+      "xp": 3200,
+      "weight": 10000
+    },
+    {
+      "id": 6,
+      "name": "Fishing Saint",
+      "title": "Điếu Thánh",
+      "xp": 6000,
+      "weight": 15000
+    },
+    {
+      "id": 7,
+      "name": "Fishing Emperor",
+      "title": "Điếu Đế",
+      "xp": 10000,
+      "weight": 18000
+    },
+    {
+      "id": 8,
+      "name": "Fishing Immortal",
+      "title": "Điếu Tiên",
+      "xp": 16000,
+      "weight": 1000000
+    }
+  ],
+  "species_xp": [
+    8,
+    10,
+    12,
+    14,
+    18,
+    30,
+    50,
+    18,
+    30,
+    50,
+    18,
+    30,
+    50,
+    20,
+    32,
+    55,
+    700,
+    220,
+    250,
+    280,
+    320
+  ],
+  "weight_step": 200,
+  "weight_bonus_cap": 12,
+  "first_discovery_pct": 50,
+  "minimum_share_pct": 5
+}

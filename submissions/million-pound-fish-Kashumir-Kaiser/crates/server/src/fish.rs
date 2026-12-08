@@ -50,6 +50,7 @@ pub enum Action {
     MasterQuest { quest:u8, cycle:u32, turn_in:bool },
     BuySupplies { order:u32 },
     Bag { page: usize },
+    Breakthrough { rank: u8 },
     MarketBag { page: usize, request: u32 },
     Sell { revision: u32, index: usize },
     Harvest { revision: u32, index: usize },
@@ -98,6 +99,7 @@ struct Gear {
     bag: Vec<(u32, u32, u8)>,
     // Changes on every catch, trade and dev reset; stale positional requests cannot spend another fish.
     bag_revision: u32,
+    progression: crate::progression::Record,
     species_seen:u32,
     regional_parts:[u32;4],
     blueprints:u8,
@@ -204,6 +206,7 @@ impl Gear {
     fn dev_everything()->Self{
         let mut g=Self::dev_progression();
         g.blank=4;g.line=4;g.landed=true;
+        g.progression=crate::progression::Record::dev_everything();
         g.species_seen=(1u32<<crate::species::COUNT)-1;
         g.blueprints=15;
         g.master_quests.dev_complete();
@@ -388,6 +391,10 @@ impl Fishery {
         let g = &self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
+    fn progression(&mut self, id: u32) {
+        let p=&self.accounts[&self.tokens[&id]].progression;
+        self.out.push((id,json!({"type":"progression","record":p})));
+    }
     fn skill_snapshot(round:u64,m:&Member)->Value{
         json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"damage":m.breaks,"misses":m.misses})
     }
@@ -463,11 +470,23 @@ impl Fishery {
             #[cfg(feature="devtools")]
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
+                self.progression(id);
                 self.inventory(id)
             }
         }
         match action {
-            Action::Resume { .. } => self.inventory(id),
+            Action::Resume { .. } => { self.progression(id); self.inventory(id); }
+            Action::Breakthrough { rank } => {
+                if !place.still || self.roles.contains_key(&id) {
+                    return self.notice(id,"Rank: Stand still outside a fishing encounter.");
+                }
+                let p=&mut self.accounts.get_mut(&self.tokens[&id]).unwrap().progression;
+                if let Err(reason)=p.breakthrough(rank) {
+                    return self.notice(id,&format!("Rank: {reason}"));
+                }
+                self.progression(id);
+                self.notice(id,"Rank: Breakthrough achieved!");
+            }
             #[cfg(feature="devtools")]
             Action::DevPreset { preset } => {
                 if !self.dev_mode{return self.notice(id,"Developer mode disabled.");}
@@ -489,7 +508,7 @@ impl Fishery {
                 };
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);
-                self.inventory(id);self.notice(id,match preset{
+                self.progression(id);self.inventory(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
                     Preset::Fresh=>"Dev: Fresh player progression restored.",
@@ -967,6 +986,7 @@ impl Fishery {
             let region=f.region;
             for m in &f.members {
                 let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
+                let discovery=m.id==winner && g.species_seen & (1u32 << (f.species-1)) == 0;
                 let mut cash = if m.id == winner {
                     g.bag.push((f.weight, f.value, f.species));
                     g.bag_revision = g.bag_revision.saturating_add(1);
@@ -1006,7 +1026,14 @@ impl Fishery {
                         g.master_quests.credit(crate::quest::Event::Technique{island,skills:m.applied_skills});
                     }
                 }
-                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear})));
+                let before=(g.progression.xp,g.progression.catches,g.progression.shares);
+                let xp=g.progression.credit(crate::progression::Credit{
+                    species:f.species,weight:f.weight,role:m.role,score:m.score,total,
+                    won:m.id==winner,owner_won:winner==owner,discovery,
+                });
+                let changed=before!=(g.progression.xp,g.progression.catches,g.progression.shares);
+                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp})));
+                if changed { self.progression(m.id); }
                 self.inventory(m.id);
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
@@ -1611,6 +1638,50 @@ mod tests {
         }
     }
     #[test]
+    fn completed_catches_credit_progression_and_reconnect_without_replay() {
+        let mut game=Fishery::default();let mut rng=SplitMix64(120);let at=dock();
+        game.act(1,at,None,Action::Cast,0,false,&mut rng);
+        game.act(1,at,Some(at),Action::Invite{target:2},1,false,&mut rng);
+        game.act(2,at,None,Action::Join{target:1},2,false,&mut rng);
+        game.act(3,at,None,Action::Join{target:1},3,false,&mut rng);
+        let (round,start)={
+            let f=game.fights.get_mut(&1).unwrap();
+            f.species=1;f.weight=200;f.remaining=1;
+            f.members[0].answer=Some((10,150));
+            f.members[1].answer=Some((11,100));
+            f.members[2].answer=Some((u16::MAX,0));
+            (f.round,f.start)
+        };
+        game.resolve(1,20,&mut rng);
+        let key=game.tokens[&1].clone();
+        let helper=game.tokens[&2].clone();
+        let rival=game.tokens[&3].clone();
+        assert_eq!(game.accounts[&key].progression.xp,13);
+        assert_eq!(game.accounts[&key].progression.best,200);
+        assert_eq!(game.accounts[&key].progression.catches,1);
+        assert!(game.accounts[&helper].progression.xp>0);
+        assert_eq!(game.accounts[&helper].progression.crew_best,200);
+        assert_eq!(game.accounts[&rival].progression.xp,0);
+        game.act(1,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
+        assert_eq!(game.accounts[&key].progression.xp,13);
+        game.act(1,at,None,Action::Cast,30,false,&mut rng);
+        game.leave(1);
+        assert_eq!(game.accounts[&key].progression.xp,13);
+        game.disconnect(1);
+        game.act(4,at,None,Action::Resume{token:Some(key.clone())},31,false,&mut rng);
+        assert_eq!(game.accounts[&key].progression.xp,13);
+        assert!(game.out.iter().any(|(id,m)|*id==4&&m["type"]=="progression"&&m["record"]["xp"]==13));
+        game.act(4,at,None,Action::Breakthrough{rank:1},32,false,&mut rng);
+        assert_eq!(game.accounts[&key].progression.rank,0);
+        game.accounts.get_mut(&key).unwrap().progression.xp=80;
+        game.act(4,Place{still:false,..at},None,Action::Breakthrough{rank:1},33,false,&mut rng);
+        assert_eq!(game.accounts[&key].progression.rank,0);
+        game.act(4,at,None,Action::Breakthrough{rank:1},34,false,&mut rng);
+        game.act(4,at,None,Action::Breakthrough{rank:1},35,false,&mut rng);
+        assert_eq!(game.accounts[&key].progression.rank,1);
+        assert_eq!(game.accounts[&key].progression.xp,80);
+    }
+    #[test]
     fn commission_charges_the_shared_upgrade_price_exactly_once() {
         let mut game=Fishery::default();let mut rng=SplitMix64(103);let shop=dock();
         game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
@@ -1799,10 +1870,12 @@ mod tests {
         assert_eq!(g.skill_loadout.slots(),[9,10,11,12]);
         assert_eq!(g.master_quests.permits(),15);assert!(g.master_quests.completed(42));
         assert_eq!(g.bosses.cleared(),15);assert!(game.boat(1)&&game.deep(1));
+        assert_eq!(g.progression.rank,8);assert_eq!(g.progression.xp,16000);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Bosses},1,false,&mut rng);
         assert_eq!(game.accounts[&key].bosses.cleared(),0);assert_eq!(game.accounts[&key].master_quests.permits(),15);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Progression},2,false,&mut rng);
         assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&key].master_quests.permits(),0);
+        assert_eq!(game.accounts[&key].progression.xp,0);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Fresh},3,false,&mut rng);
         assert!(!game.boat(1));assert_eq!(game.accounts[&key].cash,0);
         game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},4,false,&mut rng);
