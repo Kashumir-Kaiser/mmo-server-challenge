@@ -8,8 +8,8 @@ export function createSceneryIndex(items){
  const bins=new Map(),all=[];
  for(const item of items){
   const {x,y,kind}=item,plant=item.vegetationId!==undefined;
-  const bounds=plant?{left:x-3,top:y,right:x+item.w+3,bottom:y+item.h}:sceneryBounds(kind,x,y);
-  const foot=y+(plant?item.foot:feet[kind]??16);
+  const bounds=plant?{left:x-3,top:y,right:x+item.w+3,bottom:y+item.h}:item.w&&item.h?{left:x,top:y,right:x+item.w,bottom:y+item.h}:sceneryBounds(kind,x,y);
+  const foot=y+(item.foot??feet[kind]??16);
   // Contact shadows can extend below narrow props, and glow extends well
   // beyond a lamp's body. Include these in the index, not the occluder.
   const reach=kind==='lamp'?{left:x-20,top:y-8,right:x+28,bottom:y+30}:

@@ -66,10 +66,11 @@ export function createVegetationPlan(mask){
   }else if(kind==='schooltree'){
    w=30+2*(seed%8);h=44+2*((seed>>>12)%9);foot=Math.round(h*42/48);
   }else{
-   w=forest?54+2*(seed%12):24+2*(seed%8);h=forest?62+2*((seed>>>12)%12):30+2*((seed>>>12)%8);foot=Math.round(h*22/23);
+   if(forest){w=[68,44,58][variant]+2*(seed%6);h=[58,80,66][variant]+2*((seed>>>12)%7);foot=Math.round(h*50/52);}
+   else {w=24+2*(seed%8);h=30+2*((seed>>>12)%8);foot=Math.round(h*22/23);}
   }
   const X=x*TILE+rx-Math.floor(w/2),Y=y*TILE+ry-foot,id=all.length;
-  const item={kind,theme,variant,seed,w,h,foot,vegetationId:id,cellX:x,cellY:y,rootX:rx,rootY:ry,x:X,y:Y};
+  const item={kind,theme,variant,seed,w,h,foot,forest,vegetationId:id,cellX:x,cellY:y,rootX:rx,rootY:ry,x:X,y:Y};
   all.push(item);const list=roots.get(cell)||[];list.push(item);roots.set(cell,list);
   // Every visible chunk touched by the canopy gets the same stable ID.
   // The frame loop deduplicates IDs and never requests offscreen canvases.

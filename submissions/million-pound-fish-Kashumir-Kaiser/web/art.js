@@ -8,6 +8,9 @@ import {bossBySpecies,bossNear} from './boss-catalog.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { createVillageFillArt, cottageLook } from './village-fill.js';
+import {LANDMARK_WIDTH,LANDMARK_HEIGHT,LANDMARK_FOOT,LANDMARK_X,LANDMARK_Y,landmarkTheme,paintLandmark,paintLandmarkLights} from './landmark-art.js';
+import {FOREST_W,FOREST_H,paintForestTree} from './forest-art.js';
+import {paintFlag} from './ambient-art.js';
 import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,villageGreen,paintMarketGround} from './village-ground.js';
 import {createDomesticPlan,domesticItems,paintDomesticAnimal,paintDomesticFixture} from './domestic-art.js';
 import {createSceneryIndex,visibleScenery} from './scenery-index.js';
@@ -187,62 +190,9 @@ export function createWorldArt(ctx, mask, village) {
     r(64,1,2,19,'#694d39');r(66,1,10,4,'#df9d5c');
     r(11,12,6,7,'#8a654b');r(77,14,4,4,'#805c43');
   });
-  // Seven role-specific homes in four regional palettes, drawn at their foot depth.
-  const homeSlots=village.homes;
-  const homes=coastalThemes.map((theme,variant)=>homeSlots.map((_,job)=>sprite(32,32,(r,p)=>{
-    const dark='#513f39',timber='#8c674c',cream='#ead6ac',glass='#699c9a',light='#efd78b';
-    r(2,28,28,3,'#71844f');
-    const box=(x,y,w,h,c)=>{r(x,y,w,h,dark);r(x+1,y+1,w-2,h-2,c);r(x+1,y+1,1,h-2,cream);r(x+w-2,y+2,1,h-3,'#a18a6c');r(x+1,y+h-3,w-2,1,timber);};
-    const win=(x,y,c=glass)=>{r(x,y,5,6,dark);r(x+1,y+1,3,4,c);r(x+2,y+1,1,4,cream);r(x+1,y+3,3,1,timber);};
-    const door=(x,y,c=timber)=>{r(x,y,7,10,dark);r(x+1,y+1,5,9,c);r(x+4,y+6,1,1,light);r(x-1,y+10,9,2,'#b9a17c');};
-    const roof=(x,y,w,h,c,hi,lo)=>{
-      // Keep the functional blue shop and role identities recognizable.
-      if(job!==0&&variant!==0){const blend=job===6?.18:.32;c=coastalMix(c,theme.roof,blend);hi=coastalMix(hi,theme.roof,blend);lo=coastalMix(lo,theme.roof,blend*.65);}
-      const q=Math.floor(w/3);
-      p([[x,y+h],[x+q,y],[x+w-q,y],[x+w,y+h],[x+w,y+h+2],[x,y+h+2]],lo);
-      p([[x+2,y+h-1],[x+q,y+1],[x+w-q,y+1],[x+w-2,y+h-1]],c);
-      for(let yy=y+2;yy<y+h;yy+=3){const inset=Math.max(2,Math.floor(q-(yy-y)*q/h));r(x+inset,yy,w-inset*2,1,hi);}
-      r(x+1,y+h,w-1,1,hi);
-    };
-    const barrel=(x,y)=>{r(x,y,5,7,dark);r(x+1,y+1,3,5,'#b89261');r(x,y+2,5,1,timber);r(x,y+5,5,1,timber);r(x+1,y,3,1,cream);};
-    const flower=(x,y,c)=>{r(x+1,y+2,1,3,'#3d7657');r(x,y+1,3,2,c);r(x+1,y,1,4,c);r(x+1,y+1,1,1,light);};
-    if(job===0){ // Maris: bustling fish market
-      box(4,12,24,14,'#e0c69f');roof(2,3,28,11,'#4f8c92','#8dbbb2','#365962');
-      r(11,7,10,6,dark);r(12,8,8,4,cream);p([[13,9],[15,10],[17,8],[19,10],[17,11],[15,10],[13,11]],'#437e85');
-      for(let i=0;i<7;i++){r(2+i*4,16,4,5,i%2?'#e7dfbb':'#579b9c');r(2+i*4,20,4,1,i%2?'#c9b58e':'#3c6e78');}
-      r(5,22,22,5,'#9a704f');r(6,22,20,2,'#a4c5bb');r(8,23,5,1,'#426e7e');r(16,23,5,1,'#51838a');barrel(2,25);r(24,27,7,4,dark);r(25,27,5,2,'#c7a26c');
-    }else if(job===1){ // Bram: brick chimney, warm forge, rod rack and anvil
-      box(5,12,22,15,'#a9a29a');r(4,13,3,14,'#6a6d6a');r(24,14,3,12,'#77736b');
-      r(22,1,5,12,'#69554d');for(let y=2;y<11;y+=3)r(22,y,5,1,'#b2947f');r(21,1,7,2,'#544b46');
-      roof(2,5,28,9,'#70524d','#a27b66','#493b39');door(13,17,'#665648');win(7,18,'#eea05e');
-      r(1,24,8,3,'#46565a');r(2,27,5,3,'#6a7471');r(3,25,4,1,'#aab7aa');
-      r(28,15,1,15,'#c49c65');r(30,12,1,18,'#d6b379');r(27,22,5,2,timber);
-    }else if(job===2){ // Nessa: welcoming inn, dormer and lanterns
-      box(3,10,26,19,'#e1bb8b');r(3,19,26,2,'#8d5d4c');roof(0,2,32,10,'#a76258','#dba07b','#6b4846');
-      box(12,3,8,8,'#c6ae8a');roof(10,0,12,4,'#9e5e55','#d08c70','#64433e');win(14,5,light);
-      win(6,14,light);win(21,14,light);door(12,19,'#7a6955');
-      r(7,22,2,4,'#6b5146');r(7,22,2,2,light);r(23,22,2,4,'#6b5146');r(23,22,2,2,light);r(5,20,7,2,timber);r(20,20,7,2,timber);flower(7,17,'#d69a92');flower(22,17,'#e8b476');
-    }else if(job===3){ // Orin: harbor office, lookout tower, signal flag and life ring
-      box(6,12,23,16,'#b6c6b6');r(6,23,23,3,'#598b90');roof(4,5,27,9,'#496976','#88a3ad','#354f5b');
-      box(14,0,9,9,'#e3d7b7');r(13,0,11,2,'#3d5660');r(16,3,5,3,'#568592');r(1,1,1,27,'#7c674a');
-      door(14,18,'#577b85');win(8,17);win(23,17);r(24,24,5,5,'#e8b89a');r(25,25,3,3,'#497b80');r(24,25,1,2,cream);r(28,25,1,2,cream);
-    }else if(job===4){ // Old Tern: mossy stone cottage and herb garden
-      box(6,13,21,14,'#c9c3a3');r(6,23,21,4,'#829087');for(let i=0;i<6;i++)r(7+i*3,24+i%2,2,1,'#a8b0a0');
-      roof(3,4,27,11,'#71835a','#9eb16e','#455f4b');r(6,9,4,2,'#91a86f');r(21,12,5,2,'#9eb779');
-      door(13,17,'#76684d');win(7,17,light);win(21,17,light);r(2,25,8,3,'#806b4e');r(3,24,1,2,'#806b4e');r(9,24,1,2,'#806b4e');flower(26,25,'#d7bd7b');flower(29,24,'#e2d8a5');
-    }else if(job===5){ // Kai: patched, sloping net shed, ropes and floats
-      box(3,14,26,13,'#ab9875');for(let x=5;x<28;x+=4)r(x,16,1,10,'#786b56');
-      p([[1,10],[26,5],[31,13],[31,16],[1,16]],'#514c44');p([[3,10],[25,6],[28,13],[3,14]],'#817867');r(3,13,25,1,'#b6a38c');
-      r(11,17,10,10,'#604d3c');r(12,18,8,8,'#887250');r(16,18,1,8,dark);
-      for(let x=3;x<12;x+=3)for(let y=17;y<26;y+=3)r(x,y,2,1,'#e0c9a0');
-      r(23,18,6,1,'#d5b17a');r(23,19,1,6,'#d5b17a');r(28,19,1,6,'#d5b17a');r(24,24,4,1,'#d5b17a');barrel(3,24);
-    }else{ // Luma: lavender shell cottage, porthole and laundry
-      box(5,12,22,16,'#d7c7b6');roof(2,3,28,11,'#857493','#b8a1b4','#594e6b');
-      r(13,7,6,5,'#ddd0bb');r(14,8,4,3,'#54888e');r(15,8,1,3,cream);door(12,18,'#92788c');win(6,17);win(21,17);
-      r(2,22,1,8,timber);r(30,22,1,8,timber);r(2,23,29,1,'#d8c7a2');r(3,24,5,4,'#e2c6cf');r(25,24,5,4,'#a4c5b7');
-      for(let i=0;i<3;i++){flower(5+i*3,27,['#dbaaa6','#e4c381','#c7b6d2'][i]);r(22+i*3,29,2,1,'#ecd9bd');}
-    }
-  })));
+  const homes=Array.from({length:7},(_,job)=>sprite(LANDMARK_WIDTH,LANDMARK_HEIGHT,(r,p)=>paintLandmark(r,p,job,0)));
+  const elders=[homes[4],...[1,2].map(t=>sprite(LANDMARK_WIDTH,LANDMARK_HEIGHT,(r,p)=>paintLandmark(r,p,4,t)))];
+  const forestArt=Array.from({length:3},(_,v)=>Array.from({length:3},(_,f)=>sprite(FOREST_W,FOREST_H,(r,p)=>paintForestTree(r,p,v,f))));
   const tree=coastalThemes.map(theme=>Array.from({length:3},(_,v)=>Array.from({length:3},(_,f)=>sprite(19,23,(rawR,rawP)=>{
     const c=theme.leaves,bend=[-1,0,1][f],r=(x,y,w,h,col)=>rawR(x+(y<15?bend:0),y,w,h,col);
     const p=(points,col)=>rawP(points.map(([x,y])=>[x+(y<15?bend:0),y]),col);
@@ -568,7 +518,7 @@ export function createWorldArt(ctx, mask, village) {
     if(kind==='home'||kind==='cottage'){
       paintGroundPatch(rect,16,24,15,7,['#a09472','#b3a17a','#d5c098'],seed);
       paintVillageDoorstep(rect);
-      if(kind==='home')decor('home',0,0,{job:v});
+      if(kind==='home')decor('home',LANDMARK_X,LANDMARK_Y,{job:v,theme:landmarkTheme(y),w:LANDMARK_WIDTH,h:LANDMARK_HEIGHT,foot:LANDMARK_FOOT});
       else {
         const look=cottageLook(x,y,seed,v);decor('cottage',2,0,{variant:look.variant,theme:look.theme});
         // Bake small, purposeful yards. No props across the door or road;
@@ -824,14 +774,14 @@ export function createWorldArt(ctx, mask, village) {
           if(!v.body)continue;
           if(plant)coastArt.shadow(ctx,px+Math.floor(item.w/2),foot,Math.round(item.w*.65),light);
           else if(item.kind==='schoolhome'||item.kind==='schoolfeature')coastArt.shadow(ctx,px+16,foot,24,light);
-          else if(item.kind==='home'||item.kind==='cottage'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='cottage'?14:item.kind==='home'?16:9),foot,item.kind==='home'?25:item.kind==='cottage'?22:13,light);
+          else if(item.kind==='home'||item.kind==='cottage'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='cottage'?14:item.kind==='home'?20:9),foot,item.kind==='home'?29:item.kind==='cottage'?22:13,light);
           sceneItems.push({y:foot,kind:item.kind,key:item.key,bounds:v.bounds,draw:()=>{
-            if(item.kind==='home'){if(item.master)masterArt.drawHall(ctx,item.master,px,py);else {blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}}
+            if(item.kind==='home'){if(item.master)masterArt.drawHall(ctx,item.master,px,py);else {blit(ctx,item.job===4?elders[item.theme]:homes[item.job],px,py);paintLandmarkLights(ctx,px,py,item.job,light.night);if(item.job===3)paintFlag(ctx,px+3,py+4,now,item.seed,light.weather.wind,'#cba36b','#496e74');}}
             else if(item.kind==='schoolhome')schoolArt.house(ctx,item.theme,item.job,px,py,item.master);
             else if(item.kind==='schooltree')schoolArt.tree(ctx,item.theme,px,py,item.variant,item.w,item.h,windAt(now,px-ox,py-oy,light.weather.wind));
             else if(item.kind==='schoolfeature')schoolArt.feature(ctx,item.theme,item.feature,px,py,now,item.seed,windAt(now,px-ox,py-oy,light.weather.wind));
             else if(item.kind==='ferry')ctx.drawImage(atlas,ferry.x+item.part*32,ferry.y,32,32,px,py,32,32);
-            else if(item.kind==='tree')blitPlant(ctx,tree[item.theme][item.variant][windFrame(now,px-ox,py-oy,item.seed,light.weather.wind)],px,py,item.w,item.h);
+            else if(item.kind==='tree'){const f=windFrame(now,px-ox,py-oy,item.seed,light.weather.wind);blitPlant(ctx,item.forest?forestArt[item.variant][f]:tree[item.theme][item.variant][f],px,py,item.w,item.h);}
             else if(item.kind==='palm')blitPlant(ctx,palms[windFrame(now,px-ox,py-oy,item.seed,light.weather.wind)],px,py,item.w,item.h);
             else if(item.kind==='prop')blit(ctx,props[item.variant],px,py);
             else if(item.kind==='flower')coastArt.flowers(ctx,px,py,item.theme);

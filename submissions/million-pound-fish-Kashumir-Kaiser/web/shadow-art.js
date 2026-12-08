@@ -64,8 +64,9 @@ export function createShadowPlan({vegetation,town,islands,bounds,centralBounds,r
  }
  for(const [x,y,k,v] of town.props){
   const X=x*TILE,Y=y*TILE;
-  if(k==='home')add('house',X+16,Y+22,[26,29,30,30,25,22,26][v]||26,13,8);
+  if(k==='home')add('house',X+16,Y+22,[38,46,46,46,39,34,39][v]||40,15,8);
   else if(k==='cottage'){const look=cottageLook(x,y,hash(x,y),v);add('house',X+16,Y+23,[26,29,19,25][look.variant],11,7);}
+  else if(k==='stall')add('house',X+16,Y+24,25,13,6);
   else if(k==='lamp')add('pole',X+16,Y+24,16,2,2);
   else if(k==='well')add('house',X+16,Y+21,15,9,6);
  }

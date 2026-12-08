@@ -11,6 +11,8 @@ import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
 import {cottageLook,paintCottage} from '../web/village-fill.js';
+import {LANDMARK_WIDTH,LANDMARK_HEIGHT,LANDMARK_FOOT,LANDMARK_X,LANDMARK_Y,paintLandmark,paintLandmarkLights} from '../web/landmark-art.js';
+import {FOREST_W,FOREST_H,paintForestTree} from '../web/forest-art.js';
 import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen,villagePlace,paintMarketGround} from '../web/village-ground.js';
 import {coastalThemes} from '../web/coastal-art.js';
 import {createDomesticPlan,domesticPose,domesticItems,paintDomesticAnimal,paintDomesticFixture} from '../web/domestic-art.js';
@@ -132,6 +134,35 @@ console.log('Connected pond banks, bounded ground decals and school road entranc
 
 // Residential profiles are structurally different, use the same plot and
 // doorway, and are only decorated with their intended neighborhood props.
+// Verify native-resolution silhouettes and root alignment.
+{
+ function rasterSprite(w,h,draw){
+  const pixels=new Uint8Array(w*h);
+  const rect=(x,y,W,H,c)=>{
+   assert([x,y,W,H].every(Number.isInteger)&&W>0&&H>0&&x>=0&&y>=0&&x+W<=w&&y+H<=h,'Sprite escaped atlas rectangle');
+   for(let v=y;v<y+H;v++)for(let u=x;u<x+W;u++)pixels[v*w+u]=1;
+  };
+  const poly=(points,c)=>{
+   for(let y=Math.min(...points.map(p=>p[1]));y<Math.max(...points.map(p=>p[1]));y++){
+    const xs=[];for(let i=0,j=points.length-1;i<points.length;j=i++){const a=points[j],b=points[i];if((a[1]>y+.5)!==(b[1]>y+.5))xs.push(a[0]+(y+.5-a[1])*(b[0]-a[0])/(b[1]-a[1]));}
+    xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)rect(a,y,b-a,1,c);}
+   }
+  };draw(rect,poly);return pixels;
+ }
+ const landmarkShapes=new Set(),forestShapes=new Set();
+ for(let j=0;j<7;j++)for(let t=0;t<3;t++){
+  const a=rasterSprite(LANDMARK_WIDTH,LANDMARK_HEIGHT,(r,p)=>paintLandmark(r,p,j,t));
+  assert(a[46*LANDMARK_WIDTH+20]);landmarkShapes.add(a.join(''));
+ }
+ assert(landmarkShapes.size>=6);
+ for(let v=0;v<3;v++)for(let f=0;f<3;f++){
+  const a=rasterSprite(FOREST_W,FOREST_H,(r,p)=>paintForestTree(r,p,v,f));
+  assert(a[50*FOREST_W+20]);forestShapes.add(a.join(''));
+ }
+ assert(forestShapes.size>=8);
+ const roofIndex=createSceneryIndex([{kind:'home',x:240+LANDMARK_X,y:256+LANDMARK_Y,w:LANDMARK_WIDTH,h:LANDMARK_HEIGHT,foot:LANDMARK_FOOT}]);
+ assert(visibleScenery(roofIndex,0,0,new Set(),0,-230,280,26).some(s=>s.body&&s.foot===55),'Tall roof must remain visible above its root chunk');
+}
 const cottageShapes=new Set();
 for(let variant=0;variant<4;variant++){
  const cells=new Uint8Array(28*30);
@@ -150,6 +181,8 @@ const veg=createVegetationPlan(mask),vegAgain=createVegetationPlan(mask);
 assert.deepEqual(veg.all,vegAgain.all,'Stable vegetation plan');
 assert(veg.all.length>100);
 assert(veg.all.some(p=>p.kind==='palm'&&p.variant===1),'Palm clumps present');
+assert.equal(veg.all.filter(p=>p.forest).length,STARTER_TOWN.forest.length);
+assert(new Set(veg.all.filter(p=>p.forest).map(p=>p.variant)).size===3);
 const sizes=new Set(veg.all.map(p=>p.w+':'+p.h));assert(sizes.size>12);
 const crossed=new Map();
 for(const [k,items] of veg.bins)for(const p of items){

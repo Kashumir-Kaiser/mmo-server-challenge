@@ -23,13 +23,13 @@ export function createAmbientPlan(town,islands,mask,cottageLook,isNamedHome){
    }
  };
  for(const [x,y,k,v] of town.props){
-  if(k==='home'&&v===1)add('smoke',x,y,24,0);
+  if(k==='home'&&v===1)add('smoke',x,y,26,-15);
   if(k==='cottage'&&cottageLook(x,y,hash(x,y),v).variant===0)add('smoke',x,y,24,3);
   if(k==='bed')add('insect',x,y,16,8);
  }
  function buoy(x,y,theme){if(x>=0&&y>=0&&x<400&&y<400&&mask(x,y)===2)add('buoy',x,y,16,16,theme);}
  // Paired channel marks flank the outer quays, not the ferry approach/slips.
- for(const y of [town.fishingRow,town.ferryRow]){buoy(391,y-2,0);buoy(391,y+2,1);buoy(396,y-2,0);buoy(396,y+2,1);}
+ for(const d of town.docks){for(const x of [d.end-1,d.end+4]){buoy(x,d.row-2,0);buoy(x,d.row+2,1);}}
  for(const i of islands){
   for(const [dx,dy,job] of i.plots){
    const x=i.cx+dx,y=i.cy+dy;

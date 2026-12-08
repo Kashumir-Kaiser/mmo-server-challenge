@@ -81,7 +81,7 @@ export function createReflectionPlan({sea,town,islands,buoys,isWater,rockBands})
   if(isWater(x,y+1))add('rock',x*TILE+16,(y+1)*TILE,{cx:x,cy:y});
  }
  function dock(x,y){if(isWater(x,y+1))add('dock',x*TILE+16,(y+1)*TILE);}
- for(const y of [town.fishingRow,town.ferryRow])for(let x=387;x<=392;x++)dock(x,y);
+ for(const d of town.docks)for(let x=d.start;x<=d.end;x++)dock(x,d.row);
  for(const i of islands)for(let dx=i.edge+1;dx<=i.edge+5;dx++)dock(i.cx+dx,i.cy);
  for(const a of buoys)if(a.kind==='buoy')add('buoy',a.x,a.y+4,{theme:a.theme,sourceSeed:a.seed});
  return {all,bins,rockBands};
