@@ -14,7 +14,11 @@
     ],
     "coins": 25,
     "materials": 2,
-    "prerequisites": []
+    "prerequisites": [],
+    "category": "main",
+    "chapter": 1,
+    "brief": "A rod cannot stand against a great fish if the angler cannot stand against the rod. Bring me proof of your stance.",
+    "complete": "Your feet are steady. Now let the rod follow your body."
   },
   {
     "id": 2,
@@ -32,7 +36,11 @@
     ],
     "coins": 25,
     "materials": 2,
-    "prerequisites": []
+    "prerequisites": [],
+    "category": "main",
+    "chapter": 1,
+    "brief": "Water moves around the rock, never through it. Show me that patience can win a catch.",
+    "complete": "Good. You have begun to hear the current."
   },
   {
     "id": 3,
@@ -47,7 +55,11 @@
     ],
     "coins": 25,
     "materials": 2,
-    "prerequisites": []
+    "prerequisites": [],
+    "category": "main",
+    "chapter": 1,
+    "brief": "Every boat needs someone who can keep a line steady. Learn the rhythm alone or beside a friend.",
+    "complete": "You understand what it means to keep a crew afloat."
   },
   {
     "id": 4,
@@ -64,7 +76,11 @@
     ],
     "coins": 25,
     "materials": 2,
-    "prerequisites": []
+    "prerequisites": [],
+    "category": "main",
+    "chapter": 1,
+    "brief": "Your reputation is worth exactly as much as your next cast. Show me something worth remembering.",
+    "complete": "Not bad. Now prove that it was no accident."
   },
   {
     "id": 5,
@@ -90,7 +106,11 @@
     "materials": 3,
     "prerequisites": [
       1
-    ]
+    ],
+    "category": "main",
+    "chapter": 2,
+    "brief": "The grip is the foundation of the eighteen forms. Strengthen your blank and make your catch repeatable.",
+    "complete": "Your rod can bear your strength. The next form is yours."
   },
   {
     "id": 6,
@@ -117,7 +137,11 @@
     "materials": 3,
     "prerequisites": [
       2
-    ]
+    ],
+    "category": "main",
+    "chapter": 2,
+    "brief": "A weak line makes even the gentlest current dangerous. Reinforce it and let the fish tire itself.",
+    "complete": "You have learned to guide force rather than oppose it."
   },
   {
     "id": 7,
@@ -139,7 +163,11 @@
     "materials": 3,
     "prerequisites": [
       3
-    ]
+    ],
+    "category": "main",
+    "chapter": 2,
+    "brief": "A harbor cannot survive on applause. Bring fish to the workshop and learn to work as a crew.",
+    "complete": "Our harbor prospers because anglers like you share the work."
   },
   {
     "id": 8,
@@ -165,7 +193,11 @@
     "materials": 3,
     "prerequisites": [
       4
-    ]
+    ],
+    "category": "main",
+    "chapter": 2,
+    "brief": "The next fish will pull harder than the last. Improve your rod and show me a measured victory.",
+    "complete": "Your results are beginning to speak for you."
   },
   {
     "id": 9,
@@ -195,7 +227,11 @@
       5
     ],
     "min_blank": 1,
-    "unlock": 1
+    "unlock": 1,
+    "category": "main",
+    "chapter": 3,
+    "brief": "The Emberfin tests the opening forms. Land it cleanly and prove your strength against heavier fish.",
+    "complete": "You are ready to open the Heavenly Gate."
   },
   {
     "id": 10,
@@ -225,7 +261,11 @@
       6
     ],
     "min_line": 1,
-    "unlock": 2
+    "unlock": 2,
+    "category": "main",
+    "chapter": 3,
+    "brief": "The Silver Taiji Koi mirrors every mistake. Bring me a clean catch, then I will teach you the twofold ward.",
+    "complete": "Balance has become your instinct. Carry that lesson into deeper waters."
   },
   {
     "id": 11,
@@ -249,7 +289,11 @@
     "prerequisites": [
       7
     ],
-    "unlock": 3
+    "unlock": 3,
+    "category": "main",
+    "chapter": 3,
+    "brief": "Jade Shoalfish feed the whole harbor. Help others, bring supplies and learn to bind your rhythm to theirs.",
+    "complete": "The crew trusts you. I will teach you our strongest formation."
   },
   {
     "id": 12,
@@ -279,7 +323,11 @@
       8
     ],
     "min_blank": 1,
-    "unlock": 4
+    "unlock": 4,
+    "category": "main",
+    "chapter": 3,
+    "brief": "A Thunderjaw Pike punishes hesitation. Win with precision instead of relying on raw luck.",
+    "complete": "You have earned the right to learn my final technique."
   },
   {
     "id": 13,
@@ -299,7 +347,11 @@
     "prerequisites": [
       9
     ],
-    "repeat_ticks": 1200
+    "repeat_ticks": 1200,
+    "category": "commission",
+    "chapter": 0,
+    "brief": "The workshop needs strong fish for the next shipment. Bring me another pair.",
+    "complete": "That will keep the workshop busy."
   },
   {
     "id": 14,
@@ -320,7 +372,11 @@
     "prerequisites": [
       10
     ],
-    "repeat_ticks": 1200
+    "repeat_ticks": 1200,
+    "category": "commission",
+    "chapter": 0,
+    "brief": "The younger pupils need examples of clean fishing. Show them two more.",
+    "complete": "Your demonstration will help the next class."
   },
   {
     "id": 15,
@@ -338,7 +394,11 @@
     "prerequisites": [
       11
     ],
-    "repeat_ticks": 1200
+    "repeat_ticks": 1200,
+    "category": "commission",
+    "chapter": 0,
+    "brief": "The stores are running low. Harvest more fish for the harbor.",
+    "complete": "The crew will eat well tonight."
   },
   {
     "id": 16,
@@ -358,6 +418,552 @@
     "prerequisites": [
       12
     ],
-    "repeat_ticks": 1200
+    "repeat_ticks": 1200,
+    "category": "commission",
+    "chapter": 0,
+    "brief": "The challenge board needs fresh results. Bring me two catches worth recording.",
+    "complete": "I have added your results to the board."
+  },
+  {
+    "id": 17,
+    "master": 1,
+    "title": "Open the Heavenly Gate",
+    "category": "main",
+    "chapter": 4,
+    "prerequisites": [
+      9
+    ],
+    "objectives": [
+      {
+        "kind": "technique",
+        "goal": 2,
+        "skill": 9,
+        "label": "Successfully apply One Cast Opens Heaven's Gate in 2 completed local catches (as winner or qualifying invited helper)."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 6,
+        "label": "Land 1 Emberfin Carp in local waters."
+      }
+    ],
+    "coins": 85,
+    "materials": 5,
+    "parts": 2,
+    "brief": "The gate is not opened by shouting its name. Put the final form into a real catch, then return with an Emberfin.",
+    "complete": "Now the sea knows your stance. The Horned Dragon has begun to stir."
+  },
+  {
+    "id": 18,
+    "master": 2,
+    "title": "Two Currents, One Mind",
+    "category": "main",
+    "chapter": 4,
+    "prerequisites": [
+      10
+    ],
+    "objectives": [
+      {
+        "kind": "technique",
+        "goal": 2,
+        "skill": 10,
+        "label": "Successfully apply Twofold Taiji Ward in 2 completed local catches (as winner or qualifying invited helper)."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 9,
+        "label": "Land 1 Silver Taiji Koi in local waters."
+      }
+    ],
+    "coins": 85,
+    "materials": 5,
+    "parts": 2,
+    "brief": "The ward is not a shortcut. Keep your breath steady while holding the two currents through real catches.",
+    "complete": "The two currents move as one. You can now prepare for the Twin-Soul Koi."
+  },
+  {
+    "id": 19,
+    "master": 3,
+    "title": "One Rhythm, Many Lines",
+    "category": "main",
+    "chapter": 4,
+    "prerequisites": [
+      11
+    ],
+    "objectives": [
+      {
+        "kind": "technique",
+        "goal": 2,
+        "skill": 11,
+        "label": "Successfully apply Jade Fleet Harmony in 2 completed local catches (as winner or qualifying invited helper)."
+      },
+      {
+        "kind": "harvest",
+        "goal": 2,
+        "species": 12,
+        "label": "Harvest 2 Lantern Ray at this island's market."
+      }
+    ],
+    "coins": 85,
+    "materials": 5,
+    "parts": 2,
+    "brief": "Our fleet succeeds when every angler pulls together. Test the formation on real catches, then stock the harbor with Lantern Rays.",
+    "complete": "The harbor knows your rhythm. Even a lone angler can carry the spirit of a crew."
+  },
+  {
+    "id": 20,
+    "master": 4,
+    "title": "Thunder Without Hesitation",
+    "category": "main",
+    "chapter": 4,
+    "prerequisites": [
+      12
+    ],
+    "objectives": [
+      {
+        "kind": "technique",
+        "goal": 2,
+        "skill": 12,
+        "label": "Successfully apply Heaven-Splitting Thunder in 2 completed local catches (as winner or qualifying invited helper)."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 15,
+        "label": "Land 1 Thunderjaw Pike in local waters."
+      }
+    ],
+    "coins": 85,
+    "materials": 5,
+    "parts": 2,
+    "brief": "The final technique rewards precision and punishes a mistake. Show me two successful uses, and bring in a Thunderjaw Pike.",
+    "complete": "That was no lucky strike. Your final challenge is within reach."
+  },
+  {
+    "id": 21,
+    "master": 1,
+    "title": "The Horned Dragon's Invitation",
+    "category": "main",
+    "chapter": 5,
+    "prerequisites": [
+      17
+    ],
+    "objectives": [
+      {
+        "kind": "equipment",
+        "goal": 1,
+        "min_blank": 2,
+        "min_line": 1,
+        "label": "Own rod blank level 3 and fishing line level 2 or higher."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 7,
+        "label": "Land 1 Crimson Hornfish in local waters."
+      }
+    ],
+    "coins": 110,
+    "materials": 6,
+    "parts": 3,
+    "brief": "Beyond the shoal lives a carp that breaks ordinary rods. Prepare a stronger rod and bring me a Crimson Hornfish as proof.",
+    "complete": "Take the Dragonhook challenge permit. When the great carp surfaces, your name may stand beside mine.",
+    "permit": true
+  },
+  {
+    "id": 22,
+    "master": 2,
+    "title": "The Twin-Soul Invitation",
+    "category": "main",
+    "chapter": 5,
+    "prerequisites": [
+      18
+    ],
+    "objectives": [
+      {
+        "kind": "equipment",
+        "goal": 1,
+        "min_blank": 1,
+        "min_line": 2,
+        "label": "Own rod blank level 2 and fishing line level 3 or higher."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 10,
+        "max_misses": 0,
+        "label": "Land 1 Moon Mirrorfish without a failed check in local waters."
+      }
+    ],
+    "coins": 110,
+    "materials": 6,
+    "parts": 3,
+    "brief": "The Twin-Soul Koi is said to split its wake in two. Strengthen your line and demonstrate your control with a clean Moon Mirrorfish.",
+    "complete": "Take the Yin-Yang challenge permit. Let the great koi discover that patience can outlast its strength.",
+    "permit": true
+  },
+  {
+    "id": 23,
+    "master": 3,
+    "title": "The Guardian's Invitation",
+    "category": "main",
+    "chapter": 5,
+    "prerequisites": [
+      19
+    ],
+    "objectives": [
+      {
+        "kind": "equipment",
+        "goal": 1,
+        "min_blank": 2,
+        "min_line": 1,
+        "label": "Own rod blank level 3 and fishing line level 2 or higher."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 13,
+        "label": "Land 1 Emerald Shellback in local waters."
+      }
+    ],
+    "coins": 110,
+    "materials": 6,
+    "parts": 3,
+    "brief": "The Jadeback Guardian is stirring beneath the harbor. Prepare sound gear and bring proof that you can handle an Emerald Shellback.",
+    "complete": "Take the Jade Current challenge permit. The Guardian will find that we do not stand alone.",
+    "permit": true
+  },
+  {
+    "id": 24,
+    "master": 4,
+    "title": "The Thunderjaw Invitation",
+    "category": "main",
+    "chapter": 5,
+    "prerequisites": [
+      20
+    ],
+    "objectives": [
+      {
+        "kind": "equipment",
+        "goal": 1,
+        "min_blank": 2,
+        "min_line": 1,
+        "label": "Own rod blank level 3 and fishing line level 2 or higher."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 16,
+        "min_score": 150,
+        "label": "Land 1 Stormcrest Shark with at least 150 contribution points in local waters."
+      }
+    ],
+    "coins": 110,
+    "materials": 6,
+    "parts": 3,
+    "brief": "A predator stronger than the Stormcrest Shark waits offshore. Bring me a worthy shark and gear capable of enduring the contest.",
+    "complete": "Take the Stormfang challenge permit. Let the Thunderjaw Shark judge the challenger.",
+    "permit": true
+  },
+  {
+    "id": 25,
+    "master": 1,
+    "title": "Dragonhook Field Notes",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      1
+    ],
+    "objectives": [
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "species": 5,
+        "label": "Discover Bronze Dragon Carp in the fish atlas (previous discoveries count)."
+      },
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "species": 6,
+        "label": "Discover Emberfin Carp in the fish atlas (previous discoveries count)."
+      }
+    ],
+    "coins": 30,
+    "materials": 2,
+    "parts": 2,
+    "brief": "The school archivist needs records of the local fish. Discover both species; catches already recorded in your atlas count.",
+    "complete": "These records will teach new anglers which fish inhabit our waters."
+  },
+  {
+    "id": 26,
+    "master": 2,
+    "title": "Yin-Yang Field Notes",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      2
+    ],
+    "objectives": [
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "species": 8,
+        "label": "Discover Cloudveil Koi in the fish atlas (previous discoveries count)."
+      },
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "species": 9,
+        "label": "Discover Silver Taiji Koi in the fish atlas (previous discoveries count)."
+      }
+    ],
+    "coins": 30,
+    "materials": 2,
+    "parts": 2,
+    "brief": "The school archivist needs records of the local fish. Discover both species; catches already recorded in your atlas count.",
+    "complete": "These records will teach new anglers which fish inhabit our waters."
+  },
+  {
+    "id": 27,
+    "master": 3,
+    "title": "Jade Current Field Notes",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      3
+    ],
+    "objectives": [
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "species": 11,
+        "label": "Discover Jade Shoalfish in the fish atlas (previous discoveries count)."
+      },
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "species": 12,
+        "label": "Discover Lantern Ray in the fish atlas (previous discoveries count)."
+      }
+    ],
+    "coins": 30,
+    "materials": 2,
+    "parts": 2,
+    "brief": "The school archivist needs records of the local fish. Discover both species; catches already recorded in your atlas count.",
+    "complete": "These records will teach new anglers which fish inhabit our waters."
+  },
+  {
+    "id": 28,
+    "master": 4,
+    "title": "Stormfang Field Notes",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      4
+    ],
+    "objectives": [
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "species": 14,
+        "label": "Discover Slate Mackerel in the fish atlas (previous discoveries count)."
+      },
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "species": 15,
+        "label": "Discover Thunderjaw Pike in the fish atlas (previous discoveries count)."
+      }
+    ],
+    "coins": 30,
+    "materials": 2,
+    "parts": 2,
+    "brief": "The school archivist needs records of the local fish. Discover both species; catches already recorded in your atlas count.",
+    "complete": "These records will teach new anglers which fish inhabit our waters."
+  },
+  {
+    "id": 29,
+    "master": 1,
+    "title": "The Scale Merchant",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      5
+    ],
+    "objectives": [
+      {
+        "kind": "harvest",
+        "goal": 2,
+        "species": 6,
+        "label": "Harvest 2 Emberfin Carp at this island's market."
+      }
+    ],
+    "coins": 45,
+    "materials": 3,
+    "parts": 3,
+    "brief": "The workshop needs fresh regional supplies. Harvest the requested fish here rather than selling them.",
+    "complete": "These supplies will help the island's artisans."
+  },
+  {
+    "id": 30,
+    "master": 2,
+    "title": "Pearls for the Pavilion",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      6
+    ],
+    "objectives": [
+      {
+        "kind": "harvest",
+        "goal": 2,
+        "species": 9,
+        "label": "Harvest 2 Silver Taiji Koi at this island's market."
+      }
+    ],
+    "coins": 45,
+    "materials": 3,
+    "parts": 3,
+    "brief": "The workshop needs fresh regional supplies. Harvest the requested fish here rather than selling them.",
+    "complete": "These supplies will help the island's artisans."
+  },
+  {
+    "id": 31,
+    "master": 3,
+    "title": "Lanterns for the Harbor",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      7
+    ],
+    "objectives": [
+      {
+        "kind": "harvest",
+        "goal": 2,
+        "species": 12,
+        "label": "Harvest 2 Lantern Ray at this island's market."
+      }
+    ],
+    "coins": 45,
+    "materials": 3,
+    "parts": 3,
+    "brief": "The workshop needs fresh regional supplies. Harvest the requested fish here rather than selling them.",
+    "complete": "These supplies will help the island's artisans."
+  },
+  {
+    "id": 32,
+    "master": 4,
+    "title": "Spines for the Arena",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      8
+    ],
+    "objectives": [
+      {
+        "kind": "harvest",
+        "goal": 2,
+        "species": 15,
+        "label": "Harvest 2 Thunderjaw Pike at this island's market."
+      }
+    ],
+    "coins": 45,
+    "materials": 3,
+    "parts": 3,
+    "brief": "The workshop needs fresh regional supplies. Harvest the requested fish here rather than selling them.",
+    "complete": "These supplies will help the island's artisans."
+  },
+  {
+    "id": 33,
+    "master": 1,
+    "title": "The Dragonbone Artisan",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      9
+    ],
+    "objectives": [
+      {
+        "kind": "fitting",
+        "goal": 1,
+        "fitting": 1,
+        "label": "Own the Dragonbone Reel. Discover its rare-fish blueprint and forge it at the local market."
+      }
+    ],
+    "coins": 75,
+    "materials": 4,
+    "parts": 3,
+    "brief": "A true artisan understands how local materials become a reliable tool. Forge our school's fitting; if you already own it, show it to me.",
+    "complete": "Your work is worthy of this school. Keep the fitting and take these supplies."
+  },
+  {
+    "id": 34,
+    "master": 2,
+    "title": "The Mirror-Pearl Artisan",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      10
+    ],
+    "objectives": [
+      {
+        "kind": "fitting",
+        "goal": 1,
+        "fitting": 2,
+        "label": "Own the Mirror-Pearl Guide. Discover its rare-fish blueprint and forge it at the local market."
+      }
+    ],
+    "coins": 75,
+    "materials": 4,
+    "parts": 3,
+    "brief": "A true artisan understands how local materials become a reliable tool. Forge our school's fitting; if you already own it, show it to me.",
+    "complete": "Your work is worthy of this school. Keep the fitting and take these supplies."
+  },
+  {
+    "id": 35,
+    "master": 3,
+    "title": "The Jade Harness Artisan",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      11
+    ],
+    "objectives": [
+      {
+        "kind": "fitting",
+        "goal": 1,
+        "fitting": 3,
+        "label": "Own the Jade Crew Harness. Discover its rare-fish blueprint and forge it at the local market."
+      }
+    ],
+    "coins": 75,
+    "materials": 4,
+    "parts": 3,
+    "brief": "A true artisan understands how local materials become a reliable tool. Forge our school's fitting; if you already own it, show it to me.",
+    "complete": "Your work is worthy of this school. Keep the fitting and take these supplies."
+  },
+  {
+    "id": 36,
+    "master": 4,
+    "title": "The Storm-Spine Artisan",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      12
+    ],
+    "objectives": [
+      {
+        "kind": "fitting",
+        "goal": 1,
+        "fitting": 4,
+        "label": "Own the Storm-Spine Grip. Discover its rare-fish blueprint and forge it at the local market."
+      }
+    ],
+    "coins": 75,
+    "materials": 4,
+    "parts": 3,
+    "brief": "A true artisan understands how local materials become a reliable tool. Forge our school's fitting; if you already own it, show it to me.",
+    "complete": "Your work is worthy of this school. Keep the fitting and take these supplies."
   }
 ]

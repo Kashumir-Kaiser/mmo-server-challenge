@@ -111,6 +111,8 @@ struct Member {
     breaks: u8,
     misses:u8,
     guard_used:bool,
+    // One credit per actually applied technique in each completed catch.
+    applied_skills:u16,
     skills:crate::skills::Encounter,
 }
 struct Fight {
@@ -168,7 +170,7 @@ fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 4] {
 }
 impl Gear {
     fn quest_gear(&self)->crate::quest::GearView{
-        crate::quest::GearView{license:self.first_fish==FirstFish::Complete,blank:self.blank,line:self.line}
+        crate::quest::GearView{license:self.first_fish==FirstFish::Complete,blank:self.blank,line:self.line,species_seen:self.species_seen,fittings:self.fittings.owned()}
     }
     fn next_check(&mut self, rng: &mut SplitMix64) -> u8 {
         if self.check_cursor == 0 {
@@ -321,7 +323,7 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn skill_snapshot(round:u64,m:&Member)->Value{
         json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"damage":m.breaks,"misses":m.misses})
@@ -425,7 +427,9 @@ impl Fishery {
                 }
                 let gear=g.quest_gear();
                 match g.master_quests.interact(q,cycle,turn_in,tick,gear){
-                    Ok(Some(reward))=>{g.cash+=reward.coins;g.material+=reward.materials;
+                    Ok(Some(reward))=>{g.cash=g.cash.saturating_add(reward.coins);g.material=g.material.saturating_add(reward.materials);
+                        let slot=(m.island-1) as usize;
+                        g.regional_parts[slot]=g.regional_parts[slot].saturating_add(reward.parts);
                         let unlocked=crate::skills::unlocked(g.master_quests.completed_mask());
                         g.skill_loadout.auto_equip(q.id,unlocked);
                     }
@@ -496,6 +500,7 @@ impl Fishery {
                         breaks: 0,
                         misses:0,
                         guard_used:false,
+                        applied_skills:0,
                         skills:crate::skills::Encounter::default(),
                     }],
                     invites: HashSet::new(),
@@ -555,6 +560,7 @@ impl Fishery {
                     breaks: 0,
                         misses:0,
                         guard_used:false,
+                        applied_skills:0,
                         skills:crate::skills::Encounter::default(),
                 });
                 self.roles.insert(id, (target, role));
@@ -613,6 +619,7 @@ impl Fishery {
                 if let Err(reason)=g.fittings.forge(fitting,g.blueprints,g.blank,g.line,&mut g.cash,&mut g.material,&mut g.regional_parts){
                     return self.notice(id,&format!("Workshop: {reason}"));
                 }
+                let gear=g.quest_gear();g.master_quests.credit(crate::quest::Event::Equipment(gear));
                 self.inventory(id);self.notice(id,"Workshop: Fitting forged. Equip it at any market.");
             }
             Action::EquipFitting { fitting } => {
@@ -717,6 +724,7 @@ impl Fishery {
                 m.breaks=m.breaks.saturating_add(effect.extra_damage);
             }
             if armed!=0{
+                if effect.applied{m.applied_skills|=1u16<<(armed-1);}
                 self.out.push((m.id,json!({"type":"skill_result","round":f.round,"skill":armed,"applied":effect.applied,"focus":m.skills.focus})));
             }
         }
@@ -748,6 +756,7 @@ impl Fishery {
                     g.bag.push((f.weight, f.value, f.species));
                     g.species_seen|=1u32<<(f.species-1);
                     g.blueprints|=crate::species::blueprint(f.species);
+                    let gear=g.quest_gear();g.master_quests.credit(crate::quest::Event::Equipment(gear));
                     g.landed = true;
                     if g.first_fish == FirstFish::Active {
                         g.first_fish = FirstFish::Ready;
@@ -764,6 +773,9 @@ impl Fishery {
                 };
                 if let Some(island)=region {
                     g.master_quests.credit(crate::quest::Event::Catch{island,catch:crate::quest::CatchEvent{won:m.id==winner,owner_won:winner==owner,weight:f.weight,species:f.species,breaks:m.misses,role:m.role,score:m.score,total}});
+                    if m.applied_skills!=0&&(m.id==winner||(m.role==2&&winner==owner&&m.score>0&&m.score as u64*20>=total)){
+                        g.master_quests.credit(crate::quest::Event::Technique{island,skills:m.applied_skills});
+                    }
                 }
                 self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash})));
                 self.inventory(m.id);
