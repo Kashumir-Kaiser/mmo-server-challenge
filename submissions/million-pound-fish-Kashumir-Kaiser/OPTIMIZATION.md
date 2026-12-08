@@ -204,3 +204,22 @@ changes, run the above comparisons and a real 300 s load hold; select
 defaults from measured results on target-like hardware. Lean proofs still
 need a Lean toolchain (tools/verify-core.sh). Keep gameplay moving on its
 own branch while performance validation proceeds independently.
+
+## Phase 4: gameplay integration and fishing hot paths
+
+Merged gameplay e548d3d into optimization without conflicting files.
+- 64-unit layer-specific cast bins check a 3x3 stencil using the original
+  exact hypot predicate. Active casts enter at creation, leave at every
+  terminal path, and persist between rounds. No global cast scan.
+- Reverse invitation sets make disconnect proportional to actual invites
+  rather than all fights. Join and terminal paths unlink reservations.
+- Five-member ranking uses stable insertion sort on stack storage, and
+  winner ties preserve owner priority and original join order.
+- Invalid check lengths reject before scanning timestamps. Existing
+  minigame timing, seeds, scoring and rewards remain unchanged.
+- Fishing extension frames serialize once at emission; party broadcast
+  copies framed bytes rather than cloning and reserializing JSON trees.
+  Reuse changed-ID allocation and random file, format the same 128-bit
+  OS-random account token as lowercase hexadecimal.
+- Index, scoring and invitation lifecycle regressions added. This targets
+  actual human gameplay; no bot-specific behavior.

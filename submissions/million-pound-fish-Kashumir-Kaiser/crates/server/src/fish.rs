@@ -108,26 +108,82 @@ struct Fight {
     end: u32,
     phase: u8,
 }
+// Layer-specific 64-unit bins: any neighbor within 40 units is in the
+// 3x3 stencil. Retain the original hypot predicate at the boundary.
+type CastCell = (u8, i32, i32);
+#[derive(Default)]
+struct CastIndex {
+    cells: HashMap<CastCell, Vec<(u32, Place)>>,
+}
+impl CastIndex {
+    #[inline]
+    fn key(p: Place) -> CastCell {
+        (p.layer, (p.x / 64.).floor() as i32, (p.y / 64.).floor() as i32)
+    }
+    fn occupied(&self, p: Place) -> bool {
+        let (layer, x, y) = Self::key(p);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(bin) = self.cells.get(&(layer, x + dx, y + dy)) {
+                    if bin.iter().any(|&(_, other)| p.near(other)) { return true; }
+                }
+            }
+        }
+        false
+    }
+    fn insert(&mut self, owner: u32, p: Place) {
+        self.cells.entry(Self::key(p)).or_default().push((owner, p));
+    }
+    fn remove(&mut self, owner: u32, p: Place) {
+        let key = Self::key(p);
+        if let Some(bin) = self.cells.get_mut(&key) {
+            if let Some(i) = bin.iter().position(|&(id, _)| id == owner) {
+                bin.swap_remove(i);
+            } else { debug_assert!(false, "missing indexed cast"); }
+            if bin.is_empty() { self.cells.remove(&key); }
+        } else { debug_assert!(false, "missing indexed cast bin"); }
+    }
+}
+
+// At most five members. Equal durations retain original join order.
+fn rank_members(members: &[Member]) -> [usize; 5] {
+    let mut ranks = [0, 1, 2, 3, 4];
+    for i in 1..members.len() {
+        let index = ranks[i];
+        let time = members[index].answer.map_or(u16::MAX, |a| a.0);
+        let mut j = i;
+        while j > 0 && members[ranks[j - 1]].answer.map_or(u16::MAX, |a| a.0) > time {
+            ranks[j] = ranks[j - 1];
+            j -= 1;
+        }
+        ranks[j] = index;
+    }
+    ranks
+}
+
 #[derive(Default)]
 pub struct Fishery {
     fights: HashMap<u32, Fight>,
+    casts: CastIndex,
+    invited_by: HashMap<u32, HashSet<u32>>,
     pub roles: HashMap<u32, (u32, u8)>,
     pub changed: Vec<u32>,
-    pub out: Vec<(u32, Value)>,
+    pub out: Vec<(u32, Vec<u8>)>,
     next_round: u64,
     deadlines: BTreeMap<(u32, u64), u32>,
     accounts: HashMap<String, Gear>,
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
+    random: Option<std::fs::File>,
 }
 
-fn token() -> String {
-    let mut buf = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .expect("OS random");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+fn frame(msg: Value) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    let at = tide::proto::begin(&mut out, 0xb1);
+    serde_json::to_writer(&mut out, &msg).unwrap();
+    tide::proto::end(&mut out, at);
+    out
 }
 // Per-account four-check shuffle bag. Kind 1 (Trace) is retired.
 // Across catches and boss phases,
@@ -236,6 +292,9 @@ fn rhythm_targets(seed: u16) -> [[u16; 2]; 4] {
 }
 
 fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u16)> {
+    // Invalid sizes formerly failed later. Reject before scanning timestamps.
+    let expected = match kind { 0 => 1, 2 => 3, 3 => 16, 4 => 4, _ => return None };
+    if log.len() != expected { return None; }
     let last = log.last()?[0];
     if last as u32 > elapsed + 1
         || last > check_limit(kind)
@@ -278,6 +337,32 @@ fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u
 }
 
 impl Fishery {
+    fn token(&mut self) -> String {
+        let mut buf = [0u8; 16];
+        self.random.get_or_insert_with(|| std::fs::File::open("/dev/urandom").expect("OS random"))
+            .read_exact(&mut buf).expect("OS random");
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut text = Vec::with_capacity(32);
+        for b in buf {
+            text.push(HEX[(b >> 4) as usize]);
+            text.push(HEX[(b & 15) as usize]);
+        }
+        String::from_utf8(text).expect("hex ASCII")
+    }
+
+    fn uninvite(&mut self, invitee: u32, owner: u32) {
+        if let Some(owners) = self.invited_by.get_mut(&invitee) {
+            owners.remove(&owner);
+            if owners.is_empty() { self.invited_by.remove(&invitee); }
+        }
+    }
+
+    // The cast index survives temporary removal for a join or next round.
+    fn remove_indexes(&mut self, f: &Fight) {
+        self.casts.remove(f.owner, f.place);
+        for &invitee in &f.invites { self.uninvite(invitee, f.owner); }
+    }
+
     pub fn role(&self, id: u32) -> u8 {
         self.roles.get(&id).map_or(0, |m| m.1)
     }
@@ -288,11 +373,11 @@ impl Fishery {
             .is_some_and(|g| g.blank > 0)
     }
     fn notice(&mut self, id: u32, text: &str) {
-        self.out.push((id, json!({"type":"notice","text":text})))
+        self.out.push((id, frame(json!({"type":"notice","text":text}))))
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,frame(json!({"type":"inventory","quest":g.first_fish,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)}))));
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -300,7 +385,7 @@ impl Fishery {
             .iter()
             .map(|m| [m.id, m.role as u32, m.score])
             .collect();
-        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight});
+        let msg = frame(json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight}));
         for m in &f.members {
             self.out.push((m.id, msg.clone()))
         }
@@ -334,7 +419,7 @@ impl Fishery {
             if let Action::Resume { token: Some(key) } = &action {
                 if self.online.contains(key) {
                     self.waiting.insert(id);
-                    self.out.push((id, json!({"type":"busy"})));
+                    self.out.push((id, frame(json!({"type":"busy"}))));
                     return;
                 }
                 self.waiting.remove(&id);
@@ -351,11 +436,11 @@ impl Fishery {
                 }
                 _ => None,
             };
-            let key = restored.unwrap_or_else(token);
+            let key = restored.unwrap_or_else(|| self.token());
             self.accounts.entry(key.clone()).or_default();
             self.online.insert(key.clone());
             self.tokens.insert(id, key.clone());
-            self.out.push((id, json!({"type":"token","token":key})));
+            self.out.push((id, frame(json!({"type":"token","token":key}))));
             if !matches!(action, Action::Resume { .. }) {
                 self.inventory(id)
             }
@@ -383,7 +468,7 @@ impl Fishery {
                 let pages = bag.len().div_ceil(8).max(1);
                 let page = page.min(pages - 1);
                 let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
-                self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
+                self.out.push((id, frame(json!({"type":"bag","page":page,"pages":pages,"items":items}))));
             }
             Action::Travel => {} // The world handles movement on the simulation thread.
             Action::Cast => {
@@ -393,7 +478,7 @@ impl Fishery {
                 {
                     return self.notice(id, "Stop at a pier or cast from a boat.");
                 }
-                if self.fights.values().any(|f| place.near(f.place)) {
+                if self.casts.occupied(place) {
                     return self.notice(
                         id,
                         "A line is already in the water here. Select the angler to join.",
@@ -427,6 +512,7 @@ impl Fishery {
                     end: 0,
                     phase: 0,
                 };
+                self.casts.insert(id, place);
                 self.roles.insert(id, (id, 1));
                 self.changed.push(id);
                 self.round(f, tick, rng);
@@ -442,8 +528,10 @@ impl Fishery {
                 {
                     return self.notice(id, "No nearby open slot.");
                 }
-                f.invites.insert(target);
-                self.out.push((target, json!({"type":"invite","owner":id})));
+                if f.invites.insert(target) {
+                    self.invited_by.entry(target).or_default().insert(id);
+                }
+                self.out.push((target, frame(json!({"type":"invite","owner":id}))));
                 self.notice(id, "A helper slot is reserved.");
             }
             Action::Join { target } => {
@@ -460,7 +548,10 @@ impl Fishery {
                     self.fights.insert(target, f);
                     return self.notice(id, "That spot is full or out of reach.");
                 }
-                let role = if f.invites.remove(&id) { 2 } else { 3 };
+                let role = if f.invites.remove(&id) {
+                    self.uninvite(id, target);
+                    2
+                } else { 3 };
                 f.remaining += 1;
                 f.members.push(Member {
                     id,
@@ -547,9 +638,8 @@ impl Fishery {
     fn resolve(&mut self, owner: u32, tick: u32, rng: &mut SplitMix64) {
         let mut f = self.fights.remove(&owner).unwrap();
         self.deadlines.remove(&(f.end, f.round));
-        let mut ranks: Vec<_> = (0..f.members.len()).collect();
-        ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
-        for (rank, i) in ranks.into_iter().enumerate() {
+        let ranks = rank_members(&f.members);
+        for (rank, &i) in ranks[..f.members.len()].iter().enumerate() {
             let m = &mut f.members[i];
             let g = &self.accounts[&self.tokens[&m.id]];
             if let Some((_, q)) = m.answer.filter(|a| a.1 > 0) {
@@ -566,19 +656,11 @@ impl Fishery {
             return;
         }
         if f.remaining == 0 {
-            let winner = f
-                .members
-                .iter()
-                .filter(|m| m.role != 2)
-                .max_by_key(|m| {
-                    (
-                        m.score,
-                        m.id == owner,
-                        std::cmp::Reverse(f.members.iter().position(|x| x.id == m.id).unwrap()),
-                    )
-                })
-                .unwrap()
-                .id;
+            self.remove_indexes(&f);
+            let winner = f.members.iter().enumerate()
+                .filter(|(_, m)| m.role != 2)
+                .max_by_key(|(i, m)| (m.score, m.id == owner, std::cmp::Reverse(*i)))
+                .unwrap().1.id;
             let total = f.members.iter().map(|m| m.score as u64).sum::<u64>().max(1);
             for m in &f.members {
                 let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
@@ -598,7 +680,7 @@ impl Fishery {
                     g.cash += v;
                     v
                 };
-                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"score":m.score,"cash":cash})));
+                self.out.push((m.id,frame(json!({"type":"payout","winner":winner,"weight":f.weight,"score":m.score,"cash":cash}))));
                 self.inventory(m.id);
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
@@ -614,18 +696,19 @@ impl Fishery {
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
                 self.out
-                    .push((m.id, json!({"type":"ended","text":"Your line snapped."})));
+                    .push((m.id, frame(json!({"type":"ended","text":"Your line snapped."}))));
                 false
             });
             self.round(f, tick, rng);
         }
     }
     fn finish(&mut self, f: Fight, reason: &str) {
+        self.remove_indexes(&f);
         self.deadlines.remove(&(f.end, f.round));
         for m in f.members {
             self.roles.remove(&m.id);
             self.changed.push(m.id);
-            self.out.push((m.id, json!({"type":"ended","text":reason})))
+            self.out.push((m.id, frame(json!({"type":"ended","text":reason}))))
         }
     }
     pub fn leave(&mut self, id: u32) {
@@ -641,7 +724,7 @@ impl Fishery {
         f.members.retain(|m| m.id != id);
         self.changed.push(id);
         self.out
-            .push((id, json!({"type":"ended","text":"You left the fight."})));
+            .push((id, frame(json!({"type":"ended","text":"You left the fight."}))));
         self.broadcast(&f);
         self.fights.insert(owner, f);
     }
@@ -651,8 +734,10 @@ impl Fishery {
         if let Some(t) = self.tokens.remove(&id) {
             self.online.remove(&t);
         }
-        for f in self.fights.values_mut() {
-            f.invites.remove(&id);
+        if let Some(owners) = self.invited_by.remove(&id) {
+            for owner in owners {
+                if let Some(f) = self.fights.get_mut(&owner) { f.invites.remove(&id); }
+            }
         }
     }
     pub fn advance(&mut self, tick: u32, rng: &mut SplitMix64) {
@@ -706,21 +791,12 @@ impl Worker {
                     game.advance(tick, &mut rng);
                     game.changed.sort_unstable();
                     game.changed.dedup();
-                    let players = std::mem::take(&mut game.changed)
-                        .into_iter()
+                    let mut changed = std::mem::take(&mut game.changed);
+                    let players = changed.drain(..)
                         .map(|id| (id, game.role(id), game.deep(id)))
                         .collect();
-                    let frames = game
-                        .out
-                        .drain(..)
-                        .map(|(id, msg)| {
-                            let mut out = vec![];
-                            let at = tide::proto::begin(&mut out, 0xb1);
-                            serde_json::to_writer(&mut out, &msg).unwrap();
-                            tide::proto::end(&mut out, at);
-                            (id, out)
-                        })
-                        .collect();
+                    game.changed = changed;
+                    let frames = std::mem::take(&mut game.out);
                     let deadline = game.deadlines.first_key_value().map(|(&(t, _), _)| t);
                     if results
                         .send(Reply {
@@ -761,6 +837,92 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cast_index_matches_scan_at_edges_and_after_removals() {
+        let mut rng = SplitMix64(84);
+        let mut index = CastIndex::default();
+        let mut all = Vec::new();
+        for id in 0..4096 {
+            let p = Place {
+                x: rng.below(10001) as f32, y: rng.below(10001) as f32,
+                layer: rng.below(3) as u8, still: true,
+            };
+            index.insert(id, p);
+            all.push((id, p));
+        }
+        for i in 0..12000 {
+            let p = if i % 2 == 0 {
+                let (_, p) = all[rng.below(all.len() as u32) as usize];
+                Place { x: p.x + (rng.below(161) as f32 - 80.), ..p }
+            } else {
+                Place { x: rng.below(10001) as f32, y: rng.below(10001) as f32,
+                    layer: rng.below(3) as u8, still: true }
+            };
+            assert_eq!(index.occupied(p), all.iter().any(|&(_, q)| p.near(q)));
+            if i % 8 == 0 && all.len() > 1 {
+                let (id,p) = all.swap_remove(rng.below(all.len() as u32) as usize);
+                index.remove(id,p);
+            }
+        }
+        for (id,p) in all { index.remove(id,p); }
+        assert!(index.cells.is_empty());
+        let p = Place { x: 63.75, y: 64., layer: 1, still: true };
+        index.insert(7,p);
+        assert!(index.occupied(Place { x: p.x + 40., ..p }));
+        assert!(!index.occupied(Place { x: p.x + 40.01, ..p }));
+        assert!(!index.occupied(Place { layer: 2, ..p }));
+    }
+
+    #[test]
+    fn stable_stack_ranks_match_sort_for_all_small_parties() {
+        let mut rng = SplitMix64(27);
+        for len in 1..=5 {
+            for _ in 0..1000 {
+                let members: Vec<_> = (0..len).map(|id| Member {
+                    id: id as u32, role: 1, score: 0, breaks: 0,
+                    answer: match rng.below(5) {
+                        4 => None, n => Some((n as u16, 150)),
+                    },
+                }).collect();
+                let mut reference: Vec<_> = (0..len).collect();
+                reference.sort_by_key(|&i| members[i].answer.map_or(u16::MAX, |a| a.0));
+                assert_eq!(&rank_members(&members)[..len], reference.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_invites_and_casts_released_on_terminal_paths() {
+        let mut g = Fishery::default();
+        let mut rng = SplitMix64(83);
+        let a = dock();
+        let b = Place { x: a.x + 60., ..a };
+        let center = Place { x: a.x + 30., ..a };
+        for (id,p) in [(1,a),(2,b)] {
+            g.act(id,p,None,Action::Cast,0,false,&mut rng);
+            g.act(id,p,Some(center),Action::Invite { target: 9 },1,false,&mut rng);
+        }
+        assert_eq!(g.invited_by[&9].len(),2);
+        g.disconnect(9);
+        assert!(g.invited_by.is_empty());
+        assert!(g.fights.values().all(|f| f.invites.is_empty()));
+        g.act(1,a,Some(center),Action::Invite { target: 9 },2,false,&mut rng);
+        g.act(9,center,None,Action::Join { target: 1 },3,false,&mut rng);
+        assert!(!g.invited_by.contains_key(&9));
+        assert_eq!(g.role(9),2);
+        g.leave(1);
+        assert!(!g.casts.occupied(a));
+        assert!(g.casts.occupied(b));
+        g.act(2,b,Some(center),Action::Invite { target: 9 },4,false,&mut rng);
+        let f = g.fights.get_mut(&2).unwrap();
+        f.remaining = 1;
+        f.members[0].answer = Some((10,150));
+        g.resolve(2,20,&mut rng);
+        assert!(g.casts.cells.is_empty());
+        assert!(g.invited_by.is_empty());
+        assert!(g.fights.is_empty());
+    }
+
     #[test]
     fn every_account_cycles_all_four_checks_without_repeats_across_catches() {
         let mut rng = SplitMix64(42);
