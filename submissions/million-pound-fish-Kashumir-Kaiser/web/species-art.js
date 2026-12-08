@@ -1,5 +1,5 @@
 // Each non-legendary species has a unique silhouette/palette/pattern.
-// Bake all ordinary and regional boss frames into one 190 x 420 atlas.
+// Bake all non-Leviathan frames into a single catalog-sized atlas.
 // The legacy Leviathan keeps its dedicated phase atlas.
 import {SPECIES,speciesById} from './fish-visuals.js';
 const W=38,H=20,FRAMES=5;

@@ -1,15 +1,16 @@
-import {SPECIES,isDiscovered,HABITATS,PART_NAMES,fishWeightRange,fishShoalWeightRange} from './fish-visuals.js';
+import {SPECIES,isDiscovered,HABITATS,PART_NAMES,fishWeightRange,fishShoalWeightRange,EXTRA_SPECIES_MASK} from './fish-visuals.js';
 import {bossBySpecies,bossPermitted,bossCleared} from './boss-catalog.js';
-export function speciesRows(inventory){
+import {TIDE_NAMES,tideView,tideTime} from './ecology-ui.js';
+export function speciesRows(inventory,extra=0){
   const seen=inventory?.species_seen??0;
-  return SPECIES.map(s=>({species:s,known:isDiscovered(seen,s.id),habitat:HABITATS[s.region],weight:fishWeightRange(s)}));
+  return SPECIES.map(s=>({species:s,known:isDiscovered(seen,s.id,extra),habitat:HABITATS[s.region],weight:fishWeightRange(s)}));
 }
 export function createSpeciesUI($,art){
-  let stamp=null;
+  let stamp=null,extra=0,tideStamp='';
   function render(m){
-    const key=JSON.stringify([m?.species_seen??0,m?.regional_parts??[0,0,0,0],m?.blueprints??0,m?.boss_permits??0,m?.boss_cleared??0]);
+    const key=JSON.stringify([m?.species_seen??0,extra,m?.regional_parts??[0,0,0,0],m?.blueprints??0,m?.boss_permits??0,m?.boss_cleared??0]);
     if(key===stamp)return;stamp=key;
-    const rows=speciesRows(m),known=rows.filter(r=>r.known).length;
+    const rows=speciesRows(m,extra),known=rows.filter(r=>r.known).length;
     $('species-count').textContent=known+' / '+rows.length+' discovered';
     $('species-parts').replaceChildren(...PART_NAMES.map((name,i)=>{
       const row=document.createElement('div'),label=document.createElement('small'),count=document.createElement('b');
@@ -26,13 +27,16 @@ export function createSpeciesUI($,art){
         else{const g=portrait.getContext('2d');g.fillStyle='#45666a';g.fillRect(20,15,36,10);g.fillRect(24,10,28,20);g.fillStyle='#d5c49b';g.font='bold 14px monospace';g.textAlign='center';g.fillText('?',38,25);}
         const boss=bossBySpecies(s.id);
         title.textContent=row.known||boss?s.name:'Undiscovered fish';
-        detail.textContent=s.rarity+' · '+row.weight+(s.region===0?' · Shoal '+fishShoalWeightRange(s):'');
+        detail.textContent=s.rarity+' · '+row.weight+(s.region===0?' · Shoal '+fishShoalWeightRange(s):'')+(s.parent?' · '+TIDE_NAMES[s.tide]:'');
         hint.textContent=row.known?s.behavior+(s.part_yield?' · '+s.part_yield+' '+PART_NAMES[s.region-1]:''):(s.region===5?'Dive in the far northwest trench.':s.region===0?'Fish in the starter harbor or open water.':'Fish near '+name+'; shoals increase rare catches.');
+        if(s.parent){el.dataset.tide=String(s.tide);if(!row.known)hint.textContent+=' Look for '+TIDE_NAMES[s.tide].toLowerCase()+' in this region.';}
         if(boss)hint.textContent=(bossCleared(m,boss)?'Challenge cleared':bossPermitted(m,boss)?'Permit earned · challenge offshore':'Complete all five school chapters')+' · '+(row.known?'Specimen recorded':'Win the catch to record the specimen');
         info.append(title,detail,hint);el.append(portrait,info);section.append(el);
       }
       return section;
     }));
   }
-  return {render,reset(){stamp=null;}};
+  function receive(seen){if(!Number.isInteger(seen)||seen<0||seen>EXTRA_SPECIES_MASK)return false;if(extra!==seen){extra=seen;stamp=null;}return true;}
+  function updateTides(tick){const key=HABITATS.slice(1,5).map((name,i)=>{const t=tideView(tick,i+1);return name+' · '+(t?t.name+' '+tideTime(t.seconds):'—');}).join(' | ');if(key!==tideStamp){tideStamp=key;$('species-tides').textContent=key;}}
+  return {render,receive,updateTides,reset(){stamp=null;extra=0;tideStamp='';}};
 }

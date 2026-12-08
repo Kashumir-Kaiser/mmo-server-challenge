@@ -83,7 +83,7 @@ fn catalog()->&'static [Quest]{
             for o in &q.objectives{
                 match o.kind{
                     Kind::Technique=>assert!(o.skill.and_then(crate::skills::definition).is_some()),
-                    Kind::Discovery=>assert!(o.species.and_then(crate::species::definition).is_some()&&o.goal==1),
+                    Kind::Discovery=>assert!(o.species.is_some_and(|id|(1..=crate::species::BASE_COUNT as u8).contains(&id))&&o.goal==1),
                     Kind::Fitting=>assert!(o.fitting.and_then(crate::equipment::definition).is_some()&&o.goal==1),
                     Kind::BossClear=>assert!(o.goal<=4),
                     _=>{}
@@ -260,13 +260,13 @@ impl Book{
                 if p.counts[slot]>=o.goal{continue;}
                 let amount=match (o.kind,event){
                     (Kind::Catch,Event::Catch{island:here,catch:c}) if here==island&&c.won
-                        &&c.weight>=o.min_weight&&c.score>=o.min_score&&o.species.map_or(true,|id|id==c.species)
+                        &&c.weight>=o.min_weight&&c.score>=o.min_score&&o.species.map_or(true,|id|id==c.species||id==crate::species::family(c.species))
                         &&o.max_misses.map_or(true,|n|c.breaks<=n)=>1,
                     (Kind::CrewOrSolo,Event::Catch{island:here,catch:c}) if here==island=>{
                         if c.role==2&&c.owner_won&&c.score>0&&c.score as u64*20>=c.total{o.goal}
                         else if c.won{1}else{0}
                     },
-                    (Kind::Harvest,Event::Harvest{island:here,weight,species}) if here==island&&weight>=o.min_weight&&o.species.map_or(true,|id|id==species)=>1,
+                    (Kind::Harvest,Event::Harvest{island:here,weight,species}) if here==island&&weight>=o.min_weight&&o.species.map_or(true,|id|id==species||id==crate::species::family(species))=>1,
                     (Kind::Equipment,Event::Equipment(g)) if g.blank>=o.min_blank&&g.line>=o.min_line=>o.goal,
                     (Kind::Technique,Event::Technique{island:here,skills}) if here==island&&o.skill.map_or(false,|id|skills&(1u32<<(id-1))!=0)=>1,
                     (Kind::Discovery,Event::Equipment(g)) if o.species.map_or(false,|id|g.species_seen&(1u32<<(id-1))!=0)=>o.goal,

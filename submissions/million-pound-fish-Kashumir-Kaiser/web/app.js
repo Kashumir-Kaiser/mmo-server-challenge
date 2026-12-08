@@ -27,6 +27,7 @@ import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlay
 import {CENTRAL_ISLANDS,centralAt,centralPort,centralBoarding,centralShop,centralShopAt,centralPier,centralPortAt,centralWaterRegion,centralShoalAt,ferryDestinations,boardingLayer,walkLayer} from "./central-islands.js";
 import {MASTERS,GUESTS,NPCS,masterNear,masterForIsland,masterPosition} from './masters.js';
 import {fishName,speciesById} from './fish-visuals.js';
+import {tideView} from './ecology-ui.js';
 import {createSpeciesUI} from './species-ui.js';
 import {createEquipmentUI,fittingById} from './equipment-ui.js';
 import {createTackleUI} from './tackle-ui.js';
@@ -77,7 +78,7 @@ $("map-toggle").onclick=()=>{if(me&&!fight)showPanel(panel==="chart"?null:"chart
 $("zoom-in").onclick=()=>chart.zoom(.8);
 $("zoom-out").onclick=()=>chart.zoom(1.25);
 $("map-center").onclick=()=>chart.recenter(x,y);
-function selectLedger(tab){ledgerTab=tab;for(const name of ["creel","journal","appearance","quests","species"])$("ledger-"+name).hidden=name!==tab;for(const button of $("inventory").querySelectorAll("[data-ledger]"))button.setAttribute("aria-pressed",String(button.dataset.ledger===tab));if(tab==="quests")renderSchoolLedger();if(tab==="species")speciesUI.render(inventory);}
+function selectLedger(tab){ledgerTab=tab;for(const name of ["creel","journal","appearance","quests","species"])$("ledger-"+name).hidden=name!==tab;for(const button of $("inventory").querySelectorAll("[data-ledger]"))button.setAttribute("aria-pressed",String(button.dataset.ledger===tab));if(tab==="quests")renderSchoolLedger();if(tab==="species"){speciesUI.render(inventory);speciesUI.updateTides(tick);}}
 for(const button of $("inventory").querySelectorAll("[data-ledger]"))button.onclick=()=>selectLedger(button.dataset.ledger);
 function resize(){
   sizeScene($("sea"));
@@ -385,6 +386,7 @@ function game(m) {
   if(m.type==='supplies')suppliesUI.receive(m.record);
   if(m.type==='relics')tackleUI.receiveRelics(m.record);
   if(m.type==='skiff')skiffUI.receive(m.record);
+  if(m.type==='ecology'&&speciesUI.receive(m.seen)&&panel==='inventory'&&ledgerTab==='species')speciesUI.render(inventory);
   if (m.type === "inventory") {
     inventory=m;tackleUI.summary(m);suppliesUI.receiveInventory(m);skiffUI.receiveInventory(m);
     if(devMode)renderDev();
@@ -1158,6 +1160,9 @@ function scene(now) {
     if(panel==='inventory'&&ledgerTab==='quests')renderSchoolLedger();
     if(panel==='shop'){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region,now);tackleUI.tick(inventory,region,now);}
     if(panel==='skills')skillUI.renderTree(now);
+    if(panel==='inventory'&&ledgerTab==='species')speciesUI.updateTides(tick);
+    const tidalRegion=layer===1?centralWaterRegion(x,y):layer===3?central:null;
+    $('local-tide').textContent=me&&tidalRegion?(tideView(tick,tidalRegion.id)?.name??''):'';
   }
   if(now-mapAt>=140){
     let walkingGuide=null,target={...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"};

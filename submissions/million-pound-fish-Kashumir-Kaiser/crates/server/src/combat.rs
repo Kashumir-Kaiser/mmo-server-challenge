@@ -27,7 +27,7 @@ fn catalog()->&'static Catalog{
         let c:Catalog=serde_json::from_str(include_str!("../../../web/combat.json")).expect("combat catalog");
         let mut seen=0u32;
         for p in &c.profiles{
-            assert!((1..=crate::species::COUNT as u8).contains(&p.species));
+            assert!((1..=crate::species::BASE_COUNT as u8).contains(&p.species));
             let bit=1u32<<(p.species-1);assert_eq!(seen&bit,0);seen|=bit;
             assert!((1..=4).contains(&p.intensity));
             assert_eq!(p.phases.len(),if p.intensity>=3{3}else{1});
@@ -41,6 +41,7 @@ fn catalog()->&'static Catalog{
 pub struct Profile { pub intensity:u8, species:u8 }
 impl Profile {
     pub fn for_species(species:u8)->Option<Self>{
+        let species=crate::species::family(species);
         catalog().profiles.iter().find(|p|p.species==species).map(|p|Self{species,intensity:p.intensity})
     }
     // No RNG calls: check seeds, catch weights and competition randomness

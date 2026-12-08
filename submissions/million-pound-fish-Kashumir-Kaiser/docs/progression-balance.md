@@ -98,3 +98,7 @@ The maximum skiff snapshot is 49 bytes including framing. Recovery allowance is 
 | **Total** | **40,990** | **1,243** | **508** | **20** | **4** |
 
 These are catalog-derived collection costs, not a recommended mandatory progression path. Maxing one build costs much less. Live economy and multiplayer acceptance still require measurement.
+
+## Stage 6 tide ecology baseline
+
+Tide specimens substitute floor(band probability / 3) percentage points inside the relevant rarity band (normal rare ebb tide: 2 of the original 7 percentage points). Bait and Luck scale the substitution. For a given cast seed, weight, value, pulls and RNG draw count are unchanged. School quest families and reward scales are preserved. Each specimen has separate first-discovery XP. The new ecology mask does not enlarge inventory. Tide windows use server ticks, not decorative weather.

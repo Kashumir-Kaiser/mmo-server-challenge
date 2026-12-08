@@ -112,6 +112,7 @@ struct Gear {
     bag_revision: u32,
     progression: crate::progression::Record,
     species_seen:u32,
+    ecology_seen:u32,
     regional_parts:[u32;4],
     blueprints:u8,
     fittings:crate::equipment::Loadout,
@@ -234,7 +235,7 @@ impl Gear {
         let mut g=Self::dev_progression();
         g.blank=4;g.line=4;g.landed=true;
         g.progression=crate::progression::Record::dev_everything();
-        g.species_seen=(1u32<<crate::species::COUNT)-1;
+        g.species_seen=crate::species::BASE_MASK;g.ecology_seen=crate::species::EXTRA_MASK;
         g.blueprints=15;
         g.master_quests.dev_complete();
         let unlocked=g.learned_skills();
@@ -252,7 +253,7 @@ impl Gear {
         g
     }
     fn quest_gear(&self)->crate::quest::GearView{
-        crate::quest::GearView{license:self.first_fish==FirstFish::Complete,blank:self.blank,line:self.line,species_seen:self.species_seen,fittings:self.fittings.owned(),boss_cleared:self.bosses.cleared()}
+        crate::quest::GearView{license:self.first_fish==FirstFish::Complete,blank:self.blank,line:self.line,species_seen:crate::species::quest_discoveries(self.species_seen,self.ecology_seen),fittings:self.fittings.owned(),boss_cleared:self.bosses.cleared()}
     }
     fn next_check(&mut self, rng: &mut SplitMix64) -> u8 {
         if self.check_cursor == 0 {
@@ -421,6 +422,10 @@ impl Fishery {
         let g = &self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
+    fn ecology(&mut self,id:u32){
+        let seen=self.accounts[&self.tokens[&id]].ecology_seen;
+        self.out.push((id,json!({"type":"ecology","seen":seen})));
+    }
     fn skiff(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].skiff.snapshot();
         self.out.push((id,json!({"type":"skiff","record":record})));
@@ -524,11 +529,11 @@ impl Fishery {
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
                 self.progression(id);
-                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);
+                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);
             }
         }
         match action {
-            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id); }
+            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id); }
             Action::SetStance { revision, school } => {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
@@ -585,7 +590,7 @@ impl Fishery {
                 };
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
-                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.notice(id,match preset{
+                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
                     Preset::Fresh=>"Dev: Fresh player progression restored.",
@@ -759,7 +764,7 @@ impl Fishery {
                     let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                     let eligible=place.layer!=2&&region.is_some_and(|r|(1..=4).contains(&r));
                     let bias=if let Some((item,bias))=g.supplies.take_bait(eligible){bait_spent=item;bias}else{Default::default()};
-                    crate::species::select_with_bait(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),place.layer==2,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,rng)
+                    crate::species::select_ecology(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),place.layer==2,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),rng)
                 };
                 let f = Fight {
                     owner: id,
@@ -1229,11 +1234,11 @@ impl Fishery {
             let region=f.region;
             for m in &f.members {
                 let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
-                let discovery=m.id==winner && g.species_seen & (1u32 << (f.species-1)) == 0;
+                let discovery=m.id==winner&&!crate::species::discovered(g.species_seen,g.ecology_seen,f.species);
                 let mut cash = if m.id == winner {
                     g.bag.push((f.weight, f.value, f.species));
                     g.bag_revision = g.bag_revision.saturating_add(1);
-                    g.species_seen|=1u32<<(f.species-1);
+                    crate::species::discover(&mut g.species_seen,&mut g.ecology_seen,f.species);
                     g.blueprints|=crate::species::blueprint(f.species);
                     let gear=g.quest_gear();g.master_quests.credit(crate::quest::Event::Equipment(gear));
                     g.landed = true;
@@ -1291,6 +1296,7 @@ impl Fishery {
                 if changed { self.progression(m.id); }
                 self.inventory(m.id);
                 if guardian_core!=0||abyssal_essence{self.relics(m.id);}
+                if discovery&&f.species>crate::species::BASE_COUNT as u8{self.ecology(m.id);}
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
             }
@@ -2743,7 +2749,7 @@ mod tests {
         assert_eq!(g.cash,1_000_000);assert_eq!(g.material,10_000);
         assert_eq!(g.regional_parts,[1_000;4]);assert_eq!((g.blank,g.line),(4,4));
         assert_eq!(g.bag.len(),crate::species::COUNT);
-        assert_eq!(g.species_seen,(1u32<<crate::species::COUNT)-1);
+        assert_eq!(g.species_seen,crate::species::BASE_MASK);assert_eq!(g.ecology_seen,crate::species::EXTRA_MASK);
         assert_eq!(g.fittings.owned(),15);assert_eq!(g.blueprints,15);
         assert_eq!(g.tackle.snapshot(8),(65535,[0;4],0,8));
         assert_eq!(g.tackle.relic_snapshot(),(15,99,0));
@@ -2763,6 +2769,7 @@ mod tests {
         assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&key].master_quests.permits(),0);
         assert_eq!(game.accounts[&key].progression.xp,0);
         assert_eq!(game.accounts[&key].tackle.snapshot(0).0,0);
+        assert_eq!((game.accounts[&key].species_seen,game.accounts[&key].ecology_seen),(0,0));
         assert_eq!(game.accounts[&key].tackle.refinement_snapshot(),(0,[0;4]));
         assert_eq!(game.accounts[&key].skiff.snapshot(),(0,0,0,1));
         assert_eq!(game.accounts[&key].tackle.relic_snapshot().0,0);assert_eq!(game.accounts[&key].tackle.relic_snapshot().1,0);
