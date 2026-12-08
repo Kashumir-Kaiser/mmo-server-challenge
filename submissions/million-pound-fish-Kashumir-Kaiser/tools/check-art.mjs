@@ -122,7 +122,7 @@ const cottageDistricts=new Set();
 for(const [x,y,kind,v] of STARTER_TOWN.props)if(kind==='cottage'){
  const look=cottageLook(x,y,123,v);assert(look.variant>=0&&look.variant<4);assert(look.theme>=0&&look.theme<4);cottageDistricts.add(look.district);
 }
-assert(cottageDistricts.size>=3,'Authored cottages span distinct residential districts');
+assert.equal(cottageDistricts.size,4,'All four neighborhoods must have actual cottages');
 const a=createWorldArt(fake(),mask,village);
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);

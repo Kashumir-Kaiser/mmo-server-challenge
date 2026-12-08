@@ -17,9 +17,9 @@ const cottageWindows=[[[5,17],[19,17]],[[8,12],[16,12]],[[4,20],[20,20]],[[6,16]
 export function cottageLook(x,y,seed,variant){
  // The western lanes are orchards, the east quay is maritime, and the
  // civic district is a mix of family houses and taller townhouses.
+ if(x>=380&&y>=300)return {district:'quay',theme:0,variant:seed%3===0?1:3};
+ if(y>=340)return {district:'garden',theme:1,variant:seed%3===0?2:0};
  if(x<=358&&y>=320)return {district:'orchard',theme:2,variant:seed%3===0?0:2};
- if(x>=382&&y>=313)return {district:'quay',theme:0,variant:seed%3===0?1:3};
- if(y>=329)return {district:'garden',theme:1,variant:seed%3===0?2:0};
  return {district:'residential',theme:y<=295?1:0,variant:seed%4===0?1:variant};
 }
 export function paintCottage(r,p,theme,kind){
