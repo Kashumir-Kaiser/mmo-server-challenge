@@ -7,6 +7,7 @@ import {landingDuration} from '../web/boss-art.js';
 import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,GULL_COUNT,waveMotion} from '../web/coastal-art.js';
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {paintIcons} from '../web/hud.js';
+import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(512*1024).fill(null);
@@ -28,6 +29,38 @@ const crew=iconPixels.crew;const xs=crew.map(v=>v[0]),ys=crew.map(v=>v[1]);
 assert.equal(Math.min(...xs)+Math.max(...xs),11);assert.equal(Math.min(...ys)+Math.max(...ys),11);
 assert(crew.every(([x,y,w,h])=>x>=0&&x<12&&y>=0&&y<12&&w===1&&h===1));
 console.log('Roadside lamp verges and centered party icon verified.');
+
+// Ground material regressions: inspect the actual 32x32 paint helpers.
+function groundRaster(paint){
+ const pixels=new Array(1024).fill(null);
+ paint((x,y,w,h,color)=>{
+  assert([x,y,w,h].every(Number.isInteger));
+  assert(x>=0&&y>=0&&w>0&&h>0&&x+w<=32&&y+h<=32,'Ground decal escaped its cell');
+  for(let v=y;v<y+h;v++)for(let u=x;u<x+w;u++)pixels[v*32+u]=color;
+ });
+ return pixels;
+}
+const connectedPond=(x,y)=>y===0&&(x===0||x===1);
+const pondLeft=groundRaster(r=>paintConnectedPond(r,0,0,1,connectedPond,'stone'));
+const pondRight=groundRaster(r=>paintConnectedPond(r,1,0,1,connectedPond,'stone'));
+assert(pondLeft.every(Boolean)&&pondRight.every(Boolean));
+for(let y=6;y<26;y++){
+ assert.notEqual(pondLeft[y*32+31],'stone');
+ assert.notEqual(pondRight[y*32],'stone');
+ assert.equal(pondLeft[y*32],'stone');
+ assert.equal(pondRight[y*32+31],'stone');
+}
+for(let seed=0;seed<150;seed++)for(const [rx,ry] of [[7,3],[11,5],[14,6],[15,7],[9,4]]){
+ const p=groundRaster(r=>paintGroundPatch(r,16,25,rx,ry,['edge','soil','detail'],Math.imul(seed,16777619)>>>0));
+ assert(p.includes('soil'));
+}
+for(const side of ['n','s','w','e']){
+ const p=groundRaster(r=>paintPlazaApproach(r,side,{edge:'edge',path:'path',stone:'stone'}));
+ const edge=Array.from({length:32},(_,k)=>p[side==='n'?k:side==='s'?31*32+k:side==='w'?k*32:k*32+31]);
+ assert(edge.slice(8,24).every(Boolean));
+ assert.equal(edge[8],'edge');assert.equal(edge[10],'path');assert.equal(edge[12],'stone');
+}
+console.log('Connected pond banks, bounded ground decals and school road entrance parity verified.');
 
 const a=createWorldArt(fake(),mask,village);
 const bakedShoreWrites=shoreWrites;
