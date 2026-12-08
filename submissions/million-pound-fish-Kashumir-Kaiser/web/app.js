@@ -1192,7 +1192,7 @@ function scene(now) {
     $('local-tide').textContent=me&&layer===2?depthFishingHint(x,y):me&&tidalRegion?(tideView(tick,tidalRegion.id)?.name??''):'';
     const fishingRegion=layer===1||layer===3&&centralPier(x,y)?tidalRegion?.id??null:null;
     $('local-conditions').textContent=me?conditionHint(tick,x,y,fishingRegion,layer===2?depthZone(x,y):null):'';
-    $('local-field').textContent=me?fieldHint(x,y,layer,tick,speciesUI.grounds(),inventory,progressionUI.record()):'';
+    $('local-field').textContent=me?fieldHint(x,y,layer,tick,speciesUI.grounds(),inventory,progressionUI.record(),suppliesUI.selectedSpiritRegion()):'';
   }
   if(now-mapAt>=140){
     let walkingGuide=null,target={...ABYSS_CENTER,label:layer===2?"Leviathan lair":"Leviathan Trench · NW"};

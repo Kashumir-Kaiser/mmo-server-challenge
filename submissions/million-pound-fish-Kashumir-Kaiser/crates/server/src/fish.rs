@@ -2206,7 +2206,7 @@ mod tests {
         game.act(1,at,None,Action::Cast,1,false,&mut rng);
         assert_eq!(game.accounts[&key].secret_grounds,0);assert_ne!(game.fights[&1].species,54);game.leave(1);
         {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;g.progression.rank=4;g.progression.school_xp=[30;4];}
-        let seed=(0..1000u64).find(|&seed|{let mut r=SplitMix64(seed);r.below(100)<20}).unwrap();
+        let seed=(0..1000u64).find(|&seed|{let mut r=SplitMix64(seed);r.below(10_000)%100<20}).unwrap();
         rng=SplitMix64(seed);
         game.act(1,at,None,Action::Cast,2,false,&mut rng);
         assert_eq!(game.accounts[&key].secret_grounds,1);assert_eq!(game.accounts[&key].field_seen,0);
@@ -3114,6 +3114,7 @@ mod tests {
         assert_eq!(g.cash,1_000_000);assert_eq!(g.material,10_000);
         assert_eq!(g.regional_parts,[1_000;4]);assert_eq!((g.blank,g.line),(4,4));
         assert_eq!(g.bag.len(),crate::species::COUNT);
+        assert_eq!(g.records.counts(),[4,11,11,11,11,9,57]);assert_eq!(g.records.claimed(),0);assert_eq!(g.field_seen,15);assert_eq!(g.secret_grounds,15);
         assert_eq!(g.species_seen,crate::species::BASE_MASK);assert_eq!(g.ecology_seen,crate::species::EXTRA_MASK);
         assert_eq!(g.fittings.owned(),15);assert_eq!(g.blueprints,15);
         assert_eq!(g.tackle.snapshot(8),(65535,[0;4],0,8));
@@ -3131,11 +3132,13 @@ mod tests {
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Bosses},1,false,&mut rng);
         assert_eq!(game.accounts[&key].bosses.cleared(),0);assert_eq!(game.accounts[&key].master_quests.permits(),15);
         assert_eq!(game.accounts[&key].skiff.snapshot(),(127,0,0,0));
+        assert_eq!(game.accounts[&key].records.counts()[6],57);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Progression},2,false,&mut rng);
         assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&key].master_quests.permits(),0);
         assert_eq!(game.accounts[&key].progression.xp,0);
         assert_eq!(game.accounts[&key].tackle.snapshot(0).0,0);
         assert_eq!((game.accounts[&key].species_seen,game.accounts[&key].ecology_seen),(0,0));
+        assert_eq!(game.accounts[&key].records.counts(),[0;7]);assert_eq!(game.accounts[&key].records.claimed(),0);assert_eq!(game.accounts[&key].field_seen,0);assert_eq!(game.accounts[&key].secret_grounds,0);
         assert_eq!(game.accounts[&key].tackle.refinement_snapshot(),(0,[0;4]));
         assert_eq!(game.accounts[&key].skiff.snapshot(),(0,0,0,1));
         assert_eq!(game.accounts[&key].tackle.relic_snapshot().0,0);assert_eq!(game.accounts[&key].tackle.relic_snapshot().1,0);

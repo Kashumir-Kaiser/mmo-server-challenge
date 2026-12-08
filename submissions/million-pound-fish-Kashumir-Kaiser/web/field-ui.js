@@ -6,7 +6,9 @@ export const FIELD_GROUNDS=rules.grounds;
 const pos=([a,b])=>({x:(a+.5)*25,y:(b+.5)*25});
 export const groundBit=g=>1<<(g.region-1);
 export const groundKnown=(g,bits)=>Boolean(bits&groundBit(g));
-export const groundPosition=g=>pos(g.cell);
+const groundPositions=FIELD_GROUNDS.map(g=>Object.freeze(pos(g.cell)));
+export const groundPosition=g=>groundPositions[g.region-1]??pos(g.cell);
+export const secretCatchChance=(g,spiritRegion=0)=>spiritRegion===g.region?rules.spirit_chance:rules.secret_chance;
 export const groundRequirement=g=>progression.ranks[g.rank].name+' · Blank '+(g.blank+1)+' · '+['Untrained','Initiate','Disciple'][g.mastery]+' school mastery';
 export function groundEligible(g,inventory,record){
   return !!inventory?.boat&&(record?.rank??0)>=g.rank&&(inventory.blank??0)>=g.blank&&(record?.school_xp?.[g.region-1]??0)>=progression.mastery.school_thresholds[g.mastery];
@@ -35,24 +37,26 @@ export function groundNear(x,y,layer){
 export function migrationLabel(s){
   return HABITATS[s.ground.region]+' · '+(!s.active?'Returns in '+s.seconds+'s':s.frenzy?'Feeding frenzy +'+s.bonus+' pp · moves in '+s.seconds+'s':'Migrating shoal +'+s.bonus+' pp · frenzy in '+s.seconds+'s');
 }
-export function fieldHint(x,y,layer,tick,bits,inventory,record){
+export function fieldHint(x,y,layer,tick,bits,inventory,record,spiritRegion=0){
   if(!inventory?.boat)return '';
   const g=groundNear(x,y,layer);
-  if(g)return groundKnown(g,bits)?g.name+' · '+(groundEligible(g,inventory,record)?'20% exclusive fish':groundRequirement(g)):'Unusual still water · '+(groundEligible(g,inventory,record)?'Cast to investigate':groundRequirement(g));
+  if(g)return groundKnown(g,bits)?g.name+' · '+(groundEligible(g,inventory,record)?secretCatchChance(g,spiritRegion)+'% exclusive fish'+(spiritRegion===g.region?' · Spirit bait':''):groundRequirement(g)):'Unusual still water · '+(groundEligible(g,inventory,record)?'Cast to investigate':groundRequirement(g));
   const s=migrationNear(x,y,layer,tick);return s?migrationLabel(s):'';
 }
+let markerTick=-1,markerBits=-1,markers=[];
 export function fieldMarkers(tick,bits){
-  return [...migrationViews(tick).filter(s=>s.active).map(s=>({x:s.x,y:s.y,frenzy:s.frenzy,secret:false})),...FIELD_GROUNDS.filter(g=>groundKnown(g,bits)).map(g=>({...groundPosition(g),secret:true,frenzy:false}))];
+  if(tick!==markerTick||bits!==markerBits){markerTick=tick;markerBits=bits;markers=[...migrationViews(tick).filter(s=>s.active).map(s=>({x:s.x,y:s.y,frenzy:s.frenzy,secret:false})),...FIELD_GROUNDS.filter(g=>groundKnown(g,bits)).map(g=>({...groundPosition(g),secret:true,frenzy:false}))];}
+  return markers;
 }
 export function paintField(ctx,x,y,layer,tick,bits,ox,oy,scale,w,h,now){
   if(layer!==1)return;
   const prev=ctx.globalAlpha??1,beat=(now%1600)/1600;
   // Bounded sprite-free ripple and schooling hints; no live fish entities.
   const marks=fieldMarkers(tick,bits);
-  for(const g of FIELD_GROUNDS)if(!groundKnown(g,bits)&&within(groundPosition(g),x,y,150))marks.push({...groundPosition(g),secret:true,frenzy:false});
-  for(const s of marks){
+  // Never append hidden locations to the shared chart-marker cache.
+  const paint=s=>{
     const px=Math.round(ox+s.x*scale),py=Math.round(oy+s.y*scale);
-    if(px< -90||px>w+90||py< -90||py>h+90)continue;
+    if(px< -90||px>w+90||py< -90||py>h+90)return;
     const color=s.secret?'#d4bdf2':s.frenzy?'#f3d27b':'#99dbcd';
     ctx.fillStyle=color;ctx.globalAlpha=prev*(s.secret?.5:.8);
     for(let i=0;i<(s.secret?8:12);i++){
@@ -60,6 +64,8 @@ export function paintField(ctx,x,y,layer,tick,bits,ox,oy,scale,w,h,now){
       ctx.fillRect(Math.round(px+Math.cos(a)*(r+beat*12)),Math.round(py+Math.sin(a)*(r*.42+beat*6)),s.frenzy?4:2,1);
     }
     if(!s.secret){ctx.globalAlpha=prev*.55;for(let i=0;i<6;i++){const a=i*2.4+beat*6.28;ctx.fillRect(Math.round(px+Math.cos(a)*18),Math.round(py+Math.sin(a)*9),3,2);}}
-  }
+  };
+  for(const s of marks)paint(s);
+  for(const g of FIELD_GROUNDS){const p=groundPosition(g);if(!groundKnown(g,bits)&&within(p,x,y,150))paint({x:p.x,y:p.y,secret:true,frenzy:false});}
   ctx.globalAlpha=prev;
 }

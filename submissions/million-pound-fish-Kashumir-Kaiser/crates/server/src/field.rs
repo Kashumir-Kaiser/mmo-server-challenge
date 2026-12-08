@@ -4,12 +4,12 @@ use std::sync::OnceLock;
 #[derive(Debug,Deserialize)]
 pub struct Ground{pub region:u8,pub species:u8,cell:[i32;2],rank:u8,blank:u8,mastery:usize,route:[[i32;2];3],offset:u32}
 #[derive(Deserialize)]
-struct Rules{secret_radius:f32,secret_chance:u32,shoal_radius:f32,cycle_ticks:u32,leg_ticks:u32,frenzy_ticks:u32,migration_bonus:u32,frenzy_bonus:u32,grounds:[Ground;4]}
+struct Rules{secret_radius:f32,secret_chance:u32,spirit_chance:u32,shoal_radius:f32,cycle_ticks:u32,leg_ticks:u32,frenzy_ticks:u32,migration_bonus:u32,frenzy_bonus:u32,grounds:[Ground;4]}
 fn rules()->&'static Rules{
     static DATA:OnceLock<Rules>=OnceLock::new();
     DATA.get_or_init(||{
         let r:Rules=serde_json::from_str(include_str!("../../../web/field-ecology.json")).expect("field ecology");
-        assert_eq!((r.secret_radius,r.shoal_radius,r.secret_chance),(50.,75.,20));
+        assert_eq!((r.secret_radius,r.shoal_radius,r.secret_chance,r.spirit_chance),(50.,75.,20,40));
         assert_eq!((r.cycle_ticks,r.leg_ticks,r.frenzy_ticks),(4800,1200,400));
         assert_eq!((r.migration_bonus,r.frenzy_bonus),(8,18));
         for(i,g)in r.grounds.iter().enumerate(){
@@ -28,7 +28,11 @@ pub fn eligible(g:&Ground,license:bool,rank:u8,blank:u8,mastery:usize)->bool{lic
 pub fn secret_at(region:u8,x:f32,y:f32,layer:u8)->Option<&'static Ground>{
     let g=ground(region)?;(layer==1&&near(g.cell,x,y,rules().secret_radius)).then_some(g)
 }
-pub fn secret_chance()->u32{rules().secret_chance}
+pub fn secret_chance(spirit:bool)->u32{let r=rules();if spirit{r.spirit_chance}else{r.secret_chance}}
+#[cfg(feature="devtools")]
+pub(crate) fn dev_ground(region:u8)->Option<(f32,f32,u8)>{let(x,y)=position(ground(region)?.cell);Some((x,y,1))}
+#[cfg(feature="devtools")]
+pub(crate) fn dev_migration(region:u8,tick:u32)->Option<(f32,f32,u8)>{let(cell,_)=migration(ground(region)?,tick)?;let(x,y)=position(cell);Some((x,y,1))}
 fn migration(g:&Ground,tick:u32)->Option<([i32;2],bool)>{
     let r=rules();let elapsed=((u64::from(tick)+u64::from(g.offset))%u64::from(r.cycle_ticks)) as u32;
     let cell=*g.route.get((elapsed/r.leg_ticks) as usize)?;

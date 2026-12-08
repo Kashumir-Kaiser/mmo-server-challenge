@@ -51,5 +51,5 @@ export function createSuppliesUI($,send,clock=()=>performance.now()){
   function reset(){stock=null;inventory=null;pending=null;round=null;recovery=null;limit=RECOVERY_LIMIT;closed=false;stamp='';fightStamp='';feedback('');render();}
   $('bait-select').onchange=()=>{const id=Number($('bait-select').value);if(!choose(id))$('bait-select').value=String(stock?.bait??0);};
   for(const d of ITEMS.filter(x=>x.kind!=='bait'))$('recover-'+d.id).onclick=()=>recover(d.id);
-  return {receive,receiveInventory,begin,combatState,tick,notice,reset,choose,buy,recover};
+  return {receive,receiveInventory,begin,combatState,tick,notice,reset,choose,buy,recover,selectedSpiritRegion:()=>supplyById(stock?.bait)?.spirit_region??0};
 }

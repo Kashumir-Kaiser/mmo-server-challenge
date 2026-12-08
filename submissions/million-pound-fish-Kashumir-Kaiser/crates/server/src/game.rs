@@ -244,9 +244,12 @@ impl World {
                 }
                 #[cfg(feature="devtools")]
                 if let crate::fish::Action::DevJump{destination}=&action {
-                    let target=crate::dev::destination(*destination);
                     if !crate::dev::enabled(){return;}
-                    let Some((x,y,layer))=target else{return;};
+                    let Some((x,y,layer))=crate::dev::destination(*destination,self.tick) else{
+                        let i=begin(out,0xb1);
+                        serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: No active sighting at this tick, or unknown destination. Check the atlas schedule."})).unwrap();
+                        end(out,i);return;
+                    };
                     let allowed=self.map.allowed_at(x,y,layer)&&(self.map.is_free(layer)||match layer{1|3=>p.boat,2=>p.deep,_=>false});
                     if !allowed{
                         let i=begin(out,0xb1);

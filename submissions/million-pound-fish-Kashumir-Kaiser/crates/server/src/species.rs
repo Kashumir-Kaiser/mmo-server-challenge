@@ -141,7 +141,14 @@ pub fn select_field(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:c
     if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)};}
     if let Some(r @ 1..=4)=region{
         let start=4+(r as usize-1)*3;
-        let roll=rng.below(100);
+        // At a secret ground use a 100x100 outcome grid. Its high
+        // two digits exactly preserve below(100) for the same PRNG draw;
+        // the low two independently select the exclusive encounter.
+        let secret=secret.filter(|&id|id==FIELD_START+r-1);
+        let (roll,exclusive)=if let Some(id)=secret{
+            let raw=rng.below(10_000);
+            (raw/100,(raw%100<crate::field::secret_chance(spirit_bait)).then_some(id))
+        }else{(rng.below(100),None)};
         let common=if shoal{defs[start].shoal_chance}else{defs[start].chance};
         let uncommon=if shoal{defs[start+1].shoal_chance}else{defs[start+1].chance};
         // Shift percentage points from common, not extra RNG draws.
@@ -152,7 +159,6 @@ pub fn select_field(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:c
         // Two disjoint points at the bottom of a shoal's rare band. Tide
         // specimens occupy its upper third, so they never lose probability.
         let mutation=mutations&&shoal&&band==2&&width>=6&&roll-lower<2;
-        let exclusive=secret.filter(|&id|id==FIELD_START+r-1&&roll<crate::field::secret_chance()*if spirit_bait{2}else{1});
         let chosen=&defs[if let Some(id)=exclusive{(id-1) as usize}else if mutation{TIDE_COUNT+(r as usize-1)*2+(roll-lower) as usize}else if variant{BASE_COUNT+(r as usize-1)*3+band}else{start+band}];
         let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
         return Catch{species:chosen.id,weight,value:sale_value(chosen,weight),pulls:crate::balance::regional_pulls(chosen.pulls,chosen.min,chosen.max,weight)};
@@ -367,6 +373,21 @@ mod tests{
             assert_eq!(select_cast(Some(1),true,true,8,bait,Some(2),true,&mut a),select_ecology(Some(1),true,true,8,bait,Some(2),&mut b));
         }
         assert_eq!(a.0,b.0);
+    }
+    #[test]
+    fn secret_roll_is_independent_of_every_ordinary_rarity_outcome(){
+        for spirit in [false,true]{
+            let chance=crate::field::secret_chance(spirit);
+            let mut exclusive=[0u32;100];let mut ordinary=[0u32;100];
+            for raw in 0..10_000u32{
+                if raw%100<chance{exclusive[(raw/100) as usize]+=1;}
+                else{ordinary[(raw/100) as usize]+=1;}
+            }
+            assert_eq!(exclusive,[chance;100]);assert_eq!(ordinary,[100-chance;100]);
+            let(mut a,mut b)=(SplitMix64(401),SplitMix64(401));
+            for _ in 0..10000{assert_eq!(a.below(10_000)/100,b.below(100));}
+            assert_eq!(a.0,b.0);
+        }
     }
     #[test]
     fn spirit_bait_doubles_exclusive_roll_without_extra_rng(){

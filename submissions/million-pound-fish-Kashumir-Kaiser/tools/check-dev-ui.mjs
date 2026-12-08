@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {DEV_LOCATIONS,canDevJump,canDevPreset} from '../web/dev-ui.js';
-assert.deepEqual(DEV_LOCATIONS.map(d=>d.id),[0,1,2,3,4,5,6,7,8,9,10,11,12,13]);
-assert.equal(new Set(DEV_LOCATIONS.map(d=>d.label)).size,14);
+assert.deepEqual(DEV_LOCATIONS.map(d=>d.id),Array.from({length:26},(_,i)=>i));
+assert.equal(new Set(DEV_LOCATIONS.map(d=>d.label)).size,26);
 for(const d of DEV_LOCATIONS){
  assert(canDevJump(d.id,{boat:true,deep:true}));
  assert.equal(canDevJump(d.id,{}),d.id===0);

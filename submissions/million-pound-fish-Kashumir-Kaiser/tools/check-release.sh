@@ -8,6 +8,7 @@ for test in tools/check-*.mjs; do
     node "$test"
 done
 cargo test --release --locked
+cargo test --release --locked -p tide-server --features devtools
 if [ "${1:-}" ]; then
     python3 tools/bridge_smoke.py "$1"
 fi

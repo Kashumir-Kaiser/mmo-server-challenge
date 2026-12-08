@@ -23,7 +23,7 @@ export function createSpeciesUI($,art){
       label.textContent=name;count.textContent=(m?.regional_parts?.[i]??0).toLocaleString();
       row.append(label,count);return row;
     }));
-    $('secret-grounds').replaceChildren(...FIELD_GROUNDS.map(g=>{const p=document.createElement('p');p.className='muted-note';p.textContent=(groundKnown(g,grounds)?g.name+' · Discovered · 20% exclusive catch':HABITATS[g.region]+' · '+g.clue)+' · '+groundRequirement(g);return p;}));
+    $('secret-grounds').replaceChildren(...FIELD_GROUNDS.map(g=>{const p=document.createElement('p');p.className='muted-note';p.textContent=(groundKnown(g,grounds)?g.name+' · Discovered · 20% exclusive catch (40% with matching spirit bait)':HABITATS[g.region]+' · '+g.clue)+' · '+groundRequirement(g);return p;}));
     $('species-list').replaceChildren(...HABITATS.map((name,region)=>{
       const section=document.createElement('section'),heading=document.createElement('h3');heading.textContent=name;section.append(heading);
       for(const row of rows.filter(r=>r.species.region===region)){
@@ -41,7 +41,7 @@ export function createSpeciesUI($,art){
         if(s.id===17&&!row.known)hint.textContent='Dive into the central Leviathan lair. The outer depth zones contain other fish.';
         if(s.mutation_of){el.dataset.mutation='true';hint.textContent+=(row.known?' · ':' ' )+'Boat-only regional shoal · Master rank and blank level 3 required to hook.';}
         if(s.roamer){el.dataset.roamer='true';detail.textContent+=' · Migrating giant';hint.textContent=s.behavior+' · '+roamerRequirement(roamerBySpecies(s.id));}
-        if(s.secret){const g=FIELD_GROUNDS[s.region-1];el.dataset.secret='true';detail.textContent+=' · Hidden cultivation ground';hint.textContent=(groundKnown(g,grounds)?g.name+' · 20% exclusive catch':g.clue)+' · '+groundRequirement(g)+(row.known?' · '+s.behavior:'');}
+        if(s.secret){const g=FIELD_GROUNDS[s.region-1];el.dataset.secret='true';detail.textContent+=' · Hidden cultivation ground';hint.textContent=(groundKnown(g,grounds)?g.name+' · 20% exclusive catch (40% with matching spirit bait)':g.clue)+' · '+groundRequirement(g)+(row.known?' · '+s.behavior:'');}
         if(boss)hint.textContent=(bossCleared(m,boss)?'Challenge cleared':bossPermitted(m,boss)?'Permit earned · challenge offshore':'Complete all five school chapters')+' · '+(row.known?'Specimen recorded':'Win the catch to record the specimen');
         const ingredient=ingredientFor(s.id);if(ingredient&&row.known)hint.textContent+=' · Harvest: '+ingredient.name+' ×1';
         info.append(title,detail,hint);el.append(portrait,info);section.append(el);
