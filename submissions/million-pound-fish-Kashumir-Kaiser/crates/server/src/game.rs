@@ -118,7 +118,7 @@ impl World {
         if name.is_empty() || name.len() > 16 {
             name = format!("Angler{id}")
         }
-        let (x,y) = crate::harbor::spawn(self.rng.below(crate::harbor::SECTORS.len() as u32) as usize);
+        let (x,y) = crate::harbor::spawn(self.rng.below(crate::harbor::spawn_count() as u32) as usize);
         let slot = self.free.pop().unwrap_or_else(|| {
             self.players.push(None);
             self.views.push(View::default());

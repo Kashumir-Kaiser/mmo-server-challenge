@@ -19,21 +19,18 @@ impl Place {
         self.layer == other.layer && (self.x - other.x).hypot(self.y - other.y) <= 40.
     }
     fn village_head(self) -> bool {
-        self.layer == 0 && crate::harbor::district(self.x,self.y)
-            .is_some_and(|(x,y,_)| (self.x-x+75.).hypot(self.y-y-75.) <= 44.)
+        self.layer == 0 && crate::harbor::head(self.x,self.y)
     }
     fn shop(self) -> bool {
         (self.layer == 3 && crate::harbor::central_shop(self.x,self.y)) ||
-            (self.layer == 0 && crate::harbor::district(self.x,self.y)
-            .is_some_and(|(x,y,_)| (self.x-x-200.).hypot(self.y-y+25.) <= 39.))
+            (self.layer == 0 && crate::harbor::market(self.x,self.y))
     }
     pub fn port(self) -> Option<u8> {
         crate::harbor::port_at(self.x,self.y,self.layer)
     }
     fn dock(self) -> bool {
         if self.layer==3 {return crate::harbor::central_pier(self.x,self.y);}
-        crate::harbor::district(self.x,self.y).is_some_and(|(x,y,coastal)| coastal
-            && (162.5..312.5).contains(&(self.x-x)) && (-12.5..12.5).contains(&(self.y-y)))
+        self.layer==0&&crate::harbor::fishing_pier(self.x,self.y)
     }
 }
 
@@ -1528,7 +1525,7 @@ mod tests {
     fn starter_progression_and_paid_ferry() {
         let mut game=Fishery::default();let mut rng=SplitMix64(9);
         let head=Place{x:9437.5,y:7712.5,..dock()};
-        let captain=Place{x:9787.5,..dock()};
+        let (x,y,layer)=crate::harbor::arrival(0).unwrap();let captain=Place{x,y,layer,..dock()};
         let buy=|destination,order|Action::Travel{destination,order};
         let finish=|order,cancel|Action::FinishTravel{order,cancel};
         game.act(1,captain,None,buy(1,0),0,false,&mut rng);
@@ -1639,13 +1636,7 @@ mod tests {
     }
     #[test]
     fn extended_pier_is_fishable_but_boarding_slip_is_not() {
-        for (cx,cy) in crate::harbor::SECTORS {
-            let x = (cx as f32+0.5)*25.;
-            let y = (cy as f32+0.5)*25.;
-            for (dx,dy,valid) in [(162.5,-12.5,true),(300.,0.,true),(312.4,12.4,true),(312.5,0.,false),(300.,25.,false),(162.4,0.,false)] {
-                assert_eq!(Place{x:x+dx,y:y+dy,..dock()}.dock(), valid && cx==380);
-            }
-        }
+        for (x,y,valid) in [(9675.,7625.,true),(9812.5,7637.5,true),(9824.9,7649.9,true),(9825.,7637.5,false),(9812.5,7662.5,false),(9712.5,8262.5,false)] {assert_eq!(Place{x,y,..dock()}.dock(),valid);}
         let mut g = Fishery::default();
         let mut rng = SplitMix64(42);
         g.act(1, Place { x: 9812.5, ..dock() }, None, Action::Cast, 0, false, &mut rng);

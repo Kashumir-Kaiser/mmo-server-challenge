@@ -17,7 +17,7 @@ import { castAvailability, castNotice, createCastRequest } from "./cast-state.js
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
 import {SKILL_KEYS} from "./skill-catalog.js";
-import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight } from "./world-layout.js";
+import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight, STARTER_HEAD, STARTER_CAPTAIN, STARTER_FISHING, STARTER_BOARDING, STARTER_TOWN, starterMarketAt, starterCaptainAt } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
 import {CENTRAL_ISLANDS,centralAt,centralPort,centralBoarding,centralShop,centralShopAt,centralPier,centralPortAt,centralWaterRegion,centralShoalAt,ferryDestinations,boardingLayer,walkLayer} from "./central-islands.js";
 import {MASTERS,GUESTS,NPCS,masterNear,masterForIsland,masterPosition} from './masters.js';
@@ -84,13 +84,11 @@ resize();
 const harbor=()=>nearestHarbor(x,y);
 const district=()=>nearestDistrict(x,y);
 function atShop(){
-  const d=districtAt(x,y);
-  return centralShopAt(x,y,layer)||layer===0&&!!d&&Math.hypot(x-d.x-200,y-d.y+25)<=39;
+  return centralShopAt(x,y,layer)||starterMarketAt(x,y,layer);
 }
 function ferryOrigin(){
   const central=centralPortAt(x,y,layer);if(central)return central.id;
-  const d=districtAt(x,y);
-  return layer===0&&!!d?.coastal&&Math.hypot(x-d.x-275,y-d.y)<=26?0:null;
+  return starterCaptainAt(x,y,layer)?0:null;
 }
 function atCaptain(){return ferryOrigin()!==null;}
 let ferryPending=null,ferryRide=null,ferryFinish=null,lastFerryOrigin=null,activeMaster=null,activeQuestId=null,masterPending=null,questRefreshAt=-Infinity,schoolLedgerStamp="",supplyPending=null;
@@ -752,9 +750,9 @@ function talkNearby(){
   talkTo(npc);
 }
 function nearbySign(){
-  const d=districtAt(x,y);
-  if(!d)return null;
-  return village.signs.find(([dx,dy])=>Math.hypot(x-d.x-dx*25+6,y-d.y-dy*25+6)<17);
+  if(layer!==0)return null;
+  const sign=STARTER_TOWN.props.find(([a,b,k])=>k==='sign'&&Math.hypot(x-(a+.5)*25,y-(b+.5)*25)<28);
+  return sign?[sign[0],sign[1],sign[3]]:null;
 }
 function meetMaster(master){
   if(!me||fight||masterNear(x,y,layer)?.id!==master.id)return;
@@ -880,7 +878,7 @@ function renderSchoolLedger(){
 $("master-advice").onclick=()=>{if(activeMaster)$("master-speech").textContent=activeMaster.advice;};
 $("master-bye").onclick=()=>showPanel(null);
 function ferryGoal(destination){
-  if(destination===0)return {x:9787.5,y:7637.5,layer:0};
+  if(destination===0)return {...STARTER_CAPTAIN,layer:0};
   const i=CENTRAL_ISLANDS.find(i=>i.id===destination);return i?{...centralPort(i),layer:3}:null;
 }
 function ferryName(id){return id===0?'Ternhaven':CENTRAL_ISLANDS.find(i=>i.id===id)?.name??'Harbor';}
@@ -1118,10 +1116,10 @@ function scene(now) {
     if(panel==='skills')skillUI.renderTree(now);
   }
   if(now-mapAt>=140){
-    let target=seekHead?{x:d.x-75,y:d.y+75,label:"Old Tern"}:
-      inventory?.quest==="active"?{x:h.x+200,y:h.y,label:"Eastern fishing pier"}:
-      inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{x:h.x+275,y:h.y,label:"Ferry to the four islands"}:{x:h.x+300,y:h.y+25,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
-        {x:d.x-75,y:d.y+75,label:"Old Tern"};
+    let target=seekHead?{...STARTER_HEAD,label:"Old Tern"}:
+      inventory?.quest==="active"?{...STARTER_FISHING,label:"Beginner fishing pier"}:
+      inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{...STARTER_CAPTAIN,label:"Ferry to the four islands"}:{...STARTER_BOARDING,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
+        {...STARTER_HEAD,label:"Old Tern"};
     const localMaster=central&&masterForIsland(central.id);
     if(layer===3&&localMaster){
       const guide=schoolGuide(inventory,localMaster,tick);

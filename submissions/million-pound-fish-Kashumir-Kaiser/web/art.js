@@ -7,9 +7,9 @@ import { createBossArt, bossPose, regionalBossPose, drawRegionalWake, landingDur
 import {bossBySpecies,bossNear} from './boss-catalog.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
-import { villageFill, createVillageFillArt } from './village-fill.js';
+import { createVillageFillArt } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
-import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock } from './world-layout.js';
+import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter } from './world-layout.js';
 import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
 import {NPCS,masterPosition,masterHomeAt} from './masters.js';
@@ -517,26 +517,14 @@ export function createWorldArt(ctx, mask, village) {
       c.waves.push([sx+h%4,sy+5+((h>>>8)%15),0,0,h>>>12,span]);
     }
   }
-  // Main's shared village coordinates are authoritative for scenery and NPC
-  // routes. Region colors and ornamentation never alter those coordinates.
-  const fill=villageFill(village),fillArt=createVillageFillArt(sprite,blit);
-  const key=(x,y)=>x+','+y,roads=new Set();
-  for(const [x0,y0,x1,y1] of village.roads){
-    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++)roads.add(key(x,y));
-  }
-  const beds=new Set(village.beds.map(([x,y])=>key(x,y)));
-  const groves=new Map(village.trees.map(([x,y,kind])=>[key(x,y),kind]));
-  const boards=new Set(village.signs.map(([x,y])=>key(x,y)));
-  function roadAt(x,y){
-    const d=districtCell(x,y);
-    return arterialRoad(x,y)||!!d&&roads.has(key(x-d.cx,y-d.cy));
-  }
+  const fillArt=createVillageFillArt(sprite,blit);
+  const roadAt=arterialRoad;
   function paintRoad(g,x,y,sx,sy,seed,theme){
     if(!roadAt(x,y))return;
     const palette=coastalThemes[theme],rect=(dx,dy,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+dx,sy+dy,w,h);};
     {
       const west=roadAt(x-1,y),east=roadAt(x+1,y);
-      const north=roadAt(x,y-1),south=roadAt(x,y+1);
+      const north=roadAt(x,y-1)||['home','cottage'].includes(starterProp(x,y-1)?.[2]),south=roadAt(x,y+1);
       for(const [inset,color] of [[0,'#8a805f'],[1,palette.path],[3,coastalMix(palette.path,'#e4d0a3',.35)]]){
         const lo=9+inset,hi=23-inset;
         rect(west?0:lo,lo,(east?32:hi)-(west?0:lo),hi-lo,color);
@@ -549,35 +537,23 @@ export function createWorldArt(ctx, mask, village) {
     }
   }
   function paintVillage(g,x,y,sx,sy,seed,theme,decor){
-    const cell=key(x,y),palette=coastalThemes[theme];
-    const rect=(dx,dy,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+dx,sy+dy,w,h);};
-    if(x===-2&&y===1){rect(3,19,25,9,'#788b5e');decor('well',3,3);}
-    if(x===-1&&y===2)for(const top of [5,20])decor('bench',5,top);
-    const house=homeSlots.findIndex(([hx,hy])=>hx===x&&hy===y);
-    if(house>=0){decor('home',0,0,{job:house});return;}
-    if(groves.has(cell)){if(theme===1||theme===3)decor('palm',0,-12);else decor('tree',6,5,{variant:groves.get(cell)});return;}
-    if(beds.has(cell)){
+    const prop=starterProp(x,y);if(!prop)return;
+    const [, ,kind,v]=prop,palette=coastalThemes[theme];
+    const rect=(u,z,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+z,w,h);};
+    if(kind==='home'||kind==='cottage'){
+      rect(10,22,12,10,palette.path);rect(12,25,8,7,'#c5ad7e');
+      if(kind==='home')decor('home',0,0,{job:v});
+      else {decor('cottage',2,0,{variant:v});if(seed%2===0)decor('fence',4,0);decor(seed%2?'barrel':'crate',seed%2?0:24,20);}
+    }else if(kind==='tree')decor('tree',6,5,{variant:v});
+    else if(kind==='bed'){
       rect(2,3,28,8,'#876647');rect(3,4,26,6,'#674f3e');rect(3,3,26,1,'#b79465');
-      for(let i=0;i<7;i++){
-        const bx=4+i*3,by=3+(i%2);
-        rect(bx+1,by,1,5,'#59864c');rect(bx,by-1,3,2,[palette.flower,'#f5cd7d','#e5b4cd'][(seed+i)%3]);
-        rect(bx+1,by-1,1,1,'#fff0b5');
-      }
-    }
-    if(fill.plots.has(cell)){
-      const variant=(fill.plots.get(cell)+(seed>>>12))%4;
-      rect(11,27,10,5,palette.path);
-      decor('cottage',2,0,{variant});
-      // Side-yard details remain inside the same cosmetic plot.
-      decor(seed%2?'barrel':'crate',seed%2?0:24,20);
-      if(seed%3!==0)decor('fence',4,0);
-    }
-    const lamp=fill.lamps.get(cell);
-    if(lamp&&!roads.has(cell)&&!boards.has(cell))decor('lamp',...lamp);
-    if(beds.has(cell))decor('fence',4,10);
-    if(boards.has(cell))decor('sign',1,1);
-    if(x===4&&y===1)decor('prop',1,3,{variant:0});
-    // All lamps use the validated off-road verge layout above.
+      for(let i=0;i<7;i++){rect(5+i*3,4,1,5,'#59864c');rect(4+i*3,3+(i%2),3,2,[palette.flower,'#f5cd7d','#e5b4cd'][(seed+i)%3]);}
+      decor('fence',4,10);
+    }else if(kind==='lamp')decor('lamp',12,8);
+    else if(kind==='sign')decor('sign',1,1);
+    else if(kind==='well')decor('well',3,3);
+    else if(kind==='bench')decor('bench',5,13);
+    else if(kind==='crate')decor('crate',10,13);
   }
   function drawVillageFixture(kind,x,y,now){
     const r=(u,v,w,h,c)=>{ctx.fillStyle=c;ctx.fillRect(x+u,y+v,w,h);};
@@ -631,18 +607,13 @@ export function createWorldArt(ctx, mask, village) {
       }else if(submerged&&m===6){
         deepArt.paintTile(g,sx,sy,x,y,h,c.deep);
         waveCandidate(c,x,y,sx,sy,m,h,null);
-      }else if(coastal&&dy===-1 && dx>=8 && dx<=11){
-        blit(g,water[0][h%4],sx,sy);
-        if(dx===8){
-          blit(g,dock[h%3],sx,sy);decor('home',0,0,{job:0});
-        }else{
-          // Split into the existing three cells so chunk seams do not hide the ferry.
-          decor('ferry',0,0,{part:dx-9});
-        }
-      }else if(coastal&&dy===0 && dx>=7 && dx<=12 && m===1){
-        blit(g,dx===12?boarding:dock[h%3],sx,sy);
-        if(dx===7)decor('sign',9,0);
-        if(dx===10)decor('lamp',3,-14);
+      }else if(pierPart(x,y)==='ferry'){
+        blit(g,water[0][h%4],sx,sy);decor('ferry',0,0,{part:x-389});
+      }else if(pierPart(x,y)==='pier'&&m===1){
+        blit(g,x===392?boarding:dock[h%3],sx,sy);
+        if(x===387)decor('sign',9,0);
+        if(x===390)decor('lamp',3,-14);
+        if(y===STARTER_TOWN.ferryRow){g.fillStyle='#547c79';g.fillRect(sx+2,sy+8,28,3);}
       }else if(m===1||m===0){
         const tile=coastTile(x,y);
         const beach=beachBand(x,y),height=ridgeHeight(x,y);
@@ -652,7 +623,7 @@ export function createWorldArt(ctx, mask, village) {
         paintCoast(g,x,y,sx,sy,tile,m);
         if(palmCell(x,y))decor('palm',0,-12);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
-        if(coastal&&dx===6&&dy===0){
+        if(x===386&&(y===STARTER_TOWN.fishingRow||y===STARTER_TOWN.ferryRow)){
           // Three boards taper into the sand before the full-width pier.
           for(let k=0;k<3;k++){
             g.fillStyle='#8c694c';g.fillRect(sx+12+k*7,sy+7-k*2,6,18+k*4);
@@ -660,7 +631,7 @@ export function createWorldArt(ctx, mask, village) {
           }
         }
         if(m===1)paintRoad(g,x,y,sx,sy,h,theme);
-        if(d)paintVillage(g,dx,dy,sx,sy,h,theme,decor);
+        paintVillage(g,x,y,sx,sy,h,theme,decor);
       } else if(m===3||m===10){
         blit(g,water[0][h%4],sx,sy);
         g.fillStyle='#a2c7b4';
@@ -785,8 +756,7 @@ export function createWorldArt(ctx, mask, village) {
     {name:'Kai',role:'Dockhand',lines:['Another crate, another tide. Good to see a new face!','The gulls steal more bait than the fish around here.']},
     {name:'Luma',role:'Villager',lines:['I collect shells with little spirals. Each one is a tiny sea story.','Look for the lavender roof. That is where I keep my treasures.']},
   ];
-  const guide={name:'Harbor guide',role:'Town guide',lines:['Follow the main avenue east to the fishing quay.','Finish Old Tern’s quest before launching a boat or paying the ferry captain.']};
-  const townActors=STARTER_SECTORS.flatMap(([ix,iy])=>characters.map((character,job)=>({character:job===3&&ix!==2?guide:character,job,ix,iy,village:iy*3+ix,visible:false})));
+  const townActors=STARTER_TOWN.actors.map(n=>({character:n.name?{name:n.name,role:n.role,lines:n.lines}:characters[n.job],job:n.job,village:100+n.id,path:n.path.map(cellCenter),visible:false}));
   townActors.push(...CENTRAL_ISLANDS.flatMap(i=>[
     {character:{name:'Harbor captain',role:'Ferry captain',lines:['Choose your next island or return to Ternhaven.']},job:3,village:12+i.id,position:centralPort(i)},
     {character:{name:'Island merchant',role:'Fishmonger',lines:['Sell your catches or commission better fishing gear here.']},job:0,village:12+i.id,position:centralShop(i)}
@@ -795,29 +765,27 @@ export function createWorldArt(ctx, mask, village) {
   function town(now,x,y,layer,defer=false){
     for(const npc of townActors)npc.visible=false;
     const visible=[];
-    if(layer===2)return visible;
+    if(!walkLayer(layer))return visible;
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE);
     for(const npc of townActors){
       if(npc.position){
+        if(layer!==3)continue;
         const {x:wx,y:wy}=npc.position,px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
         if(px<-25||px>W+25||py<-25||py>H+25)continue;
         Object.assign(npc,{visible:true,wx,wy,px,py,now,sprite:npc.master?null:towns[npc.job][0][3+Math.floor(now/650)%2]});
         visible.push(npc);if(!defer)drawTownActor(npc);continue;
       }
-      const {ix,iy}=npc,{x:cx,y:cy}=districtCenter(ix,iy);
-      if(Math.abs(cx-x)>W/(2*SCALE)+340||Math.abs(cy-y)>H/(2*SCALE)+200)continue;
-      const [bx,by,length]=village.people[npc.job],seed=hash(ix*11+npc.job,iy);
-      // Walk the whole route at constant speed and pause only at its ends.
-      const duration=length*55,pause=1100;
-      const phase=(now+seed%12000)%(2*(duration+pause)),returning=phase>=duration+pause;
-      const progress=clamp(phase-(returning?duration+pause:0)-pause,0,duration);
-      const distance=returning?length-progress/55:progress/55;
-      const wx=cx+bx+distance,wy=cy+by;
+      if(layer!==0)continue;
+      const path=npc.path,seed=hash(npc.village,39),speed=npc.job===9||npc.job===10?28:npc.job===13?11:18;
+      let length=0;for(let i=1;i<path.length;i++)length+=Math.hypot(path[i].x-path[i-1].x,path[i].y-path[i-1].y);
+      const duration=length/speed*1000,pause=1600,phase=(now+seed%18000)%(2*(duration+pause)),returning=phase>=duration+pause;
+      const elapsed=clamp(phase-(returning?duration+pause:0)-pause,0,duration),distance=returning?length-elapsed*speed/1000:elapsed*speed/1000;
+      let remaining=distance,wx=path[0].x,wy=path[0].y,dir=0;
+      for(let j=1;j<path.length;j++){const a=path[j-1],b=path[j],d=Math.hypot(b.x-a.x,b.y-a.y);if(remaining<=d||j===path.length-1){const t=d?clamp(remaining/d,0,1):0;wx=a.x+(b.x-a.x)*t;wy=a.y+(b.y-a.y)*t;dir=Number((b.x<a.x)!==returning);break;}remaining-=d;}
       const px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
       if(px<-25||px>W+25||py<-25||py>H+25||!(tileMask(Math.floor(wx/25),Math.floor(wy/25))&1))continue;
-      const walking=progress>0&&progress<duration;
-      const frame=walking?1+Math.floor(distance/4)%2:npc.job<4?3+Math.floor((now+seed%900)/650)%2:0;
-      Object.assign(npc,{visible:true,wx,wy,px,py,village:iy*3+ix,sprite:towns[npc.job][returning&&length?1:0][frame]});
+      const walking=elapsed>0&&elapsed<duration,frame=walking?1+Math.floor(distance/4)%2:npc.job<5?3+Math.floor((now+seed%900)/650)%2:0;
+      Object.assign(npc,{visible:true,wx,wy,px,py,now,sprite:towns[npc.job]?.[dir][frame]??towns[6][dir][frame]});
       visible.push(npc);
       if(!defer)drawTownActor(npc);
     }

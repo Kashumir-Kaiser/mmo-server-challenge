@@ -9,7 +9,8 @@ ROWS = (305, 330, 355, 380)
 COAST_PROFILE = [[244,322,328],[249,308,344],[257,294,353],[265,283,369],[275,276,379],[285,263,386],[295,260,393],[306,267,394],[317,278,391],[327,283,394],[337,274,392],[347,260,394],[357,254,393],[367,266,394],[377,283,394],[386,299,392],[392,309,390],[395,323,383],[398,341,364]]
 RIDGE_PEAKS = [[296,279,12,15],[292,300,12,16],[305,321,11,16],[294,344,13,16],[283,358,11,12]]
 ABYSS_X, ABYSS_Y, ABYSS_RADIUS = 42, 42, 34
-BLOCKED = {tuple(c[:2]) for c in village['homes'] + village['trees'] + village['cottages']}
+TOWN = json.loads((root / 'web' / 'starter-town.json').read_text())
+BLOCKED = {tuple(c[:2]) for c in TOWN['props'] if c[2] in ('home','cottage','tree','well')}
 CENTRAL_ISLANDS = json.loads((root / 'web' / 'central-islands.json').read_text())
 OCEAN_ROCKS = {tuple(p) for p in json.loads((root / 'web' / 'ocean-rocks.json').read_text())}
 CENTRAL_CELLS = {}
@@ -49,7 +50,7 @@ COAST_ROWS = [coast_row(y) for y in range(400)]
 def mainland(x, y):
     bounds = COAST_ROWS[y] if 0 <= y < 400 else None
     return bool(bounds and bounds[0] <= x <= bounds[1]
-                and not (x >= 387 and any(abs(y-c) <= 2 for c in ROWS)))
+                and not (x >= 387 and any(abs(y-c) <= 2 for c in (TOWN['fishingRow'], TOWN['ferryRow']))))
 
 def ridge_height(x, y):
     if not mainland(x, y) or district(x, y):
@@ -79,19 +80,10 @@ def palm_cell(x, y):
 def terrain(x, y):
     if (x,y) in CENTRAL_CELLS: return CENTRAL_CELLS[x,y]
     if (x,y) in OCEAN_ROCKS: return 0
-    d = district(x, y)
-    if d:
-        cx, cy, coastal = d
-        dx, dy = x-cx, y-cy
-        if (dx, dy) in BLOCKED:
-            return 0
-        if coastal:
-            if dy == -1 and 9 <= dx <= 11:
-                return 0
-            if dy == 0 and 7 <= dx <= 12:
-                return 1
-            if dy == 1 and dx == 12:
-                return 3
+    if (x,y) in BLOCKED: return 0
+    if y == TOWN['ferryRow'] - 1 and 389 <= x <= 391: return 0
+    if y in (TOWN['fishingRow'], TOWN['ferryRow']) and 387 <= x <= 392: return 1
+    if x == 392 and y in (TOWN['fishingRow']+1, TOWN['ferryRow']+1): return 3
     if mainland(x,y):
         return 0 if ridge_height(x,y)>=10 or palm_cell(x,y) else 1
     return 6 if (x-ABYSS_X)**2+(y-ABYSS_Y)**2 <= ABYSS_RADIUS**2 else 2

@@ -1,5 +1,5 @@
 // A shared explored-cell atlas drives both map views. Panning only samples it.
-import {oceanRock} from './world-layout.js';
+import {oceanRock,arterialRoad,pierPart} from './world-layout.js';
 import { beachBand, ridgeHeight, palmCell } from './world-layout.js';
 import {centralCell,centralBeach,CENTRAL_ISLANDS,centralShoal} from './central-islands.js';
 import {masterHomeAt} from './masters.js';
@@ -19,7 +19,7 @@ export function harborChart(mini,chart,storage){
     if(!dirty||!key)return;
     try{storage.setItem(key,btoa(String.fromCharCode(...seen)));dirty=false;}catch{}
   }
-  function paint(x,y,mask){const m=mask(x,y),height=ridgeHeight(x,y),c=centralCell(x,y);ink.fillStyle=oceanRock(x,y)?'#85969a':c?(c.kind==='slip'?'#e2ca98':c.kind==='pier'?'#b18f62':c.kind==='home'?(masterHomeAt(x,y)?'#e5bb70':'#98765a'):c.kind==='tree'?'#466e53':c.kind==='rock'?'#92928a':c.kind==='feature'?(c.feature==='pond'?'#589789':'#c9b18a'):c.kind==='road'?c.island.colors[2]:centralBeach(x,y)?'#e6cc98':c.island.colors[0]):m===6?trenchSurfaceColors[trenchDepth(x,y)]:height>=10?'#aaa89b':height>=5?'#898a78':height>0?'#819161':palmCell(x,y)?'#557e53':m===1&&beachBand(x,y)?'#e6cc98':colors[m];ink.fillRect(x,y,1,1);}
+  function paint(x,y,mask){const m=mask(x,y),height=ridgeHeight(x,y),c=centralCell(x,y);ink.fillStyle=oceanRock(x,y)?'#85969a':c?(c.kind==='slip'?'#e2ca98':c.kind==='pier'?'#b18f62':c.kind==='home'?(masterHomeAt(x,y)?'#e5bb70':'#98765a'):c.kind==='tree'?'#466e53':c.kind==='rock'?'#92928a':c.kind==='feature'?(c.feature==='pond'?'#589789':'#c9b18a'):c.kind==='road'?c.island.colors[2]:centralBeach(x,y)?'#e6cc98':c.island.colors[0]):pierPart(x,y)==='pier'?'#bd9867':arterialRoad(x,y)?'#c9b489':m===6?trenchSurfaceColors[trenchDepth(x,y)]:height>=10?'#aaa89b':height>=5?'#898a78':height>0?'#819161':palmCell(x,y)?'#557e53':m===1&&beachBand(x,y)?'#e6cc98':colors[m];ink.fillRect(x,y,1,1);}
   function reset(token,mask){
     save();key=token?"mpf-chart-v5-"+token:"";last=-1;dirty=false;
     seen=new Uint8Array(GRID*GRID/8);ink.fillStyle=FOG;ink.fillRect(0,0,GRID,GRID);

@@ -1,15 +1,23 @@
 //! One contiguous starter island. Matches tools/map.py and web/world-layout.js.
-pub const COLS: [u32;3] = [330,355,380];
-pub const ROWS: [u32;4] = [305,330,355,380];
-pub const SECTORS: [(u32,u32);12] = [(330,305),(355,305),(380,305),(330,330),(355,330),(380,330),(330,355),(355,355),(380,355),(330,380),(355,380),(380,380)];
+#[derive(serde::Deserialize)]
+#[serde(rename_all="camelCase")]
+struct Town { head:[i32;2],market:[i32;2],captain:[i32;2],fishing_row:i32,spawns:Vec<[i32;2]> }
+fn town()->&'static Town {
+    static DATA:std::sync::OnceLock<Town>=std::sync::OnceLock::new();
+    DATA.get_or_init(||serde_json::from_str(include_str!("../../../web/starter-town.json")).expect("starter town"))
+}
+pub fn spawn_count()->usize{town().spawns.len()}
+pub fn head(x:f32,y:f32)->bool{let [a,b]=town().head;let(u,v)=center(a,b);(x-u).hypot(y-v)<=44.}
+pub fn market(x:f32,y:f32)->bool{let [a,b]=town().market;let(u,v)=center(a,b);(x-u).hypot(y-v)<=39.}
+pub fn fishing_pier(x:f32,y:f32)->bool{(9675.0..9825.0).contains(&x)&&((town().fishing_row as f32)*25.0..((town().fishing_row+1) as f32)*25.0).contains(&y)}
 pub const FERRY_FARE: u64 = 25;
 // The ferry connects physical harbors, never the endgame trench.
 pub fn arrival(id:u8)->Option<(f32,f32,u8)> {
-    if id==0 {return Some((9787.5,7637.5,0));}
+    if id==0 {let [a,b]=town().captain;let(x,y)=center(a,b);return Some((x,y,0));}
     islands().iter().find(|i|i.id==id).map(|i| {let (x,y)=center(i.cx+i.edge+3,i.cy);(x,y,3)})
 }
 pub fn port_at(x:f32,y:f32,layer:u8)->Option<u8> {
-    if layer==0 && district(x,y).is_some_and(|(cx,cy,coastal)|coastal&&(x-cx-275.).hypot(y-cy)<=26.) {return Some(0);}
+    if layer==0 {let [a,b]=town().captain;let(u,v)=center(a,b);return if (x-u).hypot(y-v)<=26.{Some(0)}else{None};}
     if layer!=3 {return None;}
     islands().iter().find(|i| {let (cx,cy)=center(i.cx+i.edge+3,i.cy);(x-cx).hypot(y-cy)<=26.}).map(|i|i.id)
 }
@@ -30,17 +38,7 @@ pub fn central_pier(x:f32,y:f32)->bool {
 }
 #[cfg(test)]
 const ABYSS_CENTER: (f32,f32) = (1050.,1050.);
-pub fn district(x:f32,y:f32)->Option<(f32,f32,bool)> {
-    if !x.is_finite() || !y.is_finite() {return None;}
-    let ix=(((x/25.).floor()-318.)/25.).floor() as i32;
-    let iy=(((y/25.).floor()-293.)/25.).floor() as i32;
-    if !(0..3).contains(&ix) || !(0..4).contains(&iy) {return None;}
-    Some(((COLS[ix as usize] as f32+0.5)*25.,(ROWS[iy as usize] as f32+0.5)*25.,ix==2))
-}
-pub fn spawn(index:usize)->(f32,f32) {
-    let (x,y)=SECTORS[index % SECTORS.len()];
-    ((x as f32+0.5)*25.,(y as f32+0.5)*25.)
-}
+pub fn spawn(index:usize)->(f32,f32) {let [x,y]=town().spawns[index % spawn_count()];center(x,y)}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,17 +48,12 @@ mod tests {
         let map=TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
         map.validate().expect("starter island satisfies official validator");
         assert!(map.is_free(0)); assert!(!map.is_free(1)); assert!(!map.is_free(2)); assert!(!map.is_free(3));
-        for index in 0..SECTORS.len() {
-            let (x,y)=spawn(index);
-            assert!(map.allowed_at(x,y,0)); assert!(!map.allowed_at(x,y,1));
-            let (cx,cy,coastal)=district(x,y).unwrap();
-            assert_eq!((x,y),(cx,cy));
-            if coastal {
-                assert!(map.allowed_at(x+300.,y,0)); assert!(!map.allowed_at(x+300.,y,1));
-                assert!(map.allowed_at(x+300.,y+25.,0)); assert!(map.allowed_at(x+300.,y+25.,1));
-            }
-        }
-        assert!(district(612.5,612.5).is_none());
+        assert_eq!(spawn_count(),12);
+        for index in 0..spawn_count(){let(x,y)=spawn(index);assert!(map.allowed_at(x,y,0));assert!(!map.allowed_at(x,y,1));assert!((x-9437.5).hypot(y-7712.5)<180.);}
+        assert!(head(9437.5,7712.5));assert!(!head(8812.5,7712.5));
+        assert!(market(9712.5,7637.5));assert!(!market(9712.5,8262.5));
+        assert!(fishing_pier(9712.5,7637.5));assert!(!fishing_pier(9712.5,8262.5));
+        for y in [7637.5,8262.5]{assert!(map.allowed_at(9812.5,y,0));assert!(map.allowed_at(9812.5,y+25.,1));}
         let (x,y,l)=arrival(0).unwrap();
         assert_eq!(port_at(x,y,l),Some(0));assert!(map.allowed_at(x,y,l));assert!(arrival(255).is_none());
         assert!(map.allowed_at(ABYSS_CENTER.0,ABYSS_CENTER.1,1));
