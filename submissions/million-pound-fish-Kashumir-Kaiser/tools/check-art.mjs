@@ -49,7 +49,7 @@ for(const [ix,iy] of HARBOR_SECTORS){
   assert(boardBlits.slice(before).some(([x,y,w,h])=>x===(cx%8)*32&&y===(cy%8)*32&&w===32&&h===32),"Full solid pier cap blitted at "+ix+","+iy);
   assert(!boardBlits.slice(before).some(([x,y,w,h])=>x===(cx%8)*32&&y===((cy+1)%8)*32&&w===32&&h===32),"Shared slip must not have solid deck");
 }
-console.log('Solid pier caps and separate water slips verified at all four Ternhaven quays.');
+console.log('Solid pier caps and separate water slips verified at both Ternhaven quays.');
 for(const [ix,iy] of HARBOR_SECTORS)for(let bird=0;bird<GULL_COUNT;bird++){
   const period=bird===0?32000:27000,first=gullPose(0,ix,iy,bird),frames=new Set();
   let previous=first,minX=first.wx,maxX=first.wx,minY=first.wy,maxY=first.wy;

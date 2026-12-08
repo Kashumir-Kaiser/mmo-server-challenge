@@ -520,10 +520,27 @@ export function createWorldArt(ctx, mask, village) {
     }
   }
   const fillArt=createVillageFillArt(sprite,blit);
-  const roadAt=arterialRoad;
+  const roadAt=(x,y)=>arterialRoad(x,y)||pierPart(x,y)==='pier';
+  const plazaAt=(x,y)=>x>=374&&x<=380&&y>=304&&y<=306;
   function paintRoad(g,x,y,sx,sy,seed,theme){
     if(!roadAt(x,y))return;
     const palette=coastalThemes[theme],rect=(dx,dy,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+dx,sy+dy,w,h);};
+    if(plazaAt(x,y)){
+      // One paved square: globally aligned masonry, no border at internal cells.
+      rect(0,0,32,32,'#c4b99b');
+      for(let v=0;v<32;v+=4)for(let u=0;u<32;u+=8){
+        const X=x*32+u,Y=y*32+v,n=hash(X>>3,Y>>2);
+        rect(u,v,8,4,['#c7bd9e','#c0b597','#cbbfa2','#bcb196'][n%4]);
+        rect(u,v,8,1,'#b3a78a');
+        rect(u+((Y>>2)&1)*4,v,1,4,'#b3a78a');
+      }
+      const rim=(side,dx,dy)=>{if(plazaAt(x+dx,y+dy))return;
+        const vert=dx!==0,edge=dx>0||dy>0?29:0;
+        const stripe=(a,b)=>vert?rect(edge,a,3,b-a,'#94886b'):rect(a,edge,b-a,3,'#94886b');
+        if(roadAt(x+dx,y+dy)){stripe(0,9);stripe(23,32);}else stripe(0,32);
+      };rim('w',-1,0);rim('e',1,0);rim('n',0,-1);rim('s',0,1);
+      return;
+    }
     {
       const west=roadAt(x-1,y),east=roadAt(x+1,y);
       const north=roadAt(x,y-1)||['home','cottage'].includes(starterProp(x,y-1)?.[2]),south=roadAt(x,y+1);
@@ -582,7 +599,7 @@ export function createWorldArt(ctx, mask, village) {
     if(!c.ambient)c.ambient=[];else c.ambient.length=0;
     for(let j=0;j<CHUNK;j++)for(let i=0;i<CHUNK;i++){
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
-      const d=districtCell(x,y),theme=d?islandIdentity(d.ix,d.iy).theme:0;
+      const d=districtCell(x,y),theme=arterialRoad(x,y)||starterProp(x,y)||pierPart(x,y)?0:d?islandIdentity(d.ix,d.iy).theme:0;
       const decor=(kind,u,v,extra={})=>c.scenery.push({kind,x:sx+u,y:sy+v,theme,seed:h,...extra});
       const region=centralCell(x,y);
       if(oceanRock(x,y)){paintOceanRock(g,sx,sy,x,y,h);}
@@ -625,14 +642,14 @@ export function createWorldArt(ctx, mask, village) {
         paintCoast(g,x,y,sx,sy,tile,m);
         if(palmCell(x,y))decor('palm',0,-12);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
+        if(m===1)paintRoad(g,x,y,sx,sy,h,theme);
         if(x===386&&(y===STARTER_TOWN.fishingRow||y===STARTER_TOWN.ferryRow)){
-          // Three boards taper into the sand before the full-width pier.
+          // The paved road meets a widening timber approach to the pier.
           for(let k=0;k<3;k++){
             g.fillStyle='#8c694c';g.fillRect(sx+12+k*7,sy+7-k*2,6,18+k*4);
             g.fillStyle='#cbab79';g.fillRect(sx+12+k*7,sy+7-k*2,5,16+k*4);
           }
         }
-        if(m===1)paintRoad(g,x,y,sx,sy,h,theme);
         paintVillage(g,x,y,sx,sy,h,theme,decor);
       } else if(m===3||m===10){
         blit(g,water[0][h%4],sx,sy);
