@@ -1114,7 +1114,8 @@ function scene(now) {
     ctx.globalAlpha=.64;drawSelf();ctx.restore();
   }
   for(const npc of villagers){
-    if(Math.hypot(x-npc.wx,y-npc.wy)<95){const state=inventory?.quest;labels.push(()=>art.townLabel(npc,npc.job===4?(state==="ready"?"?":state==="available"?"!":""):npc.master?schoolMarker((()=>{const q=schoolFocus(inventory,npc.master,tick);return q&&schoolProgress(inventory,q,tick);})()):""));}
+    const state=inventory?.quest,marker=npc.job===4?(state==="ready"?"?":state==="available"?"!":""):npc.master?schoolMarker((()=>{const q=schoolFocus(inventory,npc.master,tick);return q&&schoolProgress(inventory,q,tick);})()):"";
+    if(marker||Math.hypot(x-npc.wx,y-npc.wy)<95)labels.push(()=>art.townLabel(npc,marker));
   }
   skillUI.drawPulse(ctx,W/2,H/2,now);
   if(visualLanding){

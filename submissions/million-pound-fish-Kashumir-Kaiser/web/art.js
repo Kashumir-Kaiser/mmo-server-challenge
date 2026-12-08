@@ -955,10 +955,11 @@ export function createWorldArt(ctx, mask, village) {
     ctx.fillStyle='#18363b';ctx.fillText(label,npc.px+1,npc.py-27);
     ctx.fillStyle=marker?'#ffdc82':'#f1deb0';ctx.fillText(label,npc.px,npc.py-28);
     if(marker){
-      const y=npc.py-43;
-      ctx.fillStyle='#263e41';ctx.fillRect(npc.px-5,y,11,11);
-      ctx.fillStyle=marker==='?'?'#b6d6ac':'#f6cf83';ctx.fillRect(npc.px-4,y+1,9,9);
-      ctx.fillStyle='#263e41';ctx.fillText(marker,npc.px,y+8);
+      const x=npc.px,y=npc.py-58+Math.round(2*Math.sin(npc.now/280));
+      ctx.fillStyle='#10292f';ctx.fillRect(x-12,y,24,24);ctx.fillRect(x-3,y+24,6,3);ctx.fillRect(x-1,y+27,2,2);
+      ctx.fillStyle=marker==='?'?'#8cf5b1':'#ffda36';ctx.fillRect(x-10,y+2,20,20);
+      ctx.fillStyle='#fff5c6';ctx.fillRect(x-9,y+3,18,2);
+      ctx.fillStyle='#132e35';ctx.font='bold 19px monospace';ctx.fillText(marker,x,y+19);
     }
   }
   // Reuse district actor records; local proximity and sprite hit tests.
@@ -968,7 +969,7 @@ export function createWorldArt(ctx, mask, village) {
       if(!npc.visible||(job>=0&&npc.job!==job)||(village>=0&&npc.village!==village))continue;
       if(px!==null){
         const body=Math.abs(px-npc.px)<=15&&py>=npc.py-32&&py<=npc.py+5;
-        const questMarker=(npc.job===4||npc.master)&&Math.abs(px-npc.px)<=8&&py>=npc.py-45&&py<=npc.py-32;
+        const questMarker=(npc.job===4||npc.master)&&Math.abs(px-npc.px)<=13&&py>=npc.py-61&&py<=npc.py-29;
         if(!body&&!questMarker)continue;
       }
       const d=(npc.wx-x)**2+(npc.wy-y)**2;
