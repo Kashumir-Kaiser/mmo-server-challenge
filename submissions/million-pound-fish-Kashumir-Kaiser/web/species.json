@@ -372,5 +372,97 @@
     ],
     "pattern": "glint",
     "behavior": "Three-phase Leviathan encounter"
+  },
+  {
+    "id": 18,
+    "region": 1,
+    "name": "Horned Dragon Carp",
+    "rarity": "Boss",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 10000,
+    "max": 10000,
+    "pulls": 16,
+    "price": 100,
+    "part_yield": 6,
+    "shape": 3,
+    "colors": [
+      "#4b2927",
+      "#ce6b39",
+      "#ffe1a0",
+      "#ffd067"
+    ],
+    "pattern": "horn",
+    "behavior": "Three-phase regional challenge. Requires the school's permanent permit.",
+    "boss": 1
+  },
+  {
+    "id": 19,
+    "region": 2,
+    "name": "Twin-Soul Koi",
+    "rarity": "Boss",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 12000,
+    "max": 12000,
+    "pulls": 18,
+    "price": 100,
+    "part_yield": 6,
+    "shape": 0,
+    "colors": [
+      "#273a4d",
+      "#b6d0db",
+      "#f7f1d9",
+      "#c2a4e8"
+    ],
+    "pattern": "patch",
+    "behavior": "Three-phase regional challenge. Requires the school's permanent permit.",
+    "boss": 2
+  },
+  {
+    "id": 20,
+    "region": 3,
+    "name": "Jadeback Guardian",
+    "rarity": "Boss",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 15000,
+    "max": 15000,
+    "pulls": 20,
+    "price": 100,
+    "part_yield": 6,
+    "shape": 5,
+    "colors": [
+      "#28463d",
+      "#608f51",
+      "#e4cc91",
+      "#a8dd82"
+    ],
+    "pattern": "scales",
+    "behavior": "Three-phase regional challenge. Requires the school's permanent permit.",
+    "boss": 3
+  },
+  {
+    "id": 21,
+    "region": 4,
+    "name": "Thunderjaw Shark",
+    "rarity": "Boss",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 18000,
+    "max": 18000,
+    "pulls": 22,
+    "price": 100,
+    "part_yield": 6,
+    "shape": 6,
+    "colors": [
+      "#253247",
+      "#657ab4",
+      "#d5e6ef",
+      "#e9c768"
+    ],
+    "pattern": "lightning",
+    "behavior": "Three-phase regional challenge. Requires the school's permanent permit.",
+    "boss": 4
   }
 ]

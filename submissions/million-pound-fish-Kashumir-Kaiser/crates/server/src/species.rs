@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 use tide::rng::SplitMix64;
 
-pub const COUNT:usize=17;
+pub const COUNT:usize=21;
 pub const LEVIATHAN:u8=17;
 #[derive(Debug,Deserialize)]
 pub struct Species{
@@ -31,6 +31,7 @@ fn catalog()->&'static [Species;COUNT]{
             assert_eq!(defs.iter().filter(|s|s.region==r).map(|s|s.shoal_chance).sum::<u32>(),100);
         }
         for s in &defs[4..16]{assert!((1..=3).contains(&s.part_yield));}
+        for s in &defs[17..]{assert_eq!(s.chance,0);assert_eq!(s.shoal_chance,0);assert_eq!(s.part_yield,6);}
         defs
     })
 }

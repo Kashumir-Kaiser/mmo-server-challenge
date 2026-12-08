@@ -18,6 +18,7 @@ mod quest;
 mod species;
 mod equipment;
 mod skills;
+mod bosses;
 mod harbor;
 mod game;
 mod net;

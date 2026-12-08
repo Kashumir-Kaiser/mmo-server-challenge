@@ -181,6 +181,8 @@ impl Book{
     }
     pub fn unlocks(&self)->u16{self.unlocks}
     pub fn permits(&self)->u8{self.permits}
+    #[cfg(test)]
+    pub(crate) fn test_grant_permit(&mut self,id:u8){assert!((1..=4).contains(&id));self.permits|=1u8<<(id-1);}
     // Only the original twelve technique-granting quests participate.
     pub fn completed_mask(&self)->u16{
         self.progress[..crate::skills::COUNT].iter().enumerate().fold(0,|mask,(i,p)|if p.state==State::Complete{mask|(1u16<<i)}else{mask})

@@ -42,6 +42,7 @@ impl Place {
 pub enum Action {
     Resume { token: Option<String> },
     Cast,
+    CastBoss { boss:u8 },
     Invite { target: u32 },
     Join { target: u32 },
     Leave,
@@ -94,6 +95,7 @@ struct Gear {
     blueprints:u8,
     fittings:crate::equipment::Loadout,
     skill_loadout:crate::skills::Loadout,
+    bosses:crate::bosses::Record,
     landed: bool,
     first_fish: FirstFish,
     master_quests: crate::quest::Book,
@@ -323,7 +325,7 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn skill_snapshot(round:u64,m:&Member)->Value{
         json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"damage":m.breaks,"misses":m.misses})
@@ -334,7 +336,7 @@ impl Fishery {
             .iter()
             .map(|m| [m.id, m.role as u32, m.score])
             .collect();
-        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species});
+        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
         for m in &f.members {
             self.out.push((m.id, msg.clone()));
             if self.accounts[&self.tokens[&m.id]].skill_loadout.any(){self.out.push((m.id,Self::skill_snapshot(f.round,m)));}
@@ -473,7 +475,8 @@ impl Fishery {
                 self.inventory(id);
                 self.notice(id, "Passage accepted. Welcome aboard.");
             }
-            Action::Cast => {
+            cast @ (Action::Cast | Action::CastBoss{..}) => {
+                let requested=match cast{Action::CastBoss{boss}=>Some(boss),_=>None};
                 if self.roles.contains_key(&id)
                     || !place.still
                     || (!place.dock() && (place.layer == 0 || place.layer == 3))
@@ -486,9 +489,24 @@ impl Fishery {
                         "A line is already in the water here. Select the angler to join.",
                     );
                 }
-                let boss = place.layer == 2;
                 let region=crate::quest::region(place.x,place.y,place.layer);
-                let fish=crate::species::select(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),boss,rng);
+                let fish=if let Some(id_boss)=requested{
+                    let Some(b)=crate::bosses::definition(id_boss)else{return self.notice(id,"Boss challenge: Unknown challenge.");};
+                    if !crate::bosses::near(b,place.x,place.y,place.layer)||region!=Some(b.id){
+                        return self.notice(id,"Boss challenge: Sail to the marked challenge waters and stop.");
+                    }
+                    if self.fights.values().any(|f|f.species==b.species){
+                        return self.notice(id,"Boss challenge: Another crew is challenging this boss. Join them or wait.");
+                    }
+                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    if let Err(reason)=g.bosses.can_attempt(b,g.master_quests.permits(),tick){
+                        return self.notice(id,&format!("Boss challenge: {reason}"));
+                    }
+                    g.bosses.begin(b,tick);
+                    crate::species::Catch{species:b.species,weight:b.weight,value:b.value,pulls:b.phases[0].pulls}
+                }else{
+                    crate::species::select(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),place.layer==2,rng)
+                };
                 let f = Fight {
                     owner: id,
                     place,
@@ -519,6 +537,7 @@ impl Fishery {
                 };
                 self.roles.insert(id, (id, 1));
                 self.changed.push(id);
+                if requested.is_some(){self.inventory(id);}
                 self.round(f, tick, rng);
             }
             Action::Invite { target } => {
@@ -550,6 +569,15 @@ impl Fishery {
                     self.fights.insert(target, f);
                     return self.notice(id, "That spot is full or out of reach.");
                 }
+                let regional_boss=crate::bosses::by_species(f.species);
+                if let Some(b)=regional_boss{
+                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    if let Err(reason)=g.bosses.can_attempt(b,g.master_quests.permits(),tick){
+                        self.fights.insert(target,f);
+                        return self.notice(id,&format!("Boss challenge: {reason}"));
+                    }
+                    g.bosses.begin(b,tick);
+                }
                 let role = if f.invites.remove(&id) { 2 } else { 3 };
                 f.remaining += 1;
                 f.members.push(Member {
@@ -565,6 +593,7 @@ impl Fishery {
                 });
                 self.roles.insert(id, (target, role));
                 self.changed.push(id);
+                if regional_boss.is_some(){self.inventory(id);}
                 self.broadcast(&f);
                 self.fights.insert(target, f);
             }
@@ -692,6 +721,9 @@ impl Fishery {
         self.deadlines.remove(&(f.end, f.round));
         let mut ranks: Vec<_> = (0..f.members.len()).collect();
         ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
+        let regional_boss=crate::bosses::by_species(f.species);
+        let phase=regional_boss.map(|b|&b.phases[f.phase as usize]);
+        let paired_hit=phase.map_or(false,|p|p.crew_bonus>0)&&f.members.iter().any(|m|m.id==owner&&m.answer.map_or(false,|a|a.1>0))&&f.members.iter().any(|m|m.role==2&&m.answer.map_or(false,|a|a.1>0));
         let (crew_pct,owner_guard)=f.members.iter().fold((0u32,false),|(bonus,guard),m|{
             let (b,g)=m.skills.team(m.answer.map_or(0,|a|a.1));
             (bonus.max(b),guard||g)
@@ -709,7 +741,9 @@ impl Fishery {
                 let (score,pulls)=crate::equipment::success(g.fittings.equipped(),m.role,q,score,1+g.blank as u32);
                 let bonus=effect.score_pct+if m.role!=3{crew_pct}else{0};
                 m.score += score+score*bonus/100;
-                f.remaining = f.remaining.saturating_sub(pulls+effect.pulls);
+                let raw=pulls+effect.pulls;
+                let effective=phase.map_or(raw,|p|p.effective_pulls(q,raw));
+                f.remaining = f.remaining.saturating_sub(effective);
                 if effect.repair>0{
                     effect.applied=m.breaks>0;
                     m.breaks=m.breaks.saturating_sub(effect.repair);
@@ -719,7 +753,7 @@ impl Fishery {
                 // Skill wards and crew protection take priority over the
                 // once-per-encounter fitting guard. Risk damage is separate.
                 if !effect.guard&&!(m.id==owner&&owner_guard)&&!crate::equipment::absorb_miss(g.fittings.equipped(),&mut m.guard_used){
-                    m.breaks=m.breaks.saturating_add(1);
+                    m.breaks=m.breaks.saturating_add(1+phase.map_or(0,|p|p.miss_damage));
                 }
                 m.breaks=m.breaks.saturating_add(effect.extra_damage);
             }
@@ -727,6 +761,16 @@ impl Fishery {
                 if effect.applied{m.applied_skills|=1u16<<(armed-1);}
                 self.out.push((m.id,json!({"type":"skill_result","round":f.round,"skill":armed,"applied":effect.applied,"focus":m.skills.focus})));
             }
+        }
+        if let Some(p)=phase{if paired_hit{f.remaining=f.remaining.saturating_sub(p.crew_bonus);}}
+        // Regional bosses must survive the final counterattack as well as reel in.
+        if regional_boss.is_some()&&f.members[0].breaks>=3+self.accounts[&self.tokens[&owner]].line{
+            self.finish(f,"The boss snapped the owner's line.");return;
+        }
+        if f.remaining==0&&regional_boss.is_some()&&f.phase<2{
+            f.phase+=1;
+            f.remaining=regional_boss.unwrap().phases[f.phase as usize].pulls+(f.members.len()-1) as u32;
+            self.round(f,tick,rng);return;
         }
         if f.remaining == 0 && f.weight == 1_000_000 && f.phase < 2 {
             f.phase += 1;
@@ -752,7 +796,7 @@ impl Fishery {
             let region=f.region;
             for m in &f.members {
                 let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
-                let cash = if m.id == winner {
+                let mut cash = if m.id == winner {
                     g.bag.push((f.weight, f.value, f.species));
                     g.species_seen|=1u32<<(f.species-1);
                     g.blueprints|=crate::species::blueprint(f.species);
@@ -771,13 +815,25 @@ impl Fishery {
                     g.cash += v;
                     v
                 };
+                let mut first_clear=false;
+                if let Some(b)=regional_boss{
+                    if m.id==winner||(m.role==2&&winner==owner&&m.score>0&&m.score as u64*20>=total){
+                        first_clear=g.bosses.clear(b);
+                        if first_clear{
+                            g.cash=g.cash.saturating_add(b.first_coins);
+                            cash=cash.saturating_add(b.first_coins);
+                            let slot=(b.id-1) as usize;
+                            g.regional_parts[slot]=g.regional_parts[slot].saturating_add(b.first_parts);
+                        }
+                    }
+                }
                 if let Some(island)=region {
                     g.master_quests.credit(crate::quest::Event::Catch{island,catch:crate::quest::CatchEvent{won:m.id==winner,owner_won:winner==owner,weight:f.weight,species:f.species,breaks:m.misses,role:m.role,score:m.score,total}});
                     if m.applied_skills!=0&&(m.id==winner||(m.role==2&&winner==owner&&m.score>0&&m.score as u64*20>=total)){
                         g.master_quests.credit(crate::quest::Event::Technique{island,skills:m.applied_skills});
                     }
                 }
-                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash})));
+                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear})));
                 self.inventory(m.id);
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
@@ -1214,6 +1270,39 @@ mod tests {
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
+    fn regional_challenge_requires_permit_and_never_spawns_as_an_ordinary_cast(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(96);
+        let b=crate::bosses::definition(1).unwrap();let (x,y)=crate::bosses::position(b);
+        let at=Place{x,y,layer:1,still:true};
+        game.act(1,at,None,Action::CastBoss{boss:1},0,false,&mut rng);
+        assert!(!game.fights.contains_key(&1));
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        assert!((5..=7).contains(&game.fights[&1].species));
+        game.leave(1);
+        // Seed a completed school for the encounter test; permit gating is
+        // independently exercised by bosses::tests and quest::tests.
+        let key=game.tokens[&1].clone();
+        game.accounts.get_mut(&key).unwrap().master_quests.test_grant_permit(1);
+        game.act(1,at,None,Action::CastBoss{boss:2},2,false,&mut rng);
+        assert!(!game.fights.contains_key(&1));
+        game.act(1,at,None,Action::CastBoss{boss:1},3,false,&mut rng);
+        assert_eq!(game.fights[&1].species,18);assert_eq!(game.fights[&1].remaining,16);
+        game.act(2,at,None,Action::Join{target:1},4,false,&mut rng);
+        assert_eq!(game.role(2),0);
+        for phase in 0..3{
+            let f=game.fights.get_mut(&1).unwrap();
+            assert_eq!(f.phase,phase);f.remaining=1;f.members[0].answer=Some((10,150));
+            game.resolve(1,20+phase as u32*20,&mut rng);
+        }
+        let g=&game.accounts[&key];assert_eq!(g.bag.last(),Some(&(10000,2200,18)));
+        assert_eq!(g.bosses.cleared(),1);assert_eq!(g.cash,200);assert_eq!(g.regional_parts[0],8);
+        game.act(1,at,None,Action::CastBoss{boss:1},61,false,&mut rng);assert!(!game.fights.contains_key(&1));
+        game.act(1,at,None,Action::CastBoss{boss:1},1803,false,&mut rng);
+        for phase in 0..3{let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));game.resolve(1,1820+phase*20,&mut rng);}
+        assert_eq!(game.accounts[&key].cash,200);
+        assert_eq!(game.accounts[&key].regional_parts[0],8);assert_eq!(game.accounts[&key].bag.len(),2);
     }
     #[test]
     fn retired_trace_never_scores() {
