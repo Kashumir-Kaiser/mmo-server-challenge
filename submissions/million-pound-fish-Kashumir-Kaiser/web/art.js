@@ -15,6 +15,7 @@ import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillageP
 import {createDomesticPlan,domesticItems,paintDomesticAnimal,paintDomesticFixture} from './domestic-art.js';
 import {createWildlifePlan,visibleWildlife,paintWildlife} from './wildlife-art.js';
 import {paintQuayDetail} from './quay-art.js';
+import {createGullPlan,visibleCoastalGulls,createGullArt,paintGullSplash} from './gull-art.js';
 import {createSceneryIndex,visibleScenery} from './scenery-index.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory,paintWildGround} from './vegetation-art.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame} from './ambient-art.js';
@@ -429,7 +430,7 @@ export function createWorldArt(ctx, mask, village) {
     const s=people[1][0][0],scale=Math.max(1,Math.floor(Math.min(target.width/s.w,target.height/s.h))),x=Math.floor((target.width-s.w*scale)/2),y=Math.floor((target.height-s.h*scale)/2);
     blit(g,s,x,y,scale);g.fillStyle=hatStyles[visualIndex(style,4)].color;g.fillRect(x+7*scale,y+2*scale,3*scale,scale);
   }
-  const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt(),palms=createPalmArt(sprite);
+  const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt(),palms=createPalmArt(sprite),gullArt=createGullArt(sprite,blit);
   let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0,skyView=null,weatherOverride='auto',reflectionView=null;
   function setWeatherOverride(mode){if(!WEATHER_MODES.includes(mode))return false;weatherOverride=mode;return true;}
   function fishPortrait(target,weight,species){
@@ -448,6 +449,7 @@ export function createWorldArt(ctx, mask, village) {
   const villageGround=createVillageGroundPlan(STARTER_TOWN,tileMask,beachBand,ridgeHeight,pierPart);
   const domestic=createDomesticPlan(STARTER_TOWN,villageGround,tileMask,beachBand,ridgeHeight,pierPart),seenDomestic=new Set();
   const wildlife=createWildlifePlan(STARTER_TOWN,villageGround,tileMask,beachBand,ridgeHeight,pierPart),seenWildlife=new Set();
+  const gullPlan=createGullPlan(tileMask,villageGround);
   const ambientPlan=createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,tileMask,cottageLook,masterHomeAt),seenAmbient=new Set();
   const shadowPlan=createShadowPlan({vegetation:vegetation.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt});
   const isReflectionWater=(x,y)=>reflectionWater(tileMask(x,y),centralCell(x,y),pierPart(x,y),oceanRock(x,y));
@@ -704,6 +706,16 @@ export function createWorldArt(ctx, mask, village) {
         if(px<-24||px>W+24||py<-24||py>H+48)continue;
         visibleGulls.push({px,py,pose});coastArt.gullShadow(ctx,px,py,pose,light);
       }
+      // Shore birds are independent of chunk residency and use cached
+      // landing/dive sites. Grounded birds participate in depth ordering.
+      for(const pose of visibleCoastalGulls(gullPlan,now,-ox/SCALE,-oy/SCALE,(W-ox)/SCALE,(H-oy)/SCALE)){
+        const px=ox+pose.wx*SCALE,py=oy+pose.wy*SCALE;
+        coastArt.gullShadow(ctx,px,py,pose,light);
+        if(pose.ground){
+          if(pose.mode==='float')paintGullSplash(ctx,px,py,pose,light);
+          sceneItems.push({y:py,kind:'gull',key:'gull:'+pose.id,draw:()=>gullArt.draw(ctx,px,py,pose,light)});
+        }else visibleGulls.push({px,py,pose});
+      }
     }
     // No tile mask calls or terrain generation during the animated overlay pass.
     // Only cached candidates from visible chunks, with screen culling.
@@ -820,7 +832,7 @@ export function createWorldArt(ctx, mask, village) {
   function finishWorld(){
     if(submerged)return;
     if(skyView){const s=skyView;schoolArt.ocean.sky(ctx,s.now,s.x,s.y,s.ox,s.oy,s.W,s.H,light.night,false,light.weather);}
-    for(const g of visibleGulls)coastArt.gull(ctx,g.px,g.py,g.pose,light);
+    for(const g of visibleGulls)gullArt.draw(ctx,g.px,g.py,g.pose,light);
     coastArt.tint(ctx,W,H,light);
     if(skyView)paintWeather(ctx,skyView,light.weather,skyView.clock);
     for(const lamp of visibleLamps)coastArt.lampLight(ctx,lamp.x,lamp.y,light,lightNow,lamp.seed);

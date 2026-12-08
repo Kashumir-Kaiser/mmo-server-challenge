@@ -2,6 +2,7 @@
 // functions changes the terrain, time on the server, or interaction ranges.
 import { districtCenter } from './world-layout.js';
 import {paintFlag} from './ambient-art.js';
+import {flightStyle} from './gull-art.js';
 import {sunProjection,paintActorShadow} from './shadow-art.js';
 export const DAY_MS=12*60*1000;
 const themes=[
@@ -50,7 +51,7 @@ export function gullPose(now,ix,iy,bird=0){
   const dx=sign*(-rx*Math.sin(a)-44*Math.sin(2*a+.4)),
     dy=sign*(ry*Math.cos(a)+36*Math.cos(2*a+.7));
   const flap=Math.floor((now+id*67+bird*140)/115)%8;
-  return {wx,wy,alt:21+4*Math.sin(a*2+bird),facing:dx<0?-1:1,heading:Math.atan2(dy,dx),frame:flap<0?flap+8:flap};
+  return {wx,wy,alt:25+9*Math.sin(a*2+bird),facing:dx<0?-1:1,heading:Math.atan2(dy,dx),frame:flap<0?flap+8:flap,...flightStyle(now,id*19+bird*7,Math.sin(a))};
 }
 // Each crest travels along a fixed water-only track and fades before wrapping.
 export function waveMotion(now,seed,kind,nx=0,ny=0,span=6){
@@ -153,7 +154,8 @@ export function createCoastalArt(){
   }
   function gullShadow(g,x,y,pose,light){
     if(light.night>.7)return;
-    alpha(g,.20*(1-light.night),()=>{r(g,x-4,y,8,2,'#254955');r(g,x-2,y+2,4,1,'#254955');});
+    const width=pose.ground?8:Math.max(6,Math.round(14-pose.alt*.12)),offset=Math.round(pose.alt*.14);
+    alpha(g,(pose.ground?.23:.18)*Math.max(.35,1-pose.alt/95)*(1-light.night),()=>{r(g,x-width/2+offset,y,width,2,'#254955');r(g,x-width/4+offset,y+2,Math.max(3,Math.round(width/2)),1,'#254955');});
   }
   function gull(g,x,y,pose,light){
     if(light.night>.7)return;

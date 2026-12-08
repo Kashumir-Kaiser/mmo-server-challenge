@@ -4,6 +4,7 @@ import {oceanRock,mainland,pierPart} from './world-layout.js';
 import {centralCell} from './central-islands.js';
 import {paintFormation} from './landform-art.js';
 import {reflectSprite} from './reflection-art.js';
+import {flightStyle} from './gull-art.js';
 const hash=(x,y)=>(Math.imul(x+73,73856093)^Math.imul(y+127,19349663))>>>0;
 function poly(r,points,c){
  const lo=Math.min(...points.map(p=>p[1])),hi=Math.max(...points.map(p=>p[1]));for(let y=lo;y<hi;y++){const xs=[];for(let i=0,j=points.length-1;i<points.length;j=i++){const [a,b]=points[j],[d,e]=points[i];if((b>y+.5)!==(e>y+.5))xs.push(a+(y+.5-b)*(d-a)/(e-b));}xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)r(a,y,b-a,1,c);}}
@@ -80,9 +81,10 @@ export function createOceanArt(atlas,g,y0){
  return {ferry,sky,ferryReflection};
 }
 export function offshoreBird(now,x,y,bird=0){
- const span=720,a=Math.floor(x/span),b=Math.floor(y/span),h=hash(a,b),phase=(now*.00016+h%300+bird*.28);
+ const span=720,a=Math.floor(x/span),b=Math.floor(y/span),h=hash(a,b),phase=now*.00016+h%300+bird*.28+.13*Math.sin(now*.000071+h%19);
  const wx=a*span+span/2+Math.cos(phase)*210+bird*16,wy=b*span+span/2+Math.sin(phase)*180+bird*12;
- return {wx,wy,alt:25+bird*3,facing:Math.sin(phase)>0?-1:1,frame:Math.floor(now/115+bird*2)%8,heading:phase};
+ const dx=-210*Math.sin(phase),dy=180*Math.cos(phase),heading=Math.atan2(dy,dx);
+ return {wx,wy,alt:25+bird*3+5*Math.sin(phase*2+bird*.7),facing:dx<0?-1:1,frame:((Math.floor(now/115+bird*2)%8)+8)%8,heading,...flightStyle(now,(h%997)+bird*23,Math.sin(phase))};
 }
 
  // The flock grid is fixed in world space. Select only circuits whose
