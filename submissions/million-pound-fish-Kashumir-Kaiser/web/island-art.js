@@ -1,9 +1,6 @@
 // Static terrain art and animated palm silhouettes for Ternhaven.
-import { ridgeHeight, ABYSS_CELL } from './world-layout.js';
+import { ridgeHeight, ABYSS_CELL, beachBand, mainland } from './world-layout.js';
 import {paintFormation,paintSlope} from './landform-art.js';
-const sands=['#90a36a','#ead1a0','#ead1a0','#e4c993','#d9c18d','#bcb681'];
-const hills=['#90a36a','#85995f','#7e925e','#7f905f','#828b65','#8d8b72','#929182','#a2a093','#b0ab9c','#bbb7a8','#bbb6ab','#cbc6b7','#d6d0c2'];
-const soil=['#8f9e68','#82925c','#718451','#aab27d'];
 function islandHash(x,y){return (Math.imul(x+31,73856093)^Math.imul(y+97,19349663))>>>0;}
 function islandMix(a,b,t){const u=[1,3,5].map(i=>parseInt(a.slice(i,i+2),16)),v=[1,3,5].map(i=>parseInt(b.slice(i,i+2),16));return '#'+u.map((x,i)=>Math.round(x+(v[i]-x)*t).toString(16).padStart(2,'0')).join('');}
 export function trenchDepth(x,y){return Math.max(0,Math.min(11,Math.floor((1-Math.hypot(x-ABYSS_CELL.x,y-ABYSS_CELL.y)/ABYSS_CELL.radius)*12)));}
@@ -17,24 +14,50 @@ export function paintTrenchSurface(g,sx,sy,x,y,h){
     r(12+h%7,9+(h>>>8)%16,6,1,islandMix(col,'#87bbc1',.11));
   }
 }
-export function paintBeach(g,sx,sy,x,y,h,band){
-  const r=(u,v,w,z,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);},base=sands[band];
-  r(0,0,32,32,base);
-  for(let i=0;i<13;i++){
-    const k=islandHash(x*17+i,y*11),u=2+k%28,v=2+(k>>>9)%28;
-    r(u,v,1+k%3,1,islandMix(base,i%3?'#b29e76':'#fff1c5',i%3?.32:.58));
-  }
-  if(band>=4){
-    for(let i=0;i<5;i++){const k=islandHash(x+i*7,y+i*13),u=3+k%25,v=4+(k>>>7)%24;r(u,v,2,2,soil[k%4]);r(u+1,v-2,1,3,'#a4ae73');}
-  }else if(h%7===0){
-    const u=6+h%18,v=6+(h>>>8)%18;
-    if(h%2){r(u,v,5,3,'#d3ac86');r(u+1,v-1,3,1,'#fff0cb');r(u+1,v+1,1,2,'#b48c6a');r(u+3,v,1,2,'#e6cfac');}
-    else {r(u-2,v,7,2,'#ae8a60');r(u+1,v-2,2,5,'#bd9a6c');r(u,v,2,1,'#ead1a0');}
-  }
+// The sand/grass boundary follows a continuous interpolated material field,
+// rather than a different solid base color on each square terrain cell.
+const beachRamps=new Map();
+function beachRamp(grass){
+ let p=beachRamps.get(grass);if(p)return p;
+ const stops=['#ead1a0','#e4c993','#d9c18d','#bcb681',grass];
+ p=Array.from({length:33},(_,i)=>{const t=i/8,k=Math.min(3,Math.floor(t));return islandMix(stops[k],stops[k+1],t-k);});
+ beachRamps.set(grass,p);return p;
 }
-export function paintHighland(g,sx,sy,x,y,h,level,height=ridgeHeight,theme=0,solid=(a,b)=>height(a,b)>=10){
+export function beachTransition(x,y,bandAt=beachBand){
+ for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)if((i||j)&&bandAt(x+i,y+j))return true;
+ return false;
+}
+export function paintBeach(g,sx,sy,x,y,h,band,bandAt=beachBand,landAt=mainland,grass='#90a36a',maxBand=5){
+ const r=(u,v,w,z,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);},p=beachRamp(grass);
+ const samples=Array.from({length:3},(_,j)=>Array.from({length:3},(_,i)=>{
+  const a=x+i-1,b=y+j-1;return landAt(a,b)?(bandAt(a,b)||maxBand+1):1;
+ }));
+ function material(u,v){
+  const a=u/32-.5,b=v/32-.5,i=a<0?0:1,j=b<0?0:1,f=a<0?a+1:a,t=b<0?b+1:b;
+  const z=(samples[j][i]*(1-f)+samples[j][i+1]*f)*(1-t)+(samples[j+1][i]*(1-f)+samples[j+1][i+1]*f)*t;
+  return Math.max(0,Math.min(1,(z-1)/maxBand));
+ }
+ for(let v=0;v<32;v+=2){
+  let prev=-1,run=0;
+  for(let u=0;u<=32;u+=2){
+   const k=u===32?-1:Math.round(material(u+1,v+1)*32);
+   if(k!==prev){if(prev>=0)r(run,v,u-run,2,p[prev]);run=u;prev=k;}
+  }
+ }
+ for(let i=0;i<12;i++){
+  const k=islandHash(x*17+i,y*11),u=2+k%28,v=2+(k>>>9)%28,t=material(u,v),base=p[Math.round(t*32)];
+  if(t>.75&&i%3===0){r(u,v,2,1,islandMix(base,'#718451',.35));r(u+1,v-1,1,2,islandMix(base,'#a4ae73',.45));}
+  else r(u,v,1+k%3,1,islandMix(base,i%3?'#b29e76':'#fff1c5',i%3?.25:.42));
+ }
+ if(band===1&&h%7===0){
+  const u=6+h%18,v=6+(h>>>8)%18;
+  if(h%2){r(u,v,5,3,'#d3ac86');r(u+1,v-1,3,1,'#fff0cb');r(u+1,v+1,1,2,'#b48c6a');r(u+3,v,1,2,'#e6cfac');}
+  else {r(u-2,v,7,2,'#ae8a60');r(u+1,v-2,2,5,'#bd9a6c');r(u,v,2,1,'#ead1a0');}
+ }
+}
+export function paintHighland(g,sx,sy,x,y,h,level,height=ridgeHeight,theme=0,solid=(a,b)=>height(a,b)>=10,grass){
  if(solid(x,y))paintFormation(g,sx,sy,x,y,solid,'cliff');
- else paintSlope(g,sx,sy,x,y,level,height,theme);
+ else paintSlope(g,sx,sy,x,y,level,height,theme,grass);
 }
 export function createPalmArt(sprite){
   return Array.from({length:3},(_,frame)=>sprite(32,44,(r,p)=>{
