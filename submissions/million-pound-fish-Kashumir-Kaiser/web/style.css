@@ -471,3 +471,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #local-field:empty{display:none}#local-field,#migration-sightings{color:#b9e4d1}#migration-sightings{line-height:1.55}.species-card[data-secret]{border-left:2px solid #c2a8e3}.species-card[data-rarity=Secret] small,[data-rarity=Secret] #fight-title{color:#d6b6ff}
 
 .spirit-card[data-kind=bait]{border-left:2px solid #8ccdb6}.spirit-card[data-kind=component]{border-left:2px solid #c9a4df}#spirit-summary{color:#d6c4eb;line-height:1.45}
+
+.record-section{margin:10px 0 14px;padding:10px;border:1px solid #527279;background:#18383e;border-radius:7px}.record-section>summary{cursor:pointer;color:#edd5a3;font-weight:700;margin-bottom:8px}.record-card p{font-size:.82em;margin:4px 0}.record-card[data-trophy=true]{border-left:3px solid #e3c580}.collection-card[data-complete=true]{border-left:3px solid #9fcba1}.collection-card small,.record-card small{line-height:1.45}#record-weight{color:#b5dbcb}#record-refresh{margin-top:7px}#record-feedback{font-size:.82em;color:#d7c6a8}

@@ -55,6 +55,8 @@ pub enum Action {
     SetBuild { revision:u32, attributes:[u8;5] },
     SetStance { revision:u32, school:u8 },
     MarketBag { page: usize, request: u32 },
+    AtlasRecords { region:u8, request:u32 },
+    ClaimCollection { collection:u8, request:u32, region:u8 },
     Sell { revision: u32, index: usize },
     Harvest { revision: u32, index: usize },
     Craft { part: String },
@@ -123,6 +125,7 @@ struct Gear {
     tackle:crate::tackle::Loadout,
     supplies:crate::supplies::Stock,
     spirit:crate::spirit::Stock,
+    records:crate::records::Book,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -258,6 +261,7 @@ impl Gear {
         g.supplies=crate::supplies::Stock::dev_everything();g.spirit=crate::spirit::Stock::dev_everything();
         g.skiff=crate::skiff::Rig::dev_everything();
         g.bag=(1..=crate::species::COUNT as u8).filter_map(crate::species::dev_sample).collect();
+        g.records=crate::records::Book::dev_everything(&g.bag);
         g.dev_supplies();
         g
     }
@@ -449,6 +453,11 @@ impl Fishery {
     fn relics(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
         self.out.push((id,json!({"type":"relics","record":record})));
+    }
+    fn atlas_records(&mut self,id:u32,region:u8,request:u32){
+        if region>=6{return;}
+        let book=&self.accounts[&self.tokens[&id]].records;
+        self.out.push((id,json!({"type":"atlas_records","region":region,"request":request,"rows":book.rows(region),"counts":book.counts(),"claimed":book.claimed(),"summary":book.summary()})));
     }
     fn spirit(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].spirit.snapshot();
@@ -694,6 +703,17 @@ impl Fishery {
                 let page = page.min(pages - 1);
                 let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
                 self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
+            }
+            Action::AtlasRecords{region,request}=>self.atlas_records(id,region,request),
+            Action::ClaimCollection{collection,request,region}=>{
+                if region>=6{return self.notice(id,"Atlas: Unknown habitat.");}
+                let result=if !place.still||self.roles.contains_key(&id){Err("Stop and leave your fishing encounter first.")}else{
+                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    if g.first_fish!=FirstFish::Complete{Err("Earn the skiff license before claiming collections.")}else{g.records.claim(collection,&mut g.cash,&mut g.material)}
+                };
+                if result.is_ok(){self.inventory(id);}
+                self.atlas_records(id,region,request);
+                match result{Ok(())=>self.notice(id,"Atlas: Collection reward claimed."),Err(reason)=>self.notice(id,&format!("Atlas: {reason}"))}
             }
             Action::MarketBag { page, request } => {
                 // Like Bag, this is a bounded read of the player's own creel.
@@ -1381,6 +1401,7 @@ impl Fishery {
                     species:f.species,weight:f.weight,role:m.role,score:m.score,total,
                     won:m.id==winner,owner_won:winner==owner,discovery,
                 };
+                g.records.credit(credit);
                 let xp=g.progression.credit(credit);
                 let learned=g.learned_skills();
                 let mastered_before=g.progression.mastered_mask(m.applied_skills);
@@ -2121,6 +2142,33 @@ mod tests {
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
+    fn atlas_records_follow_settlement_not_creel_and_rewards_are_one_time(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(390);
+        let at=dock();game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
+        for species in 1..=4{
+            let tick=1+u32::from(species)*30;
+            game.act(1,at,None,Action::Cast,tick,false,&mut rng);
+            {let f=game.fights.get_mut(&1).unwrap();f.species=species;f.weight=crate::species::definition(species).unwrap().max;f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+            game.resolve(1,tick+20,&mut rng);
+        }
+        assert_eq!(game.accounts[&key].records.counts(),[4,0,0,0,0,0,4]);
+        let g=game.accounts.get_mut(&key).unwrap();g.bag.clear(); // a sale/harvest never erases a record
+        let before=(g.cash,g.material);
+        game.act(1,Place{still:false,..at},None,Action::ClaimCollection{collection:0,request:1,region:0},150,false,&mut rng);
+        assert_eq!(game.accounts[&key].records.claimed(),0);
+        game.act(1,at,None,Action::ClaimCollection{collection:0,request:2,region:0},151,false,&mut rng);
+        game.act(1,at,None,Action::ClaimCollection{collection:0,request:2,region:0},152,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.records.claimed()),(before.0+100,before.1+5,1));
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key)},153,false,&mut rng);
+        game.act(2,at,None,Action::AtlasRecords{region:0,request:3},154,false,&mut rng);
+        let msg=&game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="atlas_records").unwrap().1;
+        assert_eq!(msg["request"],3);assert_eq!(msg["claimed"],1);assert_eq!(msg["counts"],json!([4,0,0,0,0,0,4]));
+        assert_eq!(msg["rows"].as_array().unwrap().len(),4);
+        assert_eq!(msg["rows"][3][1],1);
     }
     #[test]
     fn spirit_harvest_and_craft_are_atomic_and_reconnect_safe(){
