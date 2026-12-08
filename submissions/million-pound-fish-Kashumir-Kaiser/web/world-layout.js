@@ -6,6 +6,21 @@ import town from './starter-town.json' with {type:'json'};
 export const STARTER_TOWN=town;
 export const STARTER_SETTLEMENTS=town.settlements;
 export const STARTER_DOCKS=town.docks;
+export const STARTER_SHORE_FISHING=town.shoreFishing;
+const shoreFishingCells=new Map(STARTER_SHORE_FISHING.map(s=>[s[1]*400+s[0],s]));
+export function shoreFishingAt(x,y){
+ if(!Number.isFinite(x)||!Number.isFinite(y)||x<0||y<0||x>=10000||y>=10000)return null;
+ return shoreFishingCells.get(Math.floor(y/25)*400+Math.floor(x/25))??null;
+}
+export const starterFishingAt=(x,y)=>fishingPier(x,y)||shoreFishingAt(x,y)!==null;
+// Visual target lies two cells out to sea; cast timing remains authoritative.
+export function aimShorePose(pose,x,y){
+ const s=pose&&shoreFishingAt(x,y);if(!s)return pose;
+ const [a,b,u,v]=s,dx=((a+2*u+.5)*25-x)*1.28,dy=((b+2*v+.5)*25-y)*1.28;
+ if(pose.cast){const t=pose.extension;return {...pose,dx:12*u*(1-t)+dx*t,dy:12*v*(1-t)+dy*t-24*Math.sin(Math.PI*t),angle:u<0?Math.PI-pose.angle:pose.angle};}
+ const wiggle=Math.sin((pose.phase??0)/320)*3;
+ return {...pose,dx:dx-v*wiggle,dy:dy+u*wiggle,hookOffset:0};
+}
 const forestCells=new Set(town.forest.map(([x,y])=>y*400+x));
 export const forestCell=(x,y)=>x>=0&&x<400&&y>=0&&y<400&&forestCells.has(y*400+x);
 const cellKey=(x,y)=>y*400+x;
@@ -15,10 +30,11 @@ export const starterBlocked=(x,y)=>forestCell(x,y)||['home','cottage','tree','we
 export const cellCenter=([x,y])=>({x:(x+.5)*25,y:(y+.5)*25});
 export const STARTER_HEAD=cellCenter(town.head),STARTER_MARKET=cellCenter(town.market),STARTER_CAPTAIN=cellCenter(town.captain),STARTER_FISHING=cellCenter([388,town.fishingRow]);
 export const STARTER_BOARDING=cellCenter([392,town.ferryRow+1]);
+const STARTER_FISHING_TARGETS=[...STARTER_DOCKS.filter(d=>d.fish).map(d=>({...cellCenter([d.start+1,d.row]),name:'Fishing pier'})),...STARTER_SHORE_FISHING.map(s=>({...cellCenter(s),name:'Shore fishing'}))];
 export const starterDockAtRow=y=>STARTER_DOCKS.find(d=>d.row===y);
 export function nearestStarterService(x,y,kind){
- const list=kind==='boarding'?STARTER_DOCKS.map(d=>({...cellCenter([d.end,d.row+1]),name:'Launch your skiff'})):kind==='fishing'?STARTER_DOCKS.filter(d=>d.fish).map(d=>({...cellCenter([d.start+1,d.row]),name:'Fishing pier'})):STARTER_SETTLEMENTS.map(s=>({...cellCenter(s[kind]),name:s.name}));
- return list.reduce((a,b)=>Math.hypot(b.x-x,b.y-y)<Math.hypot(a.x-x,a.y-y)?b:a);
+ const list=kind==='boarding'?STARTER_DOCKS.map(d=>({...cellCenter([d.end,d.row+1]),name:'Launch your skiff'})):kind==='fishing'?STARTER_FISHING_TARGETS:STARTER_SETTLEMENTS.map(s=>({...cellCenter(s[kind]),name:s.name}));
+ return list.reduce((a,b)=>(b.x-x)**2+(b.y-y)**2<(a.x-x)**2+(a.y-y)**2?b:a);
 }
 const rockCells=new Set(rocks.map(([x,y])=>y*400+x));
 export const oceanRock=(x,y)=>x>=0&&x<400&&y>=0&&y<400&&rockCells.has(y*400+x);

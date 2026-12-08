@@ -5,8 +5,8 @@ export function atVillageHead(x,y,layer){
   return starterHeadAt(x,y,layer);
 }
 const states={
-  available:['Available','Accept quest','Welcome to the green. Would you bring me news of your first catch? The local fishing pier lies east.'],
-  active:['In progress','Quest in progress','Stand on the pier, cast with Space and land a fish. Then come tell me how it went.'],
+  available:['Available','Accept quest','Welcome to the green. Would you bring me news of your first catch? You can cast from the beach or the local fishing pier.'],
+  active:['In progress','Quest in progress','Stand at the shore or on a fishing pier, cast with Space and land a fish. Then come tell me how it went.'],
   ready:['Ready to report','Report catch & claim reward','You landed one! Tell me about it and take a crafting material. The fish stays in your pack.'],
   complete:['Completed','Quest completed','The village has another angler! Your skiff license is unlocked. Sail from the slip, or pay a local ferry captain for passage to one of the four central islands.']
 };
@@ -39,12 +39,12 @@ export function createQuestUI(find,send,near,now){
   function click(){
     if(pending||!Object.hasOwn(states,state))return false;
     if(!near()){message='Move closer to a village head on the village green.';render();return false;}
-    if(state!=='available'&&state!=='ready'){message=state==='active'?'Land a fish, then return to Old Tern.':'You have already claimed this reward.';render();return false;}
+    if(state!=='available'&&state!=='ready'){message=state==='active'?'Land a fish, then return to any village head.':'You have already claimed this reward.';render();return false;}
     pending={from:state,at:now()};message='';
     render();send('first_fish',{turn_in:state==='ready'});return true;
   }
   function notice(text){
-    if(text==='Speak to a village head on the village green.'&&pending){pending=null;message=text;render();return true;}
+    if((text==='Speak to a village head on the village green.'||text==='Speak to Old Tern on the village green.')&&pending){pending=null;message=text;render();return true;}
     return false;
   }
   function frame(){

@@ -43,6 +43,12 @@ assert.equal(STARTER_TOWN.actors.filter(a=>a.job===0).length,4);
 assert(STARTER_TOWN.actors.filter(a=>a.job===9||a.job===10).length>=4);
 for(const a of STARTER_TOWN.actors)for(let j=0;j<a.path.length;j++){const [x,y]=a.path[j],[u,v]=a.path[j-1]??a.path[j];assert(x===u||y===v);for(let i=Math.min(x,u);i<=Math.max(x,u);i++)for(let b=Math.min(y,v);b<=Math.max(y,v);b++){assert.equal(rows[b][i],'1');assert(arterialRoad(i,b)||pierPart(i,b)==='pier');}}
 assert(fishingPier(STARTER_FISHING.x,STARTER_FISHING.y));assert(!fishingPier(STARTER_CAPTAIN.x,STARTER_CAPTAIN.y));
+// The generated beach list must match every eligible dry coastal cell.
+const shoreKeys=new Set(STARTER_TOWN.shoreFishing.map(([x,y])=>y*400+x));
+for(let y=244;y<=398;y++)for(let x=252;x<=395;x++){
+ const eligible=rows[y][x]==='1'&&!STARTER_TOWN.docks.some(d=>Math.abs(y-d.row)<=3&&x>=d.start-2&&x<=d.end+2)&&[[1,0],[0,1],[-1,0],[0,-1]].some(([u,v])=>rows[y+v]?.[x+u]==='2'&&rows[y+2*v]?.[x+2*u]==='2');
+ assert.equal(shoreKeys.has(y*400+x),eligible,'Shore fishing parity '+x+','+y);
+}
 assert.equal(rows[180][200],'2','Central open water is navigable but not diveable');
 assert.equal(rows[ABYSS_CELL.y][ABYSS_CELL.x],'6');assert.equal(rows[200][200],'2');
 assert(palms>=150&&summits>=400&&beaches>=2000&&foothills>=1800&&deep===3625);

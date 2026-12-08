@@ -18,7 +18,7 @@ import { castAvailability, castNotice, createCastRequest } from "./cast-state.js
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
 import {SKILL_KEYS} from "./skill-catalog.js";
-import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight, STARTER_HEAD, STARTER_CAPTAIN, STARTER_FISHING, STARTER_BOARDING, STARTER_TOWN, starterMarketAt, starterCaptainAt, nearestStarterService } from "./world-layout.js";
+import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight, STARTER_HEAD, STARTER_CAPTAIN, STARTER_FISHING, STARTER_BOARDING, STARTER_TOWN, starterMarketAt, starterCaptainAt, nearestStarterService, shoreFishingAt, aimShorePose } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
 import {CENTRAL_ISLANDS,centralAt,centralPort,centralBoarding,centralShop,centralShopAt,centralPier,centralPortAt,centralWaterRegion,centralShoalAt,ferryDestinations,boardingLayer,walkLayer} from "./central-islands.js";
 import {MASTERS,GUESTS,NPCS,masterNear,masterForIsland,masterPosition} from './masters.js';
@@ -317,7 +317,7 @@ function read(op, v) {
         {
           15: "Give the bait trap a second.",
           16: "Change layers at a quay or inside the northwest Leviathan Trench.",
-          17: layer===0?"Finish Old Tern’s first-fish quest to unlock your skiff.":"Complete the quest and improve your rod blank to dive.",
+          17: layer===0?"Finish the village first-fish quest to unlock your skiff.":"Complete the quest and improve your rod blank to dive.",
         }[v.getUint8(1)] || "Action unavailable.",
       );
       break;
@@ -425,7 +425,7 @@ function game(m) {
     $("goal").textContent = m.finish
       ? "Commission underway. Claim it after five seconds."
       : !m.boat
-        ? "Complete Old Tern’s quest to unlock a skiff."
+        ? "Complete the village quest to unlock a skiff."
         : m.deep?"Diving gear ready. Sail northwest to the Leviathan Trench.":"Improve your first blank to unlock diving in the Leviathan Trench.";
   }
   if (m.type === "notice") {
@@ -588,7 +588,7 @@ function startCast(bossId=0){
 function updateCastControls(){
   const button=$("cast"),status=castStatus(),pending=castRequest.pending();
   const disabled=!me||(!fight&&(pending||status!=="ready"));
-  const label=fight?"Leave line":pending?"Casting…":status==="location"?"Find a fishing pier":status==="moving"?"Stop to cast":"Cast a line";
+  const label=fight?"Leave line":pending?"Casting…":status==="location"?"Find shore or pier":status==="moving"?"Stop to cast":"Cast a line";
   if(button.disabled!==disabled)button.disabled=disabled;
   if(button.textContent!==label)button.textContent=label;
   button.title=fight?"Leave the current line":pending?"Awaiting server confirmation":castNotice[status]||"Cast a line (Space)";
@@ -596,7 +596,7 @@ function updateCastControls(){
   challenge.hidden=!b||!!fight;challenge.disabled=!me||pending||!!fight||!gate.ready;
   if(b){const name=gate.seconds?"Challenge · "+gate.seconds+"s":bossPermitted(inventory,b)?"Challenge boss":"Boss permit required";if(challenge.textContent!==name)challenge.textContent=name;challenge.title=b.name+" · "+gate.reason;}
   if(!fight){
-    const activity=ferryRide?"Ferry to "+ferryName(ferryRide.destination):pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast":status==="moving"?"Stop moving to cast":"Explore the harbor · fishing from piers and boats";
+    const activity=ferryRide?"Ferry to "+ferryName(ferryRide.destination):pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast":status==="moving"?"Stop moving to cast":"Explore the island · fish from shore, piers or boats";
     if($("activity").textContent!==activity)$("activity").textContent=activity;
   }
 }
@@ -604,7 +604,7 @@ $("cast").onclick = ()=>startCast();
 $("boss-challenge").onclick=()=>{const b=bossNear(x,y,layer);if(b)startCast(b.id);};
 $("boat").onclick = () => {
   if(ferryRide)return;
-  if(!inventory?.boat){note("Finish Old Tern’s first-fish quest to unlock your skiff.");return;}
+  if(!inventory?.boat){note("Finish the village first-fish quest to unlock your skiff.");return;}
   const next=boardingLayer(mask(Math.floor(x/25),Math.floor(y/25)),layer);
   if(next!==null)core(4,5,v=>v.setUint8(4,next));
   else note("Board or land in the marked water slip just south of the pier tip.");
@@ -971,7 +971,7 @@ function renderFerry(){
   if(master){$("ferry-master-name").textContent=master.name+" · "+master.title;art.masterPortrait($("ferry-master-portrait"),master);}
   $("ferry-cost").textContent=fare?fare+" coins":"Free";
   $("ferry-cash").textContent=cash.toLocaleString()+" coins";
-  $("ferry-requirement").textContent=inventory?.ferry_ticket!=null?"You already have a passage ticket. Close this panel and resume or discard it.":!inventory?.boat?"Complete Old Tern’s first-fish quest first.":cash<fare?"Sell catches at the market to afford the fare.":"Ready to depart. Your skiff license lets you explore all four islands.";
+  $("ferry-requirement").textContent=inventory?.ferry_ticket!=null?"You already have a passage ticket. Close this panel and resume or discard it.":!inventory?.boat?"Complete the village first-fish quest first.":cash<fare?"Sell catches at the market to afford the fare.":"Ready to depart. Your skiff license lets you explore all four islands.";
   select.disabled=ferryPending!==null||inventory?.ferry_ticket!=null;
   $("ferry-go").disabled=ferryPending!==null||inventory?.ferry_ticket!=null||!dest||!inventory?.boat||cash<fare||origin===null;
 }
@@ -1012,7 +1012,7 @@ function updateTalk(){
   const edge=boardingLayer(mask(Math.floor(x/25),Math.floor(y/25)),layer)!==null;
   const sign=layer===0&&nearbySign();
   const head=atVillageHead(x,y,layer),master=masterNear(x,y,layer);
-  const action=edge?(layer===1?"Go ashore · E":inventory?.boat?"Board · E":"Skiff locked · E"):atCaptain()?"Ferry · E":atShop()?"Shop · E":head?"Old Tern · Quest · E":master?master.name+" · E":sign?"Read sign · E":near?"Talk · E":"Interact · E";
+  const action=edge?(layer===1?"Go ashore · E":inventory?.boat?"Board · E":"Skiff locked · E"):atCaptain()?"Ferry · E":atShop()?"Shop · E":head?"Village quest · E":master?master.name+" · E":sign?"Read sign · E":near?"Talk · E":"Interact · E";
   talkButton.disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge&&!head&&!master);
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
@@ -1095,6 +1095,7 @@ function scene(now) {
     const age=castRequest.age(now);
     if(me&&age!==null)pose=art.castPose(now,age,layer);
   }
+  if(pose&&layer===0)pose=aimShorePose(pose,x,y);
   const selfFlags=layer|((fight?.members.find(r=>r[0]===me)?.[1]||0)<<2)|(layer===1&&inventory?.ferry_ticket!=null&&!fight?16:0);
   // Reflect actual visible boat hulls before their depth-sorted sprites. The
   // local angler gets priority if a crowded view reaches the draw budget.
@@ -1142,7 +1143,7 @@ function scene(now) {
   if(now-mapAt>=140){
     const head=nearestStarterService(x,y,'head'),fish=nearestStarterService(x,y,'fishing'),captain=nearestStarterService(x,y,'captain'),boarding=nearestStarterService(x,y,'boarding');
     let target=seekHead?{...head,label:head.name+" · Village head"}:
-      inventory?.quest==="active"?{...fish,label:"Nearest fishing pier"}:
+      inventory?.quest==="active"?{...fish,label:fish.name}:
       inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{...captain,label:captain.name+" · Ferry"}:{...boarding,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
         {...head,label:head.name+" · Village head"};
     const localMaster=central&&masterForIsland(central.id);
@@ -1178,7 +1179,7 @@ function scene(now) {
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
   $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
-    layer===1?cell===6?ABYSS_NAME:bossNear(x,y,layer)?bossNear(x,y,layer).name+" · Challenge waters":centralShoalAt(x,y,layer)?centralShoalAt(x,y,layer).short+" · Rare shoal":centralWaterRegion(x,y)?.name??"Open water":fishingPier(x,y)?"Fishing pier":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+villagePlace(cx,cy,island.name);
+    layer===1?cell===6?ABYSS_NAME:bossNear(x,y,layer)?bossNear(x,y,layer).name+" · Challenge waters":centralShoalAt(x,y,layer)?centralShoalAt(x,y,layer).short+" · Rare shoal":centralWaterRegion(x,y)?.name??"Open water":fishingPier(x,y)?"Fishing pier":shoreFishingAt(x,y)?"Shore fishing":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+villagePlace(cx,cy,island.name);
   $("island-time").textContent=layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?ISLAND_NAME+" · ":"")+light.period+" · "+light.time+" · "+light.weather.label;
   $("boat").hidden=boardingLayer(cell,layer)===null;
   $("boat").disabled=!inventory?.boat||!!ferryRide;

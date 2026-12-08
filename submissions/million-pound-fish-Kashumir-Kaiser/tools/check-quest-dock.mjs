@@ -53,7 +53,7 @@ assert(ui.click());assert.deepEqual(calls[1],{op:'first_fish',turn_in:true});
 ui.receive('complete');assert.equal(find('quest-feedback').textContent,'Reward received: 1 crafting material and your skiff license.');
 assert(find('quest-steps').children.every(c=>c.dataset.state==='done'));
 assert(!ui.click());assert.equal(calls.length,2);
-ui.reset();ui.receive('available');ui.click();assert(ui.notice('Speak to Old Tern on the village green.'));assert(!find('quest-choice').disabled);
+ui.reset();ui.receive('available');ui.click();assert(ui.notice('Speak to a village head on the village green.'));assert(!find('quest-choice').disabled);
 ui.click();clock=8001;ui.frame();assert.equal(find('quest-feedback').textContent,'No confirmation received. Try again.');assert(!find('quest-choice').disabled);
 ui.reset();ui.receive('available');ui.click();ui.receive('ready');assert.equal(find('quest-action').textContent,'Report catch & claim reward');
 console.log('Quest UI acceptance, redemption, rejection, duplicate protection, timeout and boarding boundaries passed.');

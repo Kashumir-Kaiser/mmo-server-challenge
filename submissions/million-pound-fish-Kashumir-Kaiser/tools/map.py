@@ -94,3 +94,24 @@ def terrain(x, y):
 
 rows = [''.join(format(terrain(x, y), 'X') for x in range(400)) for y in range(400)]
 (root / 'terrain.txt').write_text('free 1\nhotspot 1\n' + '\n'.join(rows) + '\n')
+
+# Rebuild the shared shore fishing list whenever geometry changes. Casts
+# require two adjacent open-water cells, away from ferry and slip channels.
+def open_water(x,y):
+    return 0 <= x < 400 and 0 <= y < 400 and rows[y][x] == '2'
+shore = []
+for y in range(244,399):
+    for x in range(252,396):
+        if rows[y][x] != '1' or any(abs(y-d['row']) <= 3 and d['start']-2 <= x <= d['end']+2 for d in DOCKS):
+            continue
+        directions = [(u,v) for u,v in ((1,0),(0,1),(-1,0),(0,-1)) if open_water(x+u,y+v) and open_water(x+2*u,y+2*v)]
+        if not directions:
+            continue
+        def score(d):
+            u,v = d
+            return sum(open_water(a,b) for a,b in ((x+2*u-v,y+2*v+u),(x+2*u+v,y+2*v-u),(x+3*u,y+3*v)))
+        u,v=max(directions,key=score)
+        shore.append([x,y,u,v])
+if TOWN.get('shoreFishing') != shore:
+    TOWN['shoreFishing'] = shore
+    (root / 'web' / 'starter-town.json').write_text(json.dumps(TOWN,ensure_ascii=False,separators=(',',':'))+'\n')

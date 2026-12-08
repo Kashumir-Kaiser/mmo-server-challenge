@@ -30,7 +30,7 @@ impl Place {
     }
     fn dock(self) -> bool {
         if self.layer==3 {return crate::harbor::central_pier(self.x,self.y);}
-        self.layer==0&&crate::harbor::fishing_pier(self.x,self.y)
+        self.layer==0&&crate::harbor::fishing_spot(self.x,self.y)
     }
 }
 
@@ -488,7 +488,7 @@ impl Fishery {
             Action::DevSpeed { .. } => { /* consumed by the dev movement handler */ }
             Action::FirstFish { turn_in } => {
                 if !place.village_head() {
-                    return self.notice(id, "Speak to Old Tern on the village green.");
+                    return self.notice(id, "Speak to a village head on the village green.");
                 }
                 let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 g.first_fish = match (g.first_fish, turn_in) {
@@ -563,7 +563,7 @@ impl Fishery {
                 let fare=crate::harbor::fare(destination);
                 let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 if g.first_fish != FirstFish::Complete {
-                    return self.notice(id, "Ferry: Complete Old Tern's first-fish quest before leaving.");
+                    return self.notice(id, "Ferry: Complete the village first-fish quest before leaving.");
                 }
                 if g.ferry_ticket.is_some(){
                     self.inventory(id);
@@ -602,7 +602,7 @@ impl Fishery {
                     || !place.still
                     || (!place.dock() && (place.layer == 0 || place.layer == 3))
                 {
-                    return self.notice(id, "Stop at a pier or cast from a boat.");
+                    return self.notice(id, "Stop at a shore or pier, or cast from a boat.");
                 }
                 if self.fights.values().any(|f| place.near(f.place)) {
                     return self.notice(
