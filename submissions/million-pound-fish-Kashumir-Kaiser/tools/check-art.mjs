@@ -83,6 +83,15 @@ const single=(x,y)=>x===0&&y===0;
 const reef=groundRaster(r=>paintSubmergedShelf({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}},0,0,0,0,single));
 assert.equal(reef[0],null,'Rounded submerged shelf leaves open water in corner');
 assert(reef[16*32+16],'Shelf must have a visible interior');
+const reefBlob=(x,y)=>((x-10)**2+(y-10)**2<=4);
+const reefColors=new Map();
+for(let y=8;y<=12;y++)for(let x=8;x<=12;x++)if(reefBlob(x,y)){
+ const raster=groundRaster(r=>paintSubmergedShelf({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}},0,0,x,y,reefBlob));
+ for(const c of raster)if(c)reefColors.set(c,(reefColors.get(c)||0)+1);
+}
+assert(reefColors.size>=8,'Reef needs solid cap and face colors');
+assert(!reefColors.has('#8bb5a4'),'Reef must not have luminous contour outlines');
+assert((reefColors.get('#649991')||0)+(reefColors.get('#77a79b')||0)>300,'Reef needs filled stone surfaces');
 
 // Actual materials must respond to slope direction and interpolate at tile seams.
 const materialRaster=paint=>groundRaster(r=>paint({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}}));

@@ -1,17 +1,17 @@
 // Ocean ornaments share the school atlas, and are entirely client-side.
 // Rock collision comes from ocean-rocks.json; reefs are visibly submerged.
-import {oceanRock} from './world-layout.js';
+import {oceanRock,mainland,pierPart} from './world-layout.js';
+import {centralCell} from './central-islands.js';
 import {paintFormation} from './landform-art.js';
 import {reflectSprite} from './reflection-art.js';
 const hash=(x,y)=>(Math.imul(x+73,73856093)^Math.imul(y+127,19349663))>>>0;
 function poly(r,points,c){
  const lo=Math.min(...points.map(p=>p[1])),hi=Math.max(...points.map(p=>p[1]));for(let y=lo;y<hi;y++){const xs=[];for(let i=0,j=points.length-1;i<points.length;j=i++){const [a,b]=points[j],[d,e]=points[i];if((b>y+.5)!==(e>y+.5))xs.push(a+(y+.5-b)*(d-a)/(e-b));}xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)r(a,y,b-a,1,c);}}
 }
-export function reefCell(x,y){const a=Math.floor(x/8),b=Math.floor(y/8),h=hash(a,b);const cx=a*8+2+h%4,cy=b*8+2+(h>>>9)%4;return h%4!==0&&(x-cx)**2+(y-cy)**2<=2+(h%3);}
+export function reefCell(x,y){if(x<0||y<0||x>=400||y>=400||mainland(x,y)||pierPart(x,y)||oceanRock(x,y)||centralCell(x,y))return false;const a=Math.floor(x/8),b=Math.floor(y/8),h=hash(a,b),cx=a*8+2+h%4,cy=b*8+2+(h>>>9)%4;return h%4!==0&&(x-cx)**2+(y-cy)**2<=2+(h%3);}
 export function paintReef(g,sx,sy,x,y,seed){
  paintFormation(g,sx,sy,x,y,reefCell,'reef');
- // A few coral fans, not a repeated rock icon in every cell.
- if(seed%5===0){const u=9+seed%14,v=10+(seed>>>8)%14;g.fillStyle='#a99479';g.fillRect(sx+u,sy+v,2,5);g.fillRect(sx+u-2,sy+v+1,6,1);}
+ // No detached coral stamps outside the solid reef silhouette.
 }
 export function paintOceanRock(g,sx,sy,x,y,seed){
  paintFormation(g,sx,sy,x,y,oceanRock,'sea');
