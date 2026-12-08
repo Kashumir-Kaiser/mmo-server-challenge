@@ -156,6 +156,9 @@ impl Book{
         })
     }
     pub fn unlocks(&self)->u16{self.unlocks}
+    pub fn completed_mask(&self)->u16{
+        self.progress.iter().enumerate().fold(0,|mask,(i,p)|if p.state==State::Complete{mask|(1u16<<i)}else{mask})
+    }
     pub fn interact(&mut self,q:&Quest,cycle:u32,turn_in:bool,tick:u32,g:GearView)->Result<Option<Reward>,&'static str>{
         let i=(q.id-1) as usize;
         let p=self.progress[i];

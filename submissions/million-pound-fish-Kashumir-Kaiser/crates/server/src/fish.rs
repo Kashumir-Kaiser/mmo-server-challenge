@@ -55,6 +55,8 @@ pub enum Action {
     Craft { part: String },
     Forge { fitting:u8 },
     EquipFitting { fitting:u8 },
+    EquipSkill { slot:u8, skill:u8 },
+    UseSkill { round:u64, skill:u8 },
     Claim,
 }
 pub fn command(bytes: &[u8]) -> Option<Action> {
@@ -91,6 +93,7 @@ struct Gear {
     regional_parts:[u32;4],
     blueprints:u8,
     fittings:crate::equipment::Loadout,
+    skill_loadout:crate::skills::Loadout,
     landed: bool,
     first_fish: FirstFish,
     master_quests: crate::quest::Book,
@@ -108,6 +111,7 @@ struct Member {
     breaks: u8,
     misses:u8,
     guard_used:bool,
+    skills:crate::skills::Encounter,
 }
 struct Fight {
     owner: u32,
@@ -317,7 +321,10 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+    }
+    fn skill_snapshot(round:u64,m:&Member)->Value{
+        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward})
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -327,7 +334,8 @@ impl Fishery {
             .collect();
         let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species});
         for m in &f.members {
-            self.out.push((m.id, msg.clone()))
+            self.out.push((m.id, msg.clone()));
+            if self.accounts[&self.tokens[&m.id]].skill_loadout.any(){self.out.push((m.id,Self::skill_snapshot(f.round,m)));}
         }
     }
     fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
@@ -417,7 +425,10 @@ impl Fishery {
                 }
                 let gear=g.quest_gear();
                 match g.master_quests.interact(q,cycle,turn_in,tick,gear){
-                    Ok(Some(reward))=>{g.cash+=reward.coins;g.material+=reward.materials;}
+                    Ok(Some(reward))=>{g.cash+=reward.coins;g.material+=reward.materials;
+                        let unlocked=crate::skills::unlocked(g.master_quests.completed_mask());
+                        g.skill_loadout.auto_equip(q.id,unlocked);
+                    }
                     Ok(None)=>{}
                     Err(reason)=>{
                         let message=format!("School training: {reason}");
@@ -485,6 +496,7 @@ impl Fishery {
                         breaks: 0,
                         misses:0,
                         guard_used:false,
+                        skills:crate::skills::Encounter::default(),
                     }],
                     invites: HashSet::new(),
                     departed: HashSet::new(),
@@ -543,6 +555,7 @@ impl Fishery {
                     breaks: 0,
                         misses:0,
                         guard_used:false,
+                        skills:crate::skills::Encounter::default(),
                 });
                 self.roles.insert(id, (target, role));
                 self.changed.push(id);
@@ -567,6 +580,28 @@ impl Fishery {
                 if f.members.iter().all(|m| m.answer.is_some()) {
                     self.resolve(owner, tick, rng)
                 }
+            }
+            Action::EquipSkill { slot,skill } => {
+                if self.roles.contains_key(&id){return self.notice(id,"Technique: Change your loadout outside fishing encounters.");}
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let learned=crate::skills::unlocked(g.master_quests.completed_mask());
+                if let Err(reason)=g.skill_loadout.equip(slot,skill,learned){return self.notice(id,&format!("Technique: {reason}"));}
+                self.inventory(id);
+            }
+            Action::UseSkill { round,skill } => {
+                let Some(&(owner,role))=self.roles.get(&id)else{return self.notice(id,"Technique: Cast a line first.");};
+                let f=self.fights.get_mut(&owner).unwrap();
+                if round!=f.round||tick>f.start.saturating_add(check_limit(f.kind) as u32){
+                    return self.notice(id,"Technique: That fishing check has ended.");
+                }
+                let m=f.members.iter_mut().find(|m|m.id==id).unwrap();
+                if m.answer.is_some(){return self.notice(id,"Technique: Prepare before submitting the check.");}
+                let g=&self.accounts[&self.tokens[&id]];
+                let learned=crate::skills::unlocked(g.master_quests.completed_mask());
+                if let Err(reason)=m.skills.activate(&g.skill_loadout,learned,skill,role,tick){
+                    return self.notice(id,&format!("Technique: {reason}"));
+                }
+                self.out.push((id,Self::skill_snapshot(f.round,m)));
             }
             Action::Forge { fitting } => {
                 let Some(def)=crate::equipment::definition(fitting)else{return self.notice(id,"Workshop: Unknown fitting.");};
@@ -650,17 +685,39 @@ impl Fishery {
         self.deadlines.remove(&(f.end, f.round));
         let mut ranks: Vec<_> = (0..f.members.len()).collect();
         ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
+        let (crew_pct,owner_guard)=f.members.iter().fold((0u32,false),|(bonus,guard),m|{
+            let (b,g)=m.skills.team(m.answer.map_or(0,|a|a.1));
+            (bonus.max(b),guard||g)
+        });
         for (rank, i) in ranks.into_iter().enumerate() {
             let m = &mut f.members[i];
             let g = &self.accounts[&self.tokens[&m.id]];
-            if let Some((_, q)) = m.answer.filter(|a| a.1 > 0) {
+            let q=m.answer.map_or(0,|a|a.1);
+            let armed=m.skills.armed;
+            // No unlocked/equipped techniques: preserve the old calculation.
+            let mut effect=crate::skills::Outcome::default();
+            if g.skill_loadout.any(){effect=m.skills.resolve(q);}
+            if q>0 {
                 let score=[100, 70, 50, 35, 25][rank] * q as u32 / 100;
                 let (score,pulls)=crate::equipment::success(g.fittings.equipped(),m.role,q,score,1+g.blank as u32);
-                m.score += score;
-                f.remaining = f.remaining.saturating_sub(pulls);
+                let bonus=effect.score_pct+if m.role!=3{crew_pct}else{0};
+                m.score += score+score*bonus/100;
+                f.remaining = f.remaining.saturating_sub(pulls+effect.pulls);
+                if effect.repair>0{
+                    effect.applied=m.breaks>0;
+                    m.breaks=m.breaks.saturating_sub(effect.repair);
+                }
             } else {
                 m.misses=m.misses.saturating_add(1);
-                if !crate::equipment::absorb_miss(g.fittings.equipped(),&mut m.guard_used){m.breaks+=1;}
+                // Skill wards and crew protection take priority over the
+                // once-per-encounter fitting guard. Risk damage is separate.
+                if !effect.guard&&!(m.id==owner&&owner_guard)&&!crate::equipment::absorb_miss(g.fittings.equipped(),&mut m.guard_used){
+                    m.breaks=m.breaks.saturating_add(1);
+                }
+                m.breaks=m.breaks.saturating_add(effect.extra_damage);
+            }
+            if armed!=0{
+                self.out.push((m.id,json!({"type":"skill_result","round":f.round,"skill":armed,"applied":effect.applied,"focus":m.skills.focus})));
             }
         }
         if f.remaining == 0 && f.weight == 1_000_000 && f.phase < 2 {
@@ -1013,6 +1070,42 @@ mod tests {
         game.disconnect(1);
         game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},41,false,&mut rng);
         assert_eq!(game.accounts[&token].fittings.equipped(),2);
+    }
+    #[test]
+    fn techniques_unlock_via_quest_and_reject_replayed_or_late_activation(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(93);
+        let m=crate::quest::definition(1).unwrap();let(x,y)=crate::quest::position(m);
+        let place=Place{x,y,layer:3,still:true};
+        game.act(1,place,None,Action::Resume{token:None},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        game.accounts.get_mut(&token).unwrap().first_fish=FirstFish::Complete;
+        game.act(1,place,None,Action::EquipSkill{slot:0,skill:1},1,false,&mut rng);
+        assert_eq!(game.accounts[&token].skill_loadout.slots(),[0;4]);
+        game.act(1,place,None,Action::MasterQuest{quest:1,cycle:0,turn_in:false},2,false,&mut rng);
+        for _ in 0..2{
+            game.accounts.get_mut(&token).unwrap().master_quests.credit(crate::quest::Event::Catch{island:1,catch:crate::quest::CatchEvent{won:true,owner_won:true,weight:300,species:5,breaks:0,role:1,score:120,total:120}});
+        }
+        game.act(1,place,None,Action::MasterQuest{quest:1,cycle:0,turn_in:true},3,false,&mut rng);
+        assert_eq!(game.accounts[&token].skill_loadout.slots(),[1,0,0,0]);
+        let(x,y,layer)=crate::harbor::arrival(1).unwrap();let pier=Place{x,y,layer,still:true};
+        game.act(1,pier,None,Action::Cast,4,false,&mut rng);
+        let round=game.fights[&1].round;
+        game.act(1,pier,None,Action::UseSkill{round:round+1,skill:1},5,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].skills.focus,60);
+        game.act(1,pier,None,Action::UseSkill{round,skill:1},5,false,&mut rng);
+        game.act(1,pier,None,Action::UseSkill{round,skill:1},6,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].skills.focus,40);
+        game.act(1,pier,None,Action::EquipSkill{slot:0,skill:0},7,false,&mut rng);
+        assert_eq!(game.accounts[&token].skill_loadout.slots()[0],1);
+        let f=game.fights.get_mut(&1).unwrap();f.remaining=3;f.members[0].answer=Some((10,100));
+        game.act(1,pier,None,Action::UseSkill{round,skill:1},8,false,&mut rng);
+        game.resolve(1,20,&mut rng);
+        let f=&game.fights[&1];assert_eq!(f.members[0].score,135);assert_eq!(f.members[0].skills.focus,55);assert_eq!(f.remaining,2);
+        let next=f.round;
+        game.act(1,pier,None,Action::UseSkill{round:next,skill:1},21,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].skills.focus,55);
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},22,false,&mut rng);
+        assert_eq!(game.accounts[&token].skill_loadout.slots()[0],1);
     }
     #[test]
     fn retired_trace_never_scores() {

@@ -1,0 +1,184 @@
+//! School techniques: unlocked by quests, fixed four-slot loadout, and
+//! per-member encounter resources. Nothing runs in the core simulation tick.
+use serde::Deserialize;
+use std::sync::OnceLock;
+
+pub const COUNT:usize=12;
+pub const START_FOCUS:u8=60;
+pub const MAX_FOCUS:u8=100;
+pub const HIT_FOCUS:u8=15;
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize)]
+#[serde(rename_all="snake_case")]
+enum Effect{Score,Guard,Pulls,Repair,OwnerGuard,StreakScore,Heaven,Ward,CrewScore,Risk}
+#[derive(Debug,Deserialize)]
+pub struct Skill{
+    pub id:u8,
+    quest:u8,
+    effect:Effect,
+    bonus:u32,
+    quality:u16,
+    pub cost:u8,
+    pub cooldown:u32,
+    pub roles:u8,
+    pub streak:u8,
+}
+fn catalog()->&'static [Skill;COUNT]{
+    static DATA:OnceLock<[Skill;COUNT]>=OnceLock::new();
+    DATA.get_or_init(||{
+        let defs:[Skill;COUNT]=serde_json::from_str(include_str!("../../../web/skills.json")).expect("skill definitions");
+        for (i,s) in defs.iter().enumerate(){
+            assert_eq!(s.id as usize,i+1);assert_eq!(s.quest,s.id);
+            assert!(s.cost>0&&s.cost<=MAX_FOCUS&&s.cooldown>0&&s.roles&!14==0&&s.roles!=0);
+            assert!(s.bonus<=100&&s.quality<=150&&s.streak<=3);
+        }
+        defs
+    })
+}
+pub fn definition(id:u8)->Option<&'static Skill>{
+    id.checked_sub(1).and_then(|i|catalog().get(i as usize))
+}
+pub fn unlocked(completed:u16)->u16{completed&((1u16<<COUNT)-1)}
+fn owned(mask:u16,id:u8)->bool{(1..=COUNT as u8).contains(&id)&&mask&(1u16<<(id-1))!=0}
+
+#[derive(Default,Debug)]
+pub struct Loadout([u8;4]);
+impl Loadout{
+    pub fn slots(&self)->[u8;4]{self.0}
+    pub fn any(&self)->bool{self.0!=[0;4]}
+    pub fn equip(&mut self,slot:u8,id:u8,mask:u16)->Result<(),&'static str>{
+        if slot>=4{return Err("Unknown skill slot.");}
+        if id!=0&&!owned(mask,id){return Err("Complete the matching school quest to learn that technique.");}
+        if id!=0{for s in &mut self.0{if *s==id{*s=0;}}}
+        self.0[slot as usize]=id;Ok(())
+    }
+    pub fn auto_equip(&mut self,id:u8,mask:u16){
+        if owned(mask,id)&&!self.0.contains(&id){
+            if let Some(slot)=self.0.iter().position(|&s|s==0){let _=self.equip(slot as u8,id,mask);}
+        }
+    }
+}
+#[derive(Debug)]
+pub struct Encounter{
+    pub focus:u8,
+    pub ready:[u32;4],
+    pub armed:u8,
+    pub streak:u8,
+    pub ward:u8,
+}
+impl Default for Encounter{
+    fn default()->Self{Self{focus:START_FOCUS,ready:[0;4],armed:0,streak:0,ward:0}}
+}
+#[derive(Default,Clone,Copy,Debug)]
+pub struct Outcome{
+    pub score_pct:u32,
+    pub pulls:u32,
+    pub guard:bool,
+    pub repair:u8,
+    pub extra_damage:u8,
+    pub applied:bool,
+}
+impl Encounter{
+    pub fn activate(&mut self,loadout:&Loadout,unlocked:u16,id:u8,role:u8,tick:u32)->Result<(),&'static str>{
+        let s=definition(id).ok_or("Unknown technique.")?;
+        if !owned(unlocked,id){return Err("Technique not learned.");}
+        let slot=loadout.0.iter().position(|&v|v==id).ok_or("Technique not equipped.")?;
+        if self.armed!=0{return Err("Only one technique may be prepared per check.");}
+        if role>3||s.roles&(1u8<<role)==0{return Err("Technique unavailable for your current fishing role.");}
+        if self.streak<s.streak{return Err("Build a longer streak of successful checks first.");}
+        if s.effect==Effect::Ward&&self.ward>0{return Err("A Taiji ward is already active.");}
+        if tick<self.ready[slot]{return Err("Technique is on cooldown.");}
+        if self.focus<s.cost{return Err("Not enough focus.");}
+        self.focus-=s.cost;self.ready[slot]=tick.saturating_add(s.cooldown);self.armed=id;
+        Ok(())
+    }
+    // Compute cooperative effects from verified answers before resolving any
+    // member. No role may buff an intruder; multiple bonuses never stack.
+    pub fn team(&self,quality:u16)->(u32,bool){
+        let Some(s)=definition(self.armed)else{return (0,false);};
+        if quality==0||quality<s.quality{return (0,false);}
+        match s.effect{
+            Effect::CrewScore=>(s.bonus,false),
+            Effect::OwnerGuard=>(0,true),
+            _=>(0,false),
+        }
+    }
+    pub fn resolve(&mut self,quality:u16)->Outcome{
+        let id=std::mem::take(&mut self.armed);
+        let mut o=Outcome::default();
+        let hit=quality>0;
+        if let Some(s)=definition(id){
+            let qualified=hit&&quality>=s.quality;
+            match s.effect{
+                Effect::Score if qualified=>{o.score_pct=s.bonus;o.applied=true;}
+                Effect::Guard if !hit=>{o.guard=true;o.applied=true;}
+                Effect::Pulls if qualified=>{o.pulls=s.bonus;o.applied=true;}
+                Effect::Repair if qualified=>{o.repair=s.bonus as u8;o.applied=true;}
+                Effect::OwnerGuard|Effect::CrewScore if qualified=>{o.applied=true;}
+                Effect::StreakScore if qualified=>{o.score_pct=s.bonus*self.streak.min(3) as u32;o.applied=true;}
+                Effect::Heaven if qualified=>{o.score_pct=s.bonus;o.pulls=2;o.applied=true;}
+                Effect::Ward=>{self.ward=s.bonus as u8;o.applied=true;}
+                Effect::Risk if qualified=>{o.score_pct=s.bonus;o.applied=true;}
+                Effect::Risk if !hit=>{o.extra_damage=1;}
+                _=>{}
+            }
+        }
+        if self.ward>0{
+            if !hit{o.guard=true;}
+            self.ward-=1;
+        }
+        if hit{self.focus=self.focus.saturating_add(HIT_FOCUS).min(MAX_FOCUS);self.streak=self.streak.saturating_add(1).min(3);}
+        else{self.streak=0;}
+        o
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn slots_unlocks_and_duplicate_move(){
+        let mut l=Loadout::default();
+        assert!(l.equip(0,9,0).is_err());assert!(l.equip(4,1,1).is_err());
+        l.auto_equip(1,1);l.auto_equip(2,3);assert_eq!(l.slots(),[1,2,0,0]);
+        l.equip(3,1,3).unwrap();assert_eq!(l.slots(),[0,2,0,1]);
+        l.equip(3,0,3).unwrap();assert_eq!(l.slots(),[0,2,0,0]);
+        assert_eq!(unlocked(u16::MAX),4095);
+    }
+    #[test]
+    fn activation_focus_round_and_cooldown(){
+        let mut l=Loadout::default();l.equip(0,1,1).unwrap();let mut e=Encounter::default();
+        assert!(e.activate(&l,0,1,1,0).is_err());
+        assert!(e.activate(&l,1,2,1,0).is_err());
+        e.activate(&l,1,1,1,100).unwrap();assert_eq!(e.focus,40);
+        assert!(e.activate(&l,1,1,1,101).is_err());
+        let o=e.resolve(110);assert_eq!(o.score_pct,25);assert!(o.applied);assert_eq!(e.focus,55);
+        assert!(e.activate(&l,1,1,1,199).is_err());
+        e.activate(&l,1,1,1,200).unwrap();assert!(!e.resolve(0).applied);assert_eq!(e.focus,35);assert_eq!(e.streak,0);
+        for _ in 0..10{e.resolve(100);}assert_eq!(e.focus,100);assert_eq!(e.streak,3);
+    }
+    #[test]
+    fn guards_wards_role_limits_and_risky_check(){
+        let mut l=Loadout::default();let all=4095;
+        for (i,id) in [2,7,10,12].into_iter().enumerate(){l.equip(i as u8,id,all).unwrap();}
+        let mut e=Encounter::default();
+        assert!(e.activate(&l,all,7,1,0).is_err());
+        e.activate(&l,all,7,2,0).unwrap();assert_eq!(e.team(0),(0,false));assert_eq!(e.team(100),(0,true));
+        e.resolve(100);e.focus=100;
+        e.activate(&l,all,10,1,1).unwrap();assert!(e.resolve(0).guard);assert_eq!(e.ward,1);
+        assert!(e.activate(&l,all,10,1,500).is_err());assert!(e.resolve(0).guard);assert_eq!(e.ward,0);assert!(!e.resolve(0).guard);
+        e.focus=100;e.activate(&l,all,12,3,1000).unwrap();let o=e.resolve(0);assert_eq!(o.extra_damage,1);assert_eq!(o.score_pct,0);
+        e.focus=100;e.activate(&l,all,12,3,1260).unwrap();assert_eq!(e.resolve(119).score_pct,0);
+        e.focus=100;e.activate(&l,all,12,3,1520).unwrap();assert_eq!(e.resolve(120).score_pct,80);
+    }
+    #[test]
+    fn power_streak_and_team_bonuses(){
+        let mut l=Loadout::default();let all=4095;
+        for (i,id) in [5,8,9,11].into_iter().enumerate(){l.equip(i as u8,id,all).unwrap();}
+        let mut e=Encounter::default();
+        assert!(e.activate(&l,all,5,1,0).is_err());e.resolve(100);e.resolve(100);
+        e.activate(&l,all,5,1,1).unwrap();assert_eq!(e.resolve(100).pulls,1);
+        e.activate(&l,all,8,3,2).unwrap();assert_eq!(e.resolve(100).score_pct,60);
+        e.focus=100;e.activate(&l,all,9,1,3).unwrap();let o=e.resolve(100);assert_eq!((o.score_pct,o.pulls),(100,2));
+        e.focus=100;e.activate(&l,all,11,2,4).unwrap();assert_eq!(e.team(100),(25,false));assert!(e.resolve(100).applied);
+    }
+}
