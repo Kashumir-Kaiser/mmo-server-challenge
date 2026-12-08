@@ -6,9 +6,8 @@ import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
 import {landingDuration} from '../web/boss-art.js';
 import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,GULL_COUNT,waveMotion} from '../web/coastal-art.js';
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
-import {villageFill,cottagePlots,extraLamps} from '../web/village-fill.js';
 import {paintIcons} from '../web/hud.js';
-import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(512*1024).fill(null);
 const atlasRects=[],boardBlits=[],gullPaints=[];let atlasOrigin=[0,0],boardSource=null;
@@ -19,17 +18,9 @@ globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
-const fill=villageFill(village);
-assert.equal(fill.plots.size,cottagePlots.length);
-assert.equal(fill.lamps.size,extraLamps.length);
-const roadCells=new Set();
-for(const [x0,y0,x1,y1] of village.roads)for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++)roadCells.add(x+','+y);
-for(const [key,[u,v]] of fill.lamps){
-  assert(!roadCells.has(key)&&!fill.plots.has(key),"Lamp must not occupy road or house");
-  const [x,y]=key.split(',').map(Number);
-  assert([[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy])=>roadCells.has((x+dx)+','+(y+dy))),"Lamp site must be a roadside verge");
-  assert(u>=0&&u+8<=32&&v>=0&&v+16<=32,"Lamp footprint outside road");
-  for(const [ix,iy] of STARTER_SECTORS)assert.equal(mask(DISTRICT_COLS[ix]+x,DISTRICT_ROWS[iy]+y),1);
+for(const [x,y,kind] of STARTER_TOWN.props){
+ if(kind==='lamp'){assert.equal(mask(x,y),1);assert(!arterialRoad(x,y));assert([[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy])=>arterialRoad(x+dx,y+dy)));}
+ if(kind==='home'||kind==='cottage'){assert.equal(mask(x,y),0);assert(arterialRoad(x,y+1));}
 }
 const iconPixels={pack:[],crew:[],"skill-tree":[]};
 paintIcons(id=>({querySelector:()=>({getContext:()=>({fillRect(x,y,w,h){iconPixels[id].push([x,y,w,h]);}})})}));
@@ -37,7 +28,7 @@ const crew=iconPixels.crew;const xs=crew.map(v=>v[0]),ys=crew.map(v=>v[1]);
 assert.equal(Math.min(...xs)+Math.max(...xs),11);assert.equal(Math.min(...ys)+Math.max(...ys),11);
 assert(crew.every(([x,y,w,h])=>x>=0&&x<12&&y>=0&&y<12&&w===1&&h===1));
 console.log('Roadside lamp verges and centered party icon verified.');
-for(const [ix,iy] of STARTER_SECTORS)for(const [x,y] of cottagePlots)assert.equal(mask(DISTRICT_COLS[ix]+x,DISTRICT_ROWS[iy]+y),0,'Cottages have real collision');
+
 const a=createWorldArt(fake(),mask,village);
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
@@ -85,7 +76,7 @@ for(const kind of [0,1])for(const seed of [0,1,5,17]){
   for(let t=0;t<period;t+=35){const m=waveMotion(start+t,seed,kind,1,0,38);finite(m.dx,m.dy,m.opacity);assert(m.opacity>=0&&m.opacity<=1);frames.add(m.frame);min=Math.min(min,m.dx);max=Math.max(max,m.dx);}
   assert.equal(frames.size,6);assert(max-min>(kind===1?8:35),"Wave must travel, not only cycle sprite");
 }
-console.log('8 gull circuits, eight wing silhouettes and moving wave routes verified.');
+console.log('Harbor gull circuits, wing silhouettes and moving wave routes verified.');
 // Pixel-level classification checks the actual raster, including decals.
 const dry=new Set(['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#edd3a0','#ebd09c','#ead1a0','#fff0c4','#bba77f','#e9d7a6','#b69d7e']);
 const wet=new Set(['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a','#a4cbb2','#6ba89b']);
@@ -165,8 +156,8 @@ for(let t=0;t<DAY_MS;t+=521){const v=coastalLight(t);assert(v.alpha>=0&&v.alpha<
 const sortTrace=[];a.drawDepth([{y:100,draw:()=>sortTrace.push('tree')},{y:80,draw:()=>sortTrace.push('behind')},{y:120,draw:()=>sortTrace.push('front')}]);
 assert.equal(sortTrace.join(','),'behind,tree,front');assert.equal(depthOrder([{y:2},{y:1}])[0].y,1);
 let observed=new Set();
-for(const [ix,iy] of STARTER_SECTORS){
-  const {x,y}=districtCenter(ix,iy);
+for(const [cx,cy] of [[377,305],[388,305],[370,295],[382,330],[335,321],[344,346],[365,313]]){
+  const {x,y}=cellCenter([cx,cy]);
   for(const clock of [0,DAY_MS*.24,DAY_MS*.5,DAY_MS*.76]){
     const items=a.world(clock,x,y,0,true,clock);for(const item of items)observed.add(item.kind);
     const villagers=a.town(clock,x,y,0,true);for(const npc of villagers)items.push({y:npc.py,draw:()=>a.drawTownActor(npc)});
@@ -174,33 +165,27 @@ for(const [ix,iy] of STARTER_SECTORS){
   }
 }
 assert(observed.has('home')&&observed.has('tree')&&observed.has('lamp')&&observed.has('well')&&observed.has('bench')&&observed.has('cottage')&&observed.has('fence')&&(observed.has('barrel')||observed.has('crate')));
-// All seven character roles must be reachable over their short patrol cycles.
+// All new people are visible on their authored routes and can be clicked.
 assert.equal(a.town(0,1862.5,1862.5,0,true).length,0,'No phantom villages in empty sectors');
-const {x:cx,y:cy,id:localDistrict}=districtCenter(2,0);
-const positions=village.people;
-for(let job=0;job<7;job++){
-  const [bx,by]=positions[job];let found=false;
-  for(let t=0;t<32000;t+=151){
-    a.town(t,cx+bx,cy+by,0);
-    const n=a.npcNear(cx+bx,cy+by,job,localDistrict);
-    if(n){assert.equal(n.job,job);assert(n.character.name);assert.equal(n.character.lines.length,2);
-      assert.equal(a.npcNear(cx+bx,cy+by,job,localDistrict,n.px,n.py-10),n);
-      if(job===4)assert.equal(a.npcNear(cx+bx,cy+by,job,localDistrict,n.px,n.py-39),n,"Quest marker is clickable");
-      assert.equal(a.npcNear(cx+bx,cy+by,job,1),null);found=true;break;}
-  }
-  assert(found,'NPC not reachable: '+job);
+const {x:cx,y:cy}=cellCenter([377,305]);
+for(const actor of STARTER_TOWN.actors){
+ const points=actor.path.map(cellCenter);let found=false;
+ for(let t=0;t<180000&&!found;t+=733)for(const p of points){
+  a.town(t,p.x,p.y,0);const n=a.npcNear(p.x,p.y,actor.job,100+actor.id);
+  if(n){assert(n.character.name);assert(n.character.lines.length>=1);assert.equal(a.npcNear(p.x,p.y,actor.job,100+actor.id,n.px,n.py-10),n);
+    if(actor.job===4)assert.equal(a.npcNear(p.x,p.y,4,100+actor.id,n.px,n.py-39),n);
+    assert.equal(mask(Math.floor(n.wx/25),Math.floor(n.wy/25)),1);found=true;break;}
+ }
+ assert(found,'NPC not reachable: '+actor.id);
 }
-let prior=null,entered=false,left=false;
-for(let time=0;time<62000;time+=50){
-  const kai=a.town(time,cx+95,cy,0,true).find(n=>n.job===5);
-  assert(kai,'Dockhand disappeared along a continuous route');
-  assert(mask(Math.floor(kai.wx/25),Math.floor(kai.wy/25))&1);
-  if(prior!==null)assert(Math.abs(kai.wx-prior)<1.1,'Dockhand jumped');
-  if(kai.wx>=cx+180)entered=true;
-  if(entered&&kai.wx<=cx+15)left=true;
-  prior=kai.wx;
+const child=STARTER_TOWN.actors.find(n=>n.job===9),p=cellCenter(child.path[0]);let prior=null,moved=false;
+for(let time=0;time<16000;time+=100){
+ const kid=a.town(time,p.x,p.y,0,true).find(n=>n.village===100+child.id);
+ if(!kid){prior=null;continue;}
+ if(prior){const d=Math.hypot(kid.wx-prior[0],kid.wy-prior[1]);assert(d<=2.81,'Child jumped');if(d>0)moved=true;}
+ prior=[kid.wx,kid.wy];assert.equal(mask(Math.floor(kid.wx/25),Math.floor(kid.wy/25)),1);
 }
-assert(left,'Dockhand must leave the pier and reach the green');
+assert(moved,'Child must walk');
 a.town(0,cx,cy,2);assert.equal(a.npcNear(cx,cy),null);
 a.town(0,cx,cy,0);assert.equal(a.npcNear(cx+1000,cy+1000),null);
 for(let layer=0;layer<4;layer++){
@@ -264,7 +249,7 @@ trail.draw(fake(),100,0,0,1.28,1000,1000);trail.draw(fake(),3000,0,0,1.28,1000,1
 assert.equal(shoreCanvases,1,'One shared shoreline canvas only');
 assert.equal(shoreWrites,bakedShoreWrites,'Shoreline must never be rasterized again');
 assert(shoreBlits>0,'Shared coastline texture must be reused');
-// Two fixed cached atlases were added: characters (256x960) and named fish
+// Two fixed cached atlases were added: characters (256x1120) and named fish
 // (190x420). The existing chunk pool and shoreline atlas caps stay unchanged.
 assert(canvases<=21,'Canvas allocation cap exceeded');
 console.log('Renderer smoke passed; '+canvases+' allocated canvases including atlas; '+draws+' finite draw calls.');

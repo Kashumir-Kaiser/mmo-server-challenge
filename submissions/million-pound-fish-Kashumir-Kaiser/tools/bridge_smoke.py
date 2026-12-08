@@ -208,28 +208,13 @@ async def fish(crew, leader, boss=False):
 
 async def main(url):
     players = []
-    docks = defaultdict(list)
-    deep = None
     try:
-        for _ in range(400):
-            p = await Angler.open(url)
-            players.append(p)
-            # Use only the four real eastern quay districts for fishing fixtures.
-            if p.x != 9512.5:
-                continue
-            docks[p.x, p.y].append(p)
-            group = max(docks.values(), key=len)
-            if len(group) >= 6 and len(docks) >= 2:
-                deep = next(p for p in players if p.x == 9512.5 and p not in group)
-                break
-        else:
-            raise AssertionError('insufficient co-located players')
-        owner, helper, thief, *party = group[:6]
-        keep = set(group[:6] + [deep])
-        await asyncio.gather(*(p.close() for p in players if p not in keep))
-        players = list(keep)
+        for _ in range(7):
+            players.append(await Angler.open(url))
+        group,deep=players[:6],players[6]
+        owner,helper,thief,*party=group
         assert all(not p.latest['inventory']['boat'] for p in players)
-        await asyncio.gather(*(p.walk(p.x+200,p.y) for p in group[:6]))
+        await asyncio.gather(*(physical_ferry(p,(9712.5,7637.5,0)) for p in group))
         for partner, invited in [(helper, True), (thief, False)]:
             owner.latest.pop('fight', None)
             await owner.act('cast')
@@ -257,37 +242,27 @@ async def main(url):
         await owner.core(2, 'ff', 1., 0.)
         await owner.until(lambda: 'ended' in owner.latest)
         print('Helper protected owner, faster thief won, full party defended, movement cancelled, duplicate checks paid once.', flush=True)
-        hx, hy = deep.x-612.5, deep.y-612.5
-        # Accept on the green, then walk back along the main road to fish.
-        await deep.walk(hx+562.5,hy+612.5)
-        await deep.walk(hx+562.5,hy+687.5)
-        await deep.walk(hx+537.5,hy+687.5)
+        await physical_ferry(deep,(9437.5,7712.5,0))
         await deep.act('first_fish',turn_in=False)
         await deep.until(lambda: deep.latest['inventory']['quest']=='active')
-        await deep.walk(hx+562.5,hy+687.5)
-        await deep.walk(hx+562.5,hy+612.5)
-        await deep.walk(hx+887.5,hy+612.5)
+        await physical_ferry(deep,(9787.5,8262.5,0))
         await deep.act('travel',destination=4,order=deep.latest['inventory']['ferry_order'])
         await deep.until(lambda: 'Complete Old Tern' in deep.latest.get('notice',{}).get('text',''))
-        await deep.walk(hx+912.5,hy+612.5)
-        await deep.walk(hx+912.5,hy+637.5)
+        await deep.walk(9812.5,8262.5)
+        await deep.walk(9812.5,8287.5)
         await deep.core(4,'B',1)
         await deep.until(lambda: deep.latest.get('reject')==(4,17))
         assert deep.layer==0
-        await deep.walk(hx+912.5,hy+612.5)
+        await physical_ferry(deep,(9712.5,7637.5,0))
         await deep.act('cast')
         await deep.until(lambda: 'fight' in deep.latest)
         await fish([deep], deep)
         await deep.until(lambda: deep.latest['inventory']['quest']=='ready')
         assert not deep.latest['inventory']['boat']
-        await deep.walk(hx+562.5,hy+612.5)
-        await deep.walk(hx+562.5,hy+687.5)
-        await deep.walk(hx+537.5,hy+687.5)
+        await physical_ferry(deep,(9437.5,7712.5,0))
         await deep.act('first_fish',turn_in=True)
         await deep.until(lambda: deep.latest['inventory']['boat'])
-        await deep.walk(hx+562.5,hy+687.5)
-        await deep.walk(hx+562.5,hy+612.5)
-        await deep.walk(hx+812.5,hy+612.5)
+        await physical_ferry(deep,(9712.5,7637.5,0))
         await deep.act('craft',part='blank')
         await deep.until(lambda: deep.latest['inventory']['finish'])
         await deep.until(lambda: deep.tick>=deep.latest['inventory']['finish'])
@@ -303,7 +278,7 @@ async def main(url):
             await deep.act('sell')
             await deep.until(lambda:deep.latest['inventory']['count']<count)
         cash=deep.latest['inventory']['cash']
-        await deep.walk(hx+887.5,hy+612.5)
+        await physical_ferry(deep,(9787.5,8262.5,0))
         start=(deep.x,deep.y,deep.layer)
         order=deep.latest['inventory']['ferry_order']
         await deep.act('travel',destination=4,order=order)
@@ -348,7 +323,7 @@ async def main(url):
         assert restored.latest['inventory']['fish'][0] == 1_000_000
         assert restored.latest['inventory']['boat'] and restored.latest['inventory']['deep']
         balance=restored.latest['inventory']['cash']
-        await restored.walk(restored.x+200,restored.y)
+        await physical_ferry(restored,(9712.5,7637.5,0))
         await restored.act('sell')
         await restored.until(lambda: restored.latest['inventory']['cash'] == balance+10_000)
         print('All three boss phases landed, reconnect restored the trophy, sale credited exactly once.')

@@ -34,7 +34,7 @@ assert.equal(mini.calls.filter(c=>c[0]==='#f1c67e').length,0,'Unknown goal stays
 chart.render(5000,5000,new Map(),known,true,0);assert(mini.calls.some(c=>c[0]==='#f1c67e'));
 chart.zoom(.8);chart.pan(10,-10);chart.recenter(5000,5000);chart.render(5000,5000,new Map(),known,true,0);
 assert(find('chart-scale').textContent.includes('units across'));
-chart.save();assert(saved.has('mpf-chart-v4-angler-a'));
+chart.save();assert(saved.has('mpf-chart-v6-angler-a'));
 chart.reset('angler-b',mask);mini.calls.length=0;chart.render(5000,5000,new Map([[1,known]]),known,false,0);
 assert.equal(mini.calls.filter(c=>c[0]==='#91dfd2').length,0,'Different token has no explored cells');
 const before=reads;chart.reset('angler-a',mask);assert.equal(reads-before,13,'Saved exploration reloads exactly');

@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,districtCell,starterAt,mainland,pierPart,isSlipCell,fishingPier,nearestDistrict,nearestHarbor,arterialRoad,FERRY_FARE,ISLAND_BOUNDS,ABYSS_CELL,ABYSS_CENTER,abyssCell,ridgeHeight,mountainCell,palmCell,beachBand,oceanRock} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,districtCell,starterAt,mainland,pierPart,isSlipCell,fishingPier,nearestDistrict,nearestHarbor,arterialRoad,FERRY_FARE,ISLAND_BOUNDS,ABYSS_CELL,ABYSS_CENTER,abyssCell,ridgeHeight,mountainCell,palmCell,beachBand,oceanRock,STARTER_TOWN,starterBlocked,starterProp,STARTER_HEAD,STARTER_CAPTAIN,STARTER_FISHING,cellCenter} from '../web/world-layout.js';
 import {centralMask,CENTRAL_ISLANDS,centralPort,centralShop,centralPier,centralSlip,boardingLayer,ferryDestinations} from '../web/central-islands.js';
 const map=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/),rows=map.slice(2);
-const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
+
 assert.equal(map[0],'free 1');assert.equal(map[1],'hotspot 1');
 assert.equal(rows.length,400);assert(rows.every(row=>row.length===400));
 assert.equal(STARTER_SECTORS.length,12);assert.equal(FERRY_FARE,25);
-const blocked=new Set([...village.homes,...village.trees,...village.cottages].map(([x,y])=>x+','+y));
+
 let zero=0,land=0,slips=0,palms=0,summits=0,beaches=0,foothills=0,deep=0;
 for(let y=0;y<400;y++)for(let x=0;x<400;x++){
   const d=districtCell(x,y),part=pierPart(x,y),dx=d?x-d.cx:999,dy=d?y-d.cy:999;
-  const expected=centralMask(x,y)??(oceanRock(x,y)||d&&blocked.has(dx+','+dy)||part==='ferry'?0:
+  const expected=centralMask(x,y)??(oceanRock(x,y)||starterBlocked(x,y)||part==='ferry'?0:
     part==='pier'?1:part==='slip'?3:mainland(x,y)?(mountainCell(x,y)||palmCell(x,y)?0:1):abyssCell(x,y)?6:2);
   assert.equal(parseInt(rows[y][x],16),expected,'Map cell '+x+','+y);
   if(expected===0)zero++;if(expected===1)land++;
@@ -24,25 +24,30 @@ for(let y=0;y<400;y++)for(let x=0;x<400;x++){
   if(expected===6){assert(x<100&&y<100);deep++;}
   if(arterialRoad(x,y))assert(expected&1,'Main street blocked at '+x+','+y);
 }
-assert(zero<=32000);assert.equal(slips,4);
+assert(zero<=32000);assert.equal(slips,2);
 for(let y=0;y<400;y+=10)for(let x=0;x<400;x+=10)assert(rows.slice(y,y+10).some(row=>/[1-9A-F]/.test(row.slice(x,x+10))));
-for(const [ix,iy] of STARTER_SECTORS){
-  const {cx:x,cy:y,x:wx,y:wy,coastal}=districtCenter(ix,iy);
-  assert.equal(rows[y][x],'1');assert(starterAt(wx,wy));
-  assert.equal(fishingPier(wx+200,wy),coastal);assert(!fishingPier(wx,wy));assert(!fishingPier(wx+300,wy+25));
-  assert.equal(nearestDistrict(wx,wy).ix,ix);assert.equal(nearestDistrict(wx,wy).iy,iy);
-  assert.equal(nearestHarbor(wx,wy).ix,2);assert.equal(nearestHarbor(wx,wy).iy,iy);
-  assert(village.cottages.length>=30);
-  for(const [dx,dy] of village.cottages)assert.equal(rows[y+dy][x+dx],'0');
-  for(const [dx,dy] of village.lamps){assert.equal(rows[y+dy][x+dx],'1');assert(!arterialRoad(x+dx,y+dy),'Lamp on road');}
-  for(const [x0,y0,x1,y1] of village.roads)for(let u=x0;u<=x1;u++)for(let v=y0;v<=y1;v++)assert(Number(rows[y+v][x+u])&1,'Blocked road');
-  for(const [px,py,len] of village.people)for(let i=0;i<=len;i++)assert(Number(rows[Math.floor((wy+py)/25)][Math.floor((wx+px+i)/25)])&1,'NPC route blocked');
+const road=new Set(STARTER_TOWN.roads.map(([x,y])=>y*400+x)),seen=new Set(),queue=[STARTER_TOWN.roads[0]];
+seen.add(queue[0][1]*400+queue[0][0]);
+for(let j=0;j<queue.length;j++){const [x,y]=queue[j];for(const [a,b] of [[x-1,y],[x+1,y],[x,y-1],[x,y+1]]){const k=b*400+a;if(road.has(k)&&!seen.has(k)){seen.add(k);queue.push([a,b]);}}}
+assert.equal(seen.size,road.size,'Single connected street network');
+for(const [x,y,kind] of STARTER_TOWN.props){
+ assert(!arterialRoad(x,y),'Prop obstructs a road');
+ if(kind==='home'||kind==='cottage'){assert.equal(rows[y][x],'0');assert(arterialRoad(x,y+1),'Door does not meet road');}
+ if(kind==='tree'){assert.equal(rows[y][x],'0');assert(ridgeHeight(x,y)<3);}
+ if(kind==='lamp'){assert.equal(rows[y][x],'1');assert([[1,0],[-1,0],[0,1],[0,-1]].some(([a,b])=>arterialRoad(x+a,y+b)));}
 }
+for(const p of STARTER_TOWN.spawns){const [x,y]=p,w=cellCenter(p);assert.equal(rows[y][x],'1');assert(starterAt(w.x,w.y));assert(Math.hypot(w.x-STARTER_HEAD.x,w.y-STARTER_HEAD.y)<180);}
+assert.equal(STARTER_TOWN.actors.filter(a=>a.job===4).length,1);
+assert.equal(STARTER_TOWN.actors.filter(a=>a.job===3).length,1);
+assert.equal(STARTER_TOWN.actors.filter(a=>a.job===0).length,1);
+assert(STARTER_TOWN.actors.filter(a=>a.job===9||a.job===10).length>=4);
+for(const a of STARTER_TOWN.actors)for(let j=0;j<a.path.length;j++){const [x,y]=a.path[j],[u,v]=a.path[j-1]??a.path[j];assert(x===u||y===v);for(let i=Math.min(x,u);i<=Math.max(x,u);i++)for(let b=Math.min(y,v);b<=Math.max(y,v);b++){assert.equal(rows[b][i],'1');assert(arterialRoad(i,b)||pierPart(i,b)==='pier');}}
+assert(fishingPier(STARTER_FISHING.x,STARTER_FISHING.y));assert(!fishingPier(STARTER_CAPTAIN.x,STARTER_CAPTAIN.y));
 assert.equal(rows[180][200],'2','Central open water is navigable but not diveable');
 assert.equal(rows[ABYSS_CELL.y][ABYSS_CELL.x],'6');assert.equal(rows[200][200],'2');
 assert(palms>=150&&summits>=400&&beaches>=2000&&foothills>=1800&&deep===3625);
 console.log('Tropical terrain: '+palms+' solid palms, '+summits+' solid summits, '+beaches+' walkable beach cells, '+foothills+' foothill cells, '+deep+' northwest dive cells.');
-console.log('One southeast starter island; 12 districts, '+slips+' eastern boarding slips, '+land+' dry cells and '+zero+' blocked cells. All 160,000 terrain cells match geometry.');
+console.log('One southeast starter island; one town, '+slips+' eastern boarding slips, '+land+' dry cells and '+zero+' blocked cells. All 160,000 terrain cells match geometry.');
 // Approximate the official chase requirement with actual seeded hotspot
 // points and four-neighbour free-layer path lengths. This does not replace
 // the live official hold, which also measures crowd behaviour and latency.

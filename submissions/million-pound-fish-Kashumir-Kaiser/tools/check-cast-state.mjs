@@ -4,7 +4,7 @@ import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROW
 // Exact parity with server Place::dock's half-open rectangle on all islands.
 for(const [ix,iy] of STARTER_SECTORS){
   const {x,y,coastal}=districtCenter(ix,iy);
-  for(const [dx,dy] of [[162.5,-12.5],[200,0],[287.4,12.4],[300,0],[312.4,12.4]])assert.equal(castAvailability(x+dx,y+dy,0),coastal?'ready':'location');
+  for(const [dx,dy] of [[162.5,-12.5],[200,0],[287.4,12.4],[300,0],[312.4,12.4]])assert.equal(castAvailability(x+dx,y+dy,0),ix===2&&iy===0?'ready':'location');
   for(const [dx,dy] of [[0,0],[162.4,0],[312.5,0],[300,25],[187.5,-12.6],[187.5,12.5],[200,-25]])assert.equal(castAvailability(x+dx,y+dy,0),'location');
 }
 assert.equal(castAvailability(9712.5,7637.5,0,true),'moving');

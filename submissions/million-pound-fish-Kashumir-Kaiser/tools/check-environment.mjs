@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs';
 import {CENTRAL_ISLANDS,centralCell} from '../web/central-islands.js';
 import {createSchoolArt,paintSchoolGround} from '../web/school-art.js';
 import {paintOceanRock,paintReef,offshoreBird,reefCell} from '../web/ocean-art.js';
+import {edgeField} from '../web/landform-art.js';
 import {oceanRock} from '../web/world-layout.js';
 import rocks from '../web/ocean-rocks.json' with {type:'json'};
 import {actorBounds,arrangePlayers} from '../web/visibility.js';
@@ -20,6 +21,11 @@ for(const i of CENTRAL_ISLANDS){
  for(let x=-3;x<=3;x++)for(let y=-3;y<=3;y++)paintSchoolGround(ctx,0,0,i.cx+x,i.cy+y,centralCell(i.cx+x,i.cy+y),13);
 }
 assert.equal(kinds.size,4);
+// Shared interior edges cannot create individual tile outlines.
+const occupied=(x,y)=>x>=0&&x<3&&y>=0&&y<3;
+const left=edgeField(0,1,occupied),right=edgeField(1,1,occupied);
+assert(left(31,16).d>30);assert(right(1,16).d>30);assert(Math.abs(left(31,16).d-right(1,16).d)<=2);
+assert(left(1,16).d<=1);
 assert.equal(new Set(rocks.map(([x,y])=>y*400+x)).size,rocks.length);
 for(const [x,y] of rocks){assert(oceanRock(x,y));assert.equal(rows[y][x],'0');paintOceanRock(ctx,0,0,x,y,42);}
 for(let x=0;x<100;x++)for(let y=0;y<100;y++)if(reefCell(x,y))paintReef(ctx,0,0,x,y,88);

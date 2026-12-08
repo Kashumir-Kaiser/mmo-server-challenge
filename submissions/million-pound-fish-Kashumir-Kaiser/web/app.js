@@ -33,7 +33,7 @@ let sock,
   me = 0,
   tick = 0,
   seq = 0,
-  x = 8262.5,
+  x = 9437.5,
   y = 7637.5,
   layer = 0,
   hx = 5000,
@@ -1103,7 +1103,7 @@ function scene(now) {
   drawCrowdCounts(ctx,crowd.overflow);
   if(me){drawLocalMarker(ctx,W/2,H/2,layer);drawPlayerLabel(ctx,'You',W/2,H/2-(selfFlags&16?52:layer===1?25:30),true);}
   updateTalk();
-  const h=harbor(),d=district(),cell=mask(Math.floor(x/25),Math.floor(y/25));
+  const d=district(),cell=mask(Math.floor(x/25),Math.floor(y/25));
   const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
   const central=centralAt(x,y);
   if(now-questRefreshAt>=1000){
