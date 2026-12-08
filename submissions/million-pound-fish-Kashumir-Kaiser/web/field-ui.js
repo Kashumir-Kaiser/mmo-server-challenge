@@ -43,10 +43,12 @@ export function fieldHint(x,y,layer,tick,bits,inventory,record,spiritRegion=0){
   if(g)return groundKnown(g,bits)?g.name+' · '+(groundEligible(g,inventory,record)?secretCatchChance(g,spiritRegion)+'% exclusive fish'+(spiritRegion===g.region?' · Spirit bait':''):groundRequirement(g)):'Unusual still water · '+(groundEligible(g,inventory,record)?'Cast to investigate':groundRequirement(g));
   const s=migrationNear(x,y,layer,tick);return s?migrationLabel(s):'';
 }
-let markerTick=-1,markerBits=-1,markers=[];
-export function fieldMarkers(tick,bits){
+let markerTick=-1,markerBits=-1,markers=[],chartTick=-1,chartBits=-1,chartSurveys=-1,chartMarkers=[];
+export function fieldMarkers(tick,bits,surveys=0){
   if(tick!==markerTick||bits!==markerBits){markerTick=tick;markerBits=bits;markers=[...migrationViews(tick).filter(s=>s.active).map(s=>({x:s.x,y:s.y,frenzy:s.frenzy,secret:false})),...FIELD_GROUNDS.filter(g=>groundKnown(g,bits)).map(g=>({...groundPosition(g),secret:true,frenzy:false}))];}
-  return markers;
+  if(!surveys)return markers;
+  if(tick!==chartTick||bits!==chartBits||surveys!==chartSurveys){chartTick=tick;chartBits=bits;chartSurveys=surveys;chartMarkers=[...markers,...FIELD_GROUNDS.filter(g=>!groundKnown(g,bits)&&groundKnown(g,surveys)).map(g=>({...groundPosition(g),secret:true,frenzy:false,survey:true}))];}
+  return chartMarkers;
 }
 export function paintField(ctx,x,y,layer,tick,bits,ox,oy,scale,w,h,now){
   if(layer!==1)return;

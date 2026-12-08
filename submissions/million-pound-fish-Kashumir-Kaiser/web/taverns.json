@@ -1,0 +1,168 @@
+{
+  "window_ticks": 6000,
+  "chart_standing": 3,
+  "radius": 44,
+  "inns": [
+    {
+      "id": 0,
+      "region": 0,
+      "name": "The Salt & Lantern",
+      "host": "Nessa",
+      "cell": [
+        367,
+        295
+      ],
+      "layer": 0,
+      "actor": 2
+    },
+    {
+      "id": 1,
+      "region": 0,
+      "name": "Northgrove Tea House",
+      "host": "Aster",
+      "cell": [
+        362,
+        278
+      ],
+      "layer": 0,
+      "actor": 32
+    },
+    {
+      "id": 2,
+      "region": 0,
+      "name": "Southshore Sailors' Rest",
+      "host": "Milo",
+      "cell": [
+        369,
+        369
+      ],
+      "layer": 0,
+      "actor": 33
+    },
+    {
+      "id": 3,
+      "region": 1,
+      "name": "Red Dragon Wine House",
+      "host": "Mei Rong",
+      "cell": [
+        167,
+        250
+      ],
+      "layer": 3,
+      "actor": 201
+    },
+    {
+      "id": 4,
+      "region": 2,
+      "name": "Moon Reflection Tea Pavilion",
+      "host": "Bai Lian",
+      "cell": [
+        229,
+        175
+      ],
+      "layer": 3,
+      "actor": 202
+    },
+    {
+      "id": 5,
+      "region": 3,
+      "name": "Jade Sail Tavern",
+      "host": "Hai Yun",
+      "cell": [
+        111,
+        160
+      ],
+      "layer": 3,
+      "actor": 203
+    },
+    {
+      "id": 6,
+      "region": 4,
+      "name": "Thunder Lantern Inn",
+      "host": "Lei Shu",
+      "cell": [
+        194,
+        97
+      ],
+      "layer": 3,
+      "actor": 204
+    }
+  ],
+  "chapters": [
+    {
+      "region": 0,
+      "chart_cost": 0,
+      "meal": {
+        "item": 4,
+        "quantity": 2,
+        "coins": 50,
+        "rank": 1
+      },
+      "rumors": [
+        "Finish the village head's first-fish quest to unlock the skiff. The pier and marked beaches both support starter fishing.",
+        "The village cooperative rotates its orders every five minutes. Three standing unlocks the fishing association.",
+        "A ferry ticket can carry you to a school island. Returning to Ternhaven is free; the far northwest trench is not a ferry destination."
+      ]
+    },
+    {
+      "region": 1,
+      "chart_cost": 60,
+      "meal": {
+        "item": 5,
+        "quantity": 2,
+        "coins": 65,
+        "rank": 2
+      },
+      "rumors": [
+        "Big Cousin teaches the Eighteen Fish-Taming Forms. Complete the school quests rather than trying to buy a guardian permit.",
+        "Solar Flare Carp scales can be harvested into spirit bait for the Crimson Dragon Spring.",
+        "A Fishing King with the right rod and school mastery can seek the Mountain-Breaking Catfish. Watch its migration schedule."
+      ]
+    },
+    {
+      "region": 2,
+      "chart_cost": 75,
+      "meal": {
+        "item": 4,
+        "quantity": 2,
+        "coins": 50,
+        "rank": 1
+      },
+      "rumors": [
+        "Elder Jiang teaches balance and control. When a fish surges, yield before the next strong pull.",
+        "Nightglass Mirrorfish pearls are ingredients for the matching spirit bait at the hidden moon ground.",
+        "The Moon-Devouring Mirror Koi regenerates its strength. Bring a well-trained crew and counter its recovery."
+      ]
+    },
+    {
+      "region": 3,
+      "chart_cost": 90,
+      "meal": {
+        "item": 5,
+        "quantity": 2,
+        "coins": 65,
+        "rank": 2
+      },
+      "rumors": [
+        "Little Cousin rewards genuine cooperation. Invited helpers must contribute verified hits; merely joining is not enough.",
+        "Sunpetal Ray membranes are used for regional spirit bait. Save the right specimen for harvesting instead of selling.",
+        "The Ancient Golden Dragon Sturgeon requires all four guardian victories. A strong crew is worth more than a lone boast."
+      ]
+    },
+    {
+      "region": 4,
+      "chart_cost": 110,
+      "meal": {
+        "item": 6,
+        "quantity": 2,
+        "coins": 75,
+        "rank": 2
+      },
+      "rumors": [
+        "Long Diaohai values clean catches and discipline. Improve your line as well as your rod.",
+        "Ghostfin Shark spines can be harvested for storm-region spirit bait. Use matching bait in its own waters.",
+        "The Heaven-Splitting Shark King is a late-game hunt. All four guardians and advanced cultivation are prerequisites."
+      ]
+    }
+  ]
+}

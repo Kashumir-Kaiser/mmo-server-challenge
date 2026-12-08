@@ -82,8 +82,8 @@ export function harborChart(mini,chart,storage){
       return Boolean(seen[i>>3]&(1<<(i&7)));
     }
     function pos(x,y){return [(x/CELL-v.left)*scale,(y/CELL-v.top)*scale];}
-    function dot(x,y,color,size,outline=null){
-      if(!known(x,y))return;
+    function dot(x,y,color,size,outline=null,revealed=false){
+      if(!revealed&&!known(x,y))return;
       const [px,py]=pos(x,y);
       if(px<0||px>=canvas.width||py<0||py>=canvas.height)return;
       if(outline){pen.fillStyle=outline;pen.fillRect(Math.round(px-size/2-1),Math.round(py-size/2-1),size+2,size+2);}
@@ -106,7 +106,7 @@ export function harborChart(mini,chart,storage){
     for(const i of CENTRAL_ISLANDS){const p=centralShoal(i);dot(p.x,p.y,'#9ad6ad',4,'#315e62');}
     for(const b of BOSSES){const p=bossPosition(b);dot(p.x,p.y,'#efbb75',6,'#634a3b');}
     for(const s of sightings)if(s.active)dot(s.x,s.y,s.hunt.species>=52?'#f6d77d':'#d5a6f0',7,'#4e375c');
-    for(const s of fields)dot(s.x,s.y,s.secret?'#ceaff2':s.frenzy?'#f2d37b':'#9adacd',s.frenzy?7:5,'#375763');
+    for(const s of fields)dot(s.x,s.y,s.survey?'#f0c878':s.secret?'#ceaff2':s.frenzy?'#f2d37b':'#9adacd',s.survey?6:s.frenzy?7:5,'#375763',!!s.survey);
     for(const p of peers.values())dot(p.x,p.y,(p.flags&3)===layer?'#91dfd2':'#7fa8b0',3,'#244a50');
     if(goal&&known(goal.x,goal.y)){
       const [px,py]=pos(goal.x,goal.y);

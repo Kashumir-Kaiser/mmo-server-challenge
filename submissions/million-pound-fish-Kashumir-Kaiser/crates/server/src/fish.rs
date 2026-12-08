@@ -57,6 +57,9 @@ pub enum Action {
     MarketBag { page: usize, request: u32 },
     VillageBoard { region:u8, request:u32 },
     AssociationBoard { region:u8, request:u32 },
+    TavernBoard { inn:u8, request:u32 },
+    BuyChart { inn:u8, request:u32 },
+    BuyInnMeal { inn:u8, window:u32, revision:u32, request:u32 },
     JoinAssociation { region:u8, request:u32 },
     ClaimAssociation { region:u8, kind:u8, window:u32, request:u32 },
     ExchangeAssociation { region:u8, pack:u8, revision:u32, request:u32 },
@@ -134,6 +137,7 @@ struct Gear {
     records:crate::records::Book,
     village:crate::village::Book,
     association:crate::association::Book,
+    tavern:crate::tavern::Book,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -272,6 +276,7 @@ impl Gear {
         g.records=crate::records::Book::dev_everything(&g.bag);
         g.village=crate::village::Book::dev_everything();
         g.association=crate::association::Book::dev_everything();
+        g.tavern=crate::tavern::Book::dev_everything();
         g.dev_supplies();
         g
     }
@@ -464,6 +469,14 @@ impl Fishery {
         let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
         self.out.push((id,json!({"type":"relics","record":record})));
     }
+    fn tavern_intel(&mut self,id:u32){
+        let charts=self.accounts[&self.tokens[&id]].tavern.charts();
+        self.out.push((id,json!({"type":"tavern_intel","charts":charts})));
+    }
+    fn tavern_board(&mut self,id:u32,d:&crate::tavern::Inn,request:u32,tick:u32){
+        let g=&self.accounts[&self.tokens[&id]];
+        self.out.push((id,json!({"type":"tavern_board","inn":d.id,"request":request,"window":crate::tavern::window(tick),"standing":g.village.standing()[d.region as usize],"charts":g.tavern.charts(),"grounds":g.secret_grounds,"served":g.tavern.served(d.region,tick)})));
+    }
     fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing()})));
@@ -576,11 +589,11 @@ impl Fishery {
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
                 self.progression(id);
-                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);
+                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);
             }
         }
         match action {
-            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id); }
+            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id); }
             Action::SetStance { revision, school } => {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
@@ -639,7 +652,7 @@ impl Fishery {
                 g.spirit.revision=spirit_revision.saturating_add(1);
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
-                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.notice(id,match preset{
+                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
                     Preset::Fresh=>"Dev: Fresh player progression restored.",
@@ -732,6 +745,33 @@ impl Fishery {
                 if result.is_ok(){self.inventory(id);}
                 self.atlas_records(id,region,request);
                 match result{Ok(())=>self.notice(id,"Atlas: Collection reward claimed."),Err(reason)=>self.notice(id,&format!("Atlas: {reason}"))}
+            }
+            Action::TavernBoard{inn,request}=>{
+                let Some(d)=crate::tavern::inn(inn)else{return self.notice(id,"Inn: Unknown tavern.");};
+                if !crate::tavern::near(d,place.x,place.y,place.layer){return self.notice(id,"Inn: Move closer to the innkeeper.");}
+                self.tavern_board(id,d,request,tick);
+            }
+            Action::BuyChart{inn,request}|Action::BuyInnMeal{inn,request,..}=>{
+                let Some(d)=crate::tavern::inn(inn)else{return self.notice(id,"Inn: Unknown tavern.");};
+                if !place.still||self.roles.contains_key(&id)||!crate::tavern::near(d,place.x,place.y,place.layer){return self.notice(id,"Inn: Stand still near the innkeeper outside fishing.");}
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let license=g.first_fish==FirstFish::Complete;
+                let meal=matches!(&action,Action::BuyInnMeal{..});
+                let result=(||->Result<&'static str,&'static str>{
+                    match action{
+                        Action::BuyChart{..}=>{g.tavern.buy_chart(d.region,license,g.village.standing()[d.region as usize],g.secret_grounds,&mut g.cash)?;Ok("Survey purchased. Select the charted ground in your atlas.")}
+                        Action::BuyInnMeal{window,revision,..}=>{
+                            let m=g.tavern.prepare_meal(d.region,window,tick,license,g.progression.rank,g.cash)?;
+                            g.supplies.association_pack(m.item,m.quantity,revision,g.progression.rank)?;
+                            g.cash-=m.coins;g.tavern.complete_meal(d.region,tick);Ok("Expedition provisions packed.")
+                        }
+                        _=>unreachable!()
+                    }
+                })();
+                if result.is_ok(){self.inventory(id);if !meal{self.tavern_intel(id);}}
+                if meal{self.supplies(id);}
+                self.tavern_board(id,d,request,tick);
+                match result{Ok(message)=>self.notice(id,&format!("Inn: {message}")),Err(reason)=>self.notice(id,&format!("Inn: {reason}"))}
             }
             Action::AssociationBoard{region,request}=>{
                 let actual=if place.shop(){Some(crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0))}else{None};
@@ -2213,6 +2253,28 @@ mod tests {
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
+    fn inn_chart_is_not_discovery_and_meals_are_revision_safe(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(431);
+        let d=crate::tavern::inn(3).unwrap();let(x,y)=crate::tavern::position(d);let at=Place{x,y,layer:d.layer,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=2;g.cash=500;
+            let (_,o)=crate::village::offer(4).unwrap();
+            for w in 0..3{let v=g.village.prepare(1,o,true,w,w*6000,(300,85,crate::village::target(1,o,w)),0,0).unwrap();g.village.complete(1,o,w,&v);}
+        }
+        game.act(1,Place{x:x+100.,..at},None,Action::BuyChart{inn:3,request:1},12000,false,&mut rng);
+        assert_eq!(game.accounts[&key].tavern.charts(),0);
+        game.act(1,at,None,Action::BuyChart{inn:3,request:2},12001,false,&mut rng);
+        game.act(1,at,None,Action::BuyChart{inn:3,request:2},12002,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.tavern.charts(),g.secret_grounds,g.field_seen),(440,1,0,0));
+        game.act(1,at,None,Action::BuyInnMeal{inn:3,window:2,revision:99,request:3},12003,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,440);
+        game.act(1,at,None,Action::BuyInnMeal{inn:3,window:2,revision:0,request:4},12004,false,&mut rng);
+        game.act(1,at,None,Action::BuyInnMeal{inn:3,window:2,revision:1,request:5},12005,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!(g.cash,375);assert_eq!(g.supplies.snapshot().stock[4],2);assert!(g.tavern.served(1,12005));
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key)},12006,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="tavern_intel"&&v["charts"]==1));
     }
     #[test]
     fn association_membership_commissions_and_supply_exchange_are_server_owned(){

@@ -30,6 +30,7 @@ mod spirit;
 mod records;
 mod village;
 mod association;
+mod tavern;
 mod equipment;
 mod tackle;
 mod supplies;
