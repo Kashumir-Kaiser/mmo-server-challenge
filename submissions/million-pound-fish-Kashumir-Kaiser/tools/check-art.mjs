@@ -8,7 +8,8 @@ import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
-import {paintProjectedFormation,paintSubmergedShelf} from '../web/landform-art.js';
+import {paintProjectedFormation,paintSubmergedShelf,paintSlope} from '../web/landform-art.js';
+import {paintBeach,beachTransition} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(512*1024).fill(null);
@@ -55,6 +56,21 @@ const single=(x,y)=>x===0&&y===0;
 const reef=groundRaster(r=>paintSubmergedShelf({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}},0,0,0,0,single));
 assert.equal(reef[0],null,'Rounded submerged shelf should leave open water in corner');
 assert(reef[16*32+16],'Shelf must have a visible interior');
+
+// Actual materials must respond to slope direction and interpolate at tile seams.
+const materialRaster=paint=>groundRaster(r=>paint({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}}));
+const brightness=c=>parseInt(c.slice(1,3),16)+parseInt(c.slice(3,5),16)+parseInt(c.slice(5,7),16);
+const slopeUp=materialRaster(g=>paintSlope(g,0,0,5,5,5,(x,y)=>Math.max(0,Math.min(12,y)),0));
+const slopeDown=materialRaster(g=>paintSlope(g,0,0,5,5,5,(x,y)=>Math.max(0,Math.min(12,10-y)),0));
+assert(slopeUp.every(Boolean)&&slopeDown.every(Boolean));
+assert(brightness(slopeUp[16*32+16])>brightness(slopeDown[16*32+16]),'Hillside lighting must depend on its facing direction');
+const sandBand=(x,y)=>x<=0?4:x===1?5:0;
+const beachRaster=x=>materialRaster(g=>paintBeach(g,0,0,x,0,19,sandBand(x,0),sandBand,()=>true,'#90a36a',5));
+const sand=beachRaster(0),verge=beachRaster(1),grass=beachRaster(2);
+assert(sand.every(Boolean)&&verge.every(Boolean)&&grass.every(Boolean));
+assert(Math.abs(brightness(sand[16*32+31])-brightness(verge[16*32]))<20,'Sand material seam');
+assert(Math.abs(brightness(verge[16*32+31])-brightness(grass[16*32]))<20,'Grass material seam');
+assert(beachTransition(2,0,sandBand),'Adjacent grass needs the beach transition');
 
 const connectedPond=(x,y)=>y===0&&(x===0||x===1);
 const pondLeft=groundRaster(r=>paintConnectedPond(r,0,0,1,connectedPond,'stone'));
