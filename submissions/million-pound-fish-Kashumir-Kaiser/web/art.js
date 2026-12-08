@@ -17,7 +17,7 @@ import {createShadowPlan,paintShadowChunk} from './shadow-art.js';
 import {WEATHER_MODES,weatherAt,paintWeather,paintRainImpact} from './weather-art.js';
 import {reflectionWater,waterRectangles,withWaterClip,createReflectionPlan,paintStaticReflection,paintWaterGlint,reflectSprite} from './reflection-art.js';
 import {seaReflectionBands} from './landform-art.js';
-import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter } from './world-layout.js';
+import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter, STARTER_DOCKS, starterDockAtRow } from './world-layout.js';
 import { paintBeach, beachTransition, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralHeight,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
 import {NPCS,masterPosition,masterHomeAt} from './masters.js';
@@ -593,7 +593,8 @@ export function createWorldArt(ctx, mask, village) {
       paintGroundPatch(rect,16,8,14,6,['#98865b','#806443','#b3996b'],seed);
       for(let i=0;i<7;i++){const u=5+i*3,z=5+((seed>>>i)%4);rect(u,z,1,5,'#59864c');rect(u-1,z,3,2,[palette.flower,'#f5cd7d','#d5b09d'][(seed+i)%3]);rect(u,z-1,1,2,'#e4d2a3');}
       decor('fence',4,10);
-    }else if(kind==='lamp')decor('lamp',12,8);
+    }else if(kind==='stall'){paintGroundPatch(rect,16,24,14,7,['#9b9167','#b4a37b','#c9b588'],seed);decor('stall',1,0,{variant:v});}
+    else if(kind==='lamp')decor('lamp',12,8);
     else if(kind==='sign')decor('sign',1,1);
     else if(kind==='well'){paintGroundPatch(rect,16,25,14,6,['#858874','#a8aa97','#c5bda5'],seed);decor('well',3,3);}
     else if(kind==='bench')decor('bench',5,13);
@@ -605,8 +606,8 @@ export function createWorldArt(ctx, mask, village) {
     const items=[...vegetation.all],noPaint={fillRect(){}};
     const add=(x,y,theme=0)=>(kind,u,v,extra={})=>items.push({kind,x:x*TILE+u,y:y*TILE+v,theme,seed:hash(x,y),...extra});
     for(const [x,y] of STARTER_TOWN.props)paintVillage(noPaint,x,y,0,0,hash(x,y),0,add(x,y));
-    for(const y of [STARTER_TOWN.fishingRow,STARTER_TOWN.ferryRow]){
-      add(387,y)('sign',9,0);add(390,y)('lamp',3,-14);
+    for(const d of STARTER_DOCKS){
+      add(d.start,d.row)('sign',9,0);add(d.end-2,d.row)('lamp',3,-14);
     }
     for(let x=389;x<=391;x++)add(x,STARTER_TOWN.ferryRow-1)('ferry',0,0,{part:x-389});
     for(const i of CENTRAL_ISLANDS){
@@ -623,6 +624,13 @@ export function createWorldArt(ctx, mask, village) {
     }
     return items;
   })());
+  function drawMarketStall(g,x,y,v){
+    const r=(u,w,a,b,c)=>{g.fillStyle=c;g.fillRect(x+u,y+w,a,b);},colors=['#b46754','#5a9292','#c0a15f'],c=colors[v%3];
+    r(3,8,2,22,'#76573c');r(25,8,2,22,'#76573c');r(1,5,29,6,'#6c5442');r(2,2,27,7,c);
+    for(let i=0;i<5;i++)r(3+i*5,3,2,7,'#e5d5ab');
+    r(1,10,29,3,c);r(4,21,22,7,'#72553c');r(3,19,24,3,'#d1af79');r(5,28,3,2,'#503f32');r(22,28,3,2,'#503f32');
+    for(let i=0;i<4;i++){const u=5+i*5;if(v%3===0){r(u,16,4,2,'#769a9a');r(u+3,15,2,3,'#9fbbb2');}else if(v%3===1){r(u,16,4,3,'#769053');r(u+1,15,2,2,'#d2a465');}else{r(u,15,2,4,'#9b7a53');r(u,15,4,1,'#c9b791');}}
+  }
   function drawVillageFixture(kind,x,y,now){
     const r=(u,v,w,h,c)=>{ctx.fillStyle=c;ctx.fillRect(x+u,y+v,w,h);};
     if(kind==='bench'){
@@ -683,7 +691,7 @@ export function createWorldArt(ctx, mask, village) {
       }else if(pierPart(x,y)==='ferry'){
         blit(g,water[0][h%4],sx,sy);
       }else if(pierPart(x,y)==='pier'&&m===1){
-        blit(g,x===392?boarding:dock[h%3],sx,sy);
+        blit(g,x===starterDockAtRow(y).end?boarding:dock[h%3],sx,sy);
         if(y===STARTER_TOWN.ferryRow){g.fillStyle='#547c79';g.fillRect(sx+2,sy+8,28,3);}
       }else if(m===1||m===0){
         const tile=coastTile(x,y);
@@ -705,7 +713,7 @@ export function createWorldArt(ctx, mask, village) {
           else if(mainland(x,y)&&!roadAt(x,y)&&!starterProp(x,y)&&!villageGround.groundAt(x,y)&&(beach===0||beach>=3))understory(g,sx,sy,x,y,beach?'dune':height>=7?'scree':'grass',theme);
           paintRoad(g,x,y,sx,sy);
         }
-        if(x===386&&(y===STARTER_TOWN.fishingRow||y===STARTER_TOWN.ferryRow)){
+        if(STARTER_DOCKS.some(d=>x===d.start-1&&y===d.row)){
           // The paved road meets a widening timber approach to the pier.
           for(let k=0;k<3;k++){
             g.fillStyle='#8c694c';g.fillRect(sx+12+k*7,sy+7-k*2,6,18+k*4);
@@ -826,6 +834,7 @@ export function createWorldArt(ctx, mask, village) {
             else if(item.kind==='flower')coastArt.flowers(ctx,px,py,item.theme);
             else if(item.kind==='sign')blit(ctx,sign,px,py);
             else if(item.kind==='lamp')coastArt.lantern(ctx,px,py,light,now,item.seed);
+            else if(item.kind==='stall')drawMarketStall(ctx,px,py,item.variant);
             else if(item.kind==='well'||item.kind==='bench')drawVillageFixture(item.kind,px,py,now);
             else fillArt.draw(ctx,item,px,py,light);
           }});

@@ -24,7 +24,7 @@ for(let y=0;y<400;y++)for(let x=0;x<400;x++){
   if(expected===6){assert(x<100&&y<100);deep++;}
   if(arterialRoad(x,y))assert(expected&1,'Main street blocked at '+x+','+y);
 }
-assert(zero<=32000);assert.equal(slips,2);
+assert(zero<=32000);assert.equal(slips,4);
 for(let y=0;y<400;y+=10)for(let x=0;x<400;x+=10)assert(rows.slice(y,y+10).some(row=>/[1-9A-F]/.test(row.slice(x,x+10))));
 const road=new Set(STARTER_TOWN.roads.map(([x,y])=>y*400+x)),seen=new Set(),queue=[STARTER_TOWN.roads[0]];
 seen.add(queue[0][1]*400+queue[0][0]);
@@ -36,10 +36,10 @@ for(const [x,y,kind] of STARTER_TOWN.props){
  if(kind==='tree'){assert.equal(rows[y][x],'0');assert(ridgeHeight(x,y)<3);}
  if(kind==='lamp'){assert.equal(rows[y][x],'1');assert([[1,0],[-1,0],[0,1],[0,-1]].some(([a,b])=>arterialRoad(x+a,y+b)));}
 }
-for(const p of STARTER_TOWN.spawns){const [x,y]=p,w=cellCenter(p);assert.equal(rows[y][x],'1');assert(starterAt(w.x,w.y));assert(Math.hypot(w.x-STARTER_HEAD.x,w.y-STARTER_HEAD.y)<180);}
-assert.equal(STARTER_TOWN.actors.filter(a=>a.job===4).length,1);
-assert.equal(STARTER_TOWN.actors.filter(a=>a.job===3).length,1);
-assert.equal(STARTER_TOWN.actors.filter(a=>a.job===0).length,1);
+for(const p of STARTER_TOWN.spawns){const [x,y]=p,w=cellCenter(p);assert.equal(rows[y][x],'1');assert(starterAt(w.x,w.y));assert(STARTER_TOWN.settlements.some(s=>{const h=cellCenter(s.head);return Math.hypot(w.x-h.x,w.y-h.y)<180;}));}
+assert.equal(STARTER_TOWN.actors.filter(a=>a.job===4).length,3);
+assert.equal(STARTER_TOWN.actors.filter(a=>a.job===3).length,3);
+assert.equal(STARTER_TOWN.actors.filter(a=>a.job===0).length,4);
 assert(STARTER_TOWN.actors.filter(a=>a.job===9||a.job===10).length>=4);
 for(const a of STARTER_TOWN.actors)for(let j=0;j<a.path.length;j++){const [x,y]=a.path[j],[u,v]=a.path[j-1]??a.path[j];assert(x===u||y===v);for(let i=Math.min(x,u);i<=Math.max(x,u);i++)for(let b=Math.min(y,v);b<=Math.max(y,v);b++){assert.equal(rows[b][i],'1');assert(arterialRoad(i,b)||pierPart(i,b)==='pier');}}
 assert(fishingPier(STARTER_FISHING.x,STARTER_FISHING.y));assert(!fishingPier(STARTER_CAPTAIN.x,STARTER_CAPTAIN.y));
@@ -47,7 +47,7 @@ assert.equal(rows[180][200],'2','Central open water is navigable but not diveabl
 assert.equal(rows[ABYSS_CELL.y][ABYSS_CELL.x],'6');assert.equal(rows[200][200],'2');
 assert(palms>=150&&summits>=400&&beaches>=2000&&foothills>=1800&&deep===3625);
 console.log('Tropical terrain: '+palms+' solid palms, '+summits+' solid summits, '+beaches+' walkable beach cells, '+foothills+' foothill cells, '+deep+' northwest dive cells.');
-console.log('One southeast starter island; one town, '+slips+' eastern boarding slips, '+land+' dry cells and '+zero+' blocked cells. All 160,000 terrain cells match geometry.');
+console.log('One southeast starter island; three villages, '+slips+' eastern boarding slips, '+land+' dry cells and '+zero+' blocked cells. All 160,000 terrain cells match geometry.');
 // Approximate the official chase requirement with actual seeded hotspot
 // points and four-neighbour free-layer path lengths. This does not replace
 // the live official hold, which also measures crowd behaviour and latency.

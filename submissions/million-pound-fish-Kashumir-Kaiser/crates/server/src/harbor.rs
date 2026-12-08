@@ -1,15 +1,20 @@
 //! One contiguous starter island. Matches tools/map.py and web/world-layout.js.
 #[derive(serde::Deserialize)]
 #[serde(rename_all="camelCase")]
-struct Town { head:[i32;2],market:[i32;2],captain:[i32;2],fishing_row:i32,spawns:Vec<[i32;2]> }
+struct Town { captain:[i32;2],spawns:Vec<[i32;2]>,settlements:Vec<Settlement>,docks:Vec<Dock>,extra_markets:Vec<[i32;2]> }
+#[derive(serde::Deserialize)]
+struct Settlement { head:[i32;2],market:[i32;2],captain:[i32;2] }
+#[derive(serde::Deserialize)]
+struct Dock { row:i32,start:i32,end:i32,fish:bool }
+fn near(x:f32,y:f32,p:[i32;2],r:f32)->bool{let(u,v)=center(p[0],p[1]);(x-u).hypot(y-v)<=r}
 fn town()->&'static Town {
     static DATA:std::sync::OnceLock<Town>=std::sync::OnceLock::new();
     DATA.get_or_init(||serde_json::from_str(include_str!("../../../web/starter-town.json")).expect("starter town"))
 }
 pub fn spawn_count()->usize{town().spawns.len()}
-pub fn head(x:f32,y:f32)->bool{let [a,b]=town().head;let(u,v)=center(a,b);(x-u).hypot(y-v)<=44.}
-pub fn market(x:f32,y:f32)->bool{let [a,b]=town().market;let(u,v)=center(a,b);(x-u).hypot(y-v)<=39.}
-pub fn fishing_pier(x:f32,y:f32)->bool{(9675.0..9825.0).contains(&x)&&((town().fishing_row as f32)*25.0..((town().fishing_row+1) as f32)*25.0).contains(&y)}
+pub fn head(x:f32,y:f32)->bool{town().settlements.iter().any(|s|near(x,y,s.head,44.))}
+pub fn market(x:f32,y:f32)->bool{town().settlements.iter().any(|s|near(x,y,s.market,39.))||town().extra_markets.iter().any(|&p|near(x,y,p,39.))}
+pub fn fishing_pier(x:f32,y:f32)->bool{town().docks.iter().any(|d|d.fish&&((d.start as f32)*25.0..((d.end+1) as f32)*25.0).contains(&x)&&((d.row as f32)*25.0..((d.row+1) as f32)*25.0).contains(&y))}
 pub const FERRY_FARE: u64 = 25;
 // The ferry connects physical harbors, never the endgame trench.
 pub fn arrival(id:u8)->Option<(f32,f32,u8)> {
@@ -17,7 +22,7 @@ pub fn arrival(id:u8)->Option<(f32,f32,u8)> {
     islands().iter().find(|i|i.id==id).map(|i| {let (x,y)=center(i.cx+i.edge+3,i.cy);(x,y,3)})
 }
 pub fn port_at(x:f32,y:f32,layer:u8)->Option<u8> {
-    if layer==0 {let [a,b]=town().captain;let(u,v)=center(a,b);return if (x-u).hypot(y-v)<=26.{Some(0)}else{None};}
+    if layer==0 {return if town().settlements.iter().any(|s|near(x,y,s.captain,26.)){Some(0)}else{None};}
     if layer!=3 {return None;}
     islands().iter().find(|i| {let (cx,cy)=center(i.cx+i.edge+3,i.cy);(x-cx).hypot(y-cy)<=26.}).map(|i|i.id)
 }
@@ -49,11 +54,13 @@ mod tests {
         map.validate().expect("starter island satisfies official validator");
         assert!(map.is_free(0)); assert!(!map.is_free(1)); assert!(!map.is_free(2)); assert!(!map.is_free(3));
         assert_eq!(spawn_count(),12);
-        for index in 0..spawn_count(){let(x,y)=spawn(index);assert!(map.allowed_at(x,y,0));assert!(!map.allowed_at(x,y,1));assert!((x-9437.5).hypot(y-7712.5)<180.);}
+        for index in 0..spawn_count(){let(x,y)=spawn(index);assert!(map.allowed_at(x,y,0));assert!(!map.allowed_at(x,y,1));assert!(town().settlements.iter().any(|s|near(x,y,s.head,180.)));}
         assert!(head(9437.5,7712.5));assert!(!head(8812.5,7712.5));
         assert!(market(9712.5,7637.5));assert!(!market(9712.5,8262.5));
         assert!(fishing_pier(9712.5,7637.5));assert!(!fishing_pier(9712.5,8262.5));
         for y in [7637.5,8262.5]{assert!(map.allowed_at(9812.5,y,0));assert!(map.allowed_at(9812.5,y+25.,1));}
+        for s in &town().settlements{let(x,y)=center(s.head[0],s.head[1]);assert!(head(x,y));let(x,y)=center(s.market[0],s.market[1]);assert!(market(x,y));let(x,y)=center(s.captain[0],s.captain[1]);assert_eq!(port_at(x,y,0),Some(0));}
+        for d in &town().docks{let(x,y)=center(d.end,d.row);assert!(map.allowed_at(x,y,0));assert!(map.allowed_at(x,y+25.,1));assert_eq!(fishing_pier(x,y),d.fish);}
         let (x,y,l)=arrival(0).unwrap();
         assert_eq!(port_at(x,y,l),Some(0));assert!(map.allowed_at(x,y,l));assert!(arrival(255).is_none());
         assert!(map.allowed_at(ABYSS_CENTER.0,ABYSS_CENTER.1,1));

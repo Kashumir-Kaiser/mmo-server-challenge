@@ -2,7 +2,7 @@
  // pole or light may be visible while its supporting tile is offscreen.
 import {sceneryBounds} from './visibility.js';
 const SPAN=256,GRID=50;
-const feet={home:29,schoolhome:27,schoolfeature:27,ferry:28,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9};
+const feet={stall:30,home:29,schoolhome:27,schoolfeature:27,ferry:28,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9};
 const intersects=(b,ox,oy,w,h)=>b.right+ox>0&&b.left+ox<w&&b.bottom+oy>0&&b.top+oy<h;
 export function createSceneryIndex(items){
  const bins=new Map(),all=[];

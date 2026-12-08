@@ -11,6 +11,8 @@ function noise(x,y,scale){
 export const villageGreen=(x,y)=>x>=374&&x<=380&&y>=304&&y<=306;
 // Public-facing names refer to actual village landmarks, not internal sectors.
 export function villagePlace(x,y,fallback){
+ if(x>=335&&x<=386&&y>=265&&y<=288)return 'Northgrove';
+ if(x>=350&&x<=392&&y>=355&&y<=382)return 'Southshore';
  if(x>=373&&x<=380&&y>=304&&y<=309)return 'Village Green';
  if(x>=384&&y>=301&&y<=309)return 'Fishing Quay';
  if(x>=381&&y>=326&&y<=334)return 'Ferry Landing';
@@ -49,7 +51,7 @@ export function createVillageGroundPlan(town,mask,beach,ridge,pier){
  // Named patches of vegetable gardens and smallholding fields, rather
  // than random individual crop tiles. Each complete patch is validated.
  const specs=[[338,310,4,3,'cabbage'],[347,310,5,3,'root'],[337,325,3,2,'herb'],[348,325,3,3,'cabbage'],[338,337,4,3,'root'],[346,339,4,3,'herb'],[368,298,3,3,'herb'],[377,316,3,3,'cabbage']];
- for(const [x,y,w,h,kind] of specs){
+ for(const [x,y,w,h,kind] of [...specs,...(town.gardenFields||[])]){
   const cells=[];
   for(let j=0;j<h;j++)for(let i=0;i<w;i++)if(usable(x+i,y+j)&&!plots.has(key(x+i,y+j)))cells.push([x+i,y+j]);
   if(cells.length!==w*h)continue;

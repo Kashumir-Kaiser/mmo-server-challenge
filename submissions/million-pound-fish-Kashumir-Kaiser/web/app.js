@@ -18,7 +18,7 @@ import { castAvailability, castNotice, createCastRequest } from "./cast-state.js
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
 import {SKILL_KEYS} from "./skill-catalog.js";
-import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight, STARTER_HEAD, STARTER_CAPTAIN, STARTER_FISHING, STARTER_BOARDING, STARTER_TOWN, starterMarketAt, starterCaptainAt } from "./world-layout.js";
+import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight, STARTER_HEAD, STARTER_CAPTAIN, STARTER_FISHING, STARTER_BOARDING, STARTER_TOWN, starterMarketAt, starterCaptainAt, nearestStarterService } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
 import {CENTRAL_ISLANDS,centralAt,centralPort,centralBoarding,centralShop,centralShopAt,centralPier,centralPortAt,centralWaterRegion,centralShoalAt,ferryDestinations,boardingLayer,walkLayer} from "./central-islands.js";
 import {MASTERS,GUESTS,NPCS,masterNear,masterForIsland,masterPosition} from './masters.js';
@@ -106,7 +106,7 @@ function showPanel(id){
   if(id==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);
   if(id==="master-chat")renderMaster();
   if(id==="dev-panel")renderDev();
-  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head",skills:"Skill tree",ferry:"Inter-island ferry","master-chat":activeMaster?.name??"Fishing master","dev-panel":"Local testing tools"}[id];
+  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Village head",skills:"Skill tree",ferry:"Inter-island ferry","master-chat":activeMaster?.name??"Fishing master","dev-panel":"Local testing tools"}[id];
   if(id==="inventory"){selectLedger("creel");act("bag",{page:0});const slot=$("inventory").querySelector('[data-slot="0"]');if(slot){slot.focus({preventScroll:true});return;}}
   if(id==="chart"){chart.recenter(x,y);mapAt=-Infinity;}
   if(id==="head-chat"){headMenu();($("quest-choice").disabled?$("help-choice"):$("quest-choice")).focus({preventScroll:true});return;}
@@ -752,7 +752,7 @@ function closeTalk(){
 function talkTo(npc){
   if(!me||fight||layer===2||!npc){closeTalk();return;}
   if(npc.master){meetMaster(npc.master);return;}
-  if(npc.job===4){if(atVillageHead(x,y,layer))showPanel("head-chat");else note("Move closer to Old Tern on the village green.");return;}
+  if(npc.job===4){if(atVillageHead(x,y,layer))showPanel("head-chat");else note("Move closer to a village head.");return;}
   const same=talking?.job===npc.job&&talking?.village===npc.village;
   const line=same?talking.line+1:0;
   if(line>=npc.character.lines.length){closeTalk();return;}
@@ -1140,10 +1140,11 @@ function scene(now) {
     if(panel==='skills')skillUI.renderTree(now);
   }
   if(now-mapAt>=140){
-    let target=seekHead?{...STARTER_HEAD,label:"Old Tern"}:
-      inventory?.quest==="active"?{...STARTER_FISHING,label:"Beginner fishing pier"}:
-      inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{...STARTER_CAPTAIN,label:"Ferry to the four islands"}:{...STARTER_BOARDING,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
-        {...STARTER_HEAD,label:"Old Tern"};
+    const head=nearestStarterService(x,y,'head'),fish=nearestStarterService(x,y,'fishing'),captain=nearestStarterService(x,y,'captain'),boarding=nearestStarterService(x,y,'boarding');
+    let target=seekHead?{...head,label:head.name+" · Village head"}:
+      inventory?.quest==="active"?{...fish,label:"Nearest fishing pier"}:
+      inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{...captain,label:captain.name+" · Ferry"}:{...boarding,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
+        {...head,label:head.name+" · Village head"};
     const localMaster=central&&masterForIsland(central.id);
     if(layer===3&&localMaster){
       const guide=schoolGuide(inventory,localMaster,tick);

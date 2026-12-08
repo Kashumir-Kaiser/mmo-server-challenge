@@ -18,7 +18,7 @@ export function vegetationDensity(x,y,near=0){
 }
 export function createVegetationPlan(mask){
  const bins=new Map(),roots=new Map(),all=[],TILE=32,SPAN=256;
- function add(x,y,kind,theme,variant,small=false){
+ function add(x,y,kind,theme,variant,small=false,forest=false){
   const seed=hash(x+(small?97:0),y+(small?31:0)),cell=key(x,y);
   let rx=16+seed%9-4,ry=25+(seed>>>8)%5,w,h,foot;
   if(kind==='palm'){
@@ -28,7 +28,7 @@ export function createVegetationPlan(mask){
   }else if(kind==='schooltree'){
    w=30+2*(seed%8);h=44+2*((seed>>>12)%9);foot=Math.round(h*42/48);
   }else{
-   w=24+2*(seed%8);h=30+2*((seed>>>12)%8);foot=Math.round(h*22/23);
+   w=forest?54+2*(seed%12):24+2*(seed%8);h=forest?62+2*((seed>>>12)%12):30+2*((seed>>>12)%8);foot=Math.round(h*22/23);
   }
   const X=x*TILE+rx-Math.floor(w/2),Y=y*TILE+ry-foot,id=all.length;
   const item={kind,theme,variant,seed,w,h,foot,vegetationId:id,cellX:x,cellY:y,rootX:rx,rootY:ry,x:X,y:Y};
@@ -45,6 +45,7 @@ export function createVegetationPlan(mask){
   const orchard=x<=358&&y>=320&&y<340;
   add(x,y,'tree',orchard?2:y>=340?1:0,orchard?1:v);
  }
+ for(const [x,y,v] of STARTER_TOWN.forest)if(mask(x,y)===0)add(x,y,'tree',2,v,false,true);
  const b=ISLAND_BOUNDS;
  for(let y=b.top;y<=b.bottom;y++)for(let x=b.left;x<=b.right;x++)if(palmCell(x,y)&&mask(x,y)===0){
   add(x,y,'palm',0,0);

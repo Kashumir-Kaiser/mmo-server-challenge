@@ -4,13 +4,22 @@ import {centralSlip} from './central-islands.js';
 import rocks from './ocean-rocks.json' with {type:'json'};
 import town from './starter-town.json' with {type:'json'};
 export const STARTER_TOWN=town;
+export const STARTER_SETTLEMENTS=town.settlements;
+export const STARTER_DOCKS=town.docks;
+const forestCells=new Set(town.forest.map(([x,y])=>y*400+x));
+export const forestCell=(x,y)=>x>=0&&x<400&&y>=0&&y<400&&forestCells.has(y*400+x);
 const cellKey=(x,y)=>y*400+x;
 const townRoads=new Set(town.roads.map(([x,y])=>cellKey(x,y))),townProps=new Map(town.props.map(p=>[cellKey(p[0],p[1]),p]));
 export const starterProp=(x,y)=>x>=0&&x<400&&y>=0&&y<400?townProps.get(cellKey(x,y))??null:null;
-export const starterBlocked=(x,y)=>['home','cottage','tree','well'].includes(starterProp(x,y)?.[2]);
+export const starterBlocked=(x,y)=>forestCell(x,y)||['home','cottage','tree','well','stall'].includes(starterProp(x,y)?.[2]);
 export const cellCenter=([x,y])=>({x:(x+.5)*25,y:(y+.5)*25});
 export const STARTER_HEAD=cellCenter(town.head),STARTER_MARKET=cellCenter(town.market),STARTER_CAPTAIN=cellCenter(town.captain),STARTER_FISHING=cellCenter([388,town.fishingRow]);
 export const STARTER_BOARDING=cellCenter([392,town.ferryRow+1]);
+export const starterDockAtRow=y=>STARTER_DOCKS.find(d=>d.row===y);
+export function nearestStarterService(x,y,kind){
+ const list=kind==='boarding'?STARTER_DOCKS.map(d=>({...cellCenter([d.end,d.row+1]),name:'Launch your skiff'})):kind==='fishing'?STARTER_DOCKS.filter(d=>d.fish).map(d=>({...cellCenter([d.start+1,d.row]),name:'Fishing pier'})):STARTER_SETTLEMENTS.map(s=>({...cellCenter(s[kind]),name:s.name}));
+ return list.reduce((a,b)=>Math.hypot(b.x-x,b.y-y)<Math.hypot(a.x-x,a.y-y)?b:a);
+}
 const rockCells=new Set(rocks.map(([x,y])=>y*400+x));
 export const oceanRock=(x,y)=>x>=0&&x<400&&y>=0&&y<400&&rockCells.has(y*400+x);
 export const ISLAND_NAME="Ternhaven";
@@ -40,7 +49,7 @@ const coastRows=Array.from({length:400},(_,y)=>{
 });
 export function mainland(x,y){
   const bounds=coastRows[y];
-  return !!bounds&&x>=bounds[0]&&x<=bounds[1]&&!(x>=387&&[town.fishingRow,town.ferryRow].some(c=>Math.abs(y-c)<=2));
+  return !!bounds&&x>=bounds[0]&&x<=bounds[1]&&!STARTER_DOCKS.some(d=>x>=d.start&&Math.abs(y-d.row)<=2);
 }
 export const abyssCell=(x,y)=>(x-ABYSS_CELL.x)**2+(y-ABYSS_CELL.y)**2<=ABYSS_CELL.radius**2;
 export function ridgeHeight(x,y){
@@ -72,21 +81,24 @@ export function beachBand(x,y){
   return districtCell(x,y)?(d===1?1:0):d<=5?d:0;
 }
 export function palmCell(x,y){
-  if(districtCell(x,y)||!mainland(x,y)||ridgeHeight(x,y)>=3||x%3!==1||y%3!==1)return false;
+  if(districtCell(x,y)||!mainland(x,y)||ridgeHeight(x,y)>=3||x%3!==1||y%3!==1||arterialRoad(x,y)||starterProp(x,y)||forestCell(x,y))return false;
   const d=shoreDistance(x,y);
   return d>=2&&d<=6&&(x*31+y*17)%7<5;
 }
 export function pierPart(x,y){
-  if(x>=387&&x<=392&&(y===town.fishingRow||y===town.ferryRow))return "pier";
+  const d=starterDockAtRow(y);
+  if(d&&x>=d.start&&x<=d.end)return "pier";
   if(y===town.ferryRow-1&&x>=389&&x<=391)return "ferry";
-  if(x===392&&(y===town.fishingRow+1||y===town.ferryRow+1))return "slip";
+  if(STARTER_DOCKS.some(d=>x===d.end&&y===d.row+1))return "slip";
   return null;
 }
 export const isSlipCell=(x,y)=>pierPart(x,y)==="slip"||centralSlip(x,y);
 export const starterAt=(x,y)=>{if(!Number.isFinite(x)||!Number.isFinite(y))return false;const c=Math.floor(x/25),r=Math.floor(y/25);return mainland(c,r)||pierPart(c,r)!==null;};
-export const fishingPier=(x,y)=>x>=387*25&&x<393*25&&y>=town.fishingRow*25&&y<(town.fishingRow+1)*25;
-export const starterCaptainAt=(x,y,layer)=>layer===0&&Math.hypot(x-STARTER_CAPTAIN.x,y-STARTER_CAPTAIN.y)<=26;
-export const starterMarketAt=(x,y,layer)=>layer===0&&Math.hypot(x-STARTER_MARKET.x,y-STARTER_MARKET.y)<=39;
+export const fishingPier=(x,y)=>STARTER_DOCKS.some(d=>d.fish&&x>=d.start*25&&x<(d.end+1)*25&&y>=d.row*25&&y<(d.row+1)*25);
+const nearCell=(x,y,p,r)=>{const c=cellCenter(p);return Math.hypot(x-c.x,y-c.y)<=r;};
+export const starterHeadAt=(x,y,layer)=>layer===0&&STARTER_SETTLEMENTS.some(s=>nearCell(x,y,s.head,44));
+export const starterCaptainAt=(x,y,layer)=>layer===0&&STARTER_SETTLEMENTS.some(s=>nearCell(x,y,s.captain,26));
+export const starterMarketAt=(x,y,layer)=>layer===0&&([...STARTER_SETTLEMENTS.map(s=>s.market),...town.extraMarkets]).some(p=>nearCell(x,y,p,39));
 export const arterialRoad=(x,y)=>x>=0&&x<400&&y>=0&&y<400&&townRoads.has(cellKey(x,y));
 export function nearestDistrict(x,y){
   const ix=DISTRICT_COLS.reduce((best,c,i)=>Math.abs(x-(c+.5)*25)<Math.abs(x-(DISTRICT_COLS[best]+.5)*25)?i:best,0);
