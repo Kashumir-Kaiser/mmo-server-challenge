@@ -124,7 +124,7 @@ export function createFishingUI($,drawPortrait){
     const v=resultPresentation(m,me,nameFor);
     result.dataset.tone=v.tone;
     $("catch-title").textContent=v.title;
-    $("catch-detail").textContent=v.detail+(m.first_clear?" · First regional clear! Bonus coins and parts awarded.":"");
+    $("catch-detail").textContent=v.detail+(m.first_clear?" · First clear! +"+bossBySpecies(m.species).first_coins+" coins and "+bossBySpecies(m.species).first_parts+" regional parts.":"");
     const species=speciesById(m.species);
     $("catch-weight").textContent=v.weight===null?"":(species?species.name+" · ":"")+v.weight.toLocaleString()+" lb";
     result.dataset.rarity=species?.rarity??"";

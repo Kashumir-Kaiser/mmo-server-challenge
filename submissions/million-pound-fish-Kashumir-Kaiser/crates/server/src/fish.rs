@@ -764,8 +764,19 @@ impl Fishery {
         }
         if let Some(p)=phase{if paired_hit{f.remaining=f.remaining.saturating_sub(p.crew_bonus);}}
         // Regional bosses must survive the final counterattack as well as reel in.
-        if regional_boss.is_some()&&f.members[0].breaks>=3+self.accounts[&self.tokens[&owner]].line{
-            self.finish(f,"The boss snapped the owner's line.");return;
+        if regional_boss.is_some(){
+            if f.members[0].breaks>=3+self.accounts[&self.tokens[&owner]].line{
+                self.finish(f,"The boss snapped the owner's line.");return;
+            }
+            // Eliminate snapped lines before phase transitions or final
+            // payout. A high score cannot override a failed survival check.
+            let departed=&mut f.departed;
+            f.members.retain(|m|{
+                if m.breaks<3+self.accounts[&self.tokens[&m.id]].line{return true;}
+                departed.insert(m.id);self.roles.remove(&m.id);self.changed.push(m.id);
+                self.out.push((m.id,json!({"type":"ended","text":"The boss snapped your line."})));
+                false
+            });
         }
         if f.remaining==0&&regional_boss.is_some()&&f.phase<2{
             f.phase+=1;
@@ -1303,6 +1314,60 @@ mod tests {
         for phase in 0..3{let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));game.resolve(1,1820+phase*20,&mut rng);}
         assert_eq!(game.accounts[&key].cash,200);
         assert_eq!(game.accounts[&key].regional_parts[0],8);assert_eq!(game.accounts[&key].bag.len(),2);
+    }
+    #[test]
+    fn regional_boss_paired_hits_and_surviving_crew_rewards(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(97);
+        let b=crate::bosses::definition(3).unwrap();let(x,y)=crate::bosses::position(b);
+        let at=Place{x,y,layer:1,still:true};
+        for id in 1..=3{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();
+            game.accounts.get_mut(&key).unwrap().master_quests.test_grant_permit(3);
+        }
+        game.act(1,at,None,Action::CastBoss{boss:3},1,false,&mut rng);
+        game.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
+        game.act(2,at,None,Action::Join{target:1},3,false,&mut rng);
+        game.act(3,at,None,Action::Join{target:1},4,false,&mut rng);
+        assert_eq!(game.role(2),2);assert_eq!(game.role(3),3);
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.phase=1;f.remaining=10;
+            f.members[0].answer=Some((10,100));f.members[1].answer=Some((11,100));
+            f.members[2].answer=Some((u16::MAX,0));f.members[2].breaks=2;f.members[2].score=1000;
+        }
+        game.resolve(1,20,&mut rng);
+        assert_eq!(game.fights[&1].remaining,6);
+        assert_eq!(game.fights[&1].members.len(),2);assert_eq!(game.role(3),0);
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;
+            f.members[0].answer=Some((10,120));f.members[1].answer=Some((11,120));
+        }
+        game.resolve(1,40,&mut rng);
+        let a=&game.accounts[&game.tokens[&1]];let h=&game.accounts[&game.tokens[&2]];let r=&game.accounts[&game.tokens[&3]];
+        assert_eq!(a.bosses.cleared(),4);assert_eq!(h.bosses.cleared(),4);assert_eq!(r.bosses.cleared(),0);
+        assert_eq!(a.regional_parts[2],8);assert_eq!(h.regional_parts[2],8);assert_eq!(r.regional_parts[2],0);
+        assert_eq!(a.bag.last(),Some(&(15000,2800,20)));assert!(h.bag.is_empty());assert!(r.bag.is_empty());
+    }
+    #[test]
+    fn regional_final_counterattack_can_cancel_the_catch(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(98);
+        let b=crate::bosses::definition(4).unwrap();let(x,y)=crate::bosses::position(b);
+        let at=Place{x,y,layer:1,still:true};
+        for id in 1..=2{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();
+            game.accounts.get_mut(&key).unwrap().master_quests.test_grant_permit(4);
+        }
+        game.act(1,at,None,Action::CastBoss{boss:4},1,false,&mut rng);
+        game.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
+        game.act(2,at,None,Action::Join{target:1},3,false,&mut rng);
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;
+            f.members[0].breaks=1;f.members[0].answer=Some((u16::MAX,0));
+            f.members[1].answer=Some((10,150));
+        }
+        game.resolve(1,20,&mut rng);assert!(!game.fights.contains_key(&1));
+        for id in 1..=2{let g=&game.accounts[&game.tokens[&id]];assert_eq!(g.bosses.cleared(),0);assert!(g.bag.is_empty());assert_eq!(game.role(id),0);}
     }
     #[test]
     fn retired_trace_never_scores() {

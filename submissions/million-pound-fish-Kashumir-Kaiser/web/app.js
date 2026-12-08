@@ -17,7 +17,7 @@ import { createSkillUI } from "./skill-ui.js";
 import {SKILL_KEYS} from "./skill-catalog.js";
 import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
-import {CENTRAL_ISLANDS,centralAt,centralPort,centralShop,centralShopAt,centralPier,centralPortAt,centralWaterRegion,centralShoalAt,ferryDestinations,boardingLayer,walkLayer} from "./central-islands.js";
+import {CENTRAL_ISLANDS,centralAt,centralPort,centralBoarding,centralShop,centralShopAt,centralPier,centralPortAt,centralWaterRegion,centralShoalAt,ferryDestinations,boardingLayer,walkLayer} from "./central-islands.js";
 import {MASTERS,masterNear,masterForIsland,masterPosition} from './masters.js';
 import {fishName,speciesById} from './fish-visuals.js';
 import {createSpeciesUI} from './species-ui.js';
@@ -984,7 +984,7 @@ function scene(now) {
     const localRegion=layer===1?centralWaterRegion(x,y):central;
     const localBoss=localRegion&&bossById(localRegion.id);
     if(localBoss&&bossPermitted(inventory,localBoss)&&!bossCleared(inventory,localBoss)){
-      target=layer===1?{...bossPosition(localBoss),label:localBoss.name+" · Challenge"}:layer===3?{...centralPort(localRegion),label:"Board skiff · "+localBoss.name}:target;
+      target=layer===1?{...bossPosition(localBoss),label:localBoss.name+" · Challenge"}:layer===3?{...centralBoarding(localRegion),label:"Board skiff · "+localBoss.name}:target;
     }
     const bearing=bearingInfo(x,y,target);
     $("objective").textContent=target.label;$("bearing-direction").textContent=bearing.compass;

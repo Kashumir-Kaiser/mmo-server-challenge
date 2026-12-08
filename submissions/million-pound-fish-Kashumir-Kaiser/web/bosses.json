@@ -32,7 +32,7 @@
         "bonus": 0,
         "miss_damage": 1,
         "crew_bonus": 0,
-        "description": "A failed check inflicts one additional line damage."
+        "description": "A miss inflicts one extra line damage, even through a basic guard."
       },
       {
         "name": "Heavenward Leap",
@@ -173,7 +173,7 @@
         "bonus": 1,
         "miss_damage": 1,
         "crew_bonus": 0,
-        "description": "Quality 115+ adds one pull. Misses inflict one additional damage."
+        "description": "Quality 115+ adds one pull. Misses inflict one extra damage, even through a basic guard."
       },
       {
         "name": "Stormfang Frenzy",
@@ -183,7 +183,7 @@
         "bonus": 2,
         "miss_damage": 1,
         "crew_bonus": 0,
-        "description": "Quality 120+ adds two pulls; weaker hits remove at most one. Misses inflict one additional damage."
+        "description": "Quality 120+ adds two pulls; weaker hits remove at most one. Misses inflict one extra damage, even through a basic guard."
       }
     ]
   }

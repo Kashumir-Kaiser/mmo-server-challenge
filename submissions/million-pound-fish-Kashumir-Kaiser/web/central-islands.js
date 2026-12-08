@@ -37,6 +37,7 @@ export function centralCell(x,y){return inside(x,y)?cells.get(key(x,y))||null:nu
 export const centralMask=(x,y)=>centralCell(x,y)?.mask??null;
 export function centralAt(x,y){return Number.isFinite(x)&&Number.isFinite(y)?centralCell(Math.floor(x/25),Math.floor(y/25))?.island??null:null;}
 export const centralPort=i=>({x:(i.cx+i.edge+3+.5)*25,y:(i.cy+.5)*25});
+export const centralBoarding=i=>({x:(i.cx+i.edge+5+.5)*25,y:(i.cy+1+.5)*25});
 export const centralShop=i=>({x:(i.cx+6+.5)*25,y:(i.cy-2+.5)*25});
 export const centralCenter=i=>({x:(i.cx+.5)*25,y:(i.cy+.5)*25});
 export function centralPortAt(x,y,layer){

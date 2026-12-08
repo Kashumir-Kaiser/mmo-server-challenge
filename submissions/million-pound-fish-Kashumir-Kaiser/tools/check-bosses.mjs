@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {BOSSES,bossById,bossBySpecies,bossPosition,bossNear,bossAvailability,bossCleared,bossPhase} from '../web/boss-catalog.js';
 import {SPECIES} from '../web/fish-visuals.js';
-import {centralCell,centralWaterRegion} from '../web/central-islands.js';
+import {centralCell,centralWaterRegion,CENTRAL_ISLANDS,centralBoarding,centralSlip} from '../web/central-islands.js';
 import {regionalBossPose,drawRegionalWake,landingDuration} from '../web/boss-art.js';
 assert.equal(BOSSES.length,4);
 for(const b of BOSSES){
+ const launch=centralBoarding(CENTRAL_ISLANDS[b.id-1]);assert(centralSlip(Math.floor(launch.x/25),Math.floor(launch.y/25)));
  const p=bossPosition(b),mask=1<<(b.id-1),inv={boat:true,boss_permits:mask,boss_ready:[0,0,0,0]};
  assert.equal(bossById(b.id),b);assert.equal(bossBySpecies(b.species),b);assert.equal(SPECIES[b.species-1].min,b.weight);
  assert.equal(SPECIES[b.species-1].chance,0);assert.equal(bossNear(p.x,p.y,1),b);assert.equal(bossNear(p.x,p.y,3),null);assert.equal(bossNear(p.x+b.radius+1,p.y,1),null);
