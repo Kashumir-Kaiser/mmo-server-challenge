@@ -269,3 +269,17 @@ These are isolated layout timings, not browser FPS or server scores.
 The combined merge 84bf8d9 passed 28 unit tests and the 200-player
 referee check (100% visibility, 285,026 checks; 0 movement errors,
 481,050 checks). New revisions require their own conformance results.
+
+## Phase 5: allocation-free incoming DATA and shorter session lock
+
+- The server now validates the complete reliable prefix of incoming DATA
+  before touching session state, then iterates borrowed payload slices.
+  No descriptor Vec or parse of unused unreliable client data. A malicious
+  message count cannot trigger a large allocation. The shared parser is
+  unchanged and used as the differential reference (truncated/random data).
+- CHALLENGE/ACCEPT encode on the stack; cookie and wire fields are unchanged.
+- After reliable bookkeeping and packet construction, release the session
+  mutex before queuing/transmitting owned GSO data. The RX thread no longer
+  waits on sendmmsg while that same session's lock is held.
+- Phase 4 final f50d728 passed CI (47968850048); no upstream or gameplay
+  changes since integration. New changes require their own validation.

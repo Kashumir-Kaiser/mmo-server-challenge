@@ -339,9 +339,10 @@ impl IoThread {
         match d[0] {
             K_HELLO if d.len() >= HELLO_MIN => {
                 let nonce = u64at(1);
-                let mut r = vec![K_CHALLENGE];
-                r.extend_from_slice(&nonce.to_le_bytes());
-                r.extend_from_slice(&self.cookie(addr, nonce, self.epoch()).to_le_bytes());
+                let mut r = [0u8;17];
+                r[0] = K_CHALLENGE;
+                r[1..9].copy_from_slice(&nonce.to_le_bytes());
+                r[9..17].copy_from_slice(&self.cookie(addr, nonce, self.epoch()).to_le_bytes());
                 self.reply(addr, &r);
             }
             K_CONNECT if d.len() >= 17 => {
@@ -355,10 +356,7 @@ impl IoThread {
                 if let Some(l) = self.sessions.get(&addr) {
                     if l.nonce == nonce {
                         // our ACCEPT was lost: say it again
-                        let mut r = vec![K_ACCEPT];
-                        r.extend_from_slice(&nonce.to_le_bytes());
-                        r.extend_from_slice(&l.s.id.to_le_bytes());
-                        self.reply(addr, &r);
+                        self.reply(addr, &accept_packet(nonce, l.s.id));
                         return;
                     }
                     self.close(addr, false); // a new connection from the same address
@@ -392,13 +390,10 @@ impl IoThread {
                     conn,
                     shared: Peer::Udp(s),
                 });
-                let mut r = vec![K_ACCEPT];
-                r.extend_from_slice(&nonce.to_le_bytes());
-                r.extend_from_slice(&id.to_le_bytes());
-                self.reply(addr, &r);
+                self.reply(addr, &accept_packet(nonce, id));
             }
             K_DATA => {
-                let Some(data) = parse_data(d) else { return };
+                let Some(data) = parse_client_data(d) else { return };
                 let Some(l) = self.sessions.get_mut(&addr) else {
                     return;
                 };
@@ -451,6 +446,73 @@ impl IoThread {
             _ => {}
         }
     }
+}
+
+// The server consumes only the reliable lane of client DATA. Validate the
+// entire reliable region before touching session state, then borrow it.
+// No vector allocation, even if an untrusted header advertises 65535 frames.
+#[inline]
+fn accept_packet(nonce: u64, id: u32) -> [u8;13] {
+    let mut r = [0;13];
+    r[0] = K_ACCEPT;
+    r[1..9].copy_from_slice(&nonce.to_le_bytes());
+    r[9..13].copy_from_slice(&id.to_le_bytes());
+    r
+}
+
+struct ClientData<'a> {
+    session: u32,
+    ack: u32,
+    rel: ReliableIter<'a>,
+}
+struct ReliableIter<'a> {
+    bytes: &'a [u8],
+    left: usize,
+}
+#[inline]
+fn le16(b: &[u8]) -> usize {
+    u16::from_le_bytes([b[0], b[1]]) as usize
+}
+#[inline]
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b[..4].try_into().unwrap())
+}
+impl<'a> Iterator for ReliableIter<'a> {
+    type Item = (u32, &'a [u8]);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 { return None; }
+        // Constructor has already checked every header and payload length.
+        let seq = le32(self.bytes);
+        let len = le16(&self.bytes[4..]);
+        let (head, rest) = self.bytes.split_at(REL_HDR + len);
+        self.bytes = rest;
+        self.left -= 1;
+        Some((seq, &head[REL_HDR..]))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+impl ExactSizeIterator for ReliableIter<'_> {}
+
+#[inline]
+fn parse_client_data(d: &[u8]) -> Option<ClientData<'_>> {
+    if d.len() < DATA_HDR || d[0] != K_DATA { return None; }
+    let n = le16(&d[19..]);
+    let mut p = DATA_HDR;
+    // Each message requires at least its six-byte reliable header.
+    if n > (d.len() - DATA_HDR) / REL_HDR { return None; }
+    for _ in 0..n {
+        let h = d.get(p..p + REL_HDR)?;
+        p += REL_HDR + le16(&h[4..]);
+        if p > d.len() { return None; }
+    }
+    Some(ClientData {
+        session: le32(&d[1..]),
+        ack: le32(&d[5..]),
+        rel: ReliableIter { bytes: &d[DATA_HDR..p], left: n },
+    })
 }
 
 /// Parse a reliable message's frames into game messages. False on garbage.
@@ -840,7 +902,6 @@ pub fn send_tick(
     stats: &NetStats,
 ) -> u64 {
     let mut st = s.st.lock().unwrap();
-    let st = &mut *st;
     let add = |st: &mut SessState, body: Body| {
         st.out_bytes += body.bytes().len();
         let seq = st.next_seq;
@@ -851,11 +912,11 @@ pub fn send_tick(
             sent_tick: NEVER,
         });
     };
-    split_frames(events, |c| add(st, Body::Own(c.to_vec())));
+    split_frames(events, |c| add(&mut st, Body::Own(c.to_vec())));
     for b in bcast {
-        add(st, Body::Shared(b.clone()));
+        add(&mut st, Body::Shared(b.clone()));
     }
-    split_frames(rel, |c| add(st, Body::Own(c.to_vec())));
+    split_frames(rel, |c| add(&mut st, Body::Own(c.to_vec())));
     if st.out_bytes > MAX_BACKLOG {
         // the client stopped acking: drop it
         stats.slow_kicks.fetch_add(1, Ordering::Relaxed);
@@ -904,6 +965,9 @@ pub fn send_tick(
         }
         pk.unrel(unrel);
         let (buf, segs) = pk.finish();
+        // The entire packet is owned. RX may now process acknowledgements
+        // during queueing/sendmmsg; no references to st survive this point.
+        drop(st);
         let total = buf.len() as u64;
         if segs <= MAX_SEGS {
             tx.push(
@@ -944,4 +1008,62 @@ pub fn chunk_broadcast(bcast: &[u8]) -> Vec<Arc<Vec<u8>>> {
     let mut v = Vec::new();
     split_frames(bcast, |c| v.push(Arc::new(c.to_vec())));
     v
+}
+
+// Match the shared transport parser even on truncated headers, arbitrary
+// reliable sizes and ignored unreliable tails. No state is changed unless
+// the entire reliable prefix is valid.
+#[cfg(test)]
+mod client_data_tests {
+    use super::*;
+
+    fn compare(bytes: &[u8]) {
+        let a = tide::udp::parse_data(bytes);
+        let b = parse_client_data(bytes);
+        assert_eq!(a.is_some(), b.is_some());
+        if let (Some(a),Some(b)) = (a,b) {
+            assert_eq!((a.session,a.ack),(b.session,b.ack));
+            assert_eq!(a.rel,b.rel.collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn borrowed_data_matches_original_parser() {
+        use tide::rng::SplitMix64;
+        let mut rng = SplitMix64(90);
+        for n in [0,1,2,8,64,220] {
+            let mut d = Vec::new();
+            let at = put_data_header(&mut d,33,55,7,99,0,1);
+            set_nrel(&mut d,at,n);
+            for seq in 0..n {
+                let body: Vec<_> = (0..rng.below(16)).map(|_| rng.below(256) as u8).collect();
+                put_rel(&mut d,seq as u32,&body);
+            }
+            d.extend_from_slice(&[3,0,0x82,0,0,0,0]);
+            for end in 0..=d.len() { compare(&d[..end]); }
+        }
+        for _ in 0..5000 {
+            let len = rng.below(200) as usize;
+            let mut d: Vec<_> = (0..len).map(|_| rng.below(256) as u8).collect();
+            if len >= DATA_HDR {
+                d[0] = K_DATA;
+                d[19..21].copy_from_slice(&(rng.below(12) as u16).to_le_bytes());
+            }
+            compare(&d);
+        }
+        let mut d = Vec::new();
+        let at = put_data_header(&mut d,1,1,0,1,0,1);
+        set_nrel(&mut d,at,u16::MAX);
+        assert!(parse_client_data(&d).is_none());
+    }
+
+    #[test]
+    fn accept_bytes_match_wire_contract() {
+        let nonce = 0x0102030405060708u64;
+        let id = 0x12345678u32;
+        let mut old = vec![K_ACCEPT];
+        old.extend_from_slice(&nonce.to_le_bytes());
+        old.extend_from_slice(&id.to_le_bytes());
+        assert_eq!(accept_packet(nonce,id).as_slice(),old.as_slice());
+    }
 }
