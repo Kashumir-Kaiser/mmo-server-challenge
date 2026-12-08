@@ -113,7 +113,7 @@ pub fn start(
                         }
                         let mut r = RETURNED.lock().unwrap();
                         if r.len() < 1 << 16 {
-                            r.extend(q.drain(..).map(|o| o.buf));
+                            r.extend(q.drain(..).filter_map(|o| o.buf.recycle()));
                         }
                     }
                 })?;
@@ -551,10 +551,34 @@ thread_local! {
 }
 
 /// One client's tick: `segs` datagrams of DGRAM_MAX bytes (the last may be shorter).
+// Most ticks fit one GSO message and keep unique ownership. Large ticks
+// share one immutable allocation across non-overlapping GSO slices.
+enum PacketBuf {
+    Own(Vec<u8>),
+    Shared { bytes: Arc<Vec<u8>>, range: std::ops::Range<usize> },
+}
+impl PacketBuf {
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Own(v) => v,
+            Self::Shared { bytes,range } => &bytes[range.clone()],
+        }
+    }
+    fn recycle(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Own(v) => Some(v),
+            // Exactly one owner can recover the original allocation, even
+            // if chunks are completed concurrently by different workers.
+            Self::Shared { bytes,.. } => Arc::into_inner(bytes),
+        }
+    }
+}
+
 struct Out {
     sock: usize,
     addr: SocketAddr,
-    buf: Vec<u8>,
+    buf: PacketBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     segs: usize,
 }
@@ -613,7 +637,7 @@ impl Tx {
         }
         for o in q.drain(..) {
             if self.pool.len() < 256 {
-                self.pool.push(o.buf);
+                if let Some(buf) = o.buf.recycle() { self.pool.push(buf); }
             }
         }
         self.queues[sock] = q;
@@ -691,8 +715,8 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
             }
         };
         let iov = iovs[i].write(libc::iovec {
-            iov_base: o.buf.as_ptr() as *mut _,
-            iov_len: o.buf.len(),
+            iov_base: o.buf.bytes().as_ptr() as *mut _,
+            iov_len: o.buf.bytes().len(),
         });
         let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
         h.msg_name = addr.cast();
@@ -750,16 +774,16 @@ mod send_batch_tests {
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let addr = rx.local_addr().unwrap();
         let q: Vec<_> = (0..BATCH + 3).map(|i| Out {
-            sock: 0, addr, buf: vec![i as u8; 8 + i], segs: 1,
+            sock: 0, addr, buf: PacketBuf::Own(vec![i as u8; 8 + i]), segs: 1,
         }).collect();
         assert_eq!(send_batch(&tx, &[]), (0, 0));
-        let expected_bytes = q.iter().map(|o| o.buf.len()).sum();
+        let expected_bytes = q.iter().map(|o| o.buf.bytes().len()).sum();
         assert_eq!(send_batch(&tx, &q), (0, expected_bytes));
         let mut buf = [0; 128];
         for o in &q {
             let (n, source) = rx.recv_from(&mut buf).unwrap();
             assert_eq!(source, tx.local_addr().unwrap());
-            assert_eq!(&buf[..n], o.buf.as_slice());
+            assert_eq!(&buf[..n], o.buf.bytes());
         }
     }
 
@@ -782,7 +806,7 @@ mod send_batch_tests {
 fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let (mut dropped, mut bytes) = (0, 0);
     for o in q {
-        for d in o.buf.chunks(DGRAM_MAX) {
+        for d in o.buf.bytes().chunks(DGRAM_MAX) {
             match sock.send_to(d, o.addr) {
                 Ok(n) => bytes += n,
                 Err(_) => dropped += 1,
@@ -799,26 +823,34 @@ struct Packer {
     nrel_at: usize,
     n: u16,
     segs: usize,
-    hdr: (u32, u32, u32, u32),
+    header: [u8; DATA_HDR],
 }
 
 impl Packer {
     fn new(buf: Vec<u8>, hdr: (u32, u32, u32, u32)) -> Self {
+        let (s,a,t,r) = hdr;
+        let mut header = [0; DATA_HDR];
+        header[0] = K_DATA;
+        header[1..5].copy_from_slice(&s.to_le_bytes());
+        header[5..9].copy_from_slice(&a.to_le_bytes());
+        header[9..13].copy_from_slice(&t.to_le_bytes());
+        header[13..17].copy_from_slice(&r.to_le_bytes());
         let mut p = Packer {
             buf,
             start: 0,
             nrel_at: 0,
             n: 0,
             segs: 0,
-            hdr,
+            header,
         };
         p.open();
         p
     }
     fn open(&mut self) {
         self.start = self.buf.len();
-        let (s, a, t, r) = self.hdr;
-        self.nrel_at = put_data_header(&mut self.buf, s, a, t, r, self.segs as u8, 0);
+        self.header[17] = self.segs as u8;
+        self.nrel_at = self.start + DATA_HDR - 2;
+        self.buf.extend_from_slice(&self.header);
         self.n = 0;
         self.segs += 1;
     }
@@ -880,6 +912,37 @@ impl Packer {
             }
         }
     }
+    /// Emit exact-size STATE headers and copy spans directly to the final
+    /// datagram buffer. The count of each frame is known before its copy.
+    fn state(&mut self, records: &[[u8; 13]], runs: &[std::ops::Range<usize>], tick: u32) {
+        let mut remaining: usize = runs.iter().map(|r| r.len()).sum();
+        let mut spans = runs.iter().cloned().filter(|r| !r.is_empty());
+        let mut next = spans.next();
+        let mut header = [0u8; 9];
+        header[2] = tide::proto::S_STATE;
+        header[3..7].copy_from_slice(&tick.to_le_bytes());
+        while remaining != 0 {
+            let capacity = self.room().saturating_sub(9) / 13;
+            if capacity == 0 { self.next(); continue; }
+            let count = remaining.min(capacity);
+            header[..2].copy_from_slice(&(7 + 13 * count as u16).to_le_bytes());
+            header[7..9].copy_from_slice(&(count as u16).to_le_bytes());
+            self.buf.reserve(9 + 13 * count);
+            self.buf.extend_from_slice(&header);
+            let mut left = count;
+            while left != 0 {
+                let run = next.as_mut().expect("visibility run count");
+                let n = left.min(run.len());
+                self.buf.extend_from_slice(records[run.start..run.start+n].as_flattened());
+                run.start += n;
+                left -= n;
+                if run.is_empty() { next = spans.next(); }
+            }
+            remaining -= count;
+        }
+        debug_assert!(next.is_none());
+    }
+
     fn finish(mut self) -> (Vec<u8>, usize) {
         set_nrel(&mut self.buf, self.nrel_at, self.n);
         // now we know how many datagrams this tick took
@@ -938,35 +1001,7 @@ pub fn send_tick(
             pk.rel(m.seq, m.body.bytes());
             m.sent_tick = tick;
         }
-        // Write records straight into the final GSO buffer. Each frame stays
-        // inside a segment even when reliable data uses part of its capacity.
-        let mut spans = runs.iter().cloned();
-        let mut next = spans.next();
-        while next.is_some() {
-            let capacity = pk.room().saturating_sub(9) / 13;
-            if capacity == 0 {
-                pk.next();
-                continue;
-            }
-            let at = pk.buf.len();
-            pk.buf.extend_from_slice(&[0, 0, tide::proto::S_STATE]);
-            pk.buf.extend_from_slice(&tick.to_le_bytes());
-            pk.buf.extend_from_slice(&[0, 0]);
-            let mut count = 0;
-            while count < capacity {
-                let Some(run) = next.as_mut() else { break };
-                let n = run.len().min(capacity - count);
-                pk.buf
-                    .extend_from_slice(records[run.start..run.start + n].as_flattened());
-                run.start += n;
-                count += n;
-                if run.start == run.end {
-                    next = spans.next()
-                }
-            }
-            pk.buf[at..at + 2].copy_from_slice(&(7 + 13 * count as u16).to_le_bytes());
-            pk.buf[at + 7..at + 9].copy_from_slice(&(count as u16).to_le_bytes());
-        }
+        pk.state(records,runs,tick);
         pk.unrel(unrel);
         let (buf, segs) = pk.finish();
         // The entire packet is owned. RX may now process acknowledgements
@@ -979,29 +1014,30 @@ pub fn send_tick(
                 Out {
                     sock: s.sock,
                     addr: s.addr,
-                    buf,
+                    buf: PacketBuf::Own(buf),
                     segs,
                 },
                 stats,
             );
         } else {
-            // too many segments for one message: send in slices
-            for chunk in buf.chunks(MAX_SEGS * DGRAM_MAX) {
-                let segs = chunk.len().div_ceil(DGRAM_MAX);
-                let mut b = tx.buf();
-                b.extend_from_slice(chunk);
-                tx.push(
-                    s.sock,
-                    Out {
-                        sock: s.sock,
-                        addr: s.addr,
-                        buf: b,
-                        segs,
-                    },
-                    stats,
-                );
+            // GSO limits one message to MAX_SEGS segments. Slice the
+            // immutable packed snapshot without copying any payload bytes.
+            let bytes = Arc::new(buf);
+            let stride = MAX_SEGS * DGRAM_MAX;
+            for start in (0..bytes.len()).step_by(stride) {
+                let end = (start + stride).min(bytes.len());
+                let segs = (end - start).div_ceil(DGRAM_MAX);
+                tx.push(s.sock, Out {
+                    sock: s.sock, addr: s.addr,
+                    buf: PacketBuf::Shared { bytes: bytes.clone(), range: start..end },
+                    segs,
+                }, stats);
             }
-            tx.pool.push(buf);
+            // If all chunks were sent inline before the loop finished,
+            // the producer may be the last owner rather than the sender.
+            if let Some(buf) = Arc::into_inner(bytes) {
+                if tx.pool.len() < 256 { tx.pool.push(buf); }
+            }
         }
         total
     })
@@ -1069,5 +1105,114 @@ mod client_data_tests {
         old.extend_from_slice(&nonce.to_le_bytes());
         old.extend_from_slice(&id.to_le_bytes());
         assert_eq!(accept_packet(nonce,id).as_slice(),old.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod packing_tests {
+    use super::*;
+
+    fn old_state(pk: &mut Packer, records: &[[u8;13]], runs: &[std::ops::Range<usize>], tick: u32) {
+        // Write records straight into the final GSO buffer. Each frame stays
+        // inside a segment even when reliable data uses part of its capacity.
+        let mut spans = runs.iter().cloned();
+        let mut next = spans.next();
+        while next.is_some() {
+            let capacity = pk.room().saturating_sub(9) / 13;
+            if capacity == 0 {
+                pk.next();
+                continue;
+            }
+            let at = pk.buf.len();
+            pk.buf.extend_from_slice(&[0, 0, tide::proto::S_STATE]);
+            pk.buf.extend_from_slice(&tick.to_le_bytes());
+            pk.buf.extend_from_slice(&[0, 0]);
+            let mut count = 0;
+            while count < capacity {
+                let Some(run) = next.as_mut() else { break };
+                let n = run.len().min(capacity - count);
+                pk.buf
+                    .extend_from_slice(records[run.start..run.start + n].as_flattened());
+                run.start += n;
+                count += n;
+                if run.start == run.end {
+                    next = spans.next()
+                }
+            }
+            pk.buf[at..at + 2].copy_from_slice(&(7 + 13 * count as u16).to_le_bytes());
+            pk.buf[at + 7..at + 9].copy_from_slice(&(count as u16).to_le_bytes());
+        }
+
+    }
+
+    #[test]
+    fn exact_state_headers_match_previous_packer() {
+        use tide::rng::SplitMix64;
+        use tide::proto::{begin,end,S_INFO,S_TICK_END,Put};
+        let mut rng = SplitMix64(189);
+        let records: Vec<[u8;13]> = (0..16000).map(|_| std::array::from_fn(|_|rng.below(256) as u8)).collect();
+        for trial in 0..400 {
+            let tick = rng.below(u32::MAX);
+            let hdr = (1,2,tick,4);
+            let mut reference = Packer::new(Vec::new(),hdr);
+            let mut actual = Packer::new(Vec::new(),hdr);
+            let mut expected_header = Vec::new();
+            put_data_header(&mut expected_header,1,2,tick,4,0,0);
+            assert_eq!(actual.buf,expected_header);
+            for seq in 0..rng.below(8) {
+                let mut body = Vec::new();
+                let at = begin(&mut body,S_INFO);
+                body.u32(seq);
+                body.extend((0..rng.below(200)).map(|_|rng.below(256) as u8));
+                end(&mut body,at);
+                actual.rel(seq,&body);
+                reference.rel(seq,&body);
+            }
+            let mut runs = Vec::new();
+            let mut pos = 0;
+            let limit = if trial % 10 == 0 {16000} else {rng.below(1800) as usize};
+            while pos < limit {
+                let len = (1 + rng.below(230) as usize).min(limit-pos);
+                runs.push(pos..pos+len);
+                pos += len + rng.below(25) as usize;
+            }
+            old_state(&mut reference,&records,&runs,tick);
+            actual.state(&records,&runs,tick);
+            let mut tail=Vec::new();
+            let at=begin(&mut tail,S_TICK_END);
+            tail.u32(tick).u32(0).f32(0.).f32(0.).u8(0).u8(0);
+            end(&mut tail,at);
+            reference.unrel(&tail);
+            actual.unrel(&tail);
+            assert_eq!(actual.finish(),reference.finish(),"trial {trial}");
+        }
+    }
+
+    #[test]
+    fn shared_gso_slices_keep_bytes_and_recycle_once() {
+        let len = MAX_SEGS * DGRAM_MAX * 2 + 123;
+        let v: Vec<u8> = (0..len).map(|i| (i%251) as u8).collect();
+        let ptr = v.as_ptr();
+        let bytes = Arc::new(v);
+        let stride = MAX_SEGS * DGRAM_MAX;
+        let mut chunks = Vec::new();
+        for start in (0..len).step_by(stride) {
+            let end = (start+stride).min(len);
+            chunks.push(PacketBuf::Shared {bytes:bytes.clone(),range:start..end});
+        }
+        assert!(Arc::into_inner(bytes).is_none());
+        let mut at=0;
+        let mut recovered=None;
+        for chunk in chunks {
+            let slice=chunk.bytes();
+            assert_eq!(slice.as_ptr(),ptr.wrapping_add(at));
+            assert!(slice.iter().enumerate().all(|(i,&b)| b==((at+i)%251) as u8));
+            at+=slice.len();
+            if let Some(buf)=chunk.recycle() { assert!(recovered.is_none()); recovered=Some(buf); }
+        }
+        assert_eq!(at,len);
+        let v=recovered.expect("last owner recovers allocation");
+        assert_eq!(v.as_ptr(),ptr);
+        assert_eq!(v.len(),len);
     }
 }

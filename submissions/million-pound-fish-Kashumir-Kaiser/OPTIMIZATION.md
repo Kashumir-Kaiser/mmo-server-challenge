@@ -327,3 +327,20 @@ run each configuration in a separate output directory. The official
 defaults remain unpinned: 8 fan-out workers on the scoring host and inline
 sends. Do not assume logical CPU IDs correspond to physical cores, or that
 pinning wins over Linux scheduling. Use measured p99 and referee validity.
+
+## Phase 6: exact packet construction and shared large GSO payloads
+
+- Build the 21-byte DATA header once per tick/client and patch the segment
+  index before appending; emit STATE headers with precomputed frame lengths
+  instead of patching them after copying. Record order and packet contents
+  are unchanged; differential tests compare entire packed buffers against
+  the previous STATE writer over varied reliable traffic and run lengths.
+- Large snapshots previously copied every chunk after packing. They now
+  share an immutable Vec through Arc and pass non-overlapping slices to
+  sendmmsg (or portable send_to). The common single-message case remains
+  uniquely owned, without reference counting. The last owner can return
+  the original allocation to the buffer pool. Existing GSO segmentation
+  limits, header numbering, resend behavior and wire format are retained.
+- Tests cover byte-identical STATE packing and shared buffer lifetime,
+  pointer identity and recycling. No capacity or wall-clock gain is claimed.
+- c9d2e8f and both preceding phase-5 commits passed conformance CI.
