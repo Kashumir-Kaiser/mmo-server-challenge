@@ -111,6 +111,22 @@ export function paintConnectedPond(r,x,y,seed,connected,stone){
     r(11,15,9,5,'#497c58');r(12,14,6,2,'#82ad74');r(15,15,2,2,'#e5c4be');r(16,18,3,1,'#385f4e');
   }
 }
+// Material footprints for scenery; rasterized once per cached terrain chunk.
+export function paintGroundPatch(r,cx,cy,rx,ry,colors,seed){
+ for(let v=-ry;v<=ry;v++){
+  const half=Math.floor(rx*Math.sqrt(Math.max(0,1-(v/(ry+.5))**2)));
+  const left=Math.max(0,cx-half),right=Math.min(32,cx+half+1),y=cy+v;
+  if(right<=left||y<0||y>=32)continue;
+  r(left,y,right-left,1,colors[0]);
+  if(right-left>4&&Math.abs(v)<ry)r(left+2,y,right-left-4,1,colors[1]);
+ }
+ for(let j=0;j<5;j++){
+  const u=((seed>>>((j*5)%25))%rx)-Math.floor(rx/2),v=((seed>>>((j*3+7)%25))%ry)-Math.floor(ry/2);
+  const x=cx+u,y=cy+v;
+  if(x>=0&&x+2<=32&&y>=0&&y<32)r(x,y,2,1,colors[2]);
+ }
+}
+const gardenSoils=[['#9d8955','#b6a06a','#d1bb7e'],['#678f7a','#819b79','#b2c795'],['#548b5c','#72945c','#a1b877'],['#53665e','#708174','#a1a796']];
 export function paintSchoolGround(g,sx,sy,x,y,region,seed){
  const i=region.island,t=i.theme,s=styles[t],dx=x-i.cx,dy=y-i.cy;
  const r=(a,b,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+a,sy+b,w,h);};
@@ -134,10 +150,20 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
    }
   }
  }else if(region.kind==='home'){
-  // Frontage joins the south road at the exact cell boundary.
-  r(10,21,12,11,s.edge);r(12,22,8,10,s.path);
+  // Footings blend with soil and the doorstep matches the south road.
+  paintGroundPatch(r,16,24,15,7,[s.shade,s.stone,s.path],seed);
+  for(const [inset,c] of [[0,s.edge],[2,s.path],[4,s.stone]])r(8+inset,23,16-2*inset,9,c);
+ }else if(region.kind==='tree'){
+  paintGroundPatch(r,16,25,11,5,gardenSoils[t],seed);
+  r(11,24,4,1,'#705e48');r(17,26,4,1,'#705e48');
  }else if(region.kind==='feature'&&region.feature==='pond'){
   paintConnectedPond(r,x,y,seed,(a,b)=>{const c=centralCell(a,b);return c?.island===i&&c.feature==='pond';},s.stone);
+ }else if(region.kind==='feature'){
+  const work=['nets','crates','barrels','workbench','crane','forge','anvil','dummy','weapon'].includes(region.feature);
+  const small=['lantern','banner'].includes(region.feature);
+  const natural=['zenstone','spire','ribs'].includes(region.feature);
+  const colors=natural?gardenSoils[t]:work?[s.shade,s.wall,s.edge]:[s.edge,s.stone,s.trim];
+  paintGroundPatch(r,16,25,small?7:14,small?3:6,colors,seed);
  }else if(region.kind==='land'&&!region.height){
   // Small irregular clusters instead of stamped full-cell rectangles.
   const col=t===0?'#c6ae72':t===1?'#aab99c':t===2?'#9fc17b':'#99a69d';
