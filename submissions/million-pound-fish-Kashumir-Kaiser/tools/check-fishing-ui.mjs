@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import {sequence,needle,quality} from '../web/check.js';
-import {checkPresentation,crewRows,resultPresentation} from '../web/fishing-ui.js';
+import {sequence,needle,quality,MEMORY_HIDE_TICK,MEMORY_INPUT_TICK} from '../web/check.js';
+import {checkPresentation,crewRows,resultPresentation,createMemoryGate,createFishingUI} from '../web/fishing-ui.js';
 const view=(kind,t,log=[],sent=false,seed=73)=>checkPresentation({kind,seed},t,log,sent,sequence,needle,quality);
 for(let seed=0;seed<729;seed++){
   const expected=sequence(seed).map(i=>i+1);
   assert.deepEqual(view(2,19,[],false,seed).pattern,expected);
+  for(let t=20;t<26;t++){assert.equal(view(2,t,[],false,seed).state,'blackout');assert.deepEqual(view(2,t,[],false,seed).pattern,[]);}
+  assert.equal(view(2,26,[],false,seed).state,'active');
+  for(let t=3;t<26;t++){const log=expected.map((v,i)=>[t+i,v-1]);assert.equal(quality(2,seed,log,t+2),0);}
+  assert.equal(quality(2,seed,expected.map((v,i)=>[26+i,v-1]),28),136);
   for(const t of [20,21,80,120,121]){const v=view(2,t,[],false,seed);assert.deepEqual(v.pattern,[]);assert.equal(v.next,-1);}
   assert.deepEqual(view(1,3,[],false,seed).pattern,expected);
   assert.equal(view(1,4,[[3,expected[0]-1]],false,seed).next,expected[1]-1);
@@ -21,3 +25,37 @@ assert.equal(resultPresentation({type:'payout',winner:2,weight:350,score:25,cash
 assert.equal(resultPresentation({type:'ended',text:'Your line snapped.'},1,String).tone,'loss');
 assert.equal(resultPresentation({type:'ended',text:'You left the fight.'},1,String).tone,'neutral');
 console.log('Fishing presentation checks passed.');
+
+assert.equal(MEMORY_HIDE_TICK,20);assert.equal(MEMORY_INPUT_TICK,26);
+const gate=createMemoryGate();
+gate.reset(1);assert(!gate.frame(1,19,false));
+assert(!gate.allows(1,26),'A packet cannot open input before concealment');
+assert(!gate.frame(1,26,true),'First concealed frame stays locked');
+assert(gate.frame(1,26,true));assert(gate.allows(1,26));assert(!gate.allows(1,121));
+assert(!gate.frame(2,30,true),'A different round must start locked');
+assert(gate.frame(2,30,true));assert(!gate.frame(2,19,false));
+assert(!gate.allows(2,26),'Clock regression relocks the gate');
+gate.reset(3);assert(!gate.frame(3,20,true));assert(!gate.frame(3,25,true));assert(gate.frame(3,26,true));
+// Actual DOM mutations and input gate, without requiring browser APIs.
+const make=()=>({hidden:false,disabled:false,textContent:'',dataset:{},style:{},classList:{toggle(){},remove(){}},children:[],append(){},replaceChildren(){},setAttribute(){},querySelector(){return make();}});
+const elements=new Map(),find=id=>{if(!elements.has(id))elements.set(id,make());return elements.get(id);};
+find('pads').children=Array.from({length:9},make);
+for(const id of ['check-pattern','check-progress','fight-phases'])find(id).children=Array.from({length:3},make);
+const viewUI=createFishingUI(find,()=>{});
+const fight={kind:2,seed:317,round:100,weight:50,remaining:3,phase:0,members:[]};
+const disabled=()=>find('pads').children.every(p=>p.disabled);
+const cleared=()=>find('check-pattern').hidden&&find('check-pattern').children.every(p=>p.textContent==='');
+viewUI.begin(fight,1,String,true);assert(disabled());assert(cleared());
+viewUI.update(fight,19,[],false);assert(disabled());assert(!find('check-pattern').hidden);
+assert(!viewUI.memoryInputReady(fight,26),'Tick advanced while old frame was still visible');
+viewUI.update(fight,26,[],false);assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(fight,26));
+viewUI.update(fight,26,[],false);assert(cleared());assert(!disabled());assert(viewUI.memoryInputReady(fight,26));
+viewUI.begin(fight,1,String,false);assert(viewUI.memoryInputReady(fight,26),'Crew update does not reset current round');
+viewUI.update(fight,28,[[26,2],[27,8],[28,3]],true);assert(disabled());assert(!viewUI.memoryInputReady(fight,28));
+const next={...fight,round:101};viewUI.begin(next,1,String,true);assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(next,30));
+viewUI.update(next,19,[],false);viewUI.update(next,20,[],false);viewUI.update(next,25,[],false);
+assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(next,25));
+viewUI.update(next,26,[],false);assert(viewUI.memoryInputReady(next,26));
+viewUI.finish();assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(next,26));
+const trace={...fight,round:102,kind:1};viewUI.begin(trace,1,String,true);viewUI.update(trace,3,[],false);assert(!disabled());assert(!find('check-pattern').hidden);
+console.log('Memory lock: all 729 patterns, premature inputs, stale-frame race, new rounds, submissions and trace regression passed.');

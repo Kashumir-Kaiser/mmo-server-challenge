@@ -124,7 +124,7 @@ async def fish(crew, leader, boss=False):
                 last = next(t for t in range(earliest, 115) if abs((f['seed'] + 3*t) % 64 - 32) < 3)
                 log = [[last, 0]]
             elif f['kind'] in (1, 2):
-                start = max(earliest, 21 if f['kind'] == 2 else 3)
+                start = max(earliest, 27 if f['kind'] == 2 else 3)
                 log = [[start+i, (f['seed'] // (9**i)) % 9] for i in range(3)]
             elif f['kind'] == 3:
                 log = [[earliest+2*i, c] for i, c in enumerate(flow_solution(f['seed']))]

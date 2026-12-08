@@ -1,5 +1,7 @@
 export const CHECK_NAMES=["Strike · Space","Trace · 1–9","Memory · 1–9","Knotwork · Connect","Ripple rhythm · Tap"];
 export const checkLimit=kind=>kind===3?220:120;
+// A six-tick blackout separates the visible pattern from recall.
+export const MEMORY_HIDE_TICK=20, MEMORY_INPUT_TICK=26;
 const FLOW_TEMPLATES=[[5,11,0,1,2,3,7,6,10,11,15,14,13,12,8,9,5,4],[5,11,0,4,5,1,2,3,7,6,10,11,15,14,13,9,8,12],[6,11,0,4,8,12,13,14,15,11,7,6,10,9,5,1,2,3],[4,10,1,0,4,8,12,13,14,15,11,7,3,2,6,10,9,5],[4,9,2,3,7,11,15,14,10,6,5,1,0,4,8,12,13,9],[5,11,3,2,1,0,4,8,12,13,9,5,6,7,11,15,14,10],[4,9,3,7,11,15,14,10,6,5,9,13,12,8,4,0,1,2],[4,9,4,8,12,13,14,15,11,7,3,2,6,10,9,5,1,0],[5,10,6,5,9,13,12,8,4,0,1,2,3,7,11,10,14,15],[4,10,8,12,13,14,15,11,7,6,10,9,5,4,0,1,2,3],[4,9,11,15,14,13,12,8,4,5,9,10,6,7,3,2,1,0],[4,10,14,15,11,7,3,2,1,0,4,5,6,10,9,13,12,8]];
 export function flowSolution(seed){
   const t=FLOW_TEMPLATES[seed%FLOW_TEMPLATES.length],sym=Math.floor(seed/FLOW_TEMPLATES.length)%8;
@@ -62,7 +64,7 @@ export function quality(kind, seed, log, elapsed) {
   if (kind !== 1 && kind !== 2) return 0;
   const pattern = sequence(seed);
   return log.length === 3 &&
-    log.every(([t, v], i) => v === pattern[i] && t >= (kind === 2 ? 20 : 2))
+    log.every(([t, v], i) => v === pattern[i] && t >= (kind === 2 ? MEMORY_INPUT_TICK : 2))
     ? 150 - Math.floor(Math.min(last, 90) / 2)
     : 0;
 }

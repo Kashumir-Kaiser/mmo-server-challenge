@@ -430,7 +430,7 @@ function submitCheck(entries){
 function input(v) {
   if (!fight || sent || fight.kind>2) return;
   const t = elapsed();
-  if (t < 3 || t > checkLimit(fight.kind) || (fight.kind === 2 && t < 20) || log.at(-1)?.[0] === t)
+  if (t < 3 || t > checkLimit(fight.kind) || (fight.kind === 2 && !fishingUI.memoryInputReady(fight,t)) || log.at(-1)?.[0] === t)
     return;
   log.push([t, v]);
   if (fight.kind === 0 || log.length === 3) submitCheck(log);
@@ -439,6 +439,7 @@ $("strike").onclick = () => input(0);
 for (let i = 0; i < 9; i++) {
   let b = document.createElement("button");
   b.textContent = i + 1;
+  b.disabled = true;
   b.onpointerdown = (e) => {
     e.preventDefault();
     input(i);

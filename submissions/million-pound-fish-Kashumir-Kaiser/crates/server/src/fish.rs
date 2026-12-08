@@ -152,6 +152,8 @@ impl Gear {
         kind
     }
 }
+// Recall opens 300 ms after the pattern is concealed at tick 20.
+const MEMORY_INPUT_TICK: u16 = 26;
 fn check_limit(kind: u8) -> u16 {
     if kind == 3 { 220 } else { 120 }
 }
@@ -253,7 +255,7 @@ fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u
         }
         1 | 2 if log.len() == 3 => {
             for (i, [t, v]) in log.iter().enumerate() {
-                if *v != ((seed / [1, 9, 81][i]) % 9) || *t < if kind == 2 { 20 } else { 2 } {
+                if *v != ((seed / [1, 9, 81][i]) % 9) || *t < if kind == 2 { MEMORY_INPUT_TICK } else { 2 } {
                     return None;
                 }
             }
