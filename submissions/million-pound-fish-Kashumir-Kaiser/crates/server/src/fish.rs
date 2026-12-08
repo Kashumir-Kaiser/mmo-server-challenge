@@ -81,7 +81,7 @@ struct Gear {
     landed: bool,
     first_fish: FirstFish,
     craft: Option<(bool, u32)>,
-    check_order: [u8; 5],
+    check_order: [u8; 4],
     check_cursor: usize,
     last_check: Option<u8>,
 }
@@ -129,15 +129,16 @@ fn token() -> String {
         .expect("OS random");
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
-// Per-account five-check shuffle bag. Across catches and boss phases,
+// Per-account four-check shuffle bag. Kind 1 (Trace) is retired.
+// Across catches and boss phases,
 // each bag contains every kind once, with no adjacent repeat at refill.
-fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 5] {
-    let mut order = [0, 1, 2, 3, 4];
-    for i in (1..5).rev() {
+fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 4] {
+    let mut order = [0, 2, 3, 4];
+    for i in (1..4).rev() {
         order.swap(i, rng.below((i + 1) as u32) as usize);
     }
     if Some(order[0]) == previous {
-        order.swap(0, 1 + rng.below(4) as usize);
+        order.swap(0, 1 + rng.below(3) as usize);
     }
     order
 }
@@ -147,7 +148,7 @@ impl Gear {
             self.check_order = shuffle_checks(rng, self.last_check);
         }
         let kind = self.check_order[self.check_cursor];
-        self.check_cursor = (self.check_cursor + 1) % 5;
+        self.check_cursor = (self.check_cursor + 1) % 4;
         self.last_check = Some(kind);
         kind
     }
@@ -253,9 +254,9 @@ fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u
             }
             150 - diff as u16 * 6
         }
-        1 | 2 if log.len() == 3 => {
+        2 if log.len() == 3 => {
             for (i, [t, v]) in log.iter().enumerate() {
-                if *v != ((seed / [1, 9, 81][i]) % 9) || *t < if kind == 2 { MEMORY_INPUT_TICK } else { 2 } {
+                if *v != ((seed / [1, 9, 81][i]) % 9) || *t < MEMORY_INPUT_TICK {
                     return None;
                 }
             }
@@ -309,7 +310,7 @@ impl Fishery {
         f.round = self.next_round;
         let gear = self.accounts.get_mut(&self.tokens[&f.owner]).unwrap();
         f.kind = gear.next_check(rng);
-        f.seed = rng.below(match f.kind { 0 => 64, 1 | 2 => 729, _ => 65536 }) as u16;
+        f.seed = rng.below(match f.kind { 0 => 64, 2 => 729, 3 | 4 => 65536, _ => unreachable!("retired check kind") }) as u16;
         f.start = tick + 8;
         f.end = f.start + check_limit(f.kind) as u32 + 4;
         for m in &mut f.members {
@@ -761,13 +762,13 @@ impl Worker {
 mod tests {
     use super::*;
     #[test]
-    fn every_account_cycles_all_five_checks_without_repeats_across_catches() {
+    fn every_account_cycles_all_four_checks_without_repeats_across_catches() {
         let mut rng = SplitMix64(42);
         let mut gear = Gear::default();
         let mut previous = None;
         let mut orders = HashSet::new();
         for _ in 0..100 {
-            let mut bag = [0u8; 5];
+            let mut bag = [0u8; 4];
             for kind in &mut bag {
                 *kind = gear.next_check(&mut rng);
                 assert_ne!(Some(*kind), previous);
@@ -775,15 +776,16 @@ mod tests {
             }
             orders.insert(bag);
             bag.sort();
-            assert_eq!(bag, [0, 1, 2, 3, 4]);
+            assert_eq!(bag, [0, 2, 3, 4]);
         }
-        assert!(orders.len() > 30);
+        assert!(orders.len() >= 16);
         // Owner state outlives each fight; a short catch cannot reset the bag.
         let mut game = Fishery::default();
-        for i in 0..5 {
+        for i in 0..12 {
             game.act(1, dock(), None, Action::Cast, i, false, &mut rng);
+            assert!([0, 2, 3, 4].contains(&game.fights[&1].kind));
             let token = game.tokens[&1].clone();
-            assert_eq!(game.accounts[&token].check_cursor, ((i + 1) % 5) as usize);
+            assert_eq!(game.accounts[&token].check_cursor, ((i + 1) % 4) as usize);
             game.leave(1);
         }
     }
@@ -815,6 +817,13 @@ mod tests {
         assert_eq!(game.accounts[&token].material, 1);
     }
 
+    #[test]
+    fn retired_trace_never_scores() {
+        for seed in 0..729u16 {
+            let log = [[26, seed % 9], [27, (seed / 9) % 9], [28, (seed / 81) % 9]];
+            assert_eq!(verify(1, seed, &log, 28), None);
+        }
+    }
     #[test]
     fn check_vectors() {
         let cases: Vec<(u8, u16, Vec<[u16; 2]>, u32, u16)> =

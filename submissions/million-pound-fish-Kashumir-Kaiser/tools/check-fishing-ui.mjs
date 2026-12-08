@@ -10,8 +10,9 @@ for(let seed=0;seed<729;seed++){
   for(let t=3;t<26;t++){const log=expected.map((v,i)=>[t+i,v-1]);assert.equal(quality(2,seed,log,t+2),0);}
   assert.equal(quality(2,seed,expected.map((v,i)=>[26+i,v-1]),28),136);
   for(const t of [20,21,80,120,121]){const v=view(2,t,[],false,seed);assert.deepEqual(v.pattern,[]);assert.equal(v.next,-1);}
-  assert.deepEqual(view(1,3,[],false,seed).pattern,expected);
-  assert.equal(view(1,4,[[3,expected[0]-1]],false,seed).next,expected[1]-1);
+  assert.deepEqual(view(1,3,[],false,seed).pattern,[]);
+  assert.equal(view(1,4,[],false,seed).state,'closed');
+  assert.equal(quality(1,seed,expected.map((v,i)=>[26+i,v-1]),28),0);
 }
 assert.equal(view(0,2).state,'ready');assert.equal(view(0,121).state,'closed');
 assert.equal(view(0,10,[[10,0]],true,2).state,'hit');
@@ -57,5 +58,5 @@ viewUI.update(next,19,[],false);viewUI.update(next,20,[],false);viewUI.update(ne
 assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(next,25));
 viewUI.update(next,26,[],false);assert(viewUI.memoryInputReady(next,26));
 viewUI.finish();assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(next,26));
-const trace={...fight,round:102,kind:1};viewUI.begin(trace,1,String,true);viewUI.update(trace,3,[],false);assert(!disabled());assert(!find('check-pattern').hidden);
-console.log('Memory lock: all 729 patterns, premature inputs, stale-frame race, new rounds, submissions and trace regression passed.');
+const retired={...fight,round:102,kind:1};viewUI.begin(retired,1,String,true);viewUI.update(retired,3,[],false);assert(disabled());assert(cleared());assert.equal(find('check').dataset.state,'closed');
+console.log('Memory lock: all 729 patterns, premature inputs, stale-frame race, new rounds, submissions and retired-check rejection passed.');

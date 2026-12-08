@@ -155,12 +155,15 @@ Eight cosmetic residential plots per village, four regional cottage/shed silhoue
 
 - Run `node tools/check-visibility-skills.mjs` for crowded stacks, local visibility, fade recovery, skill-wheel lifecycle and responsive fishing-check placement.
 
-## Five-check fishing encounters
-- The server now uses an account-scoped five-kind shuffle bag across catches and boss phases. Ordinary catches may end after only three successful pulls, but unused kinds carry over; every complete bag contains all five, with no immediate repeat even at bag boundaries.
+## Fishing encounter rotation
+- The server now uses an account-scoped four-kind shuffle bag across catches and boss phases. Ordinary catches may end after only three successful pulls, but unused kinds carry over; every complete bag contains all four, with no immediate repeat even at bag boundaries.
 - Knotwork (kind 3): three matching color/letter pairs on a 4×4 grid, full coverage, orthogonal adjacency and no overlaps. Twelve solvable base boards with rotations/reflections; any legal solution accepted. Drag/tap, backtracking and reset; final board submitted as 16 ordered cell entries stamped with completion time. 220 ticks (11 seconds), quality 150 − floor(min(t,180)/3).
 - Ripple rhythm (kind 4): four seeded screen zones and hit ticks; approach rings shrink toward targets, with ±5-tick hit windows. Target clicks/taps are validated for order, zone, timing, and deadline. Quality 150 − 3×total absolute timing error. 120 ticks (6 seconds). Safe layout avoids the crew HUD, check panel and skill wheel where possible.
-- Run `node tools/check-advanced-checks.mjs` for all 96 puzzle seeds (92 distinct endpoint layouts), editing, reverse solutions, all 65,536 rhythm schedules and target placement. `node tools/check-parity.mjs` checks the 57 shared vectors; the Rust test consumes the same vectors.
-- Existing check opcode/log shape, original three checks, ranking, pull damage, boss phases and reward rules are retained. The server validates the new integer logs; client prediction is not authority. Rebuild the server as well as refreshing the browser. 
+- Run `node tools/check-advanced-checks.mjs` for all 96 puzzle seeds (92 distinct endpoint layouts), editing, reverse solutions, all 65,536 rhythm schedules and target placement. `node tools/check-parity.mjs` checks the 68 shared vectors; the Rust test consumes the same vectors.
+- Existing check opcode/log shape, remaining four checks, ranking, pull damage, boss phases and reward rules are retained. The server validates the new integer logs; client prediction is not authority. Rebuild the server as well as refreshing the browser. 
 
 ## Memory recall lock
 The visible pattern still ends at tick 20. A six-tick (300 ms) blackout follows, with number buttons disabled and all early keyboard/pointer inputs discarded rather than queued. Recall begins at tick 26, only after the DOM has cleared the answer and a second scene callback has confirmed concealment. The Rust verifier and browser predictor both reject memory inputs before tick 26; other check deadlines and memory's six-second overall limit stay unchanged. Run the shared check vectors and fishing UI tests for the stale-frame race and all 729 patterns.
+
+## Trace retired
+Trace exposed the answer and highlighted the next input, so it is removed from the encounter pool, browser controls and both validators. Its numeric kind (1) is reserved and rejected, never reassigned. The four-check shuffle bag retains unused checks across catches and boss phases, with no adjacent repeats. Memory's reveal, blackout and recall rules are unchanged.

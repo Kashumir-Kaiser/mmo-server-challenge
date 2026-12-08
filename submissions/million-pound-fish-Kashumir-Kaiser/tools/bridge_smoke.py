@@ -113,7 +113,7 @@ async def fish(crew, leader, boss=False):
             break
         f = crew[0].latest['fight']
         seen.add(f['round'])
-        assert f['kind'] in range(5)
+        assert f['kind'] in (0, 2, 3, 4)
         assert f['kind'] != previous
         previous = f['kind']
         kinds.add(previous)
@@ -123,8 +123,8 @@ async def fish(crew, leader, boss=False):
             if f['kind'] == 0:
                 last = next(t for t in range(earliest, 115) if abs((f['seed'] + 3*t) % 64 - 32) < 3)
                 log = [[last, 0]]
-            elif f['kind'] in (1, 2):
-                start = max(earliest, 27 if f['kind'] == 2 else 3)
+            elif f['kind'] == 2:
+                start = max(earliest, 27)
                 log = [[start+i, (f['seed'] // (9**i)) % 9] for i in range(3)]
             elif f['kind'] == 3:
                 log = [[earliest+2*i, c] for i, c in enumerate(flow_solution(f['seed']))]

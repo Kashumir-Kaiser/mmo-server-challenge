@@ -1,4 +1,5 @@
-export const CHECK_NAMES=["Strike · Space","Trace · 1–9","Memory · 1–9","Knotwork · Connect","Ripple rhythm · Tap"];
+// Keep the existing numeric IDs; kind 1 is retired, not reassigned.
+export const CHECK_NAMES=["Strike · Space",null,"Memory · 1–9","Knotwork · Connect","Ripple rhythm · Tap"];
 export const checkLimit=kind=>kind===3?220:120;
 // A six-tick blackout separates the visible pattern from recall.
 export const MEMORY_HIDE_TICK=20, MEMORY_INPUT_TICK=26;
@@ -61,10 +62,10 @@ export function quality(kind, seed, log, elapsed) {
     if(log.length!==targets.length||log.some(([t,v],i)=>v!==targets[i][1]||Math.abs(t-targets[i][0])>5))return 0;
     return 150-log.reduce((sum,[t],i)=>sum+Math.abs(t-targets[i][0]),0)*3;
   }
-  if (kind !== 1 && kind !== 2) return 0;
+  if (kind !== 2) return 0;
   const pattern = sequence(seed);
   return log.length === 3 &&
-    log.every(([t, v], i) => v === pattern[i] && t >= (kind === 2 ? MEMORY_INPUT_TICK : 2))
+    log.every(([t, v], i) => v === pattern[i] && t >= MEMORY_INPUT_TICK)
     ? 150 - Math.floor(Math.min(last, 90) / 2)
     : 0;
 }

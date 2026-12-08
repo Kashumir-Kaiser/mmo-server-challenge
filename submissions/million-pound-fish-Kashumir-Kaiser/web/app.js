@@ -95,7 +95,7 @@ function showPanel(id){
 function headMenu(){questUI.open();}
 $("quest-choice").onclick=()=>questUI.click();
 $("help-choice").onclick=()=>{
-  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 for patterns, drag matching knotwork dots and tap rhythm circles as their rings close. I opens your pack, M for your chart, K for the skill tree and Esc to close. On touch, use the on-screen controls.";
+  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 to recall memory patterns, drag matching knotwork dots and tap rhythm circles as their rings close. I opens your pack, M for your chart, K for the skill tree and Esc to close. On touch, use the on-screen controls.";
 };
 $("bye-choice").onclick=()=>showPanel(null);
 $("pack").onclick=()=>showPanel(panel==="inventory"?null:"inventory");
@@ -383,7 +383,7 @@ function game(m) {
     );
     $("gauge").hidden = m.kind !== 0;
     $("strike").hidden = m.kind !== 0;
-    $("pads").hidden = m.kind !== 1 && m.kind !== 2;
+    $("pads").hidden = m.kind !== 2;
     $("check-title").textContent=CHECK_NAMES[m.kind]||"Fishing check";
     $("rhythm-progress").hidden=m.kind!==4;
     advancedChecks.begin(m,fresh);
@@ -428,7 +428,7 @@ function submitCheck(entries){
   act("check",{round:fight.round,log});
 }
 function input(v) {
-  if (!fight || sent || fight.kind>2) return;
+  if (!fight || sent || (fight.kind!==0&&fight.kind!==2)) return;
   const t = elapsed();
   if (t < 3 || t > checkLimit(fight.kind) || (fight.kind === 2 && !fishingUI.memoryInputReady(fight,t)) || log.at(-1)?.[0] === t)
     return;
@@ -443,9 +443,6 @@ for (let i = 0; i < 9; i++) {
   b.onpointerdown = (e) => {
     e.preventDefault();
     input(i);
-  };
-  b.onpointerenter = (e) => {
-    if (e.buttons === 1 && fight?.kind === 1) input(i);
   };
   $("pads").append(b);
 }
@@ -522,7 +519,7 @@ for (const event of ["keydown", "keyup"])
     }
     if(fight){
       if(press&&k===" "){if(fight.kind===3&&e.target.closest?.("#flow-board"))return;if(fight.kind===4&&e.target.id==="rhythm-target")return;e.preventDefault();if(fight.kind===0)input(0);}
-      if(press&&(fight.kind===1||fight.kind===2)&&/^[1-9]$/.test(k)){e.preventDefault();input(Number(k)-1);}
+      if(press&&fight.kind===2&&/^[1-9]$/.test(k)){e.preventDefault();input(Number(k)-1);}
       return;
     }
     if (["w","a","s","d"].includes(k)) {

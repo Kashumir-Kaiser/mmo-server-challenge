@@ -19,19 +19,19 @@ export function checkPresentation(fight,t,log,sent,sequence,needle,quality){
   const pattern=sequence(fight.seed),kind=fight.kind,limit=checkLimit(kind);
   const preparing=t<3,memorize=kind===2&&t>=3&&t<MEMORY_HIDE_TICK;
   const blackout=kind===2&&t>=MEMORY_HIDE_TICK&&t<MEMORY_INPUT_TICK;
-  const showPattern=!sent&&((kind===1&&t>=3&&t<=120)||memorize);
+  const showPattern=!sent&&memorize;
   let cue,state;
-  if(sent){const hit=quality(kind,fight.seed,log,t)>0;state=hit?"hit":"miss";cue=hit?"Input sent · predicted hit":"Input sent · predicted miss";}
+  if(![0,2,3,4].includes(kind)){state="closed";cue="Unsupported check · rebuild the server.";}
+  else if(sent){const hit=quality(kind,fight.seed,log,t)>0;state=hit?"hit":"miss";cue=hit?"Input sent · predicted hit":"Input sent · predicted miss";}
   else if(preparing){state="ready";cue="Get ready…";}
   else if(t>limit){state="closed";cue="Input window closed · awaiting crew";}
   else if(kind===0){state="active";cue="Strike when the marker reaches the gold band.";}
-  else if(kind===1){state="active";cue="Follow the trail in order.";}
   else if(kind===3){state="active";cue="Connect matching marks without crossing. Fill all 16 cells.";}
   else if(kind===4){state="active";cue="Tap each circle as its outer ring meets the edge.";}
   else if(memorize){state="memorize";cue="Memorize the three marks · input locked.";}
   else if(blackout){state="blackout";cue="Pattern hidden · get ready to recall.";} 
   else{state="active";cue="Repeat the pattern from memory.";}
-  return {state,cue,pattern:showPattern?pattern.map(i=>i+1):[],next:kind===1&&state==="active"?pattern[log.length]:-1,progress:Math.min(3,log.length),needle:needle(fight.seed,Math.max(0,t))/64*100,time:Math.max(0,Math.min(1,(limit-t)/(limit-3)))};
+  return {state,cue,pattern:showPattern?pattern.map(i=>i+1):[],next:-1,progress:Math.min(3,log.length),needle:needle(fight.seed,Math.max(0,t))/64*100,time:Math.max(0,Math.min(1,(limit-t)/(limit-3)))};
 }
 export function crewRows(members,me,nameFor){
   const total=members.reduce((sum,row)=>sum+row[2],0);
@@ -65,7 +65,7 @@ export function createFishingUI($,drawPortrait){
     hud.hidden=false;result.hidden=true;until=-Infinity;
     if(fresh){
       conceal();gate.reset(m.round);
-      check.dataset.state="ready";check.dataset.kind=["strike","trace","memory","flow","rhythm"][m.kind];
+      check.dataset.state="ready";check.dataset.kind=["strike","retired","memory","flow","rhythm"][m.kind]||"retired";
       $("cue").textContent="Get ready…";
       $("check-progress").hidden=true;
     }
@@ -99,7 +99,7 @@ export function createFishingUI($,drawPortrait){
     if(fight.kind===2&&v.state==="active"&&!memoryReady){
       v.state="blackout";v.cue="Pattern hidden · get ready to recall.";
     }
-    const padsEnabled=(fight.kind===1&&v.state==="active")||(fight.kind===2&&v.state==="active"&&memoryReady);
+    const padsEnabled=fight.kind===2&&v.state==="active"&&memoryReady;
     const key=JSON.stringify([v.state,v.cue,v.pattern,v.next,v.progress,fight.kind,padsEnabled]);
     if(lastState!==key){
       lastState=key;
@@ -107,9 +107,9 @@ export function createFishingUI($,drawPortrait){
       $("cue").textContent=v.cue;
       $("check-pattern").hidden=!v.pattern.length;
       marks.forEach((p,i)=>{p.textContent=v.pattern[i]??"";});
-      $("check-progress").hidden=fight.kind===0||fight.kind>=3||v.state==="memorize"||v.state==="blackout"||v.state==="ready";
+      $("check-progress").hidden=fight.kind!==2||v.state==="memorize"||v.state==="blackout"||v.state==="ready";
       dots.forEach((p,i)=>p.classList.toggle("filled",i<v.progress));
-      pads.forEach((b,i)=>{b.disabled=!padsEnabled;b.classList.toggle("lit",padsEnabled&&i===v.next);});
+      pads.forEach(b=>{b.disabled=!padsEnabled;b.classList.remove("lit");});
     }
     if(fight.kind===0)$("gauge").querySelector("b").style.left=v.needle+"%";
     $("check-time").style.transform="scaleX("+v.time+")";
