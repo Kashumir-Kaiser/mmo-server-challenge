@@ -844,20 +844,18 @@ impl Fishery {
                     Action::Craft { part } => {
                         let blank = part == "blank";
                         let level = if blank { g.blank } else { g.line };
-                        if (!blank && part != "line")
-                            || g.craft.is_some()
-                            || level >= 4
-                            || g.cash < level as u64 * 10
-                            || g.material < 1 + level as u32
-                        {
-                            return self.notice(
-                                id,
-                                "Check the workshop price and claim any finished commission.",
-                            );
+                        let Some(cost) = crate::balance::upgrade(level) else {
+                            return self.notice(id, "Workshop: This component is fully upgraded.");
+                        };
+                        if (!blank && part != "line") || g.craft.is_some() {
+                            return self.notice(id, "Workshop: Choose a component and claim any finished commission first.");
                         }
-                        g.material -= 1 + level as u32;
-                        g.cash -= level as u64 * 10;
-                        g.craft = Some((blank, tick + 100))
+                        if g.cash < cost.coins || g.material < cost.materials {
+                            return self.notice(id, "Workshop: Not enough coins or materials for this upgrade.");
+                        }
+                        g.material -= cost.materials;
+                        g.cash -= cost.coins;
+                        g.craft = Some((blank, tick.saturating_add(100)))
                     }
                     Action::Claim => match g.craft {
                         Some((blank, end)) if tick >= end => {
@@ -900,7 +898,7 @@ impl Fishery {
             if g.skill_loadout.any(){effect=m.skills.resolve(q);}
             if q>0 {
                 let score=[100, 70, 50, 35, 25][rank] * q as u32 / 100;
-                let (score,pulls)=crate::equipment::success(g.fittings.equipped(),m.role,q,score,1+g.blank as u32);
+                let (score,pulls)=crate::equipment::success(g.fittings.equipped(),m.role,q,score,crate::balance::rod_pulls(g.blank,q));
                 let bonus=effect.score_pct+if m.role!=3{crew_pct}else{0};
                 m.score += score+score*bonus/100;
                 let raw=pulls+effect.pulls;
@@ -947,7 +945,7 @@ impl Fishery {
         }
         if f.remaining == 0 && f.species == crate::species::LEVIATHAN && f.phase < 2 {
             f.phase += 1;
-            f.remaining = 4 + (f.members.len() - 1) as u32;
+            f.remaining = crate::balance::leviathan_pulls(f.phase) + (f.members.len() - 1) as u32;
             self.round(f, tick, rng);
             return;
         }
@@ -1611,6 +1609,50 @@ mod tests {
                 assert!(!game.out.iter().any(|(id, m)| *id == 2 && m["type"] == "payout"));
             }
         }
+    }
+    #[test]
+    fn commission_charges_the_shared_upgrade_price_exactly_once() {
+        let mut game=Fishery::default();let mut rng=SplitMix64(103);let shop=dock();
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        let craft=||Action::Craft{part:"blank".into()};
+        {
+            let g=game.accounts.get_mut(&token).unwrap();
+            g.blank=1;g.cash=49;g.material=4;
+        }
+        game.act(1,shop,None,craft(),1,false,&mut rng);
+        assert!(game.accounts[&token].craft.is_none());
+        game.accounts.get_mut(&token).unwrap().cash=50;
+        game.act(1,shop,None,craft(),2,false,&mut rng);
+        game.act(1,shop,None,craft(),3,false,&mut rng);
+        assert_eq!((game.accounts[&token].cash,game.accounts[&token].material),(0,0));
+        game.act(1,shop,None,Action::Claim,101,false,&mut rng);
+        assert_eq!(game.accounts[&token].blank,1);
+        game.act(1,shop,None,Action::Claim,102,false,&mut rng);
+        game.act(1,shop,None,Action::Claim,103,false,&mut rng);
+        assert_eq!(game.accounts[&token].blank,2);
+        assert!(game.accounts[&token].craft.is_none());
+    }
+    #[test]
+    fn leviathan_phase_budgets_follow_shared_tuning() {
+        let mut game=Fishery::default();let mut rng=SplitMix64(104);
+        let place=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,place,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
+        game.act(1,place,None,Action::Cast,1,false,&mut rng);
+        assert_eq!(game.fights[&1].species,crate::species::LEVIATHAN);
+        assert_eq!(game.fights[&1].remaining,24);
+        for (phase,pulls) in [(0,32),(1,40)] {
+            let fight=game.fights.get_mut(&1).unwrap();
+            assert_eq!(fight.phase,phase);fight.remaining=1;fight.members[0].answer=Some((10,150));
+            game.resolve(1,20+u32::from(phase)*20,&mut rng);
+            assert_eq!(game.fights[&1].remaining,pulls);
+        }
+        let fight=game.fights.get_mut(&1).unwrap();
+        fight.remaining=1;fight.members[0].answer=Some((10,150));
+        game.resolve(1,60,&mut rng);
+        assert_eq!(game.accounts[&key].bag.last(),Some(&(1_000_000,10_000,17)));
     }
     #[test]
     fn giant_harvests_have_bounded_material_yields() {

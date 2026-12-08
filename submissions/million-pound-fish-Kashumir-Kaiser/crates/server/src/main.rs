@@ -18,6 +18,7 @@
 #[cfg(feature = "devtools")]
 mod dev;
 mod fish;
+mod balance;
 mod quest;
 mod species;
 mod equipment;

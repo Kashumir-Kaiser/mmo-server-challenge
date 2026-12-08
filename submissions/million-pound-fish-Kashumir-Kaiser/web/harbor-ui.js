@@ -1,6 +1,7 @@
 // Harbor presentation. This journal is local to the current connection,
 // not an authoritative lifetime record or replacement for the creel.
 import { fishArtKey,fishName,speciesById } from './fish-visuals.js';
+import {upgradeCost,canUpgrade,rodDescription} from './balance.js';
 export function makeJournal(limit=40){
   let rows=[],caught=0,crew=0,ended=0,best=0,coins=0,legends=0;
   function reset(){rows=[];caught=0;crew=0;ended=0;best=0;coins=0;legends=0;}
@@ -151,9 +152,12 @@ export function createHarborUI($,art){
     for(const name of ['blank','line']){
       const level=m[name],steps=$('tier-'+name).children;
       for(let i=0;i<steps.length;i++)steps[i].dataset.tier=i<=level?'owned':'next';
-      const cost=level>=4?'Fully upgraded':(level+1)+' material'+(level?'s · '+(level*10)+' coins':'');
+      const recipe=upgradeCost(level);
+      const cost=recipe?recipe.materials+' material'+(recipe.materials===1?'':'s')+(recipe.coins?' · '+recipe.coins+' coins':''):'Fully upgraded';
       $('cost-'+name).textContent=cost;
-      $('cost-'+name).classList.toggle('affordable',level<4&&m.material>=level+1&&m.cash>=level*10&&!m.finish);
+      $('cost-'+name).classList.toggle('affordable',canUpgrade(m,name));
+      $('cost-'+name).title=name==='blank'?rodDescription(level):'Snaps at '+(3+level)+' line damage';
+      $(name).disabled=!canUpgrade(m,name);
     }
   }
   let lastCommission='';

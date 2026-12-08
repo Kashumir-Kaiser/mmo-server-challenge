@@ -11,6 +11,7 @@ import { paintIcons, positionCheck, sizeScene } from "./hud.js";
 import { harborChart } from "./chart.js";
 import {createStarterGuide} from "./starter-guide.js";
 import { fieldPack } from "./pack.js";
+import {canUpgrade} from './balance.js';
 import { checkPosition, checkLimit, CHECK_NAMES } from "./check.js";
 import { createAdvancedChecks } from "./advanced-checks.js";
 import { createFishingUI } from "./fishing-ui.js";
@@ -410,7 +411,7 @@ function game(m) {
         level >= 4
           ? "Maximum level"
           : "Improve to level " + (level + 2);
-      $(part).disabled = level >= 4 || Boolean(m.finish);
+      $(part).disabled = !canUpgrade(m,part);
     }
     $("cash").textContent = m.cash.toLocaleString();
     $("mat").textContent = m.material.toLocaleString();
@@ -423,7 +424,7 @@ function game(m) {
       ? "Commission underway. Claim it after five seconds."
       : !m.boat
         ? "Complete the village quest to unlock a skiff."
-        : m.deep?"Diving gear ready. Sail northwest to the Leviathan Trench.":"Improve your first blank to unlock diving in the Leviathan Trench.";
+        : m.deep?"Diving unlocked. Leviathan has three long phases; level 4+ blank and level 3+ line recommended.":"Improve your first blank to unlock diving in the Leviathan Trench.";
   }
   if (m.type === "notice") {
     if(devMode&&m.text.startsWith("Dev:")){

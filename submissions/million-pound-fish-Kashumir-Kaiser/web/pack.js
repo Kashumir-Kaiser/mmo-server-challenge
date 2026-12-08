@@ -1,5 +1,6 @@
 import { equipmentLook, paintGear } from "./character-art.js";
 import {fishName,speciesById} from "./fish-visuals.js";
+import {rodDescription} from './balance.js';
 function icon(kind,tone=0,art=null,weight=0,account=null,species){
   if(kind==="fish"&&art){const canvas=document.createElement("canvas");canvas.width=114;canvas.height=60;canvas.setAttribute("aria-hidden","true");art.fishPortrait(canvas,weight,species);return canvas;}
   if(kind==="rod"&&account){const canvas=document.createElement("canvas");canvas.width=64;canvas.height=34;canvas.setAttribute("aria-hidden","true");paintGear(canvas,account.blank,account.line);return canvas;}
@@ -30,8 +31,8 @@ export function fieldPack(find,art=null){
   function entries(){
     const a=account||{blank:0,line:0,material:0};
     return [
-      {kind:"rod",name:"Fishing rod",desc:"Blank level "+(a.blank+1)+" · Pulling power",count:1},
-      {kind:"line",name:"Fishing line",desc:"Line level "+(a.line+1)+" · Break resistance",count:1},
+      {kind:"rod",name:"Fishing rod",desc:"Blank level "+(a.blank+1)+" · "+rodDescription(a.blank),count:1},
+      {kind:"line",name:"Fishing line",desc:"Line level "+(a.line+1)+" · Snaps at "+(3+a.line)+" line damage",count:1},
       a.material?{kind:"wood",name:"Crafting materials",desc:"For rod and line commissions at the pier shop.",count:a.material}:null,
       ...Array.from({length:8},(_,i)=>fish[i]?{kind:"fish",tone:fish[i][0]%4,weight:fish[i][0],species:fish[i][2],name:speciesById(fish[i][2])?fishName(fish[i][0],fish[i][2]):fish[i][0].toLocaleString()+" lb catch",desc:fish[i][0].toLocaleString()+" lb · "+(speciesById(fish[i][2])?.rarity??"Catch")+" · "+fish[i][1].toLocaleString()+" coins",count:1}:null)
     ];

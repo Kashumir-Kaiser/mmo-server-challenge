@@ -35,7 +35,8 @@ assert.equal($('items').children.length,3);assert.equal(thumbs,2);assert.equal($
 ui.record({type:'payout',winner:1,weight:1000000,score:90,cash:0},1,'Abyssal basin',300);
 assert.equal($('journal-caught').textContent,'1');assert.equal(thumbs,2);
 ui.inventory({cash:20,material:2,count:1,fish:[350,90],blank:1,line:0,finish:null});
-assert.equal($('cost-blank').textContent,'2 materials · 10 coins');
+assert.equal($('cost-blank').textContent,'4 materials · 50 coins');
+assert.equal($('blank').disabled,true);assert.equal($('line').disabled,false);
 assert.equal($('tier-blank').children[1].dataset.tier,'owned');assert.equal($('tier-blank').children[2].dataset.tier,'next');
 ui.commission({finish:100},50);assert.equal($('commission-bar').style.transform,'scaleX(0.5)');
 ui.reset();assert.equal($('items').children.length,0);assert.equal($('journal-entries').children.length,0);

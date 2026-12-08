@@ -30,6 +30,7 @@ fn catalog()->&'static [Species;COUNT]{
             assert_eq!(defs.iter().filter(|s|s.region==r).map(|s|s.chance).sum::<u32>(),100);
             assert_eq!(defs.iter().filter(|s|s.region==r).map(|s|s.shoal_chance).sum::<u32>(),100);
         }
+        assert_eq!(defs[(LEVIATHAN-1) as usize].pulls,crate::balance::leviathan_pulls(0));
         for s in &defs[4..16]{assert!((1..=3).contains(&s.part_yield));}
         for s in &defs[17..]{assert_eq!(s.chance,0);assert_eq!(s.shoal_chance,0);assert_eq!(s.part_yield,6);}
         defs
@@ -42,7 +43,7 @@ pub fn definition(id:u8)->Option<&'static Species>{
 pub struct Catch{pub species:u8,pub weight:u32,pub value:u32,pub pulls:u32}
 pub fn select(region:Option<u8>,shoal:bool,boss:bool,rng:&mut SplitMix64)->Catch{
     let defs=catalog();
-    if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:4};}
+    if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)};}
     if let Some(r @ 1..=4)=region{
         let start=4+(r as usize-1)*3;
         let mut roll=rng.below(100);
@@ -53,7 +54,7 @@ pub fn select(region:Option<u8>,shoal:bool,boss:bool,rng:&mut SplitMix64)->Catch
             roll-=chance;
         }
         let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
-        return Catch{species:chosen.id,weight,value:(10+weight/4)*chosen.price/100,pulls:chosen.pulls};
+        return Catch{species:chosen.id,weight,value:(10+weight/4)*chosen.price/100,pulls:crate::balance::regional_pulls(chosen.pulls,chosen.min,chosen.max,weight)};
     }
     // Preserve the old uniform starter/open-water weight, cash and RNG draw.
     // Partition that single draw into four named species by percentile.
@@ -65,7 +66,7 @@ pub fn select(region:Option<u8>,shoal:bool,boss:bool,rng:&mut SplitMix64)->Catch
         if percentile<s.chance{chosen=s;break;}
         percentile-=s.chance;
     }
-    Catch{species:chosen.id,weight,value:10+weight/4,pulls:3}
+    Catch{species:chosen.id,weight,value:10+weight/4,pulls:crate::balance::open_pulls(weight)}
 }
 #[cfg(feature="devtools")]
 pub(crate) fn dev_sample(id:u8)->Option<(u32,u32,u8)>{
@@ -100,7 +101,7 @@ mod tests{
             for _ in 0..10000{
                 let fish=select(None,shoal,false,&mut a);
                 let weight=10+b.below(if shoal{4000}else{400});
-                assert_eq!(fish.weight,weight);assert_eq!(fish.value,10+weight/4);assert_eq!(fish.pulls,3);
+                assert_eq!(fish.weight,weight);assert_eq!(fish.value,10+weight/4);assert_eq!(fish.pulls,crate::balance::open_pulls(weight));if !shoal {assert_eq!(fish.pulls,3);}
                 seen|=1u32<<(fish.species-1);
             }
             assert_eq!(seen,15);
@@ -127,7 +128,7 @@ mod tests{
                 for _ in 0..20000{
                     let f=select(Some(region),shoal,false,&mut rng);
                     let s=definition(f.species).unwrap();assert_eq!(s.region,region);
-                    assert!((s.min..=s.max).contains(&f.weight));assert_eq!(f.pulls,s.pulls);
+                    assert!((s.min..=s.max).contains(&f.weight));assert_eq!(f.pulls,crate::balance::regional_pulls(s.pulls,s.min,s.max,f.weight));assert!((s.pulls..=s.pulls+2).contains(&f.pulls));
                     assert_eq!(regional_drop(f.species),Some(((region-1) as usize,s.part_yield as u32)));
                     counts[(s.part_yield-1) as usize]+=1;
                     assert_eq!(blueprint(f.species),if s.part_yield==3{1<<(region-1)}else{0});
@@ -138,7 +139,7 @@ mod tests{
             }
         }
         let boss=select(None,false,true,&mut SplitMix64(1));
-        assert_eq!(boss,Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:4});
+        assert_eq!(boss,Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:24});
         assert_eq!(regional_drop(LEVIATHAN),None);assert_eq!(blueprint(LEVIATHAN),0);
     }
 }
