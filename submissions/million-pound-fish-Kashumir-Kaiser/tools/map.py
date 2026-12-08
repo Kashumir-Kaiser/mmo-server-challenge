@@ -14,7 +14,7 @@ CENTRAL_ISLANDS = json.loads((root / 'web' / 'central-islands.json').read_text()
 CENTRAL_CELLS = {}
 for island in CENTRAL_ISLANDS:
     cx, cy, edge = island['cx'], island['cy'], island['edge']
-    obstacles = {tuple(p[:2]) for p in island['plots'] + island['trees']}
+    obstacles = {tuple(p[:2]) for p in island['plots'] + island['trees'] + island.get('features', [])}
     profile = island['profile']
     for (a,l,r),(b,L,R) in zip(profile,profile[1:]):
         for dy in range(a,b+1):
