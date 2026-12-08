@@ -466,7 +466,7 @@ function updateCastControls(){
 $("cast").onclick = startCast;
 $("boat").onclick = () => {
   if(mask(Math.floor(x/25),Math.floor(y/25))===3)core(4,5,v=>v.setUint8(4,layer===1?0:1));
-  else note("Board or land at the marked wooden boarding platform at the pier tip.");
+  else note("Board or land in the marked water slip just south of the pier tip.");
 };
 $("deep").onclick = () => core(4, 5, (v) => v.setUint8(4, layer === 2 ? 1 : 2));
 $("use").onclick = () => core(3, 4);
@@ -629,8 +629,7 @@ function meetCaptain(){
 }
 function interact(){
   if(!me||fight||panel)return;
-  // The dual-layer platform has its own interaction, even where the
-  // captain's proximity radius overlaps its western half.
+  // The separate water slip is the only shared land/skiff cell.
   if(mask(Math.floor(x/25),Math.floor(y/25))===3)$("boat").click();
   else if(atCaptain())meetCaptain();
   else if(atShop())showPanel("shop");
@@ -682,6 +681,7 @@ function motionAt(state,px,py,now,currentLayer,trail=null) {
     state.at=now;
   } else if(d>=100){state.distance=0;state.at=-Infinity;}
   state.x=px;state.y=py;state.moving=now-(state.at??-Infinity)<170;
+  state.mooring=mask(Math.floor(px/25),Math.floor(py/25))===3;
   return state;
 }
 function scene(now) {
@@ -757,8 +757,8 @@ function scene(now) {
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
   const island=islandIdentity(Math.floor(x/1250),Math.floor(y/1250)),light=art.lightState();
-  $("place").textContent=layer===2?lakeDepthName(x,y):cell===3?"Skiff boarding platform":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
-    layer?"Open water":(x%1250>=775&&x%1250<900&&y%1250>=600&&y%1250<625)?"Fishing pier":island.name;
+  $("place").textContent=layer===2?lakeDepthName(x,y):cell===3?"Skiff boarding slip":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+    layer?"Open water":(x%1250>=775&&x%1250<925&&y%1250>=600&&y%1250<625)?"Fishing pier":island.name;
   $("island-time").textContent=layer===2?"Underwater":(layer===0||cell===3?island.region+" · ":"")+light.period+" · "+light.time;
   $("boat").hidden=cell!==3;
   $("boat").textContent=layer===1?"Go ashore · B":"Board · B";

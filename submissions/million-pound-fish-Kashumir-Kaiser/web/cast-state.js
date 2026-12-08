@@ -4,7 +4,7 @@ export const CAST_REPLY_LIMIT=8000;
 export function castAvailability(x,y,layer,moving=false){
   if(!Number.isFinite(x)||!Number.isFinite(y))return 'location';
   const px=x%1250,py=y%1250;
-  if(layer!==1&&layer!==2&&!(layer===0&&px>=775&&px<900&&py>=600&&py<625))return 'location';
+  if(layer!==1&&layer!==2&&!(layer===0&&px>=775&&px<925&&py>=600&&py<625))return 'location';
   return moving?'moving':'ready';
 }
 export const castNotice={

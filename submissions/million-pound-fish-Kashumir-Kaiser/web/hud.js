@@ -2,7 +2,7 @@ import { mapProjection, mapMarker } from "./harbor-ui.js";
 const iconColors = { o:"#382e29", g:"#b67c4d", l:"#e1b576", b:"#537d85", w:"#f3ddaf" };
 const icons = {
   pack:["............","....oooo....","...og..go...","..oooooooo..","..ogllllgo..",".oggggggggo.",".ollllllllo.",".ogggwwgggo.",".ogggwwgggo.",".oggggggggo.","..oooooooo..","............"],
-  crew:["............","...ooo..oo..","..owwwoowwo.","..owwwoowwo.","...ooo..oo..","..obbbobbbo.",".obbbbbobbbo",".obbbbbobbbo",".ooooooooooo","............","............","............"]
+  crew:["............","............","..ooo..ooo..",".owwwoowwwo.",".owwwoowwwo.","..ooo..ooo..","..obboobbo..",".obbboobbbo.",".obbboobbbo.",".oooooooooo.","............","............"]
 };
 
 export function paintIcons(find){

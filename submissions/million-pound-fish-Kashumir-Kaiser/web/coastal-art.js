@@ -41,6 +41,33 @@ export function coastalLight(clock){
     period:f<.20||f>=.84?'Night':f<.30?'Dawn':f<.70?'Day':'Dusk',
     time:String(hour).padStart(2,'0')+':'+String(minute).padStart(2,'0')};
 }
+// Fixed world-space flight circuits, independent of chunks and cameras.
+export const GULL_COUNT=2;
+export function gullPose(now,ix,iy,bird=0){
+  const id=iy*8+ix,period=bird===0?32000:27000;
+  const phase=((now+id*1733+bird*11713)%period+period)%period/period;
+  const t=phase*Math.PI*2,sign=bird===0?1:-1,a=t*sign;
+  const rx=bird===0?222:166,ry=bird===0?178:210;
+  const wx=ix*1250+612.5+rx*Math.cos(a)+22*Math.cos(2*a+.4),
+    wy=iy*1250+612.5+ry*Math.sin(a)+18*Math.sin(2*a+.7);
+  const dx=sign*(-rx*Math.sin(a)-44*Math.sin(2*a+.4)),
+    dy=sign*(ry*Math.cos(a)+36*Math.cos(2*a+.7));
+  const flap=Math.floor((now+id*67+bird*140)/115)%8;
+  return {wx,wy,alt:21+4*Math.sin(a*2+bird),facing:dx<0?-1:1,heading:Math.atan2(dy,dx),frame:flap<0?flap+8:flap};
+}
+// Each crest travels along a fixed water-only track and fades before wrapping.
+export function waveMotion(now,seed,kind,nx=0,ny=0,span=6){
+  const period=kind===1?2300+(seed%5)*140:3100+seed%1300;
+  const t=((now+seed*137)%period+period)%period/period;
+  const opacity=Math.min(1,t*5,(1-t)*5);
+  if(kind===1){
+    // From offshore toward the shore, then dissipate. Existing foam poses
+    // supply the advancing crest and breakup, on top of this smooth motion.
+    const drift=-6+9*t,tangent=2*Math.sin(t*Math.PI);
+    return {dx:nx*drift-ny*tangent,dy:ny*drift+nx*tangent,frame:Math.min(5,Math.floor(t*6)),opacity};
+  }
+  return {dx:(seed&1?1-t:t)*span,dy:3*Math.sin(t*Math.PI)*(seed&2?-1:1),frame:Math.min(5,Math.floor(t*6)),opacity};
+}
 export function depthOrder(items){
   // Stable tie-break: scenery enqueued first; actors at the same baseline
   // stand in front. Only the rendered foot coordinate determines ordering.
@@ -127,24 +154,40 @@ export function createCoastalArt(){
       const u=x+3+i*2,v=y+5+i%2*2;r(g,u,v,1,6,'#4e7959');r(g,u-1,v,3,2,i%2?c:'#f1dfb3');r(g,u,v,1,1,'#e3b66f');
     }
   }
+  function gullShadow(g,x,y,pose,light){
+    if(light.night>.7)return;
+    alpha(g,.20*(1-light.night),()=>{r(g,x-4,y,8,2,'#254955');r(g,x-2,y+2,4,1,'#254955');});
+  }
+  function gull(g,x,y,pose,light){
+    if(light.night>.7)return;
+    const d=pose.facing,f=pose.frame,lift=[-5,-3,0,3,5,3,0,-3][f],tip=[-6,-5,-2,2,4,2,-2,-5][f];
+    const v=y-Math.round(pose.alt),u=x;
+    // Eight wing silhouettes: raised wings, power stroke, then recovery.
+    // Draw in world-space with the beak leading the horizontal tangent.
+    alpha(g,Math.min(1,(.7-light.night)*4),()=>{
+      r(g,u-3*d,v-1,3,2,'#b9c7bf');
+      r(g,u-2,v-1,5,3,'#f0e7cf');
+      r(g,u+d*2-1,v-2,3,3,'#f6edda');
+      r(g,u+d*4-(d<0?1:0),v-1,2,1,'#d8ac65');
+      r(g,u+d*2,v-2,1,1,'#415d60');
+      for(const side of [-1,1]){
+        const b=u+side*2;
+        r(g,b-(side<0?2:0),v+Math.round(lift*.35),3,2,'#e3e3d4');
+        r(g,u+side*5-(side<0?2:0),v+lift,3,2,'#d3dcd2');
+        r(g,u+side*7-(side<0?1:0),v+tip,2,1,'#536f72');
+        // Fill the diagonal between body and wing so it remains attached.
+        for(let i=1;i<5;i++)r(g,u+side*i,v+Math.round(lift*i/5),2,1,'#e0e3d7');
+      }
+    });
+  }
   function surface(g,anchor,bx,by,now,light,w,h){
     const x=bx+anchor.x,y=by+anchor.y,seed=anchor.seed;
-    if(x<-32||y<-32||x>w||y>h)return;
-    if(anchor.kind==='gull'){
-      if(light.night>.7)return;
-      const t=now/1000+seed%71,u=x+10+Math.round(Math.sin(t*.42)*9),v=y+9+Math.round(Math.cos(t*.31)*5);
-      const wing=Math.floor(now/160+seed%7)%4;
-      alpha(g,.26,()=>{r(g,u-3,v+9,7,1,'#254955');r(g,u-1,v+10,3,1,'#254955');});
-      const a=[-2,-1,0,1][wing],b=[0,1,1,0][wing];
-      r(g,u-1,v,3,2,'#f0e7cf');r(g,u-3,v+a,2,1,'#dedbc8');r(g,u+2,v+a,2,1,'#dedbc8');
-      r(g,u-5,v+a+b,2,1,'#63817d');r(g,u+4,v+a+b,2,1,'#63817d');r(g,u+2,v+1,1,1,'#c8a56d');
-    }else if(light.night>.25){
-      const f=Math.floor(now/300+seed%11),u=x+5+f%8,v=y+8+(seed%12),len=3+f%5;
-      alpha(g,light.night*.54,()=>{r(g,u,v,len,1,'#a3c2cf');r(g,u+3,v+4,len+2,1,'#82a8b6');});
-    }
+    if(x<-32||y<-32||x>w||y>h||light.night<=.25)return;
+    const f=Math.floor(now/300+seed%11),u=x+5+f%8,v=y+8+(seed%12),len=3+f%5;
+    alpha(g,light.night*.54,()=>{r(g,u,v,len,1,'#a3c2cf');r(g,u+3,v+4,len+2,1,'#82a8b6');});
   }
   function tint(g,w,h,light){
     if(light.alpha>.002)alpha(g,light.alpha,()=>r(g,0,0,w,h,light.color));
   }
-  return {home,lantern,lampLight,flowers,shadow,surface,tint};
+  return {home,lantern,lampLight,flowers,shadow,surface,gull,gullShadow,tint};
 }

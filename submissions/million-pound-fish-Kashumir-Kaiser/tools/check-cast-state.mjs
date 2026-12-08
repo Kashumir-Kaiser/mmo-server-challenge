@@ -3,8 +3,8 @@ import {castAvailability,createCastRequest,CAST_REPLY_LIMIT} from '../web/cast-s
 // Exact parity with server Place::dock's half-open rectangle on all islands.
 for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++){
   const x=ix*1250,y=iy*1250;
-  for(const [dx,dy] of [[775,600],[812.5,612.5],[899.9,624.9]])assert.equal(castAvailability(x+dx,y+dy,0),'ready');
-  for(const [dx,dy] of [[612.5,612.5],[774.9,612.5],[900,612.5],[800,599.9],[800,625],[812.5,587.5]])assert.equal(castAvailability(x+dx,y+dy,0),'location');
+  for(const [dx,dy] of [[775,600],[812.5,612.5],[899.9,624.9],[912.5,612.5],[924.9,624.9]])assert.equal(castAvailability(x+dx,y+dy,0),'ready');
+  for(const [dx,dy] of [[612.5,612.5],[774.9,612.5],[925,612.5],[912.5,637.5],[800,599.9],[800,625],[812.5,587.5]])assert.equal(castAvailability(x+dx,y+dy,0),'location');
 }
 assert.equal(castAvailability(812.5,612.5,0,true),'moving');
 assert.equal(castAvailability(5000,5000,1),'ready');

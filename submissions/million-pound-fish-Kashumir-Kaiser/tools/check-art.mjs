@@ -4,40 +4,87 @@ import {createWorldArt, CAST_MS} from '../web/art.js';
 import {fishFamily} from '../web/fish-visuals.js';
 import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
 import {landingDuration} from '../web/boss-art.js';
-import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt} from '../web/coastal-art.js';
+import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,GULL_COUNT,waveMotion} from '../web/coastal-art.js';
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
-import {villageFill,cottagePlots} from '../web/village-fill.js';
+import {villageFill,cottagePlots,extraLamps} from '../web/village-fill.js';
+import {paintIcons} from '../web/hud.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(480*480).fill(null);
-const atlasRects=[],boardBlits=[];let atlasOrigin=[0,0],boardSource=null;
+const atlasRects=[],boardBlits=[],gullPaints=[];let atlasOrigin=[0,0],boardSource=null;
 const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
-const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(480,y+h);v++)for(let u=Math.max(0,x);u<Math.min(480,x+w);u++)coastPixels[v*480+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===480)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
+const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(!isAtlas&&!isShore&&this.fillStyle==='#f6edda')gullPaints.push(a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(480,y+h);v++)for(let u=Math.max(0,x);u<Math.min(480,x+w);u++)coastPixels[v*480+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===480)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
 globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===480){shoreCanvases++;return fake(true);}return fake(false,c.width===512&&c.height===1152);}};return c}};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
 const fill=villageFill(village);
 assert.equal(fill.plots.size,cottagePlots.length);
+assert.equal(fill.lamps.size,extraLamps.length);
+const roadCells=new Set();
+for(const [x0,y0,x1,y1] of village.roads)for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++)roadCells.add(x+','+y);
+for(const [key,[u,v]] of fill.lamps){
+  assert(!roadCells.has(key)&&!fill.plots.has(key),"Lamp must not occupy road or house");
+  const [x,y]=key.split(',').map(Number);
+  assert([[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy])=>roadCells.has((x+dx)+','+(y+dy))),"Lamp site must be a roadside verge");
+  assert(u>=0&&u+8<=32&&v>=0&&v+16<=32,"Lamp footprint outside road");
+  for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++)assert.equal(mask(ix*50+24+x,iy*50+24+y),1);
+}
+const iconPixels={pack:[],crew:[]};
+paintIcons(id=>({querySelector:()=>({getContext:()=>({fillRect(x,y,w,h){iconPixels[id].push([x,y,w,h]);}})})}));
+const crew=iconPixels.crew;const xs=crew.map(v=>v[0]),ys=crew.map(v=>v[1]);
+assert.equal(Math.min(...xs)+Math.max(...xs),11);assert.equal(Math.min(...ys)+Math.max(...ys),11);
+assert(crew.every(([x,y,w,h])=>x>=0&&x<12&&y>=0&&y<12&&w===1&&h===1));
+console.log('Roadside lamp verges and centered party icon verified.');
 for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++)for(const [x,y] of cottagePlots)assert.equal(mask(ix*50+24+x,iy*50+24+y),1);
 const a=createWorldArt(fake(),mask,village);
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
 // Verify the actual atlas raster and actual terrain chunk blits, not just
-// the intended geometry. The whole walkable boarding tile must be wood.
+// the intended geometry. The solid pier cap must be wood, not the slip.
 boardSource=a.boardingSprite();
 assert.equal(boardSource.w,32);assert.equal(boardSource.h,32);
 assert(atlasRects.some(([ox,oy,x,y,w,h])=>ox===boardSource.x&&oy===boardSource.y&&x===0&&y===0&&w===32&&h===32),"Boarding tile fully covered by base");
 for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++){
   const cx=ix*50+36,cy=iy*50+24;
-  assert.equal(mask(cx,cy),3);
+  assert.equal(mask(cx,cy),1);
+  assert.equal(mask(cx,cy+1),3);
+  assert.equal(mask(cx,cy)&2,0);
   assert.equal(mask(cx-1,cy),1);
   assert.equal(mask(cx+1,cy)&1,0);
   const before=boardBlits.length;
   a.world(0,(cx+.5)*25,(cy+.5)*25,0);
-  assert(boardBlits.slice(before).some(([x,y,w,h])=>x===(cx%8)*32&&y===(cy%8)*32&&w===32&&h===32),"Full boarding tile blitted at "+ix+","+iy);
+  assert(boardBlits.slice(before).some(([x,y,w,h])=>x===(cx%8)*32&&y===(cy%8)*32&&w===32&&h===32),"Full solid pier cap blitted at "+ix+","+iy);
+  assert(!boardBlits.slice(before).some(([x,y,w,h])=>x===(cx%8)*32&&y===((cy+1)%8)*32&&w===32&&h===32),"Shared slip must not have solid deck");
 }
-console.log('Full-size wooden boarding platforms verified on all 64 islands.');
+console.log('Solid pier caps and separate water slips verified on all 64 islands.');
+for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++)for(let bird=0;bird<GULL_COUNT;bird++){
+  const period=bird===0?32000:27000,first=gullPose(0,ix,iy,bird),frames=new Set();
+  let previous=first,minX=first.wx,maxX=first.wx,minY=first.wy,maxY=first.wy;
+  for(let time=0;time<=period;time+=100){
+    const g=gullPose(time,ix,iy,bird);finite(g.wx,g.wy,g.alt,g.heading);
+    assert(Math.hypot(g.wx-previous.wx,g.wy-previous.wy)<10,"Gull route jumps");
+    assert(g.wx>=ix*1250&&g.wx<(ix+1)*1250&&g.wy>=iy*1250&&g.wy<(iy+1)*1250);
+    frames.add(g.frame);minX=Math.min(minX,g.wx);maxX=Math.max(maxX,g.wx);minY=Math.min(minY,g.wy);maxY=Math.max(maxY,g.wy);previous=g;
+  }
+  const loop=gullPose(period,ix,iy,bird);
+  assert(Math.hypot(loop.wx-first.wx,loop.wy-first.wy)<.000001);
+  assert(maxX-minX>280&&maxY-minY>280&&frames.size===8,"Full flight circuit and wing cycle");
+}
+const g0=gullPose(1000,0,0,0);gullPaints.length=0;
+a.world(1000,g0.wx,g0.wy,0,false,DAY_MS*.5);assert(gullPaints.length>0,"Flying gull rendered");
+const gdraw=gullPaints[0].slice();gullPaints.length=0;
+a.world(2000,g0.wx,g0.wy,0,false,DAY_MS*.5);assert(gullPaints.length>0);assert(Math.hypot(gullPaints[0][0]-gdraw[0],gullPaints[0][1]-gdraw[1])>5,"Gull actually moves on screen");
+gullPaints.length=0;a.world(2000,g0.wx,g0.wy,0,false,0);assert.equal(gullPaints.length,0);
+for(const kind of [0,1])for(const seed of [0,1,5,17]){
+  const period=kind===1?2300+(seed%5)*140:3100+seed%1300,start=-seed*137;
+  const first=waveMotion(start,seed,kind,1,0,38),last=waveMotion(start+period,seed,kind,1,0,38);
+  assert.equal(first.opacity,0);assert.equal(last.opacity,0);
+  const frames=new Set();let min=Infinity,max=-Infinity;
+  for(let t=0;t<period;t+=35){const m=waveMotion(start+t,seed,kind,1,0,38);finite(m.dx,m.dy,m.opacity);assert(m.opacity>=0&&m.opacity<=1);frames.add(m.frame);min=Math.min(min,m.dx);max=Math.max(max,m.dx);}
+  assert.equal(frames.size,6);assert(max-min>(kind===1?8:35),"Wave must travel, not only cycle sprite");
+}
+console.log('128 gull circuits, eight wing silhouettes and moving wave routes verified.');
 // Pixel-level classification checks the actual raster, including decals.
 const dry=new Set(['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#d9c58d','#b9b77a','#a4ad70','#fff0c4','#bba77f','#e9d7a6','#b69d7e']);
 const wet=new Set(['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a','#a4cbb2','#6ba89b']);

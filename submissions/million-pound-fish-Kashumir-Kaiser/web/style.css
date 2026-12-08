@@ -269,3 +269,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #quest-action::before{content:"› "}
 #quest-feedback{color:#cbe0af;min-height:1.2em;font-size:.8rem}
 #head-choices button{touch-action:manipulation}
+
+#tools button{justify-content:center}#tools canvas{display:block;flex:0 0 23px}#crew kbd{line-height:1}

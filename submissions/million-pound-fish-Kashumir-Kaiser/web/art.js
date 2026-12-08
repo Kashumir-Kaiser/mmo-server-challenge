@@ -3,7 +3,7 @@
 import { fishFamily } from './fish-visuals.js';
 import { createDeepArt } from './deep-art.js';
 import { createBossArt, bossPose, landingDuration } from './boss-art.js';
-import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder } from './coastal-art.js';
+import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { villageFill, createVillageFillArt } from './village-fill.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
@@ -181,8 +181,7 @@ export function createWorldArt(ctx, mask, village) {
     r(0,26,32,2,'#8b6348');r(0,28,32,1,'#d4a97a');
     for(const y of [0,24]){r(1,y,4,6,'#4e4537');r(1,y,3,2,'#e1c18d');r(2,y+3,2,1,'#c99d6a');}
   }));
-  // The last mask=3 cell is walkable on foot AND navigable by skiff.
-  // Draw its entire 32x32 footprint, including a distinctive boarding edge.
+  // The pier cap is solid layer-zero decking; the water slip is alongside.
   const boarding=sprite(32,32,r=>{
     r(0,0,32,32,'#73513b');r(0,0,32,1,'#d0a97a');r(0,31,32,1,'#c99f72');
     for(let i=0;i<8;i++){
@@ -195,8 +194,8 @@ export function createWorldArt(ctx, mask, village) {
     for(const x of [2,25])for(const y of [1,24]){
       r(x,y,4,7,'#534537');r(x,y,4,2,'#e2c18d');r(x+1,y+3,2,1,'#c99d6a');
     }
-    // A small, painted boarding chevron and rope cleat.
-    r(15,12,2,8,'#f3d395');r(17,14,3,2,'#f3d395');r(20,16,3,2,'#f3d395');r(17,18,3,2,'#f3d395');
+    // Chevron points south toward the separate boarding slip.
+    r(15,10,2,9,'#f3d395');r(11,16,3,2,'#f3d395');r(14,19,4,2,'#f3d395');r(18,16,3,2,'#f3d395');
     r(4,14,6,2,'#5c5b4f');r(6,13,2,4,'#b2aa90');
   });
   const ferry=sprite(96,32,(r,p)=>{
@@ -549,7 +548,7 @@ export function createWorldArt(ctx, mask, village) {
     blit(g,s,x,y,scale);g.fillStyle=hatStyles[visualIndex(style,4)].color;g.fillRect(x+7*scale,y+2*scale,3*scale,scale);
   }
   const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt();
-  let light=coastalLight(0),visibleLamps=[],lightNow=0;
+  let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0;
   function fishPortrait(target,weight){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
     if(weight===1000000){bossArt.portrait(g,target.width,target.height);return;}
@@ -567,7 +566,13 @@ export function createWorldArt(ctx, mask, village) {
     if(submerged&&m===6){if(h%4===0)c.waves.push([sx+h%22,sy+4+((h>>>8)%22),2,0,h>>>12]);return;}
     if(tile?.waves.length&&!tile.land&&!(m&1)){
       for(const [wx,wy,dir,phase] of tile.waves)c.waves.push([sx+wx,sy+wy,1,dir,(phase+(hash(Math.floor(x/50),Math.floor(y/50))%6))%6]);
-    }else if((m&2)&&!tile?.band&&h%3===0)c.waves.push([sx+h%11,sy+4+((h>>>8)%20),0,0,h>>>12]);
+    }else if((m&2)&&!tile?.band&&h%3===0){
+      // Long travel lanes are baked only where the adjacent cell is also
+      // open water and within this chunk. Keep the entire crest off land.
+      const next=sx<=(CHUNK-2)*TILE?tileMask(x+1,y):0;
+      const span=(next===2||next===6)&&!coastTile(x+1,y)?.band?38:6;
+      c.waves.push([sx+h%4,sy+5+((h>>>8)%15),0,0,h>>>12,span]);
+    }
   }
   // Main's shared village coordinates are authoritative for scenery and NPC
   // routes. Region colors and ornamentation never alter those coordinates.
@@ -617,12 +622,11 @@ export function createWorldArt(ctx, mask, village) {
       if(seed%3!==0)decor('fence',4,0);
     }
     const lamp=fill.lamps.get(cell);
-    if(lamp&&!boards.has(cell))decor('lamp',...lamp);
+    if(lamp&&!roads.has(cell)&&!boards.has(cell))decor('lamp',...lamp);
     if(beds.has(cell))decor('fence',4,10);
     if(boards.has(cell))decor('sign',1,1);
     if(x===4&&y===1)decor('prop',1,3,{variant:0});
-    // Lamps flank the green, crossroads and cottage lane, off the road.
-    if((x===-3&&y===0)||(x===3&&y===-2)||(x===2&&y===3))decor('lamp',23,12);
+    // All lamps use the validated off-road verge layout above.
   }
   function drawVillageFixture(kind,x,y,now){
     const r=(u,v,w,h,c)=>{ctx.fillStyle=c;ctx.fillRect(x+u,y+v,w,h);};
@@ -662,10 +666,10 @@ export function createWorldArt(ctx, mask, village) {
           // Split into the existing three cells so chunk seams do not hide the ferry.
           decor('ferry',0,0,{part:dx-9});
         }
-      }else if(dy===0 && dx>=7 && dx<=11){
-        blit(g,dock[h%3],sx,sy);
+      }else if(dy===0 && dx>=7 && dx<=12 && m===1){
+        blit(g,dx===12?boarding:dock[h%3],sx,sy);
         if(dx===7)decor('sign',9,0);
-        if(dx===10)decor('lamp',3,1);
+        if(dx===10)decor('lamp',3,-14);
       }else if(m===1||m===0){
         const tile=coastTile(x,y);
         blit(g,land[h%3],sx,sy);
@@ -680,24 +684,25 @@ export function createWorldArt(ctx, mask, village) {
         }
         paintVillage(g,dx,dy,sx,sy,h,theme,decor);
       } else if(m===3){
-        blit(g,boarding,sx,sy);
+        blit(g,water[0][h%4],sx,sy);
+        g.fillStyle='#a2c7b4';
+        for(const u of [2,10,18,26]){g.fillRect(sx+u,sy+2,4,1);g.fillRect(sx+u,sy+29,4,1);}
+        for(const v of [6,14,22]){g.fillRect(sx+2,sy+v,1,4);g.fillRect(sx+29,sy+v,1,4);}
+        for(const u of [3,25]){g.fillStyle='#415e60';g.fillRect(sx+u,sy+24,4,4);g.fillStyle='#e6c68d';g.fillRect(sx+u+1,sy+24,2,2);}
       }
       else {
         blit(g,water[m===6?1:0][h%4],sx,sy);
         const tile=coastTile(x,y);
         paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
-        if(!submerged&&(m===2||m===6)){
-          if(tile?.band&&h%11===0)c.ambient.push({kind:'gull',x:sx,y:sy,seed:h});
-          else if(!tile?.band&&h%5===0)c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
-        }
+        if(!submerged&&(m===2||m===6)&&!tile?.band&&h%5===0)c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
       }
     }
     chunks.set(key,c);return c;
   }
   function world(now,x,y,layer,defer=false,clock=now){
     W=ctx.canvas?.width||384; H=ctx.canvas?.height||256;
-    light=coastalLight(clock);lightNow=now;visibleLamps.length=0;
+    light=coastalLight(clock);lightNow=now;visibleLamps.length=0;visibleGulls.length=0;
     const sceneItems=[];
     const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
@@ -706,7 +711,19 @@ export function createWorldArt(ctx, mask, village) {
     const x0=Math.max(0,Math.floor(-ox/size)),x1=Math.min(49,Math.floor((W-1-ox)/size));
     const y0=Math.max(0,Math.floor(-oy/size)),y1=Math.min(49,Math.floor((H-1-oy)/size));
     for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)ctx.drawImage(chunk(cx,cy),cx*size+ox,cy*size+oy);
-    const coastPhase=Math.floor(now/155),seaPhase=Math.floor(now/220);
+    const seaPhase=Math.floor(now/220);
+    // Gulls are tied to island circuits, not the current chunk. Check only
+    // sectors whose flight envelopes can intersect the viewport.
+    if(!deep&&light.night<=.7){
+      const rx=W/(2*SCALE)+270,ry=H/(2*SCALE)+270;
+      const ix0=Math.max(0,Math.floor((x-rx)/1250)),ix1=Math.min(7,Math.floor((x+rx)/1250));
+      const iy0=Math.max(0,Math.floor((y-ry)/1250)),iy1=Math.min(7,Math.floor((y+ry)/1250));
+      for(let iy=iy0;iy<=iy1;iy++)for(let ix=ix0;ix<=ix1;ix++)for(let bird=0;bird<GULL_COUNT;bird++){
+        const pose=gullPose(now,ix,iy,bird),px=ox+pose.wx*SCALE,py=oy+pose.wy*SCALE;
+        if(px<-20||px>W+20||py<-20||py>H+40)continue;
+        visibleGulls.push({px,py,pose});coastArt.gullShadow(ctx,px,py,pose,light);
+      }
+    }
     // No tile mask calls or terrain generation during the animated overlay pass.
     // Only cached candidates from visible chunks, with screen culling.
     for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++){
@@ -733,14 +750,18 @@ export function createWorldArt(ctx, mask, village) {
           }});
         }
       }
-      for(const [wx,wy,kind,dir,seed] of c.waves){
+      for(const [wx,wy,kind,dir,seed,span] of c.waves){
         const px=bx+wx,py=by+wy;
-        if(px<-22||py<-22||px>W||py>H)continue;
-        if(kind===1)blit(ctx,foam[dir][(coastPhase+seed)%6],px,py);
-        else if(kind===2){
+        if(px<-64||py<-32||px>W+12||py>H+12)continue;
+        if(kind===2){
           const f=(seaPhase+seed)%6;
           ctx.fillStyle='#69a69f';ctx.fillRect(px,py-f,1,1);ctx.fillRect(px+4,py-3-f,1,1);
-        }else blit(ctx,ripple[(seaPhase+seed)%6],px,py);
+        }else {
+          const motion=waveMotion(now,seed,kind,nearX[dir],nearY[dir],span);
+          const before=ctx.globalAlpha??1;ctx.globalAlpha=before*motion.opacity;
+          blit(ctx,kind===1?foam[dir][motion.frame]:ripple[motion.frame],px+motion.dx,py+motion.dy);
+          ctx.globalAlpha=before;
+        }
       }
     }
     if(!defer){drawDepth(sceneItems);finishWorld();}
@@ -749,6 +770,7 @@ export function createWorldArt(ctx, mask, village) {
   function drawDepth(items){for(const item of depthOrder(items))item.draw();}
   function finishWorld(){
     if(submerged)return;
+    for(const g of visibleGulls)coastArt.gull(ctx,g.px,g.py,g.pose,light);
     coastArt.tint(ctx,W,H,light);
     for(const lamp of visibleLamps)coastArt.lampLight(ctx,lamp.x,lamp.y,light,lightNow,lamp.seed);
   }
@@ -921,6 +943,14 @@ export function createWorldArt(ctx, mask, village) {
     const transition=!fishing?transitionPose(motion?.transition,now):null;
     const style=self?visualIndex(appearance?.hat,4):0,look=self?equipmentLook(appearance?.blank,appearance?.line):equipmentLook();
     let customHat=null;
+    if(motion?.mooring&&layer===0&&!transition){
+      // The on-foot layer in the shared water slip is a boarding float.
+      ctx.fillStyle='#37656c';ctx.fillRect(px-8,py-3,17,8);
+      ctx.fillStyle='#73513b';ctx.fillRect(px-8,py-4,16,6);
+      ctx.fillStyle='#c6a276';ctx.fillRect(px-7,py-3,14,4);
+      ctx.fillStyle='#e3c59a';ctx.fillRect(px-7,py-3,14,1);
+      ctx.fillStyle='#85664b';for(let u=-4;u<7;u+=4)ctx.fillRect(px+u,py-2,1,3);
+    }
     if(transition){
       const t=transition,boatDir=dir,before=ctx.globalAlpha??1;
       // The actual movement layer is already confirmed. A short visual blend

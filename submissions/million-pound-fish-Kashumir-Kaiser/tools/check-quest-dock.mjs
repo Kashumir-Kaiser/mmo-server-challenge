@@ -10,11 +10,26 @@ for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++){
   assert(!atVillageHead(x+581.6,y+687.5,0));
   assert(!atVillageHead(x+537.5,y+687.5,1));
   const cx=ix*50+36,cy=iy*50+24;
-  assert.equal(terrain[cy][cx],'3');assert.equal(terrain[cy][cx-1],'1');
-  assert.equal(castAvailability(x+899.9,y+612.5,0),'ready');
-  assert.equal(castAvailability(x+900,y+612.5,0),'location');
-  assert.equal(castAvailability(x+912.5,y+612.5,1),'ready');
+  assert.equal(terrain[cy][cx],'1');assert.equal(terrain[cy][cx-1],'1');assert.equal(terrain[cy+1][cx],'3');
+  assert.equal(castAvailability(x+912.5,y+612.5,0),'ready');
+  assert.equal(castAvailability(x+925,y+612.5,0),'location');
+  assert.equal(castAvailability(x+912.5,y+637.5,0),'location');
+  assert.equal(castAvailability(x+912.5,y+637.5,1),'ready');
 }
+// All allowed terrain/layer pairs and free layers remain connected.
+function checkConnectivity(layers){
+  const seen=new Uint8Array(400*400*layers),queue=[24*400+24];seen[queue[0]]=1;
+  for(let i=0;i<queue.length;i++){
+    const z=queue[i],layer=Math.floor(z/160000),cell=z%160000,x=cell%400,y=Math.floor(cell/400);
+    const visit=(c,l)=>{const k=l*160000+c;if(!seen[k]&&(parseInt(terrain[Math.floor(c/400)][c%400],16)&(1<<l))){seen[k]=1;queue.push(k);}};
+    for(let l=0;l<layers;l++)visit(cell,l);
+    if(x>0)visit(cell-1,layer);if(x<399)visit(cell+1,layer);if(y>0)visit(cell-400,layer);if(y<399)visit(cell+400,layer);
+  }
+  let allowed=0;for(const row of terrain)for(const c of row)for(let l=0;l<layers;l++)if(parseInt(c,16)&(1<<l))allowed++;
+  assert.equal(queue.length,allowed,"All allowed cell/layer pairs reachable");
+  return allowed;
+}
+console.log('Connected free layers: '+checkConnectivity(2)+'; all layers: '+checkConnectivity(3));
 const els=new Map();
 const fake=()=>({dataset:{},children:[],textContent:'',disabled:false});
 const find=id=>{if(!els.has(id))els.set(id,fake());return els.get(id);};

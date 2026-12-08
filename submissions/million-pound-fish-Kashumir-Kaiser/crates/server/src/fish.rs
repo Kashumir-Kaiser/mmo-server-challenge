@@ -28,7 +28,7 @@ impl Place {
         self.layer == 0 && ((self.x % 1250.) - 887.5).hypot((self.y % 1250.) - 612.5) <= 26.
     }
     fn dock(self) -> bool {
-        (775.0..900.0).contains(&(self.x % 1250.)) && (600.0..625.0).contains(&(self.y % 1250.))
+        (775.0..925.0).contains(&(self.x % 1250.)) && (600.0..625.0).contains(&(self.y % 1250.))
     }
 }
 
@@ -731,6 +731,22 @@ mod tests {
             layer: 0,
             still: true,
         }
+    }
+    #[test]
+    fn extended_pier_is_fishable_but_boarding_slip_is_not() {
+        for iy in 0..8 {
+            for ix in 0..8 {
+                let x = ix as f32 * 1250.;
+                let y = iy as f32 * 1250.;
+                for (dx, dy, valid) in [(775.,600.,true),(912.5,612.5,true),(924.9,624.9,true),(925.,612.5,false),(912.5,637.5,false),(774.9,612.5,false)] {
+                    assert_eq!(Place { x: x + dx, y: y + dy, ..dock() }.dock(), valid);
+                }
+            }
+        }
+        let mut g = Fishery::default();
+        let mut rng = SplitMix64(42);
+        g.act(1, Place { x: 912.5, ..dock() }, None, Action::Cast, 0, false, &mut rng);
+        assert!(g.fights.contains_key(&1));
     }
     #[test]
     fn reserved_party_and_departures() {

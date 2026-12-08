@@ -1,13 +1,14 @@
 import {coastalThemes,coastalMix} from './coastal-art.js';
 // Explicit cosmetic plots, away from shared roads, NPC routes and shore.
 export const cottagePlots=[[-2,-4],[0,-4],[2,-4],[-2,-2],[1,-2],[2,1],[0,2],[4,4]];
-export const extraLamps=[[-3,-3,2,0],[0,-3,23,0],[4,-2,23,8],[-4,1,1,8],[0,0,23,0],[3,1,23,8],[-3,3,2,0],[4,3,23,0],[-2,5,23,0],[6,0,2,0]];
+// Roadside verges, never the road or patrol cells.
+export const extraLamps=[[-1,-4,12,8],[1,-4,12,8],[5,-3,12,8],[-5,-2,12,8],[-3,-2,12,8],[3,-2,12,8],[-5,0,12,8],[-3,1,12,8],[-1,1,12,8],[5,1,12,8],[-5,3,12,8],[0,4,12,8],[3,4,12,8],[-5,5,12,8]];
 export function villageFill(village){
   const key=(x,y)=>x+','+y,blocked=new Set([...village.homes,...village.trees,...village.beds,...village.signs,[-2,1],[-1,2],[4,1]].map(([x,y])=>key(x,y)));
   for(const [x,y,X,Y] of village.roads)for(let i=x;i<=X;i++)for(let j=y;j<=Y;j++)blocked.add(key(i,j));
   for(const [x,y,length] of village.people)for(let i=Math.floor((x+12.5)/25);i<=Math.floor((x+length+12.5)/25);i++)blocked.add(key(i,Math.floor((y+12.5)/25)));
   const plots=new Map(cottagePlots.filter(([x,y])=>!blocked.has(key(x,y))).map(([x,y],i)=>[key(x,y),i]));
-  const lamps=new Map(extraLamps.map(([x,y,u,v])=>[key(x,y),[u,v]]));
+  const lamps=new Map(extraLamps.filter(([x,y])=>!blocked.has(key(x,y))&&!plots.has(key(x,y))).map(([x,y,u,v])=>[key(x,y),[u,v]]));
   return {plots,lamps};
 }
 export function createVillageFillArt(sprite,blit){
