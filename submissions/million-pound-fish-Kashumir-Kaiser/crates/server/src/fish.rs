@@ -50,6 +50,7 @@ pub enum Action {
     Travel { destination: u8 },
     FirstFish { turn_in: bool },
     MasterQuest { quest:u8, cycle:u32, turn_in:bool },
+    BuySupplies { order:u32 },
     Bag { page: usize },
     Sell,
     Harvest,
@@ -96,6 +97,7 @@ struct Gear {
     fittings:crate::equipment::Loadout,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
+    supply_orders:u32,
     landed: bool,
     first_fish: FirstFish,
     master_quests: crate::quest::Book,
@@ -172,7 +174,7 @@ fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 4] {
 }
 impl Gear {
     fn quest_gear(&self)->crate::quest::GearView{
-        crate::quest::GearView{license:self.first_fish==FirstFish::Complete,blank:self.blank,line:self.line,species_seen:self.species_seen,fittings:self.fittings.owned()}
+        crate::quest::GearView{license:self.first_fish==FirstFish::Complete,blank:self.blank,line:self.line,species_seen:self.species_seen,fittings:self.fittings.owned(),boss_cleared:self.bosses.cleared()}
     }
     fn next_check(&mut self, rng: &mut SplitMix64) -> u8 {
         if self.check_cursor == 0 {
@@ -325,7 +327,7 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn skill_snapshot(round:u64,m:&Member)->Value{
         json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"damage":m.breaks,"misses":m.misses})
@@ -419,7 +421,7 @@ impl Fishery {
                 let Some(q)=crate::quest::quest(quest) else {
                     return self.notice(id,"School training: Unknown quest.");
                 };
-                let m=crate::quest::definition(q.master).expect("quest master");
+                let m=crate::quest::giver(q);
                 if !place.still||self.roles.contains_key(&id)||!crate::quest::near(m,place.x,place.y,place.layer) {
                     return self.notice(id,"School training: Stand beside the master on foot.");
                 }
@@ -442,6 +444,21 @@ impl Fishery {
                     }
                 }
                 self.inventory(id);
+            }
+            Action::BuySupplies { order } => {
+                let merchant=crate::quest::definition(crate::quest::SUPPLY_MERCHANT).unwrap();
+                if !place.still||self.roles.contains_key(&id)||!crate::quest::near(merchant,place.x,place.y,place.layer){
+                    return self.notice(id,"Tackle merchant: Stand beside the merchant on foot.");
+                }
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                if !g.master_quests.completed(crate::quest::SUPPLY_QUEST){return self.notice(id,"Tackle merchant: Complete Mountain Road Trial first.");}
+                if order!=g.supply_orders{return self.notice(id,"Tackle merchant: Stock order changed. Reopen the shop.");}
+                let Some(next)=g.supply_orders.checked_add(1)else{return self.notice(id,"Tackle merchant: Order limit reached.");};
+                let Some(material)=g.material.checked_add(crate::quest::SUPPLY_MATERIALS)else{return self.notice(id,"Tackle merchant: Materials full.");};
+                let Some(parts)=g.regional_parts[0].checked_add(crate::quest::SUPPLY_PARTS)else{return self.notice(id,"Tackle merchant: Regional parts full.");};
+                if g.cash<crate::quest::SUPPLY_COST{return self.notice(id,"Tackle merchant: Not enough coins.");}
+                g.cash-=crate::quest::SUPPLY_COST;g.material=material;g.regional_parts[0]=parts;g.supply_orders=next;
+                self.inventory(id);self.notice(id,"Tackle merchant: Supply pack purchased.");
             }
             Action::Bag { page } => {
                 let bag = &self.accounts[&self.tokens[&id]].bag;
@@ -835,6 +852,7 @@ impl Fishery {
                             cash=cash.saturating_add(b.first_coins);
                             let slot=(b.id-1) as usize;
                             g.regional_parts[slot]=g.regional_parts[slot].saturating_add(b.first_parts);
+                            let gear=g.quest_gear();g.master_quests.credit(crate::quest::Event::Equipment(gear));
                         }
                     }
                 }
@@ -1368,6 +1386,33 @@ mod tests {
         }
         game.resolve(1,20,&mut rng);assert!(!game.fights.contains_key(&1));
         for id in 1..=2{let g=&game.accounts[&game.tokens[&id]];assert_eq!(g.bosses.cleared(),0);assert!(g.bag.is_empty());assert_eq!(game.role(id),0);}
+    }
+    #[test]
+    fn guest_quest_and_merchant_are_location_and_replay_gated(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(99);
+        let m=crate::quest::definition(5).unwrap();let(x,y)=crate::quest::position(m);
+        let at=Place{x,y,layer:3,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&token).unwrap();g.first_fish=FirstFish::Complete;g.cash=200;g.master_quests.test_complete(5);}
+        game.act(1,at,None,Action::BuySupplies{order:0},1,false,&mut rng);
+        assert_eq!(game.accounts[&token].cash,200);
+        let(x,y)=crate::quest::position(crate::quest::definition(1).unwrap());
+        let wrong=Place{x,y,..at};
+        game.act(1,wrong,None,Action::MasterQuest{quest:37,cycle:0,turn_in:false},2,false,&mut rng);
+        assert_eq!(game.accounts[&token].master_quests.snapshot(game.accounts[&token].quest_gear())[36][0],1);
+        game.act(1,at,None,Action::MasterQuest{quest:37,cycle:0,turn_in:false},3,false,&mut rng);
+        let c=crate::quest::CatchEvent{won:true,owner_won:true,weight:700,species:6,breaks:0,role:1,score:150,total:150};
+        for _ in 0..2{game.accounts.get_mut(&token).unwrap().master_quests.credit(crate::quest::Event::Catch{island:1,catch:c});}
+        game.act(1,at,None,Action::MasterQuest{quest:37,cycle:0,turn_in:true},4,false,&mut rng);
+        let cash=game.accounts[&token].cash;
+        game.act(1,wrong,None,Action::BuySupplies{order:0},5,false,&mut rng);assert_eq!(game.accounts[&token].cash,cash);
+        game.act(1,at,None,Action::BuySupplies{order:0},6,false,&mut rng);
+        game.act(1,at,None,Action::BuySupplies{order:0},7,false,&mut rng);
+        let g=&game.accounts[&token];assert_eq!(g.cash,cash-85);assert_eq!(g.supply_orders,1);assert_eq!(g.regional_parts[0],4);assert_eq!(g.material,5);
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(token.clone())},8,false,&mut rng);
+        game.act(2,at,None,Action::BuySupplies{order:0},9,false,&mut rng);
+        assert_eq!(game.accounts[&token].supply_orders,1);
     }
     #[test]
     fn retired_trace_never_scores() {

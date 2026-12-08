@@ -4,10 +4,15 @@
 use serde::Deserialize;
 use std::sync::OnceLock;
 
-pub const COUNT:usize=36;
+pub const COUNT:usize=44;
+pub const SUPPLY_QUEST:u8=37;
+pub const SUPPLY_MERCHANT:u8=5;
+pub const SUPPLY_COST:u64=85;
+pub const SUPPLY_MATERIALS:u32=2;
+pub const SUPPLY_PARTS:u32=2;
 #[derive(Clone,Copy,Debug,Deserialize)]
 #[serde(rename_all="snake_case")]
-enum Kind { Catch, CrewOrSolo, Equipment, Harvest, Technique, Discovery, Fitting }
+enum Kind { Catch, CrewOrSolo, Equipment, Harvest, Technique, Discovery, Fitting, BossClear }
 
 #[derive(Debug,Deserialize)]
 struct Objective{
@@ -27,6 +32,7 @@ struct Objective{
 pub struct Quest{
     pub id:u8,
     pub master:u8,
+    #[serde(default)] giver:Option<u8>,
     prerequisites:Vec<u8>,
     objectives:Vec<Objective>,
     #[serde(default)] min_blank:u8,
@@ -46,10 +52,10 @@ pub struct Master{
     stand:[i32;2],
 }
 
-fn masters()->&'static [Master;4]{
-    static MASTERS:OnceLock<[Master;4]>=OnceLock::new();
+fn masters()->&'static [Master;8]{
+    static MASTERS:OnceLock<[Master;8]>=OnceLock::new();
     MASTERS.get_or_init(||{
-        let defs:[Master;4]=serde_json::from_str(include_str!("../../../web/masters.json")).expect("master definitions");
+        let defs:[Master;8]=serde_json::from_str(include_str!("../../../web/masters.json")).expect("master definitions");
         for (i,m) in defs.iter().enumerate(){
             assert_eq!(m.id as usize,i+1);
             assert!(crate::harbor::islands().iter().any(|island|island.id==m.island));
@@ -69,7 +75,9 @@ fn catalog()->&'static [Quest]{
         let mut permits=0u8;
         for (i,q) in defs.iter().enumerate(){
             assert_eq!(q.id as usize,i+1);
-            assert!(definition(q.master).is_some());
+            assert!((1..=4).contains(&q.master));
+            let giver=definition(q.giver.unwrap_or(q.master)).expect("quest giver");
+            assert_eq!(giver.island,definition(q.master).unwrap().island);
             assert!((1..=2).contains(&q.objectives.len()));
             assert!(q.objectives.iter().all(|o|o.goal>0&&o.min_blank<=4&&o.min_line<=4&&o.species.map_or(true,|id|crate::species::definition(id).is_some())));
             for o in &q.objectives{
@@ -77,6 +85,7 @@ fn catalog()->&'static [Quest]{
                     Kind::Technique=>assert!(o.skill.and_then(crate::skills::definition).is_some()),
                     Kind::Discovery=>assert!(o.species.and_then(crate::species::definition).is_some()&&o.goal==1),
                     Kind::Fitting=>assert!(o.fitting.and_then(crate::equipment::definition).is_some()&&o.goal==1),
+                    Kind::BossClear=>assert!(o.goal<=4),
                     _=>{}
                 }
             }
@@ -99,6 +108,7 @@ fn catalog()->&'static [Quest]{
 pub fn quest(id:u8)->Option<&'static Quest>{
     id.checked_sub(1).and_then(|i|catalog().get(i as usize))
 }
+pub fn giver(q:&Quest)->&'static Master{definition(q.giver.unwrap_or(q.master)).expect("quest giver")}
 pub fn position(m:&Master)->(f32,f32){
     let i=crate::harbor::islands().iter().find(|i|i.id==m.island).expect("master island");
     (((i.cx+m.stand[0]) as f32+0.5)*25.,((i.cy+m.stand[1]) as f32+0.5)*25.)
@@ -129,7 +139,7 @@ enum State{#[default] Unstarted,Active,Ready,Complete}
 struct Progress{state:State,counts:[u8;2],cycle:u32,available_at:u32}
 
 #[derive(Clone,Copy,Debug)]
-pub struct GearView{pub license:bool,pub blank:u8,pub line:u8,pub species_seen:u32,pub fittings:u8}
+pub struct GearView{pub license:bool,pub blank:u8,pub line:u8,pub species_seen:u32,pub fittings:u8,pub boss_cleared:u8}
 
 pub struct Book{
     progress:[Progress;COUNT],
@@ -181,6 +191,9 @@ impl Book{
     }
     pub fn unlocks(&self)->u16{self.unlocks}
     pub fn permits(&self)->u8{self.permits}
+    pub fn completed(&self,id:u8)->bool{id.checked_sub(1).and_then(|i|self.progress.get(i as usize)).is_some_and(|p|p.state==State::Complete)}
+    #[cfg(test)]
+    pub(crate) fn test_complete(&mut self,id:u8){self.progress[(id-1) as usize].state=State::Complete;}
     #[cfg(test)]
     pub(crate) fn test_grant_permit(&mut self,id:u8){assert!((1..=4).contains(&id));self.permits|=1u8<<(id-1);}
     // Only the original twelve technique-granting quests participate.
@@ -242,6 +255,7 @@ impl Book{
                     (Kind::Technique,Event::Technique{island:here,skills}) if here==island&&o.skill.map_or(false,|id|skills&(1u16<<(id-1))!=0)=>1,
                     (Kind::Discovery,Event::Equipment(g)) if o.species.map_or(false,|id|g.species_seen&(1u32<<(id-1))!=0)=>o.goal,
                     (Kind::Fitting,Event::Equipment(g)) if o.fitting.map_or(false,|id|g.fittings&(1u8<<(id-1))!=0)=>o.goal,
+                    (Kind::BossClear,Event::Equipment(g))=>((g.boss_cleared&15).count_ones().min(o.goal as u32) as u8).saturating_sub(p.counts[slot]),
                     _=>0,
                 };
                 p.counts[slot]=p.counts[slot].saturating_add(amount).min(o.goal);
@@ -256,7 +270,7 @@ impl Book{
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn gear()->GearView{GearView{license:true,blank:1,line:1,species_seen:0,fittings:0}}
+    fn gear()->GearView{GearView{license:true,blank:1,line:1,species_seen:0,fittings:0,boss_cleared:0}}
     fn caught()->CatchEvent{CatchEvent{won:true,owner_won:true,weight:400,species:6,breaks:0,role:1,score:150,total:150}}
     fn catch(b:&mut Book,island:u8,c:CatchEvent){b.credit(Event::Catch{island,catch:c});}
     fn accept(b:&mut Book,id:u8,cycle:u32,tick:u32,g:GearView){assert_eq!(b.interact(quest(id).unwrap(),cycle,false,tick,g),Ok(None));}
@@ -271,7 +285,7 @@ mod tests{
             assert!(near(m,x+44.,y,3));assert!(!near(m,x+44.1,y,3));assert!(!near(m,x,y,1));
             let (px,py,l)=crate::harbor::arrival(m.island).unwrap();assert_eq!(region(px,py,l),Some(m.island));
         }
-        assert!(quest(0).is_none());assert!(quest(37).is_none());
+        assert!(quest(0).is_none());assert!(quest(45).is_none());
         assert_eq!(region(1050.,1050.,2),None);assert_eq!(region(9712.5,7637.5,0),None);
         for (i,a) in crate::harbor::islands().iter().enumerate(){
             for b in &crate::harbor::islands()[i+1..]{
@@ -349,6 +363,20 @@ mod tests{
         b.credit(Event::Equipment(GearView{fittings:8,..forged}));
         assert_eq!(b.snapshot(forged)[35][0],3);
         assert_eq!(b.completed_mask(),(1<<0)|(1<<4)|(1<<8)|(1<<11));
+    }
+    #[test]
+    fn guest_quest_givers_and_secret_completion(){
+        let mut b=Book::default();let g=gear();
+        for q in &catalog()[36..]{assert_eq!(giver(q).id,q.master+4);assert_eq!(giver(q).island,q.master);}
+        for id in [2usize,22,38]{b.progress[id-1].state=State::Complete;}
+        let partial=GearView{boss_cleared:3,..g};
+        accept(&mut b,42,0,0,partial);assert_eq!(b.snapshot(partial)[41][1],2);
+        b.credit(Event::Equipment(partial));assert_eq!(b.snapshot(partial)[41][1],2);
+        let all=GearView{boss_cleared:15,species_seen:1<<16,..g};
+        b.credit(Event::Equipment(all));assert_eq!(b.snapshot(all)[41][0],3);
+        assert_eq!(claim(&mut b,42,0,1,all),Reward{coins:500,materials:12,parts:8});
+        assert!(b.completed(42));assert!(!b.completed(45));
+        assert!(b.interact(quest(42).unwrap(),0,true,2,all).is_err());
     }
     #[test]
     fn crew_clean_and_regional_harvest(){

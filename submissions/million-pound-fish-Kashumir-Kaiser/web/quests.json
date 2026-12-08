@@ -965,5 +965,236 @@
     "parts": 3,
     "brief": "A true artisan understands how local materials become a reliable tool. Forge our school's fitting; if you already own it, show it to me.",
     "complete": "Your work is worthy of this school. Keep the fitting and take these supplies."
+  },
+  {
+    "id": 37,
+    "master": 1,
+    "giver": 5,
+    "title": "Mountain Road Trial",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      5
+    ],
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "label": "Win two local catches of at least 600 lb.",
+        "min_weight": 600
+      }
+    ],
+    "coins": 65,
+    "materials": 3,
+    "parts": 2,
+    "brief": "The road over the mountain is steep. Bring me two fish heavy enough to test your grip.",
+    "complete": "You have earned access to my traveling tackle stock."
+  },
+  {
+    "id": 38,
+    "master": 2,
+    "giver": 6,
+    "title": "The Quiet Pavilion",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      2
+    ],
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "label": "Win two local catches without a failed check.",
+        "max_misses": 0
+      },
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "label": "Record the Moon Mirrorfish in your atlas.",
+        "species": 10
+      }
+    ],
+    "coins": 75,
+    "materials": 4,
+    "parts": 3,
+    "brief": "Listen to the water, then show me two clean catches and the mirrorfish's reflection.",
+    "complete": "You have seen one of the four tides. There is another story I can tell you."
+  },
+  {
+    "id": 39,
+    "master": 3,
+    "giver": 7,
+    "title": "An Apprentice's Log",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      3
+    ],
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 3,
+        "label": "Win three local catches of at least 350 lb.",
+        "min_weight": 350
+      },
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "label": "Record a Lantern Ray in the atlas.",
+        "species": 12
+      }
+    ],
+    "coins": 55,
+    "materials": 3,
+    "parts": 2,
+    "brief": "I want to add three substantial catches to the expedition log. Record a Lantern Ray as well.",
+    "complete": "Those records will make the next voyage easier."
+  },
+  {
+    "id": 40,
+    "master": 4,
+    "giver": 8,
+    "title": "The Rival's Record",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      4
+    ],
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "label": "Win two local catches of 600 lb or more with contribution of at least 140.",
+        "min_weight": 600,
+        "min_score": 140
+      }
+    ],
+    "coins": 65,
+    "materials": 3,
+    "parts": 2,
+    "brief": "A heavy catch means little without control. Beat my entry standard twice.",
+    "complete": "Fine. I will put your name on my board."
+  },
+  {
+    "id": 41,
+    "master": 1,
+    "giver": 5,
+    "title": "Forged in the Mountains",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      37,
+      9
+    ],
+    "objectives": [
+      {
+        "kind": "fitting",
+        "goal": 1,
+        "label": "Own the Dragonbone Reel.",
+        "fitting": 1
+      },
+      {
+        "kind": "harvest",
+        "goal": 2,
+        "label": "Harvest two Crimson Hornfish at Dragonhook's market.",
+        "species": 7
+      }
+    ],
+    "coins": 110,
+    "materials": 5,
+    "parts": 4,
+    "brief": "My best customers know how to make their own tools. Forge the reel and bring the workshop two more rare fish.",
+    "complete": "That is proper craftsmanship. Take these supplies."
+  },
+  {
+    "id": 42,
+    "master": 2,
+    "giver": 6,
+    "title": "The Secret of Four Tides",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      38,
+      22
+    ],
+    "objectives": [
+      {
+        "kind": "boss_clear",
+        "goal": 4,
+        "label": "Earn first-clear records for all four regional guardians."
+      },
+      {
+        "kind": "discovery",
+        "goal": 1,
+        "label": "Record the Million-Pound Fish in the atlas.",
+        "species": 17
+      }
+    ],
+    "coins": 500,
+    "materials": 12,
+    "parts": 8,
+    "brief": "The four tides lead to the northwest trench. Return after you have mastered all four guardians and landed the great Leviathan.",
+    "complete": "The sea has recognized you. You have earned the title Four Tides Adept.",
+    "secret": true,
+    "title_reward": "Four Tides Adept"
+  },
+  {
+    "id": 43,
+    "master": 3,
+    "giver": 7,
+    "title": "Provisions for the Voyage",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      39,
+      7
+    ],
+    "objectives": [
+      {
+        "kind": "harvest",
+        "goal": 3,
+        "label": "Harvest three Lantern Rays at Jade Current's market.",
+        "species": 12
+      },
+      {
+        "kind": "equipment",
+        "goal": 1,
+        "label": "Own at least blank level 2 and line level 2.",
+        "min_blank": 1,
+        "min_line": 1
+      }
+    ],
+    "coins": 90,
+    "materials": 5,
+    "parts": 4,
+    "brief": "A voyage requires more than a good cast. Help the harbor prepare supplies and reliable gear.",
+    "complete": "The cargo is ready. Take your share, and may your next voyage be calm."
+  },
+  {
+    "id": 44,
+    "master": 4,
+    "giver": 8,
+    "title": "The Unbroken Record",
+    "category": "side",
+    "chapter": 0,
+    "prerequisites": [
+      40,
+      12
+    ],
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "label": "Win two local catches of at least 1,000 lb, 180 contribution and no failed check.",
+        "min_weight": 1000,
+        "min_score": 180,
+        "max_misses": 0
+      }
+    ],
+    "coins": 120,
+    "materials": 5,
+    "parts": 4,
+    "brief": "A final entry: two worthy catches, both clean, both with a strong score. No excuses.",
+    "complete": "Your record stands. I will not pretend I can dismiss it."
   }
 ]

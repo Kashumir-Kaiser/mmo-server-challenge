@@ -138,5 +138,146 @@
       "wall": "#b8bdba",
       "symbol": "#e3c478"
     }
+  },
+  {
+    "id": 5,
+    "key": "ha_dieu_de",
+    "name": "Hạ Điếu Đế",
+    "native": "贺钓帝",
+    "title": "Mountain-route tackle merchant",
+    "island": 1,
+    "home": [
+      3,
+      -7
+    ],
+    "stand": [
+      3,
+      -6
+    ],
+    "school": "Tackle & trade",
+    "technique": "Shu Dao Mountain · 蜀道山钓法",
+    "description": "A visiting master who carries mountain-forged tackle and tests anglers' strength.",
+    "greeting": "The mountains taught me to trust the rod, not my luck. Show me your strength and I can spare some supplies.",
+    "advice": "My scales and materials can help a workshop, but I cannot sell you a rare-fish blueprint. Earn that yourself.",
+    "palette": {
+      "hair": "#382e29",
+      "hairLight": "#72554a",
+      "skin": "#e7b18b",
+      "shade": "#b17c60",
+      "body": "#a34e37",
+      "light": "#d38150",
+      "trim": "#f0cf7d",
+      "pants": "#403b35",
+      "roof": "#a65437",
+      "roofLight": "#e5a268",
+      "wall": "#e5cba1",
+      "symbol": "#f5d879"
+    },
+    "service": "supplies"
+  },
+  {
+    "id": 6,
+    "key": "bac_minh",
+    "name": "Bắc Minh Tiên Nhân",
+    "native": "北冥仙人",
+    "title": "Hermit of the southern pavilion",
+    "island": 2,
+    "home": [
+      -4,
+      11
+    ],
+    "stand": [
+      -4,
+      12
+    ],
+    "school": "Hidden tides",
+    "technique": "Stillwater observation · Original game adaptation",
+    "description": "A secluded angler whose retreat hides a cross-island challenge.",
+    "greeting": "Few follow the path this far. The sea keeps its deepest secrets for those who listen.",
+    "advice": "Four guardians, four lessons. Keep their records; the currents converge when you understand them all.",
+    "palette": {
+      "hair": "#e2dbd0",
+      "hairLight": "#faf1de",
+      "skin": "#dfaa82",
+      "shade": "#9e705e",
+      "body": "#6b718c",
+      "light": "#a8aec5",
+      "trim": "#ddca91",
+      "pants": "#3b4950",
+      "roof": "#4b596e",
+      "roofLight": "#9eafbc",
+      "wall": "#c6d3c6",
+      "symbol": "#e4d19d"
+    }
+  },
+  {
+    "id": 7,
+    "key": "co_ba_thuong",
+    "name": "Cơ Bá Thường",
+    "native": "姬伯常",
+    "title": "Traveling angler",
+    "island": 3,
+    "home": [
+      5,
+      9
+    ],
+    "stand": [
+      5,
+      10
+    ],
+    "school": "Voyage & fieldwork",
+    "technique": "Apprentice's journey · Original game adaptation",
+    "description": "A visiting angler keeping a log of unusual catches and preparing for another voyage.",
+    "greeting": "I am taking a break here before sailing again. A good fishing log is worth more than boasting at the dock.",
+    "advice": "Different islands have different fish. Keep track of them, and harvest what the harbor needs before you leave.",
+    "palette": {
+      "hair": "#303740",
+      "hairLight": "#56616d",
+      "skin": "#e7ae85",
+      "shade": "#ab745e",
+      "body": "#426e74",
+      "light": "#8bb9b0",
+      "trim": "#e1b36a",
+      "pants": "#354852",
+      "roof": "#446e79",
+      "roofLight": "#91b6b3",
+      "wall": "#ddca98",
+      "symbol": "#a7dbc4"
+    }
+  },
+  {
+    "id": 8,
+    "key": "dieu_bat_quan",
+    "name": "Điếu Bất Quần",
+    "native": "钓不群",
+    "title": "Keeper of the rival's challenge board",
+    "island": 4,
+    "home": [
+      7,
+      4
+    ],
+    "stand": [
+      7,
+      5
+    ],
+    "school": "Rival records",
+    "technique": "Precision wagers · Original game adaptation",
+    "description": "A proud rival who records clean catches and challenges anglers to beat his standards.",
+    "greeting": "Another angler with grand ambitions? Leave your claims at the door. I only record actual results.",
+    "advice": "The board measures your performance against fixed records, not against a scripted opponent. Win cleanly and return.",
+    "palette": {
+      "hair": "#302c3b",
+      "hairLight": "#6b5367",
+      "skin": "#e1ae8e",
+      "shade": "#a87766",
+      "body": "#78445a",
+      "light": "#b37587",
+      "trim": "#e9bf81",
+      "pants": "#403b49",
+      "roof": "#663b53",
+      "roofLight": "#ba8590",
+      "wall": "#d4bba1",
+      "symbol": "#edcf9a"
+    }
   }
 ]

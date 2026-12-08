@@ -20,3 +20,7 @@ Visual appearance is a stylized interpretation rather than a frame-accurate reco
 ## Gameplay techniques
 
 The twelve technique IDs in `web/skills.json` are game-design adaptations. Biểu Ca's Heavenly Gate is inspired by the Eighteen Forms family and Khương Lão's branch by Taiji. The English technique names, numerical effects, focus, cooldowns, school progression and the Jade/Stormfang branches are original game mechanics, not an assertion of a canon technique list. No cartoon footage, voice lines or official sprites are used.
+
+## Visiting characters
+
+The four new guest names are supported by the creator's episode list (姬伯常, 钓不群: https://www.bilibili.com/video/BV1EHcZz7E9S/; 北冥仙人: https://www.youtube.com/watch?v=Cnz4e9QFjjo; 贺钓帝 and 蜀道山钓法: https://i.ifeng.com/c/8cKuUFAPauu). The shop, rival record board, hermit pavilion, voyage, outfits and eight quest stories are original adaptations. Traveling characters have fixed island stops for now, not canonical occupations or simulated roaming. No cartoon assets are copied. The original IP permission caveat above still applies.
