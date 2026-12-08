@@ -9,6 +9,7 @@ import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalA
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { createVillageFillArt, cottageLook } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
+import {createVegetationPlan,vegetationDensity,paintUnderstory} from './vegetation-art.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter } from './world-layout.js';
 import { paintBeach, beachTransition, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralHeight,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
@@ -50,6 +51,7 @@ export function createWorldArt(ctx, mask, village) {
     paint(r,poly);a.restore();ax+=w;row=Math.max(row,h);return s;
   }
   function blit(g,s,x,y,scale=1){g.drawImage(atlas,s.x,s.y,s.w,s.h,Math.round(x),Math.round(y),s.w*scale,s.h*scale);}
+  const blitPlant=(g,s,x,y,w,h)=>g.drawImage(atlas,s.x,s.y,s.w,s.h,x,y,w,h);
   const sea=[['#397f86','#40888b','#56a29e'],['#235964','#2d6973','#42818a'],['#143b4b','#194757','#286172']];
   const water=sea.map(([base,mid,light],type)=>Array.from({length:4},(_,v)=>sprite(32,32,r=>{
     r(0,0,32,32,base);
@@ -234,13 +236,22 @@ export function createWorldArt(ctx, mask, village) {
     }
   })));
   const tree=coastalThemes.map(theme=>Array.from({length:3},(_,v)=>Array.from({length:3},(_,f)=>sprite(19,23,(rawR,rawP)=>{
-    const c=theme.leaves,bend=[-1,0,1][f];
-    const r=(x,y,w,h,col)=>rawR(x+1+(y<16?bend:0),y,w,h,col);
-    const p=(points,col)=>rawP(points.map(([x,y])=>[x+1+(y<16?bend:0),y]),col);
-    r(4,20,12,2,'#6b8452');r(7,15,3,7,'#705b43');r(7,16,1,5,'#ac875b');
-    if(v===2){p([[8,1],[13,4],[16,10],[15,15],[11,18],[4,18],[1,14],[1,8],[4,3]],c[0]);p([[8,2],[13,5],[14,11],[10,15],[4,15],[3,10],[4,5]],c[1]);r(6,4,4,2,c[3]);r(4,8,4,2,c[2]);r(9,11,4,2,c[2]);}
-    else for(let i=0;i<3;i++){const y=1+i*5,b=4+i*2;p([[8,y],[8+b,y+8],[8+b,y+10],[8-b,y+10],[8-b,y+8]],c[0]);p([[8,y+1],[8+b-2,y+8],[8-b+1,y+8]],c[1]);p([[8,y+1],[8,y+8],[8-b+1,y+8]],c[2]);}
-    r(7,2,1,2,c[3]);
+    const c=theme.leaves,bend=[-1,0,1][f],r=(x,y,w,h,col)=>rawR(x+(y<15?bend:0),y,w,h,col);
+    const p=(points,col)=>rawP(points.map(([x,y])=>[x+(y<15?bend:0),y]),col);
+    r(7,13,4,9,'#705b43');r(8,15,1,6,'#ac875b');
+    if(v===0){ // broad shade tree with lopsided crown
+      p([[2,7],[5,2],[10,1],[15,4],[17,10],[15,16],[11,18],[4,17],[1,12]],c[0]);
+      p([[3,7],[7,3],[12,3],[15,7],[14,13],[9,15],[3,13]],c[1]);
+      r(5,5,5,2,c[3]);r(3,9,5,2,c[2]);r(10,10,5,2,c[2]);
+    }else if(v===1){ // low spreading orchard tree, fruit under canopy
+      p([[1,9],[4,5],[8,6],[11,3],[16,6],[18,12],[15,16],[5,16],[1,13]],c[0]);
+      p([[3,9],[6,6],[10,8],[13,5],[16,9],[15,13],[4,14]],c[1]);
+      r(5,8,4,2,c[3]);r(12,7,3,2,c[2]);for(const [x,y] of [[4,12],[11,10],[14,13]])r(x,y,2,2,'#d4a565');
+    }else{ // taller tropical broadleaf; visible trunk and two crowns
+      p([[8,1],[13,3],[15,8],[12,12],[5,12],[3,7],[5,3]],c[0]);p([[8,2],[12,4],[13,8],[8,10],[5,7]],c[1]);
+      p([[2,11],[5,8],[10,10],[15,8],[17,13],[13,17],[5,16]],c[0]);p([[3,11],[6,10],[10,12],[15,10],[14,14],[5,14]],c[2]);
+      r(6,4,4,2,c[3]);
+    }
   }))));
   const props=Array.from({length:4},(_,v)=>sprite(14,14,(r,p)=>{
     if(v===0){r(1,5,12,8,'#73573d');r(2,6,10,6,'#c09966');r(2,6,10,1,'#edd2a0');r(4,8,1,4,'#8c6b4b');r(9,8,1,4,'#8c6b4b');r(2,11,10,1,'#896347');}
@@ -509,6 +520,11 @@ export function createWorldArt(ctx, mask, village) {
   const chunks=new Map(),pool=[];let submerged=false;
   const inside=(x,y)=>x>=0&&y>=0&&x<400&&y<400;
   const tileMask=(x,y)=>inside(x,y)?mask(x,y):0;
+  const vegetation=createVegetationPlan(tileMask),seenVegetation=new Set();
+  function understory(g,sx,sy,x,y,zone,theme){
+    const density=vegetationDensity(x,y,vegetation.near(x,y));
+    paintUnderstory((u,v,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,h);},x,y,zone,theme,density);
+  }
   // Wave anchors are computed at startup and copied into each cached chunk.
   // No terrain-mask queries or contour calculation in the frame loop.
   function waveCandidate(c,x,y,sx,sy,m,h,tile){
@@ -585,7 +601,7 @@ export function createWorldArt(ctx, mask, village) {
     }else if(kind==='tree'){
       const soil=beachBand(x,y)?['#c2ab7e','#d4b98c','#efd5a4']:['#738557','#8d9462','#b3b67a'];
       paintGroundPatch(rect,16,25,11,5,soil,seed);rect(12,25,5,1,'#796849');
-      decor('tree',6,5,{variant:v});
+      // Tree crowns and exact foot positions come from the shared vegetation index.
     }
     else if(kind==='bed'){
       rect(2,3,28,8,'#876647');rect(3,4,26,6,'#674f3e');rect(3,3,26,1,'#b79465');
@@ -619,6 +635,7 @@ export function createWorldArt(ctx, mask, village) {
     if(!c.waves)c.waves=[];else c.waves.length=0;
     if(!c.deep)c.deep=[];else c.deep.length=0;
     if(!c.scenery)c.scenery=[];else c.scenery.length=0;
+    for(const item of vegetation.bins.get(key)||[])c.scenery.push(item);
     if(!c.ambient)c.ambient=[];else c.ambient.length=0;
     for(let j=0;j<CHUNK;j++)for(let i=0;i<CHUNK;i++){
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
@@ -642,9 +659,11 @@ export function createWorldArt(ctx, mask, village) {
           paintCoast(g,x,y,sx,sy,tile,m);
           if(!beach||kind==='road'||kind==='feature'||kind==='home'||kind==='tree')paintSchoolGround(g,sx,sy,x,y,region,h);
           if(kind==='home')decor('schoolhome',0,0,{job:region.job,theme:t,master:masterHomeAt(x,y)});
-          else if(kind==='tree')decor('schooltree',0,0,{theme:t});
+          else if(kind==='tree'){ /* canopy is indexed across visible chunks */ }
           else if(kind==='feature'&&region.feature!=='pond')decor('schoolfeature',0,0,{theme:t,feature:region.feature});
-          else if(kind==='land'&&!beach&&!region.height&&h%13===0)decor('flower',7,12,{theme:t});
+          else if(kind==='land'&&m===8&&(beach===0||beach>=3)){
+            understory(g,sx,sy,x,y,beach?'dune':region.height>=7?'scree':'grass',t);
+          }
         }
       }else if(submerged&&m===6){
         deepArt.paintTile(g,sx,sy,x,y,h,c.deep);
@@ -665,11 +684,14 @@ export function createWorldArt(ctx, mask, village) {
         paintCoast(g,x,y,sx,sy,tile,m);
         if(palmCell(x,y)){
           const rect=(u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);};
-          paintGroundPatch(rect,16,27,9,4,['#b8a27d','#d3bd91','#ead1a0'],h);
-          decor('palm',0,-12);
+          const sand=beach>=1&&beach<=3;
+          for(const root of vegetation.at(x,y))paintGroundPatch(rect,root.rootX,root.rootY,7,3,sand?['#b8a27d','#d3bd91','#ead1a0']:['#738557','#8d9462','#b3b67a'],root.seed);
         }
         waveCandidate(c,x,y,sx,sy,m,h,tile);
-        if(m===1)paintRoad(g,x,y,sx,sy,h,theme);
+        if(m===1){
+          if(mainland(x,y)&&!roadAt(x,y)&&!starterProp(x,y)&&(beach===0||beach>=3))understory(g,sx,sy,x,y,beach?'dune':height>=7?'scree':'grass',theme);
+          paintRoad(g,x,y,sx,sy,h,theme);
+        }
         if(x===386&&(y===STARTER_TOWN.fishingRow||y===STARTER_TOWN.ferryRow)){
           // The paved road meets a widening timber approach to the pier.
           for(let k=0;k<3;k++){
@@ -705,7 +727,7 @@ export function createWorldArt(ctx, mask, village) {
   function world(now,x,y,layer,defer=false,clock=now){
     W=ctx.canvas?.width||384; H=ctx.canvas?.height||256;
     light=coastalLight(clock);lightNow=now;visibleLamps.length=0;visibleGulls.length=0;
-    const sceneItems=[];
+    const sceneItems=[];seenVegetation.clear();
     const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
     ctx.imageSmoothingEnabled=false;ctx.fillStyle='#102d37';ctx.fillRect(0,0,W,H);
@@ -740,19 +762,24 @@ export function createWorldArt(ctx, mask, village) {
         for(const anchor of c.ambient)coastArt.surface(ctx,anchor,bx,by,now,light,W,H);
         for(const item of c.scenery){
           const px=bx+item.x,py=by+item.y;
-          if(px<-34||py<-48||px>W+8||py>H+25)continue;
+          const plant=item.vegetationId!==undefined;
+          if(plant){
+            if(px+item.w+8<0||py+item.h+8<0||px>W+8||py>H+8||seenVegetation.has(item.vegetationId))continue;
+            seenVegetation.add(item.vegetationId);
+          }else if(px<-34||py<-48||px>W+8||py>H+25)continue;
           if(item.kind==='lamp'&&light.lamp>0)visibleLamps.push({x:px,y:py,seed:item.seed});
-          const foot=py+({home:29,schoolhome:27,schooltree:27,schoolfeature:27,ferry:28,tree:22,palm:42,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]);
-          if(item.kind==='schoolhome'||item.kind==='schooltree'||item.kind==='schoolfeature')coastArt.shadow(ctx,px+16,foot,24,light);
-          if(item.kind==='home'||item.kind==='cottage'||item.kind==='tree'||item.kind==='palm'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='cottage'?14:item.kind==='home'||item.kind==='palm'?16:9),foot,item.kind==='home'?25:item.kind==='cottage'?22:item.kind==='palm'?21:13,light);
-          sceneItems.push({y:foot,kind:item.kind,key:'scenery:'+item.kind+':'+(px-ox)+':'+(py-oy),bounds:sceneryBounds(item.kind,px,py),draw:()=>{
+          const foot=py+(plant?item.foot:({home:29,schoolhome:27,schoolfeature:27,ferry:28,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]));
+          if(plant)coastArt.shadow(ctx,px+Math.floor(item.w/2),foot,Math.round(item.w*.65),light);
+          else if(item.kind==='schoolhome'||item.kind==='schoolfeature')coastArt.shadow(ctx,px+16,foot,24,light);
+          else if(item.kind==='home'||item.kind==='cottage'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='cottage'?14:item.kind==='home'?16:9),foot,item.kind==='home'?25:item.kind==='cottage'?22:13,light);
+          sceneItems.push({y:foot,kind:item.kind,key:plant?'plant:'+item.vegetationId:'scenery:'+item.kind+':'+(px-ox)+':'+(py-oy),bounds:plant?{left:px,top:py,right:px+item.w,bottom:py+item.h}:sceneryBounds(item.kind,px,py),draw:()=>{
             if(item.kind==='home'){if(item.master)masterArt.drawHall(ctx,item.master,px,py);else {blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}}
             else if(item.kind==='schoolhome')schoolArt.house(ctx,item.theme,item.job,px,py,item.master);
-            else if(item.kind==='schooltree')schoolArt.tree(ctx,item.theme,px,py);
+            else if(item.kind==='schooltree')schoolArt.tree(ctx,item.theme,px,py,item.variant,item.w,item.h);
             else if(item.kind==='schoolfeature')schoolArt.feature(ctx,item.theme,item.feature,px,py);
             else if(item.kind==='ferry')ctx.drawImage(atlas,ferry.x+item.part*32,ferry.y,32,32,px,py,32,32);
-            else if(item.kind==='tree')blit(ctx,tree[item.theme][item.variant][Math.floor((now+item.seed%600)/380)%3],px,py);
-            else if(item.kind==='palm')blit(ctx,palms[Math.floor((now+item.seed%900)/470)%3],px,py);
+            else if(item.kind==='tree')blitPlant(ctx,tree[item.theme][item.variant][Math.floor((now+item.seed%600)/380)%3],px,py,item.w,item.h);
+            else if(item.kind==='palm')blitPlant(ctx,palms[Math.floor((now+item.seed%900)/470)%3],px,py,item.w,item.h);
             else if(item.kind==='prop')blit(ctx,props[item.variant],px,py);
             else if(item.kind==='flower')coastArt.flowers(ctx,px,py,item.theme);
             else if(item.kind==='sign')blit(ctx,sign,px,py);

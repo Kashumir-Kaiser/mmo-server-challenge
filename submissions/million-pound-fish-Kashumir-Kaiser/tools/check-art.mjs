@@ -10,6 +10,7 @@ import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
 import {cottageLook,paintCottage} from '../web/village-fill.js';
 import {coastalThemes} from '../web/coastal-art.js';
+import {createVegetationPlan,vegetationDensity,paintUnderstory} from '../web/vegetation-art.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
 import {paintBeach,beachTransition} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
@@ -123,7 +124,36 @@ for(const [x,y,kind,v] of STARTER_TOWN.props)if(kind==='cottage'){
  const look=cottageLook(x,y,123,v);assert(look.variant>=0&&look.variant<4);assert(look.theme>=0&&look.theme<4);cottageDistricts.add(look.district);
 }
 assert.equal(cottageDistricts.size,4,'All four neighborhoods must have actual cottages');
+// Real map parity and overhang indexing. All solid trunks stay on blockers.
+const veg=createVegetationPlan(mask),vegAgain=createVegetationPlan(mask);
+assert.deepEqual(veg.all,vegAgain.all,'Stable vegetation plan');
+assert(veg.all.length>100);
+assert(veg.all.some(p=>p.kind==='palm'&&p.variant===1),'Palm clumps present');
+const sizes=new Set(veg.all.map(p=>p.w+':'+p.h));assert(sizes.size>12);
+const crossed=new Map();
+for(const [k,items] of veg.bins)for(const p of items){
+ assert.equal(mask(p.cellX,p.cellY),0,'Solid tree on walkable ground');
+ assert(p.rootX>=0&&p.rootX<32&&p.rootY>=0&&p.rootY<32);
+ const cx=k%64,cy=Math.floor(k/64),root=veg.all[p.vegetationId];
+ assert.equal(p.x+cx*256,root.x);assert.equal(p.y+cy*256,root.y);
+ crossed.set(p.vegetationId,(crossed.get(p.vegetationId)||0)+1);
+}
+assert([...crossed.values()].some(n=>n>1),'Overhanging canopy must be indexed into its neighboring chunk');
+let plants=0,clearings=0;
+for(let y=270;y<350;y++)for(let x=275;x<325;x++){
+ const d=vegetationDensity(x,y,veg.near(x,y));
+ assert(d>=0&&d<=1);if(d<=.12)clearings++;
+ if(x%5===0&&y%5===0)for(const zone of ['dune','grass','scree']){
+  plants+=paintUnderstory((u,v,w,h,c)=>assert(u>=0&&v>=0&&w>0&&h>0&&u+w<=32&&v+h<=32,'Undergrowth escaped tile'),x,y,zone,0,d);
+ }
+}
+assert(plants>100&&clearings>0,'Natural clearing and undergrowth variation');
 const a=createWorldArt(fake(),mask,village);
+const overhang=veg.all.find(p=>crossed.get(p.vegetationId)>1&&p.kind==='palm');
+const canopyItems=a.world(0,(overhang.x+overhang.w/2)/1.28,(overhang.y+overhang.h/2)/1.28,0,true,DAY_MS*.5);
+const plantKeys=canopyItems.filter(p=>p.key.startsWith('plant:')).map(p=>p.key);
+assert(plantKeys.includes('plant:'+overhang.vegetationId));
+assert.equal(new Set(plantKeys).size,plantKeys.length,'Canopies drawn only once per frame');
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
 // Verify the actual atlas raster and actual terrain chunk blits, not just

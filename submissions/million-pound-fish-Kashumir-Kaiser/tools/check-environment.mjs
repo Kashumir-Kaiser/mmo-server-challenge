@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {CENTRAL_ISLANDS,centralCell} from '../web/central-islands.js';
-import {createSchoolArt,paintSchoolGround,paintSchoolHouse} from '../web/school-art.js';
+import {createSchoolArt,paintSchoolGround,paintSchoolHouse,paintSchoolTree} from '../web/school-art.js';
 import {paintOceanRock,paintReef,offshoreBird,reefCell} from '../web/ocean-art.js';
 import {edgeField} from '../web/landform-art.js';
 import {NPCS} from '../web/masters.js';
@@ -23,6 +23,16 @@ for(const i of CENTRAL_ISLANDS){
  for(const m of NPCS.filter(m=>m.island===i.id))variants.push(silhouette(i.theme,0,m));
  assert.equal(new Set(variants).size,variants.length,'Each role and named residence must have its own silhouette');
 }
+// Different leaf masses and trunk forms, not merely shifted palette colors.
+for(const i of CENTRAL_ISLANDS){
+ const profiles=new Set();
+ for(let v=0;v<3;v++){
+  const strokes=[];
+  paintSchoolTree((...a)=>strokes.push(a.slice(0,4)),(q)=>strokes.push(q),i.theme,v);
+  profiles.add(JSON.stringify(strokes));
+ }
+ assert.equal(profiles.size,3);
+}
 let canvases=0,writes=0,blits=0;
 globalThis.document={createElement:()=>{canvases++;return {getContext(){const c=this;return {fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isFinite));assert(x>=0&&y>=0&&w>=0&&h>=0&&x+w<=c.width&&y+h<=c.height);writes++;}}}}}};
 const art=createSchoolArt();
@@ -32,7 +42,7 @@ for(const i of CENTRAL_ISLANDS){
  assert(i.features.length>=20);assert(i.plots.length>=16);assert(i.trees.length>=20);kinds.add(i.plaza);
  for(let j=0;j<7;j++)art.house(ctx,i.theme,j,100,100);
  for(const m of NPCS.filter(m=>m.island===i.id))art.house(ctx,i.theme,0,100,100,m);
- art.tree(ctx,i.theme,100,100);
+ for(let v=0;v<3;v++)art.tree(ctx,i.theme,100,100,v,38,54);
  for(const [x,y,k] of i.features){const wx=i.cx+x,wy=i.cy+y;assert.equal(rows[wy][wx],'0');assert.equal(centralCell(wx,wy).feature,k);if(k!=='pond')art.feature(ctx,i.theme,k,100,100);paintSchoolGround(ctx,0,0,wx,wy,centralCell(wx,wy),123);}
  for(let x=-3;x<=3;x++)for(let y=-3;y<=3;y++)paintSchoolGround(ctx,0,0,i.cx+x,i.cy+y,centralCell(i.cx+x,i.cy+y),13);
 }

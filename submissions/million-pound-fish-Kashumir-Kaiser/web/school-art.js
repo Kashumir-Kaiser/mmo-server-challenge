@@ -141,18 +141,51 @@ export function paintSchoolHouse(r,p,t,job,master=null){
  }
  steps();
 }
-function paintTree(r,p,t,v){
- const s=styles[t],trunk=t===1?'#708d58':'#725942';
- r(7,40,18,3,'#536b56');
- if(t===1){ // bamboo grove with spaced nodes and leaf clusters
-  for(const [x,h] of [[8,29],[14,37],[20,33],[25,25]]){r(x,42-h,2,h,trunk);r(x,42-h,1,h,'#b4ca80');for(let y=44-h;y<39;y+=6)r(x-1,y,4,1,'#4c7255');for(let y=43-h;y<32;y+=8){p([[x,y],[x-8,y-4],[x-4,y+1],[x,y+2]],'#487b5c');p([[x+1,y+2],[x+8,y-2],[x+5,y+3]],'#83a96c');}}
- }else if(t===2){ // broad tropical canopy
-  p([[13,43],[11,31],[15,17],[19,16],[16,30],[19,43]],trunk);r(15,22,2,17,'#b59a65');
-  for(const q of [[[16,17],[5,7],[0,10],[4,15],[15,20]],[[16,17],[10,2],[16,1],[21,8],[19,17]],[[16,17],[27,5],[32,9],[27,13],[19,21]],[[16,17],[27,18],[32,28],[25,25],[19,21]],[[16,17],[6,18],[0,28],[7,25],[16,21]]]){p(q,'#386b50');p(q.map(([x,y],j)=>[j?x:16,y+2]),'#77a964');}
- }else{
-  const leaves=t===0?['#485e48','#896441','#be7950']:['#394f4c','#537268','#8caaa0'];
-  r(14,23,4,19,trunk);r(15,25,1,15,'#a78b63');
-  for(let y=0;y<3;y++){const top=2+y*9,w=7+y*4;p([[16,top],[16+w,top+13],[16+w-3,top+15],[16-w,top+15],[16-w-2,top+13]],leaves[0]);p([[16,top+2],[16+w-2,top+11],[16,top+12],[16-w+2,top+11]],leaves[1]);r(13,top+7,6,2,leaves[2]);}
+// Three deliberately different silhouettes for each school biome. The
+// common root datum (16,42) is used by the chunk vegetation index.
+export function paintSchoolTree(r,p,t,v=0){
+ const trunk=t===1?'#72865a':'#725942',hi='#b59a65',lean=[-3,1,3][v],cx=16+lean;
+ r(12,40,8,3,'#5a694d');
+ if(t===1){ // bamboo: sparse young shoots, dense grove, or tall split clump
+  const stems=[[[10,29],[19,37],[25,24]],[[5,28],[12,37],[19,33],[26,30]],[[8,39],[15,29],[23,38]]][v];
+  for(const [x,h] of stems){
+   const y=42-h;
+   r(x,y,2,h,trunk);r(x,y,1,h,'#b4ca80');
+   for(let k=y+3;k<39;k+=6)r(Math.max(0,x-1),k,3,1,'#4c7255');
+   for(let k=y+3;k<31;k+=8){
+    p([[x,k],[Math.max(0,x-7),k-4],[Math.max(0,x-4),k+1],[x,k+3]],'#487b5c');
+    p([[x+1,k+2],[Math.min(32,x+7),k-2],[Math.min(32,x+5),k+4]],'#83a96c');
+   }
+  }
+  r(14,38,4,4,trunk);
+ }else if(t===2){ // tropical palms, separate lean and crown shapes
+  p([[13,42],[11,33],[cx-2,15],[cx+2,14],[16,32],[19,42]],trunk);r(15,30,1,10,hi);
+  const fronds=[[[cx,15],[6,5],[1,8],[6,12],[cx-2,18]],[[cx,14],[cx-5,2],[cx,0],[cx+5,7],[cx+2,16]],[[cx,15],[27,4],[32,8],[27,12],[cx+2,19]],[[cx,16],[26,17],[31,28],[24,24],[cx+1,19]],[[cx,16],[7,16],[0,26],[7,23],[cx-1,20]]];
+  if(v===2)fronds.push([[cx,17],[cx+7,25],[cx+5,33],[cx+1,27]]);
+  if(v===0)fronds.splice(3,1);
+  for(let j=0;j<fronds.length;j++){const q=fronds[j];p(q,'#315f47');p(q.map(([x,y],k)=>[k===0?x:Math.max(0,Math.min(32,x+(x<cx?1:-1))),y+1]),j%2?'#578858':'#8eb36d');}
+  r(cx-2,14,4,4,'#b5bc75');r(cx-1,18,2,3,'#9c7749');
+ }else if(t===0&&v!==1){ // autumn deciduous trees with layered leaf masses
+  const leaves=['#544f3d','#856642','#b37c4e','#d29b62'];
+  p([[13,42],[13,25],[cx-5,17],[cx-2,16],[17,27],[20,42]],trunk);
+  r(14,30,2,10,hi);
+  const masses=v===0?[[7,18,7,10],[17,11,10,13],[25,20,7,9],[14,26,12,8]]:[[8,12,8,10],[19,17,11,14],[25,28,6,7],[9,27,8,8]];
+  for(const [x,y,w,h] of masses){
+   const L=Math.max(0,x-w),R=Math.min(32,x+w),T=Math.max(0,y-h),B=Math.min(36,y+h);
+   p([[L,y],[L+3,T+3],[x,T],[R-3,T+3],[R,y],[R-4,B-2],[x,B],[L+3,B-3]],leaves[0]);
+   p([[L+2,y-2],[x,T+2],[R-4,T+5],[R-3,y+3],[x,B-3],[L+4,B-5]],leaves[1]);
+   r(Math.max(0,x-4),T+4,5,2,leaves[3]);r(Math.max(0,x-5),y-1,5,2,leaves[2]);
+  }
+ }else{ // rugged conifers: narrow sapling, broad pine, wind-swept crown
+  const leaves=t===0?['#465e43','#6d8050','#a8ad68']:['#354e49','#55786c','#9bb5a0'];
+  r(14,20,4,22,trunk);r(15,30,1,10,hi);
+  const layers=v===0?4:3,top=v===0?1:v===1?5:3;
+  for(let j=0;j<layers;j++){
+   const y=top+j*8,b=(v===0?6:9)+j*2,c=16+(v===2?j-2:0);
+   p([[c,y],[Math.min(32,c+b),y+12],[Math.min(32,c+b-3),y+15],[Math.max(0,c-b+2),y+15],[Math.max(0,c-b),y+12]],leaves[0]);
+   p([[c,y+2],[c,y+13],[Math.max(0,c-b+2),y+12]],leaves[1]);
+   r(Math.max(0,c-3),y+6,4,1,leaves[2]);
+  }
  }
 }
 export const SCHOOL_FEATURES=['dragon','drum','dummy','forge','anvil','gate','weapon','lantern','pagoda','incense','zenstone','moonarch','nets','crates','barrels','workbench','crane','spire','trophy','ribs','scoreboard','stormgate','banner'];
@@ -281,10 +314,10 @@ export function createSchoolArt(){
  let slot=0;const bake=(paint)=>{const x=(slot%16)*32,y=Math.floor(slot++/16)*48;const r=(a,b,w,h,c)=>{const l=Math.max(0,a),t=Math.max(0,b),rr=Math.min(32,a+w),bb=Math.min(48,b+h);if(rr<=l||bb<=t)return;g.fillStyle=c;g.fillRect(x+l,y+t,rr-l,bb-t);};paint(r,(pts,c)=>rasterPoly(r,pts,c));return {x,y,w:32,h:48};};
  const houses=styles.map((s,t)=>Array.from({length:7},(_,j)=>bake((r,p)=>paintSchoolHouse(r,p,t,j))));
  const residences=new Map(NPCS.map(m=>[m.id,bake((r,p)=>paintSchoolHouse(r,p,CENTRAL_ISLANDS.find(i=>i.id===m.island).theme,0,m))]));
- const trees=styles.map((s,t)=>bake((r,p)=>paintTree(r,p,t)));
+ const trees=styles.map((s,t)=>Array.from({length:3},(_,v)=>bake((r,p)=>paintSchoolTree(r,p,t,v))));
  const props=styles.map((s,t)=>Object.fromEntries([...new Set(CENTRAL_ISLANDS[t].features.map(a=>a[2]))].filter(k=>k!=='pond').map(k=>[k,bake((r,p)=>feature(r,p,k,t))])));
  if(slot>128)throw Error('School atlas overflow');
  const ocean=createOceanArt(atlas,g,Math.ceil(slot/16)*48);
  const draw=(ctx,s,x,y)=>ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y-16,s.w,s.h);
- return {ocean,house:(ctx,t,j,x,y,master=null)=>draw(ctx,residences.get(master?.id)??houses[t][j]??houses[t][0],x,y),tree:(ctx,t,x,y)=>draw(ctx,trees[t],x,y),feature:(ctx,t,k,x,y)=>{const s=props[t][k];if(s)draw(ctx,s,x,y);},slots:slot};
+ return {ocean,house:(ctx,t,j,x,y,master=null)=>draw(ctx,residences.get(master?.id)??houses[t][j]??houses[t][0],x,y),tree:(ctx,t,x,y,v=0,w=32,h=48)=>{const s=trees[t][v]??trees[t][0];ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y,w,h);},feature:(ctx,t,k,x,y)=>{const s=props[t][k];if(s)draw(ctx,s,x,y);},slots:slot};
 }
