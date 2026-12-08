@@ -16,7 +16,14 @@ const activities={
  14:{stops:{0:['hop',2800],3:['hop',3600]}},
  15:{stops:{0:['butterfly',3600],2:['butterfly',4400]}},
  16:{stops:{0:['tackle',3600],1:['fish',16800]}},
- 17:{travel:'basket',stops:{0:['fruit',3200],2:['provisions',4200]}}
+ 17:{travel:'basket',stops:{0:['fruit',3200],2:['provisions',4200]}},
+ 21:{travel:'basket',stops:{0:['water',4200],3:['fruit',3200]}},
+ 22:{stops:{0:['hop',2800],1:['butterfly',3600]}},
+ 26:{stops:{0:['tackle',3600],2:['fish',12000]}},
+ 27:{stops:{0:['butterfly',2800],1:['hop',3600]}},
+ 29:{travel:'basket',stops:{0:['idle',2000],1:['provisions',5200]}},
+ 30:{travel:'basket',stops:{0:['idle',2000],1:['provisions',5600]}},
+ 31:{travel:'basket',stops:{0:['idle',2000],2:['provisions',4800]}}
 };
 const center=([x,y])=>({x:(x+.5)*25,y:(y+.5)*25});
 export const serviceActivity=job=>fixed[job]||'idle';

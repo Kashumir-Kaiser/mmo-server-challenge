@@ -11,10 +11,10 @@ import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
 import {cottageLook,paintCottage} from '../web/village-fill.js';
-import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen,villagePlace} from '../web/village-ground.js';
+import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen,villagePlace,paintMarketGround} from '../web/village-ground.js';
 import {coastalThemes} from '../web/coastal-art.js';
 import {createDomesticPlan,domesticPose,domesticItems,paintDomesticAnimal,paintDomesticFixture} from '../web/domestic-art.js';
-import {createVegetationPlan,vegetationDensity,paintUnderstory} from '../web/vegetation-art.js';
+import {createVegetationPlan,vegetationDensity,paintUnderstory,createForestCover,paintWildGround} from '../web/vegetation-art.js';
 import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame,paintFlag,drawWindTree} from '../web/ambient-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralBounds} from '../web/central-islands.js';
@@ -171,9 +171,22 @@ for(let y=270;y<350;y++)for(let x=275;x<325;x++){
 assert(plants>100&&clearings>0,'Natural clearing and undergrowth variation');
 // Rural ground artwork stays on its intended plots and connects doors.
 const rural=createVillageGroundPlan(STARTER_TOWN,mask,beachBand,ridgeHeight,pierPart);
-assert.equal(rural.paths.size,STARTER_TOWN.roads.length);
+assert.equal(rural.paths.size,STARTER_TOWN.roads.length+rural.tracks.size);
 assert(rural.fields.length>=6,'Village needs contiguous cultivated fields');
 assert(rural.yards.length>=36,'Most homes need an adjoining yard');
+assert.equal(rural.fieldEntrances.length,rural.fields.length,'Every field needs an access track or road frontage');
+assert.equal(new Set(rural.markets.values()).size,3);
+for(const [k,area] of rural.markets){
+ const x=k%400,y=Math.floor(k/400);
+ assert(!rural.plotAt(x,y),'Public ground overlaps a private yard or field');
+ assert(mask(x,y)===1||STARTER_TOWN.props.some(p=>p[0]===x&&p[1]===y&&p[2]==='stall'));
+ assert(groundRaster(r=>paintMarketGround(r,x,y,area,rural.marketAt)).filter(Boolean).length>400);
+}
+for(const k of rural.tracks){const x=k%400,y=Math.floor(k/400);assert.equal(mask(x,y),1);assert(!rural.plotAt(x,y));assert(rural.pathAt(x,y).links.length>0);}
+const cover=createForestCover(STARTER_TOWN.forest);
+assert(STARTER_TOWN.forest.every(([x,y])=>cover(x,y)>.4));
+assert.equal(cover(10,10),0);
+for(const [x,y] of STARTER_TOWN.forest.slice(0,30))assert(groundRaster(r=>paintWildGround(r,x,y,cover)).every(Boolean));
 const villageProps=new Set(STARTER_TOWN.props.map(([x,y])=>y*400+x));
 for(const [k,p] of rural.plots){
  const x=k%400,y=Math.floor(k/400);

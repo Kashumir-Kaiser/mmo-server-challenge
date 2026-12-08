@@ -8,10 +8,10 @@ import {bossBySpecies,bossNear} from './boss-catalog.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { createVillageFillArt, cottageLook } from './village-fill.js';
-import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,villageGreen} from './village-ground.js';
+import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,villageGreen,paintMarketGround} from './village-ground.js';
 import {createDomesticPlan,domesticItems,paintDomesticAnimal,paintDomesticFixture} from './domestic-art.js';
 import {createSceneryIndex,visibleScenery} from './scenery-index.js';
-import {createVegetationPlan,vegetationDensity,paintUnderstory} from './vegetation-art.js';
+import {createVegetationPlan,vegetationDensity,paintUnderstory,paintWildGround} from './vegetation-art.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame} from './ambient-art.js';
 import {createShadowPlan,paintShadowChunk} from './shadow-art.js';
 import {WEATHER_MODES,weatherAt,paintWeather,paintRainImpact} from './weather-art.js';
@@ -555,7 +555,7 @@ export function createWorldArt(ctx, mask, village) {
     }
   }
   const fillArt=createVillageFillArt(sprite,blit);
-  const roadAt=(x,y)=>arterialRoad(x,y)||pierPart(x,y)==='pier';
+  const roadAt=(x,y)=>villageGround.pathAt(x,y)||pierPart(x,y)==='pier';
   function paintRoad(g,x,y,sx,sy){
     const path=villageGround.pathAt(x,y);
     if(path)paintVillageRoad((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},path);
@@ -699,9 +699,10 @@ export function createWorldArt(ctx, mask, village) {
         if(height>0)paintHighland(g,sx,sy,x,y,h,height);
         else if(beach||beachTransition(x,y))paintBeach(g,sx,sy,x,y,h,beach);
         else if(villageGround.groundAt(x,y))paintVillageGrass((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},x,y,villageGreen(x,y));
+        else if(mainland(x,y))paintWildGround((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},x,y,vegetation.forestCover);
         else blit(g,land[h%3],sx,sy);
         paintCoast(g,x,y,sx,sy,tile,m);
-        if(palmCell(x,y)){
+        if(palmCell(x,y)||vegetation.at(x,y).length&&!starterProp(x,y)){
           const rect=(u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);};
           const sand=beach>=1&&beach<=3;
           for(const root of vegetation.at(x,y))paintGroundPatch(rect,root.rootX,root.rootY,7,3,sand?['#b8a27d','#d3bd91','#ead1a0']:['#738557','#8d9462','#b3b67a'],root.seed);
@@ -710,9 +711,11 @@ export function createWorldArt(ctx, mask, village) {
         if(m===1){
           const plot=villageGround.plotAt(x,y);
           if(plot)paintVillagePlot((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},plot,x,y);
-          else if(mainland(x,y)&&!roadAt(x,y)&&!starterProp(x,y)&&!villageGround.groundAt(x,y)&&(beach===0||beach>=3))understory(g,sx,sy,x,y,beach?'dune':height>=7?'scree':'grass',theme);
+          else if(mainland(x,y)&&!roadAt(x,y)&&!starterProp(x,y)&&!villageGround.groundAt(x,y)&&(beach===0||beach>=3))understory(g,sx,sy,x,y,beach?'dune':height>=7?'scree':vegetation.forestCover(x,y)>.35?'forest':'grass',theme);
           paintRoad(g,x,y,sx,sy);
         }
+        const market=villageGround.marketAt(x,y);
+        if(market)paintMarketGround((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},x,y,market,villageGround.marketAt);
         if(STARTER_DOCKS.some(d=>x===d.start-1&&y===d.row)){
           // The paved road meets a widening timber approach to the pier.
           for(let k=0;k<3;k++){

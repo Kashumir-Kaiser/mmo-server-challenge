@@ -16,6 +16,44 @@ export function vegetationDensity(x,y,near=0){
  const n=field(x,y,7)*.7+field(x+83,y-51,3)*.3;
  return clamp((n-.40)*2.0+near*.10,0,1);
 }
+// Forest influence is constructed once from authored tree roots. Bilinear
+// samples in world coordinates avoid a repeated square forest-floor stamp.
+export function createForestCover(forest){
+ const grid=new Uint16Array(160000);
+ for(const [x,y] of forest)for(let v=-4;v<=4;v++)for(let u=-4;u<=4;u++){
+  const a=x+u,b=y+v;if(a<0||a>=400||b<0||b>=400)continue;
+  const d=Math.hypot(u,v),k=key(a,b);
+  if(d<4)grid[k]=Math.min(255,grid[k]+Math.round(128*(1-d/4)**2));
+ }
+ return (x,y)=>x>=0&&x<400&&y>=0&&y<400?grid[key(x,y)]/255:0;
+}
+const openGround=['#83965e','#899c62','#8da166','#92a56b','#98a96e'],woodGround=['#506a45','#5b734b','#667e50','#708656','#7a905c'];
+const mix=(a,b,t)=>'#'+[1,3,5].map(i=>Math.round(parseInt(a.slice(i,i+2),16)*(1-t)+parseInt(b.slice(i,i+2),16)*t).toString(16).padStart(2,'0')).join('');
+const wildColors=Array.from({length:9},(_,i)=>openGround.map((c,j)=>mix(c,woodGround[j],i/8)));
+export function paintWildGround(r,x,y,cover){
+ const at=(u,v)=>{
+  const X=x+u/32-.5,Y=y+v/32-.5,a=Math.floor(X),b=Math.floor(Y),s=X-a,t=Y-b;
+  return (cover(a,b)*(1-s)+cover(a+1,b)*s)*(1-t)+(cover(a,b+1)*(1-s)+cover(a+1,b+1)*s)*t;
+ };
+ for(let v=0;v<32;v+=4){
+  let last='',start=0;
+  for(let u=0;u<=32;u+=4){
+   let c='';
+   if(u<32){
+    const X=x*32+u+2,Y=y*32+v+2,n=field(X,Y,105)*.75+field(X+53,Y-21,27)*.25;
+    const shade=clamp(Math.floor(n*5),0,4),density=clamp(Math.round(at(u+2,v+2)*8),0,8);
+    c=wildColors[density][shade];
+   }
+   if(c!==last){if(last)r(start,v,u-start,4,last);last=c;start=u;}
+  }
+ }
+ const density=at(16,16);
+ for(let i=0;i<Math.floor(7+density*9);i++){
+  const h=hash(x*13+i,y*29),u=3+h%26,v=3+(h>>>9)%26;
+  if(density>.38&&h%3===0){r(u,v,3,1,'#7d8050');r(u+1,v-1,2,1,'#9b9565');}
+  else {r(u,v,2,1,density>.40?'#86975d':'#a8b779');if(h%4===0)r(u,v-1,1,2,density>.40?'#496d43':'#718951');}
+ }
+}
 export function createVegetationPlan(mask){
  const bins=new Map(),roots=new Map(),all=[],TILE=32,SPAN=256;
  function add(x,y,kind,theme,variant,small=false,forest=false){
@@ -60,7 +98,7 @@ export function createVegetationPlan(mask){
   for(let j=-2;j<=2;j++)for(let i=-2;i<=2;i++)if(x+i>=0&&x+i<400&&y+j>=0&&y+j<400&&roots.has(key(x+i,y+j)))count++;
   return count;
  }
- return {all,bins,at:(x,y)=>roots.get(key(x,y))||[],near};
+ return {all,bins,at:(x,y)=>roots.get(key(x,y))||[],near,forestCover:createForestCover(STARTER_TOWN.forest)};
 }
 // Only small ground-level blades, ferns, dune grasses and alpine scrub.
 // No new collision objects; every stroke stays within its own terrain tile.
@@ -78,6 +116,8 @@ export function paintUnderstory(r,x,y,zone,theme,density){
   const h=hash(x*13+i,y*19+i*7),u=4+h%24,v=5+(h>>>9)%23;
   if(zone==='dune'){
    r(u,v,1,3,'#8e9864');r(u-1,v+1,1,2,'#b0ae72');r(u+1,v,1,3,'#a8a96d');r(u-2,v+3,5,1,'#c0b187');
+  }else if(zone==='forest'&&h%5===0){
+   r(u,v,1,3,'#b9aa82');r(u-2,v-2,5,2,'#a37859');r(u-1,v-3,3,1,'#d4ad7c');r(u-2,v+2,5,1,'#5a7048');
   }else if(zone==='scree'){
    r(u-2,v+1,5,2,'#888b75');r(u-1,v,3,1,'#b2ae94');
    if(h%2===0){r(u,v-2,1,3,p[0]);r(u+1,v-1,2,1,p[1]);}
