@@ -220,7 +220,7 @@ async def main(url):
         await deep.walk(hx+562.5,hy+687.5)
         await deep.walk(hx+562.5,hy+612.5)
         await deep.walk(hx+887.5,hy+612.5)
-        await deep.act('travel')
+        await deep.act('travel',destination=4)
         await deep.until(lambda: 'Complete Old Tern' in deep.latest.get('notice',{}).get('text',''))
         await deep.walk(hx+912.5,hy+612.5)
         await deep.walk(hx+912.5,hy+637.5)
@@ -257,16 +257,22 @@ async def main(url):
             await deep.until(lambda:deep.latest['inventory']['count']<count)
         cash=deep.latest['inventory']['cash']
         await deep.walk(hx+887.5,hy+612.5)
-        await deep.act('travel')
-        await deep.until(lambda: deep.layer == 1 and deep.x == 5000 and deep.y == 4500)
+        await deep.act('travel',destination=4)
+        await deep.until(lambda: deep.layer == 3 and deep.x == 5537.5 and deep.y == 2312.5)
         assert deep.latest['inventory']['cash']==cash-25
-        # The ferry serves the intermediate sea. Sail northwest to the endgame.
+        # Central land is locked layer 3, connected to the sea only at slips.
         await deep.core(4, 'B', 2)
         await deep.until(lambda: deep.latest.get('reject')==(4,16))
-        for target_x in [4500,4000,3500,3000,2500,2000,1500,1050]:
-            await deep.walk(target_x,4500)
-        for target_y in [4000,3500,3000,2500,2000,1500,1050]:
-            await deep.walk(1050,target_y)
+        await deep.walk(5587.5,2312.5)
+        await deep.walk(5587.5,2337.5)
+        await deep.core(4,'B',1)
+        await deep.until(lambda:deep.layer==1)
+        # Clear the island's east coast before sailing north.
+        await deep.walk(5712.5,2337.5)
+        for target_y in [1837.5,1337.5,1050]:
+            await deep.walk(5712.5,target_y)
+        for target_x in [5212.5,4712.5,4212.5,3712.5,3212.5,2712.5,2212.5,1712.5,1212.5,1050]:
+            await deep.walk(target_x,1050)
         await deep.core(4, 'B', 2)
         await deep.until(lambda: deep.layer == 2)
         deep.latest.pop('fight',None)

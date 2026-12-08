@@ -15,7 +15,7 @@ import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
 import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
-import {centralAt,centralPort,centralShopAt,centralPier,boardingLayer,walkLayer} from "./central-islands.js";
+import {CENTRAL_ISLANDS,centralAt,centralPort,centralShopAt,centralPier,centralPortAt,ferryDestinations,boardingLayer,walkLayer} from "./central-islands.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -77,10 +77,13 @@ function atShop(){
   const d=districtAt(x,y);
   return centralShopAt(x,y,layer)||layer===0&&!!d&&Math.hypot(x-d.x-200,y-d.y+25)<=39;
 }
-function atCaptain(){
+function ferryOrigin(){
+  const central=centralPortAt(x,y,layer);if(central)return central.id;
   const d=districtAt(x,y);
-  return layer===0&&!!d?.coastal&&Math.hypot(x-d.x-275,y-d.y)<=26;
+  return layer===0&&!!d?.coastal&&Math.hypot(x-d.x-275,y-d.y)<=26?0:null;
 }
+function atCaptain(){return ferryOrigin()!==null;}
+let ferryPending=null,lastFerryOrigin=null;
 function showPanel(id){
   panel=id;
   $("panel").hidden=!id;
@@ -90,7 +93,7 @@ function showPanel(id){
   $("panel").dataset.panel=id;
   if(id==="skills")$("skill-timer-note").hidden=!fight;
   if(id==="ferry")renderFerry();
-  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head",skills:"Skill tree",ferry:"Captain Orin · Ferry"}[id];
+  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head",skills:"Skill tree",ferry:"Inter-island ferry"}[id];
   if(id==="inventory"){selectLedger("creel");act("bag",{page:0});const slot=$("inventory").querySelector('[data-slot="0"]');if(slot){slot.focus({preventScroll:true});return;}}
   if(id==="chart"){chart.recenter(x,y);mapAt=-Infinity;}
   if(id==="head-chat"){headMenu();($("quest-choice").disabled?$("help-choice"):$("quest-choice")).focus({preventScroll:true});return;}
@@ -177,7 +180,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;lastFerryOrigin=null;harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("enter-harbor").disabled = false;
@@ -333,7 +336,8 @@ function game(m) {
     questUI.notice(m.text);
     if(panel==="ferry"){
       $("ferry-feedback").textContent=m.text;
-      if(m.text.startsWith("Welcome to the central waters"))showPanel(null);
+      ferryPending=null;
+      if(m.text.startsWith("Passage accepted"))showPanel(null);
       else renderFerry();
     }
     note(m.text);
@@ -647,21 +651,39 @@ function nearbySign(){
   if(!d)return null;
   return village.signs.find(([dx,dy])=>Math.hypot(x-d.x-dx*25+6,y-d.y-dy*25+6)<17);
 }
-function renderFerry(){
-  const fare=inventory?.ferry_fare??FERRY_FARE,cash=inventory?.cash??0;
-  $("ferry-cost").textContent=fare+" coins";
-  $("ferry-cash").textContent=cash.toLocaleString()+" coins";
-  $("ferry-requirement").textContent=!inventory?.boat?"Complete Old Tern’s first-fish quest first.":cash<fare?"Sell catches at the market to afford the fare.":"Ready to depart to the middle waters. Continue northwest by skiff to reach the trench.";
-  $("ferry-go").disabled=!inventory?.boat||cash<fare||!atCaptain();
+function selectedFerry(){
+  const origin=ferryOrigin();
+  return origin===null?null:ferryDestinations(origin).find(i=>i.id===Number($("ferry-destination").value))??null;
 }
+function renderFerry(){
+  const origin=ferryOrigin(),select=$("ferry-destination"),cash=inventory?.cash??0;
+  if(origin!==lastFerryOrigin||!select.options.length){
+    lastFerryOrigin=origin;
+    select.replaceChildren(...(origin===null?[]:ferryDestinations(origin).map(i=>{
+      const option=document.createElement("option");option.value=String(i.id);option.textContent=i.name+" · "+i.school;return option;
+    })));
+  }
+  const dest=selectedFerry(),fare=dest?.id===0?0:inventory?.ferry_fare??FERRY_FARE;
+  $("ferry-origin").textContent=origin===0?"Ternhaven":CENTRAL_ISLANDS.find(i=>i.id===origin)?.short??"Harbor";
+  $("ferry-target").textContent=dest?.name??"Choose destination";
+  $("ferry-description").textContent=dest?.description??"";
+  $("ferry-cost").textContent=fare?fare+" coins":"Free";
+  $("ferry-cash").textContent=cash.toLocaleString()+" coins";
+  $("ferry-requirement").textContent=!inventory?.boat?"Complete Old Tern’s first-fish quest first.":cash<fare?"Sell catches at the market to afford the fare.":"Ready to depart. Your skiff license lets you explore all four islands.";
+  select.disabled=ferryPending!==null;
+  $("ferry-go").disabled=ferryPending!==null||!dest||!inventory?.boat||cash<fare||origin===null;
+}
+$("ferry-destination").onchange=renderFerry;
 function meetCaptain(){
   if(!me||fight||!atCaptain())return;
+  ferryPending=null;lastFerryOrigin=null;
   $("ferry-feedback").textContent="";
   showPanel("ferry");
 }
 $("ferry-go").onclick=()=>{
-  if(!atCaptain()||!inventory?.boat||inventory.cash<(inventory.ferry_fare??FERRY_FARE))return;
-  keys.clear();move();$("ferry-go").disabled=true;$("ferry-feedback").textContent="Requesting passage…";act("travel");
+  const dest=selectedFerry();
+  if(ferryPending!==null||!dest||!atCaptain()||!inventory?.boat||inventory.cash<(dest.id===0?0:inventory.ferry_fare??FERRY_FARE))return;
+  keys.clear();move();ferryPending=performance.now();$("ferry-feedback").textContent="Requesting passage…";renderFerry();act("travel",{destination:dest.id});
 };
 function interact(){
   if(!me||fight||panel)return;
@@ -692,6 +714,7 @@ function updateTalk(){
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
   if(panel==="ferry"&&!atCaptain())showPanel(null);
+  if(panel==="ferry"&&ferryPending!==null&&performance.now()-ferryPending>8000){ferryPending=null;$("ferry-feedback").textContent="No ferry confirmation. Try again.";renderFerry();}
   if(panel==="head-chat"&&!head)showPanel(null);
   if(panel==="head-chat")questUI.frame();
   if(!talking)return;
@@ -792,9 +815,9 @@ function scene(now) {
   const h=harbor(),d=district(),cell=mask(Math.floor(x/25),Math.floor(y/25));
   const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
   const central=centralAt(x,y);
-  const target=layer===3&&central?{...centralPort(central),label:central.short+" · Fishing pier"}:seekHead?{x:d.x-75,y:d.y+75,label:"Old Tern"}:
+  const target=layer===3&&central?{...centralPort(central),label:central.short+" · Ferry"}:seekHead?{x:d.x-75,y:d.y+75,label:"Old Tern"}:
     inventory?.quest==="active"?{x:h.x+200,y:h.y,label:"Eastern fishing pier"}:
-    inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{x:h.x+275,y:h.y,label:"Ferry to central waters"}:{x:h.x+300,y:h.y+25,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
+    inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{x:h.x+275,y:h.y,label:"Ferry to the four islands"}:{x:h.x+300,y:h.y+25,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
       {x:d.x-75,y:d.y+75,label:"Old Tern"};
   if(now-mapAt>=140){
     const bearing=bearingInfo(x,y,target);
@@ -807,7 +830,7 @@ function scene(now) {
   if(panel==="shop")harborUI.commission(inventory,tick);
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
-  $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+  $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
     layer===1?cell===6?ABYSS_NAME:"Open water":fishingPier(x,y)?"Fishing pier":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+island.name;
   $("island-time").textContent=layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?island.region+" · ":"")+light.period+" · "+light.time;
   $("boat").hidden=boardingLayer(cell,layer)===null;

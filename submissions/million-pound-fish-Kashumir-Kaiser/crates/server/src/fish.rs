@@ -27,9 +27,8 @@ impl Place {
             (self.layer == 0 && crate::harbor::district(self.x,self.y)
             .is_some_and(|(x,y,_)| (self.x-x-200.).hypot(self.y-y+25.) <= 39.))
     }
-    pub fn captain(self) -> bool {
-        self.layer == 0 && crate::harbor::district(self.x,self.y)
-            .is_some_and(|(x,y,coastal)| coastal && (self.x-x-275.).hypot(self.y-y) <= 26.)
+    pub fn port(self) -> Option<u8> {
+        crate::harbor::port_at(self.x,self.y,self.layer)
     }
     fn dock(self) -> bool {
         if self.layer==3 {return crate::harbor::central_pier(self.x,self.y);}
@@ -47,7 +46,7 @@ pub enum Action {
     Join { target: u32 },
     Leave,
     Check { round: u64, log: Vec<[u16; 2]> },
-    Travel,
+    Travel { destination: u8 },
     FirstFish { turn_in: bool },
     Bag { page: usize },
     Sell,
@@ -127,7 +126,7 @@ pub struct Fishery {
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
-    transfers: Vec<u32>,
+    transfers: Vec<(u32,u8)>,
 }
 
 fn token() -> String {
@@ -395,25 +394,30 @@ impl Fishery {
                 let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
                 self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
             }
-            Action::Travel => {
-                if !place.captain() || !place.still || self.roles.contains_key(&id) {
-                    return self.notice(id, "Meet Captain Orin on foot at the end of the pier.");
+            Action::Travel { destination } => {
+                let Some(origin)=place.port() else {return self.notice(id, "Meet the ferry captain on foot at the pier.");};
+                if !place.still || self.roles.contains_key(&id) {
+                    return self.notice(id, "Stop at the ferry captain before departing.");
                 }
+                if destination==origin || crate::harbor::arrival(destination).is_none() {
+                    return self.notice(id, "Choose a different available ferry destination.");
+                }
+                let fare=crate::harbor::fare(destination);
                 let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 if g.first_fish != FirstFish::Complete {
                     return self.notice(id, "Complete Old Tern's first-fish quest before leaving.");
                 }
                 if g.last_travel.is_some_and(|last| tick.saturating_sub(last) < 40) {
-                    return;
+                    return self.notice(id,"The ferry is still docking. Try again in a moment.");
                 }
-                if g.cash < crate::harbor::FERRY_FARE {
+                if g.cash < fare {
                     return self.notice(id, "Sell catches to afford the 25-coin ferry fare.");
                 }
-                g.cash -= crate::harbor::FERRY_FARE;
+                g.cash -= fare;
                 g.last_travel = Some(tick);
-                self.transfers.push(id);
+                self.transfers.push((id,destination));
                 self.inventory(id);
-                self.notice(id, "Welcome to the central waters. Your skiff is unlocked.");
+                self.notice(id, "Passage accepted. Welcome aboard.");
             }
             Action::Cast => {
                 if self.roles.contains_key(&id)
@@ -704,7 +708,7 @@ pub enum Input {
 pub struct Reply {
     pub frames: Vec<(u32, Vec<u8>)>,
     pub players: Vec<(u32, u8, bool, bool)>,
-    pub transfers: Vec<u32>,
+    pub transfers: Vec<(u32,u8)>,
     deadline: Option<u32>,
 }
 pub struct Worker {
@@ -861,7 +865,7 @@ mod tests {
         let mut rng = SplitMix64(9);
         let head = Place {x:9437.5,y:7712.5,..dock()};
         let captain = Place {x:9787.5,..dock()};
-        game.act(1, captain, None, Action::Travel, 0, false, &mut rng);
+        game.act(1, captain, None, Action::Travel { destination:1 }, 0, false, &mut rng);
         let token = game.tokens[&1].clone();
         assert!(!game.boat(1)); assert!(!game.deep(1)); assert!(game.transfers.is_empty());
         game.act(1, head, None, Action::FirstFish{turn_in:false}, 1, false, &mut rng);
@@ -872,17 +876,29 @@ mod tests {
         assert!(!game.boat(1));
         game.act(1,head,None,Action::FirstFish{turn_in:true},21,false,&mut rng);
         assert!(game.boat(1)); assert!(!game.deep(1));
-        game.act(1,captain,None,Action::Travel,22,false,&mut rng);
+        game.act(1,captain,None,Action::Travel { destination:1 },22,false,&mut rng);
         assert!(game.transfers.is_empty());
         game.accounts.get_mut(&token).unwrap().cash=50;
-        game.act(1,captain,None,Action::Travel,23,false,&mut rng);
-        game.act(1,captain,None,Action::Travel,24,false,&mut rng);
-        assert_eq!(game.transfers,vec![1]);
+        game.act(1,captain,None,Action::Travel { destination:1 },23,false,&mut rng);
+        game.act(1,captain,None,Action::Travel { destination:1 },24,false,&mut rng);
+        assert_eq!(game.transfers,vec![(1,1)]);
         assert_eq!(game.accounts[&token].cash,25);
+        let (x,y,layer)=crate::harbor::arrival(1).unwrap();
+        let central=Place{x,y,layer,still:true};
+        game.act(1,central,None,Action::Travel{destination:1},64,false,&mut rng);
+        game.act(1,central,None,Action::Travel{destination:255},65,false,&mut rng);
+        assert_eq!(game.transfers.len(),1);
+        game.act(1,central,None,Action::Travel{destination:2},66,false,&mut rng);
+        assert_eq!(game.accounts[&token].cash,0);
+        assert_eq!(game.transfers,vec![(1,1),(1,2)]);
+        let (x,y,layer)=crate::harbor::arrival(2).unwrap();
+        game.act(1,Place{x,y,layer,still:true},None,Action::Travel{destination:0},107,false,&mut rng);
+        assert_eq!(game.transfers,vec![(1,1),(1,2),(1,0)]);
+        assert_eq!(game.accounts[&token].cash,0);
         game.accounts.get_mut(&token).unwrap().blank=1;
         assert!(game.deep(1));
         game.disconnect(1);
-        game.act(2,head,None,Action::Resume{token:Some(token)},70,false,&mut rng);
+        game.act(2,head,None,Action::Resume{token:Some(token)},150,false,&mut rng);
         assert!(game.boat(2)); assert!(game.deep(2));
         assert!(!Place{x:1250.+812.5,y:1250.+612.5,..dock()}.dock());
     }

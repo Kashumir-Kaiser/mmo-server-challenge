@@ -3,8 +3,17 @@ pub const COLS: [u32;3] = [330,355,380];
 pub const ROWS: [u32;4] = [305,330,355,380];
 pub const SECTORS: [(u32,u32);12] = [(330,305),(355,305),(380,305),(330,330),(355,330),(380,330),(330,355),(355,355),(380,355),(330,380),(355,380),(380,380)];
 pub const FERRY_FARE: u64 = 25;
-// The starter ferry serves the middle waters, not the final region.
-pub const FERRY_ARRIVAL: (f32,f32) = (5000.,4500.);
+// The ferry connects physical harbors, never the endgame trench.
+pub fn arrival(id:u8)->Option<(f32,f32,u8)> {
+    if id==0 {return Some((9787.5,7637.5,0));}
+    islands().iter().find(|i|i.id==id).map(|i| {let (x,y)=center(i.cx+i.edge+3,i.cy);(x,y,3)})
+}
+pub fn port_at(x:f32,y:f32,layer:u8)->Option<u8> {
+    if layer==0 && district(x,y).is_some_and(|(cx,cy,coastal)|coastal&&(x-cx-275.).hypot(y-cy)<=26.) {return Some(0);}
+    if layer!=3 {return None;}
+    islands().iter().find(|i| {let (cx,cy)=center(i.cx+i.edge+3,i.cy);(x-cx).hypot(y-cy)<=26.}).map(|i|i.id)
+}
+pub fn fare(destination:u8)->u64 {if destination==0 {0} else {FERRY_FARE}}
 #[derive(serde::Deserialize)]
 pub struct Island { pub id:u8, pub name:String, pub cx:i32, pub cy:i32, pub edge:i32 }
 pub fn islands()->&'static [Island] {
@@ -52,16 +61,15 @@ mod tests {
             }
         }
         assert!(district(612.5,612.5).is_none());
-        assert!(map.allowed_at(FERRY_ARRIVAL.0,FERRY_ARRIVAL.1,1));
-        assert!(!map.allowed_at(FERRY_ARRIVAL.0,FERRY_ARRIVAL.1,2));
+        let (x,y,l)=arrival(0).unwrap();
+        assert_eq!(port_at(x,y,l),Some(0));assert!(map.allowed_at(x,y,l));assert!(arrival(255).is_none());
         assert!(map.allowed_at(ABYSS_CENTER.0,ABYSS_CENTER.1,1));
         assert!(map.allowed_at(ABYSS_CENTER.0,ABYSS_CENTER.1,2));
         assert!(!map.allowed_at(ABYSS_CENTER.0,ABYSS_CENTER.1,0));
         assert!(!map.allowed_at(5000.,5000.,2));
-        assert!(!map.allowed_at(FERRY_ARRIVAL.0,FERRY_ARRIVAL.1,0));
         assert_eq!(islands().len(),4);
         for i in islands() {
-            let (x,y)=center(i.cx+i.edge+3,i.cy);
+            let (x,y,l)=arrival(i.id).unwrap();assert_eq!(l,3);assert_eq!(port_at(x,y,l),Some(i.id));
             assert!(map.allowed_at(x,y,3)); assert!(!map.allowed_at(x,y,0)); assert!(!map.allowed_at(x,y,1));
             assert!(central_pier(x,y));
             let (sx,sy)=center(i.cx+i.edge+5,i.cy+1);

@@ -8,7 +8,7 @@ const states={
   available:['Available','Accept quest','Welcome to the green. Would you bring me news of your first catch? The fishing pier lies east.'],
   active:['In progress','Quest in progress','Stand on the pier, cast with Space and land a fish. Then come tell me how it went.'],
   ready:['Ready to report','Report catch & claim reward','You landed one! Tell me about it and take a crafting material. The fish stays in your pack.'],
-  complete:['Completed','Quest completed','The village has another angler! Your skiff license is unlocked. Sail from the slip, or pay Captain Orin for passage to the central waters.']
+  complete:['Completed','Quest completed','The village has another angler! Your skiff license is unlocked. Sail from the slip, or pay Captain Orin for passage to one of the four central islands.']
 };
 const keys=Object.keys(states);
 export function createQuestUI(find,send,near,now){
