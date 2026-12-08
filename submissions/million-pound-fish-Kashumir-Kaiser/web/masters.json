@@ -2,7 +2,7 @@
   {
     "id": 1,
     "key": "bieu_ca",
-    "name": "Biểu Ca",
+    "name": "Big Cousin",
     "native": "表哥",
     "title": "Master of the Eighteen Forms",
     "island": 1,
@@ -15,7 +15,7 @@
       -7
     ],
     "school": "Power",
-    "technique": "Hàng Ngư Thập Bát Điếu · 降鱼十八钓",
+    "technique": "Eighteen Fish-Taming Forms",
     "description": "A fiercely confident angler who believes strength begins with an unshakable stance.",
     "greeting": "Ha! So you crossed the sea to learn from me? Plant your feet first. The fish should be the one afraid of the rod.",
     "advice": "Raw power without a firm grip is just a broken rod waiting to happen. Master the first pull before dreaming of opening the Heavenly Gate.",
@@ -37,7 +37,7 @@
   {
     "id": 2,
     "key": "khuong_lao",
-    "name": "Khương Lão",
+    "name": "Elder Jiang",
     "native": "姜佬 / 姜老",
     "title": "Elder of the Taiji School",
     "island": 2,
@@ -50,7 +50,7 @@
       -7
     ],
     "school": "Control",
-    "technique": "Thái Cực Điếu Pháp · 太极钓法",
+    "technique": "Taiji Fishing Art",
     "description": "A patient elder who values timing, balance and the ability to redirect a giant fish's force.",
     "greeting": "Sit quietly, young angler. Listen to the water before you pull. Every force has a direction, and every direction has its opposite.",
     "advice": "When the fish surges, yield; when it tires, guide it. The strongest line is not always the thickest one.",
@@ -72,7 +72,7 @@
   {
     "id": 3,
     "key": "bieu_de",
-    "name": "Biểu Đệ",
+    "name": "Little Cousin",
     "native": "表弟",
     "title": "Master of the Jade Crew",
     "island": 3,
@@ -85,7 +85,7 @@
       -7
     ],
     "school": "Cooperation",
-    "technique": "Crew fishing · Adapted school",
+    "technique": "Crew fishing",
     "description": "An inventive, energetic cousin whose island teaches anglers to fish together.",
     "greeting": "Hey, cousin! You've got good timing. A giant fish is a lot easier to handle when someone has your back.",
     "advice": "Don't fight your crew for the catch. A good helper earns their share by keeping the line alive. Bring a friend, or practice on your own.",
@@ -107,7 +107,7 @@
   {
     "id": 4,
     "key": "long_dieu_hai",
-    "name": "Long Điếu Hải",
+    "name": "Long Diaohai",
     "native": "龙钓海",
     "title": "The Stormfang Challenger",
     "island": 4,
@@ -120,7 +120,7 @@
       -7
     ],
     "school": "Competition",
-    "technique": "Precision and power · Adapted school",
+    "technique": "Precision and power",
     "description": "A demanding rival who measures an angler's worth by the quality of their catches.",
     "greeting": "Another challenger? Names mean nothing at my pier. Show me a catch worthy of Stormfang, and perhaps I will remember yours.",
     "advice": "A rival is not your enemy. A sloppy pull is. Prove that you can handle a heavy fish before asking for my advanced techniques.",
@@ -142,7 +142,7 @@
   {
     "id": 5,
     "key": "ha_dieu_de",
-    "name": "Hạ Điếu Đế",
+    "name": "Fishing Emperor He",
     "native": "贺钓帝",
     "title": "Mountain-route tackle merchant",
     "island": 1,
@@ -155,7 +155,7 @@
       -6
     ],
     "school": "Tackle & trade",
-    "technique": "Shu Dao Mountain · 蜀道山钓法",
+    "technique": "Shu Dao Mountain Fishing Art",
     "description": "A visiting master who carries mountain-forged tackle and tests anglers' strength.",
     "greeting": "The mountains taught me to trust the rod, not my luck. Show me your strength and I can spare some supplies.",
     "advice": "My scales and materials can help a workshop, but I cannot sell you a rare-fish blueprint. Earn that yourself.",
@@ -178,7 +178,7 @@
   {
     "id": 6,
     "key": "bac_minh",
-    "name": "Bắc Minh Tiên Nhân",
+    "name": "Immortal Beiming",
     "native": "北冥仙人",
     "title": "Hermit of the southern pavilion",
     "island": 2,
@@ -191,7 +191,7 @@
       12
     ],
     "school": "Hidden tides",
-    "technique": "Stillwater observation · Original game adaptation",
+    "technique": "Stillwater observation",
     "description": "A secluded angler whose retreat hides a cross-island challenge.",
     "greeting": "Few follow the path this far. The sea keeps its deepest secrets for those who listen.",
     "advice": "Four guardians, four lessons. Keep their records; the currents converge when you understand them all.",
@@ -213,7 +213,7 @@
   {
     "id": 7,
     "key": "co_ba_thuong",
-    "name": "Cơ Bá Thường",
+    "name": "Ji Bochang",
     "native": "姬伯常",
     "title": "Traveling angler",
     "island": 3,
@@ -226,7 +226,7 @@
       10
     ],
     "school": "Voyage & fieldwork",
-    "technique": "Apprentice's journey · Original game adaptation",
+    "technique": "Apprentice's journey",
     "description": "A visiting angler keeping a log of unusual catches and preparing for another voyage.",
     "greeting": "I am taking a break here before sailing again. A good fishing log is worth more than boasting at the dock.",
     "advice": "Different islands have different fish. Keep track of them, and harvest what the harbor needs before you leave.",
@@ -248,7 +248,7 @@
   {
     "id": 8,
     "key": "dieu_bat_quan",
-    "name": "Điếu Bất Quần",
+    "name": "Diao Buqun",
     "native": "钓不群",
     "title": "Keeper of the rival's challenge board",
     "island": 4,
@@ -261,7 +261,7 @@
       5
     ],
     "school": "Rival records",
-    "technique": "Precision wagers · Original game adaptation",
+    "technique": "Precision wagers",
     "description": "A proud rival who records clean catches and challenges anglers to beat his standards.",
     "greeting": "Another angler with grand ambitions? Leave your claims at the door. I only record actual results.",
     "advice": "The board measures your performance against fixed records, not against a scripted opponent. Win cleanly and return.",

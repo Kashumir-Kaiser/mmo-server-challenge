@@ -15,7 +15,7 @@ pub fn port_at(x:f32,y:f32,layer:u8)->Option<u8> {
 }
 pub fn fare(destination:u8)->u64 {if destination==0 {0} else {FERRY_FARE}}
 #[derive(serde::Deserialize)]
-pub struct Island { pub id:u8, pub name:String, pub cx:i32, pub cy:i32, pub edge:i32 }
+pub struct Island { pub id:u8, pub cx:i32, pub cy:i32, pub edge:i32 }
 pub fn islands()->&'static [Island] {
     static ISLANDS: std::sync::OnceLock<Vec<Island>> = std::sync::OnceLock::new();
     ISLANDS.get_or_init(|| serde_json::from_str(include_str!("../../../web/central-islands.json")).expect("central island definitions"))
