@@ -90,6 +90,27 @@ function feature(r,p,k,t){
  else if(k==='ribs'){for(let y=7;y<40;y++){const u=y-23,w=Math.floor(12*Math.sqrt(Math.max(0,1-u*u/256)));if(w>0){r(15-w,y,3,1,'#d0cbb1');r(15+w,y,3,1,'#e1d9bd');}}r(4,38,24,3,s.stone);r(15,12,2,24,'#a6a18e');}
  else if(k==='scoreboard'){r(3,16,3,25,wood);r(26,16,3,25,wood);r(1,9,30,25,s.edge);r(3,11,26,21,s.roof);r(4,12,24,3,s.trim);for(let j=0;j<4;j++){r(5,17+j*3,4,1,s.trim);r(12,17+j*3,12-j*2,1,s.wall);}}
 }
+// Connected pond: only exposed banks receive a rim. World-space ripples
+// continue across cells and chunk boundaries; the collision mask is unchanged.
+export function paintConnectedPond(r,x,y,seed,connected,stone){
+  const n=connected(x,y-1),s=connected(x,y+1),w=connected(x-1,y),e=connected(x+1,y);
+  const nw=n&&w&&!connected(x-1,y-1),ne=n&&e&&!connected(x+1,y-1),sw=s&&w&&!connected(x-1,y+1),se=s&&e&&!connected(x+1,y+1);
+  const distance=(u,v)=>Math.min(n?64:v,s?64:32-v,w?64:u,e?64:32-u,nw?Math.hypot(u,v):64,ne?Math.hypot(32-u,v):64,sw?Math.hypot(u,32-v):64,se?Math.hypot(32-u,32-v):64);
+  for(let v=0;v<32;v+=2){
+    let start=0,prev='';
+    for(let u=0;u<=32;u+=2){
+      let color='';
+      if(u<32){
+        const d=distance(u+1,v+1),X=x*32+u,Y=y*32+v,phase=(Math.imul(Math.floor(Y/12)+7,17)>>>0)%47;
+        color=d<2?stone:d<5?'#416b68':d<9?'#527f7b':Y%12<2&&(X+phase)%47<10?'#85b3a4':'#609b91';
+      }
+      if(color!==prev){if(prev)r(start,v,u-start,2,prev);start=u;prev=color;}
+    }
+  }
+  if(seed%5===0&&distance(16,16)>10){
+    r(11,15,9,5,'#497c58');r(12,14,6,2,'#82ad74');r(15,15,2,2,'#e5c4be');r(16,18,3,1,'#385f4e');
+  }
+}
 export function paintSchoolGround(g,sx,sy,x,y,region,seed){
  const i=region.island,t=i.theme,s=styles[t],dx=x-i.cx,dy=y-i.cy;
  const r=(a,b,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+a,sy+b,w,h);};
@@ -116,11 +137,7 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
   // Frontage joins the south road at the exact cell boundary.
   r(10,21,12,11,s.edge);r(12,22,8,10,s.path);
  }else if(region.kind==='feature'&&region.feature==='pond'){
-  r(0,0,32,32,'#527f7b');r(2,2,28,28,'#609b91');
-  for(const [a,b,w,h] of [[0,-1,32,3],[0,30,32,3],[-1,0,3,32],[30,0,3,32]]){const nx=x+(a<0?-1:a===30?1:0),ny=y+(b<0?-1:b===30?1:0);if(centralCell(nx,ny)?.feature!=='pond')r(Math.max(0,a),Math.max(0,b),Math.min(w,32-Math.max(0,a)),Math.min(h,32-Math.max(0,b)),s.stone);}
-  if(seed%3===0){r(8,10,8,5,'#497c58');r(10,9,5,2,'#82ad74');r(12,11,2,2,'#e5c4be');}
-  else {r(15,16,8,2,'#b5c3a0');r(13,15,3,4,'#d3a372');r(18,16,2,1,'#e9d4bb');}
-  r(3+seed%12,24,8,1,'#85b3a4');
+  paintConnectedPond(r,x,y,seed,(a,b)=>{const c=centralCell(a,b);return c?.island===i&&c.feature==='pond';},s.stone);
  }else if(region.kind==='land'&&!region.height){
   // Small irregular clusters instead of stamped full-cell rectangles.
   const col=t===0?'#c6ae72':t===1?'#aab99c':t===2?'#9fc17b':'#99a69d';
