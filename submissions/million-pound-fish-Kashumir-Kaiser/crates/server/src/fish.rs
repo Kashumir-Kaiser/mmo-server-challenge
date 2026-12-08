@@ -2385,6 +2385,7 @@ mod tests {
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Progression},2,false,&mut rng);
         assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&key].master_quests.permits(),0);
         assert_eq!(game.accounts[&key].progression.xp,0);
+        assert_eq!(game.accounts[&key].tackle.snapshot(0).0,0);
         assert_eq!(game.accounts[&key].progression.school_xp,[0;4]);assert_eq!(game.accounts[&key].progression.technique_xp,[0;crate::skills::COUNT]);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Fresh},3,false,&mut rng);
         assert!(!game.boat(1));assert_eq!(game.accounts[&key].cash,0);

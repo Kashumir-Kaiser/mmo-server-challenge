@@ -1147,7 +1147,7 @@ function scene(now) {
       renderMasterProgress();
     }
     if(panel==='inventory'&&ledgerTab==='quests')renderSchoolLedger();
-    if(panel==='shop'){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region,now);tackleUI.render(inventory,region,now);}
+    if(panel==='shop'){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region,now);tackleUI.tick(inventory,region,now);}
     if(panel==='skills')skillUI.renderTree(now);
   }
   if(now-mapAt>=140){

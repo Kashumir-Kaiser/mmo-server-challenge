@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {createCombatUI,validCombat,ATTACKS,COMBAT_PROFILES} from '../web/combat-ui.js';
 const snapshot={stamina:24,stamina_max:24,intensity:4,attack:'steady',line:{tension:20,endurance:100,endurance_max:100,tactic:'reel',chosen:false,last_overload:false,last_exhausted:false,opening:false,reaction:'none'},damage:0,damage_limit:4};
 assert(validCombat(snapshot));assert(!validCombat({...snapshot,stamina:25}));assert(!validCombat({...snapshot,line:{...snapshot.line,tension:100}}));
+assert(validCombat({...snapshot,line:{...snapshot.line,endurance:155,endurance_max:155}}));
+assert(!validCombat({...snapshot,line:{...snapshot.line,endurance:156,endurance_max:156}}));
 const nodes=new Map(),$=id=>{if(!nodes.has(id))nodes.set(id,{dataset:{},setAttribute(){}});return nodes.get(id);};
 const actions=[],ui=createCombatUI($,(op,args)=>actions.push({op,...args}));
 ui.reset();assert($('combat-hud').hidden);

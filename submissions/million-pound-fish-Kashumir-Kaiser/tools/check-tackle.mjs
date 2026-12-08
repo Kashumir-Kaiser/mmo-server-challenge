@@ -29,4 +29,6 @@ assert.deepEqual(actions.at(-1),{op:'equip_component',slot:0,component:3,revisio
 m={...m,kit:[4,[3,0,0,0],2,8]};ui.render(m,0);assert($('tackle-summary').textContent.includes('Dragonheart Flywheel'));
 $('tackle-list').children[0].children[1].onclick();assert.deepEqual(actions.at(-1),{op:'equip_component',slot:0,component:0,revision:2});
 ui.notice('Tackle: Loadout changed. Review your components.');assert(!$('tackle-list').children[0].children[1].disabled);
+const original=$('tackle-list').children;ui.tick(m,0);assert.equal($('tackle-list').children,original);
+$('tackle-list').children[0].children[1].onclick();assert($('tackle-list').children[0].children[1].disabled);now=8001;ui.tick(m,0,now);assert(!$('tackle-list').children[0].children[1].disabled);
 console.log('12 component recipes, rarity gates, exclusive slots, revision confirmations and removal passed.');

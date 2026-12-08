@@ -12,9 +12,10 @@ export function componentState(m,d,region){
   return {owned,equipped,blueprint,boss,location,gear,affordable,canForge:!!m?.kit&&!owned&&blueprint&&boss&&location&&gear&&affordable,canEquip:owned&&!equipped};
 }
 export function createTackleUI($,send,clock=()=>performance.now()){
-  let pending=null,stamp='',lastInventory=null,lastRegion=0;
+  let pending=null,stamp='',lastInventory=null,lastRegion=0,summaryStamp=null;
   function summary(m){
     const k=kitView(m);
+    const key=k.active.join(',');if(key===summaryStamp)return;summaryStamp=key;
     $('tackle-summary').textContent=SLOTS.map((s,i)=>s+': '+(componentById(k.active[i])?.name??'Standard')).join(' · ');
   }
   function render(m,region,now=clock()){
@@ -47,6 +48,7 @@ export function createTackleUI($,send,clock=()=>performance.now()){
     }));
   }
   function notice(text){if(!text.startsWith('Tackle:'))return;pending=null;stamp='';$('tackle-feedback').textContent=text.slice(7).trim();if(lastInventory)render(lastInventory,lastRegion);}
-  function reset(){pending=null;stamp='';lastInventory=null;lastRegion=0;$('tackle-feedback').textContent='';summary(null);}
-  return {render,summary,notice,reset};
+  function tick(m,region,now=clock()){if(m!==lastInventory||region!==lastRegion||(pending&&now-pending.at>8000))render(m,region,now);}
+  function reset(){pending=null;stamp='';lastInventory=null;lastRegion=0;summaryStamp=null;$('tackle-feedback').textContent='';summary(null);}
+  return {render,summary,notice,reset,tick};
 }
