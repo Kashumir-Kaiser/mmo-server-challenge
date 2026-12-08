@@ -1,23 +1,56 @@
 //! Optional, round-driven fishing combat. Starter/common encounters retain
 //! their original checks. All resources live on the active encounter only.
 use serde::{Deserialize,Serialize};
+use std::sync::OnceLock;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize,Default)]
 #[serde(rename_all="snake_case")]
 pub enum Tactic { #[default] Reel, Brace, Release }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize,Default)]
+#[serde(rename_all="snake_case")]
+pub enum Attack { #[default] Steady, Surge, Dive, Armor, Lightning }
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Default)]
+#[serde(rename_all="snake_case")]
+pub enum Reaction { #[default] None, Countered, Pressured, Exposed }
+#[derive(Debug,Deserialize)]
+struct ProfileDef {
+    species:u8,
+    intensity:u8,
+    phases:Vec<Vec<Attack>>,
+}
+#[derive(Deserialize)]
+struct Catalog { profiles:Vec<ProfileDef> }
+fn catalog()->&'static Catalog{
+    static DATA:OnceLock<Catalog>=OnceLock::new();
+    DATA.get_or_init(||{
+        let c:Catalog=serde_json::from_str(include_str!("../../../web/combat.json")).expect("combat catalog");
+        let mut seen=0u32;
+        for p in &c.profiles{
+            assert!((1..=crate::species::COUNT as u8).contains(&p.species));
+            let bit=1u32<<(p.species-1);assert_eq!(seen&bit,0);seen|=bit;
+            assert!((1..=4).contains(&p.intensity));
+            assert_eq!(p.phases.len(),if p.intensity>=3{3}else{1});
+            assert!(p.phases.iter().all(|v|!v.is_empty()&&v.len()<=4&&v.iter().all(|&a|a!=Attack::Steady)));
+        }
+        assert_eq!(c.profiles.len(),13);
+        c
+    })
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Profile { pub intensity:u8 }
+pub struct Profile { pub intensity:u8, species:u8 }
 impl Profile {
     pub fn for_species(species:u8)->Option<Self>{
-        let intensity=match species{
-            6|9|12|15=>1,
-            7|10|13|16=>2,
-            18..=21=>3,
-            17=>4,
-            _=>return None,
-        };
-        Some(Self{intensity})
+        catalog().profiles.iter().find(|p|p.species==species).map(|p|Self{species,intensity:p.intensity})
+    }
+    // No RNG calls: check seeds, catch weights and competition randomness
+    // remain unchanged. A counter is always followed by a steady round.
+    pub fn attack(self,phase:u8,turn:u32)->Attack{
+        let offset=if self.intensity>=3{2}else{1};
+        if turn%3!=offset{return Attack::Steady;}
+        let def=catalog().profiles.iter().find(|p|p.species==self.species).unwrap();
+        let pattern=&def.phases[(phase as usize).min(def.phases.len()-1)];
+        pattern[(turn/3) as usize%pattern.len()]
     }
 }
 #[derive(Clone,Copy,Debug,Serialize)]
@@ -29,11 +62,13 @@ pub struct Line {
     pub chosen:bool,
     pub last_overload:bool,
     pub last_exhausted:bool,
+    pub opening:bool,
+    pub reaction:Reaction,
 }
 impl Line {
     pub fn new(endurance_points:u8)->Self{
         let max=100+endurance_points.min(8)*5;
-        Self{tension:20,endurance:max,endurance_max:max,tactic:Tactic::Reel,chosen:false,last_overload:false,last_exhausted:false}
+        Self{tension:20,endurance:max,endurance_max:max,tactic:Tactic::Reel,chosen:false,last_overload:false,last_exhausted:false,opening:false,reaction:Reaction::None}
     }
     pub fn select(&mut self,tactic:Tactic)->bool{
         if self.chosen{return false;}
@@ -41,8 +76,14 @@ impl Line {
     }
     pub fn next_round(&mut self){self.tactic=Tactic::Reel;self.chosen=false;}
     pub fn productive(&self)->bool{self.tactic!=Tactic::Release}
+    #[cfg(test)]
     pub fn settle(&mut self,profile:Profile,quality:u16,pulls:u32)->Resolution{
+        self.settle_attack(profile,Attack::Steady,quality,pulls,false)
+    }
+    pub fn settle_attack(&mut self,profile:Profile,attack:Attack,quality:u16,pulls:u32,supported:bool)->Resolution{
         let mut r=Resolution{pulls:0,score_pct:0,damage:0};
+        let opening=std::mem::take(&mut self.opening);
+        self.reaction=Reaction::None;
         self.last_overload=false;self.last_exhausted=false;
         if quality==0{
             self.tension=self.tension.saturating_add(12+profile.intensity*4);
@@ -69,6 +110,33 @@ impl Line {
                 }
             }
         }
+        // Openings last for exactly the following round; a miss, Release
+        // or exhausted Reel forfeits the bonus. No shared/free crew damage.
+        if opening&&quality>0&&r.pulls>0&&!self.last_exhausted{
+            r.pulls=r.pulls.saturating_add(1);self.reaction=Reaction::Exposed;
+        }
+        if attack!=Attack::Steady{
+            let countered=quality>0&&match attack{
+                Attack::Steady=>false,
+                Attack::Surge=>self.tactic==Tactic::Brace,
+                Attack::Dive=>self.tactic==Tactic::Release,
+                Attack::Armor=>self.tactic==Tactic::Reel&&quality>=120&&!self.last_exhausted,
+                Attack::Lightning=>self.tactic==Tactic::Release||(self.tactic==Tactic::Brace&&quality>=110),
+            };
+            if countered{self.opening=true;self.reaction=Reaction::Countered;}
+            else{
+                let (tension,fatigue)=match attack{
+                    Attack::Steady|Attack::Armor=>(0u8,0u8),
+                    Attack::Surge=>(18,0),Attack::Dive=>(6,12),Attack::Lightning=>(24,8),
+                };
+                // Shared Line's verified helper protection reduces incoming
+                // attack tension, never the base tension or overload damage.
+                self.tension=self.tension.saturating_add(tension.saturating_sub(if supported{8}else{0}));
+                self.endurance=self.endurance.saturating_sub(fatigue);
+                if attack==Attack::Armor{r.pulls=r.pulls.min(1);}
+                self.reaction=Reaction::Pressured;
+            }
+        }
         // Pressure is independent of missed-check damage. A guard does not
         // protect against an overloaded line, even on a successful check.
         if self.tension>=100{self.tension=60;r.damage=1;self.last_overload=true;}
@@ -81,6 +149,72 @@ pub struct Resolution{pub pulls:u32,pub score_pct:u32,pub damage:u8}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn telegraphs_are_species_and_phase_specific_without_consecutive_attacks(){
+        assert!(Profile::for_species(5).is_none());assert!(Profile::for_species(14).is_none());
+        assert_eq!(Profile::for_species(6).unwrap().attack(0,1),Attack::Surge);
+        assert_eq!(Profile::for_species(9).unwrap().attack(0,1),Attack::Dive);
+        assert_eq!(Profile::for_species(13).unwrap().attack(0,1),Attack::Armor);
+        assert_eq!(Profile::for_species(15).unwrap().attack(0,1),Attack::Lightning);
+        let p=Profile::for_species(17).unwrap();
+        assert_eq!(p.attack(0,2),Attack::Dive);assert_eq!(p.attack(1,2),Attack::Surge);assert_eq!(p.attack(2,2),Attack::Lightning);
+        for species in 1..=21{
+            if let Some(p)=Profile::for_species(species){
+                for phase in 0..3{for turn in 0..100{
+                    if p.attack(phase,turn)!=Attack::Steady{assert_eq!(p.attack(phase,turn+1),Attack::Steady);}
+                }}
+            }
+        }
+    }
+    #[test]
+    fn counters_open_one_personal_window_and_misses_cannot_counter(){
+        let p=Profile::for_species(18).unwrap();let mut l=Line::new(0);
+        l.select(Tactic::Brace);
+        assert_eq!(l.settle_attack(p,Attack::Surge,120,5,false).pulls,3);
+        assert!(l.opening);assert_eq!(l.reaction,Reaction::Countered);
+        l.next_round();assert_eq!(l.settle_attack(p,Attack::Steady,120,5,false).pulls,6);
+        assert!(!l.opening);assert_eq!(l.reaction,Reaction::Exposed);
+        l.next_round();assert_eq!(l.settle_attack(p,Attack::Steady,120,5,false).pulls,5);
+        l.next_round();l.select(Tactic::Release);
+        assert_eq!(l.settle_attack(p,Attack::Dive,120,5,false).pulls,0);assert!(l.opening);
+        l.next_round();l.settle_attack(p,Attack::Steady,0,5,false);assert!(!l.opening);
+        l.next_round();l.select(Tactic::Brace);l.settle_attack(p,Attack::Surge,0,5,false);
+        assert!(!l.opening);assert_eq!(l.reaction,Reaction::Pressured);
+    }
+    #[test]
+    fn armor_lightning_and_helper_protection_have_distinct_effects(){
+        let p=Profile::for_species(21).unwrap();
+        let mut l=Line::new(0);assert_eq!(l.settle_attack(p,Attack::Armor,119,5,false).pulls,1);
+        assert!(!l.opening);
+        l.next_round();assert_eq!(l.settle_attack(p,Attack::Armor,120,5,false).pulls,5);assert!(l.opening);
+        let mut a=Line::new(0);let mut b=a;
+        a.settle_attack(p,Attack::Lightning,120,5,false);b.settle_attack(p,Attack::Lightning,120,5,true);
+        assert_eq!(a.tension-b.tension,8);assert_eq!(a.endurance,b.endurance);assert!(!b.opening);
+        let mut l=Line::new(0);l.select(Tactic::Brace);l.settle_attack(p,Attack::Lightning,109,5,false);assert!(!l.opening);
+        l.next_round();l.select(Tactic::Brace);l.settle_attack(p,Attack::Lightning,110,5,false);assert!(l.opening);
+    }
+    #[test]
+    fn deliberate_play_can_clear_every_boss_with_low_level_gear(){
+        for species in 17..=21{
+            let p=Profile::for_species(species).unwrap();let mut l=Line::new(0);let mut rounds=0;
+            for phase in 0..3{
+                let mut remaining=40u32;let mut turn=0;
+                while remaining>0{
+                    rounds+=1;assert!(rounds<300,"species {species}");l.next_round();
+                    let attack=p.attack(phase,turn);turn+=1;
+                    let tactic=match attack{
+                        Attack::Surge=>Tactic::Brace,
+                        Attack::Dive|Attack::Lightning=>Tactic::Release,
+                        _ if l.endurance<20||l.tension>=70=>Tactic::Release,
+                        _=>Tactic::Reel,
+                    };l.select(tactic);
+                    let r=l.settle_attack(p,attack,120,2,false);
+                    assert_eq!(r.damage,0,"species {species}, attack {attack:?}");
+                    remaining=remaining.saturating_sub(r.pulls);
+                }
+            }
+        }
+    }
     #[test]
     fn resources_are_bounded_and_tactics_require_verified_hits(){
         let p=Profile::for_species(17).unwrap();let mut l=Line::new(8);

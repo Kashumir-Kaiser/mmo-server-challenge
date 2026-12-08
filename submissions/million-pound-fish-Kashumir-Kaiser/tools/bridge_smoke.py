@@ -194,9 +194,14 @@ async def fish(crew, leader, boss=False):
             combat=personal.get('combat')
             if combat:
                 line=combat['line']
-                if line['endurance']<20 or line['tension']>=70:
-                    await p.act('tactic',round=f['round'],tactic='release')
+                attack=combat['attack']
+                assert attack in ('steady','surge','dive','armor','lightning')
+                tactic=('brace' if attack=='surge' else 'release'
+                        if attack in ('dive','lightning') or line['endurance']<20 or line['tension']>=70 else None)
+                if tactic:
+                    await p.act('tactic',round=f['round'],tactic=tactic)
                     await p.until(lambda: p.latest.get('combat_state',{}).get('round')==f['round'])
+                    assert p.latest['combat_state']['combat']['line']['tactic']==tactic
             earliest = 5 if p is leader else 35
             if f['kind'] == 0:
                 last = next(t for t in range(earliest, 115) if abs((f['seed'] + 3*t) % 64 - 32) < 3)

@@ -443,3 +443,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .combat-status{display:flex;justify-content:space-between;color:#aac4bd;font-size:10px}#combat-cue{font-size:10px;color:#f5d4a0;margin:3px 0}
 .combat-tactics{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;pointer-events:auto}.combat-tactics button{padding:4px 3px;font-size:11px;min-height:26px}.combat-tactics button[data-active=true]{border-color:#f3ce80;color:#f3ce80}
 @media(max-height:480px){#combat-hud{margin-top:2px;padding:2px 0}.combat-meter{margin:1px 0}.combat-tactics button{min-height:21px;padding:2px}#combat-cue{margin:1px 0}}
+
+.combat-telegraph{display:grid;gap:2px;margin:0 0 5px}.combat-telegraph strong{color:#b8d5ce;font:700 12px Georgia,serif}.combat-telegraph strong[data-attack]:not([data-attack=steady]){color:#ffd18a;letter-spacing:.02em}.combat-telegraph small{font-size:10px;color:#c8dbd1;line-height:1.25}.combat-telegraph b{color:#a9e99c;font-size:10px}#combat-reaction{color:#e5ba8b}#combat-reaction:empty{display:none}

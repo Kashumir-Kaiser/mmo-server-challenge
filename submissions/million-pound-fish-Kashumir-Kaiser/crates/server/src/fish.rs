@@ -146,6 +146,8 @@ struct Fight {
     remaining: u32,
     phase_max:u32,
     combat:Option<crate::combat::Profile>,
+    combat_turn:u32,
+    attack:crate::combat::Attack,
     round: u64,
     seed: u16,
     kind: u8,
@@ -406,7 +408,7 @@ impl Fishery {
     }
     fn combat_snapshot(f:&Fight,m:&Member,g:&Gear)->Value{
         json!({"stamina":f.remaining,"stamina_max":f.phase_max.max(f.remaining),
-            "intensity":f.combat.map_or(0,|p|p.intensity),"line":m.combat,
+            "intensity":f.combat.map_or(0,|p|p.intensity),"attack":f.attack,"line":m.combat,
             "damage":m.breaks,"damage_limit":g.progression.line_limit(g.line)})
     }
     fn broadcast(&mut self, f: &Fight) {
@@ -430,6 +432,8 @@ impl Fishery {
         let gear = self.accounts.get_mut(&self.tokens[&f.owner]).unwrap();
         f.kind = gear.next_check(rng);
         f.seed = rng.below(match f.kind { 0 => 64, 2 => 729, 3 | 4 => 65536, _ => unreachable!("retired check kind") }) as u16;
+        f.attack=f.combat.map_or(crate::combat::Attack::Steady,|p|p.attack(f.phase,f.combat_turn));
+        f.combat_turn=f.combat_turn.saturating_add(1);
         f.start = tick + 8;
         f.end = f.start + check_limit(f.kind) as u32 + 4;
         for m in &mut f.members {
@@ -744,6 +748,8 @@ impl Fishery {
                     remaining:fish.pulls,
                     phase_max:fish.pulls,
                     combat:crate::combat::Profile::for_species(fish.species),
+                    combat_turn:0,
+                    attack:crate::combat::Attack::Steady,
                     round: 0,
                     seed: 0,
                     kind: 0,
@@ -966,6 +972,7 @@ impl Fishery {
         let paired_hit=f.members.iter().any(|m|m.id==owner&&productive(m))&&f.members.iter().any(|m|m.role==2&&productive(m));
         let (crew_pct,owner_guard)=f.members.iter().fold((0u32,false),|(bonus,guard),m|{
             let (b,g)=m.skills.team(m.answer.map_or(0,|a|a.1));
+            let b=if f.combat.is_some()&&!m.combat.productive(){0}else{b};
             (bonus.max(b),guard||g)
         });
         for (rank, i) in ranks.into_iter().enumerate() {
@@ -991,12 +998,12 @@ impl Fishery {
                     m.breaks=m.breaks.saturating_sub(effect.repair);
                 }
                 let (effective,score)=if let Some(profile)=f.combat{
-                    let result=m.combat.settle(profile,q,effective);
+                    let result=m.combat.settle_attack(profile,f.attack,q,effective,m.id==owner&&owner_guard);
                     // A repair can only address damage incurred earlier.
                     m.breaks=m.breaks.saturating_add(result.damage);
                     // Release never awards contribution or pull damage, even
                     // when a phase bonus or offensive technique is prepared.
-                    if !m.combat.productive()&&(effect.score_pct>0||effect.pulls>0){effect.applied=false;}
+                    if !m.combat.productive()&&(effect.score_pct>0||effect.pulls>0||armed==11){effect.applied=false;}
                     (result.pulls,score*result.score_pct/100)
                 }else{(effective,score)};
                 m.score=m.score.saturating_add(score);
@@ -1009,7 +1016,7 @@ impl Fishery {
                     m.breaks=m.breaks.saturating_add(1);
                 }
                 m.breaks=m.breaks.saturating_add(effect.extra_damage+phase.map_or(0,|p|p.miss_damage));
-                if let Some(profile)=f.combat{let result=m.combat.settle(profile,0,0);m.breaks=m.breaks.saturating_add(result.damage);}
+                if let Some(profile)=f.combat{let result=m.combat.settle_attack(profile,f.attack,0,0,m.id==owner&&owner_guard);m.breaks=m.breaks.saturating_add(result.damage);}
             }
             if armed!=0{
                 if effect.applied{m.applied_skills|=1u16<<(armed-1);}
@@ -1036,12 +1043,14 @@ impl Fishery {
             f.phase+=1;
             f.remaining=regional_boss.unwrap().phases[f.phase as usize].pulls+(f.members.len()-1) as u32;
             f.phase_max=f.remaining;
+            f.combat_turn=0;
             self.round(f,tick,rng);return;
         }
         if f.remaining == 0 && f.species == crate::species::LEVIATHAN && f.phase < 2 {
             f.phase += 1;
             f.remaining = crate::balance::leviathan_pulls(f.phase) + (f.members.len() - 1) as u32;
             f.phase_max=f.remaining;
+            f.combat_turn=0;
             self.round(f, tick, rng);
             return;
         }
@@ -1716,6 +1725,42 @@ mod tests {
                 assert!(!game.out.iter().any(|(id, m)| *id == 2 && m["type"] == "payout"));
             }
         }
+    }
+    #[test]
+    fn attack_telegraph_and_opening_are_authoritative_personal_and_round_bound(){
+        use crate::combat::{Attack,Tactic,Reaction};
+        let mut game=Fishery::default();let mut rng=SplitMix64(134);
+        let at=Place{x:1050.,y:1050.,layer:2,still:true};
+        for id in 1..=2{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
+            g.first_fish=FirstFish::Complete;g.blank=1;g.line=4;
+        }
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        game.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
+        game.act(2,at,None,Action::Join{target:1},3,false,&mut rng);
+        for tick in [20,40]{
+            let f=game.fights.get_mut(&1).unwrap();assert_eq!(f.attack,Attack::Steady);
+            for m in &mut f.members{m.answer=Some((10,150));}
+            game.resolve(1,tick,&mut rng);
+        }
+        let round=game.fights[&1].round;assert_eq!(game.fights[&1].attack,Attack::Dive);
+        assert!(game.out.iter().any(|(id,m)|*id==1&&m["type"]=="fight"&&m["round"]==round&&m["combat"]["attack"]=="dive"));
+        game.act(1,at,None,Action::Tactic{round,tactic:Tactic::Release},41,false,&mut rng);
+        {
+            let f=game.fights.get_mut(&1).unwrap();for m in &mut f.members{m.answer=Some((10,150));}
+        }
+        game.resolve(1,60,&mut rng);
+        {
+            let f=game.fights.get_mut(&1).unwrap();assert_eq!(f.attack,Attack::Steady);
+            assert!(f.members[0].combat.opening);assert!(!f.members[1].combat.opening);
+            assert_eq!(f.members[0].combat.reaction,Reaction::Countered);
+            assert_eq!(f.members[1].combat.reaction,Reaction::Pressured);
+            f.remaining=20;for m in &mut f.members{m.answer=Some((10,150));}
+        }
+        game.resolve(1,80,&mut rng);
+        let f=&game.fights[&1];assert_eq!(f.remaining,15);
+        assert_eq!(f.members[0].combat.reaction,Reaction::Exposed);assert!(!f.members[0].combat.opening);
     }
     #[test]
     fn combat_release_suppresses_offense_and_repairs_precede_overload(){

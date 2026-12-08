@@ -1,0 +1,213 @@
+{
+  "attacks": {
+    "steady": {
+      "name": "Steady current",
+      "counter": "Any tactic",
+      "description": "Normal resistance. Manage your resources."
+    },
+    "surge": {
+      "name": "Violent surge",
+      "counter": "Brace (X)",
+      "description": "A verified Brace counters the surge. Otherwise +18 tension."
+    },
+    "dive": {
+      "name": "Deep dive",
+      "counter": "Release (C)",
+      "description": "A verified Release follows the dive. Otherwise lose 12 endurance and gain 6 tension."
+    },
+    "armor": {
+      "name": "Armored defense",
+      "counter": "Reel (Z), quality 120+",
+      "description": "A strong verified Reel exposes a weak point. Other hits remove at most one stamina; no bonus on Release."
+    },
+    "lightning": {
+      "name": "Lightning charge",
+      "counter": "Release (C) or Brace (X), quality 110+",
+      "description": "A verified Release or high-quality Brace counters the charge. Otherwise +24 tension and lose 8 endurance."
+    }
+  },
+  "profiles": [
+    {
+      "species": 6,
+      "intensity": 1,
+      "name": "Emberfin rush",
+      "phases": [
+        [
+          "surge"
+        ]
+      ]
+    },
+    {
+      "species": 7,
+      "intensity": 2,
+      "name": "Horned assault",
+      "phases": [
+        [
+          "armor",
+          "surge"
+        ]
+      ]
+    },
+    {
+      "species": 9,
+      "intensity": 1,
+      "name": "Flowing retreat",
+      "phases": [
+        [
+          "dive"
+        ]
+      ]
+    },
+    {
+      "species": 10,
+      "intensity": 2,
+      "name": "Mirror defense",
+      "phases": [
+        [
+          "dive",
+          "armor"
+        ]
+      ]
+    },
+    {
+      "species": 12,
+      "intensity": 1,
+      "name": "Ray's sweeping wake",
+      "phases": [
+        [
+          "surge",
+          "dive"
+        ]
+      ]
+    },
+    {
+      "species": 13,
+      "intensity": 2,
+      "name": "Shell fortress",
+      "phases": [
+        [
+          "armor"
+        ]
+      ]
+    },
+    {
+      "species": 15,
+      "intensity": 1,
+      "name": "Lightning ambush",
+      "phases": [
+        [
+          "lightning"
+        ]
+      ]
+    },
+    {
+      "species": 16,
+      "intensity": 2,
+      "name": "Predator's charge",
+      "phases": [
+        [
+          "lightning",
+          "surge"
+        ]
+      ]
+    },
+    {
+      "species": 17,
+      "intensity": 4,
+      "name": "Abyssal sovereign",
+      "phases": [
+        [
+          "dive",
+          "surge"
+        ],
+        [
+          "surge",
+          "dive",
+          "armor"
+        ],
+        [
+          "lightning",
+          "armor",
+          "dive"
+        ]
+      ]
+    },
+    {
+      "species": 18,
+      "intensity": 3,
+      "name": "Dragon's wrath",
+      "phases": [
+        [
+          "armor",
+          "surge"
+        ],
+        [
+          "surge"
+        ],
+        [
+          "surge",
+          "armor",
+          "lightning"
+        ]
+      ]
+    },
+    {
+      "species": 19,
+      "intensity": 3,
+      "name": "Twin currents",
+      "phases": [
+        [
+          "dive",
+          "armor"
+        ],
+        [
+          "dive",
+          "surge"
+        ],
+        [
+          "armor",
+          "dive",
+          "lightning"
+        ]
+      ]
+    },
+    {
+      "species": 20,
+      "intensity": 3,
+      "name": "Guardian's bulwark",
+      "phases": [
+        [
+          "armor"
+        ],
+        [
+          "surge",
+          "dive"
+        ],
+        [
+          "armor",
+          "surge"
+        ]
+      ]
+    },
+    {
+      "species": 21,
+      "intensity": 3,
+      "name": "Storm predator",
+      "phases": [
+        [
+          "lightning",
+          "surge"
+        ],
+        [
+          "lightning",
+          "dive"
+        ],
+        [
+          "lightning",
+          "surge",
+          "armor"
+        ]
+      ]
+    }
+  ]
+}
