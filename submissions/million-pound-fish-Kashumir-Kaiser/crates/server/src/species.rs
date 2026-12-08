@@ -66,6 +66,12 @@ pub fn select(region:Option<u8>,shoal:bool,boss:bool,rng:&mut SplitMix64)->Catch
     }
     Catch{species:chosen.id,weight,value:10+weight/4,pulls:3}
 }
+pub fn regional_shoal(x:f32,y:f32,layer:u8)->bool{
+    layer==1&&crate::harbor::islands().iter().any(|i|{
+        let dx=x-(i.cx+i.edge+9) as f32*25.-12.5;let dy=y-i.cy as f32*25.-12.5;
+        dx*dx+dy*dy<=75.*75.
+    })
+}
 pub fn regional_drop(id:u8)->Option<(usize,u32)>{
     let s=definition(id)?;
     if (1..=4).contains(&s.region){Some(((s.region-1) as usize,s.part_yield as u32))}else{None}

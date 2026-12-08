@@ -1,6 +1,6 @@
 // A shared explored-cell atlas drives both map views. Panning only samples it.
 import { beachBand, ridgeHeight, palmCell } from './world-layout.js';
-import {centralCell,centralBeach} from './central-islands.js';
+import {centralCell,centralBeach,CENTRAL_ISLANDS,centralShoal} from './central-islands.js';
 import {masterHomeAt} from './masters.js';
 import { trenchDepth, trenchSurfaceColors } from './island-art.js';
 const GRID=400,CELL=25,FOG="#1d343f";
@@ -69,6 +69,7 @@ export function harborChart(mini,chart,storage){
       if(outline){pen.fillStyle=outline;pen.fillRect(Math.round(px-size/2-1),Math.round(py-size/2-1),size+2,size+2);}
       pen.fillStyle=color;pen.fillRect(Math.round(px-size/2),Math.round(py-size/2),size,size);
     }
+    for(const i of CENTRAL_ISLANDS){const p=centralShoal(i);dot(p.x,p.y,'#9ad6ad',4,'#315e62');}
     for(const p of peers.values())dot(p.x,p.y,(p.flags&3)===layer?'#91dfd2':'#7fa8b0',3,'#244a50');
     if(goal&&known(goal.x,goal.y)){
       const [px,py]=pos(goal.x,goal.y);

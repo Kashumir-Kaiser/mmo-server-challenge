@@ -1,6 +1,7 @@
 // Client-only pixel art. All artwork is rasterized once into a shared atlas.
 // Nothing here reads/writes network state, collision, or game rules.
 import { fishFamily } from './fish-visuals.js';
+import {createSpeciesArt} from './species-art.js';
 import { createDeepArt } from './deep-art.js';
 import { createBossArt, bossPose, landingDuration } from './boss-art.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
@@ -9,7 +10,7 @@ import { villageFill, createVillageFillArt } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell } from './world-layout.js';
 import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
-import {CENTRAL_ISLANDS,centralCell,centralShape,centralBounds,centralBeach,centralPort,centralShop,walkLayer} from './central-islands.js';
+import {CENTRAL_ISLANDS,centralCell,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
 import {MASTERS,masterPosition,masterHomeAt} from './masters.js';
 import {createMasterArt} from './master-art.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
@@ -20,7 +21,7 @@ const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w
 
 export function createWorldArt(ctx, mask, village) {
   let W = 384, H = 256;
-  const masterArt=createMasterArt();
+  const masterArt=createMasterArt(),speciesArt=createSpeciesArt();
   const atlas = canvas(512,1280), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
   function sprite(w,h,paint) {
@@ -510,11 +511,11 @@ export function createWorldArt(ctx, mask, village) {
   }
   const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt(),palms=createPalmArt(sprite);
   let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0;
-  function fishPortrait(target,weight){
+  function fishPortrait(target,weight,species){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
     if(weight===1000000){bossArt.portrait(g,target.width,target.height);return;}
     const s=fish[fishFamily(weight)][0],scale=Math.max(1,Math.min(3,Math.floor(Math.min(target.width/s.w,target.height/s.h))));
-    blit(g,s,(target.width-s.w*scale)/2,(target.height-s.h*scale)/2,scale);
+    if(!speciesArt.blit(g,species,0,(target.width-s.w*scale)/2,(target.height-s.h*scale)/2,scale))blit(g,s,(target.width-s.w*scale)/2,(target.height-s.h*scale)/2,scale);
   }
 
   // The bounded chunk cache keeps static terrain/decoration off the frame's draw loop.
@@ -701,7 +702,10 @@ export function createWorldArt(ctx, mask, village) {
         const tile=coastTile(x,y);
         paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
-        if(!submerged&&(m===2||m===6)&&!tile?.band&&h%5===0)c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
+        if(!submerged&&m===2&&centralShoalAt((x+.5)*25,(y+.5)*25,1)){
+          g.fillStyle='#6fbba0';g.fillRect(sx+4+h%9,sy+5+(h>>>8)%15,4,1);g.fillStyle='#bddcbd';g.fillRect(sx+20,sy+18,2,1);
+          c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
+        }else if(!submerged&&(m===2||m===6)&&!tile?.band&&h%5===0)c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
       }
     }
     chunks.set(key,c);return c;
@@ -1012,12 +1016,12 @@ export function createWorldArt(ctx, mask, village) {
     }
     if(name){const label=()=>{const labelY=py-(layer===1?25:30);ctx.font='8px monospace';ctx.textAlign='center';ctx.fillStyle='#18363b';ctx.fillText(name,px+1,labelY+1);ctx.fillStyle='#f8e8c2';ctx.fillText(name,px,labelY);};if(labels)labels.push(label);else label();}
   }
-  function catchFish(now,x,y,weight,pose=fishingPose(now,weight,now%60000,1)){
+  function catchFish(now,x,y,weight,pose=fishingPose(now,weight,now%60000,1),species){
     if(pose.cast||pose.extension<.6)return;
     if(weight===1000000){bossArt.drawEncounter(ctx,x,y,pose);return;}
     const s=fish[fishFamily(weight)][pose.tail],scale=pose.scale;
     const px=x+pose.dx,py=y+pose.dy;
-    blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
+    if(!speciesArt.blit(ctx,species,pose.tail,px-s.w*scale/2,py-s.h*scale/2,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     // Fin and tail spray strengthens with the visual pull. No particle objects.
     if(pose.tension>.4){
       const count=pose.load>.85?8:4;
@@ -1029,12 +1033,12 @@ export function createWorldArt(ctx, mask, village) {
       }
     }
   }
-  function landed(now,x,y,weight,age){
+  function landed(now,x,y,weight,age,species){
     if(age<0||age>landingDuration(weight))return;
     if(weight===1000000){bossArt.landed(ctx,x,y,age);return;}
     const t=age/780,scale=1,s=fish[fishFamily(weight)][Math.floor(age/95)%5];
     const px=x+55*(1-t),py=y+18*(1-t)-Math.sin(Math.PI*t)*28;
-    blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
+    if(!speciesArt.blit(ctx,species,Math.floor(age/95)%5,px-s.w*scale/2,py-s.h*scale/2,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
   }
   return {masterPortrait:masterArt.portrait,world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};

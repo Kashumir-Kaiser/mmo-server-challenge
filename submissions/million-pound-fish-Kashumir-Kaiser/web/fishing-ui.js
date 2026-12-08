@@ -1,5 +1,6 @@
 // Presentation only. The server independently validates all check logs.
 import { sequence, needle, quality, checkLimit, MEMORY_HIDE_TICK, MEMORY_INPUT_TICK } from "./check.js";
+import {fishName,speciesById} from "./fish-visuals.js";
 // A STATE packet may advance the tick before the next animation frame.
 // Require two consecutive scene callbacks with the answer concealed, AND
 // the server's recall threshold. Never unlock from the packet handler alone.
@@ -71,7 +72,9 @@ export function createFishingUI($,drawPortrait){
     }
     const boss=m.weight===1000000;
     hud.classList.toggle("legend",boss);
-    $("fight-title").textContent=boss?"Million-Pound Fish":"Fish on the line";
+    const species=speciesById(m.species);
+    $("fight-title").textContent=species?.name??(boss?"Million-Pound Fish":"Fish on the line");
+    hud.dataset.rarity=species?.rarity??"";
     $("fight-weight").textContent=m.weight.toLocaleString()+" lb";
     $("fight-pulls").textContent=m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
     $("fight-phases").hidden=!boss;
@@ -120,10 +123,12 @@ export function createFishingUI($,drawPortrait){
     result.dataset.tone=v.tone;
     $("catch-title").textContent=v.title;
     $("catch-detail").textContent=v.detail;
-    $("catch-weight").textContent=v.weight===null?"":v.weight.toLocaleString()+" lb";
+    const species=speciesById(m.species);
+    $("catch-weight").textContent=v.weight===null?"":(species?species.name+" · ":"")+v.weight.toLocaleString()+" lb";
+    result.dataset.rarity=species?.rarity??"";
     $("catch-score").textContent=v.score===null?"":"Contribution "+v.score.toLocaleString();
     const canvas=$("catch-art");canvas.hidden=v.weight===null;
-    if(v.weight!==null)drawPortrait(canvas,v.weight);
+    if(v.weight!==null)drawPortrait(canvas,v.weight,m.species);
     // Reinsert the animation state on each confirmed outcome.
     result.hidden=true;result.dataset.show="";result.hidden=false;
     until=now+4200;

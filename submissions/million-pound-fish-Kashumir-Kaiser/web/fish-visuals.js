@@ -4,3 +4,13 @@ export function fishFamily(weight){
   // Stable visual family only; no species, RNG, or payout changes.
   return (Math.imul(weight|0,0x9e3779b1)>>>29)%4;
 }
+
+import data from './species.json' with {type:'json'};
+export const SPECIES=data;
+export const speciesById=id=>Number.isInteger(id)&&SPECIES[id-1]?.id===id?SPECIES[id-1]:null;
+export const fishName=(weight,id)=>speciesById(id)?.name??(weight===1000000?'Million-Pound Fish':'Fish');
+export const fishArtKey=(weight,id)=>weight===1000000?'legend':speciesById(id)?'species:'+id:'family:'+fishFamily(weight);
+export const isDiscovered=(bits,id)=>Boolean(speciesById(id)&&(bits&(1<<(id-1))));
+export const HABITATS=['Ternhaven & open water','Dragonhook','Yin-Yang','Jade Current','Stormfang','Leviathan Trench'];
+export const PART_NAMES=['Dragon scales','Mirror pearls','Jade shell fragments','Storm spines'];
+export const fishWeightRange=s=>s.min===s.max?s.min.toLocaleString()+' lb':s.min.toLocaleString()+'–'+s.max.toLocaleString()+' lb';

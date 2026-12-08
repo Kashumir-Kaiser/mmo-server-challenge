@@ -65,3 +65,12 @@ export function boardingLayer(mask,layer){
   if(mask===10&&(layer===3||layer===1))return layer===1?3:1;
   return null;
 }
+
+export const centralShoal=i=>({x:(i.cx+i.edge+9+.5)*25,y:(i.cy+.5)*25});
+export function centralWaterRegion(x,y){
+  return CENTRAL_ISLANDS.find(i=>(x-(i.cx+.5)*25)**2+(y-(i.cy+.5)*25)**2<=900**2)??null;
+}
+export function centralShoalAt(x,y,layer){
+  if(layer!==1)return null;
+  return CENTRAL_ISLANDS.find(i=>{const p=centralShoal(i);return (x-p.x)**2+(y-p.y)**2<=75**2;})??null;
+}

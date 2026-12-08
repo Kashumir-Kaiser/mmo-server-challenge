@@ -468,7 +468,7 @@ impl Fishery {
                 }
                 let boss = place.layer == 2;
                 let region=crate::quest::region(place.x,place.y,place.layer);
-                let fish=crate::species::select(region,shoal,boss,rng);
+                let fish=crate::species::select(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),boss,rng);
                 let f = Fight {
                     owner: id,
                     place,

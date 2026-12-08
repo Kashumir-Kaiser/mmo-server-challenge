@@ -1,6 +1,6 @@
 // Harbor presentation. This journal is local to the current connection,
 // not an authoritative lifetime record or replacement for the creel.
-import { fishFamily } from './fish-visuals.js';
+import { fishArtKey,fishName,speciesById } from './fish-visuals.js';
 export function makeJournal(limit=40){
   let rows=[],caught=0,crew=0,ended=0,best=0,coins=0,legends=0;
   function reset(){rows=[];caught=0;crew=0;ended=0;best=0;coins=0;legends=0;}
@@ -9,7 +9,7 @@ export function makeJournal(limit=40){
     let row;
     if(m.type==='payout'){
       const personal=m.winner===me;
-      row={kind:personal?'catch':'share',weight:m.weight,score:m.score,cash:m.cash,place,now};
+      row={kind:personal?'catch':'share',weight:m.weight,species:m.species,score:m.score,cash:m.cash,place,now};
       if(personal){caught++;best=Math.max(best,m.weight);if(m.weight===1000000)legends++;}
       else{crew++;coins+=m.cash;}
     }else if(m.type==='ended'){row={kind:'end',reason:m.text,place,now};ended++;}
@@ -50,11 +50,11 @@ export function commissionInfo(inventory,tick){
 }
 export function createHarborUI($,art){
   const journal=makeJournal(),thumbs=new Map();
-  function thumbnail(weight){
-    const family=fishFamily(weight);
+  function thumbnail(weight,species){
+    const family=fishArtKey(weight,species);
     if(!thumbs.has(family)){
       const canvas=document.createElement('canvas');canvas.width=114;canvas.height=60;
-      art.fishPortrait(canvas,weight);
+      art.fishPortrait(canvas,weight,species);
       thumbs.set(family,canvas.toDataURL('image/png'));
     }
     const image=document.createElement('img');image.src=thumbs.get(family);image.alt='';image.width=114;image.height=60;
@@ -65,10 +65,10 @@ export function createHarborUI($,art){
     if(cls)node.className=cls;if(content!==undefined)node.textContent=content;return node;
   }
   function creel(m){
-    const rows=m.items.map(([weight,value])=>{
+    const rows=m.items.map(([weight,value,species])=>{
       const li=el('li','creel-slot');
       if(weight===1000000)li.classList.add('legend-slot');
-      li.append(thumbnail(weight),el('strong','slot-weight',weight.toLocaleString()+' lb'),el('small','slot-value',value.toLocaleString()+' coins'));
+      li.append(thumbnail(weight,species),el('strong','slot-weight',(speciesById(species)?fishName(weight,species)+' · ':'')+weight.toLocaleString()+' lb'),el('small','slot-value',value.toLocaleString()+' coins'));
       if(weight===1000000)li.append(el('small','slot-legend','Legendary catch'));
       return li;
     });
@@ -87,9 +87,9 @@ export function createHarborUI($,art){
     $('journal-empty').hidden=s.rows.length!==0;
     const rows=s.rows.map(v=>{
       const li=el('li','journal-row');
-      if(v.weight)li.append(thumbnail(v.weight));else li.append(el('div','journal-end-mark','×'));
+      if(v.weight)li.append(thumbnail(v.weight,v.species));else li.append(el('div','journal-end-mark','×'));
       const content=el('div','journal-content');
-      const title=v.kind==='catch'?v.weight.toLocaleString()+' lb landed':v.kind==='share'?v.weight.toLocaleString()+' lb · crew catch':v.reason;
+      const title=v.kind==='end'?v.reason:(speciesById(v.species)?fishName(v.weight,v.species)+' · ':'')+v.weight.toLocaleString()+' lb '+(v.kind==='catch'?'landed':'· crew catch');
       const detail=v.kind==='catch'?'Contribution '+v.score.toLocaleString():v.kind==='share'?v.cash.toLocaleString()+' coins · contribution '+v.score.toLocaleString():'Line ended';
       content.append(el('strong','',title),el('small','',detail),el('small','journal-location',v.place+' · '+new Date(v.now).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})));
       li.append(content);return li;
@@ -101,7 +101,7 @@ export function createHarborUI($,art){
     $('shop-cash').textContent=m.cash.toLocaleString();
     $('shop-mat').textContent=m.material.toLocaleString();
     $('shop-count').textContent=m.count.toLocaleString();
-    $('shop-catch-image').replaceChildren(...(m.fish?[thumbnail(m.fish[0])]:[]));
+    $('shop-catch-image').replaceChildren(...(m.fish?[thumbnail(m.fish[0],m.fish[2])]:[]));
     $('shop-catch-card').classList.toggle('empty',!m.fish);
     for(const name of ['blank','line']){
       const level=m[name],steps=$('tier-'+name).children;

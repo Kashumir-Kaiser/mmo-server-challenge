@@ -348,3 +348,16 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #school-quest-list>section{margin:12px 0 20px;}
 .school-ledger-row[data-state=locked]{opacity:.75;}
 .school-ledger-row[data-state=cooldown] small{color:#ddb985;}
+
+/* Account fish atlas: no image generation outside the open panel. */
+.ledger-tabs{grid-template-columns:repeat(3,minmax(0,1fr));}
+.regional-parts{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:10px 0;}
+.regional-parts>div{background:#203d42;padding:8px;border:1px solid #48666b;display:flex;justify-content:space-between;align-items:center;gap:5px;}
+.species-card{display:flex;gap:10px;align-items:center;border-bottom:1px solid #46656a;padding:9px 0;}
+.species-card canvas{image-rendering:pixelated;flex:none;background:#28494d;border:1px solid #56787b;}
+.species-card strong,.species-card small{display:block;}
+.species-card p{font-size:.8em;margin:4px 0;}
+.species-card[data-known=false]{opacity:.72;}
+.species-card[data-rarity=Rare] small,[data-rarity=Rare] #fight-title{color:#dcb7ed;}
+.species-card[data-rarity=Legendary] small{color:#f4ce83;}
+.species-card[data-rarity=Uncommon] small{color:#a9d5ba;}
