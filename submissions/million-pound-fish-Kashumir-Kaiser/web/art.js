@@ -10,7 +10,7 @@ import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paint
 import { createVillageFillArt } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter } from './world-layout.js';
-import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
+import { paintBeach, beachTransition, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralHeight,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
 import {NPCS,masterPosition,masterHomeAt} from './masters.js';
 import {createMasterArt} from './master-art.js';
@@ -618,8 +618,8 @@ export function createWorldArt(ctx, mask, village) {
           if(x===i.cx+i.edge+1)decor('sign',4,2,{theme:t});
           if(x===i.cx+i.edge+2)decor('lamp',3,-14,{theme:t});
         }else{
-          if(region.height>0)paintHighland(g,sx,sy,x,y,h,region.height,centralHeight,t,(a,b)=>centralCell(a,b)?.kind==='rock');
-          else if(beach)paintBeach(g,sx,sy,x,y,h,beach);
+          if(region.height>0)paintHighland(g,sx,sy,x,y,h,region.height,centralHeight,t,(a,b)=>centralCell(a,b)?.kind==='rock',i.colors[0]);
+          else if(beach||beachTransition(x,y,centralBeach))paintBeach(g,sx,sy,x,y,h,beach,centralBeach,centralShape,i.colors[0],3);
           else {
             g.fillStyle=i.colors[0];g.fillRect(sx,sy,TILE,TILE);
             g.fillStyle=i.colors[1];for(let a=0;a<5;a++)g.fillRect(sx+2+(h+a*17)%27,sy+2+((h>>>8)+a*11)%27,2,1);
@@ -645,7 +645,7 @@ export function createWorldArt(ctx, mask, village) {
         const tile=coastTile(x,y);
         const beach=beachBand(x,y),height=ridgeHeight(x,y);
         if(height>0)paintHighland(g,sx,sy,x,y,h,height);
-        else if(beach)paintBeach(g,sx,sy,x,y,h,beach);
+        else if(beach||beachTransition(x,y))paintBeach(g,sx,sy,x,y,h,beach);
         else blit(g,land[h%3],sx,sy);
         paintCoast(g,x,y,sx,sy,tile,m);
         if(palmCell(x,y)){
