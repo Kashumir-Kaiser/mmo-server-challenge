@@ -76,23 +76,26 @@ export function createWorldArt(ctx, mask, village) {
   sg.imageSmoothingEnabled=false;
   const groundColors=['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#edd3a0','#ebd09c','#ead1a0'];
   const waterColors=['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a'];
-  const palette=groundColors.concat(waterColors);
+  const palette=groundColors.concat(waterColors,['#b7b092','#a6b29b','#91ad9e']);
   function bakeCoast(pattern){
     if(bakedPatterns.has(pattern))return;
     bakedPatterns.add(pattern);
     const px=(pattern%16)*TILE,py=Math.floor(pattern/16)*TILE,dry=Boolean(pattern&16);
-    const opposite=[];
-    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
-      if(Boolean(pattern&(1<<((j+1)*3+i+1)))!==dry)opposite.push([i*TILE,j*TILE]);
-    }
+    // Interpolate the actual neighboring cell centers. The visible contour
+    // is chamfered at corners, but dry land and open sea remain on their
+    // respective collision cells. Only the narrow wet sand/shallows palette
+    // is shared across the hard collision boundary.
+    const cell=(i,j)=>+Boolean(pattern&(1<<((j+1)*3+i+1)));
     function band(u,v){
-      let d=Infinity;
-      for(const [x,y] of opposite){
-        const dx=Math.max(x-u-.5,u+.5-(x+32),0),dy=Math.max(y-v-.5,v+.5-(y+32),0);
-        d=Math.min(d,Math.hypot(dx,dy));
+      const a=(u+.5-16)/32,b=(v+.5-16)/32,i=Math.floor(a),j=Math.floor(b),f=a-i,t=b-j;
+      const z=(cell(i,j)*(1-f)+cell(i+1,j)*f)*(1-t)+(cell(i,j+1)*(1-f)+cell(i+1,j+1)*f)*t;
+      const d=(z-.5)*64;
+      if(dry){
+        if(d< -6)return 17;if(d<2)return 16;if(d<10)return 15;
+        if(d<16)return 3;if(d<22)return 4;if(d<26)return 5;if(d<29)return 6;if(d<31)return 7;return -1;
       }
-      if(dry)return d<1?0:d<3?1:d<6?2:d<10?3:d<17?4:d<21?5:d<25?6:d<28?7:-1;
-      return d<1?8:d<3?9:d<6?10:d<10?11:d<15?12:d<20?13:d<24?14:-1;
+      if(d>6)return 15;if(d> -2)return 16;if(d> -10)return 17;
+      if(d> -16)return 11;if(d> -21)return 12;if(d> -26)return 13;if(d> -30)return 14;return -1;
     }
     for(let v=0;v<32;v++){
       let last=-1,run=0;
@@ -108,7 +111,7 @@ export function createWorldArt(ctx, mask, village) {
     // material, so neither the collision seam nor the inlet gets crossed.
     for(let i=0;i<18;i++){
       const h=hash(pattern,i+991),u=2+h%28,v=2+(h>>>8)%28,b=band(u,v);
-      if(b<0||b===0||b===8)continue;
+      if(b<0||b>=15||b===0||b===8)continue;
       sg.fillStyle=dry?(i%5===0?'#fff0c4':'#bba77f'):(i%3===0?'#a4cbb2':'#6ba89b');
       sg.fillRect(px+u,py+v,1,1);
     }
