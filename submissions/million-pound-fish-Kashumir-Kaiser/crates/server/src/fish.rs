@@ -1010,7 +1010,11 @@ impl Fishery {
                         effect.applied|=before!=(m.combat.tension,m.combat.endurance);
                     }
                 }
+                // Forbidden backlash is separate from miss guards and repairs.
+                m.breaks=m.breaks.saturating_add(effect.extra_damage);
                 let (effective,score)=if let Some(profile)=f.combat{
+                    m.combat.tension=m.combat.tension.saturating_add(effect.strain);
+                    m.combat.endurance=m.combat.endurance.saturating_sub(effect.fatigue);
                     let result=m.combat.settle_attack(profile,f.attack,q,effective,m.id==owner&&owner_guard);
                     // A repair can only address damage incurred earlier.
                     m.breaks=m.breaks.saturating_add(result.damage);
@@ -1029,7 +1033,11 @@ impl Fishery {
                     m.breaks=m.breaks.saturating_add(1);
                 }
                 m.breaks=m.breaks.saturating_add(effect.extra_damage+phase.map_or(0,|p|p.miss_damage));
-                if let Some(profile)=f.combat{let result=m.combat.settle_attack(profile,f.attack,0,0,m.id==owner&&owner_guard);m.breaks=m.breaks.saturating_add(result.damage);}
+                if let Some(profile)=f.combat{
+                    m.combat.tension=m.combat.tension.saturating_add(effect.strain);
+                    m.combat.endurance=m.combat.endurance.saturating_sub(effect.fatigue);
+                    let result=m.combat.settle_attack(profile,f.attack,0,0,m.id==owner&&owner_guard);m.breaks=m.breaks.saturating_add(result.damage);
+                }
             }
             if armed!=0{
                 if effect.applied{m.applied_skills|=1u32<<(armed-1);if q>0{m.skills.last_applied=armed;}}
@@ -1771,6 +1779,45 @@ mod tests {
         assert_eq!(game.accounts[&key].bag.last().unwrap().2,17);
     }
     #[test]
+    fn forbidden_backlash_settles_before_payout_and_bit_31_earns_mastery(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(138);
+        let at=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {
+            let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            for id in [4,8,12,20,24,42]{g.master_quests.test_complete(id);}
+            g.progression.rank=7;g.progression.school_xp=[75,0,0,150];g.progression.technique_xp[11]=35;
+            // Technique 24 must itself be learned, including its prerequisite.
+            g.progression.technique_xp[23]=35;
+            let mask=g.learned_skills();assert_ne!(mask&(1u32<<31),0);
+            g.skill_loadout.equip(0,32,mask).unwrap();
+        }
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        let round=game.fights[&1].round;
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;
+            let m=&mut f.members[0];m.skills.focus=100;m.skills.streak=3;m.breaks=5;
+        }
+        game.act(1,at,None,Action::UseSkill{round,skill:32},2,false,&mut rng);
+        game.fights.get_mut(&1).unwrap().members[0].answer=Some((10,144));
+        game.resolve(1,20,&mut rng);
+        assert!(!game.fights.contains_key(&1));assert!(game.accounts[&key].bag.is_empty());
+        assert_eq!(game.accounts[&key].progression.technique_xp[31],0);
+        game.act(1,at,None,Action::Cast,21,false,&mut rng);
+        let round=game.fights[&1].round;
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;
+            let m=&mut f.members[0];m.skills.focus=100;m.skills.streak=3;
+        }
+        game.act(1,at,None,Action::UseSkill{round,skill:32},22,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].skills.armed,32);
+        game.fights.get_mut(&1).unwrap().members[0].answer=Some((10,150));
+        game.resolve(1,40,&mut rng);
+        assert_eq!(game.accounts[&key].progression.technique_xp[31],8);
+        assert_eq!(game.accounts[&key].bag.last().unwrap().2,17);
+    }
+    #[test]
     fn highest_technique_id_unlocks_equips_and_earns_mastery(){
         let mut game=Fishery::default();let mut rng=SplitMix64(137);
         let at=Place{x:1050.,y:1050.,layer:2,still:true};
@@ -2212,7 +2259,7 @@ mod tests {
         g.first_fish=FirstFish::Complete;g.cash=u64::MAX;g.material=u32::MAX;
         g.blank=4;g.line=4;g.supply_orders=u32::MAX;g.ferry_order=u32::MAX;g.ferry_ticket=Some(4);
         g.regional_parts=[u32::MAX;4];g.species_seen=(1<<21)-1;g.blueprints=15;g.bag.push((1_000_000,10_000,17));g.craft=Some((true,u32::MAX));
-        for b in 1..=4{let def=crate::bosses::definition(b).unwrap();g.bosses.begin(def,u32::MAX);g.bosses.clear(def);g.skill_loadout.equip(b-1,b+20,(1u32<<crate::skills::COUNT)-1).unwrap();}
+        for b in 1..=4{let def=crate::bosses::definition(b).unwrap();g.bosses.begin(def,u32::MAX);g.bosses.clear(def);g.skill_loadout.equip(b-1,b+20,crate::skills::ALL_MASK).unwrap();}
         game.inventory(1);
         let mut frame=game.out.last().unwrap().1.clone();
         frame["count"]=json!(u64::MAX);
@@ -2233,7 +2280,7 @@ mod tests {
         assert_eq!(g.bag.len(),crate::species::COUNT);
         assert_eq!(g.species_seen,(1u32<<crate::species::COUNT)-1);
         assert_eq!(g.fittings.owned(),15);assert_eq!(g.blueprints,15);
-        assert_eq!(g.learned_skills(),(1u32<<crate::skills::COUNT)-1);
+        assert_eq!(g.learned_skills(),crate::skills::ALL_MASK);
         assert_eq!(g.skill_loadout.slots(),[9,10,11,12]);
         assert_eq!(g.master_quests.permits(),15);assert!(g.master_quests.completed(42));
         assert_eq!(g.bosses.cleared(),15);assert!(game.boat(1)&&game.deep(1));

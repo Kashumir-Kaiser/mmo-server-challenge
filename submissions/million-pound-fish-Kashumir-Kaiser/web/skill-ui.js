@@ -1,5 +1,5 @@
 // Authoritative skill snapshots drive the wheel. Never predict spent focus.
-import {SKILLS,SKILL_KEYS,SCHOOL_NAMES,SCHOOL_COLORS,skillById,learnedSkill,roleText,skillsForSchool} from './skill-catalog.js';
+import {SKILLS,SKILL_KEYS,SCHOOL_NAMES,SCHOOL_COLORS,skillById,learnedSkill,roleText,skillsForSchool,skillGroup,techniqueVisible,manualRecovered} from './skill-catalog.js';
 import {checkLimit} from './check.js';
 import {questById} from './master-quest-ui.js';
 import {schoolMastery,techniqueMastery,techniqueCost,MASTERY_TIERS,RANKS} from './progression-ui.js';
@@ -86,7 +86,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
     for(let i=0;i<4;i++){
       const a=slots[i],b=find('skill-slot-'+i),s=a.skill;
       b.disabled=!a.ready;b.dataset.state=a.reason==='Prepared'?'armed':a.ready?'ready':a.seconds?'cooldown':'locked';
-      b.style.setProperty('--school-color',SCHOOL_COLORS[s?.school??0]||'#81988c');
+      b.style.setProperty('--school-color',SCHOOL_COLORS[skillGroup(s)]||'#81988c');
       b.querySelector('span').textContent=s?.glyph??'·';
       b.querySelector('small').textContent=a.seconds?a.seconds+'s':SKILL_KEYS[i].toUpperCase();
       b.title=(s?.name??'Empty slot')+' · '+a.reason+(s?' · '+a.cost+' focus':'');b.setAttribute('aria-label',b.title);
@@ -113,18 +113,31 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
       };
       label.append(title,select);return label;
     }));
-    find('skill-schools').replaceChildren(...[1,2,3,4].map(school=>{
+    const groups=[1,2,3,4,5,6].filter(group=>group<=4||skillsForSchool(group).some(s=>techniqueVisible(inventory,s)));
+    find('skill-schools').replaceChildren(...groups.map(school=>{
       const section=document.createElement('section'),header=document.createElement('h3');section.className='school-skill-tree';section.style.setProperty('--school-color',SCHOOL_COLORS[school]);header.textContent=SCHOOL_NAMES[school];section.append(header);
-      const sm=schoolMastery(progression,school),mastery=document.createElement('p');mastery.className='muted-note';mastery.textContent=MASTERY_TIERS[sm.tier]+' · '+sm.xp+(sm.next===null?' mastery XP · MAX':' / '+sm.next+' mastery XP')+(sm.active?' · Active stance':'')+' · '+sm.description;section.append(mastery);
-      for(const s of skillsForSchool(school)){
+      const mastery=document.createElement('p');mastery.className='muted-note';
+      if(school<=4){const sm=schoolMastery(progression,school);mastery.textContent=MASTERY_TIERS[sm.tier]+' · '+sm.xp+(sm.next===null?' mastery XP · MAX':' / '+sm.next+' mastery XP')+(sm.active?' · Active stance':'')+' · '+sm.description;}
+      else{
+        const known=skillsForSchool(school).filter(s=>techniqueVisible(inventory,s));
+        const manuals=[...new Set(known.filter(s=>manualRecovered(inventory,s)).map(s=>questById(s.quest)?.manual_reward).filter(Boolean))];
+        mastery.textContent='Recovered manuals: '+(manuals.join(' · ')||'—')+' · '+known.length+' / '+skillsForSchool(school).length+' teachings revealed. Hidden techniques train their listed school affinity, not another stance.';
+      }
+      section.append(mastery);
+      for(const s of skillsForSchool(school).filter(s=>techniqueVisible(inventory,s))){
         const card=document.createElement('article'),glyph=document.createElement('span'),body=document.createElement('div'),name=document.createElement('strong'),desc=document.createElement('p'),details=document.createElement('small'),req=document.createElement('small');
         const owned=learnedSkill(inventory,s.id),equipped=inventory?.skill_slots?.includes(s.id);
-        card.className='technique-card';card.dataset.state=equipped?'equipped':owned?'learned':'locked';
+        card.className='technique-card';if(s.forbidden)card.dataset.forbidden='true';card.dataset.state=equipped?'equipped':owned?'learned':'locked';
         glyph.className='technique-glyph';glyph.textContent=s.glyph;name.textContent=s.name;desc.textContent=s.description;
         const tm=techniqueMastery(progression,s.id),cost=techniqueCost(progression,s);
         details.textContent=cost+' focus'+(cost!==s.cost?' (−'+tm.discount+')':'')+' · '+(s.cooldown/20)+'s cooldown · '+roleText(s)+(s.streak?' · Streak '+s.streak:'');
         const proficiency=document.createElement('small');proficiency.textContent=owned?MASTERY_TIERS[tm.tier]+' proficiency · '+tm.xp+(tm.next===null?' XP · MAX':' / '+tm.next+' XP'):'';
-        req.textContent=equipped?'Equipped':owned?'Learned':s.rank?'Requires: '+(questById(s.quest)?.title??'school trial')+(inventory?.school_quests?.[s.quest-1]?.[0]===4?' (complete)':'')+' · '+(RANKS[s.rank]?.name??'Rank '+(s.rank+1))+' (current: '+(RANKS[progression?.rank??0]?.name??'Novice')+') · school XP '+(progression?.school_xp?.[school-1]??0)+'/'+s.mastery+' · '+skillById(s.prerequisite).name+' XP '+(progression?.technique_xp?.[s.prerequisite-1]??0)+'/'+s.proficiency:'Complete '+(questById(s.quest)?.title??'school trial');
+        req.textContent=equipped?'Equipped':owned?'Learned':s.rank?'Requires: '+(questById(s.quest)?.title??'school trial')+(inventory?.school_quests?.[s.quest-1]?.[0]===4?' (complete)':'')+' · '+(RANKS[s.rank]?.name??'Rank '+(s.rank+1))+' (current: '+(RANKS[progression?.rank??0]?.name??'Novice')+') · school XP '+(progression?.school_xp?.[s.school-1]??0)+'/'+s.mastery+' · '+skillById(s.prerequisite).name+' XP '+(progression?.technique_xp?.[s.prerequisite-1]??0)+'/'+s.proficiency:'Complete '+(questById(s.quest)?.title??'school trial');
+        if(s.lineage){
+          details.textContent+=' · Affinity: '+SCHOOL_NAMES[s.school].split(' · ')[0];
+          if(s.forbidden)details.textContent+=' · FORBIDDEN — backlash even on failure';
+          if(!owned&&s.secondary_school)req.textContent+=' · '+SCHOOL_NAMES[s.secondary_school].split(' · ')[0]+' XP '+(progression?.school_xp?.[s.secondary_school-1]??0)+'/'+s.secondary_mastery;
+        }
         if(s.chain)details.textContent+=' · Chain after '+skillById(s.chain).name;
         if(s.opening)details.textContent+=' · Counter opening';
         else if(s.advanced)details.textContent+=' · Advanced encounter';
@@ -139,7 +152,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
     if(t<0||t>=1){if(t>=1)pulse=null;return;}
     const skill=skillById(pulse.id);if(!skill)return;
     // A bounded local visual pulse, no particles or per-frame canvases.
-    const color=SCHOOL_COLORS[skill.school],r=10+Math.floor(t*26);
+    const color=SCHOOL_COLORS[skillGroup(skill)],r=10+Math.floor(t*26);
     ctx.save();ctx.globalAlpha=(1-t)*(pulse.applied ? .95 : .65);ctx.fillStyle=color;
     for(let i=0;i<8;i++){const a=i*Math.PI/4+t*.4;const px=Math.round(x+Math.cos(a)*r),py=Math.round(y-5+Math.sin(a)*r*.55);ctx.fillRect(px,py,3,2);ctx.fillRect(px+1,py-1,1,4);}
     ctx.restore();

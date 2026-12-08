@@ -7,6 +7,8 @@ for(const skill of SKILLS){
   assert.equal(schoolReward(questById(skill.id)).includes(' + '+skill.name),!skill.rank);
   if(skill.rank)assert(!schoolReward(questById(skill.quest)).includes(' + '+skill.name));
 }
+for(const q of QUESTS.filter(q=>q.manual_reward)){assert(schoolReward(q).includes('Manual: '+q.manual_reward));assert(SKILLS.some(s=>s.lineage&&s.quest===q.id));}
+assert.equal(QUESTS.filter(q=>q.manual_reward).length,6);
 const snapshot={school_quests:QUESTS.map(q=>[q.prerequisites.length?0:1,0,0,0,0])};
 for(const m of MASTERS){
  const qs=questsForMaster(m.id);assert.equal(qs.length,9);assert.equal(qs.filter(q=>q.category==='main').length,5);assert.equal(qs.filter(q=>q.category==='side').length,3);assert.equal(qs.filter(q=>q.category==='commission').length,1);assert.equal(schoolFocus(snapshot,m).id,m.id);

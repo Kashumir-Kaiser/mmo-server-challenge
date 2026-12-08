@@ -4,13 +4,14 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 
 pub const BASE_COUNT:usize=12;
-pub const COUNT:usize=24;
+pub const COUNT:usize=32;
+pub const ALL_MASK:u32=u32::MAX >> (32-COUNT);
 pub const START_FOCUS:u8=60;
 pub const MAX_FOCUS:u8=100;
 pub const HIT_FOCUS:u8=15;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize)]
 #[serde(rename_all="snake_case")]
-enum Effect{Score,Guard,Pulls,Repair,OwnerGuard,StreakScore,Heaven,Ward,CrewScore,Risk,Relief,Renew,Ascension,Stillwater,RiskHeaven}
+enum Effect{Score,Guard,Pulls,Repair,OwnerGuard,StreakScore,Heaven,Ward,CrewScore,Risk,Relief,Renew,Ascension,Stillwater,RiskHeaven,Mountain,BloodPull,Breath,Gambit,PerfectCalm,Severing}
 #[derive(Debug,Deserialize)]
 pub struct Skill{
     pub id:u8,
@@ -30,6 +31,9 @@ pub struct Skill{
     #[serde(default)] pub chain:u8,
     #[serde(default)] pub advanced:bool,
     #[serde(default)] pub opening:bool,
+    #[serde(default)] lineage:u8,
+    #[serde(default)] secondary_school:u8,
+    #[serde(default)] secondary_mastery:u16,
 }
 fn catalog()->&'static [Skill;COUNT]{
     static DATA:OnceLock<[Skill;COUNT]>=OnceLock::new();
@@ -39,8 +43,18 @@ fn catalog()->&'static [Skill;COUNT]{
             assert_eq!(s.id as usize,i+1);assert!((1..=4).contains(&s.school));
             if i<BASE_COUNT{assert_eq!(s.quest,s.id);assert_eq!(s.rank,0);}
             else{
-                assert!((17..=24).contains(&s.quest)&&s.rank>0&&s.rank<=8&&s.mastery>0&&s.mastery<=150);
-                assert!((1..=BASE_COUNT as u8).contains(&s.prerequisite)&&s.proficiency<=75);
+                assert!(s.rank>0&&s.rank<=8&&s.mastery>0&&s.mastery<=150);
+                if s.lineage==0 {
+                    assert!((17..=24).contains(&s.quest));
+                    assert!((1..=BASE_COUNT as u8).contains(&s.prerequisite));
+                    assert_eq!(s.secondary_school,0);assert_eq!(s.secondary_mastery,0);
+                }else{
+                    assert!((5..=6).contains(&s.lineage)&&matches!(s.quest,37|38|41|42|43|44)&&s.advanced);
+                    assert!(s.prerequisite>0&&s.prerequisite<s.id);
+                    assert!(s.secondary_school<=4&&s.secondary_school!=s.school&&s.secondary_mastery<=150);
+                    assert_eq!(s.secondary_school==0,s.secondary_mastery==0);
+                }
+                assert!(s.proficiency<=75);
                 assert_eq!(defs[s.prerequisite as usize-1].school,s.school);
                 assert!(s.chain==0||((1..=BASE_COUNT as u8).contains(&s.chain)&&defs[s.chain as usize-1].school==s.school));
                 assert!(!s.opening||s.advanced);
@@ -60,7 +74,8 @@ pub fn learned(book:&crate::quest::Book,p:&crate::progression::Record)->u32{
     let mut mask=unlocked(book.completed_mask());
     for s in &catalog()[BASE_COUNT..]{
         if p.rank>=s.rank&&p.school_xp[(s.school-1) as usize]>=s.mastery&&book.completed(s.quest)
-            &&owned(mask,s.prerequisite)&&p.technique_xp[(s.prerequisite-1) as usize]>=s.proficiency{
+            &&owned(mask,s.prerequisite)&&p.technique_xp[(s.prerequisite-1) as usize]>=s.proficiency
+            &&(s.secondary_school==0||p.school_xp[(s.secondary_school-1) as usize]>=s.secondary_mastery){
             mask|=1u32<<(s.id-1);
         }
     }
@@ -113,6 +128,8 @@ pub struct Outcome{
     pub relief:u8,
     pub renew:u8,
     pub extra_damage:u8,
+    pub strain:u8,
+    pub fatigue:u8,
     pub applied:bool,
 }
 impl Encounter{
@@ -170,6 +187,21 @@ impl Encounter{
                 Effect::Stillwater if qualified=>{o.relief=s.bonus as u8;o.repair=1;o.applied=true;}
                 Effect::RiskHeaven if qualified=>{o.score_pct=s.bonus;o.pulls=2;o.applied=true;}
                 Effect::RiskHeaven if !hit=>{o.extra_damage=2;}
+                Effect::Mountain if qualified=>{o.pulls=s.bonus;o.strain=10;o.applied=true;}
+                Effect::Breath if qualified=>{o.renew=s.bonus as u8;o.relief=15;o.applied=true;}
+                Effect::PerfectCalm if qualified=>{o.relief=s.bonus as u8;o.renew=25;o.repair=1;o.applied=true;}
+                Effect::BloodPull=>{
+                    o.strain=25;o.fatigue=18;
+                    if qualified{o.pulls=s.bonus;o.applied=true;}else{o.extra_damage=1;}
+                }
+                Effect::Gambit=>{
+                    o.strain=20;o.fatigue=15;
+                    if qualified{o.score_pct=s.bonus;o.pulls=2;o.applied=true;}else{o.extra_damage=1;}
+                }
+                Effect::Severing=>{
+                    o.strain=35;o.fatigue=30;
+                    if qualified{o.score_pct=s.bonus;o.pulls=4;o.applied=true;}else{o.extra_damage=2;}
+                }
                 _=>{}
             }
         }
@@ -186,6 +218,34 @@ impl Encounter{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn manuals_cross_school_requirements_and_unsigned_high_bit(){
+        let mut b=crate::quest::Book::default();let mut p=crate::progression::Record::default();
+        p.rank=8;p.school_xp=[150;4];p.technique_xp=[75;COUNT];
+        for id in 1..=24{b.test_complete(id);}
+        assert_eq!(learned(&b,&p),0x00ff_ffff);
+        b.test_complete(37);assert!(owned(learned(&b,&p),25));assert!(!owned(learned(&b,&p),26));
+        b.test_complete(41);p.school_xp[3]=29;assert!(!owned(learned(&b,&p),26));
+        p.school_xp[3]=150;p.technique_xp[24]=14;assert!(!owned(learned(&b,&p),26));
+        p.technique_xp[24]=15;assert!(owned(learned(&b,&p),26));
+        b.test_complete(42);p.technique_xp[11]=34;assert!(!owned(learned(&b,&p),32));
+        p.technique_xp[11]=35;assert!(owned(learned(&b,&p),32));
+        for id in [38,43,44]{b.test_complete(id);}
+        assert_eq!(learned(&b,&p),ALL_MASK);assert_eq!(ALL_MASK,u32::MAX);
+        let mut l=Loadout::default();l.equip(0,32,ALL_MASK).unwrap();
+        assert!(l.equip(1,32,0x7fff_ffff).is_err());
+    }
+    #[test]
+    fn forbidden_cost_is_paid_on_hit_low_quality_and_miss(){
+        let mut l=Loadout::default();l.equip(0,32,ALL_MASK).unwrap();
+        for (quality,pulls,score,damage) in [(150,4,100,0),(144,0,0,2),(0,0,0,2)]{
+            let mut e=Encounter::default();e.focus=100;e.streak=3;
+            e.activate(&l,ALL_MASK,32,1,0).unwrap();
+            let o=e.resolve(quality);
+            assert_eq!((o.pulls,o.score_pct,o.extra_damage),(pulls,score,damage));
+            assert_eq!((o.strain,o.fatigue),(35,30));assert_eq!(o.applied,quality>=145);
+        }
+    }
     #[test]
     fn advanced_unlocks_require_trial_rank_mastery_and_prerequisite_proficiency(){
         let mut book=crate::quest::Book::default();let mut p=crate::progression::Record::default();
@@ -204,7 +264,7 @@ mod tests{
     }
     #[test]
     fn advanced_chain_and_risk_effects_do_not_bypass_existing_gates(){
-        let mut l=Loadout::default();let all=(1u32<<COUNT)-1;
+        let mut l=Loadout::default();let all=ALL_MASK;
         l.equip(0,13,all).unwrap();l.equip(1,24,all).unwrap();l.equip(2,18,all).unwrap();
         let mut e=Encounter::default();
         assert!(e.activate(&l,all,13,1,0).is_err());

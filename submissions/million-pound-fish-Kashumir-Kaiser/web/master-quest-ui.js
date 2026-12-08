@@ -47,7 +47,7 @@ export function schoolRequirements(q){
 export function schoolReward(q){
   const candidate=skillById(q.id);
   const skill=candidate?.quest===q.id&&!candidate.rank?candidate:null;
-  return 'Reward · '+q.coins+' coins + '+q.materials+' materials'+(q.parts?' + '+q.parts+' '+PART_NAMES[q.master-1]:'')+(skill?' + '+skill.name:'')+(q.unlock?' + school training seal':'')+(q.permit?' + permanent regional boss permit':'')+(q.title_reward?' + title: '+q.title_reward:'');
+  return 'Reward · '+q.coins+' coins + '+q.materials+' materials'+(q.parts?' + '+q.parts+' '+PART_NAMES[q.master-1]:'')+(skill?' + '+skill.name:'')+(q.manual_reward?' + Manual: '+q.manual_reward:'')+(q.unlock?' + school training seal':'')+(q.permit?' + permanent regional boss permit':'')+(q.title_reward?' + title: '+q.title_reward:'');
 }
 
 export function questStory(q,p){return p?.state==='complete'||p?.state==='ready'?q.complete:q.brief;}

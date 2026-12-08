@@ -988,7 +988,8 @@
     "materials": 3,
     "parts": 2,
     "brief": "The road over the mountain is steep. Bring me two fish heavy enough to test your grip.",
-    "complete": "You have earned access to my traveling tackle stock."
+    "complete": "You have earned access to my traveling tackle stock. I entrust you with the Mountain Road Primer. Study it when your cultivation is ready.",
+    "manual_reward": "Mountain Road Primer"
   },
   {
     "id": 38,
@@ -1018,7 +1019,8 @@
     "materials": 4,
     "parts": 3,
     "brief": "Listen to the water, then show me two clean catches and the mirrorfish's reflection.",
-    "complete": "You have seen one of the four tides. There is another story I can tell you."
+    "complete": "You have seen one of the four tides. There is another story I can tell you. I entrust you with the Northern Stillwater Manuscript. Study it when your cultivation is ready.",
+    "manual_reward": "Northern Stillwater Manuscript"
   },
   {
     "id": 39,
@@ -1104,7 +1106,8 @@
     "materials": 5,
     "parts": 4,
     "brief": "My best customers know how to make their own tools. Forge the reel and bring the workshop two more rare fish.",
-    "complete": "That is proper craftsmanship. Take these supplies."
+    "complete": "That is proper craftsmanship. Take these supplies. I entrust you with the Mountain-Splitting Scroll. Study it when your cultivation is ready.",
+    "manual_reward": "Mountain-Splitting Scroll"
   },
   {
     "id": 42,
@@ -1134,9 +1137,10 @@
     "materials": 12,
     "parts": 8,
     "brief": "The four tides lead to the northwest trench. Return after you have mastered all four guardians and landed the great Leviathan.",
-    "complete": "The sea has recognized you. You have earned the title Four Tides Adept.",
+    "complete": "The sea has recognized you. You have earned the title Four Tides Adept. I entrust you with the Four Tides Immortal Scripture. Study it when your cultivation is ready.",
     "secret": true,
-    "title_reward": "Four Tides Adept"
+    "title_reward": "Four Tides Adept",
+    "manual_reward": "Four Tides Immortal Scripture"
   },
   {
     "id": 43,
@@ -1168,7 +1172,8 @@
     "materials": 5,
     "parts": 4,
     "brief": "A voyage requires more than a good cast. Help the harbor prepare supplies and reliable gear.",
-    "complete": "The cargo is ready. Take your share, and may your next voyage be calm."
+    "complete": "The cargo is ready. Take your share, and may your next voyage be calm. I entrust you with the Voyager's Breath Manual. Study it when your cultivation is ready.",
+    "manual_reward": "Voyager's Breath Manual"
   },
   {
     "id": 44,
@@ -1195,6 +1200,7 @@
     "materials": 5,
     "parts": 4,
     "brief": "A final entry: two worthy catches, both clean, both with a strong score. No excuses.",
-    "complete": "Your record stands. I will not pretend I can dismiss it."
+    "complete": "Your record stands. I will not pretend I can dismiss it. I entrust you with the Rival's Forbidden Record. Study it when your cultivation is ready.",
+    "manual_reward": "Rival's Forbidden Record"
   }
 ]

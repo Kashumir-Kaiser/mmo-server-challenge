@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import {SKILLS,SKILL_KEYS,skillById,learnedSkill,skillsForSchool} from '../web/skill-catalog.js';
+import {SKILLS,SKILL_KEYS,skillById,learnedSkill,skillsForSchool,techniqueVisible,manualRecovered} from '../web/skill-catalog.js';
 import {questById} from '../web/master-quest-ui.js';
 import {validSkillState,skillAvailability,createSkillUI,checkPlacement} from '../web/skill-ui.js';
-assert.equal(SKILLS.length,24);
-assert.equal(new Set(SKILLS.map(s=>s.id)).size,24);
+assert.equal(SKILLS.length,32);
+assert.equal(new Set(SKILLS.map(s=>s.id)).size,32);
 assert(SKILLS.every(s=>/^\p{Script=Han}$/u.test(s.glyph)),'Every technique glyph must be a single Han character');
 assert.deepEqual(SKILL_KEYS,['q','r','f','t']);
 for(let i=1;i<=4;i++){assert.equal(skillsForSchool(i).length,6);for(const s of skillsForSchool(i)){assert.equal(questById(s.quest).master,i);assert.equal(skillById(s.id),s);assert(learnedSkill({learned_skills:1<<(s.id-1)},s.id));}}
@@ -27,7 +27,7 @@ const node=()=>({children:[],dataset:{},style:{setProperty(){}},setAttribute(){}
 const dom=new Map(),$=id=>{if(!dom.has(id))dom.set(id,node());return dom.get(id)};
 globalThis.document={createElement:node};
 let now=0;const packets=[],ui=createSkillUI($,(op,args)=>packets.push([op,args]),()=>now);
-ui.reset();ui.receiveInventory(inv);ui.renderTree();assert.equal($('skill-schools').children.length,4);assert.equal($('skill-learned').textContent,'12 / 24 learned');
+ui.reset();ui.receiveInventory(inv);ui.renderTree();assert.equal($('skill-schools').children.length,4);assert.equal($('skill-learned').textContent,'12 / 32 learned');
 ui.begin(fight,1);ui.update(100,false);assert(!ui.activate(0));assert(!ui.stateMessage({...state,round:41}));
 assert(ui.stateMessage(state));ui.update(100,false);assert(ui.activate(0));assert(!ui.activate(0));assert.deepEqual(packets,[['use_skill',{round:42,skill:1}]]);
 assert.equal($('skill-focus').textContent,'60');assert.equal($('skill-wheel-status').textContent,'Streak 0 · Damage 0/5');ui.stateMessage({...state,focus:40,armed:1,ready:[200,0,0,0]});ui.update(101,false);
@@ -52,7 +52,19 @@ assert(skillAvailability(advancedInv,full,advancedFight,1,100,false,1).ready);
 assert(skillAvailability(advancedInv,full,advancedFight,1,100,false,2).ready);
 assert(skillAvailability(advancedInv,full,advancedFight,1,100,false,3).ready);
 assert(!validSkillState({...state,last_applied:255}));
-ui.receiveInventory(advancedInv);ui.renderTree();assert.equal($('skill-learned').textContent,'24 / 24 learned');
+ui.receiveInventory(advancedInv);ui.renderTree();assert.equal($('skill-learned').textContent,'24 / 32 learned');
 assert(learnedSkill(advancedInv,24));assert(!learnedSkill({learned_skills:65535},24));
 for(const s of SKILLS.slice(12)){assert(s.rank>0&&s.mastery>0&&s.proficiency>0);assert.equal(skillById(s.prerequisite).school,s.school);}
-console.log('24 skills, advanced unlock requirements, chain and combat gates, role/focus/streak/cooldown checks and authoritative loadouts passed.');
+assert.equal(skillsForSchool(5).length,4);assert.equal(skillsForSchool(6).length,4);
+const manuals={...advancedInv,school_quests:Array.from({length:44},()=>[0,0,0,0,0])};
+assert(!techniqueVisible(manuals,skillById(25)));assert(!manualRecovered(manuals,skillById(25)));
+manuals.school_quests[36]=[4,2,0,1,0];
+assert(techniqueVisible(manuals,skillById(25)));assert(!techniqueVisible(manuals,skillById(26)));
+ui.receiveInventory(manuals);ui.renderTree();assert.equal($('skill-schools').children.length,5);
+const secretInv={...manuals,learned_skills:0xffffffff,skill_slots:[25,26,31,32]};
+assert(learnedSkill(secretInv,32));assert(!learnedSkill({...secretInv,learned_skills:0x7fffffff},32));
+ui.receiveInventory(secretInv);ui.renderTree();assert.equal($('skill-schools').children.length,6);assert.equal($('skill-learned').textContent,'32 / 32 learned');
+assert.equal(skillAvailability(secretInv,full,fight,1,100,false,3).reason,'Advanced encounter only');
+assert(skillAvailability(secretInv,full,advancedFight,1,100,false,3).ready);
+assert.equal(SKILLS.filter(s=>s.forbidden).length,3);
+console.log('32 techniques, hidden manuals, unsigned high bit, chains, role/focus gates and forbidden loadouts passed.');
