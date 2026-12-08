@@ -1,18 +1,20 @@
-// Cosmetic presentation. The original check.js and server remain authoritative.
-import { sequence, needle, quality } from "./check.js";
+// Presentation only. The server independently validates all check logs.
+import { sequence, needle, quality, checkLimit } from "./check.js";
 export function checkPresentation(fight,t,log,sent,sequence,needle,quality){
-  const pattern=sequence(fight.seed),kind=fight.kind;
+  const pattern=sequence(fight.seed),kind=fight.kind,limit=checkLimit(kind);
   const preparing=t<3,memorize=kind===2&&t>=3&&t<20;
   const showPattern=!sent&&((kind===1&&t>=3&&t<=120)||memorize);
   let cue,state;
   if(sent){const hit=quality(kind,fight.seed,log,t)>0;state=hit?"hit":"miss";cue=hit?"Input sent · predicted hit":"Input sent · predicted miss";}
   else if(preparing){state="ready";cue="Get ready…";}
-  else if(t>120){state="closed";cue="Input window closed · awaiting crew";}
+  else if(t>limit){state="closed";cue="Input window closed · awaiting crew";}
   else if(kind===0){state="active";cue="Strike when the marker reaches the gold band.";}
   else if(kind===1){state="active";cue="Follow the trail in order.";}
-  else if(memorize){state="memorize";cue="Memorize the three marks.";}
+  else if(kind===3){state="active";cue="Connect matching marks without crossing. Fill all 16 cells.";}
+  else if(kind===4){state="active";cue="Tap each circle as its outer ring meets the edge.";}
+  else if(memorize){state="memorize";cue="Memorize the three marks.";} 
   else{state="active";cue="Repeat the pattern from memory.";}
-  return {state,cue,pattern:showPattern?pattern.map(i=>i+1):[],next:kind===1&&state==="active"?pattern[log.length]:-1,progress:Math.min(3,log.length),needle:needle(fight.seed,Math.max(0,t))/64*100,time:Math.max(0,Math.min(1,(120-t)/117))};
+  return {state,cue,pattern:showPattern?pattern.map(i=>i+1):[],next:kind===1&&state==="active"?pattern[log.length]:-1,progress:Math.min(3,log.length),needle:needle(fight.seed,Math.max(0,t))/64*100,time:Math.max(0,Math.min(1,(limit-t)/(limit-3)))};
 }
 export function crewRows(members,me,nameFor){
   const total=members.reduce((sum,row)=>sum+row[2],0);
@@ -33,7 +35,7 @@ export function createFishingUI($,drawPortrait){
   function reset(){hud.hidden=true;result.hidden=true;until=-Infinity;lastState="";}
   function begin(m,me,nameFor,fresh){
     hud.hidden=false;result.hidden=true;until=-Infinity;
-    if(fresh){lastState="";check.dataset.state="ready";check.dataset.kind=["strike","trace","memory"][m.kind];}
+    if(fresh){lastState="";check.dataset.state="ready";check.dataset.kind=["strike","trace","memory","flow","rhythm"][m.kind];}
     const boss=m.weight===1000000;
     hud.classList.toggle("legend",boss);
     $("fight-title").textContent=boss?"Million-Pound Fish":"Fish on the line";
@@ -61,7 +63,7 @@ export function createFishingUI($,drawPortrait){
       $("cue").textContent=v.cue;
       $("check-pattern").hidden=!v.pattern.length;
       marks.forEach((p,i)=>{p.textContent=v.pattern[i]??"";});
-      $("check-progress").hidden=fight.kind===0||v.state==="memorize"||v.state==="ready";
+      $("check-progress").hidden=fight.kind===0||fight.kind>=3||v.state==="memorize"||v.state==="ready";
       dots.forEach((p,i)=>p.classList.toggle("filled",i<v.progress));
       pads.forEach((b,i)=>b.classList.toggle("lit",i===v.next));
     }

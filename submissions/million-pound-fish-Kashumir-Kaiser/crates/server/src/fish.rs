@@ -81,6 +81,9 @@ struct Gear {
     landed: bool,
     first_fish: FirstFish,
     craft: Option<(bool, u32)>,
+    check_order: [u8; 5],
+    check_cursor: usize,
+    last_check: Option<u8>,
 }
 struct Member {
     id: u32,
@@ -103,8 +106,6 @@ struct Fight {
     kind: u8,
     start: u32,
     end: u32,
-    turn: u32,
-    check_order: [u8; 3],
     phase: u8,
 }
 #[derive(Default)]
@@ -128,23 +129,116 @@ fn token() -> String {
         .expect("OS random");
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
-// The three checks use server ticks and integer inputs. Duration ranks valid submissions.
-fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 3] {
-    let mut order = [0, 1, 2];
-    order.swap(2, rng.below(3) as usize);
-    order.swap(1, rng.below(2) as usize);
+// Per-account five-check shuffle bag. Across catches and boss phases,
+// each bag contains every kind once, with no adjacent repeat at refill.
+fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 5] {
+    let mut order = [0, 1, 2, 3, 4];
+    for i in (1..5).rev() {
+        order.swap(i, rng.below((i + 1) as u32) as usize);
+    }
     if Some(order[0]) == previous {
-        order.swap(0, 1 + rng.below(2) as usize);
+        order.swap(0, 1 + rng.below(4) as usize);
     }
     order
+}
+impl Gear {
+    fn next_check(&mut self, rng: &mut SplitMix64) -> u8 {
+        if self.check_cursor == 0 {
+            self.check_order = shuffle_checks(rng, self.last_check);
+        }
+        let kind = self.check_order[self.check_cursor];
+        self.check_cursor = (self.check_cursor + 1) % 5;
+        self.last_check = Some(kind);
+        kind
+    }
+}
+fn check_limit(kind: u8) -> u16 {
+    if kind == 3 { 220 } else { 120 }
+}
+// Solvable 4x4 boards. Two cut indices split a Hamiltonian route into
+// three disjoint paths. The seed selects a board and a dihedral symmetry.
+// Only endpoints matter to validation; any legal full solution is accepted.
+const FLOW_TEMPLATES: [[u8; 18]; 12] = [
+    [5, 11, 0, 1, 2, 3, 7, 6, 10, 11, 15, 14, 13, 12, 8, 9, 5, 4],
+    [5, 11, 0, 4, 5, 1, 2, 3, 7, 6, 10, 11, 15, 14, 13, 9, 8, 12],
+    [6, 11, 0, 4, 8, 12, 13, 14, 15, 11, 7, 6, 10, 9, 5, 1, 2, 3],
+    [4, 10, 1, 0, 4, 8, 12, 13, 14, 15, 11, 7, 3, 2, 6, 10, 9, 5],
+    [4, 9, 2, 3, 7, 11, 15, 14, 10, 6, 5, 1, 0, 4, 8, 12, 13, 9],
+    [5, 11, 3, 2, 1, 0, 4, 8, 12, 13, 9, 5, 6, 7, 11, 15, 14, 10],
+    [4, 9, 3, 7, 11, 15, 14, 10, 6, 5, 9, 13, 12, 8, 4, 0, 1, 2],
+    [4, 9, 4, 8, 12, 13, 14, 15, 11, 7, 3, 2, 6, 10, 9, 5, 1, 0],
+    [5, 10, 6, 5, 9, 13, 12, 8, 4, 0, 1, 2, 3, 7, 11, 10, 14, 15],
+    [4, 10, 8, 12, 13, 14, 15, 11, 7, 6, 10, 9, 5, 4, 0, 1, 2, 3],
+    [4, 9, 11, 15, 14, 13, 12, 8, 4, 5, 9, 10, 6, 7, 3, 2, 1, 0],
+    [4, 10, 14, 15, 11, 7, 3, 2, 1, 0, 4, 5, 6, 10, 9, 13, 12, 8],
+];
+fn flow_pairs(seed: u16) -> [[u16; 2]; 3] {
+    let n = seed as usize;
+    let t = FLOW_TEMPLATES[n % FLOW_TEMPLATES.len()];
+    let symmetry = (n / FLOW_TEMPLATES.len()) % 8;
+    let transform = |cell: u8| -> u16 {
+        let mut x = (cell % 4) as u16;
+        let mut y = (cell / 4) as u16;
+        if symmetry & 4 != 0 { x = 3 - x; }
+        for _ in 0..(symmetry & 3) { (x, y) = (3 - y, x); }
+        y * 4 + x
+    };
+    let a = t[0] as usize;
+    let b = t[1] as usize;
+    [[transform(t[2]), transform(t[a+1])],
+     [transform(t[a+2]), transform(t[b+1])],
+     [transform(t[b+2]), transform(t[17])]]
+}
+fn flow_valid(seed: u16, log: &[[u16; 2]]) -> bool {
+    if log.len() != 16 { return false; }
+    let pairs = flow_pairs(seed);
+    let mut seen = 0u16;
+    let mut active: Option<(usize, u16, u16)> = None;
+    let mut done = 0u8;
+    for &[_, cell] in log {
+        if cell >= 16 || seen & (1u16 << cell) != 0 { return false; }
+        seen |= 1u16 << cell;
+        let endpoint = pairs.iter().position(|p| p.contains(&cell));
+        if let Some((color, target, prev)) = active {
+            if (prev % 4).abs_diff(cell % 4) + (prev / 4).abs_diff(cell / 4) != 1 { return false; }
+            if cell == target {
+                active = None; done |= 1 << color;
+            } else {
+                if endpoint.is_some() { return false; }
+                active = Some((color, target, cell));
+            }
+        } else {
+            let Some(color) = endpoint else { return false; };
+            if done & (1 << color) != 0 { return false; }
+            let target = if pairs[color][0] == cell { pairs[color][1] } else { pairs[color][0] };
+            active = Some((color, target, cell));
+        }
+    }
+    active.is_none() && done == 7 && seen == u16::MAX
+}
+// Four independently seeded zones, each with a small timing variation.
+// Same seed produces the same schedule for every participant.
+fn rhythm_targets(seed: u16) -> [[u16; 2]; 4] {
+    let mut state = seed as u32 ^ 0x9e3779b9;
+    let mut targets = [[0u16; 2]; 4];
+    let mut previous = 12u16;
+    for (i, target) in targets.iter_mut().enumerate() {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mut zone = ((state >> 16) % 12) as u16;
+        if zone == previous { zone = (zone + 1 + (state % 11) as u16) % 12; }
+        previous = zone;
+        *target = [26 + i as u16 * 26 + ((state >> 24) % 5) as u16, zone];
+    }
+    targets
 }
 
 fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u16)> {
     let last = log.last()?[0];
     if last as u32 > elapsed + 1
-        || last > 120
+        || last > check_limit(kind)
+        || (kind >= 3 && log.first()?[0] < 3)
         || last < 3
-        || log.windows(2).any(|w| w[1][0] <= w[0][0])
+        || log.windows(2).any(|w| if kind == 3 { w[1][0] < w[0][0] } else { w[1][0] <= w[0][0] })
     {
         return None;
     }
@@ -164,6 +258,16 @@ fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u
                 }
             }
             150 - last.min(90) / 2
+        }
+        3 if flow_valid(seed, log) => 150 - last.min(180) / 3,
+        4 if log.len() == 4 => {
+            let mut error = 0u16;
+            for (&[t, zone], [due, expected]) in log.iter().zip(rhythm_targets(seed)) {
+                let diff = t.abs_diff(due);
+                if zone != expected || diff > 5 { return None; }
+                error += diff;
+            }
+            150 - error * 3
         }
         _ => return None,
     };
@@ -201,17 +305,11 @@ impl Fishery {
     fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
         self.next_round += 1;
         f.round = self.next_round;
-        let boss = f.weight == 1_000_000;
-        if !boss && f.turn > 0 && f.turn % 3 == 0 {
-            f.check_order = shuffle_checks(rng, Some(f.kind));
-        }
-        let index = if boss { f.phase as usize } else { (f.turn % 3) as usize };
-        f.kind = f.check_order[index];
-        f.turn += 1;
-        // Three base-nine digits represent all 729 pad patterns exactly once.
-        f.seed = rng.below(if f.kind == 0 { 64 } else { 729 }) as u16;
+        let gear = self.accounts.get_mut(&self.tokens[&f.owner]).unwrap();
+        f.kind = gear.next_check(rng);
+        f.seed = rng.below(match f.kind { 0 => 64, 1 | 2 => 729, _ => 65536 }) as u16;
         f.start = tick + 8;
-        f.end = f.start + 124;
+        f.end = f.start + check_limit(f.kind) as u32 + 4;
         for m in &mut f.members {
             m.answer = None
         }
@@ -324,8 +422,6 @@ impl Fishery {
                     kind: 0,
                     start: 0,
                     end: 0,
-                    turn: 0,
-                    check_order: shuffle_checks(rng, None),
                     phase: 0,
                 };
                 self.roles.insert(id, (id, 1));
@@ -663,27 +759,31 @@ impl Worker {
 mod tests {
     use super::*;
     #[test]
-    fn ordinary_catches_use_all_six_orders_without_back_to_back_repeats() {
-        let mut game = Fishery::default();
+    fn every_account_cycles_all_five_checks_without_repeats_across_catches() {
         let mut rng = SplitMix64(42);
-        let mut openings = HashSet::new();
-        for id in 1..=64 {
-            game.act(id, dock(), None, Action::Cast, 1, false, &mut rng);
-            let f = game.fights.remove(&id).unwrap();
-            let order = f.check_order;
-            openings.insert(order);
-            assert_eq!(f.kind, order[0]);
-            for k in [0, 1, 2] { assert!(order.contains(&k)); }
-            game.round(f, 2, &mut rng);
-            let f = game.fights.remove(&id).unwrap();
-            assert_eq!(f.kind, order[1]);
-            game.round(f, 3, &mut rng);
-            let f = game.fights.remove(&id).unwrap();
-            assert_eq!(f.kind, order[2]);
-            game.round(f, 4, &mut rng);
-            assert_ne!(game.fights.remove(&id).unwrap().kind, order[2]);
+        let mut gear = Gear::default();
+        let mut previous = None;
+        let mut orders = HashSet::new();
+        for _ in 0..100 {
+            let mut bag = [0u8; 5];
+            for kind in &mut bag {
+                *kind = gear.next_check(&mut rng);
+                assert_ne!(Some(*kind), previous);
+                previous = Some(*kind);
+            }
+            orders.insert(bag);
+            bag.sort();
+            assert_eq!(bag, [0, 1, 2, 3, 4]);
         }
-        assert_eq!(openings.len(), 6);
+        assert!(orders.len() > 30);
+        // Owner state outlives each fight; a short catch cannot reset the bag.
+        let mut game = Fishery::default();
+        for i in 0..5 {
+            game.act(1, dock(), None, Action::Cast, i, false, &mut rng);
+            let token = game.tokens[&1].clone();
+            assert_eq!(game.accounts[&token].check_cursor, ((i + 1) % 5) as usize);
+            game.leave(1);
+        }
     }
 
     #[test]

@@ -6,7 +6,8 @@ import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFo
 import { paintIcons, positionCheck, sizeScene } from "./hud.js";
 import { harborChart } from "./chart.js";
 import { fieldPack } from "./pack.js";
-import { checkPosition } from "./check.js";
+import { checkPosition, checkLimit, CHECK_NAMES } from "./check.js";
+import { createAdvancedChecks } from "./advanced-checks.js";
 import { createFishingUI } from "./fishing-ui.js";
 import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
@@ -49,6 +50,7 @@ const mask = (cx, cy) =>
   );
 let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
 const skillUI=createSkillUI($);skillUI.reset();
+const advancedChecks=createAdvancedChecks($,()=>fight,()=>elapsed(),()=>log,()=>sent,submitCheck);advancedChecks.reset();
 const chart=harborChart($("minimap"),$("big-map"),localStorage);
 paintIcons($);
 $("map-toggle").onclick=()=>{if(me&&!fight)showPanel(panel==="chart"?null:"chart");};
@@ -93,7 +95,7 @@ function showPanel(id){
 function headMenu(){questUI.open();}
 $("quest-choice").onclick=()=>questUI.click();
 $("help-choice").onclick=()=>{
-  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 for patterns, I for your pack, M for your chart, K for the skill tree and Esc to close. On touch, use the on-screen controls.";
+  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 for patterns, drag matching knotwork dots and tap rhythm circles as their rings close. I opens your pack, M for your chart, K for the skill tree and Esc to close. On touch, use the on-screen controls.";
 };
 $("bye-choice").onclick=()=>showPanel(null);
 $("pack").onclick=()=>showPanel(panel==="inventory"?null:"inventory");
@@ -259,7 +261,7 @@ function read(op, v) {
 function finish() {
   fight = null;
   castRequest.clear();visualFight=null;
-  fishingUI.finish();skillUI.reset();
+  fishingUI.finish();skillUI.reset();advancedChecks.reset();
   if(panel==="skills"||panel==="social")showPanel(null);
   $("scene").classList.remove("fighting");
   $("check").hidden = true;
@@ -381,8 +383,10 @@ function game(m) {
     );
     $("gauge").hidden = m.kind !== 0;
     $("strike").hidden = m.kind !== 0;
-    $("pads").hidden = m.kind === 0;
-    $("check-title").textContent=["Strike · Space","Trace · 1–9","Memory · 1–9"][m.kind];
+    $("pads").hidden = m.kind !== 1 && m.kind !== 2;
+    $("check-title").textContent=CHECK_NAMES[m.kind]||"Fishing check";
+    $("rhythm-progress").hidden=m.kind!==4;
+    advancedChecks.begin(m,fresh);
     if(fresh)positionCheck($("check"),$("scene"),checkSpot);
     note(
       m.remaining +
@@ -418,16 +422,18 @@ function game(m) {
   }
 }
 const elapsed = () => (fight ? tick - fight.start : -1);
+function submitCheck(entries){
+  if(!fight||sent||!Array.isArray(entries))return;
+  log=entries.map(pair=>[...pair]);sent=true;
+  act("check",{round:fight.round,log});
+}
 function input(v) {
-  if (!fight || sent) return;
+  if (!fight || sent || fight.kind>2) return;
   const t = elapsed();
-  if (t < 3 || t > 120 || (fight.kind === 2 && t < 20) || log.at(-1)?.[0] === t)
+  if (t < 3 || t > checkLimit(fight.kind) || (fight.kind === 2 && t < 20) || log.at(-1)?.[0] === t)
     return;
   log.push([t, v]);
-  if (fight.kind === 0 || log.length === 3) {
-    sent = true;
-    act("check", { round: fight.round, log });
-  }
+  if (fight.kind === 0 || log.length === 3) submitCheck(log);
 }
 $("strike").onclick = () => input(0);
 for (let i = 0; i < 9; i++) {
@@ -514,8 +520,8 @@ for (const event of ["keydown", "keyup"])
       return;
     }
     if(fight){
-      if(press&&k===" "){e.preventDefault();if(fight.kind===0)input(0);}
-      if(press&&fight.kind!==0&&/^[1-9]$/.test(k)){e.preventDefault();input(Number(k)-1);}
+      if(press&&k===" "){if(fight.kind===3&&e.target.closest?.("#flow-board"))return;if(fight.kind===4&&e.target.id==="rhythm-target")return;e.preventDefault();if(fight.kind===0)input(0);}
+      if(press&&(fight.kind===1||fight.kind===2)&&/^[1-9]$/.test(k)){e.preventDefault();input(Number(k)-1);}
       return;
     }
     if (["w","a","s","d"].includes(k)) {
@@ -784,7 +790,7 @@ function scene(now) {
   $("deep").hidden=!(cell&4);
   $("deep").textContent=layer===2?"Surface · V":"Dive · V";
   updateCastControls();
-  if(fight)fishingUI.update(fight,elapsed(),log,sent);
+  if(fight){advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);}
   fishingUI.frame(now);
   requestAnimationFrame(scene);
 }

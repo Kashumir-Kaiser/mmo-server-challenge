@@ -289,3 +289,24 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .skill-slot{width:29px;height:29px;font-style:normal;background:#233e42;border:1px solid #81988c;color:#a3bdb0;box-shadow:inset 0 0 0 2px #1b343a}
 .slot-n{left:50%;top:15%}.slot-e{left:85%;top:50%}.slot-s{left:50%;top:85%}.slot-w{left:15%;top:50%}
 @media(max-width:440px),(max-height:480px){#skill-wheel{width:98px;height:112px;gap:3px}.skill-ring{width:86px;height:86px}.skill-slot{width:23px;height:23px}.skill-core{width:25px;height:25px;font-size:14px}.skill-ring::before{inset:13px}.skill-wheel-label{padding:2px 3px;font-size:8px;gap:3px}.skill-wheel-label small{font-size:8px}}
+
+/* Knotwork and Ripple rhythm: two new server-verified skill checks. */
+#check[data-kind=flow] .check-emblem{background:#74b8a8;border-color:#b2d6b9}
+#check[data-kind=rhythm] .check-emblem{border-radius:50%;background:#bfa1d6;border-color:#ebd3ee}
+.flow-caption{display:flex;align-items:center;justify-content:space-between;gap:5px;margin:3px 0 5px}
+#flow-reset{font-size:10px;padding:2px 5px;touch-action:manipulation}
+#flow-board{position:relative;display:grid;grid-template-columns:repeat(4,1fr);grid-template-rows:repeat(4,1fr);width:min(208px,100%);aspect-ratio:1;margin:0 auto 7px;border:2px solid #9eb29a;background:#15383d;touch-action:none;user-select:none}
+#flow-board.waiting{opacity:.55;pointer-events:none}
+#flow-paths{position:absolute;inset:0;width:100%;height:100%;z-index:1;pointer-events:none}
+#flow-board .flow-cell{position:relative;display:grid;place-items:center;min-width:0;min-height:0;border:1px solid #486e70;border-radius:0;background:transparent;padding:0;touch-action:none;font:700 12px monospace;color:#17383b}
+#flow-board .flow-cell.occupied{background:color-mix(in srgb,var(--flow-color) 16%,#193b40)}
+#flow-board .flow-cell.endpoint{isolation:isolate;color:#17383b;text-shadow:0 0 1px #fff3d2;z-index:2}
+#flow-board .flow-cell.endpoint::before{content:"";position:absolute;width:62%;aspect-ratio:1;border-radius:50%;background:var(--flow-color);border:2px solid #f1dfbe;box-shadow:0 0 0 2px #193b40;z-index:-1}
+#flow-board .flow-cell.endpoint.active::before{border-color:white;box-shadow:0 0 0 3px var(--flow-color)}
+#flow-board .flow-cell:focus-visible{z-index:3;outline:2px solid #f0d59b;outline-offset:-2px}
+#rhythm-field{position:absolute;inset:0;z-index:5;pointer-events:none;overflow:hidden}
+#rhythm-target{position:absolute;transform:translate(-50%,-50%);width:46px;height:46px;display:grid;place-items:center;border-radius:50%;border:3px solid #f3dfb0;background:#326f70;color:#fff2c9;box-shadow:0 0 0 2px #173b41,0 3px 5px #0d262b99;padding:0;pointer-events:auto;touch-action:manipulation;font:700 19px monospace}
+#rhythm-target[data-ready=true]{background:#bda66e;color:#17383b;border-color:#fff4c9}
+#rhythm-approach{position:absolute;left:50%;top:50%;width:100%;height:100%;border:2px solid #f3d195;border-radius:50%;pointer-events:none}
+#rhythm-progress{display:block;text-align:center;color:#d5c1e9;margin:4px 0}
+@media(max-width:440px),(max-height:480px){#flow-board{width:min(170px,100%)}#rhythm-target{width:40px;height:40px;font-size:16px}}

@@ -72,10 +72,39 @@ class Angler:
             pass
 
 
+FLOW_TEMPLATES = [[5,11,0,1,2,3,7,6,10,11,15,14,13,12,8,9,5,4],[5,11,0,4,5,1,2,3,7,6,10,11,15,14,13,9,8,12],[6,11,0,4,8,12,13,14,15,11,7,6,10,9,5,1,2,3],[4,10,1,0,4,8,12,13,14,15,11,7,3,2,6,10,9,5],[4,9,2,3,7,11,15,14,10,6,5,1,0,4,8,12,13,9],[5,11,3,2,1,0,4,8,12,13,9,5,6,7,11,15,14,10],[4,9,3,7,11,15,14,10,6,5,9,13,12,8,4,0,1,2],[4,9,4,8,12,13,14,15,11,7,3,2,6,10,9,5,1,0],[5,10,6,5,9,13,12,8,4,0,1,2,3,7,11,10,14,15],[4,10,8,12,13,14,15,11,7,6,10,9,5,4,0,1,2,3],[4,9,11,15,14,13,12,8,4,5,9,10,6,7,3,2,1,0],[4,10,14,15,11,7,3,2,1,0,4,5,6,10,9,13,12,8]]
+def flow_solution(seed):
+    row = FLOW_TEMPLATES[seed % len(FLOW_TEMPLATES)]
+    sym = (seed // len(FLOW_TEMPLATES)) % 8
+    def transform(cell):
+        x, y = cell % 4, cell // 4
+        if sym & 4:
+            x = 3 - x
+        for _ in range(sym & 3):
+            x, y = 3 - y, x
+        return y * 4 + x
+    return [transform(c) for c in row[2:]]
+
+
+def rhythm_targets(seed):
+    state = seed ^ 0x9e3779b9
+    previous = 12
+    result = []
+    for i in range(4):
+        state = (state * 1664525 + 1013904223) & 0xffffffff
+        zone = (state >> 16) % 12
+        if zone == previous:
+            zone = (zone + 1 + state % 11) % 12
+        result.append([26 + i * 26 + (state >> 24) % 5, zone])
+        previous = zone
+    return result
+
+
 async def fish(crew, leader, boss=False):
     """Solve the same checks as a player. Delay receipt of the fastest input."""
     seen = set()
     kinds = set()
+    previous = None
     for p in crew:
         p.latest.pop('payout', None)
     while 'payout' not in crew[0].latest:
@@ -84,16 +113,23 @@ async def fish(crew, leader, boss=False):
             break
         f = crew[0].latest['fight']
         seen.add(f['round'])
-        kinds.add(f['kind'])
+        assert f['kind'] in range(5)
+        assert f['kind'] != previous
+        previous = f['kind']
+        kinds.add(previous)
         logs = []
         for p in crew:
             earliest = 5 if p is leader else 35
             if f['kind'] == 0:
                 last = next(t for t in range(earliest, 115) if abs((f['seed'] + 3*t) % 64 - 32) < 3)
                 log = [[last, 0]]
-            else:
+            elif f['kind'] in (1, 2):
                 start = max(earliest, 21 if f['kind'] == 2 else 3)
                 log = [[start+i, (f['seed'] // (9**i)) % 9] for i in range(3)]
+            elif f['kind'] == 3:
+                log = [[earliest+2*i, c] for i, c in enumerate(flow_solution(f['seed']))]
+            else:
+                log = [[t if p is leader else t+5, zone] for t, zone in rhythm_targets(f['seed'])]
             logs.append((p, log))
         last = max(log[-1][0] for _, log in logs)
         await crew[0].until(lambda: crew[0].tick >= f['start'] + last)
@@ -103,7 +139,8 @@ async def fish(crew, leader, boss=False):
     for p in crew:
         await p.until(lambda: 'payout' in p.latest)
     if boss:
-        assert kinds == {0, 1, 2}
+        # The bag carries across catches; six rounds can straddle two bags.
+        assert len(kinds) >= 3
         assert crew[0].latest['payout']['weight'] == 1_000_000
 
 
