@@ -934,7 +934,7 @@ impl Fishery {
                 if m.answer.is_some(){return self.notice(id,"Supplies: Recover before submitting your check.");}
                 let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 match g.supplies.recover(item,revision,&mut m.recovery,&mut m.skills.focus,&mut m.combat){
-                    Err(reason)=>return self.notice(id,&format!("Supplies: {reason}")),
+                    Err(reason)=>{self.supplies(id);return self.notice(id,&format!("Supplies: {reason}"));},
                     Ok(amount)=>{
                         let m=f.members.iter().find(|m|m.id==id).unwrap();
                         self.out.push((id,json!({"type":"combat_state","round":round,"source":"supply","combat":Self::combat_snapshot(f,m,g)})));
@@ -1568,7 +1568,8 @@ mod tests {
         assert_eq!(game.accounts[&key].cash,385);
         game.act(1,dock(),None,Action::Cast,6,false,&mut rng);
         assert_eq!(game.accounts[&key].supplies.snapshot().stock[1],5);
-        game.act(1,dock(),None,Action::Recover{item:5,revision:4,round:game.fights[&1].round},7,false,&mut rng);
+        let ordinary_round=game.fights[&1].round;
+        game.act(1,dock(),None,Action::Recover{item:5,revision:4,round:ordinary_round},7,false,&mut rng);
         assert_eq!(game.accounts[&key].supplies.snapshot().stock[4],5);
         game.act(1,dock(),None,Action::Leave,8,false,&mut rng);
         let (x,y,layer)=crate::harbor::arrival(1).unwrap();let pier=Place{x,y,layer,still:true};
@@ -1587,9 +1588,15 @@ mod tests {
         game.act(1,deep,None,Action::Recover{item:6,revision:6,round},15,false,&mut rng);
         {let m=&game.fights[&1].members[0];assert_eq!((m.combat.endurance,m.combat.tension,m.recovery.total),(95,70,1));}
         assert_eq!(game.accounts[&key].supplies.snapshot().stock[4],4);
-        {let m=&mut game.fights.get_mut(&1).unwrap().members[0];m.answer=Some((10,150));}
+        // A submitted check cannot be retroactively helped by a recovery item.
+        {let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));}
+        game.act(1,deep,None,Action::Recover{item:6,revision:6,round},16,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[5],5);
         game.resolve(1,40,&mut rng);
         let round=game.fights[&1].round;
+        assert_eq!(game.fights[&1].phase,1);
+        assert_eq!(game.fights[&1].members[0].recovery.total,1);
+        assert!(!game.fights[&1].members[0].recovery.this_round);
         game.act(1,deep,None,Action::Recover{item:6,revision:6,round},41,false,&mut rng);
         assert_eq!(game.fights[&1].members[0].recovery.total,2);
         {let m=&mut game.fights.get_mut(&1).unwrap().members[0];m.answer=Some((10,150));}

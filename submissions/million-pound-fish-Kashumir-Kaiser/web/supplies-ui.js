@@ -7,9 +7,10 @@ export function validStock(s){
 export function canBuy(m,s,d,quantity){return !!m?.boat&&!!s&&[1,5].includes(quantity)&&(m.kit?.[3]??0)>=d.min_rank&&m.cash>=d.coins*quantity&&s.stock[d.id-1]+quantity<=STOCK_MAX;}
 export function createSuppliesUI($,send,clock=()=>performance.now()){
   let stock=null,inventory=null,pending=null,round=null,recovery=null,closed=false,stamp='',fightStamp='';
+  function feedback(message){$('supply-feedback').textContent=message;$('bait-feedback').textContent=message;$('recovery-feedback').textContent=message;}
   function request(op,args){
     if(pending||!stock)return false;
-    pending={op,at:clock(),revision:stock.revision};render();send(op,{...args,revision:stock.revision});return true;
+    pending={op,at:clock(),revision:stock.revision};feedback('Requesting…');render();send(op,{...args,revision:stock.revision});return true;
   }
   function choose(id){if(round!==null||!stock||id===stock.bait||(id!==0&&!(supplyById(id)?.kind==='bait'&&stock.stock[id-1]>0)))return false;return request('select_bait',{item:id});}
   function buy(id,quantity){const d=supplyById(id);if(round!==null||!d||!canBuy(inventory,stock,d,quantity))return false;return request('buy_supply',{item:id,quantity});}
@@ -42,11 +43,11 @@ export function createSuppliesUI($,send,clock=()=>performance.now()){
   }
   function receive(s){if(!validStock(s)||stock&&s.revision<stock.revision)return false;if(pending&&s.revision>pending.revision)pending=null;stock=s;render();return true;}
   function receiveInventory(m){inventory=m;render();}
-  function begin(f){const next=f?.combat?.recovery;if(!f){round=null;recovery=null;closed=false;pending=null;render();return;}if(round!==f.round){round=f.round;closed=false;recovery=Array.isArray(next)?next:null;}else if(Array.isArray(next)&&(!recovery||next[0]>=recovery[0])){recovery=next;}render();}
+  function begin(f){const next=f?.combat?.recovery;if(!f){round=null;recovery=null;closed=false;pending=null;feedback('');render();return;}if(round!==f.round){round=f.round;closed=false;recovery=Array.isArray(next)?next:null;$('recovery-feedback').textContent='';}else if(Array.isArray(next)&&(!recovery||next[0]>=recovery[0])){recovery=next;}render();}
   function combatState(m){if(round!==m.round||!Array.isArray(m.combat?.recovery)||recovery&&m.combat.recovery[0]<recovery[0])return;recovery=m.combat.recovery;renderFight();}
-  function tick(now=clock(),sent=false){let changed=false;if(pending&&now-pending.at>8000){pending=null;changed=true;$('supply-feedback').textContent='No confirmation. Review stock before retrying.';}if(closed!==!!sent){closed=!!sent;changed=true;}if(changed)render();}
-  function notice(message){if(!message.startsWith('Supplies:'))return;pending=null;$('supply-feedback').textContent=message.slice(9).trim();render();}
-  function reset(){stock=null;inventory=null;pending=null;round=null;recovery=null;closed=false;stamp='';fightStamp='';$('supply-feedback').textContent='';render();}
+  function tick(now=clock(),sent=false){let changed=false;if(pending&&now-pending.at>8000){pending=null;changed=true;feedback('No confirmation. Review stock before retrying.');}if(closed!==!!sent){closed=!!sent;changed=true;}if(changed)render();}
+  function notice(message){if(!message.startsWith('Supplies:'))return;pending=null;feedback(message.slice(9).trim());render();}
+  function reset(){stock=null;inventory=null;pending=null;round=null;recovery=null;closed=false;stamp='';fightStamp='';feedback('');render();}
   $('bait-select').onchange=()=>{const id=Number($('bait-select').value);if(!choose(id))$('bait-select').value=String(stock?.bait??0);};
   for(const d of ITEMS.filter(x=>x.kind!=='bait'))$('recover-'+d.id).onclick=()=>recover(d.id);
   return {receive,receiveInventory,begin,combatState,tick,notice,reset,choose,buy,recover};

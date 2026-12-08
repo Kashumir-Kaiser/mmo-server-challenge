@@ -23,6 +23,9 @@ ui.begin({round:8,combat:snapshot});assert(ui.choose('brace'));ui.notice('Combat
 ui.reset();assert($('combat-hud').hidden);assert(!ui.choose('release'));
 ui.begin({round:9,combat:snapshot});assert(ui.receive({round:9,source:'supply',combat:{...snapshot,line:{...snapshot.line,tension:0}}}));assert.equal($('combat-tension').value,0);assert(!$('tactic-brace').disabled);
 assert(!ui.receive({round:8,source:'supply',combat:snapshot}));
+ui.begin({round:10,combat:{...snapshot,recovery:[0,0]}});
+assert(ui.receive({round:10,source:'supply',combat:{...snapshot,recovery:[1,1],line:{...snapshot.line,tension:0}}}));
+ui.begin({round:10,combat:{...snapshot,recovery:[0,0]}});assert.equal($('combat-tension').value,0);
 assert.equal(COMBAT_PROFILES.length,13);
 assert.equal(new Set(COMBAT_PROFILES.map(p=>p.species)).size,13);
 for(const p of COMBAT_PROFILES){assert.equal(p.phases.length,p.intensity>=3?3:1);for(const pattern of p.phases){assert(pattern.length>0);for(const attack of pattern){assert(attack!=='steady'&&Object.hasOwn(ATTACKS,attack));}}}

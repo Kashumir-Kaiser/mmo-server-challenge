@@ -41,7 +41,7 @@ export function createCombatUI($,send){
   function begin(f){
     if(!validCombat(f.combat)){reset();return;}
     if(round!==f.round){round=f.round;pending=false;closed=false;state=f.combat;}
-    else if(!state?.line.chosen||f.combat.line.chosen){state=f.combat;if(state.line.chosen)pending=false;}
+    else if((!state?.line.chosen||f.combat.line.chosen)&&(f.combat.recovery?.[0]??0)>=(state?.recovery?.[0]??0)){state=f.combat;if(state.line.chosen)pending=false;}
     render();
   }
   function receive(m){if(m.round!==round||!validCombat(m.combat)||(!m.combat.line.chosen&&m.source!=='supply')||(state?.line.chosen&&!m.combat.line.chosen))return false;state=m.combat;if(state.line.chosen)pending=false;render();return true;}
