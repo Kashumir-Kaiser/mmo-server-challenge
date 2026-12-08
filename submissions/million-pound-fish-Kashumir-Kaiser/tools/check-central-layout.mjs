@@ -27,6 +27,6 @@ for(const i of CENTRAL_ISLANDS){
     const c=centralCell(x,y);if(c?.island===i&&(c.mask&8))count++;
   }
   assert.equal(seen.size,count,i.name+' disconnected terrain');
-  for(const [dx,dy] of [...i.plots,...i.trees])assert.equal(centralMask(i.cx+dx,i.cy+dy),0);
+  for(const [dx,dy] of [...i.plots,...i.trees,...i.features])assert.equal(centralMask(i.cx+dx,i.cy+dy),0);
   console.log(i.name+': '+count+' connected walking cells, one market and boarding slip.');
 }

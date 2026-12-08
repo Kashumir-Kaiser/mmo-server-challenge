@@ -8,6 +8,7 @@ const dims={home:[32,32],cottage:[28,30],tree:[19,23],palm:[32,44],lamp:[8,16],
   ferry:[32,32],well:[26,25],sign:[20,16],prop:[14,14],bench:[18,10],
   fence:[24,8],barrel:[8,10],crate:[9,9],flower:[13,13]};
 export function sceneryBounds(kind,x,y){
+  if(kind==='schoolhome'||kind==='schooltree'||kind==='schoolfeature')return {left:x,top:y-16,right:x+32,bottom:y+32};
   const [w,h]=dims[kind]||[16,16];return {left:x,top:y,right:x+w,bottom:y+h};
 }
 export function overlapArea(a,b){

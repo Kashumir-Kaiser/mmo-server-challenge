@@ -266,5 +266,5 @@ assert.equal(shoreWrites,bakedShoreWrites,'Shoreline must never be rasterized ag
 assert(shoreBlits>0,'Shared coastline texture must be reused');
 // Two fixed cached atlases were added: characters (256x640) and named fish
 // (190x420). The existing chunk pool and shoreline atlas caps stay unchanged.
-assert(canvases<=20,'Canvas allocation cap exceeded');
+assert(canvases<=21,'Canvas allocation cap exceeded');
 console.log('Renderer smoke passed; '+canvases+' allocated canvases including atlas; '+draws+' finite draw calls.');

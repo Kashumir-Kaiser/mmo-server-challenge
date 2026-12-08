@@ -14,6 +14,7 @@ import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './
 import {CENTRAL_ISLANDS,centralCell,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
 import {NPCS,masterPosition,masterHomeAt} from './masters.js';
 import {createMasterArt} from './master-art.js';
+import {createSchoolArt,paintSchoolGround} from './school-art.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -22,7 +23,7 @@ const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w
 
 export function createWorldArt(ctx, mask, village) {
   let W = 384, H = 256;
-  const masterArt=createMasterArt(),speciesArt=createSpeciesArt();
+  const masterArt=createMasterArt(),speciesArt=createSpeciesArt(),schoolArt=createSchoolArt();
   const atlas = canvas(512,1280), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
   function sprite(w,h,paint) {
@@ -642,22 +643,11 @@ export function createWorldArt(ctx, mask, village) {
             g.fillStyle=i.colors[1];for(let a=0;a<5;a++)g.fillRect(sx+2+(h+a*17)%27,sy+2+((h>>>8)+a*11)%27,2,1);
           }
           paintCoast(g,x,y,sx,sy,tile,m);
-          if(kind==='road'){
-            g.fillStyle=i.colors[2];
-            if(region.plaza)g.fillRect(sx+1,sy+1,30,30);
-            else {
-              if(y===i.cy||y===i.cy-2||y===i.cy+4)g.fillRect(sx,sy+9,32,14);
-              if(x===i.cx)g.fillRect(sx+9,sy,14,32);
-            }
-            if(region.plaza&&x===i.cx&&y===i.cy){
-              g.fillStyle=['#a4523c','#e8e6cf','#3e806a','#465b68'][t];g.fillRect(sx+5,sy+5,22,22);
-              g.fillStyle=['#e9c069','#364b50','#e8d6a5','#c5c7ba'][t];g.fillRect(sx+10,sy+9,12,14);
-              g.fillStyle=i.colors[2];g.fillRect(sx+14,sy+12,4,8);
-            }
-          }
-          if(kind==='home')decor('home',0,0,{job:region.job,theme:t,master:masterHomeAt(x,y)});
-          else if(kind==='tree')decor(t===2?'palm':'tree',t===2?0:6,t===2?-12:5,{theme:t,variant:t===3?0:2});
-          else if(kind==='land'&&!beach&&!region.height&&h%23===0)decor('flower',7,12,{theme:t});
+          if(!beach||kind==='road'||kind==='feature')paintSchoolGround(g,sx,sy,x,y,region,h);
+          if(kind==='home')decor('schoolhome',0,0,{job:region.job,theme:t,master:masterHomeAt(x,y)});
+          else if(kind==='tree')decor('schooltree',0,0,{theme:t});
+          else if(kind==='feature'&&region.feature!=='pond')decor('schoolfeature',0,0,{theme:t,feature:region.feature});
+          else if(kind==='land'&&!beach&&!region.height&&h%13===0)decor('flower',7,12,{theme:t});
         }
       }else if(submerged&&m===6){
         deepArt.paintTile(g,sx,sy,x,y,h,c.deep);
@@ -747,10 +737,14 @@ export function createWorldArt(ctx, mask, village) {
           const px=bx+item.x,py=by+item.y;
           if(px<-34||py<-48||px>W+8||py>H+25)continue;
           if(item.kind==='lamp'&&light.lamp>0)visibleLamps.push({x:px,y:py,seed:item.seed});
-          const foot=py+({home:29,ferry:28,tree:22,palm:42,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]);
+          const foot=py+({home:29,schoolhome:27,schooltree:27,schoolfeature:27,ferry:28,tree:22,palm:42,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]);
+          if(item.kind==='schoolhome'||item.kind==='schooltree'||item.kind==='schoolfeature')coastArt.shadow(ctx,px+16,foot,24,light);
           if(item.kind==='home'||item.kind==='tree'||item.kind==='palm'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='home'||item.kind==='palm'?16:9),foot,item.kind==='home'?25:item.kind==='palm'?21:13,light);
           sceneItems.push({y:foot,kind:item.kind,key:'scenery:'+item.kind+':'+(px-ox)+':'+(py-oy),bounds:sceneryBounds(item.kind,px,py),draw:()=>{
             if(item.kind==='home'){if(item.master)masterArt.drawHall(ctx,item.master,px,py);else {blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}}
+            else if(item.kind==='schoolhome'){schoolArt.house(ctx,item.theme,item.job,px,py);if(item.master){ctx.fillStyle=item.master.palette.symbol;ctx.fillRect(px+12,py+10,8,2);}}
+            else if(item.kind==='schooltree')schoolArt.tree(ctx,item.theme,px,py);
+            else if(item.kind==='schoolfeature')schoolArt.feature(ctx,item.theme,item.feature,px,py);
             else if(item.kind==='ferry')ctx.drawImage(atlas,ferry.x+item.part*32,ferry.y,32,32,px,py,32,32);
             else if(item.kind==='tree')blit(ctx,tree[item.theme][item.variant][Math.floor((now+item.seed%600)/380)%3],px,py);
             else if(item.kind==='palm')blit(ctx,palms[Math.floor((now+item.seed%900)/470)%3],px,py);

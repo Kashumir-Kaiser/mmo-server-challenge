@@ -100,3 +100,7 @@ Ferry ticket purchases and arrival acknowledgements use monotonically increasing
 ### Release validation
 
 From the submission directory, run `sh tools/check-release.sh` (Node.js 22+, installed Rust toolchain). This runs all JavaScript regression scripts followed by the locked release Rust tests. Optionally pass the URL of a fresh locally running bridge to also exercise the multiplayer smoke scenario. The smoke test now validates physical ferry travel, ticket idempotence, destination acknowledgement and the normal movement speed bound. Official conformance and hold measurements must still be run using the organizer's bot; earlier performance results do not establish the expanded game's current score.
+
+### School settlement art
+
+Four distinct terrain-linked settlements now have school-specific courtyard mosaics, roof silhouettes, gardens, solid landmarks and vegetation. Additional plot and feature cells are shared by `map.py` and the browser; NPC stands, ferry ports and fishing piers remain in their previous positions. Props and architecture use one fixed shared environment atlas, without new server-side NPC simulation.
