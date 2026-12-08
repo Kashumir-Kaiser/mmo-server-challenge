@@ -78,7 +78,7 @@ export function createFishingUI($,drawPortrait){
     $("fight-title").textContent=species?.name??(boss?"Million-Pound Fish":"Fish on the line");
     hud.dataset.rarity=species?.rarity??"";
     $("fight-weight").textContent=m.weight.toLocaleString()+" lb";
-    $("fight-pulls").textContent=m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
+    $("fight-pulls").textContent=m.combat?m.remaining+" stamina":m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
     $("fight-phases").hidden=!boss;
     phases.forEach((p,i)=>{p.textContent=regional?.phases[i].name??['Sounding','Crosscurrent','Final ascent'][i];p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
     const rows=crewRows(m.members,me,nameFor).map(r=>{

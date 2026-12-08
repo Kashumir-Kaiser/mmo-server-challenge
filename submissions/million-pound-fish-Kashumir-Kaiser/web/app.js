@@ -16,6 +16,7 @@ import {createProgressionUI} from './progression-ui.js';
 import { checkPosition, checkLimit, CHECK_NAMES } from "./check.js";
 import { createAdvancedChecks } from "./advanced-checks.js";
 import { createFishingUI } from "./fishing-ui.js";
+import {createCombatUI,TACTICS} from "./combat-ui.js";
 import { createHarborUI, createMarketUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
@@ -239,7 +240,7 @@ function connect() {
     lastMove = "";
     buffer = new Uint8Array();
     finish();
-    visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();skillUI.reset();
+    visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
     questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
@@ -333,7 +334,7 @@ function read(op, v) {
 function finish() {
   fight = null;
   castRequest.clear();visualFight=null;
-  fishingUI.finish();skillUI.setFishing(false);advancedChecks.reset();
+  fishingUI.finish();combatUI.reset();skillUI.setFishing(false);advancedChecks.reset();
   if(panel==="skills"||panel==="social")showPanel(null);
   $("scene").classList.remove("fighting");
   $("check").hidden = true;
@@ -434,7 +435,7 @@ function game(m) {
       devPending=null;$("dev-feedback").textContent=m.text.slice(5);renderDev();
       if(jumped&&panel==="dev-panel"){showPanel(null);footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.transition=null;mapAt=-Infinity;}
     }
-    marketUI.notice(m.text);progressionUI.notice(m.text);
+    marketUI.notice(m.text);progressionUI.notice(m.text);combatUI.notice(m.text);
     castRequest.reject(m.text);
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
@@ -476,7 +477,7 @@ function game(m) {
     if(fresh&&keys.size){keys.clear();move();}
     fight = m;
     $("check").hidden = false;
-    fishingUI.begin(m,me,nameFor,fresh);
+    combatUI.begin(m);fishingUI.begin(m,me,nameFor,fresh);
     skillUI.begin(m,me);skillUI.update(tick,sent);
     $("standings").hidden = false;
     $("invite").replaceChildren();
@@ -516,6 +517,7 @@ function game(m) {
         (m.members.length === 1 ? "Solo line" : m.members.length + " anglers"),
     );
   }
+  if (m.type === "combat_state") combatUI.receive(m);
   if (m.type === "skill_state") {skillUI.stateMessage(m);skillUI.update(tick,sent);}
   if (m.type === "skill_result") {skillUI.resultMessage(m);}
   if (m.type === "payout") {
@@ -547,7 +549,7 @@ const elapsed = () => (fight ? tick - fight.start : -1);
 function submitCheck(entries){
   if(!fight||sent||!Array.isArray(entries))return;
   log=entries.map(pair=>[...pair]);sent=true;
-  skillUI.update(tick,true);
+  skillUI.update(tick,true);combatUI.update(true);
   act("check",{round:fight.round,log});
 }
 function input(v) {
@@ -650,6 +652,7 @@ for (const event of ["keydown", "keyup"])
       return;
     }
     if(fight){
+      if(press&&["z","x","c"].includes(k)){e.preventDefault();combatUI.choose(TACTICS[["z","x","c"].indexOf(k)]);return;}
       if(press&&SKILL_KEYS.includes(k)){e.preventDefault();skillUI.activate(SKILL_KEYS.indexOf(k));return;}
       if(press&&k===" "){if(fight.kind===3&&e.target.closest?.("#flow-board"))return;if(fight.kind===4&&e.target.id==="rhythm-target")return;e.preventDefault();if(fight.kind===0)input(0);}
       if(press&&fight.kind===2&&/^[1-9]$/.test(k)){e.preventDefault();input(Number(k)-1);}
@@ -716,6 +719,7 @@ const art = createWorldArt(ctx, mask, village);
 const pack=fieldPack($,art);pack.reset();
 const nameFor=id=>id===me?"You":peers.get(id)?.name||"Angler "+id;
 const fishingUI=createFishingUI($,(canvas,weight,species)=>art.fishPortrait(canvas,weight,species));
+const combatUI=createCombatUI($,act);combatUI.reset();
 const speciesUI=createSpeciesUI($,art);
 const equipmentUI=createEquipmentUI($,act);
 const harborUI=createHarborUI($,art);
@@ -1194,7 +1198,7 @@ function scene(now) {
   $("deep").disabled=!!ferryRide||layer!==2&&!inventory?.deep;
   $("deep").textContent=layer===2?"Surface · V":"Dive · V";
   updateCastControls();
-  if(fight){advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);skillUI.update(tick,sent,now);}
+  if(fight){combatUI.update(sent||elapsed()>checkLimit(fight.kind));advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);skillUI.update(tick,sent,now);}
   fishingUI.frame(now);
   requestAnimationFrame(scene);
 }

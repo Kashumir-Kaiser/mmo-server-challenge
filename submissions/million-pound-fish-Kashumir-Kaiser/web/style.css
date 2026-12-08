@@ -430,3 +430,16 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .attribute-grid{display:grid;gap:5px;margin:7px 0}.attribute-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#24474a;border:1px solid #52736e;padding:6px 8px}.attribute-row strong,.attribute-row small{display:block}.attribute-row strong{color:#efd7aa}.attribute-row small{color:#b6cfc2}.attribute-row button{min-width:42px;flex:none}#attribute-reset{width:100%}
 
 .mastery-row small+small{margin-top:3px}.mastery-row button{min-width:66px}#mastery-clear{width:100%}
+
+/* Advanced encounter resources, shown only for uncommon/rare regional fish and bosses. */
+#combat-hud{margin-top:6px;padding:5px 0 2px;border-top:1px solid #52716f}
+.combat-meter{display:grid;grid-template-columns:85px minmax(30px,1fr) 58px;align-items:center;gap:5px;margin:3px 0;font-size:10px;color:#c8e0d4}
+.combat-meter b{text-align:right;font-variant-numeric:tabular-nums;color:#f2d5a3}
+.combat-meter progress{width:100%;height:8px;appearance:none;border:0;background:#071f23;border-radius:2px;overflow:hidden}
+.combat-meter progress::-webkit-progress-bar{background:#071f23}.combat-meter progress::-webkit-progress-value{background:#77b8a5}
+#combat-stamina::-webkit-progress-value{background:#e2ac68}#combat-endurance::-webkit-progress-value{background:#79bda9}#combat-tension::-webkit-progress-value{background:#8fc5df}
+#combat-tension[data-danger=medium]::-webkit-progress-value{background:#e4b459}#combat-tension[data-danger=high]::-webkit-progress-value{background:#ed725b}
+.combat-meter progress::-moz-progress-bar{background:#8fc5df}#combat-stamina::-moz-progress-bar{background:#e2ac68}#combat-endurance::-moz-progress-bar{background:#79bda9}#combat-tension[data-danger=high]::-moz-progress-bar{background:#ed725b}
+.combat-status{display:flex;justify-content:space-between;color:#aac4bd;font-size:10px}#combat-cue{font-size:10px;color:#f5d4a0;margin:3px 0}
+.combat-tactics{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;pointer-events:auto}.combat-tactics button{padding:4px 3px;font-size:11px;min-height:26px}.combat-tactics button[data-active=true]{border-color:#f3ce80;color:#f3ce80}
+@media(max-height:480px){#combat-hud{margin-top:2px;padding:2px 0}.combat-meter{margin:1px 0}.combat-tactics button{min-height:21px;padding:2px}#combat-cue{margin:1px 0}}
