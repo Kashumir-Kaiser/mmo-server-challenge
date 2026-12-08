@@ -1166,6 +1166,56 @@ mod tests {
         assert_eq!(f.remaining,16);
     }
     #[test]
+    fn technique_trials_credit_completed_catches_not_abandoned_lines(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(95);
+        let master=crate::quest::definition(1).unwrap();let(x,y)=crate::quest::position(master);
+        let place=Place{x,y,layer:3,still:true};
+        game.act(1,place,None,Action::Resume{token:None},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        {
+            let g=game.accounts.get_mut(&token).unwrap();g.first_fish=FirstFish::Complete;g.blank=1;g.line=1;
+        }
+        let catch=crate::quest::Event::Catch{island:1,catch:crate::quest::CatchEvent{won:true,owner_won:true,weight:500,species:6,breaks:0,role:1,score:150,total:150}};
+        for id in [1,5,9]{
+            game.act(1,place,None,Action::MasterQuest{quest:id,cycle:0,turn_in:false},1,false,&mut rng);
+            for _ in 0..3{game.accounts.get_mut(&token).unwrap().master_quests.credit(catch);}
+            game.act(1,place,None,Action::MasterQuest{quest:id,cycle:0,turn_in:true},2,false,&mut rng);
+        }
+        game.act(1,place,None,Action::MasterQuest{quest:17,cycle:0,turn_in:false},3,false,&mut rng);
+        let(x,y,layer)=crate::harbor::arrival(1).unwrap();let pier=Place{x,y,layer,still:true};
+        let progress=|game:&Fishery|{
+            let g=&game.accounts[&token];g.master_quests.snapshot(g.quest_gear())[16]
+        };
+        assert_eq!(progress(&game)[0],2);
+        game.act(1,pier,None,Action::Cast,4,false,&mut rng);
+        let round=game.fights[&1].round;
+        game.act(1,pier,None,Action::UseSkill{round,skill:9},5,false,&mut rng);
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.remaining=20;f.members[0].answer=Some((10,100));
+        }
+        game.resolve(1,20,&mut rng);
+        assert_eq!(game.fights[&1].members[0].applied_skills,1<<8);
+        assert_eq!(progress(&game)[1],0);
+        game.leave(1);assert_eq!(progress(&game)[1],0);
+        for (i,tick) in [30,60].into_iter().enumerate(){
+            game.act(1,pier,None,Action::Cast,tick,false,&mut rng);
+            let round=game.fights[&1].round;
+            game.act(1,pier,None,Action::UseSkill{round,skill:9},tick+1,false,&mut rng);
+            {
+                let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.species=6;f.weight=500;f.members[0].answer=Some((10,100));
+            }
+            game.resolve(1,tick+20,&mut rng);
+            assert_eq!(progress(&game)[1],i as u32+1);
+        }
+        assert_eq!(progress(&game)[0],3);assert_eq!(progress(&game)[2],1);
+        game.act(1,place,None,Action::MasterQuest{quest:17,cycle:0,turn_in:true},90,false,&mut rng);
+        assert_eq!(progress(&game)[0],4);
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},91,false,&mut rng);
+        assert_eq!(progress(&game)[0],4);
+        let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
+        assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
     fn retired_trace_never_scores() {
         for seed in 0..729u16 {
             let log = [[26, seed % 9], [27, (seed / 9) % 9], [28, (seed / 81) % 9]];

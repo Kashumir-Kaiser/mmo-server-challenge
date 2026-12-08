@@ -752,6 +752,7 @@ function renderSchoolLedger(){
   if(stamp===schoolLedgerStamp)return;
   schoolLedgerStamp=stamp;
   const list=$("school-quest-list");
+  const openGroups=new Map(Array.from(list.querySelectorAll("details[data-group]"),el=>[el.dataset.group,el.open]));
   list.replaceChildren(...MASTERS.map(m=>{
     const section=document.createElement("section"),heading=document.createElement("h3");
     heading.textContent=m.name+" · "+m.school;section.append(heading);
@@ -761,7 +762,8 @@ function renderSchoolLedger(){
     caption.className="school-story-progress";section.append(meter,caption);
     for(const category of QUEST_CATEGORIES){
       const group=document.createElement("details"),label=document.createElement("summary");
-      group.className="school-quest-group";group.open=category==="main";label.textContent=categoryName(category);group.append(label);
+      group.className="school-quest-group";group.dataset.group=m.id+":"+category;
+      group.open=openGroups.get(group.dataset.group)??(category==="main");label.textContent=categoryName(category);group.append(label);
       for(const q of questsForMaster(m.id).filter(q=>q.category===category)){
         const p=schoolProgress(inventory,q,tick),row=document.createElement("article"),title=document.createElement("strong"),info=document.createElement("small"),objective=document.createElement("p");
         row.className="school-ledger-row";row.dataset.state=p?.state??'loading';

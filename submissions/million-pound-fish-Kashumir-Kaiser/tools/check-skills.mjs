@@ -4,6 +4,7 @@ import {questById} from '../web/master-quest-ui.js';
 import {validSkillState,skillAvailability,createSkillUI,checkPlacement} from '../web/skill-ui.js';
 assert.equal(SKILLS.length,12);
 assert.equal(new Set(SKILLS.map(s=>s.id)).size,12);
+assert(SKILLS.every(s=>/^\p{Script=Han}$/u.test(s.glyph)),'Every technique glyph must be a single Han character');
 assert.deepEqual(SKILL_KEYS,['q','r','f','t']);
 for(let i=1;i<=4;i++){assert.equal(skillsForSchool(i).length,3);for(const s of skillsForSchool(i)){assert.equal(questById(s.quest).master,i);assert.equal(skillById(s.id),s);assert(learnedSkill({learned_skills:1<<(s.id-1)},s.id));}}
 const inv={learned_skills:4095,skill_slots:[1,5,7,10]},fight={round:42,start:100,kind:2,members:[[1,1,0],[2,2,0]]};
