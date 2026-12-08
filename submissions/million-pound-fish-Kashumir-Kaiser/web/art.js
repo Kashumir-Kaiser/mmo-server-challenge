@@ -7,7 +7,7 @@ import { createBossArt, bossPose, regionalBossPose, drawRegionalWake, landingDur
 import {bossBySpecies,bossNear} from './boss-catalog.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
-import { createVillageFillArt } from './village-fill.js';
+import { createVillageFillArt, cottageLook } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter } from './world-layout.js';
 import { paintBeach, beachTransition, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
@@ -567,7 +567,21 @@ export function createWorldArt(ctx, mask, village) {
       paintGroundPatch(rect,16,24,15,7,['#a09472','#b3a17a','#d5c098'],seed);
       for(const [inset,color] of [[0,'#8a805f'],[1,palette.path],[3,coastalMix(palette.path,'#e4d0a3',.35)]])rect(9+inset,23,14-2*inset,9,color);
       if(kind==='home')decor('home',0,0,{job:v});
-      else {decor('cottage',2,0,{variant:v});if(seed%2===0)decor('fence',4,0);decor(seed%2?'barrel':'crate',seed%2?0:24,20);}
+      else {
+        const look=cottageLook(x,y,seed,v);decor('cottage',2,0,{variant:look.variant,theme:look.theme});
+        // Bake small, purposeful yards. No props across the door or road;
+        // no new blocked cells. Props are restricted to their work district.
+        if(look.district==='orchard'){
+          rect(1,23,7,7,'#88724c');rect(2,24,5,5,'#a6915f');
+          for(let i=0;i<3;i++)rect(2+i*2,24+i%2,1,3,'#69894e');
+          if(seed%3===0)decor('barrel',23,19);
+        }else if(look.district==='quay'){
+          decor(seed%2?'barrel':'crate',23,19);
+          rect(2,23,5,5,'#9b8059');for(let i=0;i<3;i++)rect(2+i*2,24,1,4,'#c9b68c');
+        }else if(seed%3===0){
+          rect(1,24,7,5,'#86694c');rect(2,25,5,3,'#6b8350');rect(3,24,3,1,palette.flower);
+        }
+      }
     }else if(kind==='tree'){
       const soil=beachBand(x,y)?['#c2ab7e','#d4b98c','#efd5a4']:['#738557','#8d9462','#b3b67a'];
       paintGroundPatch(rect,16,25,11,5,soil,seed);rect(12,25,5,1,'#796849');
@@ -730,7 +744,7 @@ export function createWorldArt(ctx, mask, village) {
           if(item.kind==='lamp'&&light.lamp>0)visibleLamps.push({x:px,y:py,seed:item.seed});
           const foot=py+({home:29,schoolhome:27,schooltree:27,schoolfeature:27,ferry:28,tree:22,palm:42,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]);
           if(item.kind==='schoolhome'||item.kind==='schooltree'||item.kind==='schoolfeature')coastArt.shadow(ctx,px+16,foot,24,light);
-          if(item.kind==='home'||item.kind==='tree'||item.kind==='palm'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='home'||item.kind==='palm'?16:9),foot,item.kind==='home'?25:item.kind==='palm'?21:13,light);
+          if(item.kind==='home'||item.kind==='cottage'||item.kind==='tree'||item.kind==='palm'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='cottage'?14:item.kind==='home'||item.kind==='palm'?16:9),foot,item.kind==='home'?25:item.kind==='cottage'?22:item.kind==='palm'?21:13,light);
           sceneItems.push({y:foot,kind:item.kind,key:'scenery:'+item.kind+':'+(px-ox)+':'+(py-oy),bounds:sceneryBounds(item.kind,px,py),draw:()=>{
             if(item.kind==='home'){if(item.master)masterArt.drawHall(ctx,item.master,px,py);else {blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}}
             else if(item.kind==='schoolhome')schoolArt.house(ctx,item.theme,item.job,px,py,item.master);

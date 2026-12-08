@@ -8,6 +8,8 @@ import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
+import {cottageLook,paintCottage} from '../web/village-fill.js';
+import {coastalThemes} from '../web/coastal-art.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
 import {paintBeach,beachTransition} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
@@ -106,6 +108,21 @@ for(const side of ['n','s','w','e']){
 }
 console.log('Connected pond banks, bounded ground decals and school road entrance parity verified.');
 
+// Residential profiles are structurally different, use the same plot and
+// doorway, and are only decorated with their intended neighborhood props.
+const cottageShapes=new Set();
+for(let variant=0;variant<4;variant++){
+ const cells=new Uint8Array(28*30);
+ const r=(x,y,w,h,c)=>{assert([x,y,w,h].every(Number.isInteger)&&x>=0&&y>=0&&w>0&&h>0&&x+w<=28&&y+h<=30,'Cottage sprite bounds');for(let v=y;v<y+h;v++)for(let u=x;u<x+w;u++)cells[v*28+u]=1;};
+ const p=(q,c)=>{for(let y=Math.min(...q.map(a=>a[1]));y<Math.max(...q.map(a=>a[1]));y++){const xs=[];for(let i=0,j=q.length-1;i<q.length;j=i++){const [a,b]=q[j],[d,e]=q[i];if((b>y+.5)!==(e>y+.5))xs.push(a+(y+.5-b)*(d-a)/(e-b));}xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)r(a,y,b-a,1,c);}}};
+ paintCottage(r,p,coastalThemes[0],variant);assert(cells[29*28+14]);cottageShapes.add([...cells].join(''));
+}
+assert.equal(cottageShapes.size,4);
+const cottageDistricts=new Set();
+for(const [x,y,kind,v] of STARTER_TOWN.props)if(kind==='cottage'){
+ const look=cottageLook(x,y,123,v);assert(look.variant>=0&&look.variant<4);assert(look.theme>=0&&look.theme<4);cottageDistricts.add(look.district);
+}
+assert(cottageDistricts.size>=3,'Authored cottages span distinct residential districts');
 const a=createWorldArt(fake(),mask,village);
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
