@@ -1,0 +1,48 @@
+// Hand-authored 64x72 busts, with separate expressions. Rasterized once
+// into the existing master atlas, never stretched world-character sprites.
+export function paintDialogueBust(rect,p,id,expression=0){
+ const r=(x,y,w,h,c)=>rect(x,y,w,h,c),ink='#26333b',dark='#5b403e',skin=p.skin,shadow=p.shade,lit='#f6cfaa';
+ function poly(points,c){const min=Math.min(...points.map(q=>q[1])),max=Math.max(...points.map(q=>q[1]));for(let y=min;y<max;y++){const xs=[];for(let i=0,j=points.length-1;i<points.length;j=i++){const [a,b]=points[j],[d,e]=points[i];if((b>y+.5)!==(e>y+.5))xs.push(a+(y+.5-b)*(d-a)/(e-b));}xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)r(a,y,b-a,1,c);}}}
+ r(0,0,64,72,'#263c43');r(2,2,60,68,'#3b5960');
+ for(let y=4;y<70;y+=4)r(4,y,56,1,y<34?'#405e62':'#354e54');
+ const halo=id===1||id===5?'#9c6b4d':id===2||id===6?'#72968c':id===3||id===7?'#689481':'#75768f';
+ for(let y=6;y<58;y++){const w=Math.floor(Math.sqrt(Math.max(0,27*27-(y-32)**2)));r(32-w,y,2*w,1,halo);}
+ // Broad layered bust with folds, high-contrast lapels and an offset neck.
+ poly([[3,72],[5,57],[11,51],[22,47],[42,47],[53,51],[59,58],[61,72]],ink);
+ poly([[6,72],[9,57],[23,49],[42,49],[55,57],[58,72]],p.body);
+ poly([[8,60],[22,51],[28,59],[19,72],[8,72]],p.light);
+ poly([[40,51],[53,57],[58,72],[46,72],[38,62]],p.roof);
+ poly([[24,43],[40,43],[40,51],[33,57],[23,51]],shadow);
+ r(27,45,9,7,skin);poly([[19,49],[24,48],[33,57],[26,62]],p.trim);
+ poly([[42,48],[47,52],[37,65],[33,57]],p.trim);
+ for(const [x,y,w] of [[11,63,6],[15,66,9],[42,65,8],[48,68,6]])r(x,y,w,1,p.light);
+ r(31,64,2,8,ink);r(34,66,3,2,p.trim);
+ // Head shape, distinct jaw width, warm planes, ears and sculpted nose.
+ const broad=[1,4,5,8].includes(id),elder=id===2||id===6;
+ poly([[14,16],[22,9],[42,9],[49,17],[50,33],[45,45],[39,49],[25,49],[18,44],[13,32]],ink);
+ poly([[17,17],[23,12],[41,12],[46,18],[46,34],[42,43],[37,47],[26,47],[20,42],[17,34]],shadow);
+ poly([[18,18],[24,13],[40,13],[44,18],[44,33],[40,40],[35,44],[25,43],[20,37],[18,30]],skin);
+ poly([[21,18],[26,15],[36,15],[40,20],[37,25],[22,25]],lit);
+ r(12,28,5,9,ink);r(13,29,4,6,shadow);r(47,28,5,9,ink);r(47,29,4,6,skin);
+ r(15,31,2,3,skin);r(48,31,2,3,shadow);
+ poly([[30,27],[33,27],[34,35],[38,36],[35,39],[29,37]],shadow);r(30,29,2,5,lit);
+ // Sculpted hair silhouettes and individual costume details.
+ if(id===1){poly([[12,21],[13,12],[19,9],[19,5],[28,7],[32,3],[38,7],[47,6],[51,16],[48,25],[42,20],[39,14],[30,19],[23,15],[18,25]],p.hair);poly([[18,12],[27,9],[31,6],[38,10],[31,12],[24,15]],p.hairLight);r(10,58,4,9,p.trim);r(49,58,4,9,p.trim);}
+ else if(id===2){poly([[13,27],[12,14],[20,8],[26,5],[40,7],[49,15],[49,31],[43,27],[42,16],[32,13],[21,17],[19,29]],p.hair);r(23,9,15,3,p.hairLight);poly([[17,32],[23,40],[32,39],[41,38],[47,32],[45,47],[38,55],[33,61],[25,54],[19,45]],p.hair);poly([[24,43],[32,44],[39,42],[36,52],[33,56],[29,53]],p.hairLight);r(29,41,6,2,shadow);}
+ else if(id===3){poly([[13,27],[12,15],[17,8],[22,10],[26,5],[34,10],[42,5],[48,11],[50,24],[45,22],[40,15],[34,20],[28,15],[23,21],[18,19]],p.hair);poly([[20,12],[25,9],[33,12],[42,9],[43,12],[35,16],[28,13]],p.hairLight);r(12,57,8,4,p.trim);r(14,58,4,2,p.body);}
+ else if(id===4){poly([[11,25],[14,12],[23,7],[35,4],[45,7],[52,14],[49,29],[43,22],[43,15],[32,18],[22,16],[17,29]],p.hair);poly([[19,12],[32,7],[44,9],[47,13],[33,12],[25,16]],p.hairLight);r(44,26,3,15,p.hair);r(43,59,9,2,p.trim);}
+ else if(id===5){poly([[10,18],[15,9],[19,9],[19,5],[43,5],[43,9],[49,9],[54,18],[52,22],[12,22]],p.hair);r(17,8,29,5,p.roof);r(13,17,38,3,p.trim);r(29,10,6,5,p.trim);poly([[23,37],[28,38],[32,37],[37,38],[42,37],[39,42],[32,40],[26,42]],p.hair);r(11,59,9,5,p.trim);}
+ else if(id===6){poly([[5,21],[9,16],[17,11],[23,7],[31,3],[41,7],[48,12],[56,17],[60,22],[52,25],[13,25]],ink);poly([[9,20],[17,14],[31,5],[44,12],[55,20]],p.trim);for(let k=0;k<5;k++)r(22-k*3,12+k*2,20+k*3,1,p.roofLight);r(9,22,46,2,p.roof);poly([[15,32],[21,40],[31,39],[43,38],[49,32],[46,49],[39,58],[34,65],[27,59],[19,50]],p.hair);poly([[25,43],[32,45],[39,42],[37,54],[33,59],[29,53]],p.hairLight);r(29,40,7,2,shadow);}
+ else if(id===7){poly([[12,26],[12,14],[19,9],[24,6],[33,8],[41,6],[49,13],[49,25],[43,20],[35,15],[27,19],[20,17],[18,27]],p.hair);r(13,16,36,4,p.trim);r(12,19,4,13,p.trim);r(17,22,2,5,p.hair);r(11,60,5,12,p.trim);r(47,63,6,4,p.trim);}
+ else {poly([[12,27],[13,13],[20,8],[33,6],[43,2],[46,10],[52,12],[51,24],[45,29],[42,17],[31,16],[23,20],[18,27]],p.hair);poly([[20,12],[34,9],[42,5],[44,10],[33,14]],p.hairLight);r(44,31,2,8,p.hair);r(12,60,5,10,p.trim);}
+ // Eyes on their own detailed planes, brows and expression-dependent mouth.
+ const eyeY=elder?29:28,browY=eyeY-4;
+ r(20,browY,8,2,elder?p.hairLight:p.hair);r(36,browY,8,2,elder?p.hairLight:p.hair);
+ if(broad&&!elder){r(26,browY+2,3,1,ink);r(35,browY+2,3,1,ink);}
+ r(21,eyeY,7,3,'#e9dfcc');r(36,eyeY,7,3,'#e9dfcc');
+ r(24,eyeY,3,4,ink);r(37,eyeY,3,4,ink);r(24,eyeY,1,1,'#fff4d7');r(37,eyeY,1,1,'#fff4d7');
+ r(20,eyeY+4,4,1,shadow);r(40,eyeY+4,4,1,shadow);
+ if(!elder&&id!==5){if(expression){poly([[26,40],[39,39],[37,44],[29,44]],dark);r(29,40,8,1,'#f4e0c3');}else{r(27,40,10,1,dark);r(30,42,5,1,shadow);}}
+ else if(expression){r(28,41,9,2,dark);r(30,41,5,1,'#f4e0c3');}
+ if(id===1||id===4)r(19,33,1,5,shadow);
+}

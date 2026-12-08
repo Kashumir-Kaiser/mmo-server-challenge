@@ -715,7 +715,7 @@ function renderMaster(){
   if(!activeMaster)return;
   const m=activeMaster;
   art.masterPortrait($("master-portrait"),m);
-  $("master-name").textContent=m.name+" · "+m.native;
+  $("master-name").textContent=m.name;
   $("master-title").textContent=m.title;
   $("master-technique").textContent=m.technique;
   $("master-speech").textContent=m.greeting;

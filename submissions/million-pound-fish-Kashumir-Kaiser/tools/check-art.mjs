@@ -264,7 +264,7 @@ trail.draw(fake(),100,0,0,1.28,1000,1000);trail.draw(fake(),3000,0,0,1.28,1000,1
 assert.equal(shoreCanvases,1,'One shared shoreline canvas only');
 assert.equal(shoreWrites,bakedShoreWrites,'Shoreline must never be rasterized again');
 assert(shoreBlits>0,'Shared coastline texture must be reused');
-// Two fixed cached atlases were added: characters (256x352) and named fish
+// Two fixed cached atlases were added: characters (256x640) and named fish
 // (190x420). The existing chunk pool and shoreline atlas caps stay unchanged.
 assert(canvases<=20,'Canvas allocation cap exceeded');
 console.log('Renderer smoke passed; '+canvases+' allocated canvases including atlas; '+draws+' finite draw calls.');

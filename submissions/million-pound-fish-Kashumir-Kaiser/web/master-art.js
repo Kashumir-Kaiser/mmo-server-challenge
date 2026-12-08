@@ -1,9 +1,10 @@
 // Original, small pixel-art interpretations. No animation frames or external
 // game sprites are bundled. Eight characters, three idle poses, two portraits
-// and eight distinctive residences are rasterized once into a 256x352 atlas.
+// and eight distinctive residences are rasterized once into a 256x640 atlas.
 import {NPCS} from './masters.js';
+import {paintDialogueBust} from './dialogue-art.js';
 export function createMasterArt(){
-  const atlas=Object.assign(document.createElement('canvas'),{width:256,height:44*NPCS.length});
+  const atlas=Object.assign(document.createElement('canvas'),{width:256,height:80*NPCS.length});
   const g=atlas.getContext('2d');g.imageSmoothingEnabled=false;
   const rect=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h);};
   function art(m,ox,oy,scale,frame,portrait=false){
@@ -99,21 +100,20 @@ export function createMasterArt(){
     r(8,29,16,2,'#bfa580');
   }
   for(const m of NPCS){
-    const y=(m.id-1)*44;
+    const y=(m.id-1)*80;
     for(let f=0;f<3;f++)art(m,f*24,y+8,1,f);
-    // Portraits use integer 1x pixels enlarged at the destination.
-    art(m,80,y+4,1,0,true);art(m,112,y+4,1,1,true);
-    hall(m,148,y+4);
+    for(let f=0;f<2;f++)paintDialogueBust((x,v,w,h,c)=>rect(80+f*64+x,y+v,w,h,c),m.palette,m.id,f);
+    hall(m,212,y+4);
   }
   function drawActor(ctx,m,x,y,now){
     const t=(now+m.id*613)%4200,f=t>4020?2:Math.floor(t/650)%2;
-    ctx.drawImage(atlas,f*24,(m.id-1)*44+8,24,28,Math.round(x)-12,Math.round(y)-27,24,28);
+    ctx.drawImage(atlas,f*24,(m.id-1)*80+8,24,28,Math.round(x)-12,Math.round(y)-27,24,28);
   }
   function portrait(canvas,m,expression=0){
     const ctx=canvas.getContext('2d');ctx.imageSmoothingEnabled=false;ctx.clearRect(0,0,canvas.width,canvas.height);
-    const scale=Math.max(1,Math.floor(Math.min(canvas.width/24,canvas.height/28))),w=24*scale,h=28*scale;
-    ctx.drawImage(atlas,expression?112:80,(m.id-1)*44+4,24,28,Math.floor((canvas.width-w)/2),Math.floor((canvas.height-h)/2),w,h);
+    const scale=Math.min(canvas.width/64,canvas.height/72),w=Math.floor(64*scale),h=Math.floor(72*scale);
+    ctx.drawImage(atlas,expression?144:80,(m.id-1)*80,64,72,Math.floor((canvas.width-w)/2),Math.floor((canvas.height-h)/2),w,h);
   }
-  function drawHall(ctx,m,x,y){ctx.drawImage(atlas,148,(m.id-1)*44+4,32,32,x,y,32,32);}
+  function drawHall(ctx,m,x,y){ctx.drawImage(atlas,212,(m.id-1)*80+4,32,32,x,y,32,32);}
   return {drawActor,portrait,drawHall};
 }

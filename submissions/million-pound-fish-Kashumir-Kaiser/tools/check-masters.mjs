@@ -4,7 +4,7 @@ import {MASTERS,GUESTS,NPCS,masterById,masterForIsland,masterPosition,masterNear
 import {createMasterArt} from '../web/master-art.js';
 assert.equal(MASTERS.length,4);assert.equal(new Set(MASTERS.map(m=>m.id)).size,4);assert.equal(GUESTS.length,4);assert.equal(new Set(NPCS.map(m=>m.id)).size,8);
 let draws=0,rects=0;
-const fake={fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isFinite));assert(x>=0&&y>=0&&x+w<=256&&y+h<=352);rects++},clearRect(){},drawImage(...a){assert(a.slice(1).every(Number.isFinite));assert(a[1]+a[3]<=256&&a[2]+a[4]<=352);draws++}};
+const fake={fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isFinite));assert(x>=0&&y>=0&&x+w<=256&&y+h<=640);rects++},clearRect(){},drawImage(...a){assert(a.slice(1).every(Number.isFinite));assert(a[1]+a[3]<=256&&a[2]+a[4]<=640);draws++}};
 globalThis.document={createElement:()=>({getContext:()=>fake})};
 const art=createMasterArt();
 for(const m of NPCS){
