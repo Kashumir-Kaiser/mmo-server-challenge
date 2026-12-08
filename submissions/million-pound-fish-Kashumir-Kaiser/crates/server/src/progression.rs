@@ -21,6 +21,19 @@ pub struct AttributeRules {
     luck_pct:u32,
 }
 #[derive(Deserialize)]
+struct MasteryRules {
+    school_thresholds:[u16;5],
+    technique_thresholds:[u16;5],
+    species_credit:[u16;crate::species::COUNT],
+    focus_discount:[u8;5],
+    dragon_quality:[u16;4],
+    yin_damage:[u8;4],
+    yin_focus:[u8;4],
+    jade_score_pct:u32,
+    storm_score_pct:u32,
+    storm_quality:u16,
+}
+#[derive(Deserialize)]
 struct Catalog {
     ranks: [Rank; 9],
     species_xp: [u32; crate::species::COUNT],
@@ -29,6 +42,7 @@ struct Catalog {
     first_discovery_pct: u32,
     minimum_share_pct: u32,
     attributes: AttributeRules,
+    mastery: MasteryRules,
 }
 fn catalog() -> &'static Catalog {
     static DATA: OnceLock<Catalog> = OnceLock::new();
@@ -45,6 +59,17 @@ fn catalog() -> &'static Catalog {
         assert!(a.strength_step>0 && a.endurance_step>0 && a.focus_regen_step>0 && a.strength_quality<=150);
         assert!(u32::from(a.cap)*a.control_pct<=100 && u32::from(a.cap)*a.luck_pct<=20);
         assert!(u16::from(a.cap)*u16::from(a.focus_start)<=40);
+        let m=&c.mastery;
+        for thresholds in [&m.school_thresholds,&m.technique_thresholds]{
+            assert_eq!(thresholds[0],0);
+            assert!(thresholds.windows(2).all(|w|w[0]<w[1]));
+        }
+        assert!(m.species_credit.iter().all(|&v|v>0&&v<=20));
+        assert_eq!(m.focus_discount[0],0);
+        assert!(m.focus_discount.windows(2).all(|w|w[0]<=w[1])&&m.focus_discount[4]<=10);
+        assert!(m.dragon_quality.iter().all(|&v|v>0&&v<=150)&&m.dragon_quality.windows(2).all(|w|w[0]>=w[1]));
+        assert!(m.yin_damage.iter().all(|&v|v<=2)&&m.yin_focus.iter().all(|&v|v<=10));
+        assert!(m.jade_score_pct<=10&&m.storm_score_pct<=10&&m.storm_quality>0&&m.storm_quality<=150);
         c
     })
 }
@@ -59,6 +84,9 @@ pub struct Record {
     pub crew_best: u32,
     pub attributes: [u8;5],
     pub build_revision: u32,
+    pub school_xp:[u16;4],
+    pub technique_xp:[u16;crate::skills::COUNT],
+    pub stance:u8,
 }
 #[derive(Clone, Copy)]
 pub struct Credit {
@@ -87,7 +115,77 @@ pub fn reward(e: Credit) -> u32 {
     // training XP, but only a winner or an invited successful crew gets records.
     (base * (20 + 60 * share_pct / 100) / 100).max(1)
 }
+fn mastery_tier(xp:u16, thresholds:&[u16;5])->usize {
+    thresholds.iter().rposition(|&v|v<=xp).unwrap_or(0)
+}
 impl Record {
+    pub fn school_tier(&self,school:u8)->usize {
+        school.checked_sub(1).and_then(|i|self.school_xp.get(i as usize))
+            .map_or(0,|&xp|mastery_tier(xp,&catalog().mastery.school_thresholds))
+    }
+    fn active_tier(&self,school:u8)->Option<usize> {
+        if self.stance!=school {return None;}
+        self.school_tier(school).checked_sub(1)
+    }
+    pub fn technique_discount(&self,id:u8)->u8 {
+        let m=&catalog().mastery;
+        id.checked_sub(1).and_then(|i|self.technique_xp.get(i as usize))
+            .map_or(0,|&xp|m.focus_discount[mastery_tier(xp,&m.technique_thresholds)])
+    }
+    pub fn set_stance(&mut self,revision:u32,school:u8)->Result<(),&'static str>{
+        if revision!=self.build_revision{return Err("Build changed. Try again with the updated allocation.");}
+        if school!=0&&self.school_tier(school)==0{return Err("Reach Initiate mastery in that school first.");}
+        if school==self.stance{return Err("School stance is unchanged.");}
+        let next=self.build_revision.checked_add(1).ok_or("Build revision limit reached.")?;
+        self.stance=school;self.build_revision=next;
+        Ok(())
+    }
+    pub fn stance_pulls(&self,quality:u16)->u32 {
+        self.active_tier(1).map_or(0,|i|u32::from(quality>=catalog().mastery.dragon_quality[i]))
+    }
+    fn stance_damage(&self)->u8 {
+        self.active_tier(2).map_or(0,|i|catalog().mastery.yin_damage[i])
+    }
+    fn stance_focus(&self)->u8 {
+        self.active_tier(2).map_or(0,|i|catalog().mastery.yin_focus[i])
+    }
+    pub fn stance_score_pct(&self,role:u8,quality:u16,paired_hit:bool)->u32 {
+        if quality==0{return 0;}
+        let m=&catalog().mastery;
+        if paired_hit&&(role==1||role==2){
+            if let Some(i)=self.active_tier(3){return (i as u32+1)*m.jade_score_pct;}
+        }
+        if quality>=m.storm_quality&&(role==1||role==3){
+            if let Some(i)=self.active_tier(4){return (i as u32+1)*m.storm_score_pct;}
+        }
+        0
+    }
+    // Credit each actually applied, learned technique at most once per
+    // completed catch, and each represented school at most once per catch.
+    // Winning a catch or helping a winning owner is required; losing
+    // challengers still receive ordinary XP but not school mastery.
+    pub fn credit_mastery(&mut self,e:Credit,applied:u16,learned:u16)->bool{
+        if applied&learned==0 || !(e.won||(e.role==2&&e.owner_won)) || reward(e)==0{return false;}
+        let rules=&catalog().mastery;
+        let Some(&gain)=e.species.checked_sub(1).and_then(|i|rules.species_credit.get(i as usize)) else{return false;};
+        let mut schools=0u8;let mut changed=false;
+        let mask=applied&learned;
+        for i in 0..crate::skills::COUNT{
+            if mask&(1u16<<i)==0{continue;}
+            let Some(skill)=crate::skills::definition(i as u8+1)else{continue;};
+            schools|=1u8<<(skill.school-1);
+            let xp=&mut self.technique_xp[i];
+            let next=xp.saturating_add(gain).min(rules.technique_thresholds[4]);
+            changed|=next!=*xp;*xp=next;
+        }
+        for i in 0..4{
+            if schools&(1u8<<i)==0{continue;}
+            let xp=&mut self.school_xp[i];
+            let next=xp.saturating_add(gain).min(rules.school_thresholds[4]);
+            changed|=next!=*xp;*xp=next;
+        }
+        changed
+    }
     pub fn points(&self) -> u16 {
         u16::from(self.rank) * u16::from(catalog().attributes.points_per_rank)
     }
@@ -110,8 +208,8 @@ impl Record {
         if quality>=a.strength_quality && quality>0 { u32::from(self.attributes[0]/a.strength_step) } else { 0 }
     }
     pub fn control_pct(&self)->u32 { u32::from(self.attributes[1])*catalog().attributes.control_pct }
-    pub fn line_limit(&self,line:u8)->u8 { 3+line+self.attributes[2]/catalog().attributes.endurance_step }
-    pub fn starting_focus(&self)->u8 { crate::skills::START_FOCUS.saturating_add(self.attributes[3].saturating_mul(catalog().attributes.focus_start)).min(crate::skills::MAX_FOCUS) }
+    pub fn line_limit(&self,line:u8)->u8 { 3+line+self.attributes[2]/catalog().attributes.endurance_step+self.stance_damage() }
+    pub fn starting_focus(&self)->u8 { crate::skills::START_FOCUS.saturating_add(self.attributes[3].saturating_mul(catalog().attributes.focus_start)).saturating_add(self.stance_focus()).min(crate::skills::MAX_FOCUS) }
     pub fn extra_focus(&self)->u8 { self.attributes[3]/catalog().attributes.focus_regen_step }
     pub fn rare_bonus(&self)->u32 { u32::from(self.attributes[4])*catalog().attributes.luck_pct }
     pub fn credit(&mut self, e: Credit) -> u32 {
@@ -139,13 +237,54 @@ impl Record {
     #[cfg(feature="devtools")]
     pub fn dev_everything() -> Self {
         let last = catalog().ranks.last().unwrap();
-        Self { xp: last.xp, rank: last.id, catches: crate::species::COUNT as u32, shares: 0, best: last.weight, ..Self::default() }
+        Self { xp: last.xp, rank: last.id, catches: crate::species::COUNT as u32, shares: 0, best: last.weight, school_xp:[catalog().mastery.school_thresholds[4];4], technique_xp:[catalog().mastery.technique_thresholds[4];crate::skills::COUNT], ..Self::default() }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     fn sample() -> Credit { Credit { species:1, weight:200, role:1, score:110, total:110, won:true, owner_won:true, discovery:false } }
+    #[test]
+    fn mastery_credit_is_qualified_bounded_and_per_school(){
+        let mut p=Record::default();
+        let e=Credit{species:7,weight:1800,..sample()};
+        let same_school=(1<<0)|(1<<4);let mixed=same_school|(1<<1);
+        assert!(!p.credit_mastery(e,mixed,0));
+        assert!(!p.credit_mastery(Credit{role:3,won:false,score:50,total:100,..e},mixed,mixed));
+        assert!(!p.credit_mastery(Credit{role:2,won:false,score:4,total:100,..e},mixed,mixed));
+        assert!(!p.credit_mastery(Credit{score:10,..e},mixed,mixed));
+        assert!(p.credit_mastery(e,mixed,mixed));
+        assert_eq!(p.school_xp,[3,3,0,0]);
+        assert_eq!(p.technique_xp[0],3);assert_eq!(p.technique_xp[4],3);
+        assert!(p.credit_mastery(Credit{role:2,won:false,score:50,total:100,..e},mixed,same_school));
+        assert_eq!(p.school_xp,[6,3,0,0]);assert_eq!(p.technique_xp[1],3);
+        for _ in 0..100{p.credit_mastery(e,mixed,mixed);}
+        assert_eq!(p.school_xp,[150,150,0,0]);assert_eq!(p.technique_xp[0],75);
+        assert!(!p.credit_mastery(e,mixed,mixed));
+        assert_eq!(p.technique_discount(1),4);assert_eq!(p.technique_discount(3),0);
+        assert_eq!(p.technique_discount(0),0);assert_eq!(p.technique_discount(255),0);
+    }
+    #[test]
+    fn one_active_school_stance_and_replay_safe_switches(){
+        let mut p=Record::default();
+        assert!(p.set_stance(0,1).is_err());
+        assert!(p.set_stance(0,255).is_err());
+        p.school_xp=[10,150,150,150];
+        p.set_stance(0,1).unwrap();
+        assert_eq!(p.stance_pulls(139),0);assert_eq!(p.stance_pulls(140),1);
+        assert_eq!(p.stance_pulls(0),0);assert_eq!(p.line_limit(4),7);
+        assert!(p.set_stance(0,2).is_err());
+        p.set_stance(1,2).unwrap();
+        assert_eq!(p.line_limit(4),9);assert_eq!(p.starting_focus(),68);assert_eq!(p.stance_pulls(150),0);
+        p.set_stance(2,3).unwrap();
+        assert_eq!(p.stance_score_pct(1,100,true),20);assert_eq!(p.stance_score_pct(2,100,true),20);
+        assert_eq!(p.stance_score_pct(3,150,true),0);assert_eq!(p.stance_score_pct(1,100,false),0);
+        p.set_stance(3,4).unwrap();
+        assert_eq!(p.stance_score_pct(1,120,false),20);assert_eq!(p.stance_score_pct(3,120,true),20);
+        assert_eq!(p.stance_score_pct(2,150,true),0);assert_eq!(p.stance_score_pct(1,119,true),0);
+        p.set_stance(4,0).unwrap();assert_eq!(p.stance_score_pct(1,150,true),0);
+        assert_eq!(p.school_xp,[10,150,150,150]);
+    }
     #[test]
     fn allocation_budget_replay_refund_and_effects() {
         let mut p=Record::default();

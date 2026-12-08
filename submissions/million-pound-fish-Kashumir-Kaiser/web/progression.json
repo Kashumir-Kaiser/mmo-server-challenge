@@ -101,5 +101,72 @@
     "focus_start": 3,
     "focus_regen_step": 2,
     "luck_pct": 1
+  },
+  "mastery": {
+    "school_thresholds": [
+      0,
+      10,
+      30,
+      75,
+      150
+    ],
+    "technique_thresholds": [
+      0,
+      5,
+      15,
+      35,
+      75
+    ],
+    "species_credit": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      2,
+      3,
+      1,
+      2,
+      3,
+      1,
+      2,
+      3,
+      1,
+      2,
+      3,
+      8,
+      5,
+      5,
+      5,
+      5
+    ],
+    "focus_discount": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "dragon_quality": [
+      140,
+      130,
+      120,
+      110
+    ],
+    "yin_damage": [
+      1,
+      1,
+      2,
+      2
+    ],
+    "yin_focus": [
+      0,
+      4,
+      4,
+      8
+    ],
+    "jade_score_pct": 5,
+    "storm_score_pct": 5,
+    "storm_quality": 120
   }
 }

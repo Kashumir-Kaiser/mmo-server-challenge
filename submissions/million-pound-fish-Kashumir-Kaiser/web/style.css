@@ -428,3 +428,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .rank-banner,.rank-trial{padding:9px;background:#24474a;border:1px solid #65847f;margin:7px 0}.rank-banner strong{display:block;color:#f3d79e;font:700 1.2rem Georgia,serif}.rank-banner small{display:block;color:#bfd6c8;margin:4px 0 6px}.rank-trial strong{color:#e8cf9c}.rank-trial button{width:100%}#rank-feedback{color:#d8cda9;min-height:1em;margin:4px 0}
 
 .attribute-grid{display:grid;gap:5px;margin:7px 0}.attribute-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#24474a;border:1px solid #52736e;padding:6px 8px}.attribute-row strong,.attribute-row small{display:block}.attribute-row strong{color:#efd7aa}.attribute-row small{color:#b6cfc2}.attribute-row button{min-width:42px;flex:none}#attribute-reset{width:100%}
+
+.mastery-row small+small{margin-top:3px}.mastery-row button{min-width:66px}#mastery-clear{width:100%}

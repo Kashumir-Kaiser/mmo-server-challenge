@@ -377,7 +377,7 @@ function game(m) {
     $("creel-empty").hidden=m.items.length!==0;pack.bag(m);
   }
   if (m.type === 'market_bag') marketUI.receive(m);
-  if (m.type === 'progression') progressionUI.receive(m.record);
+  if (m.type === 'progression') {progressionUI.receive(m.record);skillUI.receiveProgression(m.record);if(panel==='skills')skillUI.renderTree();}
   if (m.type === "inventory") {
     inventory=m;
     if(devMode)renderDev();

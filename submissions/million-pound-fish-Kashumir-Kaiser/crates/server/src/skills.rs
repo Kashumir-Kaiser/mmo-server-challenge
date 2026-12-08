@@ -13,6 +13,7 @@ enum Effect{Score,Guard,Pulls,Repair,OwnerGuard,StreakScore,Heaven,Ward,CrewScor
 #[derive(Debug,Deserialize)]
 pub struct Skill{
     pub id:u8,
+    pub school:u8,
     quest:u8,
     effect:Effect,
     bonus:u32,
@@ -27,7 +28,7 @@ fn catalog()->&'static [Skill;COUNT]{
     DATA.get_or_init(||{
         let defs:[Skill;COUNT]=serde_json::from_str(include_str!("../../../web/skills.json")).expect("skill definitions");
         for (i,s) in defs.iter().enumerate(){
-            assert_eq!(s.id as usize,i+1);assert_eq!(s.quest,s.id);
+            assert_eq!(s.id as usize,i+1);assert_eq!(s.quest,s.id);assert!((1..=4).contains(&s.school));
             assert!(s.cost>0&&s.cost<=MAX_FOCUS&&s.cooldown>0&&s.roles&!14==0&&s.roles!=0);
             assert!(s.bonus<=100&&s.quality<=150&&s.streak<=3);
         }
@@ -78,7 +79,11 @@ pub struct Outcome{
     pub applied:bool,
 }
 impl Encounter{
+    #[cfg(test)]
     pub fn activate(&mut self,loadout:&Loadout,unlocked:u16,id:u8,role:u8,tick:u32)->Result<(),&'static str>{
+        self.activate_with_discount(loadout,unlocked,id,role,tick,0)
+    }
+    pub fn activate_with_discount(&mut self,loadout:&Loadout,unlocked:u16,id:u8,role:u8,tick:u32,discount:u8)->Result<(),&'static str>{
         let s=definition(id).ok_or("Unknown technique.")?;
         if !owned(unlocked,id){return Err("Technique not learned.");}
         let slot=loadout.0.iter().position(|&v|v==id).ok_or("Technique not equipped.")?;
@@ -87,8 +92,9 @@ impl Encounter{
         if self.streak<s.streak{return Err("Build a longer streak of successful checks first.");}
         if s.effect==Effect::Ward&&self.ward>0{return Err("A Taiji ward is already active.");}
         if tick<self.ready[slot]{return Err("Technique is on cooldown.");}
-        if self.focus<s.cost{return Err("Not enough focus.");}
-        self.focus-=s.cost;self.ready[slot]=tick.saturating_add(s.cooldown);self.armed=id;
+        let cost=s.cost.saturating_sub(discount).max(1);
+        if self.focus<cost{return Err("Not enough focus.");}
+        self.focus-=cost;self.ready[slot]=tick.saturating_add(s.cooldown);self.armed=id;
         Ok(())
     }
     // Compute cooperative effects from verified answers before resolving any
@@ -143,6 +149,19 @@ mod tests{
         l.equip(3,1,3).unwrap();assert_eq!(l.slots(),[0,2,0,1]);
         l.equip(3,0,3).unwrap();assert_eq!(l.slots(),[0,2,0,0]);
         assert_eq!(unlocked(u16::MAX),4095);
+    }
+    #[test]
+    fn proficiency_reduces_cost_not_other_requirements(){
+        let mut l=Loadout::default();l.equip(0,1,1).unwrap();
+        let mut e=Encounter::default();e.focus=16;
+        assert!(e.activate(&l,1,1,1,0).is_err());
+        assert!(e.activate_with_discount(&l,0,1,1,0,4).is_err());
+        e.activate_with_discount(&l,1,1,1,0,4).unwrap();
+        assert_eq!(e.focus,0);assert_eq!(e.ready[0],100);
+        assert!(!e.resolve(0).applied);
+        e.focus=100;assert!(e.activate_with_discount(&l,1,1,1,99,4).is_err());
+        assert!(e.activate_with_discount(&l,1,1,1,100,4).is_ok());
+        assert_eq!(e.focus,84);
     }
     #[test]
     fn activation_focus_round_and_cooldown(){

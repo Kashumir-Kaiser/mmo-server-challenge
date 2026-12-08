@@ -2,6 +2,17 @@ import data from './progression.json' with {type:'json'};
 export const RANKS=data.ranks;
 export const ATTRIBUTES=['Strength','Control','Endurance','Focus','Luck'];
 export const ATTRIBUTE_RULES=data.attributes;
+export const MASTERY=data.mastery;
+export const MASTERY_TIERS=['Untrained','Initiate','Disciple','Expert','Master'];
+export const MASTERY_SCHOOLS=['None','Dragonhook','Yin-Yang','Jade Current','Stormfang'];
+export function masteryTier(xp,thresholds){let tier=0;for(let i=1;i<thresholds.length;i++)if(xp>=thresholds[i])tier=i;return tier;}
+export function schoolMastery(record,school){
+  const xp=record?.school_xp?.[school-1]??0,tier=masteryTier(xp,MASTERY.school_thresholds),i=tier-1;
+  const description=tier===0?'Reach Initiate to equip this stance':school===1?`+1 pull at quality ${MASTERY.dragon_quality[i]}+`:school===2?`+${MASTERY.yin_damage[i]} line damage capacity · +${MASTERY.yin_focus[i]} starting focus`:school===3?`+${tier*MASTERY.jade_score_pct}% contribution when owner and invited helper hit together`:`+${tier*MASTERY.storm_score_pct}% owner / rival contribution at quality ${MASTERY.storm_quality}+`;
+  return {xp,tier,next:MASTERY.school_thresholds[tier+1]??null,description,active:record?.stance===school};
+}
+export function techniqueMastery(record,id){const xp=record?.technique_xp?.[id-1]??0,tier=masteryTier(xp,MASTERY.technique_thresholds);return {xp,tier,next:MASTERY.technique_thresholds[tier+1]??null,discount:MASTERY.focus_discount[tier]};}
+export const techniqueCost=(record,skill)=>Math.max(1,skill.cost-techniqueMastery(record,skill.id).discount);
 export function buildView(record){
   const a=record?.attributes??[0,0,0,0,0],r=ATTRIBUTE_RULES;
   const points=(record?.rank??0)*r.points_per_rank;
@@ -38,6 +49,15 @@ export function createProgressionUI($,send){
       $('attribute-add-'+i).disabled=!record||pending||build.free<1||build.a[i]>=ATTRIBUTE_RULES.cap;
     }
     $('attribute-reset').disabled=!record||pending||build.free===build.points;
+    $('mastery-active').textContent=MASTERY_SCHOOLS[record?.stance??0]??'None';
+    for(let school=1;school<=4;school++){
+      const m=schoolMastery(record,school);
+      $('mastery-level-'+school).textContent=MASTERY_TIERS[m.tier]+' · '+m.xp+(m.next===null?' XP · MAX':' / '+m.next+' XP');
+      $('mastery-effect-'+school).textContent=m.description;
+      $('mastery-equip-'+school).textContent=m.active?'Active':'Equip';
+      $('mastery-equip-'+school).disabled=!record||pending||m.active||m.tier===0;
+    }
+    $('mastery-clear').disabled=!record||pending||!record.stance;
   }
   $('rank-breakthrough').onclick=()=>{
     const v=rankView(record);
@@ -54,6 +74,13 @@ export function createProgressionUI($,send){
     const a=b.a.slice();a[i]++;allocate(a);
   };
   $('attribute-reset').onclick=()=>{const b=buildView(record);if(b.free!==b.points)allocate([0,0,0,0,0]);};
+  function stance(school){
+    if(!record||pending||school===record.stance||(school!==0&&!schoolMastery(record,school).tier))return;
+    pending=true;render();$('rank-feedback').textContent='Requesting school stance…';
+    send('set_stance',{revision:buildView(record).revision,school});
+  }
+  for(let school=1;school<=4;school++)$('mastery-equip-'+school).onclick=()=>stance(school);
+  $('mastery-clear').onclick=()=>stance(0);
   return {
     receive(p){record=p;pending=false;render();},
     reset(){record=null;pending=false;$('rank-feedback').textContent='';render();},

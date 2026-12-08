@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {RANKS,rankView,buildView,createProgressionUI} from '../web/progression-ui.js';
+import {RANKS,rankView,buildView,schoolMastery,techniqueMastery,techniqueCost,createProgressionUI} from '../web/progression-ui.js';
 assert.equal(RANKS.length,9);
 for(let i=0;i<RANKS.length;i++){
   const r=RANKS[i];assert.equal(r.id,i);
@@ -39,4 +39,18 @@ assert(!$('attribute-reset').disabled);
 ui.receive({...build,attributes:[8,8,8,0,0],build_revision:5});
 assert($('attribute-add-3').disabled);assert($('attribute-add-0').disabled);
 ui.reset();assert($('attribute-reset').disabled);
-console.log('Nine ranks, milestone gates, attribute budget, allocation, refund and replay UI passed.');
+const mastered={...build,school_xp:[10,150,30,0],technique_xp:[5,75,0,0,0,0,0,0,0,0,0,0],stance:2};
+assert.equal(schoolMastery(mastered,1).description,'+1 pull at quality 140+');
+assert.equal(schoolMastery(mastered,2).description,'+2 line damage capacity · +8 starting focus');
+assert.equal(schoolMastery(mastered,3).tier,2);assert.equal(schoolMastery(mastered,4).tier,0);
+assert.equal(techniqueMastery(mastered,1).discount,1);
+assert.equal(techniqueCost(mastered,{id:2,cost:20}),16);
+assert.equal(techniqueCost(null,{id:2,cost:20}),20);
+ui.receive(mastered);assert.equal($('mastery-active').textContent,'Yin-Yang');
+assert($('mastery-equip-2').disabled);assert($('mastery-equip-4').disabled);
+$('mastery-equip-1').onclick();$('mastery-equip-3').onclick();
+assert.deepEqual(actions.at(-1),{op:'set_stance',revision:3,school:1});assert($('mastery-clear').disabled);
+ui.receive({...mastered,stance:1,build_revision:4});
+$('mastery-clear').onclick();assert.deepEqual(actions.at(-1),{op:'set_stance',revision:4,school:0});
+ui.reset();assert($('mastery-clear').disabled);assert.equal($('mastery-active').textContent,'None');
+console.log('Nine ranks, milestone gates, attribute allocation, mastery stances, proficiency and replay UI passed.');
