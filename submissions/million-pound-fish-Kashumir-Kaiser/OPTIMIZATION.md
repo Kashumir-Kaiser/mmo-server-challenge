@@ -283,3 +283,26 @@ referee check (100% visibility, 285,026 checks; 0 movement errors,
   waits on sendmmsg while that same session's lock is held.
 - Phase 4 final f50d728 passed CI (47968850048); no upstream or gameplay
   changes since integration. New changes require their own validation.
+
+## Phase 5 continued: mask runs and experimental BMI2 membership
+
+- TIDE_MEMBERSHIP=mask (default) classifies accepted/new lanes separately,
+  writes INFO for fresh identities only, and coalesces runs with bit
+  scans rather than branching on every output record.
+- TIDE_MEMBERSHIP=lanes retains the original per-record loop for A/B.
+- TIDE_MEMBERSHIP=word is an experimental x86-64 BMI2 backend. Grid
+  metadata marks aligned 16-lane blocks whose permanent IDs are strictly
+  increasing, dense, in one stable phase and one membership word. On
+  eligible blocks PDEP deposits candidate bits into the identity word;
+  AND/OR/AND-NOT select known/entry/self and insert membership in bulk;
+  PEXT maps the result back to ordered lanes. All other blocks use lane
+  membership, including sparse IDs, mixed words and tails. Comparison
+  sort uses an ID tie-break only in word mode; radix retains stable order.
+  No feature-specific instruction executes without runtime detection.
+- Exhaustive 65,536 mask-run cases; 20,000 randomized word/lane cases
+  where BMI2 is available; 260-player visibility oracle through crowded
+  and dispersed states, identity churn and every supported mode.
+- Compare `python3 tools/bench.py --profiles default membership-lanes
+  membership-word --count 2000 --seeds 42 617` on compatible Linux.
+  Word mode is intentionally opt-in until measured; it may not help when
+  subject IDs are dispersed across membership words.

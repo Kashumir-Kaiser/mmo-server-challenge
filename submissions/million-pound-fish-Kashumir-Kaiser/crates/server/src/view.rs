@@ -129,6 +129,60 @@ fn binary_range(keys: &[u32], rows: &[usize], row: usize, lo: usize, hi: usize) 
      start + keys.partition_point(|&key| key <= hi))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MembershipMode { Lanes, Mask, Word }
+impl MembershipMode {
+    fn select(name: &str) -> Option<Self> {
+        match name {
+            "lanes" => Some(Self::Lanes),
+            "mask" => Some(Self::Mask),
+            "word" => {
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("bmi2") { return Some(Self::Word); }
+                None
+            }
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self { Self::Lanes => "lanes", Self::Mask => "mask", Self::Word => "word" }
+    }
+}
+impl Default for MembershipMode {
+    fn default() -> Self {
+        let name = std::env::var("TIDE_MEMBERSHIP").unwrap_or_else(|_| "mask".into());
+        Self::select(&name).unwrap_or_else(|| panic!("unsupported TIDE_MEMBERSHIP={name}; use lanes, mask or word (BMI2)"))
+    }
+}
+
+// A block is eligible only when all IDs are unique, ascending, dense,
+// in one phase and one word. PDEP/PEXT then map ordered lane bits to and
+// from the identity word without any per-player bitset lookups.
+#[derive(Clone, Copy, Default)]
+struct WordBlock {
+    word: usize,
+    bits: u64,
+}
+impl WordBlock {
+    fn from_ids(ids: &[u32]) -> Self {
+        if ids.len() != LANES || ids[0] >= DENSE_IDS { return Self::default(); }
+        let (word, _) = Membership::dense_location(ids[0]);
+        let phase = ids[0] % PHASES as u32;
+        let mut bits = 0u64;
+        let mut prev = None;
+        for &id in ids {
+            if id >= DENSE_IDS || id % PHASES as u32 != phase || prev.is_some_and(|p| p >= id) {
+                return Self::default();
+            }
+            let (w,bit) = Membership::dense_location(id);
+            if w != word { return Self::default(); }
+            bits |= bit;
+            prev = Some(id);
+        }
+        Self { word, bits }
+    }
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -138,6 +192,8 @@ pub struct Grid {
     lookup: GridLookup,
     cells: CellLookup,
     kernel: Dispatch,
+    membership: MembershipMode,
+    word_blocks: Vec<WordBlock>,
     keys: Vec<u32>,
     xs: Vec<f32>,
     ys: Vec<f32>,
@@ -147,14 +203,22 @@ pub struct Grid {
     rows: Vec<usize>,
 }
 impl Grid {
-    pub fn configuration(&self) -> (&'static str, &'static str, &'static str) {
+    pub fn configuration(&self) -> (&'static str, &'static str, &'static str, &'static str) {
         (self.kernel.name(), match self.sort {
             GridSort::Comparison => "comparison",
             GridSort::Radix => "radix",
         }, match self.lookup {
             GridLookup::Binary => "binary",
             GridLookup::Direct => "direct",
-        })
+        }, self.membership.name())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_membership(&mut self, name: &str) -> bool {
+        if let Some(mode) = MembershipMode::select(name) {
+            self.membership = mode;
+            true
+        } else { false }
     }
 
     #[inline]
@@ -175,6 +239,8 @@ impl Grid {
             });
         }
         match self.sort {
+            GridSort::Comparison if self.membership == MembershipMode::Word =>
+                self.records.par_sort_unstable_by_key(|p| (p.key,p.id)),
             GridSort::Comparison => self.records.par_sort_unstable_by_key(|p| p.key),
             GridSort::Radix => radix_sort(&mut self.records, &mut self.radix_scratch),
         }
@@ -196,6 +262,10 @@ impl Grid {
             wire[8..12].copy_from_slice(&p.y.to_le_bytes());
             wire[12] = p.flags;
             self.wire.push(wire);
+        }
+        self.word_blocks.clear();
+        if self.membership == MembershipMode::Word {
+            self.word_blocks.extend(self.ids.chunks(LANES).map(WordBlock::from_ids));
         }
         self.rows.clear();
         let mut at = 0;
@@ -252,6 +322,21 @@ impl Membership {
         true
     }
 
+    #[inline]
+    fn word(&self, word: usize) -> u64 {
+        self.bits.get(word).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn insert_word(&mut self, word: usize, bits: u64) -> u64 {
+        if bits == 0 { return 0; }
+        if word >= self.bits.len() { self.bits.resize(word + 1, 0); }
+        let old = self.bits[word];
+        if old == 0 { self.active_words.push(word as u16); }
+        self.bits[word] = old | bits;
+        bits & !old
+    }
+
     fn clear(&mut self) {
         for &word in &self.active_words { self.bits[word as usize] = 0; }
         self.active_words.clear();
@@ -272,6 +357,75 @@ impl Membership {
         }
         out.extend(self.sparse.difference(&next.sparse).copied());
     }
+}
+
+// Runs can cross adjacent SIMD blocks/rows. Build them from contiguous
+// one-bit spans, not one append/check per accepted identity.
+#[inline]
+fn append_run(runs: &mut Vec<std::ops::Range<usize>>, start: usize, end: usize) {
+    if let Some(last) = runs.last_mut() {
+        if last.end == start { last.end = end; return; }
+    }
+    runs.push(start..end);
+}
+#[inline]
+fn append_mask(runs: &mut Vec<std::ops::Range<usize>>, base: usize, mask: u16) {
+    let mut bits = mask as u32;
+    while bits != 0 {
+        let first = bits.trailing_zeros();
+        let len = (bits >> first).trailing_ones();
+        append_run(runs,base + first as usize,base + (first + len) as usize);
+        // Use u32 so a full 16-lane run never shifts by the type width.
+        bits &= !(((1u32 << len) - 1) << first);
+    }
+}
+
+#[inline]
+fn lane_membership(
+    ids: &[u32], self_id: u32, mut outer: u16, entry: u16,
+    due: bool, known: &mut Membership, next: &mut Membership,
+) -> (u16,u16) {
+    let (mut visible,mut fresh) = (0,0);
+    while outer != 0 {
+        let lane = outer.trailing_zeros() as usize;
+        let bit = 1u16 << lane;
+        outer &= outer - 1;
+        let id = ids[lane];
+        if id == self_id { continue; }
+        let new = if due {
+            let new = !known.contains(id);
+            if new && entry & bit == 0 { continue; }
+            next.insert(id);
+            new
+        } else { known.insert(id) };
+        visible |= bit;
+        if new { fresh |= bit; }
+    }
+    (visible,fresh)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn word_membership(
+    block: WordBlock, self_id: u32, phase: usize, outer: u16, entry: u16,
+    due: bool, known: &mut Membership, next: &mut Membership,
+) -> (u16,u16) {
+    use std::arch::x86_64::{_pdep_u64,_pext_u64};
+    let mut candidates = _pdep_u64(outer as u64,block.bits);
+    if self_id < DENSE_IDS && self_id as usize % PHASES == phase {
+        let (word,bit) = Membership::dense_location(self_id);
+        if word == block.word { candidates &= !bit; }
+    }
+    let (visible,fresh) = if due {
+        let old = known.word(block.word);
+        let enter = _pdep_u64(entry as u64,block.bits);
+        let visible = candidates & (old | enter);
+        next.insert_word(block.word,visible);
+        (visible,visible & !old)
+    } else {
+        (candidates,known.insert_word(block.word,candidates))
+    };
+    (_pext_u64(visible,block.bits) as u16,_pext_u64(fresh,block.bits) as u16)
 }
 
 #[derive(Default)]
@@ -308,43 +462,71 @@ impl View {
                 let row = phase * SIDE + y as usize;
                 let (a, b) = grid.range(row, lo, hi);
                 candidates += b - a;
-                // The range kernel knows only contiguous coordinate arrays.
-                // Enumeration preserves grid order and thus the wire runs.
-                for base in (a..b).step_by(LANES) {
-                    let end_at = (base + LANES).min(b);
-                    let (mut outer, entry) = grid.kernel.masks(
+                // Align full blocks only for the optional word backend.
+                // The scalar/mask paths keep the original chunk boundaries.
+                let mut base = a;
+                while base < b {
+                    let width = if grid.membership == MembershipMode::Word {
+                        LANES - base % LANES
+                    } else { LANES };
+                    let end_at = (base + width).min(b);
+                    let (outer, entry) = grid.kernel.masks(
                         &grid.xs[base..end_at], &grid.ys[base..end_at],
                         p.x, p.y, radius_sq,
                     );
-                    while outer != 0 {
-                        let lane = outer.trailing_zeros() as usize;
-                        let bit = 1u16 << lane;
-                        outer &= outer - 1;
-                        let i = base + lane;
-                        let id = grid.ids[i];
-                        if id == p.id { continue; }
-                        let fresh = if is_due {
-                            let fresh = !known.contains(id);
-                            if fresh && entry & bit == 0 { continue; }
-                            self.due_next.insert(id);
-                            fresh
-                        } else {
-                            // Near candidates are always inside the entry radius.
-                            known.insert(id)
-                        };
-                        if fresh {
-                            let at = begin(&mut self.events, S_INFO);
-                            self.events.u32(id).str(&players[grid.slots[i]].as_ref().unwrap().name);
-                            end(&mut self.events, at);
-                        }
-                        if let Some(last) = self.runs.last_mut() {
-                            if last.end == i {
-                                last.end += 1;
-                                continue;
+                    if outer != 0 {
+                        if grid.membership == MembershipMode::Lanes {
+                            // Original per-lane construction, retained for A/B.
+                            let mut remaining = outer;
+                            while remaining != 0 {
+                                let lane = remaining.trailing_zeros() as usize;
+                                let bit = 1u16 << lane;
+                                remaining &= remaining - 1;
+                                let i = base + lane;
+                                let id = grid.ids[i];
+                                if id == p.id { continue; }
+                                let fresh = if is_due {
+                                    let fresh = !known.contains(id);
+                                    if fresh && entry & bit == 0 { continue; }
+                                    self.due_next.insert(id);
+                                    fresh
+                                } else { known.insert(id) };
+                                if fresh {
+                                    let at = begin(&mut self.events, S_INFO);
+                                    self.events.u32(id).str(&players[grid.slots[i]].as_ref().unwrap().name);
+                                    end(&mut self.events, at);
+                                }
+                                append_run(&mut self.runs,i,i+1);
                             }
+                        } else {
+                            // All word blocks were checked at grid rebuild. Word
+                            // mode is constructible only after detecting BMI2.
+                            #[cfg(target_arch = "x86_64")]
+                            let (visible,mut fresh) = if grid.membership == MembershipMode::Word &&
+                                base % LANES == 0 && end_at - base == LANES &&
+                                grid.word_blocks[base / LANES].bits != 0
+                            {
+                                unsafe { word_membership(grid.word_blocks[base / LANES],p.id,phase,
+                                    outer,entry,is_due,known,&mut self.due_next) }
+                            } else {
+                                lane_membership(&grid.ids[base..end_at],p.id,outer,entry,
+                                    is_due,known,&mut self.due_next)
+                            };
+                            #[cfg(not(target_arch = "x86_64"))]
+                            let (visible,mut fresh) = lane_membership(&grid.ids[base..end_at],p.id,outer,entry,
+                                is_due,known,&mut self.due_next);
+                            while fresh != 0 {
+                                let lane = fresh.trailing_zeros() as usize;
+                                fresh &= fresh - 1;
+                                let i = base + lane;
+                                let at = begin(&mut self.events,S_INFO);
+                                self.events.u32(grid.ids[i]).str(&players[grid.slots[i]].as_ref().unwrap().name);
+                                end(&mut self.events,at);
+                            }
+                            append_mask(&mut self.runs,base,visible);
                         }
-                        self.runs.push(i..i + 1);
                     }
+                    base = end_at;
                 }
             }
         }
@@ -379,6 +561,65 @@ mod tests {
             Record { key: (phase * 400 + y) * 400 + x, slot, id: slot as u32 + 1,
                 x: x as f32 * 25., y: y as f32 * 25., flags: phase as u8 }
         }).collect()
+    }
+
+    #[test]
+    fn mask_runs_match_all_lane_patterns() {
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for mask in 0..=u16::MAX {
+            actual.clear(); expected.clear();
+            append_run(&mut actual,0,7);
+            append_run(&mut expected,0,7);
+            append_mask(&mut actual,7,mask);
+            for i in 0..LANES {
+                if mask & (1u16 << i) != 0 { append_run(&mut expected,7+i,8+i); }
+            }
+            assert_eq!(actual,expected,"mask={mask}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bmi2_membership_matches_lane_reference() {
+        if MembershipMode::select("word").is_none() { return; }
+        let mut rng = tide::rng::SplitMix64(63);
+        for phase in 0..PHASES {
+            for _ in 0..5000 {
+                // Sparse, ordered lane identities in one word, with holes.
+                let word = rng.below(256) as usize;
+                let mut slots = HashSet::new();
+                while slots.len() < LANES { slots.insert(rng.below(64)); }
+                let mut ids: Vec<_> = slots.into_iter()
+                    .map(|slot| (word*256 + slot as usize*4 + phase) as u32).collect();
+                ids.sort_unstable();
+                let block = WordBlock::from_ids(&ids);
+                assert_eq!(block.word,word);
+                assert_eq!(block.bits.count_ones(),LANES as u32);
+                let mut a = Membership::default();
+                let mut b = Membership::default();
+                for &id in &ids {
+                    if rng.below(2) == 0 { a.insert(id); b.insert(id); }
+                }
+                let mut an = Membership::default();
+                let mut bn = Membership::default();
+                let self_id = ids[rng.below(LANES as u32) as usize];
+                let outer = rng.below(65536) as u16;
+                let entry = outer & rng.below(65536) as u16;
+                let due = rng.below(2) == 0;
+                let entry = if due { entry } else { outer };
+                let expected = lane_membership(&ids,self_id,outer,entry,due,&mut a,&mut an);
+                let actual = unsafe { word_membership(block,self_id,phase,outer,entry,due,&mut b,&mut bn) };
+                assert_eq!(actual,expected);
+                assert_eq!(a.word(word),b.word(word));
+                assert_eq!(an.word(word),bn.word(word));
+            }
+        }
+        let mut invalid: Vec<u32> = (0..16).map(|i| i*4).collect();
+        invalid.swap(0,1);
+        assert_eq!(WordBlock::from_ids(&invalid).bits,0);
+        invalid.sort_unstable(); invalid[15] = DENSE_IDS;
+        assert_eq!(WordBlock::from_ids(&invalid).bits,0);
     }
 
     #[test]

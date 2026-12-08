@@ -80,8 +80,8 @@ impl World {
     pub fn new(seed: u64, map: TerrainMap) -> Self {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
-        let (aoi, sort, lookup) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup}");
+        let (aoi, sort, lookup, membership) = grid.configuration();
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership}");
         let specialized_movement = crate::movement::configured();
         eprintln!("movement={}", if specialized_movement { "specialized" } else { "reference" });
         Self {
@@ -437,12 +437,17 @@ mod tests {
     use crate::net::ConnShared;
     #[test]
     fn visibility_matches_naive_reference_over_movement_and_identity_churn() {
+        for mode in ["lanes","mask","word"] { visibility_reference(mode); }
+    }
+
+    fn visibility_reference(mode: &str) {
         use std::collections::HashSet;
         let mut w = World::new(42, TerrainMap::open());
+        if !w.grid.force_membership(mode) { return; }
         let peer = Peer::Tcp(Arc::new(ConnShared {
             out: Default::default(), kill: Default::default(),
         }));
-        for id in 0..48 {
+        for id in 0..260 {
             w.join(id, peer.clone(), format!("Test{id}"));
         }
         let viewer = w.players[0].as_mut().unwrap();
@@ -453,12 +458,15 @@ mod tests {
         for tick in 0..160u32 {
             for (i, p) in w.players.iter_mut().enumerate().skip(1) {
                 let p = p.as_mut().unwrap();
-                if tick == 0 || rng.below(3) == 0 {
+                if tick < 4 {
+                    p.x = 5000.;
+                    p.y = 5000.;
+                } else if tick == 4 || rng.below(3) == 0 {
                     p.x = 5000. + rng.below(351) as f32 - 175.;
                     p.y = 5000. + rng.below(351) as f32 - 175.;
                     p.layer = rng.below(4) as u8;
                 }
-                if tick % 7 == 0 && i == 1 + (tick as usize / 7) % 47 {
+                if tick % 7 == 0 && i == 1 + (tick as usize / 7) % 259 {
                     p.id = 70_000 + tick; // fresh ID, reused slot, sparse path
                     p.x = 5010.;
                     p.y = 5000.;
