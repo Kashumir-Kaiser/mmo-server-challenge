@@ -57,6 +57,8 @@ The DEV menu offers Everything (replace/replenish the test account), Funded prog
 
 ## Verification
 
+The [Stage 1 progression baseline](docs/progression-balance.md) documents target milestones, expected catch effort, gear costs and boss resistance. These are analytical targets pending fresh-account and multiplayer playtests.
+
 ```sh
 cargo test --release --locked
 node tools/check-parity.mjs
