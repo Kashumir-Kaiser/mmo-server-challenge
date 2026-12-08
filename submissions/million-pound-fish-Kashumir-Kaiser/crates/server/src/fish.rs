@@ -23,14 +23,16 @@ impl Place {
             .is_some_and(|(x,y,_)| (self.x-x+75.).hypot(self.y-y-75.) <= 44.)
     }
     fn shop(self) -> bool {
-        self.layer == 0 && crate::harbor::district(self.x,self.y)
-            .is_some_and(|(x,y,_)| (self.x-x-200.).hypot(self.y-y+25.) <= 39.)
+        (self.layer == 3 && crate::harbor::central_shop(self.x,self.y)) ||
+            (self.layer == 0 && crate::harbor::district(self.x,self.y)
+            .is_some_and(|(x,y,_)| (self.x-x-200.).hypot(self.y-y+25.) <= 39.))
     }
     pub fn captain(self) -> bool {
         self.layer == 0 && crate::harbor::district(self.x,self.y)
             .is_some_and(|(x,y,coastal)| coastal && (self.x-x-275.).hypot(self.y-y) <= 26.)
     }
     fn dock(self) -> bool {
+        if self.layer==3 {return crate::harbor::central_pier(self.x,self.y);}
         crate::harbor::district(self.x,self.y).is_some_and(|(x,y,coastal)| coastal
             && (162.5..312.5).contains(&(self.x-x)) && (-12.5..12.5).contains(&(self.y-y)))
     }
@@ -416,7 +418,7 @@ impl Fishery {
             Action::Cast => {
                 if self.roles.contains_key(&id)
                     || !place.still
-                    || (!place.dock() && place.layer == 0)
+                    || (!place.dock() && (place.layer == 0 || place.layer == 3))
                 {
                     return self.notice(id, "Stop at a pier or cast from a boat.");
                 }

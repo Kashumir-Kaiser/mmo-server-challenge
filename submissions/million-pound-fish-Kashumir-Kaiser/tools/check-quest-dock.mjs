@@ -18,6 +18,8 @@ for(const [ix,iy] of STARTER_SECTORS){
     assert.equal(castAvailability(x+300,y+25,1),'ready');
   }else assert.equal(castAvailability(x+200,y,0),'location');
 }
+import {CENTRAL_ISLANDS,centralPort,centralCenter} from '../web/central-islands.js';
+for(const i of CENTRAL_ISLANDS){const p=centralPort(i),c=centralCenter(i);assert.equal(castAvailability(p.x,p.y,3),'ready');assert.equal(castAvailability(c.x,c.y,3),'location');assert.equal(castAvailability(p.x,p.y,0),'location');}
 // All allowed terrain/layer pairs and free layers remain connected.
 function checkConnectivity(layers){
   const seen=new Uint8Array(400*400*layers),queue=[DISTRICT_ROWS[0]*400+DISTRICT_COLS[0]];seen[queue[0]]=1;
@@ -31,7 +33,7 @@ function checkConnectivity(layers){
   assert.equal(queue.length,allowed,"All allowed cell/layer pairs reachable");
   return allowed;
 }
-console.log('Connected free layers: '+checkConnectivity(1)+'; all layers: '+checkConnectivity(3));
+console.log('Connected free layers: '+checkConnectivity(1)+'; all layers: '+checkConnectivity(4));
 assert.equal(STARTER_SECTORS.length,12);
 assert(!atVillageHead(1250+537.5,1250+687.5,0));
 assert.equal(castAvailability(1250+812.5,1250+612.5,0),'location');

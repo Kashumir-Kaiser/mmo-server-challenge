@@ -205,7 +205,7 @@ impl World {
                 if layer >= 4 || !self.map.allowed_at(p.x, p.y, layer) {
                     return reject(out, C_LAYER, 16);
                 }
-                if !self.map.is_free(layer) && !(match layer { 1 => p.boat, 2 => p.deep, _ => false }) {
+                if !self.map.is_free(layer) && !(match layer { 1 | 3 => p.boat, 2 => p.deep, _ => false }) {
                     return reject(out, C_LAYER, 17);
                 }
                 if p.layer != layer {

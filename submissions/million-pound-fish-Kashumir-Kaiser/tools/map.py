@@ -10,6 +10,26 @@ COAST_PROFILE = [[244,322,328],[249,308,344],[257,294,353],[265,283,369],[275,27
 RIDGE_PEAKS = [[296,279,12,15],[292,300,12,16],[305,321,11,16],[294,344,13,16],[283,358,11,12]]
 ABYSS_X, ABYSS_Y, ABYSS_RADIUS = 42, 42, 34
 BLOCKED = {tuple(c[:2]) for c in village['homes'] + village['trees'] + village['cottages']}
+CENTRAL_ISLANDS = json.loads((root / 'web' / 'central-islands.json').read_text())
+CENTRAL_CELLS = {}
+for island in CENTRAL_ISLANDS:
+    cx, cy, edge = island['cx'], island['cy'], island['edge']
+    obstacles = {tuple(p[:2]) for p in island['plots'] + island['trees']}
+    profile = island['profile']
+    for (a,l,r),(b,L,R) in zip(profile,profile[1:]):
+        for dy in range(a,b+1):
+            left,right = (l*(b-dy)+L*(dy-a))//(b-a), (r*(b-dy)+R*(dy-a))//(b-a)
+            for dx in range(left,right+1):
+                road = dy==0 or (dx==0 and -11<=dy<=11) or (dy==-2 and 0<=dx<=6) or (dy==4 and -5<=dx<=4) or (abs(dx)<=3 and abs(dy)<=3)
+                h = 0
+                for rx0,ry0,rx,ry in island['ridge']:
+                    aa,bb=rx*rx,ry*ry
+                    full=aa*bb
+                    rest=full-(dx-rx0)**2*bb-(dy-ry0)**2*aa
+                    if rest>0: h=max(h,12*rest//full)
+                CENTRAL_CELLS[cx+dx,cy+dy] = 0 if (dx,dy) in obstacles or (not road and h>=10) else 8
+    for dx in range(edge+1,edge+6): CENTRAL_CELLS[cx+dx,cy] = 8
+    CENTRAL_CELLS[cx+edge+5,cy+1] = 10
 
 def district(x, y):
     ix, iy = (x - 318) // 25, (y - 293) // 25
@@ -56,6 +76,7 @@ def palm_cell(x, y):
             and (x*31+y*17)%7<5)
 
 def terrain(x, y):
+    if (x,y) in CENTRAL_CELLS: return CENTRAL_CELLS[x,y]
     d = district(x, y)
     if d:
         cx, cy, coastal = d
@@ -73,5 +94,5 @@ def terrain(x, y):
         return 0 if ridge_height(x,y)>=10 or palm_cell(x,y) else 1
     return 6 if (x-ABYSS_X)**2+(y-ABYSS_Y)**2 <= ABYSS_RADIUS**2 else 2
 
-rows = [''.join(str(terrain(x, y)) for x in range(400)) for y in range(400)]
+rows = [''.join(format(terrain(x, y), 'X') for x in range(400)) for y in range(400)]
 (root / 'terrain.txt').write_text('free 1\nhotspot 1\n' + '\n'.join(rows) + '\n')

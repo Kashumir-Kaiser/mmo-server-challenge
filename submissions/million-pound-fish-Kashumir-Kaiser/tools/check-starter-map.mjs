@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,districtCell,starterAt,mainland,pierPart,isSlipCell,fishingPier,nearestDistrict,nearestHarbor,arterialRoad,FERRY_FARE,ISLAND_BOUNDS,ABYSS_CELL,ABYSS_CENTER,abyssCell,ridgeHeight,mountainCell,palmCell,beachBand} from '../web/world-layout.js';
+import {centralMask,CENTRAL_ISLANDS,centralPort,centralShop,centralPier,centralSlip,boardingLayer,ferryDestinations} from '../web/central-islands.js';
 const map=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/),rows=map.slice(2);
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
 assert.equal(map[0],'free 1');assert.equal(map[1],'hotspot 1');
@@ -10,9 +11,9 @@ const blocked=new Set([...village.homes,...village.trees,...village.cottages].ma
 let zero=0,land=0,slips=0,palms=0,summits=0,beaches=0,foothills=0,deep=0;
 for(let y=0;y<400;y++)for(let x=0;x<400;x++){
   const d=districtCell(x,y),part=pierPart(x,y),dx=d?x-d.cx:999,dy=d?y-d.cy:999;
-  const expected=d&&blocked.has(dx+','+dy)||part==='ferry'?0:
-    part==='pier'?1:part==='slip'?3:mainland(x,y)?(mountainCell(x,y)||palmCell(x,y)?0:1):abyssCell(x,y)?6:2;
-  assert.equal(Number(rows[y][x]),expected,'Map cell '+x+','+y);
+  const expected=centralMask(x,y)??(d&&blocked.has(dx+','+dy)||part==='ferry'?0:
+    part==='pier'?1:part==='slip'?3:mainland(x,y)?(mountainCell(x,y)||palmCell(x,y)?0:1):abyssCell(x,y)?6:2);
+  assert.equal(parseInt(rows[y][x],16),expected,'Map cell '+x+','+y);
   if(expected===0)zero++;if(expected===1)land++;
   if(expected===3){assert(isSlipCell(x,y),'No causeway or other shared cells');slips++;}
   if(expected&1)assert(x>=ISLAND_BOUNDS.left&&y>=ISLAND_BOUNDS.top,'Free terrain must stay inside southeast island');
@@ -24,7 +25,7 @@ for(let y=0;y<400;y++)for(let x=0;x<400;x++){
   if(arterialRoad(x,y))assert(expected&1,'Main street blocked at '+x+','+y);
 }
 assert(zero<=32000);assert.equal(slips,4);
-for(let y=0;y<400;y+=10)for(let x=0;x<400;x+=10)assert(rows.slice(y,y+10).some(row=>/[1-9]/.test(row.slice(x,x+10))));
+for(let y=0;y<400;y+=10)for(let x=0;x<400;x+=10)assert(rows.slice(y,y+10).some(row=>/[1-9A-F]/.test(row.slice(x,x+10))));
 for(const [ix,iy] of STARTER_SECTORS){
   const {cx:x,cy:y,x:wx,y:wy,coastal}=districtCenter(ix,iy);
   assert.equal(rows[y][x],'1');assert(starterAt(wx,wy));
@@ -52,7 +53,7 @@ function random(seed){
     z=((z^(z>>30n))*0xBF58476D1CE4E5B9n)&mask;z=((z^(z>>27n))*0x94D049BB133111EBn)&mask;z^=z>>31n;
     return Number(z>>11n)/2**53;};
 }
-const freeCell=(x,y)=>Boolean(Number(rows[y]?.[x])&1);
+const freeCell=(x,y)=>Boolean(parseInt(rows[y]?.[x],16)&1);
 function hotspotPoint(next,previous){
   const lo=core.hotspot.margin,hi=core.world.size-lo,span=hi-lo;
   const reflect=v=>{const t=((v-lo)%(2*span)+2*span)%(2*span);return lo+(t>span?2*span-t:t);};

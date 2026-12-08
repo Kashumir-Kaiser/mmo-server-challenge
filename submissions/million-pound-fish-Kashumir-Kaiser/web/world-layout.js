@@ -1,5 +1,6 @@
 // Ternhaven: one mainland, twelve districts, four eastern harbors.
 // Coordinates agree with tools/map.py and server harbor.rs.
+import {centralSlip} from './central-islands.js';
 export const ISLAND_NAME="Ternhaven";
 export const DISTRICT_COLS=[330,355,380],DISTRICT_ROWS=[305,330,355,380];
 export const STARTER_SECTORS=DISTRICT_ROWS.flatMap((_,iy)=>DISTRICT_COLS.map((_,ix)=>[ix,iy]));
@@ -69,7 +70,7 @@ export function pierPart(x,y){
   const dx=x-d.cx,dy=y-d.cy;
   return dy===0&&dx>=7&&dx<=12?"pier":dy===-1&&dx>=8&&dx<=11?"ferry":dx===12&&dy===1?"slip":null;
 }
-export const isSlipCell=(x,y)=>pierPart(x,y)==="slip";
+export const isSlipCell=(x,y)=>pierPart(x,y)==="slip"||centralSlip(x,y);
 export const starterAt=(x,y)=>{if(!Number.isFinite(x)||!Number.isFinite(y))return false;const c=Math.floor(x/25),r=Math.floor(y/25);return mainland(c,r)||pierPart(c,r)!==null;};
 export const fishingPier=(x,y)=>{const d=districtAt(x,y);return !!d?.coastal&&x>=d.x+162.5&&x<d.x+312.5&&y>=d.y-12.5&&y<d.y+12.5;};
 export const arterialRoad=(x,y)=>mainland(x,y)&&((DISTRICT_ROWS.includes(y)&&x>=322&&x<=386)||(DISTRICT_COLS.some(c=>x===c-8)&&y>=297&&y<=388));
