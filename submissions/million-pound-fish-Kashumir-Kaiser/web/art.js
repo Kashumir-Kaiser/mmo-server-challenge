@@ -23,7 +23,8 @@ import {WEATHER_MODES,weatherAt,paintWeather,paintRainImpact} from './weather-ar
 import {reflectionWater,waterRectangles,withWaterClip,createReflectionPlan,paintStaticReflection,paintWaterGlint,reflectSprite} from './reflection-art.js';
 import {seaReflectionBands} from './landform-art.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter, STARTER_DOCKS, starterDockAtRow, aimShorePose } from './world-layout.js';
-import { paintBeach, beachTransition, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
+import { paintIslandSurface, paintTrenchSurface, createPalmArt } from './island-art.js';
+import {coastPattern,paintCoastPattern} from './shoreline-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralHeight,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
 import {NPCS,masterPosition,masterHomeAt} from './masters.js';
 import {createMasterArt} from './master-art.js';
@@ -89,54 +90,16 @@ export function createWorldArt(ctx, mask, village) {
   const nearX=[-1,1,0,0,-1,1,-1,1],nearY=[0,0,-1,1,-1,-1,1,1];
   const shore=canvas(512,1024),sg=shore.getContext('2d'),coastTiles=new Map(),bakedPatterns=new Set();
   sg.imageSmoothingEnabled=false;
-  const groundColors=['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#edd3a0','#ebd09c','#ead1a0'];
-  const waterColors=['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a'];
-  const palette=groundColors.concat(waterColors,['#b7b092','#a6b29b','#91ad9e']);
   function bakeCoast(pattern){
     if(bakedPatterns.has(pattern))return;
     bakedPatterns.add(pattern);
-    const px=(pattern%16)*TILE,py=Math.floor(pattern/16)*TILE,dry=Boolean(pattern&16);
-    // Interpolate the actual neighboring cell centers. The visible contour
-    // is chamfered at corners, but dry land and open sea remain on their
-    // respective collision cells. Only the narrow wet sand/shallows palette
-    // is shared across the hard collision boundary.
-    const cell=(i,j)=>+Boolean(pattern&(1<<((j+1)*3+i+1)));
-    function band(u,v){
-      const a=(u+.5-16)/32,b=(v+.5-16)/32,i=Math.floor(a),j=Math.floor(b),f=a-i,t=b-j;
-      const z=(cell(i,j)*(1-f)+cell(i+1,j)*f)*(1-t)+(cell(i,j+1)*(1-f)+cell(i+1,j+1)*f)*t;
-      const d=(z-.5)*64;
-      if(dry){
-        if(d< -6)return 17;if(d<2)return 16;if(d<10)return 15;
-        if(d<16)return 3;if(d<22)return 4;if(d<26)return 5;if(d<29)return 6;if(d<31)return 7;return -1;
-      }
-      if(d>6)return 15;if(d> -2)return 16;if(d> -10)return 17;
-      if(d> -16)return 11;if(d> -21)return 12;if(d> -26)return 13;if(d> -30)return 14;return -1;
-    }
-    for(let v=0;v<32;v++){
-      let last=-1,run=0;
-      for(let u=0;u<=32;u++){
-        const color=u===32?-1:band(u,v);
-        if(color!==last){
-          if(last>=0){sg.fillStyle=palette[last];sg.fillRect(px+run,py+v,u-run,1);}
-          last=color;run=u;
-        }
-      }
-    }
-    // Small embedded sand grains and shell fragments stay in the correct
-    // material, so neither the collision seam nor the inlet gets crossed.
-    for(let i=0;i<18;i++){
-      const h=hash(pattern,i+991),u=2+h%28,v=2+(h>>>8)%28,b=band(u,v);
-      if(b<0||b>=15||b===0||b===8)continue;
-      sg.fillStyle=dry?(i%5===0?'#fff0c4':'#bba77f'):(i%3===0?'#a4cbb2':'#6ba89b');
-      sg.fillRect(px+u,py+v,1,1);
-    }
+    paintCoastPattern(sg,pattern,(pattern%16)*TILE,Math.floor(pattern/16)*TILE);
   }
   const dryShape=(x,y)=>mainland(x,y)||Boolean(centralShape(x,y));
   const centralRock=(x,y)=>centralCell(x,y)?.kind==='rock';
   for(const bounds of [ISLAND_BOUNDS,...centralBounds])for(let y=Math.max(0,bounds.top-2);y<=Math.min(399,bounds.bottom+2);y++)for(let x=Math.max(0,bounds.left-2);x<=Math.min(399,bounds.right+2);x++){
     if(pierPart(x,y)||['pier','slip'].includes(centralCell(x,y)?.kind))continue;
-    let pattern=0;
-    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)if(dryShape(x+i,y+j))pattern|=1<<((j+1)*3+i+1);
+    const pattern=coastPattern(x,y,dryShape);
     if(pattern===0||pattern===511)continue;
     bakeCoast(pattern);
     const dry=Boolean(pattern&16),waves=[];
@@ -626,12 +589,9 @@ export function createWorldArt(ctx, mask, village) {
         if(kind==='pier'){
           blit(g,x===i.cx+i.edge+5?boarding:dock[h%3],sx,sy);
         }else{
-          if(beach||beachTransition(x,y,centralBeach))paintBeach(g,sx,sy,x,y,h,beach,centralBeach,centralShape,i.colors[0],3);
-          else {
-            g.fillStyle=i.colors[0];g.fillRect(sx,sy,TILE,TILE);
-            g.fillStyle=i.colors[1];for(let a=0;a<5;a++)g.fillRect(sx+2+(h+a*17)%27,sy+2+((h>>>8)+a*11)%27,2,1);
-          }
-          paintHighland(g,sx,sy,x,y,h,region.height,centralHeight,t,centralRock,i.colors[0]);
+          g.fillStyle=i.colors[0];g.fillRect(sx,sy,TILE,TILE);
+          g.fillStyle=i.colors[1];for(let a=0;a<5;a++)g.fillRect(sx+2+(h+a*17)%27,sy+2+((h>>>8)+a*11)%27,2,1);
+          paintIslandSurface(g,sx,sy,x,y,h,region.height,centralHeight,t,centralRock,i.colors[0],centralBeach,centralShape,3);
           paintCoast(g,x,y,sx,sy,tile,m);
           if(!beach||kind==='road'||kind==='feature'||kind==='home'||kind==='tree')paintSchoolGround(g,sx,sy,x,y,region,h);
           if(kind==='land'&&m===8&&(beach===0||beach>=3)){
@@ -650,11 +610,10 @@ export function createWorldArt(ctx, mask, village) {
       }else if(m===1||m===0){
         const tile=coastTile(x,y);
         const beach=beachBand(x,y),height=ridgeHeight(x,y);
-        if(beach||beachTransition(x,y))paintBeach(g,sx,sy,x,y,h,beach);
-        else if(villageGround.groundAt(x,y))paintVillageGrass((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},x,y,villageGreen(x,y));
+        if(villageGround.groundAt(x,y))paintVillageGrass((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},x,y,villageGreen(x,y));
         else if(mainland(x,y))paintWildGround((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},x,y,vegetation.forestCover);
         else blit(g,land[h%3],sx,sy);
-        if(mainland(x,y))paintHighland(g,sx,sy,x,y,h,height);
+        if(mainland(x,y))paintIslandSurface(g,sx,sy,x,y,h,height);
         paintCoast(g,x,y,sx,sy,tile,m);
         if(palmCell(x,y)||vegetation.at(x,y).length&&!starterProp(x,y)){
           const rect=(u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);};

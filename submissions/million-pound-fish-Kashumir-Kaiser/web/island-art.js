@@ -1,5 +1,5 @@
 // Static terrain art and animated palm silhouettes for Ternhaven.
-import { ridgeHeight, ABYSS_CELL, beachBand, mainland, mountainCell } from './world-layout.js';
+import { ridgeHeight, ABYSS_CELL, beachBand, shoreDistance, mainland, mountainCell } from './world-layout.js';
 import {paintFormation,paintSlope} from './landform-art.js';
 function islandHash(x,y){return (Math.imul(x+31,73856093)^Math.imul(y+97,19349663))>>>0;}
 function islandMix(a,b,t){const u=[1,3,5].map(i=>parseInt(a.slice(i,i+2),16)),v=[1,3,5].map(i=>parseInt(b.slice(i,i+2),16));return '#'+u.map((x,i)=>Math.round(x+(v[i]-x)*t).toString(16).padStart(2,'0')).join('');}
@@ -27,8 +27,11 @@ export function beachTransition(x,y,bandAt=beachBand){
  for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)if((i||j)&&bandAt(x+i,y+j))return true;
  return false;
 }
-export function paintBeach(g,sx,sy,x,y,h,band,bandAt=beachBand,landAt=mainland,grass='#90a36a',maxBand=5){
- const r=(u,v,w,z,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);},p=beachRamp(grass);
+export function paintBeach(g,sx,sy,x,y,h,band,bandAt=beachBand,landAt=mainland,grass='#90a36a',maxBand=5,blend=false){
+ const old=g.globalAlpha??1;
+ const alpha=t=>{t=Math.max(0,Math.min(1,t));return Math.round((1-t*t*(3-2*t))*32)/32;};
+ let detail=1;
+ const r=(u,v,w,z,c,t=0)=>{if(blend){const a=alpha(t)*detail;if(!a)return;g.globalAlpha=old*a;}g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);},p=beachRamp(grass);
  const samples=Array.from({length:3},(_,j)=>Array.from({length:3},(_,i)=>{
   const a=x+i-1,b=y+j-1;return landAt(a,b)?(bandAt(a,b)||maxBand+1):1;
  }));
@@ -41,25 +44,39 @@ export function paintBeach(g,sx,sy,x,y,h,band,bandAt=beachBand,landAt=mainland,g
   let prev=-1,run=0;
   for(let u=0;u<=32;u+=2){
    const k=u===32?-1:Math.round(material(u+1,v+1)*32);
-   if(k!==prev){if(prev>=0)r(run,v,u-run,2,p[prev]);run=u;prev=k;}
+   if(k!==prev){if(prev>=0)r(run,v,u-run,2,p[prev],prev/32);run=u;prev=k;}
   }
  }
+ // Subtle grain and shell marks follow the same opacity field.
+ detail=.40;
  for(let i=0;i<12;i++){
   const k=islandHash(x*17+i,y*11),u=2+k%28,v=2+(k>>>9)%28,t=material(u,v),base=p[Math.round(t*32)];
-  if(t>.75&&i%3===0){r(u,v,2,1,islandMix(base,'#718451',.35));r(u+1,v-1,1,2,islandMix(base,'#a4ae73',.45));}
-  else r(u,v,1+k%3,1,islandMix(base,i%3?'#b29e76':'#fff1c5',i%3?.25:.42));
+  if(t>.75&&i%3===0){r(u,v,2,1,islandMix(base,'#718451',.35),t);r(u+1,v-1,1,2,islandMix(base,'#a4ae73',.45),t);}
+  else r(u,v,1+k%3,1,islandMix(base,i%3?'#b29e76':'#fff1c5',i%3?.25:.42),t);
  }
  if(band===1&&h%7===0){
   const u=6+h%18,v=6+(h>>>8)%18;
+  detail=.45*alpha(material(u,v));
   if(h%2){r(u,v,5,3,'#d3ac86');r(u+1,v-1,3,1,'#fff0cb');r(u+1,v+1,1,2,'#b48c6a');r(u+3,v,1,2,'#e6cfac');}
   else {r(u-2,v,7,2,'#ae8a60');r(u+1,v-2,2,5,'#bd9a6c');r(u,v,2,1,'#ead1a0');}
  }
+ if(blend)g.globalAlpha=old;
 }
+// Visual sand depends on shore distance, not elevation/sector cutoffs.
+export function starterShoreBand(x,y){const d=shoreDistance(x,y);return d>0&&d<=5?d:0;}
 // Zero-height neighbors participate: their inner edges can have fractional
 // elevation. This check runs only while baking cached chunks.
 export function highlandTransition(x,y,height=ridgeHeight){
  for(let v=-1;v<=1;v++)for(let u=-1;u<=1;u++)if(height(x+u,y+v)>0)return true;
  return false;
+}
+// Shared surface order: existing ground, relief, translucent sand,
+// and solid rock. Never select a whole-cell sand/grass replacement.
+export function paintIslandSurface(g,sx,sy,x,y,h,level,height=ridgeHeight,theme=0,solid=mountainCell,grass='#90a36a',bandAt=starterShoreBand,landAt=mainland,maxBand=5){
+ if(level>0||highlandTransition(x,y,height))paintSlope(g,sx,sy,x,y,level,height,theme,grass,true);
+ const band=bandAt(x,y);
+ if(band||beachTransition(x,y,bandAt))paintBeach(g,sx,sy,x,y,h,band,bandAt,landAt,grass,maxBand,true);
+ if(solid(x,y))paintFormation(g,sx,sy,x,y,solid,'cliff');
 }
 export function paintHighland(g,sx,sy,x,y,h,level,height=ridgeHeight,theme=0,solid=height===ridgeHeight?mountainCell:(a,b)=>height(a,b)>=10,grass){
  // Caller paints normal ground first; preserve it at low relief.
