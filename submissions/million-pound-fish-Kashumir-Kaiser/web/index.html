@@ -61,6 +61,10 @@
       <button type="button" class="dev-preset" data-dev-preset="progression"><strong>Funded progression</strong><small>Skiff and supplies unlocked. Start school quests and equipment upgrades from scratch. Available on land or sea.</small></button>
       <button type="button" class="dev-preset" data-dev-preset="fresh"><strong>Fresh start</strong><small>Remove fishing progress and inventory. Jump to Ternhaven first.</small></button>
       <button type="button" class="dev-preset" data-dev-preset="bosses"><strong>Reset regional bosses</strong><small>Clear first-clear records and cooldowns without removing permits or equipment.</small></button>
+      <div class="section-title"><h3>Movement speed</h3><small>Session only</small></div>
+      <label class="ferry-select-label" for="dev-speed">Walking, sailing and diving</label><select id="dev-speed" class="ferry-select"><option value="1">1× — 100 units/s</option><option value="2">2× — 200 units/s</option><option value="4">4× — 400 units/s</option><option value="8">8× — 800 units/s</option><option value="16">16× — 1,600 units/s</option></select>
+      <button type="button" id="dev-speed-apply">Apply movement speed</button>
+      <p class="muted-note">Collision stays enabled. A paid ferry ticket keeps travel at 1× until discarded or completed. Reconnecting resets speed.</p>
       <div class="section-title"><h3>Test location</h3><small>Dev-only instant jump</small></div>
       <label class="ferry-select-label" for="dev-destination">Destination</label><select id="dev-destination" class="ferry-select"></select>
       <button type="button" id="dev-jump">Jump to location</button>

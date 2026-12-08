@@ -62,6 +62,8 @@ pub enum Action {
     DevPreset { preset:crate::dev::Preset },
     #[cfg(feature="devtools")]
     DevJump { destination:u8 },
+    #[cfg(feature="devtools")]
+    DevSpeed { multiplier:u8 },
 }
 pub fn command(bytes: &[u8]) -> Option<Action> {
     serde_json::from_slice(bytes).ok()
@@ -482,6 +484,8 @@ impl Fishery {
                 self.accounts.get_mut(&self.tokens[&id]).unwrap().ferry_ticket=None;
                 self.inventory(id);self.notice(id,"Dev: Arrived at test location.");
             }
+            #[cfg(feature="devtools")]
+            Action::DevSpeed { .. } => { /* consumed by the dev movement handler */ }
             Action::FirstFish { turn_in } => {
                 if !place.village_head() {
                     return self.notice(id, "Speak to Old Tern on the village green.");
@@ -1614,6 +1618,7 @@ mod tests {
     fn normal_binary_rejects_developer_operations(){
         assert!(command(br#"{"op":"dev_preset","preset":"everything"}"#).is_none());
         assert!(command(br#"{"op":"dev_jump","destination":1}"#).is_none());
+        assert!(command(br#"{"op":"dev_speed","multiplier":16}"#).is_none());
     }
     #[test]
     fn check_vectors() {

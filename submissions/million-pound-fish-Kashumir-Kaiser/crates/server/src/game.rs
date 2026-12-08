@@ -33,6 +33,8 @@ pub struct Player {
     boat: bool,
     deep: bool,
     ferry: bool,
+    #[cfg(feature="devtools")]
+    dev_speed:u8,
 }
 impl Player {
     pub fn flags(&self) -> u8 {
@@ -147,6 +149,8 @@ impl World {
             boat: false,
             deep: false,
             ferry: false,
+            #[cfg(feature="devtools")]
+            dev_speed:1,
         });
     }
     fn event(&mut self, event: NetEv) {
@@ -224,6 +228,21 @@ impl World {
                     return;
                 };
                 #[cfg(feature="devtools")]
+                if let crate::fish::Action::DevSpeed{multiplier}=&action{
+                    if !crate::dev::enabled(){return;}
+                    if !crate::dev::valid_speed(*multiplier)||p.armed||p.role!=0{
+                        let i=begin(out,0xb1);
+                        serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: Stop fishing and choose a valid speed."})).unwrap();
+                        end(out,i);return;
+                    }
+                    p.dev_speed=*multiplier;
+                    p.dir=(0.,0.);
+                    let i=begin(out,0xb1);
+                    serde_json::to_writer(&mut *out,&serde_json::json!({"type":"dev_speed","multiplier":p.dev_speed})).unwrap();
+                    end(out,i);
+                    return;
+                }
+                #[cfg(feature="devtools")]
                 if let crate::fish::Action::DevJump{destination}=&action {
                     let target=crate::dev::destination(*destination);
                     if !crate::dev::enabled(){return;}
@@ -273,6 +292,11 @@ impl World {
         }
         for p in self.players.iter_mut().flatten() {
             if p.dir != (0., 0.) {
+                #[cfg(feature="devtools")]
+                if crate::dev::enabled() && p.dev_speed>1 && !p.ferry{
+                    (p.x,p.y)=crate::dev::step(&self.map,p.x,p.y,p.dir,p.layer,p.dev_speed);
+                    continue;
+                }
                 (p.x, p.y) = step_terrain(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
             }
         }

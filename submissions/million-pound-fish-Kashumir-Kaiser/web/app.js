@@ -60,7 +60,7 @@ const mask = (cx, cy) =>
     16,
   );
 let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
-let devMode=false,devPending=null;
+let devMode=false,devPending=null,devSpeed=1;
 const skillUI=createSkillUI($,(op,args)=>act(op,args));skillUI.reset();
 const advancedChecks=createAdvancedChecks($,()=>fight,()=>elapsed(),()=>log,()=>sent,submitCheck);advancedChecks.reset();
 const chart=harborChart($("minimap"),$("big-map"),localStorage);
@@ -130,6 +130,8 @@ function renderDev(){
   if(devDest.selectedOptions[0]?.disabled)devDest.value="0";
   devDest.disabled=!available;
   $("dev-jump").disabled=!available||!canDevJump(Number(devDest.value),inventory);
+  $("dev-speed").disabled=!available;
+  $("dev-speed-apply").disabled=!available||Number($("dev-speed").value)===devSpeed;
   $("dev-button").hidden=!devMode;
   $("dev-button").disabled=!me||!!fight;
 }
@@ -147,6 +149,11 @@ for(const button of $("dev-panel").querySelectorAll("[data-dev-preset]"))button.
   if(!canDevPreset(preset,layer,devMode&&!!inventory&&!fight&&!devPending))return;
   if(preset!=="bosses"&&!window.confirm("Replace this local test account's fishing progress and inventory with the selected preset?"))return;
   devRequest("dev_preset",{preset});
+};
+$("dev-speed").onchange=renderDev;
+$("dev-speed-apply").onclick=()=>{
+  const multiplier=Number($("dev-speed").value);
+  if([1,2,4,8,16].includes(multiplier)&&multiplier!==devSpeed)devRequest("dev_speed",{multiplier});
 };
 devDest.onchange=renderDev;
 $("dev-jump").onclick=()=>{
@@ -219,7 +226,7 @@ function connect() {
     buffer = b.slice(i);
   };
   ws.onclose = () => {
-    me = 0;devMode=false;devPending=null;$("dev-button").hidden=true;$("dev-feedback").textContent="";
+    me = 0;devMode=false;devPending=null;devSpeed=1;$("dev-speed").value="1";$("dev-button").hidden=true;$("dev-feedback").textContent="";
     peers.clear();visibility.reset();
     keys.clear();
     lastMove = "";
@@ -332,6 +339,14 @@ function game(m) {
     devMode=m.enabled===true;renderDev();
     if(devMode){$("connection").textContent="● LOCAL DEV";note("Sandbox account ready. Use DEV or F2 to replenish, reset or jump to a test location.");}
     else if(panel==="dev-panel")showPanel(null);
+    return;
+  }
+  if(m.type==="dev_speed"){
+    if(devMode&&[1,2,4,8,16].includes(m.multiplier)){
+      devSpeed=m.multiplier;devPending=null;$("dev-speed").value=String(devSpeed);
+      $("dev-feedback").textContent="Movement speed: "+devSpeed+"×"+(inventory?.ferry_ticket!=null?" (1× while a ferry ticket is active)":"");
+      renderDev();
+    }
     return;
   }
   if (m.type === "busy") {
