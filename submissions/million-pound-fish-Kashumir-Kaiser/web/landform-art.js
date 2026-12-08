@@ -106,6 +106,25 @@ export function formationRelief(x,y,occupied,kind){
  const a=formation(x,y,occupied,kind);
  return {height:a.maxLevel*2,step:a.tier*2,cells:a.cells.size};
 }
+// Extract only actual rock colors (not water or the submerged apron) from
+// the exposed edge of the already generated formation. Six coarse reflected
+// bands are enough at game scale; every color and span comes from its raster.
+export function seaReflectionBands(x,y,occupied){
+ if(!inside(x,y)||!occupied(x,y))return [];
+ const a=formation(x,y,occupied,'sea'),ox=(x-a.left)*16+1,oy=(y-a.top)*16+1,rows=[];
+ for(let i=0;i<6;i++){
+  const v=oy+15-i*3,spans=[];
+  if(v>=1&&v<a.H-1){
+   let prev=0,start=0;
+   for(let u=0;u<=16;u++){
+    const n=u===16?0:a.pixels[v*a.W+ox+u],color=n>=4?n:0;
+    if(color!==prev){if(prev)spans.push([start*2,(u-start)*2,a.colors[prev]]);start=u;prev=color;}
+   }
+  }
+  rows.push(spans);
+ }
+ return rows;
+}
 function paintRelief(g,sx,sy,x,y,occupied,kind){
  if(!inside(x,y)||!occupied(x,y))return;
  const a=formation(x,y,occupied,kind),ox=(x-a.left)*16+1,oy=(y-a.top)*16+1;

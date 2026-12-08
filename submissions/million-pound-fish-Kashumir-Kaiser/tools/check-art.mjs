@@ -17,6 +17,8 @@ import {CENTRAL_ISLANDS,centralCell,centralBounds} from '../web/central-islands.
 import {masterHomeAt} from '../web/masters.js';
 import {sunProjection,projectedPolygons,createShadowPlan,rasterizeShadowChunk,paintShadowChunk,paintActorShadow} from '../web/shadow-art.js';
 import {WEATHER_MODES,weatherAt,lightningAt,paintWeather,paintRainImpact} from '../web/weather-art.js';
+import {reflectionWater,waterRectangles,withWaterClip,reflectionMotion,reflectionStrength,reflectSprite,createReflectionPlan,paintStaticReflection,paintWaterGlint} from '../web/reflection-art.js';
+import {seaReflectionBands} from '../web/landform-art.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
 import {paintBeach,beachTransition} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter,ISLAND_BOUNDS,oceanRock} from '../web/world-layout.js';
@@ -381,6 +383,54 @@ const weatherReads=maskReads;
 for(let t=900;t<2400;t+=97)a.world(t,weatherCamera.x,weatherCamera.y,1,false,DAY_MS*.52);
 assert.equal(maskReads,weatherReads,'Weather must not scan the terrain each frame');
 assert(!a.setWeatherOverride('invalid'));assert(a.setWeatherOverride('auto'));
+// Reflections use actual water-only clip rectangles and reversed sprite
+// bands. Verify mask exactness, weather response, alpha and draw budgets.
+assert(reflectionWater(2,null,null,false));assert(reflectionWater(6,null,null,false));
+for(const m of [0,1,3,4,8,10])assert(!reflectionWater(m,null,null,false));
+assert(!reflectionWater(2,{},null,false));assert(!reflectionWater(2,null,'ferry',false));assert(!reflectionWater(2,null,null,true));
+assert.deepEqual(waterRectangles(new Uint8Array(64).fill(1)),[0,0,256,256]);
+for(let seed=0;seed<100;seed++){
+ const bits=Uint8Array.from({length:64},(_,i)=>Number(((Math.imul(i+17,2654435761)^Math.imul(seed+13,16777619))>>>0)%7<4));
+ const r=waterRectangles(bits),reconstructed=new Uint8Array(64);
+ for(let i=0;i<r.length;i+=4){
+  const [x,y,w,h]=r.slice(i,i+4);assert(!(x%32||y%32||w%32||h%32));assert(x>=0&&y>=0&&x+w<=256&&y+h<=256);
+  for(let v=y/32;v<(y+h)/32;v++)for(let u=x/32;u<(x+w)/32;u++){assert.equal(reconstructed[v*8+u],0);reconstructed[v*8+u]=1;}
+ }
+ assert.deepEqual(reconstructed,bits);
+}
+const reflectionLight={...coastalLight(DAY_MS*.52),weather:weatherAt(0,0,0,'clear')};
+const stormLight={...reflectionLight,weather:weatherAt(0,0,0,'storm')};
+assert(reflectionStrength(reflectionLight)>reflectionStrength(stormLight));
+const sprite={x:7,y:11,w:34,h:26};
+for(const L of [reflectionLight,stormLight])for(let t=0;t<4500;t+=97){
+ const calls=[],g={globalAlpha:.8,drawImage(c,sx,sy,sw,sh,dx,dy,dw,dh){
+  assert([sx,sy,sw,sh,dx,dy,dw,dh].every(Number.isInteger));assert(sx===7&&sy>=11&&sy<32&&sw===34&&sh===1);assert(dy>=100&&dw===34&&dh>0&&this.globalAlpha<=.8);calls.push([sy,dy]);
+ }};
+ assert(reflectSprite(g,null,sprite,50,100,21,t,L,13,7)<=7);assert.equal(g.globalAlpha,.8);
+ for(let i=1;i<calls.length;i++){assert(calls[i][0]<calls[i-1][0]);assert(calls[i][1]>calls[i-1][1]);}
+ assert(Math.abs(reflectionMotion(t,2,300,L))<=8);
+}
+const rockSource=(x,y)=>x>=8&&x<=10&&y>=8&&y<=10;
+const rockRows=seaReflectionBands(9,10,rockSource);assert.equal(rockRows.length,6);assert(rockRows.some(r=>r.length));
+for(const r of rockRows)for(const [x,w,c] of r){assert(x>=0&&x+w<=32&&w>0);assert(/^#[0-9a-f]{6}$/.test(c));}
+const planR=createReflectionPlan({sea:[{x:9*32+16,y:10*32+16}],town:STARTER_TOWN,islands:CENTRAL_ISLANDS,buoys:ambience.all,isWater:(x,y)=>x>=0&&y>=0&&x<400&&y<400&&(mask(x,y)===2||x===9&&y===11),rockBands:(x,y)=>seaReflectionBands(x,y,rockSource)});
+assert(planR.all.some(r=>r.kind==='rock'));assert(planR.all.some(r=>r.kind==='dock'));assert(planR.all.some(r=>r.kind==='buoy'));
+for(const r of planR.all)for(let t=0;t<1200;t+=113){
+ const g={globalAlpha:.8,fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger));assert(w>0&&h>0&&this.globalAlpha>=0&&this.globalAlpha<=.8);}};
+ paintStaticReflection(g,r,-r.x,-r.y,t,reflectionLight,planR.rockBands);assert.equal(g.globalAlpha,.8);
+}
+let clips=0,clipRects=0,depth=0;
+const clipContext={save(){depth++},restore(){depth--},beginPath(){},rect(x,y,w,h){clipRects++;assert.deepEqual([x,y,w,h],[10,20,256,256]);},clip(){clips++}};
+assert(withWaterClip(clipContext,{chunks:[{x:10,y:20,runs:[0,0,256,256]}]},()=>assert.equal(depth,1)));
+assert.equal(depth,0);assert.equal(clips,1);assert.equal(clipRects,1);
+assert(!withWaterClip(clipContext,{chunks:[]},()=>assert(false)));
+assert(a.setWeatherOverride('clear'));a.world(1200,weatherCamera.x,weatherCamera.y,1,true,DAY_MS*.52);
+const reflectionReads=maskReads,boats=Array.from({length:40},()=>({x:192,y:128,flags:1,movement:{dir:2}}));
+assert.equal(a.drawBoatReflections(boats,1200),24,'Crowd reflection budget');assert.equal(maskReads,reflectionReads);
+assert.equal(a.drawBoatReflections([{x:192,y:128,flags:17,movement:{dir:1}}],1200),1,'Ferry reflection');
+a.world(1200,weatherCamera.x,weatherCamera.y,2,true,DAY_MS*.52);
+assert.equal(a.drawBoatReflections(boats,1200),0,'No surface reflections underwater');
+assert(a.setWeatherOverride('auto'));
 // Island identities, regional palettes, bounded light and actual sorted draws.
 const names=new Set(),regions=new Set();
 for(const [x,y] of STARTER_SECTORS){const v=islandIdentity(x,y);names.add(v.name);regions.add(v.theme);assert.equal(v.id,y*3+x);}

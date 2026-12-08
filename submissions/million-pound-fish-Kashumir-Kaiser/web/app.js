@@ -1089,13 +1089,18 @@ function scene(now) {
     if(fight.remaining<visualFight.remaining)visualFight.pulseAt=now;
     visualFight.remaining=fight.remaining;
     pose=art.fishingPose(now,fight.weight,now-visualFight.at,layer,visualFight.pulseAt,visualFight.stage,now-visualFight.stageAt,fight.species);
-    art.catchFish(now,W/2,H/2,fight.weight,pose,fight.species);
   }else{
     if(castRequest.expire(now))note("No casting confirmation received. Try again.");
     const age=castRequest.age(now);
     if(me&&age!==null)pose=art.castPose(now,age,layer);
   }
   const selfFlags=layer|((fight?.members.find(r=>r[0]===me)?.[1]||0)<<2)|(layer===1&&inventory?.ferry_ticket!=null&&!fight?16:0);
+  // Reflect actual visible boat hulls before their depth-sorted sprites. The
+  // local angler gets priority if a crowded view reaches the draw budget.
+  const boats=[];if((selfFlags&3)===1)boats.push({x:W/2,y:H/2,flags:selfFlags,movement:motion,pose});
+  for(const p of crowd.display)if(p.layer===1)boats.push(p);
+  art.drawBoatReflections(boats,now);
+  if(fight)art.catchFish(now,W/2,H/2,fight.weight,pose,fight.species);
   const drawSelf=()=>art.actor(W/2,H/2,selfFlags,true,'',now,0,0,motion,pose,null,{hat,blank:inventory?.blank,line:inventory?.line});
   const focus={y:H/2,bounds:actorBounds(W/2,H/2,layer,!!pose,Boolean(selfFlags&16))};
   items.push({y:H/2,self:true,draw:drawSelf});

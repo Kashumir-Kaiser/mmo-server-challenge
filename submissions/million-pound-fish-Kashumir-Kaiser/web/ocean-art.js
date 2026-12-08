@@ -2,6 +2,7 @@
 // Rock collision comes from ocean-rocks.json; reefs are visibly submerged.
 import {oceanRock} from './world-layout.js';
 import {paintFormation} from './landform-art.js';
+import {reflectSprite} from './reflection-art.js';
 const hash=(x,y)=>(Math.imul(x+73,73856093)^Math.imul(y+127,19349663))>>>0;
 function poly(r,points,c){
  const lo=Math.min(...points.map(p=>p[1])),hi=Math.max(...points.map(p=>p[1]));for(let y=lo;y<hi;y++){const xs=[];for(let i=0,j=points.length-1;i<points.length;j=i++){const [a,b]=points[j],[d,e]=points[i];if((b>y+.5)!==(e>y+.5))xs.push(a+(y+.5-b)*(d-a)/(e-b));}xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)r(a,y,b-a,1,c);}}
@@ -72,7 +73,11 @@ export function createOceanArt(atlas,g,y0){
   }
   ctx.globalAlpha=before;
  }
- return {ferry,sky};
+ function ferryReflection(ctx,px,py,dir,now,light){
+  const s=ships[dir]??ships[2],by=py+Math.round(Math.sin(now*.004)*1.5),line=dir===0||dir===3?60:56;
+  return reflectSprite(ctx,atlas,s,px-56,by-42+line,line,now,light,0,8);
+ }
+ return {ferry,sky,ferryReflection};
 }
 export function offshoreBird(now,x,y,bird=0){
  const span=720,a=Math.floor(x/span),b=Math.floor(y/span),h=hash(a,b),phase=(now*.00016+h%300+bird*.28);

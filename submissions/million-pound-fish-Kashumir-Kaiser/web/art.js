@@ -13,6 +13,8 @@ import {createVegetationPlan,vegetationDensity,paintUnderstory} from './vegetati
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame} from './ambient-art.js';
 import {createShadowPlan,paintShadowChunk} from './shadow-art.js';
 import {WEATHER_MODES,weatherAt,paintWeather,paintRainImpact} from './weather-art.js';
+import {reflectionWater,waterRectangles,withWaterClip,createReflectionPlan,paintStaticReflection,paintWaterGlint,reflectSprite} from './reflection-art.js';
+import {seaReflectionBands} from './landform-art.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter } from './world-layout.js';
 import { paintBeach, beachTransition, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralHeight,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
@@ -511,7 +513,7 @@ export function createWorldArt(ctx, mask, village) {
     blit(g,s,x,y,scale);g.fillStyle=hatStyles[visualIndex(style,4)].color;g.fillRect(x+7*scale,y+2*scale,3*scale,scale);
   }
   const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt(),palms=createPalmArt(sprite);
-  let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0,skyView=null,weatherOverride='auto';
+  let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0,skyView=null,weatherOverride='auto',reflectionView=null;
   function setWeatherOverride(mode){if(!WEATHER_MODES.includes(mode))return false;weatherOverride=mode;return true;}
   function fishPortrait(target,weight,species){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
@@ -528,6 +530,8 @@ export function createWorldArt(ctx, mask, village) {
   const vegetation=createVegetationPlan(tileMask),seenVegetation=new Set();
   const ambientPlan=createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,tileMask,cottageLook,masterHomeAt),seenAmbient=new Set();
   const shadowPlan=createShadowPlan({vegetation:vegetation.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt});
+  const isReflectionWater=(x,y)=>reflectionWater(tileMask(x,y),centralCell(x,y),pierPart(x,y),oceanRock(x,y));
+  const reflectionPlan=createReflectionPlan({sea:shadowPlan.all.filter(c=>c.kind==='sea'),town:STARTER_TOWN,islands:CENTRAL_ISLANDS,buoys:ambientPlan.all,isWater:isReflectionWater,rockBands:(x,y)=>seaReflectionBands(x,y,oceanRock)}),seenReflections=new Set();
   function understory(g,sx,sy,x,y,zone,theme){
     const density=vegetationDensity(x,y,vegetation.near(x,y));
     paintUnderstory((u,v,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,h);},x,y,zone,theme,density);
@@ -646,11 +650,17 @@ export function createWorldArt(ctx, mask, village) {
     for(const item of vegetation.bins.get(key)||[])c.scenery.push(item);
     if(!c.ambient)c.ambient=[];else c.ambient.length=0;
     if(!c.weatherWater)c.weatherWater=[];else c.weatherWater.length=0;
+    if(!c.reflectionBits)c.reflectionBits=new Uint8Array(64);else c.reflectionBits.fill(0);
+    if(!c.glints)c.glints=[];else c.glints.length=0;
     for(let j=0;j<CHUNK;j++)for(let i=0;i<CHUNK;i++){
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
       const d=districtCell(x,y),theme=arterialRoad(x,y)||starterProp(x,y)||pierPart(x,y)?0:d?islandIdentity(d.ix,d.iy).theme:0;
       const decor=(kind,u,v,extra={})=>c.scenery.push({kind,x:sx+u,y:sy+v,theme,seed:h,...extra});
       const region=centralCell(x,y);
+      if(!submerged&&reflectionWater(m,region,pierPart(x,y),oceanRock(x,y))){
+        c.reflectionBits[j*CHUNK+i]=1;
+        if(h%3===0)c.glints.push([sx+9+h%14,sy+7+(h>>>9)%18,h]);
+      }
       if(!submerged&&!region&&!pierPart(x,y)&&(m===2||m===6)&&h%2===0)c.weatherWater.push([sx+16,sy+16,h]);
       if(oceanRock(x,y)){blit(g,water[0][h%4],sx,sy);paintOceanRock(g,sx,sy,x,y,h);}
       else if(region&&m!==10){
@@ -732,6 +742,7 @@ export function createWorldArt(ctx, mask, village) {
         }else if(!submerged&&(m===2||m===6)&&!tile?.band&&h%5===0)c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
       }
     }
+    c.reflectionRuns=waterRectangles(c.reflectionBits);
     chunks.set(key,c);return c;
   }
   function world(now,x,y,layer,defer=false,clock=now){
@@ -748,6 +759,14 @@ export function createWorldArt(ctx, mask, village) {
     const x0=Math.max(0,Math.floor(-ox/size)),x1=Math.min(49,Math.floor((W-1-ox)/size));
     const y0=Math.max(0,Math.floor(-oy/size)),y1=Math.min(49,Math.floor((H-1-oy)/size));
     for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)ctx.drawImage(chunk(cx,cy),cx*size+ox,cy*size+oy);
+    reflectionView=null;
+    if(!deep){
+      const visible=[];
+      for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++){
+        const c=chunks.get(cy*64+cx);if(c.reflectionRuns.length)visible.push({cx,cy,x:cx*size+ox,y:cy*size+oy,runs:c.reflectionRuns,glints:c.glints});
+      }
+      if(visible.length){reflectionView={chunks:visible,ox,oy,W,H};drawStaticReflections(now);}
+    }
     // Project over ground before any characters or scenery; static shadow
     // rasters share the existing chunk lifetime and do not need canvases.
     if(!deep&&light.sun.alpha>.002)for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)paintShadowChunk(ctx,chunks.get(cy*64+cx),shadowPlan,cx,cy,ox,oy,light.sun);
@@ -833,6 +852,45 @@ export function createWorldArt(ctx, mask, village) {
     }
     if(!defer){drawDepth(sceneItems);finishWorld();}
     return sceneItems;
+  }
+  function drawStaticReflections(now){
+    const view=reflectionView;if(!view)return;
+    const {ox,oy,chunks:visible}=view;seenReflections.clear();
+    withWaterClip(ctx,view,()=>{
+      let count=0,glints=0;
+      for(const c of visible){
+        if(count<32)for(const a of reflectionPlan.bins.get(c.cy*64+c.cx)||[]){
+          if(count>=32)break;
+          if(seenReflections.has(a.id)||a.x+ox+40<0||a.x+ox-40>W||a.y+oy+64<0||a.y+oy-12>H)continue;
+          seenReflections.add(a.id);paintStaticReflection(ctx,a,ox,oy,now,light,reflectionPlan.rockBands);count++;
+        }
+        if(glints<64)for(const [u,v,seed] of c.glints){
+          if(glints>=64)break;
+          if(c.x+u<0||c.x+u>W||c.y+v<0||c.y+v>H)continue;
+          if(paintWaterGlint(ctx,c.x+u,c.y+v,seed,now,light))glints++;
+        }
+      }
+    });
+  }
+  // Called once before the depth-sorted actors, never from actor(), which
+  // may be redrawn for occlusion reinforcement.
+  function drawBoatReflections(boats,now){
+    if(!reflectionView||!boats.length)return 0;
+    let count=0;
+    withWaterClip(ctx,reflectionView,()=>{
+      for(const b of boats){
+        if(count>=24)break;
+        if((b.flags&3)!==1||b.movement?.transition||b.x<-64||b.x>W+64||b.y<-64||b.y>H+64)continue;
+        const role=(b.flags>>2)&3,fishing=role!==0||!!b.pose,dir=fishing?2:(b.movement?.dir??0);
+        if((b.flags&16)&&!fishing)schoolArt.ocean.ferryReflection(ctx,b.x,b.y,dir,now,light);
+        else {
+          const by=Math.round(b.y)+Math.round(Math.sin(now*.003)*1.2+(fishing?(b.pose?.tension??.5)-.5:0)),line=dir===1||dir===2?21:23;
+          reflectSprite(ctx,atlas,skiffs[dir],Math.round(b.x)-17,by-13+line,line,now,light,0,7);
+        }
+        count++;
+      }
+    });
+    return count;
   }
   function drawDepth(items){for(const item of depthOrder(items))item.draw();}
   function finishWorld(){
@@ -1097,5 +1155,5 @@ export function createWorldArt(ctx, mask, village) {
     if(!speciesArt.centered(ctx,species,Math.floor(age/95)%5,px,py,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
   }
-  return {masterPortrait:masterArt.portrait,world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,setWeatherOverride,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
+  return {masterPortrait:masterArt.portrait,world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,setWeatherOverride,drawBoatReflections,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
 }
