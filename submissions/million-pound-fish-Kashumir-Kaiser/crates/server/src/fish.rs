@@ -1026,12 +1026,12 @@ impl Fishery {
                         g.master_quests.credit(crate::quest::Event::Technique{island,skills:m.applied_skills});
                     }
                 }
-                let before=(g.progression.xp,g.progression.catches,g.progression.shares);
+                let before=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
                 let xp=g.progression.credit(crate::progression::Credit{
                     species:f.species,weight:f.weight,role:m.role,score:m.score,total,
                     won:m.id==winner,owner_won:winner==owner,discovery,
                 });
-                let changed=before!=(g.progression.xp,g.progression.catches,g.progression.shares);
+                let changed=before!=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
                 self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp})));
                 if changed { self.progression(m.id); }
                 self.inventory(m.id);
@@ -1835,6 +1835,16 @@ mod tests {
         game.act(2,second,None,finish(3,true),109,false,&mut rng);assert_eq!(game.accounts[&token].ferry_ticket,None);
         game.accounts.get_mut(&token).unwrap().blank=1;assert!(game.deep(2));
         assert!(!Place{x:1250.+812.5,y:1250.+612.5,..dock()}.dock());
+    }
+    #[test]
+    fn maximum_progression_snapshot_fits_reliable_lane(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(87);
+        game.act(1,dock(),None,Action::Resume{token:None},0,false,&mut rng);
+        let p=&mut game.accounts.get_mut(&game.tokens[&1]).unwrap().progression;
+        *p=crate::progression::Record{xp:u32::MAX,rank:8,catches:u32::MAX,shares:u32::MAX,best:u32::MAX,crew_best:u32::MAX};
+        game.progression(1);
+        let frame=&game.out.last().unwrap().1;
+        assert!(serde_json::to_vec(frame).unwrap().len()+3<=tide::udp::REL_MAX);
     }
     #[test]
     fn maximum_inventory_snapshot_fits_reliable_lane(){

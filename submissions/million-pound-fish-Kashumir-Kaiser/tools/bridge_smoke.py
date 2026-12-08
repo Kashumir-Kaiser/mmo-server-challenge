@@ -221,6 +221,7 @@ async def main(url):
         group,deep=players[:6],players[6]
         owner,helper,thief,*party=group
         assert all(not p.latest['inventory']['boat'] for p in players)
+        assert all(p.latest['progression']['record']['xp']==0 for p in players)
         await asyncio.gather(*(physical_ferry(p,(9712.5,7637.5,0)) for p in group))
         for partner, invited in [(helper, True), (thief, False)]:
             owner.latest.pop('fight', None)
@@ -231,7 +232,12 @@ async def main(url):
                 await partner.until(lambda: 'invite' in partner.latest)
             await partner.act('join', target=owner.id)
             await owner.until(lambda: len(owner.latest['fight']['members']) == 2)
+            prior={p.id:p.latest['progression']['record']['xp'] for p in (owner,partner)}
             await fish([owner, partner], partner)
+            for p in (owner,partner):
+                gain=p.latest['payout']['xp']
+                assert gain>0, 'Verified participant received no XP'
+                await p.until(lambda: p.latest['progression']['record']['xp']==prior[p.id]+gain)
             expected = owner if invited else partner
             assert owner.latest['payout']['winner'] == expected.id
             assert expected.latest['inventory']['count'] == 1
@@ -321,7 +327,20 @@ async def main(url):
         deep.latest.pop('fight',None)
         await deep.act('cast')
         await deep.until(lambda: deep.latest['fight']['weight'] == 1_000_000)
+        before=deep.latest['progression']['record']['xp']
         await fish([deep], deep, boss=True)
+        gain=deep.latest['payout']['xp']
+        assert gain>=700
+        await deep.until(lambda: deep.latest['progression']['record']['xp']==before+gain)
+        record=dict(deep.latest['progression']['record'])
+        assert record['best']==1_000_000
+        await deep.act('breakthrough',rank=2)
+        await deep.until(lambda: 'Choose your next rank' in deep.latest.get('notice',{}).get('text',''))
+        assert deep.latest['progression']['record']['rank']==0
+        await deep.act('breakthrough',rank=1)
+        await deep.until(lambda: deep.latest['progression']['record']['rank']==1)
+        record=dict(deep.latest['progression']['record'])
+        assert record['xp']==before+gain
         token = deep.latest['token']['token']
         await deep.close()
         players.remove(deep)
@@ -329,6 +348,7 @@ async def main(url):
         restored = await Angler.open(url, token)
         players.append(restored)
         assert restored.latest['inventory']['fish'][0] == 1_000_000
+        assert restored.latest['progression']['record']==record
         assert restored.latest['inventory']['boat'] and restored.latest['inventory']['deep']
         balance=restored.latest['inventory']['cash']
         await physical_ferry(restored,(9712.5,7637.5,0))
@@ -341,7 +361,7 @@ async def main(url):
         await restored.until(lambda: 'Creel changed' in restored.latest.get('notice', {}).get('text', ''))
         assert restored.latest['inventory']['count'] == remaining
         assert restored.latest['inventory']['cash'] == balance+10_000
-        print('All three boss phases landed, reconnect restored the trophy, sale credited exactly once.')
+        print('All three boss phases landed, reconnect restored the trophy and cultivation record, sale credited exactly once.')
     finally:
         await asyncio.gather(*(p.close() for p in players), return_exceptions=True)
 

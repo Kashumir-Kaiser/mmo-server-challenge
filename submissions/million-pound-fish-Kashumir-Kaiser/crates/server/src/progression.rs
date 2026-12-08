@@ -56,7 +56,7 @@ pub fn reward(e: Credit) -> u32 {
     let Some(base) = e.species.checked_sub(1).and_then(|i| c.species_xp.get(i as usize)) else { return 0; };
     // The owner's starting ten points are not a verified hit. The remaining
     // positive score comes exclusively from successful server-verified checks.
-    if e.score <= if e.role == 1 { 10 } else { 0 } || e.total == 0 { return 0; }
+    if e.score <= (if e.role == 1 { 10 } else { 0 }) || e.total == 0 { return 0; }
     if !e.won && u64::from(e.score) * 100 < e.total.saturating_mul(u64::from(c.minimum_share_pct)) { return 0; }
     let base = *base + (e.weight / c.weight_step).min(c.weight_bonus_cap);
     if e.won {
