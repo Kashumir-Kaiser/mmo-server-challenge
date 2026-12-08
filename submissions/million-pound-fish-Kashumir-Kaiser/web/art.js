@@ -626,12 +626,12 @@ export function createWorldArt(ctx, mask, village) {
         if(kind==='pier'){
           blit(g,x===i.cx+i.edge+5?boarding:dock[h%3],sx,sy);
         }else{
-          if(region.height>0)paintHighland(g,sx,sy,x,y,h,region.height,centralHeight,t,centralRock,i.colors[0]);
-          else if(beach||beachTransition(x,y,centralBeach))paintBeach(g,sx,sy,x,y,h,beach,centralBeach,centralShape,i.colors[0],3);
+          if(beach||beachTransition(x,y,centralBeach))paintBeach(g,sx,sy,x,y,h,beach,centralBeach,centralShape,i.colors[0],3);
           else {
             g.fillStyle=i.colors[0];g.fillRect(sx,sy,TILE,TILE);
             g.fillStyle=i.colors[1];for(let a=0;a<5;a++)g.fillRect(sx+2+(h+a*17)%27,sy+2+((h>>>8)+a*11)%27,2,1);
           }
+          paintHighland(g,sx,sy,x,y,h,region.height,centralHeight,t,centralRock,i.colors[0]);
           paintCoast(g,x,y,sx,sy,tile,m);
           if(!beach||kind==='road'||kind==='feature'||kind==='home'||kind==='tree')paintSchoolGround(g,sx,sy,x,y,region,h);
           if(kind==='land'&&m===8&&(beach===0||beach>=3)){
@@ -650,11 +650,11 @@ export function createWorldArt(ctx, mask, village) {
       }else if(m===1||m===0){
         const tile=coastTile(x,y);
         const beach=beachBand(x,y),height=ridgeHeight(x,y);
-        if(height>0)paintHighland(g,sx,sy,x,y,h,height);
-        else if(beach||beachTransition(x,y))paintBeach(g,sx,sy,x,y,h,beach);
+        if(beach||beachTransition(x,y))paintBeach(g,sx,sy,x,y,h,beach);
         else if(villageGround.groundAt(x,y))paintVillageGrass((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},x,y,villageGreen(x,y));
         else if(mainland(x,y))paintWildGround((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},x,y,vegetation.forestCover);
         else blit(g,land[h%3],sx,sy);
+        if(mainland(x,y))paintHighland(g,sx,sy,x,y,h,height);
         paintCoast(g,x,y,sx,sy,tile,m);
         if(palmCell(x,y)||vegetation.at(x,y).length&&!starterProp(x,y)){
           const rect=(u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);};

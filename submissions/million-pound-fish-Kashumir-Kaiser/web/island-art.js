@@ -55,9 +55,15 @@ export function paintBeach(g,sx,sy,x,y,h,band,bandAt=beachBand,landAt=mainland,g
   else {r(u-2,v,7,2,'#ae8a60');r(u+1,v-2,2,5,'#bd9a6c');r(u,v,2,1,'#ead1a0');}
  }
 }
+// Zero-height neighbors participate: their inner edges can have fractional
+// elevation. This check runs only while baking cached chunks.
+export function highlandTransition(x,y,height=ridgeHeight){
+ for(let v=-1;v<=1;v++)for(let u=-1;u<=1;u++)if(height(x+u,y+v)>0)return true;
+ return false;
+}
 export function paintHighland(g,sx,sy,x,y,h,level,height=ridgeHeight,theme=0,solid=height===ridgeHeight?mountainCell:(a,b)=>height(a,b)>=10,grass){
- // Ground stays visible between the rounded rock contour and blocked cells.
- paintSlope(g,sx,sy,x,y,level,height,theme,grass);
+ // Caller paints normal ground first; preserve it at low relief.
+ if(level>0||highlandTransition(x,y,height))paintSlope(g,sx,sy,x,y,level,height,theme,grass,true);
  if(solid(x,y))paintFormation(g,sx,sy,x,y,solid,'cliff');
 }
 export function createPalmArt(sprite){

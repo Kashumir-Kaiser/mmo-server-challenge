@@ -207,16 +207,17 @@ function slopePalette(grass){
  }));
  slopePalettes.set(grass,cached);return cached;
 }
-export function paintSlope(g,sx,sy,x,y,level,height,theme=0,grass){
+export function paintSlope(g,sx,sy,x,y,level,height,theme=0,grass,blend=false){
  const base=grass??['#90a36a','#78a593','#65a36c','#64766f'][theme]??'#90a36a';
  const palette=slopePalette(base);
  const samples=Array.from({length:5},(_,j)=>Array.from({length:5},(_,i)=>height(x+i-2,y+j-2)));
  const mix=(a,b,t)=>a+(b-a)*t;
  const at=(i,j)=>samples[j][i],gx=(i,j)=>(at(i+1,j)-at(i-1,j))*.5,gy=(i,j)=>(at(i,j+1)-at(i,j-1))*.5;
+ const before=g.globalAlpha??1;
  for(let v=0;v<32;v+=2){
-  let last='',run=0;
+  let last='',lastAlpha=0,run=0;
   for(let u=0;u<=32;u+=2){
-   let c='';
+   let c='',alpha=0;
    if(u<32){
     const a=(u+1)/32-.5,b=(v+1)/32-.5,i=a<0?1:2,j=b<0?1:2,f=a<0?a+1:a,t=b<0?b+1:b;
     const bilinear=fn=>mix(mix(fn(i,j),fn(i+1,j),f),mix(fn(i,j+1),fn(i+1,j+1),f),t);
@@ -225,8 +226,15 @@ export function paintSlope(g,sx,sy,x,y,level,height,theme=0,grass){
     const material=clamp((z-1.4+(n-.5)*2.4)/7.6,0,1);
     const light=clamp(Math.round(5+dy*1.9+dx*.75+(n-.5)*2.4),0,10);
     c=palette[Math.round(material*12)][light];
+    // Interpolated relief, not the integer height of a whole cell,
+    // controls the transition from the underlying beach or grass.
+    const fade=clamp(z/3.5,0,1);alpha=blend?Math.round(fade*fade*(3-2*fade)*32):32;
    }
-   if(c!==last){if(last){g.fillStyle=last;g.fillRect(sx+run,sy+v,u-run,2);}run=u;last=c;}
+   if(c!==last||alpha!==lastAlpha){
+    if(last&&lastAlpha){if(blend)g.globalAlpha=before*lastAlpha/32;g.fillStyle=last;g.fillRect(sx+run,sy+v,u-run,2);}
+    run=u;last=c;lastAlpha=alpha;
+   }
   }
  }
+ if(blend)g.globalAlpha=before;
 }
