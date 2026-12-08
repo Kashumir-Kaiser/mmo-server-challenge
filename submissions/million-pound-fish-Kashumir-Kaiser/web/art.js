@@ -11,7 +11,7 @@ export const CAST_MS = 760;
 const hash = (x,y) => (Math.imul(x+17, 374761393) ^ Math.imul(y+31, 668265263)) >>> 0;
 const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w,height:h});
 
-export function createWorldArt(ctx, mask) {
+export function createWorldArt(ctx, mask, village) {
   let W = 384, H = 256;
   const atlas = canvas(512,1024), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
@@ -190,7 +190,7 @@ export function createWorldArt(ctx, mask) {
     r(11,12,6,7,'#8a654b');r(77,14,4,4,'#805c43');
   });
   // Seven role-specific homes in four regional palettes, drawn at their foot depth.
-  const homeSlots=[[8,-1],[2,-2],[-2,-2],[3,-1],[-2,2],[4,1],[0,-2]];
+  const homeSlots=village.homes;
   const homes=coastalThemes.map((theme,variant)=>homeSlots.map((_,job)=>sprite(32,32,(r,p)=>{
     const dark='#513f39',timber='#8c674c',cream='#ead6ac',glass='#699c9a',light='#efd78b';
     r(2,28,28,3,'#71844f');
@@ -550,6 +550,62 @@ export function createWorldArt(ctx, mask) {
       for(const [wx,wy,dir,phase] of tile.waves)c.waves.push([sx+wx,sy+wy,1,dir,(phase+(hash(Math.floor(x/50),Math.floor(y/50))%6))%6]);
     }else if((m&2)&&!tile?.band&&h%3===0)c.waves.push([sx+h%11,sy+4+((h>>>8)%20),0,0,h>>>12]);
   }
+  // Main's shared village coordinates are authoritative for scenery and NPC
+  // routes. Region colors and ornamentation never alter those coordinates.
+  const key=(x,y)=>x+','+y,roads=new Set();
+  for(const [x0,y0,x1,y1] of village.roads){
+    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++)roads.add(key(x,y));
+  }
+  const beds=new Set(village.beds.map(([x,y])=>key(x,y)));
+  const groves=new Map(village.trees.map(([x,y,kind])=>[key(x,y),kind]));
+  const boards=new Set(village.signs.map(([x,y])=>key(x,y)));
+  function paintVillage(g,x,y,sx,sy,seed,theme,decor){
+    const cell=key(x,y),palette=coastalThemes[theme];
+    const rect=(dx,dy,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+dx,sy+dy,w,h);};
+    if(roads.has(cell)){
+      const west=roads.has(key(x-1,y)),east=roads.has(key(x+1,y));
+      const north=roads.has(key(x,y-1)),south=roads.has(key(x,y+1));
+      for(const [inset,color] of [[0,'#8a805f'],[1,palette.path],[3,coastalMix(palette.path,'#e4d0a3',.35)]]){
+        const lo=9+inset,hi=23-inset;
+        rect(west?0:lo,lo,(east?32:hi)-(west?0:lo),hi-lo,color);
+        rect(lo,north?0:lo,hi-lo,(south?32:hi)-(north?0:lo),color);
+      }
+      for(let i=0;i<3;i++){
+        const u=11+(seed+i*7)%10,v=11+((seed>>>9)+i*3)%10;
+        rect(u,v,2,1,coastalMix(palette.path,'#786b50',.25));
+      }
+    }
+    if(x===-2&&y===1){rect(3,19,25,9,'#788b5e');decor('well',3,3);}
+    if(x===-1&&y===2)for(const top of [5,20])decor('bench',5,top);
+    const house=homeSlots.findIndex(([hx,hy])=>hx===x&&hy===y);
+    if(house>=0){decor('home',0,0,{job:house});return;}
+    if(groves.has(cell)){decor('tree',6,5,{variant:groves.get(cell)});return;}
+    if(beds.has(cell)){
+      rect(2,3,28,8,'#876647');rect(3,4,26,6,'#674f3e');rect(3,3,26,1,'#b79465');
+      for(let i=0;i<7;i++){
+        const bx=4+i*3,by=3+(i%2);
+        rect(bx+1,by,1,5,'#59864c');rect(bx,by-1,3,2,[palette.flower,'#f5cd7d','#e5b4cd'][(seed+i)%3]);
+        rect(bx+1,by-1,1,1,'#fff0b5');
+      }
+    }
+    if(boards.has(cell))decor('sign',1,1);
+    if(x===4&&y===1)decor('prop',1,3,{variant:0});
+    // Lamps flank the green, crossroads and cottage lane, off the road.
+    if((x===-3&&y===0)||(x===3&&y===-2)||(x===2&&y===3))decor('lamp',23,12);
+  }
+  function drawVillageFixture(kind,x,y,now){
+    const r=(u,v,w,h,c)=>{ctx.fillStyle=c;ctx.fillRect(x+u,y+v,w,h);};
+    if(kind==='bench'){
+      r(1,1,15,3,'#684d39');r(2,1,13,1,'#e1b27e');r(1,4,15,3,'#a97b50');r(2,4,13,1,'#d6a66f');r(3,7,2,3,'#634935');r(12,7,2,3,'#634935');return;
+    }
+    r(1,17,24,8,'#41594f');r(3,14,20,10,'#646e68');r(4,15,18,7,'#a2aaa0');
+    r(6,16,14,4,'#2e6066');r(8,17,5,1,'#8bb7aa');r(14,18,3,1,'#5b9695');
+    r(5,6,2,12,'#755439');r(19,6,2,12,'#755439');
+    r(6,8,1,9,'#d0a374');r(19,8,1,9,'#bc9064');
+    r(2,6,22,3,'#6b4938');r(4,4,18,2,'#a16a51');r(7,2,12,2,'#c38760');r(10,1,6,1,'#ebba80');
+    r(12,9,1,9,'#cdb790');r(10,17,5,3,'#a67f54');r(11,17,3,1,'#e2bf8c');
+    if(Math.floor(now/300)%4===0)r(16,17,2,1,'#c6d9bd');
+  }
   function chunk(cx,cy){
     const key=cy*64+cx;let c=chunks.get(key);
     if(c){chunks.delete(key);chunks.set(key,c);return c;}
@@ -591,17 +647,7 @@ export function createWorldArt(ctx, mask) {
             g.fillStyle='#cbab79';g.fillRect(sx+12+k*7,sy+7-k*2,5,16+k*4);
           }
         }
-        // Keep island centers and the east approach to the pier visibly open.
-        if((dy===0&&dx>=-3&&dx<=3)||(Math.abs(dx)<=1&&Math.abs(dy)<=2)){
-          g.fillStyle=coastalThemes[theme].path;g.fillRect(sx+(dy===0?0:10),sy+(dy===0?10:0),dy===0?32:12,dy===0?12:32);
-          g.fillStyle='#d3c292';g.fillRect(sx+(dy===0?3:11),sy+(dy===0?11:3),dy===0?24:1,dy===0?1:24);
-        }
-        const home=homeSlots.findIndex(([hx,hy])=>hx===dx&&hy===dy);
-        if(home>=0)decor('home',0,0,{job:home});
-        else if(dx===2&&dy===1)decor('prop',9,9,{variant:h%2});
-        else if(Math.abs(dx)+Math.abs(dy)>2&&Math.abs(dx)+Math.abs(dy)<=5&&!(dy===0&&dx>=0)&&h%4===0)decor('tree',6,4,{variant:(h>>>3)%3});
-        else if(h%7===0&&Math.abs(dx)+Math.abs(dy)>1&&Math.abs(dx)+Math.abs(dy)<=5)decor(h%2?'flower':'prop',9,10,{variant:2});
-        if(dx===1&&dy===1)decor('lamp',22,10);
+        paintVillage(g,dx,dy,sx,sy,h,theme,decor);
       } else if(m===3){
         blit(g,water[0][h%4],sx,sy);
         for(const by of [2,26]){
@@ -644,7 +690,7 @@ export function createWorldArt(ctx, mask) {
         for(const item of c.scenery){
           const px=bx+item.x,py=by+item.y;
           if(px<-34||py<-34||px>W+8||py>H+25)continue;
-          const foot=py+({home:29,ferry:28,tree:22,prop:13,flower:13,sign:13,lamp:16}[item.kind]);
+          const foot=py+({home:29,ferry:28,tree:22,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10}[item.kind]);
           if(item.kind==='home'||item.kind==='tree'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='home'?16:9),foot,item.kind==='home'?25:13,light);
           sceneItems.push({y:foot,kind:item.kind,draw:()=>{
             if(item.kind==='home'){blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}
@@ -654,6 +700,7 @@ export function createWorldArt(ctx, mask) {
             else if(item.kind==='flower')coastArt.flowers(ctx,px,py,item.theme);
             else if(item.kind==='sign')blit(ctx,sign,px,py);
             else if(item.kind==='lamp')coastArt.lantern(ctx,px,py,light,now,item.seed);
+            else if(item.kind==='well'||item.kind==='bench')drawVillageFixture(item.kind,px,py,now);
           }});
         }
       }
@@ -678,63 +725,53 @@ export function createWorldArt(ctx, mask) {
   const wave=(t)=>.5-.5*Math.cos(t*2*Math.PI);
   // Every island has seven local decorative occupations. Paths are short,
   // deterministic and restricted to existing land/pier cells.
-  const townspeople=[
-    [0, 200, -4, 0, 0],    // fishmonger by the village store
-    [1, 55,-15, 0, 0],    // rodsmith by workshop porch
-    [2,-49,-22, 0, 0],    // innkeeper
-    [3,275,  0, 0, 0],    // harbormaster at pier entrance
-    [4,-24, 24, 0, 0],    // elder in square
-    [5,141,  7,46, 0],    // dockhand carries crates along lower pier
-    [6,-22, -5,42, 0],    // villager crossing the square
-  ];
   const characters=[
     {name:'Maris',role:'Fishmonger',lines:['Fresh from the tide, darling! The sea provides if you listen.','My blue awning keeps the catch cool. Bring your best fish to the pier.']},
     {name:'Bram',role:'Rodsmith',lines:['A rod is only as strong as its weakest knot.','Hear that hammer? I make gear that can stand up to the deep.']},
     {name:'Nessa',role:'Innkeeper',lines:['Salt on your boots? You must have had a fine morning.','The inn smells of seaweed bread and warm tea. Make yourself at home.']},
     {name:'Orin',role:'Ferry captain',lines:['Welcome aboard, angler. Mind the shoal bearing before you sail.','Board a skiff at the pier. The open sea is no place for wet boots.']},
-    {name:'Old Tern',role:'Elder',lines:['The ocean speaks softly, until it has something important to say.','They say a fish larger than a ship sleeps beneath the central lake.']},
+    {name:'Old Tern',role:'Village head',lines:['The ocean speaks softly, until it has something important to say.','They say a fish larger than a ship sleeps beneath the central lake.']},
     {name:'Kai',role:'Dockhand',lines:['Another crate, another tide. Good to see a new face!','The gulls steal more bait than the fish around here.']},
     {name:'Luma',role:'Villager',lines:['I collect shells with little spirals. Each one is a tiny sea story.','Look for the lavender roof. That is where I keep my treasures.']},
   ];
   const townActors=characters.map((character,job)=>({character,job,visible:false}));
-  function town(now,x,y,layer,placeSprite=null,enqueue=null,labels=null){
+  function town(now,x,y,layer,defer=false){
     for(const npc of townActors)npc.visible=false;
-    if(layer===2)return;
+    const visible=[];
+    if(layer===2)return visible;
     const ix=Math.floor(x/1250),iy=Math.floor(y/1250);
-    if(ix<0||ix>7||iy<0||iy>7)return;
+    if(ix<0||ix>7||iy<0||iy>7)return visible;
     const cx=(ix*50+24.5)*25,cy=(iy*50+24.5)*25;
-    if(Math.abs(cx-x)>360||Math.abs(cy-y)>260)return;
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE);
-    for(let i=0;i<townspeople.length;i++){
-      const [job,bx,by,dx,dy]=townspeople[i],seed=hash(ix*11+i,iy);
-      const t=((now+seed%8000)%(i===5?10400:8400))/(i===5?10400:8400);
-      let q=0,dir=0,walking=false;
-      if(dx||dy){
-        if(t<.12)q=0;
-        else if(t<.44){q=(t-.12)/.32;walking=true;}
-        else if(t<.62)q=1;
-        else if(t<.94){q=1-(t-.62)/.32;walking=true;dir=1;}
-        else dir=1;
-      }
-      const wx=cx+bx+dx*q,wy=cy+by+dy*q,m=tileMask(Math.floor(wx/25),Math.floor(wy/25));
-      if(!(m&1))continue;
-      let px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
-      if(px<-25||px>W+25||py<-25||py>H+25)continue;
-      if(placeSprite) [px,py]=placeSprite(px,py);
-      const f=walking?1+Math.floor(q*Math.abs(dx||dy)/4)%2:job<4?3+Math.floor((now+seed%900)/650)%2:0;
-      const draw=()=>{coastArt.shadow(ctx,px,py,12,light);blit(ctx,towns[job][dir][f],px-12,py-23);};
-      if(enqueue)enqueue(py,draw);else draw();
-      const npc=townActors[job];
-      npc.visible=true;npc.wx=wx;npc.wy=wy;npc.px=px;npc.py=py;npc.village=iy*8+ix;
-      // A nearby-only label distinguishes scenery from network players.
-      if(Math.abs(wx-x)+Math.abs(wy-y)<95){
-        const label=()=>{
-          ctx.font='8px monospace';ctx.textAlign='center';ctx.fillStyle='#18363b';ctx.fillText(npc.character.name,px+1,py-27);
-          ctx.fillStyle='#e5d3a7';ctx.fillText(npc.character.name,px,py-28);
-          ctx.fillStyle='#ccae70';ctx.fillRect(px-1,py-32,3,2);
-        };
-        if(labels)labels.push(label);else if(enqueue)enqueue(py,label);else label();
-      }
+    for(const npc of townActors){
+      const [bx,by,length]=village.people[npc.job],seed=hash(ix*11+npc.job,iy);
+      // Walk the whole route at constant speed and pause only at its ends.
+      const duration=length*55,pause=1100;
+      const phase=(now+seed%12000)%(2*(duration+pause)),returning=phase>=duration+pause;
+      const progress=clamp(phase-(returning?duration+pause:0)-pause,0,duration);
+      const distance=returning?length-progress/55:progress/55;
+      const wx=cx+bx+distance,wy=cy+by;
+      const px=Math.round(ox+wx*SCALE),py=Math.round(oy+wy*SCALE);
+      if(px<-25||px>W+25||py<-25||py>H+25||!(tileMask(Math.floor(wx/25),Math.floor(wy/25))&1))continue;
+      const walking=progress>0&&progress<duration;
+      const frame=walking?1+Math.floor(distance/4)%2:npc.job<4?3+Math.floor((now+seed%900)/650)%2:0;
+      Object.assign(npc,{visible:true,wx,wy,px,py,village:iy*8+ix,sprite:towns[npc.job][returning&&length?1:0][frame]});
+      visible.push(npc);
+      if(!defer)drawTownActor(npc);
+    }
+    return visible;
+  }
+  function drawTownActor(npc){coastArt.shadow(ctx,npc.px,npc.py,12,light);blit(ctx,npc.sprite,npc.px-12,npc.py-23);}
+  function townLabel(npc,marker){
+    ctx.font='8px monospace';ctx.textAlign='center';
+    const label=npc.character.name;
+    ctx.fillStyle='#18363b';ctx.fillText(label,npc.px+1,npc.py-27);
+    ctx.fillStyle=marker?'#ffdc82':'#f1deb0';ctx.fillText(label,npc.px,npc.py-28);
+    if(marker){
+      const y=npc.py-43;
+      ctx.fillStyle='#263e41';ctx.fillRect(npc.px-5,y,11,11);
+      ctx.fillStyle=marker==='?'?'#b6d6ac':'#f6cf83';ctx.fillRect(npc.px-4,y+1,9,9);
+      ctx.fillStyle='#263e41';ctx.fillText(marker,npc.px,y+8);
     }
   }
   // At most seven reused records; local proximity and sprite hit tests.
@@ -918,5 +955,5 @@ export function createWorldArt(ctx, mask) {
     blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
   }
-  return {world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,npcPortrait,anglerPortrait};
+  return {world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,npcPortrait,anglerPortrait,drawTownActor,townLabel};
 }

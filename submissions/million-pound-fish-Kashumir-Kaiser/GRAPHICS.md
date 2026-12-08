@@ -120,3 +120,11 @@ Use the existing README bridge instructions to play in a browser.
 - Maris and Bram portraits, latest-catch artwork, wallet/material counts, five-tier gear tracks and a server-tick-derived commission progress indicator give the existing market/workshop a consistent presentation. Sell/harvest/craft/claim rules and commands remain unchanged; no fabricated equipment statistics.
 - Crew panel distinguishes owners, helpers and intruders, shows layer and same-layer range, and preserves join/invite checks and server handling. Local/archipelago chart toggle shares the existing terrain raster; off-chart destination markers, cardinal bearing and rounded world-unit distance improve navigation without new route logic or information.
 - Run node tools/check-harbor-ui.mjs for journal limits/reset, payout classification, chart projection, compass, off-screen markers, crew range/action and commission state. Previous headless render and check suites remain applicable. Browser layout, input focus and FPS still require a live playtest.
+
+## Village and quest integration (main merge)
+- Village locations, road network, collision masks, NPC patrols, signs, quest actions and reward rules follow main's village.json, terrain and server code. Regional palettes, stone well with animated glint, wooden benches, bordered roads, flower beds and lanterns use those exact coordinates. Tall fixtures and people retain foot-depth sorting. The village head has a portrait, server-backed quest progress card and visible quest marker.
+- Main's explored-cell chart replaces the earlier unrestricted overview. It retains per-token save, discovery radius, pan, zoom and same known-cell marker gating. Nautical grid, legend, scale and marker accents do not reveal unknown terrain or peers. Compass bearing remains independent.
+- Main's keyboard-selectable equipment and eight catch slots are integrated into the previous ledger tabs with upgraded fish portraits, rod/line palettes, selected-item details and journal. Server bag paging and quest state remain unchanged.
+- Main's continuous dockhand route regression is retained alongside prior graphics regression checks. Server and terrain files are copied exactly from main.
+
+- Run `node tools/check-village-ui.mjs` for the merged explored-chart and keyboard-pack integration regression.

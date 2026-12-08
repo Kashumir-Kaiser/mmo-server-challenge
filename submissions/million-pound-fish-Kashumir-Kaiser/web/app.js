@@ -3,7 +3,9 @@ import { lakeDepthName } from "./deep-art.js";
 import { landingDuration } from "./boss-art.js";
 import { islandIdentity } from "./coastal-art.js";
 import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFootprints } from "./character-art.js";
-import { localMap, paintIcons, portraitLayout, positionCheck, sizeScene } from "./hud.js";
+import { paintIcons, positionCheck, sizeScene } from "./hud.js";
+import { harborChart } from "./chart.js";
+import { fieldPack } from "./pack.js";
 import { checkPosition } from "./check.js";
 import { createFishingUI } from "./fishing-ui.js";
 import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
@@ -28,7 +30,10 @@ let sock,
   invite = 0;
 const peers = new Map(),
   keys = new Set();
-const terrain = (await (await fetch("terrain.txt")).text())
+const [mapText,village]=await Promise.all([
+  fetch("terrain.txt").then(r=>r.text()),fetch("village.json").then(r=>r.json())
+]);
+const terrain = mapText
   .trim()
   .split(/\r?\n/)
   .slice(2);
@@ -38,10 +43,13 @@ const mask = (cx, cy) =>
       "2",
     16,
   );
-let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel", overview=false;
-const minimap=localMap($("minimap"),mask);
+let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
+const chart=harborChart($("minimap"),$("big-map"),localStorage);
 paintIcons($);
-$("map-zoom").onclick=()=>{overview=!overview;mapAt=-Infinity;$("map-label").textContent=overview?"ARCHIPELAGO":"LOCAL CHART";$("map-zoom").setAttribute("aria-pressed",String(overview));$("map-zoom").setAttribute("aria-label",overview?"Show local chart":"Show archipelago chart");$("minimap").setAttribute("aria-label",overview?"Archipelago overview with player and destination":"Local chart with player, destination and nearby anglers");};
+$("map-toggle").onclick=()=>{if(me&&!fight)showPanel(panel==="chart"?null:"chart");};
+$("zoom-in").onclick=()=>chart.zoom(.8);
+$("zoom-out").onclick=()=>chart.zoom(1.25);
+$("map-center").onclick=()=>chart.recenter(x,y);
 function selectLedger(tab){ledgerTab=tab;for(const name of ["creel","journal","appearance"])$("ledger-"+name).hidden=name!==tab;for(const button of $("inventory").querySelectorAll("[data-ledger]"))button.setAttribute("aria-pressed",String(button.dataset.ledger===tab));}
 for(const button of $("inventory").querySelectorAll("[data-ledger]"))button.onclick=()=>selectLedger(button.dataset.ledger);
 function resize(){
@@ -66,14 +74,40 @@ function atCaptain(){
 function showPanel(id){
   panel=id;
   $("panel").hidden=!id;
-  for(const name of ["inventory","shop","social"])$(name).hidden=name!==id;
+  for(const name of ["inventory","shop","social","chart","head-chat"])$(name).hidden=name!==id;
   if(!id){document.activeElement?.blur();return;}
   closeTalk();keys.clear();move();
   $("panel").dataset.panel=id;
-  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers"}[id];
-  if(id==="inventory"){selectLedger("creel");act("bag",{page:0});}
+  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head"}[id];
+  if(id==="inventory"){selectLedger("creel");act("bag",{page:0});const slot=$("inventory").querySelector('[data-slot="0"]');if(slot){slot.focus({preventScroll:true});return;}}
+  if(id==="chart"){chart.recenter(x,y);mapAt=-Infinity;}
+  if(id==="head-chat"){headMenu();$("quest-choice").focus({preventScroll:true});return;}
   $("close").focus({preventScroll:true});
 }
+function headMenu(){
+  const status=inventory?.quest||"available";
+  const choices={
+    available:["Quest: Your first fish","Welcome to the green. Would you bring me news of your first catch? The fishing pier lies east."],
+    active:["Quest: Your first fish","Stand on the pier, cast with Space and land a fish. Then come tell me how it went."],
+    ready:["Quest: Report your first catch","You landed one! Tell me about it and take a crafting material. The fish stays in your pack."],
+    complete:["Quest: Your first fish ✓","The village has another angler. The pier workshop can put that material to good use."]
+  };
+  const entry=choices[status]||choices.available;
+  $("quest-choice").textContent=entry[0];$("head-speech").textContent=entry[1];
+  $("quest-status").textContent={available:"Available",active:"In progress",ready:"Ready to report",complete:"Completed"}[status]||"Available";
+  $("quest-status").dataset.state=status;
+  const steps=$("quest-steps").children;const step=["available","active","ready","complete"].indexOf(status);
+  for(let i=0;i<steps.length;i++)steps[i].dataset.state=i<step?"done":i===step?"current":"next";
+}
+$("quest-choice").onclick=()=>{
+  const status=inventory?.quest;
+  if(status==="available"||status==="ready")act("first_fish",{turn_in:status==="ready"});
+  else headMenu();
+};
+$("help-choice").onclick=()=>{
+  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 for patterns, I for your pack, M for your chart and Esc to close. On touch, use the on-screen controls.";
+};
+$("bye-choice").onclick=()=>showPanel(null);
 $("pack").onclick=()=>showPanel(panel==="inventory"?null:"inventory");
 $("crew").onclick=()=>showPanel(panel==="social"?null:"social");
 $("close").onclick=()=>showPanel(null);
@@ -148,7 +182,7 @@ function connect() {
     visualCastAt=-Infinity; visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    inventory=null;layer=0;bagPage=0;harborUI.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    chart.reset(null,mask);inventory=null;layer=0;bagPage=0;harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("enter-harbor").disabled = false;
@@ -253,15 +287,18 @@ function game(m) {
         act("resume", { token: localStorage.getItem("mpf-token") });
     }, 1500);
   }
-  if (m.type === "token") localStorage.setItem("mpf-token", m.token);
+  if (m.type === "token") {
+    localStorage.setItem("mpf-token",m.token);chart.reset(m.token,mask);
+  }
   if (m.type === "bag") {
     bagPage=m.page;
     $("prev").disabled=!m.page;$("next").disabled=m.page+1>=m.pages;
-    harborUI.creel(m);
+    $("page").textContent=(m.page+1)+" / "+m.pages;
+    $("creel-empty").hidden=m.items.length!==0;pack.bag(m);
   }
   if (m.type === "inventory") {
     inventory=m;
-    harborUI.inventory(m);
+    harborUI.inventory(m);pack.update(m);if(panel==="head-chat")headMenu();
     if(panel==="inventory")act("bag",{page:bagPage});
     for (const part of ["blank", "line"]) {
       const level = m[part];
@@ -422,9 +459,9 @@ for (const event of ["keydown", "keyup"])
     const k = direction(e.key.toLowerCase());
     const press=event==="keydown"&&!e.repeat;
     if(k==="escape"&&press){e.preventDefault();if(panel)showPanel(null);else if(fight)act("leave");else closeTalk();return;}
-    if(press&&(k==="p"||(!fight&&k==="i"))){
+    if(press&&(k==="p"||(!fight&&(k==="i"||k==="m")))){
       e.preventDefault();
-      const id=k==="i"?"inventory":"social";
+      const id=k==="i"?"inventory":k==="m"?"chart":"social";
       showPanel(panel===id?null:id);return;
     }
     if(panel){
@@ -433,7 +470,18 @@ for (const event of ["keydown", "keyup"])
         const idx=options.indexOf(document.activeElement);
         e.preventDefault();options[(idx+(e.shiftKey?-1:1)+options.length)%options.length]?.focus();
       }
-      if(press&&panel==="inventory"&&ledgerTab==="creel"&&(k==="a"||k==="d"))$(k==="a"?"prev":"next").click();
+      if(event==="keydown"&&panel==="inventory"&&ledgerTab==="creel"&&pack.navigate(k))e.preventDefault();
+      if(event==="keydown"&&panel==="chart"){
+        const step=4;
+        if(["w","s","a","d"].includes(k)){e.preventDefault();chart.pan(k==="a"?-step:k==="d"?step:0,k==="w"?-step:k==="s"?step:0);}
+        if(k==="+"||k==="=")chart.zoom(.8);
+        if(k==="-")chart.zoom(1.25);
+      }
+      if(press&&panel==="head-chat"){
+        const choices=[...$("head-choices").querySelectorAll("button")];
+        if(k==="w"||k==="s"){e.preventDefault();choices[(choices.indexOf(document.activeElement)+(k==="w"?2:1))%3].focus();}
+        if(k==="e"&&choices.includes(document.activeElement)){e.preventDefault();document.activeElement.click();}
+      }
       return;
     }
     if(fight){
@@ -498,12 +546,13 @@ setInterval(() => {
   if (!nearby.length)
     $("neighbors").textContent = "No other anglers in sight.";
 }, 250);
-const art = createWorldArt(ctx, mask);
+const art = createWorldArt(ctx, mask, village);
+const pack=fieldPack($,art);pack.reset();
 const nameFor=id=>id===me?"You":peers.get(id)?.name||"Angler "+id;
 const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weight));
 const harborUI=createHarborUI($,art);
 const journalPlace=()=>layer===2?lakeDepthName(x,y):layer===1?"Open water":islandIdentity(Math.floor(x/1250),Math.floor(y/1250)).name;
-harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);
+harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);
 let visualLanding = null, visualFight = null, visualCastAt = -Infinity;
 const footprints=createFootprints();
 let hat=0;try{hat=visualIndex(Number(localStorage.getItem('mpf-hat')),hatStyles.length);}catch{}
@@ -530,6 +579,7 @@ function closeTalk(){
 }
 function talkTo(npc){
   if(!me||fight||layer===2||!npc){closeTalk();return;}
+  if(npc.job===4){showPanel("head-chat");return;}
   const same=talking?.job===npc.job&&talking?.village===npc.village;
   const line=same?talking.line+1:0;
   if(line>=npc.character.lines.length){closeTalk();return;}
@@ -544,6 +594,10 @@ function talkNearby(){
   const npc=talking?art.npcNear(x,y,talking.job,talking.village):art.npcNear(x,y);
   talkTo(npc);
 }
+function nearbySign(){
+  const h=harbor();
+  return village.signs.find(([dx,dy])=>Math.hypot(x-h.x-612.5-dx*25+6,y-h.y-612.5-dy*25+6)<17);
+}
 function interact(){
   if(!me||fight||panel)return;
   if(atCaptain()){
@@ -551,12 +605,13 @@ function interact(){
     else note("Captain Orin · Catch a fish, harvest it at the blue shop and claim your first blank. Then I can take you across.");
   }else if(atShop())showPanel("shop");
   else if(mask(Math.floor(x/25),Math.floor(y/25))===3)$("boat").click();
+  else if(layer===0&&nearbySign()&&!talking)note(nearbySign()[2]);
   else talkNearby();
 }
 talkButton.onclick=interact;
 dialogue.onclick=interact;
 $("sea").addEventListener("click",e=>{
-  if(!me||fight||layer===2)return;
+  if(!me||fight||layer===2||panel)return;
   const b=$("sea").getBoundingClientRect();
   if(!b.width||!b.height)return;
   const npc=art.npcNear(x,y,-1,-1,(e.clientX-b.left)*ctx.canvas.width/b.width,(e.clientY-b.top)*ctx.canvas.height/b.height);
@@ -565,10 +620,12 @@ $("sea").addEventListener("click",e=>{
 function updateTalk(){
   const near=me&&!fight&&layer!==2?art.npcNear(x,y):null;
   const edge=mask(Math.floor(x/25),Math.floor(y/25))===3;
-  const action=atCaptain()?"Ferry · E":atShop()?"Shop · E":edge?(layer?"Go ashore · E":"Board · E"):near?"Talk · E":"Interact · E";
-  talkButton.disabled=!me||(!near&&!atCaptain()&&!atShop()&&!edge);
+  const sign=layer===0&&nearbySign();
+  const action=atCaptain()?"Ferry · E":atShop()?"Shop · E":edge?(layer?"Go ashore · E":"Board · E"):sign?"Read sign · E":near?"Talk · E":"Interact · E";
+  talkButton.disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge);
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
+  if(panel==="head-chat"&&!art.npcNear(x,y,4))showPanel(null);
   if(!talking)return;
   const npc=near?art.npcNear(x,y,talking.job,talking.village):null;
   if(!npc){closeTalk();return;}
@@ -603,8 +660,8 @@ function scene(now) {
   const motion=motionAt(selfMotion,x,y,now,layer,me?footprints:null);
   if(layer===0)footprints.draw(ctx,now,ox,oy,scale,W,H);
   const enqueue=(y,draw)=>items.push({y,draw});
-  const layout=portraitLayout(W/2,H/2);
-  art.town(now,x,y,layer,layout.place,enqueue,labels);
+  const villagers=art.town(now,x,y,layer,true),playerSprites=[];
+  for(const npc of villagers)enqueue(npc.py,()=>art.drawTownActor(npc));
   // Existing interpolation and authoritative coordinates are untouched.
   for (const [, p] of peers) {
     if (p.x == null) continue;
@@ -612,7 +669,8 @@ function scene(now) {
     const px=p.oldX+(p.x-p.oldX)*t,py=p.oldY+(p.y-p.oldY)*t;
     let state=peerMotion.get(p);
     if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
-    const [screenX,screenY]=layout.place(Math.round(ox+px*scale),Math.round(oy+py*scale));
+    const screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
+    playerSprites.push({x:screenX,y:screenY,flags:p.flags});
     const motion=motionAt(state,px,py,now,p.flags&3);
     if(screenX>=-40&&screenX<=W+40&&screenY>=-40&&screenY<=H+40)enqueue(screenY,()=>art.actor(screenX,screenY,p.flags,false,p.name,now,0,0,motion,null,labels));
   }
@@ -635,7 +693,17 @@ function scene(now) {
   }
   enqueue(H/2,()=>art.actor(W/2,H/2,layer|((fight?.members.find((r)=>r[0]===me)?.[1]||0)<<2),
     true,me?"You":"",now,0,0,motion,pose,labels,{hat,blank:inventory?.blank,line:inventory?.line}));
+  playerSprites.push({x:W/2,y:H/2,flags:layer});
   art.drawDepth(items);
+  // Preserve main’s readable NPC overlap treatment, using true sprite positions.
+  for(const npc of villagers){
+    let intersects=false;ctx.save();ctx.beginPath();
+    for(const p of playerSprites){const half=(p.flags&3)===1?17:10,head=p.y-23;
+      if(p.y<npc.py||head>=npc.py+2||Math.abs(p.x-npc.px)>=half+12)continue;
+      ctx.rect(p.x-half,head,half*2,26);intersects=true;}
+    if(intersects){ctx.clip();ctx.globalAlpha=.72;art.drawTownActor(npc);}ctx.restore();
+    if(Math.hypot(x-npc.wx,y-npc.wy)<95){const state=inventory?.quest;labels.push(()=>art.townLabel(npc,npc.job===4?(state==="ready"?"?":state==="available"?"!":""):""));}
+  }
   if(visualLanding){
     art.landed(now,W/2,H/2,visualLanding.weight,now-visualLanding.at);
     if(now-visualLanding.at>landingDuration(visualLanding.weight))visualLanding=null;
@@ -643,9 +711,10 @@ function scene(now) {
   art.finishWorld();
   for(const label of labels)label();
   updateTalk();
-  layout.labels(ctx);
   const h=harbor(),cell=mask(Math.floor(x/25),Math.floor(y/25));
-  const target=inventory?.blank
+  const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
+  const target=seekHead?{x:h.x+537.5,y:h.y+687.5,label:"Old Tern"}:
+    inventory?.quest==="active"?{x:h.x+812.5,y:h.y+612.5,label:"First catch"}:inventory?.blank
     ? layer===0?{x:h.x+887.5,y:h.y+612.5,label:"Captain Orin"}:
       layer===2?{x:hx,y:hy,label:"Shoal"}:{x:5000,y:5000,label:"Central lake"}
     : inventory?.finish||inventory?.count||inventory?.material
@@ -655,7 +724,8 @@ function scene(now) {
     $("objective").textContent=target.label;$("bearing-direction").textContent=bearing.compass;
     $("bearing-distance").textContent=bearing.distance.toLocaleString()+" units";
     $("arrow").style.transform="rotate("+bearing.degrees+"deg)";
-    minimap(x,y,peers,target,overview,layer);mapAt=now;
+    if(me)chart.discover(x,y,mask);
+    chart.render(x,y,peers,target,panel==="chart",layer);mapAt=now;
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
   const island=islandIdentity(Math.floor(x/1250),Math.floor(y/1250)),light=art.lightState();

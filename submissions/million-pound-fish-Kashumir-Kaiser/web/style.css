@@ -218,3 +218,39 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 @media(max-width:440px){#panel{padding:10px}#items{grid-template-columns:repeat(2,minmax(0,1fr))}.creel-slot img{max-height:54px;object-fit:contain}.ledger-stats b{font-size:1.1rem}.map-heading small{font-size:7px}#bearing{max-width:43vw;min-width:0}.compass-disc{width:27px;height:27px}}
 @media(max-height:460px){.title-art{height:58px}.title-sun{width:24px;height:24px;top:3px}.title-island{top:21px}#login{padding:9px 13px;gap:5px}#login h1{font-size:1.6rem}#login .title-subtitle{margin:0}.title-controls{font-size:10px}}
 @media(prefers-reduced-motion:reduce){.title-art *{animation:none!important}}
+
+/* Main's new chart, village quest and keyboard pack share the harbor theme. */
+#map-toggle{cursor:zoom-in;color:#e4d4af;display:block;padding:5px}
+#map-toggle .map-heading kbd{font-size:9px;background:#284b4f;padding:1px 3px;border:1px solid #718c80}
+#panel[data-panel=chart]{width:min(740px,calc(100vw - 20px))}
+.chart-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;background:#274b50;border:1px solid #769187;padding:9px 12px;margin-bottom:8px}
+#panel .chart-banner h3{margin:2px 0;color:#f4dba8;font-size:1.2rem}
+.chart-compass{font:700 13px Georgia,serif;color:#ecd19b;border:1px solid #a4a58a;border-radius:50%;width:43px;height:43px;display:grid;place-items:center}
+.chart-paper{position:relative;padding:5px;background:#837b60;border:2px solid #c3a977;box-shadow:inset 0 0 0 1px #ddc695}
+#big-map{display:block;width:min(100%,82dvh);height:auto;margin:auto;touch-action:none;cursor:grab;background:#1d343f;border:1px solid #b1b699;image-rendering:pixelated}
+#big-map:active{cursor:grabbing}.chart-scale{position:absolute;bottom:8px;right:8px;padding:3px 5px;background:#19383de8;border:1px solid #75918a;color:#ddc998;font:10px monospace;pointer-events:none}
+.chart-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#c1d2c1;margin:7px 0}.chart-legend span{display:flex;align-items:center;gap:4px}.chart-legend i{width:9px;height:9px;border:1px solid #7c9990}
+.legend-you{background:#fff2c8}.legend-peer{background:#91dfd2}.legend-goal{background:#f1c67e}.legend-fog{background:#1d343f}
+.chart-controls{display:flex;justify-content:center;gap:8px;margin-top:8px}.chart-controls button{min-width:44px}
+#head-speech{background:#f3e3ba;color:#494a3c;border:2px solid #b39970;padding:12px;min-height:3em;line-height:1.55}
+.quest-card{background:#27494d;border:1px solid #789488;padding:7px 10px;color:#f1ddb1}
+#quest-status{color:#e9ca8c}#quest-status[data-state=ready],#quest-status[data-state=complete]{color:#bce4b4}
+#quest-steps{list-style:none;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:0;margin:6px 0 8px;gap:3px}
+#quest-steps li{padding:5px 2px;background:#18373c;border:1px solid #527573;text-align:center;font-size:10px;color:#a8bfb1}
+#quest-steps [data-state=current]{background:#e1bd80;border-color:#ffe0a2;color:#263d40;font-weight:bold}
+#quest-steps [data-state=done]{background:#42695f;border-color:#95b89b;color:#d3e5c3}
+#head-choices{display:grid;gap:6px;margin-top:12px}#head-choices button{text-align:left}#head-choices button::before{content:"› ";color:#f4c782}
+#quest-choice{background:#e1bd80;color:#263d40;border-color:#ffe0a2;font-weight:bold}#quest-choice::before{color:#785d3c!important}
+#equipment,#items.slot-grid{display:grid;gap:5px;grid-template-columns:repeat(4,minmax(0,1fr));padding:0;margin:5px 0 8px}
+#equipment{grid-template-columns:repeat(3,minmax(0,1fr))}
+#inventory .item-slot{position:relative;min-width:0;min-height:48px;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:1px;background:#193b40;border:2px solid #597a75;box-shadow:inset 1px 1px #142f33,inset -1px -1px #416163;padding:3px}
+#inventory .item-slot.occupied{background:#284e51;border-color:#78978b}
+#inventory .item-slot.legend-slot{background:#62553f;border-color:#e4c17d}
+#inventory .item-slot[aria-pressed=true],#inventory .item-slot:focus-visible{background:#496961;outline:2px solid #f3cf8d;outline-offset:-3px}
+.item-slot canvas{width:100%;max-width:94px;height:34px;object-fit:contain;image-rendering:pixelated}
+.item-slot small{font-size:9px;color:#f4deb0;max-width:100%;overflow-wrap:anywhere}
+.item-slot b{position:absolute;bottom:2px;right:3px;color:#fff3ce;text-shadow:1px 1px #49331e;font:700 .85rem monospace}
+.item-card{display:flex;align-items:center;gap:10px;min-height:62px;background:#24474b;border:1px solid #77958b;padding:7px 8px;margin-top:8px}
+#item-preview{width:86px;flex:none}#item-preview canvas{width:100%;height:46px;object-fit:contain;image-rendering:pixelated;background:#193a40}
+.item-card strong{color:#f4dbaa}.item-card p{margin:2px 0;color:#bdd0c0;font-size:.78rem}
+@media(max-width:440px){#items.slot-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.item-slot canvas{height:28px}.item-slot small{font-size:8px}.chart-legend{gap:7px}}
