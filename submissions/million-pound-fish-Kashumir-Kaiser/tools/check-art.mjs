@@ -8,6 +8,7 @@ import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
+import {paintProjectedFormation,paintSubmergedShelf} from '../web/landform-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(512*1024).fill(null);
@@ -40,6 +41,21 @@ function groundRaster(paint){
  });
  return pixels;
 }
+// Plan-oblique terrain must have a real south face, not a ring outline.
+const solid=(x,y)=>x>=0&&x<4&&y>=0&&y<5;
+const landform=(x,y,kind='cliff')=>groundRaster(r=>paintProjectedFormation({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}},0,0,x,y,solid,kind));
+const capColors=new Set(['#9c9d89','#b2b29f','#c6c2ac','#ded1b4']);
+const wallColors=new Set(['#494f47','#606358','#777769','#8e8b7a','#a6a08c','#555b50']);
+const summit=landform(1,2),neighborSummit=landform(2,2),upperFace=landform(1,3),lowerFace=landform(1,4);
+assert(summit.every(Boolean)&&neighborSummit.every(Boolean)&&upperFace.every(Boolean)&&lowerFace.every(Boolean));
+assert(capColors.has(summit[12*32+31])&&capColors.has(neighborSummit[12*32]),'A shared interior edge must not become a wall');
+assert(wallColors.has(upperFace[24*32+16])&&wallColors.has(lowerFace[12*32+16]),'South cliff face must span cell boundaries');
+assert.equal(lowerFace[31*32+16],'#555b50','Cliff foot must end at the collision boundary');
+const single=(x,y)=>x===0&&y===0;
+const reef=groundRaster(r=>paintSubmergedShelf({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}},0,0,0,0,single));
+assert.equal(reef[0],null,'Rounded submerged shelf should leave open water in corner');
+assert(reef[16*32+16],'Shelf must have a visible interior');
+
 const connectedPond=(x,y)=>y===0&&(x===0||x===1);
 const pondLeft=groundRaster(r=>paintConnectedPond(r,0,0,1,connectedPond,'stone'));
 const pondRight=groundRaster(r=>paintConnectedPond(r,1,0,1,connectedPond,'stone'));
@@ -113,11 +129,13 @@ console.log('Harbor gull circuits, wing silhouettes and moving wave routes verif
 // Pixel-level classification checks the actual raster, including decals.
 const dry=new Set(['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#edd3a0','#ebd09c','#ead1a0','#fff0c4','#bba77f','#e9d7a6','#b69d7e']);
 const wet=new Set(['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a','#a4cbb2','#6ba89b']);
+// Wet sand/shallows are the sole shared material across the collision seam.
+const intertidal=new Set(['#b7b092','#a6b29b','#91ad9e']);
 let parityPixels=0;
 for(let v=0;v<1024;v++)for(let u=0;u<512;u++){
   const pattern=(u>>5)+(v>>5)*16,color=coastPixels[v*512+u];
   if(color===null)continue;
-  assert(pattern&16?dry.has(color):wet.has(color),'Coast atlas material mismatch at '+u+','+v+': '+color);
+  assert(intertidal.has(color)||(pattern&16?dry.has(color):wet.has(color)),'Coast atlas material mismatch at '+u+','+v+': '+color);
   parityPixels++;
 }
 assert(parityPixels>10000,'Insufficient shoreline coverage');
