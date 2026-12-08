@@ -749,6 +749,9 @@ impl Fishery {
                     );
                 }
                 let region=crate::quest::region(place.x,place.y,place.layer);
+                let dive_zone=if place.layer==2{
+                    let Some(zone)=crate::species::depth_zone(place.x,place.y)else{return self.notice(id,"Dive: Fish inside the Leviathan Trench.");};Some(zone)
+                }else{None};
                 let mut bait_spent=0;
                 let fish=if let Some(id_boss)=requested{
                     let Some(b)=crate::bosses::definition(id_boss)else{return self.notice(id,"Boss challenge: Unknown challenge.");};
@@ -766,11 +769,15 @@ impl Fishery {
                     crate::species::Catch{species:b.species,weight:b.weight,value:b.value,pulls:b.phases[0].pulls}
                 }else{
                     let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
-                    let eligible=place.layer!=2&&region.is_some_and(|r|(1..=4).contains(&r));
+                    let eligible=if let Some(z)=dive_zone{z!=crate::species::LEVIATHAN_LAIR}else{region.is_some_and(|r|(1..=4).contains(&r))};
                     let bias=if let Some((item,bias))=g.supplies.take_bait(eligible){bait_spent=item;bias}else{Default::default()};
                     let local_shoal=crate::species::regional_shoal(place.x,place.y,place.layer);
                     let mutations=crate::species::mutation_eligible(place.layer,local_shoal,g.progression.rank,g.blank);
-                    crate::species::select_cast(region,shoal||local_shoal,place.layer==2,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),mutations,rng)
+                    if let Some(zone)=dive_zone{
+                        crate::species::select_depth(zone,g.progression.rare_bonus(),bias,rng).expect("validated depth zone")
+                    }else{
+                        crate::species::select_cast(region,shoal||local_shoal,false,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),mutations,rng)
+                    }
                 };
                 let f = Fight {
                     owner: id,
@@ -1572,6 +1579,39 @@ mod tests {
         game.act(2,guest,None,action(true),27,false,&mut rng);
         let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.regional_parts[0]),(before.0+75,before.1+3,before.2+2));
         assert_eq!(g.master_quests.snapshot(g.quest_gear())[44],[4,1,1,1,3626]);
+    }
+    #[test]
+    fn diving_uses_authoritative_depth_bait_and_separate_discovery(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(176);
+        let at=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;g.progression.rank=4;g.cash=1000;
+            g.supplies.buy(2,5,0,true,4,&mut g.cash).unwrap();g.supplies.select(2,1).unwrap();}
+        let outside=Place{x:10.,y:10.,..at};
+        game.act(1,outside,None,Action::Cast,1,false,&mut rng);
+        assert!(!game.fights.contains_key(&1));assert_eq!(game.accounts[&key].supplies.snapshot().stock[1],5);
+        for z in 0..4{
+            let (x,y)=crate::species::depth_sample(z).unwrap();let place=Place{x,y,..at};
+            let tick=2+u32::from(z)*30;
+            game.act(1,place,None,Action::Cast,tick,false,&mut rng);
+            {let f=game.fights.get_mut(&1).unwrap();assert_eq!(crate::species::definition(f.species).unwrap().depth_band,Some(z));
+                assert_eq!(f.region,None);assert!(f.combat.is_some());assert_eq!(f.phase,0);
+                f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+            game.act(1,place,None,Action::Cast,tick+1,false,&mut rng);
+            game.resolve(1,tick+20,&mut rng);
+            assert!(!game.fights.contains_key(&1));
+            let g=&game.accounts[&key];assert_eq!(g.bag.len(),z as usize+1);assert_eq!(g.supplies.snapshot().stock[1],4-z);
+            assert_eq!(g.tackle.relic_snapshot().0,0);assert_eq!(g.tackle.relic_snapshot().1,0);
+        }
+        let g=&game.accounts[&key];assert_eq!(g.ecology_seen.count_ones(),4);assert_eq!(g.species_seen,0);assert_eq!(g.quest_gear().species_seen,0);
+        assert_eq!(g.blueprints,0);assert_eq!(g.regional_parts,[0;4]);let seen=g.ecology_seen;
+        game.act(1,at,None,Action::Cast,125,false,&mut rng);
+        assert_eq!(game.fights[&1].species,17);assert_eq!(game.fights[&1].remaining,24);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[1],1);
+        game.act(1,at,None,Action::Leave,126,false,&mut rng);
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},127,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="ecology"&&v["seen"]==json!(seen)));
     }
     #[test]
     fn mutant_settlement_uses_own_identity_and_bounded_regeneration(){

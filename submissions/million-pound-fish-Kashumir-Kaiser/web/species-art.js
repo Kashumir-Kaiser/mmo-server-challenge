@@ -7,7 +7,7 @@ export function createSpeciesArt(){
   const atlas=Object.assign(document.createElement('canvas'),{width:W*FRAMES,height:H*SPECIES.length});
   const g=atlas.getContext('2d');g.imageSmoothingEnabled=false;
   for(const s of SPECIES){
-    if(s.region===5)continue;
+    if(s.id===17)continue;
     const [ink,body,belly,accent]=s.colors;
     for(let f=0;f<FRAMES;f++){
       const ox=f*W,oy=(s.id-1)*H,t=[0,2,3,1,-1][f];
@@ -64,6 +64,12 @@ export function createSpeciesArt(){
       else if(s.pattern==='horn'){p([[28,6],[31,1],[32,7]],accent);r(x,y+2,w,1,accent);}
       else if(s.pattern==='lightning'){r(x+5,y,4,1,accent);r(x+3,y+1,4,1,accent);r(x+6,y+2,4,1,accent);r(x+4,y+3,3,1,accent);}
       else{r(x+3,y,1,5,accent);r(x+1,y+2,5,1,accent);r(x+8,y+1,2,1,accent);}
+      // Distinct silhouettes and light-sensitive markings for the trench fauna.
+      if(s.id===45){r(30,11,6,1,accent);r(34,12,4,1,accent);r(31,13,4,1,accent);r(35,14,3,1,accent);}
+      if(s.id===46){p([[13,6],[15,0],[18,7]],accent);p([[22,6],[25,0],[28,7]],ink);}
+      if(s.id===47){r(13,8,3,2,accent);r(21,9,3,2,accent);r(29,10,3,2,accent);}
+      if(s.id===48){p([[25,7],[28,1],[30,7]],accent);p([[30,8],[34,4],[34,9]],accent);}
+      if(s.id===49){for(const [a,b] of [[12,8],[17,6],[22,7],[27,8]]){r(a,b,3,2,accent);r(a+1,b,1,1,belly);}}
       // Mutations have luminous growths, gill scars and mineral fins, not just a new palette.
       if(s.mutation_of){
         if(s.id%2===0){p([[14,7],[16,1],[19,6]],accent);p([[21,7],[24,2],[26,7]],accent);r(28,10,2,1,accent);}
@@ -79,7 +85,7 @@ export function createSpeciesArt(){
     }
   }
   function blit(ctx,id,frame,x,y,scale=1){
-    const s=speciesById(id);if(!s||s.region===5)return false;
+    const s=speciesById(id);if(!s||s.id===17)return false;
     const f=((frame%FRAMES)+FRAMES)%FRAMES;
     ctx.drawImage(atlas,f*W,(id-1)*H,W,H,Math.round(x),Math.round(y),W*scale,H*scale);return true;
   }

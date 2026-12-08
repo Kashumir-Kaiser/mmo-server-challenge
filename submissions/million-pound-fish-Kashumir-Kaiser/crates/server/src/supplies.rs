@@ -63,7 +63,7 @@ impl Stock{
         if id==self.selected{return Err("Bait is unchanged.");}
         self.selected=id;self.revision=next;Ok(())
     }
-    // Called only after cast validation; regional ordinary casts alone spend
+    // Called only after cast validation; ordinary regional and depth-zone casts spend
     // bait. Losing or abandoning that encounter does not refund the bait.
     pub fn take_bait(&mut self,eligible:bool)->Option<(u8,Bias)>{
         if !eligible{return None;}

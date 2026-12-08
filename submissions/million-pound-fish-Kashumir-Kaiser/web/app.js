@@ -1,5 +1,5 @@
 import { createWorldArt, CAST_MS } from "./art.js";
-import { lakeDepthName } from "./deep-art.js";
+import { depthFishingName,depthFishingHint } from './depth-ecology.js';
 import { landingDuration } from "./boss-art.js";
 import {createFerryNavigator,ferryDistance} from './ferry-route.js';
 import {DEV_LOCATIONS,canDevJump,canDevPreset} from './dev-ui.js';
@@ -437,7 +437,7 @@ function game(m) {
       ? "Commission underway. Claim it after five seconds."
       : !m.boat
         ? "Complete the village quest to unlock a skiff."
-        : m.deep?"Diving unlocked. Leviathan has three long phases; level 4+ blank and level 3+ line recommended.":"Improve your first blank to unlock diving in the Leviathan Trench.";
+        : m.deep?"Diving unlocked. Explore four depth zones; the million-pound Leviathan inhabits the central lair.":"Improve your first blank to unlock diving in the Leviathan Trench.";
   }
   if (m.type === "notice") {
     if(devMode&&m.text.startsWith("Dev:")){
@@ -743,7 +743,7 @@ const marketUI=createMarketUI($,harborUI.marketCatch,act);
 const progressionUI=createProgressionUI($,act);progressionUI.reset();
 const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
 questUI.reset();
-const journalPlace=()=>layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):layer===1?abyssCell(Math.floor(x/25),Math.floor(y/25))?ABYSS_NAME:centralWaterRegion(x,y)?.name??"Open water":layer===3?(centralAt(x,y)?.name??"Central islands"):ISLAND_NAME+" · "+villagePlace(Math.floor(x/25),Math.floor(y/25),islandIdentity(district().ix,district().iy).name);
+const journalPlace=()=>layer===2?ABYSS_NAME+" · "+depthFishingName(x,y):layer===1?abyssCell(Math.floor(x/25),Math.floor(y/25))?ABYSS_NAME:centralWaterRegion(x,y)?.name??"Open water":layer===3?(centralAt(x,y)?.name??"Central islands"):ISLAND_NAME+" · "+villagePlace(Math.floor(x/25),Math.floor(y/25),islandIdentity(district().ix,district().iy).name);
 harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);art.npcPortrait($("ferry-portrait"),3,0);
 let visualLanding = null, visualFight = null;
 const castRequest=createCastRequest();
@@ -1164,10 +1164,10 @@ function scene(now) {
     if(panel==='skills')skillUI.renderTree(now);
     if(panel==='inventory'&&ledgerTab==='species')speciesUI.updateTides(tick);
     const tidalRegion=layer===1?centralWaterRegion(x,y):layer===3?central:null;
-    $('local-tide').textContent=me&&tidalRegion?(tideView(tick,tidalRegion.id)?.name??''):'';
+    $('local-tide').textContent=me&&layer===2?depthFishingHint(x,y):me&&tidalRegion?(tideView(tick,tidalRegion.id)?.name??''):'';
   }
   if(now-mapAt>=140){
-    let walkingGuide=null,target={...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"};
+    let walkingGuide=null,target={...ABYSS_CENTER,label:layer===2?"Leviathan lair":"Leviathan Trench · NW"};
     if(layer===0){
       const kind=seekHead?'head':inventory?.quest==="active"?'fishing':inventory?.boat?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?'captain':'boarding'):'head';
       walkingGuide=starterGuide.route(x,y,kind);
@@ -1207,7 +1207,7 @@ function scene(now) {
   if(ferryRide||inventory?.ferry_ticket!=null)renderFerryControls();
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
-  $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?villagePlace(cx,cy,"Ternhaven")+" · Market":atCaptain()?nearestStarterService(x,y,"captain").name+" · Ferry landing":
+  $("place").textContent=layer===2?ABYSS_NAME+" · "+depthFishingName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?villagePlace(cx,cy,"Ternhaven")+" · Market":atCaptain()?nearestStarterService(x,y,"captain").name+" · Ferry landing":
     layer===1?cell===6?ABYSS_NAME:bossNear(x,y,layer)?bossNear(x,y,layer).name+" · Challenge waters":centralShoalAt(x,y,layer)?centralShoalAt(x,y,layer).short+" · Rare shoal":centralWaterRegion(x,y)?.name??"Open water":fishingPier(x,y)?"Fishing pier":shoreFishingAt(x,y)?"Shore fishing":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+villagePlace(cx,cy,island.name);
   $("island-time").textContent=layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?ISLAND_NAME+" · ":"")+light.period+" · "+light.time+" · "+light.weather.label;
   $("boat").hidden=boardingLayer(cell,layer)===null;

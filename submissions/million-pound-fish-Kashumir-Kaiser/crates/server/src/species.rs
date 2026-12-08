@@ -5,10 +5,11 @@ use tide::rng::SplitMix64;
 
 pub const BASE_COUNT:usize=21;
 pub const TIDE_COUNT:usize=33;
-pub const COUNT:usize=41;
+pub const MUTATION_COUNT:usize=41;
+pub const COUNT:usize=49;
 const TIDE_MASK:u32=(1u32<<(TIDE_COUNT-BASE_COUNT))-1;
 pub const BASE_MASK:u32=(1u32<<BASE_COUNT)-1;
-pub const EXTRA_MASK:u32=(1u32<<(COUNT-BASE_COUNT))-1;
+pub const EXTRA_MASK:u32=u32::MAX>>(32-(COUNT-BASE_COUNT));
 pub const LEVIATHAN:u8=17;
 #[derive(Debug,Deserialize)]
 pub struct Species{
@@ -24,6 +25,7 @@ pub struct Species{
     #[serde(default)] pub parent:Option<u8>,
     #[serde(default)] pub tide:Option<u8>,
     #[serde(default)] pub mutation_of:Option<u8>,
+    #[serde(default)] pub depth_band:Option<u8>,
 }
 fn catalog()->&'static [Species;COUNT]{
     static TABLE:OnceLock<[Species;COUNT]>=OnceLock::new();
@@ -43,12 +45,21 @@ fn catalog()->&'static [Species;COUNT]{
         for s in &defs[4..16]{assert!((1..=3).contains(&s.part_yield));}
         for s in &defs[17..BASE_COUNT]{assert_eq!(s.chance,0);assert_eq!(s.shoal_chance,0);assert_eq!(s.part_yield,6);}
         for (i,s) in defs[BASE_COUNT..TIDE_COUNT].iter().enumerate(){let p=&defs[4+i];assert_eq!(s.parent,Some(p.id));assert_eq!(s.tide,Some((i%3) as u8));assert_eq!((s.region,s.min,s.max,s.pulls,s.price,s.part_yield),(p.region,p.min,p.max,p.pulls,p.price,p.part_yield));assert_eq!((s.chance,s.shoal_chance),(0,0));}
-        for (i,s) in defs[TIDE_COUNT..].iter().enumerate(){
+        for (i,s) in defs[TIDE_COUNT..MUTATION_COUNT].iter().enumerate(){
             let parent=&defs[5+(i/2)*3+i%2];
             assert_eq!(s.mutation_of,Some(parent.id));assert_eq!(s.region,parent.region);
             assert!(s.parent.is_none()&&s.tide.is_none());assert_eq!((s.chance,s.shoal_chance),(0,0));
             assert!(s.min>=2000&&s.max<10_000&&s.pulls>parent.pulls);
             assert_eq!(s.part_yield,4+(i%2) as u8);
+        }
+        for band in &depths().bands{
+            for &id in &band.species{
+                let s=&defs[(id-1) as usize];
+                assert_eq!(s.depth_band,Some(band.id));assert_eq!(s.region,5);
+                assert_eq!((s.chance,s.shoal_chance,s.part_yield),(0,0,0));
+                assert!(s.parent.is_none()&&s.tide.is_none()&&s.mutation_of.is_none());
+                assert!(s.max<10_000);
+            }
         }
         defs
     })
@@ -58,10 +69,10 @@ pub fn definition(id:u8)->Option<&'static Species>{
 }
 // Keep the original inventory mask intact; new discoveries have their own mask.
 pub fn discovered(base:u32,extra:u32,id:u8)->bool{
-    match id{1..=21=>base&(1u32<<(id-1))!=0,22..=41=>extra&(1u32<<(id-22))!=0,_=>false}
+    match id{1..=21=>base&(1u32<<(id-1))!=0,22..=49=>extra&(1u32<<(id-22))!=0,_=>false}
 }
 pub fn discover(base:&mut u32,extra:&mut u32,id:u8){
-    match id{1..=21=>*base|=1u32<<(id-1),22..=41=>*extra|=1u32<<(id-22),_=>{}}
+    match id{1..=21=>*base|=1u32<<(id-1),22..=49=>*extra|=1u32<<(id-22),_=>{}}
 }
 pub fn family(id:u8)->u8{if id<=BASE_COUNT as u8{id}else{definition(id).and_then(|s|s.parent).unwrap_or(id)}}
 pub fn quest_discoveries(base:u32,extra:u32)->u32{base|((extra&TIDE_MASK)<<4)}
@@ -102,7 +113,7 @@ pub fn select_ecology(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait
     select_cast(region,shoal,boss,rare_bonus,bait,tide,false,rng)
 }
 pub fn mutation_eligible(layer:u8,regional_shoal:bool,rank:u8,blank:u8)->bool{layer==1&&regional_shoal&&rank>=3&&blank>=2}
-fn sale_value(s:&Species,weight:u32)->u32{if s.mutation_of.is_some(){500+weight/8}else{(10+weight/4)*s.price/100}}
+fn sale_value(s:&Species,weight:u32)->u32{if s.mutation_of.is_some(){500+weight/8}else if s.depth_band.is_some(){(100+weight/8)*s.price/100}else{(10+weight/4)*s.price/100}}
 pub fn select_cast(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,rng:&mut SplitMix64)->Catch{
     let defs=catalog();
     if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)};}
@@ -134,6 +145,55 @@ pub fn select_cast(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:cr
         percentile-=s.chance;
     }
     Catch{species:chosen.id,weight,value:10+weight/4,pulls:crate::balance::open_pulls(weight)}
+}
+// Match the existing bathymetry using exact integer thresholds. No new map
+// masks, periodic simulation, floating-point boundary disagreement or fish entities.
+#[derive(Deserialize)]
+struct DepthBand{id:u8,species:[u8;2],rare_chance:u32,sample:[i32;2]}
+#[derive(Deserialize)]
+struct Depths{center:[i32;2],radius:i32,lair_radius:i32,bands:[DepthBand;4]}
+pub const LEVIATHAN_LAIR:u8=4;
+fn classify_depth(d:&Depths,cx:i32,cy:i32)->Option<u8>{
+    if !(0..400).contains(&cx)||!(0..400).contains(&cy){return None;}
+    let dx=cx-d.center[0];let dy=cy-d.center[1];let d2=dx*dx+dy*dy;let r2=d.radius*d.radius;
+    if d2>r2{return None;}
+    Some(if d2<=d.lair_radius*d.lair_radius{LEVIATHAN_LAIR}
+        else if 16*d2<=r2{3}else if 4*d2<=r2{2}else if 16*d2<=9*r2{1}else{0})
+}
+fn depths()->&'static Depths{
+    static DATA:OnceLock<Depths>=OnceLock::new();
+    DATA.get_or_init(||{
+        let d:Depths=serde_json::from_str(include_str!("../../../web/depths.json")).expect("depth catalog");
+        assert_eq!((d.center,d.radius,d.lair_radius),([42,42],34,3));
+        for (i,b) in d.bands.iter().enumerate(){
+            assert_eq!(b.id,i as u8);assert_eq!(b.species,[42+i as u8*2,43+i as u8*2]);
+            assert!((10..=30).contains(&b.rare_chance));
+            assert_eq!(classify_depth(&d,b.sample[0],b.sample[1]),Some(b.id));
+        }
+        d
+    })
+}
+pub fn depth_zone(x:f32,y:f32)->Option<u8>{
+    if !x.is_finite()||!y.is_finite()||x<0.||y<0.||x>=10000.||y>=10000.{return None;}
+    classify_depth(depths(),(x/25.).floor() as i32,(y/25.).floor() as i32)
+}
+#[cfg(any(test,feature="devtools"))]
+pub(crate) fn depth_sample(zone:u8)->Option<(f32,f32)>{
+    let b=depths().bands.get(zone as usize)?;
+    Some(((b.sample[0] as f32+0.5)*25.,(b.sample[1] as f32+0.5)*25.))
+}
+fn depth_rare_chance(base:u32,luck:u32,bait:crate::supplies::Bias)->u32{
+    // Both types of specialized bait promote the rarer species in a two-fish pool.
+    base+luck.min(20)+bait.uncommon.saturating_add(bait.rare).min(18)
+}
+pub fn select_depth(zone:u8,luck:u32,bait:crate::supplies::Bias,rng:&mut SplitMix64)->Option<Catch>{
+    if zone==LEVIATHAN_LAIR{return Some(Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)});}
+    let band=depths().bands.get(zone as usize)?;
+    let rare=depth_rare_chance(band.rare_chance,luck,bait);
+    let index=if rng.below(100)>=100-rare{1}else{0};
+    let s=definition(band.species[index])?;
+    let weight=s.min+rng.below(s.max-s.min+1);
+    Some(Catch{species:s.id,weight,value:sale_value(s,weight),pulls:crate::balance::regional_pulls(s.pulls,s.min,s.max,weight)})
 }
 #[cfg(feature="devtools")]
 pub(crate) fn dev_sample(id:u8)->Option<(u32,u32,u8)>{
@@ -181,6 +241,48 @@ mod tests{
         assert_eq!(tide_at(0,0),None);assert_eq!(tide_at(u32::MAX,5),None);
     }
     #[test]
+    fn depth_zones_match_terrain_and_keep_leviathan_at_the_center(){
+        let map=tide::map::TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
+        let mut counts=[0u32;5];
+        for cy in 0..400{for cx in 0..400{
+            let x=(cx as f32+0.5)*25.;let y=(cy as f32+0.5)*25.;
+            let zone=depth_zone(x,y);
+            assert_eq!(zone.is_some(),map.allowed_at(x,y,2));
+            if let Some(z)=zone{counts[z as usize]+=1;}
+        }}
+        assert!(counts.iter().all(|&n|n>0));assert_eq!(counts[4],29);
+        assert_eq!(depth_zone(1050.,1050.),Some(LEVIATHAN_LAIR));
+        for zone in 0..4{let(x,y)=depth_sample(zone).unwrap();assert_eq!(depth_zone(x,y),Some(zone));}
+        assert_eq!(depth_zone(f32::NAN,1050.),None);assert_eq!(depth_zone(-1.,1050.),None);
+        assert_eq!(depth_zone(10_000.,1050.),None);
+    }
+    #[test]
+    fn underwater_pools_use_two_draws_bait_and_bounded_rewards(){
+        let standard=crate::supplies::Bias::default();let chum=crate::supplies::Bias{uncommon:18,rare:0};
+        for b in &depths().bands{
+            let mut a=SplitMix64(175);let mut z=SplitMix64(175);let mut base=0;let mut biased=0;
+            for _ in 0..10000{
+                let plain=select_depth(b.id,0,standard,&mut a).unwrap();
+                let special=select_depth(b.id,8,chum,&mut z).unwrap();
+                for c in [plain,special]{
+                    let s=definition(c.species).unwrap();assert_eq!(s.depth_band,Some(b.id));
+                    assert!((s.min..=s.max).contains(&c.weight));
+                    assert_eq!(c.value,(100+c.weight/8)*s.price/100);
+                    assert!((s.pulls..=s.pulls+2).contains(&c.pulls));
+                    assert_eq!(regional_drop(c.species),None);assert_eq!(blueprint(c.species),0);
+                }
+                base+=if plain.species==b.species[1]{1}else{0};biased+=if special.species==b.species[1]{1}else{0};
+            }
+            assert_eq!(a.0,z.0);
+            assert!((base as i32-b.rare_chance as i32*100).abs()<250);
+            assert!((biased as i32-base as i32-2600).abs()<250);
+        }
+        let mut rng=SplitMix64(1);let before=rng.0;
+        assert!(select_depth(5,8,chum,&mut rng).is_none());
+        assert_eq!(select_depth(LEVIATHAN_LAIR,8,chum,&mut rng).unwrap(),Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:24});
+        assert_eq!(rng.0,before);
+    }
+    #[test]
     fn mutations_are_shoal_gated_and_do_not_steal_tide_specimens_or_rng(){
         assert!(mutation_eligible(1,true,3,2));
         for (l,shoal,rank,blank) in [(0,true,3,2),(2,true,3,2),(3,true,3,2),(1,false,3,2),(1,true,2,2),(1,true,3,1)]{
@@ -219,9 +321,10 @@ mod tests{
         let(mut base,mut extra)=(0,0);
         for id in 1..=COUNT as u8{assert!(!discovered(base,extra,id));discover(&mut base,&mut extra,id);assert!(discovered(base,extra,id));}
         assert_eq!((base,extra),(BASE_MASK,EXTRA_MASK));
-        for id in [0,42,255]{discover(&mut base,&mut extra,id);assert!(!discovered(base,extra,id));}
+        for id in [0,50,255]{discover(&mut base,&mut extra,id);assert!(!discovered(base,extra,id));}
         assert_eq!(quest_discoveries(0,1<<11),1<<15);assert!(!discovered(0,1<<11,16));assert!(discovered(0,1<<11,33));
         assert!(discovered(0,1<<19,41));assert_eq!(quest_discoveries(0,1<<19),0);
+        assert!(discovered(0,1<<27,49));assert_eq!(quest_discoveries(0,1<<27),0);
     }
     #[test]
     fn bait_redistributes_only_regional_odds_and_never_affects_bosses(){

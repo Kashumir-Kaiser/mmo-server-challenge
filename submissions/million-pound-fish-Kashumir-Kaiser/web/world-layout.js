@@ -3,6 +3,7 @@
 import {centralSlip} from './central-islands.js';
 import rocks from './ocean-rocks.json' with {type:'json'};
 import town from './starter-town.json' with {type:'json'};
+import depths from './depths.json' with {type:'json'};
 export const STARTER_TOWN=town;
 export const STARTER_SETTLEMENTS=town.settlements;
 export const STARTER_DOCKS=town.docks;
@@ -54,7 +55,7 @@ export const districtAt=(x,y)=>districtCell(Math.floor(x/25),Math.floor(y/25));
 export const ISLAND_BOUNDS={left:252,right:395,top:244,bottom:398};
 export const COAST_PROFILE=[[244,322,328],[249,308,344],[257,294,353],[265,283,369],[275,276,379],[285,263,386],[295,260,393],[306,267,394],[317,278,391],[327,283,394],[337,274,392],[347,260,394],[357,254,393],[367,266,394],[377,283,394],[386,299,392],[392,309,390],[395,323,383],[398,341,364]];
 export const RIDGE_PEAKS=[[296,279,12,15],[292,300,12,16],[305,321,11,16],[294,344,13,16],[283,358,11,12]];
-export const ABYSS_CELL={x:42,y:42,radius:34};
+export const ABYSS_CELL={x:depths.center[0],y:depths.center[1],radius:depths.radius};
 export const ABYSS_CENTER={x:ABYSS_CELL.x*25,y:ABYSS_CELL.y*25};
 export const ABYSS_NAME="The Leviathan Trench";
 const coastRows=Array.from({length:400},(_,y)=>{

@@ -11,7 +11,7 @@
       "min_rank": 1,
       "uncommon": 18,
       "rare": 0,
-      "description": "Shift 18 percentage points from common to uncommon regional fish."
+      "description": "Shift 18 percentage points from common to uncommon regional fish. Also shifts 18 points toward the rarer fish in ordinary underwater pools."
     },
     {
       "id": 2,
@@ -22,7 +22,7 @@
       "min_rank": 2,
       "uncommon": 0,
       "rare": 10,
-      "description": "Shift 10 percentage points from common to rare regional fish."
+      "description": "Shift 10 percentage points from common to rare regional fish. Also shifts 10 points toward the rarer fish in ordinary underwater pools."
     },
     {
       "id": 3,
@@ -33,7 +33,7 @@
       "min_rank": 4,
       "uncommon": 0,
       "rare": 18,
-      "description": "Shift 18 percentage points from common to rare regional fish."
+      "description": "Shift 18 percentage points from common to rare regional fish. Also shifts 18 points toward the rarer fish in ordinary underwater pools."
     },
     {
       "id": 4,

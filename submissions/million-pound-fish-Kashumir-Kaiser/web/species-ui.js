@@ -1,6 +1,7 @@
 import {SPECIES,isDiscovered,HABITATS,PART_NAMES,fishWeightRange,fishShoalWeightRange,EXTRA_SPECIES_MASK} from './fish-visuals.js';
 import {bossBySpecies,bossPermitted,bossCleared} from './boss-catalog.js';
 import {TIDE_NAMES,tideView,tideTime} from './ecology-ui.js';
+import {DEPTH_BANDS} from './depth-ecology.js';
 export function speciesRows(inventory,extra=0){
   const seen=inventory?.species_seen??0;
   return SPECIES.map(s=>({species:s,known:isDiscovered(seen,s.id,extra),habitat:HABITATS[s.region],weight:fishWeightRange(s)}));
@@ -30,6 +31,8 @@ export function createSpeciesUI($,art){
         detail.textContent=s.rarity+' · '+row.weight+(s.region===0?' · Shoal '+fishShoalWeightRange(s):'')+(s.tide!==undefined?' · '+TIDE_NAMES[s.tide]:s.mutation_of?' · Rare shoal mutation':'');
         hint.textContent=row.known?s.behavior+(s.part_yield?' · '+s.part_yield+' '+PART_NAMES[s.region-1]:''):(s.region===5?'Dive in the far northwest trench.':s.region===0?'Fish in the starter harbor or open water.':'Fish near '+name+'; shoals increase rare catches.');
         if(s.parent){el.dataset.tide=String(s.tide);if(!row.known)hint.textContent+=' Look for '+TIDE_NAMES[s.tide].toLowerCase()+' in this region.';}
+        if(s.depth_band!==undefined){const b=DEPTH_BANDS[s.depth_band];el.dataset.depth=String(b.id);detail.textContent+=' · '+b.name;hint.textContent=row.known?s.behavior+' · '+b.recommendation:'Dive into '+b.name+' in the northwest trench. '+b.recommendation+'. Specialized bait improves rarer-species odds.';}
+        if(s.id===17&&!row.known)hint.textContent='Dive into the central Leviathan lair. The outer depth zones contain other fish.';
         if(s.mutation_of){el.dataset.mutation='true';hint.textContent+=(row.known?' · ':' ' )+'Boat-only regional shoal · Master rank and blank level 3 required to hook.';}
         if(boss)hint.textContent=(bossCleared(m,boss)?'Challenge cleared':bossPermitted(m,boss)?'Permit earned · challenge offshore':'Complete all five school chapters')+' · '+(row.known?'Specimen recorded':'Win the catch to record the specimen');
         info.append(title,detail,hint);el.append(portrait,info);section.append(el);

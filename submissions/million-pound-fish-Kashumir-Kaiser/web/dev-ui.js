@@ -1,11 +1,13 @@
 // A server capability message is the sole way to reveal this local UI.
 import {CENTRAL_ISLANDS} from './central-islands.js';
 import {BOSSES} from './boss-catalog.js';
+import {DEPTH_BANDS} from './depth-ecology.js';
 export const DEV_LOCATIONS=[
  {id:0,label:'Ternhaven — eastern quay',layer:0},
  ...CENTRAL_ISLANDS.map(i=>({id:i.id,label:i.name+' — ferry landing',layer:3})),
  ...BOSSES.map(b=>({id:b.id+4,label:b.name+' — challenge waters',layer:1})),
- {id:9,label:'Leviathan Trench — underwater',layer:2}
+ {id:9,label:'Leviathan Trench — lair',layer:2},
+ ...DEPTH_BANDS.map(b=>({id:10+b.id,label:'Leviathan Trench — '+b.name,layer:2}))
 ];
 export function canDevJump(destination,inventory){
  const d=DEV_LOCATIONS.find(l=>l.id===destination);
