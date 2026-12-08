@@ -15,6 +15,7 @@ import {CENTRAL_ISLANDS,centralCell,centralHeight,centralShape,centralBounds,cen
 import {NPCS,masterPosition,masterHomeAt} from './masters.js';
 import {createMasterArt} from './master-art.js';
 import {createSchoolArt,paintSchoolGround} from './school-art.js';
+import {paintCivilian} from './civilian-art.js';
 import {reefCell,paintReef,paintOceanRock,offshoreBird} from './ocean-art.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
@@ -346,6 +347,7 @@ export function createWorldArt(ctx, mask, village) {
     if(job===5){r(6,12+bob,12,9,'#73573c');r(7,13+bob,10,7,'#c69b64');r(7,13+bob,10,1,'#eed2a0');r(9,15+bob,1,5,'#8e6b47');r(15,15+bob,1,5,'#8e6b47');}
     if(job===6){const x=dir?2:17;r(x,15+bob,7,5,'#aa7d52');r(x+1,13+bob,5,1,'#d6b480');r(x,17+bob,7,1,'#e2bf8c');}
   }))));
+  for(let type=0;type<5;type++)towns[9+type]=Array.from({length:2},(_,dir)=>Array.from({length:3},(_,f)=>sprite(25,25,(r,p)=>paintCivilian(r,p,type,dir,f))));
   // Wider two-layer hulls: the rear hull/bench sits behind the seated angler,
   // and the near gunwale is composited over their tucked legs.
   const skiffs=Array.from({length:4},(_,dir)=>sprite(34,26,(r,p)=>{
@@ -580,7 +582,7 @@ export function createWorldArt(ctx, mask, village) {
     if(!c.ambient)c.ambient=[];else c.ambient.length=0;
     for(let j=0;j<CHUNK;j++)for(let i=0;i<CHUNK;i++){
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
-      const d=districtCell(x,y),dx=d?x-d.cx:999,dy=d?y-d.cy:999,coastal=!!d?.coastal,theme=d?islandIdentity(d.ix,d.iy).theme:0;
+      const d=districtCell(x,y),theme=d?islandIdentity(d.ix,d.iy).theme:0;
       const decor=(kind,u,v,extra={})=>c.scenery.push({kind,x:sx+u,y:sy+v,theme,seed:h,...extra});
       const region=centralCell(x,y);
       if(oceanRock(x,y)){paintOceanRock(g,sx,sy,x,y,h);}
@@ -598,7 +600,7 @@ export function createWorldArt(ctx, mask, village) {
             g.fillStyle=i.colors[1];for(let a=0;a<5;a++)g.fillRect(sx+2+(h+a*17)%27,sy+2+((h>>>8)+a*11)%27,2,1);
           }
           paintCoast(g,x,y,sx,sy,tile,m);
-          if(!beach||kind==='road'||kind==='feature')paintSchoolGround(g,sx,sy,x,y,region,h);
+          if(!beach||kind==='road'||kind==='feature'||kind==='home')paintSchoolGround(g,sx,sy,x,y,region,h);
           if(kind==='home')decor('schoolhome',0,0,{job:region.job,theme:t,master:masterHomeAt(x,y)});
           else if(kind==='tree')decor('schooltree',0,0,{theme:t});
           else if(kind==='feature'&&region.feature!=='pond')decor('schoolfeature',0,0,{theme:t,feature:region.feature});
@@ -745,8 +747,7 @@ export function createWorldArt(ctx, mask, village) {
 
   const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
   const wave=(t)=>.5-.5*Math.cos(t*2*Math.PI);
-  // Every district has seven local occupations. Paths are short,
-  // deterministic and restricted to existing land/pier cells.
+  // One local population, with deterministic display-only road patrols.
   const characters=[
     {name:'Maris',role:'Fishmonger',lines:['Fresh from the tide, darling! The sea provides if you listen.','My blue awning keeps the catch cool. Bring your best fish to the pier.']},
     {name:'Bram',role:'Rodsmith',lines:['A rod is only as strong as its weakest knot.','Hear that hammer? I make gear that can stand up to the deep.']},
@@ -791,7 +792,7 @@ export function createWorldArt(ctx, mask, village) {
     }
     return visible;
   }
-  function drawTownActor(npc){coastArt.shadow(ctx,npc.px,npc.py,12,light);if(npc.master)masterArt.drawActor(ctx,npc.master,npc.px,npc.py,npc.now);else blit(ctx,npc.sprite,npc.px-12,npc.py-23);}
+  function drawTownActor(npc){coastArt.shadow(ctx,npc.px,npc.py,npc.job===9||npc.job===10?8:12,light);if(npc.master)masterArt.drawActor(ctx,npc.master,npc.px,npc.py,npc.now);else blit(ctx,npc.sprite,npc.px-12,npc.py-23);}
   function townLabel(npc,marker){
     ctx.font='8px monospace';ctx.textAlign='center';
     const label=npc.character.name;

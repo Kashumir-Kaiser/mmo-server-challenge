@@ -57,6 +57,7 @@ const townPalettes=[
  ['#68556f','#9b7b96','#ebbc97','#b47d70','#786e9d','#b4a9ce','#edd6aa','#746785','#b6aec4']
 ].map(([hair,hairLight,skin,shade,body,light,trim,roof,roofLight])=>({hair,hairLight,skin,shade,body,light,trim,roof,roofLight}));
 export function paintTownBust(rect,job,expression=0){
+ if(job>=9){paintCivilianBust(rect,job-9,expression);return;}
  const id=[7,5,3,5,2,1,3][job]??3,p=townPalettes[job]??townPalettes[0];
  paintDialogueBust(rect,p,id,expression);
  const r=rect;
@@ -68,4 +69,39 @@ export function paintTownBust(rect,job,expression=0){
  if(job===4){r(12,10,5,9,'#dad8c9');r(47,10,5,9,'#dad8c9');r(50,49,3,23,'#866746');r(46,48,10,4,'#b79b6c');}
  if(job===5){r(7,53,7,16,'#9d7957');r(49,53,7,16,'#9d7957');r(9,59,5,2,'#e3bd7e');r(49,59,5,2,'#e3bd7e');}
  if(job===6){r(12,15,4,10,p.hair);r(48,14,4,11,p.hair);r(15,20,3,3,'#e8ccad');r(45,19,3,3,'#e8ccad');r(12,61,7,5,'#b3b9b4');r(13,62,5,3,'#f2d3c1');}
+}
+
+function paintCivilianBust(r,type,expression){
+ const child=type<2,elder=type===4;
+ const palette=[
+ ['#69452f','#c9955f','#e1b184','#b67b62','#4c8c9c','#9bccbc','#dfb98b','#477775','#acd1b6'],
+ ['#62413a','#be8763','#eac09b','#bb856e','#ae647d','#e1a2a2','#edc29a','#87586c','#dfa6a2'],
+ ['#5d443e','#976c4e','#d8a780','#a7715c','#638b65','#b4bf85','#e1c58f','#526b54','#9bb882'],
+ ['#483c35','#795c44','#ba8869','#8b604b','#817360','#c3a678','#d7c391','#6e6356','#b7a37f'],
+ ['#c4c3ac','#e7dfc7','#d3a883','#aa765f','#7c738e','#bfb6c6','#e4d0a8','#625f78','#a9acba']
+ ][type]??[];
+ const [hair,hairLight,skin,shade,body,light,trim,roof,roofLight]=palette;
+ const p={hair,hairLight,skin,shade,body,light,trim,roof,roofLight};
+ if(!child){paintDialogueBust(r,p,elder?2:type===2?3:7,expression);
+   if(type===2){r(11,57,7,13,'#b8a578');r(46,57,7,13,'#b8a578');r(21,65,22,7,'#c6bc91');}
+   if(type===3){r(14,8,36,6,'#88734e');r(10,14,44,4,'#625e4b');r(18,9,28,2,'#c4ad76');}
+   if(elder){r(9,19,8,19,hair);r(47,19,8,19,hair);r(10,54,5,13,trim);}
+   return;
+ }
+ // A genuinely youthful portrait, with round cheeks, short neck and
+ // playful hair shapes, rather than an adult portrait in a smaller frame.
+ r(0,0,64,72,'#304a50');r(2,2,60,68,'#547977');
+ for(let y=7;y<65;y++){let w=Math.floor(Math.sqrt(Math.max(0,27*27-(y-34)**2)));if(w)r(32-w,y,2*w,1,'#86a89a');}
+ for(let y=52;y<72;y++){let w=Math.min(27,12+(y-52));r(32-w,y,w*2,1,'#3c4749');if(w>2)r(34-w,y,w*2-4,1,body);}
+ r(26,45,12,10,shade);r(28,45,8,9,skin);r(21,54,22,4,trim);r(22,58,20,2,light);
+ for(let y=15;y<49;y++){let w=Math.floor(Math.sqrt(Math.max(0,19*19-(y-30)**2)));if(w){r(32-w,y,2*w,1,'#674a44');r(34-w,y,2*w-4,1,skin);}}
+ r(13,28,6,9,shade);r(45,28,6,9,shade);r(15,30,3,5,skin);r(46,30,3,5,skin);
+ r(14,14,36,10,hair);r(20,10,25,5,hair);r(24,7,15,4,hair);r(20,12,22,2,hairLight);r(14,22,7,6,hair);r(43,21,7,7,hair);
+ if(type===0){r(21,9,7,4,hair);r(35,7,7,5,hair);r(23,20,9,4,hair);r(28,14,12,2,hairLight);}
+ else{r(10,22,6,16,hair);r(48,22,6,16,hair);r(10,34,7,8,hair);r(47,34,7,8,hair);r(10,32,6,3,trim);r(48,32,6,3,trim);}
+ r(20,28,8,5,'#f3e2c7');r(36,28,8,5,'#f3e2c7');r(23,28,4,5,'#394b50');r(37,28,4,5,'#394b50');r(23,28,1,2,'#fff0d7');r(37,28,1,2,'#fff0d7');
+ r(21,25,6,1,hair);r(37,25,6,1,hair);r(30,34,4,3,shade);r(30,34,2,2,skin);
+ r(18,35,5,2,'#db9981');r(41,35,5,2,'#db9981');
+ if(expression){r(27,40,11,4,'#764a46');r(29,40,7,1,'#fff0ce');r(30,44,5,1,shade);}else{r(28,40,9,1,'#855348');r(30,41,5,1,'#c58d76');}
+ r(13,66,10,1,light);r(41,66,10,1,light);r(29,61,6,8,trim);
 }

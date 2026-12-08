@@ -4,7 +4,7 @@
 import {NPCS} from './masters.js';
 import {paintDialogueBust,paintTownBust} from './dialogue-art.js';
 export function createMasterArt(){
-  const atlas=Object.assign(document.createElement('canvas'),{width:256,height:80*(NPCS.length+4)});
+  const atlas=Object.assign(document.createElement('canvas'),{width:256,height:80*(NPCS.length+6)});
   const g=atlas.getContext('2d');g.imageSmoothingEnabled=false;
   const rect=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h);};
   function art(m,ox,oy,scale,frame,portrait=false){
@@ -106,10 +106,11 @@ export function createMasterArt(){
     hall(m,212,y+4);
   }
   // Two 64x72 expressions per ordinary town job, packed four per row.
-  for(let job=0;job<7;job++)for(let f=0;f<2;f++){const k=job*2+f,x=(k%4)*64,y=80*NPCS.length+Math.floor(k/4)*80;paintTownBust((a,b,w,h,c)=>rect(x+a,y+b,w,h,c),job,f);}
+  const portraitJobs=[0,1,2,3,4,5,6,9,10,11,12,13];
+  for(const [index,job] of portraitJobs.entries())for(let f=0;f<2;f++){const k=index*2+f,x=(k%4)*64,y=80*NPCS.length+Math.floor(k/4)*80;paintTownBust((a,b,w,h,c)=>rect(x+a,y+b,w,h,c),job,f);}
   function townPortrait(canvas,job,expression=0){
     const ctx=canvas.getContext('2d');ctx.imageSmoothingEnabled=false;ctx.clearRect(0,0,canvas.width,canvas.height);
-    const k=Math.max(0,Math.min(6,Math.trunc(job)||0))*2+Number(Boolean(expression)),x=(k%4)*64,y=80*NPCS.length+Math.floor(k/4)*80;
+    const k=Math.max(0,portraitJobs.indexOf(job))*2+Number(Boolean(expression)),x=(k%4)*64,y=80*NPCS.length+Math.floor(k/4)*80;
     const scale=Math.min(canvas.width/64,canvas.height/72),w=Math.floor(64*scale),h=Math.floor(72*scale);
     ctx.drawImage(atlas,x,y,64,72,Math.floor((canvas.width-w)/2),Math.floor((canvas.height-h)/2),w,h);
   }
