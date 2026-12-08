@@ -126,6 +126,20 @@ mod tests{
         }
     }
     #[test]
+    fn sounder_stacks_with_luck_and_bait_without_new_random_draws(){
+        use crate::supplies::Bias;
+        let bait=Bias{uncommon:0,rare:18};
+        assert_eq!(regional_odds(65,28,8+5,bait),(34,28));
+        assert_eq!(regional_odds(55,30,8+5,bait),(24,30));
+        for shoal in [false,true]{
+            let mut a=SplitMix64(58);let mut b=SplitMix64(58);
+            for _ in 0..1000{
+                assert_eq!(select_with_bait(None,shoal,false,13,bait,&mut a),select(None,shoal,false,&mut b));
+            }
+            assert_eq!(a.0,b.0);
+        }
+    }
+    #[test]
     fn original_weights_and_rng_are_preserved(){
         for shoal in [false,true]{
             let mut a=SplitMix64(99);let mut b=SplitMix64(99);

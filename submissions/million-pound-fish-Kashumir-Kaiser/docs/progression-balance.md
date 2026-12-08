@@ -82,3 +82,19 @@ Worst-case modeled inventory size with all four mythical slots active is 1,292 b
 ## Skiff outfitter economy
 
 All four utilities and three cosmetic trims cost 1,810 coins and 48 materials combined. Utilities cost 1,340 coins and 48 materials; trims cost 470 coins. Only one utility and one trim can be equipped. The five-point sounder bonus changes regional rare-fish selection only in surface water; no extra RNG draw, movement changes or new terrain access. The third recovery use has its ordinary item cost and cannot bypass round limits. The skiff is optional; these purchases are not progression gates. The four-field snapshot is separate from inventory.
+
+The maximum skiff snapshot is 49 bytes including framing. Recovery allowance is personal: joining an angler with a medicine locker does not share the bonus. At maximum Luck and Trophy Chum, the sounder produces 34/28/38% common/uncommon/rare in normal regional waters and 24/30/46% in a rare shoal. It never changes nonregional selection.
+
+### Permanent equipment catalog totals (excluding supplies and travel)
+
+| Equipment collection | Coins | Common materials | Regional parts | Guardian cores | Leviathan essence |
+|---|---:|---:|---:|---:|---:|
+| Maximum blank and line | 1,100 | 54 | 0 | 0 | 0 |
+| All four fittings | 600 | 24 | 20 | 0 | 0 |
+| Twelve base components | 6,360 | 179 | 72 | 0 | 0 |
+| All 36 refinements | 21,120 | 768 | 336 | 12 | 0 |
+| Four mythical artifacts | 10,000 | 170 | 80 | 8 | 4 |
+| Seven skiff items | 1,810 | 48 | 0 | 0 | 0 |
+| **Total** | **40,990** | **1,243** | **508** | **20** | **4** |
+
+These are catalog-derived collection costs, not a recommended mandatory progression path. Maxing one build costs much less. Live economy and multiplayer acceptance still require measurement.

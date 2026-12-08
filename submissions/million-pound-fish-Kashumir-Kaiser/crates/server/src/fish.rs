@@ -2078,6 +2078,11 @@ mod tests {
         game.act(1,surface,None,Action::Cast,7,false,&mut rng);
         assert_eq!(game.fights[&1].members[0].recovery.limit(),3);
         assert_eq!(game.fights[&1].members[0].combat.tension,20);
+        // The owner's locker does not grant the helper a third recovery.
+        game.act(9,surface,None,Action::Resume{token:None},7,false,&mut rng);
+        game.act(1,surface,Some(surface),Action::Invite{target:9},7,false,&mut rng);
+        game.act(9,surface,None,Action::Join{target:1},7,false,&mut rng);
+        assert_eq!(game.fights[&1].members[1].recovery.limit(),2);
         game.act(1,shop,None,Action::EquipSkiffItem{slot:0,item:2,revision:4},8,false,&mut rng);
         assert_eq!(game.accounts[&key].skiff.snapshot(),(6,3,0,4));
         game.act(1,surface,None,Action::Leave,9,false,&mut rng);
@@ -2085,6 +2090,11 @@ mod tests {
         game.act(1,deep,None,Action::Cast,10,false,&mut rng);
         assert_eq!(game.fights[&1].members[0].recovery.limit(),2);
         game.act(1,deep,None,Action::Leave,11,false,&mut rng);
+        game.accounts.get_mut(&key).unwrap().ferry_ticket=Some(1);
+        game.act(1,shop,None,Action::BuySkiffItem{item:4,revision:4},12,false,&mut rng);
+        game.act(1,shop,None,Action::EquipSkiffItem{slot:0,item:2,revision:4},12,false,&mut rng);
+        assert_eq!(game.accounts[&key].skiff.snapshot(),(6,3,0,4));
+        game.accounts.get_mut(&key).unwrap().ferry_ticket=None;
         game.act(1,shop,None,Action::BuySkiffItem{item:4,revision:4},12,false,&mut rng);
         game.act(1,shop,None,Action::EquipSkiffItem{slot:0,item:4,revision:5},13,false,&mut rng);
         game.act(1,shop,None,Action::BuySkiffItem{item:5,revision:6},14,false,&mut rng);
@@ -2748,12 +2758,13 @@ mod tests {
         assert_eq!(g.progression.school_xp,[150;4]);assert_eq!(g.progression.technique_xp,[75;crate::skills::COUNT]);assert_eq!(g.progression.stance,0);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Bosses},1,false,&mut rng);
         assert_eq!(game.accounts[&key].bosses.cleared(),0);assert_eq!(game.accounts[&key].master_quests.permits(),15);
+        assert_eq!(game.accounts[&key].skiff.snapshot(),(127,0,0,0));
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Progression},2,false,&mut rng);
         assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&key].master_quests.permits(),0);
         assert_eq!(game.accounts[&key].progression.xp,0);
         assert_eq!(game.accounts[&key].tackle.snapshot(0).0,0);
         assert_eq!(game.accounts[&key].tackle.refinement_snapshot(),(0,[0;4]));
-        assert_eq!(game.accounts[&key].skiff.snapshot().0,0);
+        assert_eq!(game.accounts[&key].skiff.snapshot(),(0,0,0,1));
         assert_eq!(game.accounts[&key].tackle.relic_snapshot().0,0);assert_eq!(game.accounts[&key].tackle.relic_snapshot().1,0);
         assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0;crate::supplies::COUNT]);
         assert_eq!(game.accounts[&key].progression.school_xp,[0;4]);assert_eq!(game.accounts[&key].progression.technique_xp,[0;crate::skills::COUNT]);

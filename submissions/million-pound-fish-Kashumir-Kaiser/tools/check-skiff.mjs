@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {SKIFF_ITEMS,validSkiff,skiffState,createSkiffUI} from '../web/skiff-ui.js';
 assert.equal(SKIFF_ITEMS.length,7);
+assert.equal(SKIFF_ITEMS.reduce((n,d)=>n+d.coins,0),1810);
+assert.equal(SKIFF_ITEMS.reduce((n,d)=>n+d.materials,0),48);
 assert(validSkiff([127,4,7,0xffffffff]));
 for(const r of [[128,0,0,0],[0,1,0,0],[127,7,0,0],[127,0,4,0],[127,0,0,-1],[127,0,0,0x100000000]])assert(!validSkiff(r));
 const inv={boat:true,kit:[0,[0,0,0,0],0,8],cash:1000,material:50,ferry_ticket:null};
@@ -22,6 +24,7 @@ let btn=$('skiff-list').children[0].children[2].children[3];btn.onclick();btn.on
 assert(ui.receive([1,0,0,1]));btn=$('skiff-list').children[0].children[2].children[3];assert.equal(btn.textContent,'Install');btn.onclick();assert.deepEqual(actions.at(-1),{op:'equip_skiff_item',slot:0,item:1,revision:1});
 assert(ui.receive([1,1,0,2]));assert($('skiff-summary').textContent.includes('Reef Echo Sounder'));
 assert(!ui.receive([0,0,0,1]));assert(ui.receive([17,1,5,3]));assert.equal(ui.trimColor(),'#65c6b4');
+assert.equal(SKIFF_ITEMS.filter(d=>d.slot===1).length,3);assert(SKIFF_ITEMS.filter(d=>d.slot===1).every(d=>/^#[0-9a-f]{6}$/.test(d.color)&&!d.effects));
 const before=$('skiff-list').children;ui.tick();assert.equal($('skiff-list').children,before);
 $('skiff-list').children[0].children[1].onclick();assert.equal(actions.at(-1).item,0);now=8001;ui.tick();assert(!$('skiff-list').children[0].children[1].disabled);
 ui.receiveInventory({...inv,ferry_ticket:1});assert($('skiff-list').children[0].children[1].disabled);ui.reset();assert.equal(ui.trimColor(),null);
