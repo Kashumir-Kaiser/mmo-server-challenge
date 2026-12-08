@@ -53,5 +53,6 @@ assert(skillAvailability(advancedInv,full,advancedFight,1,100,false,2).ready);
 assert(skillAvailability(advancedInv,full,advancedFight,1,100,false,3).ready);
 assert(!validSkillState({...state,last_applied:255}));
 ui.receiveInventory(advancedInv);ui.renderTree();assert.equal($('skill-learned').textContent,'24 / 24 learned');
+assert(learnedSkill(advancedInv,24));assert(!learnedSkill({learned_skills:65535},24));
 for(const s of SKILLS.slice(12)){assert(s.rank>0&&s.mastery>0&&s.proficiency>0);assert.equal(skillById(s.prerequisite).school,s.school);}
 console.log('24 skills, advanced unlock requirements, chain and combat gates, role/focus/streak/cooldown checks and authoritative loadouts passed.');

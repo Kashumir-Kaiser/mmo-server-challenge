@@ -1740,7 +1740,7 @@ mod tests {
         }
     }
     #[test]
-    fn advanced_skill_chain_uses_only_previous_applied_round_and_credits_high_bits(){
+    fn advanced_skill_chain_uses_only_previous_applied_round(){
         let mut game=Fishery::default();let mut rng=SplitMix64(136);
         let at=Place{x:1050.,y:1050.,layer:2,still:true};
         game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
@@ -1769,6 +1769,38 @@ mod tests {
         assert_eq!(game.accounts[&key].progression.technique_xp[12],8);
         assert_eq!(game.accounts[&key].progression.technique_xp[4],23);
         assert_eq!(game.accounts[&key].bag.last().unwrap().2,17);
+    }
+    #[test]
+    fn highest_technique_id_unlocks_equips_and_earns_mastery(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(137);
+        let at=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {
+            let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            for id in [4,8,12,20,24]{g.master_quests.test_complete(id);}
+            g.progression.rank=4;g.progression.school_xp[3]=75;
+            g.progression.technique_xp[11]=14;
+        }
+        game.act(1,at,None,Action::EquipSkill{slot:0,skill:24},1,false,&mut rng);
+        assert_eq!(game.accounts[&key].skill_loadout.slots()[0],0);
+        game.accounts.get_mut(&key).unwrap().progression.technique_xp[11]=15;
+        game.act(1,at,None,Action::EquipSkill{slot:0,skill:24},2,false,&mut rng);
+        assert_eq!(game.accounts[&key].skill_loadout.slots()[0],24);
+        assert_ne!(game.accounts[&key].learned_skills()&(1u32<<23),0);
+        game.act(1,at,None,Action::Cast,3,false,&mut rng);
+        let round=game.fights[&1].round;
+        {let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;
+            let m=&mut f.members[0];m.skills.focus=100;m.skills.streak=1;}
+        game.act(1,at,None,Action::UseSkill{round,skill:24},4,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].skills.armed,24);
+        game.fights.get_mut(&1).unwrap().members[0].answer=Some((10,150));
+        game.resolve(1,20,&mut rng);
+        assert_eq!(game.accounts[&key].progression.technique_xp[23],8);
+        assert_eq!(game.accounts[&key].bag.last().unwrap().2,17);
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key.clone())},21,false,&mut rng);
+        assert_eq!(game.accounts[&key].skill_loadout.slots()[0],24);
+        assert_eq!(game.accounts[&key].progression.technique_xp[23],8);
     }
     #[test]
     fn attack_telegraph_and_opening_are_authoritative_personal_and_round_bound(){

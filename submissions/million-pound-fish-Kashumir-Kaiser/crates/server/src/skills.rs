@@ -81,7 +81,7 @@ impl Loadout{
     pub fn any(&self)->bool{self.0!=[0;4]}
     pub fn equip(&mut self,slot:u8,id:u8,mask:u32)->Result<(),&'static str>{
         if slot>=4{return Err("Unknown skill slot.");}
-        if id!=0&&!owned(mask,id){return Err("Complete the matching school quest to learn that technique.");}
+        if id!=0&&!owned(mask,id){return Err("Technique not learned. Check its quest, rank and mastery requirements in K.");}
         if id!=0{for s in &mut self.0{if *s==id{*s=0;}}}
         self.0[slot as usize]=id;Ok(())
     }

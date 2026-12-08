@@ -2,7 +2,7 @@
 import {SKILLS,SKILL_KEYS,SCHOOL_NAMES,SCHOOL_COLORS,skillById,learnedSkill,roleText,skillsForSchool} from './skill-catalog.js';
 import {checkLimit} from './check.js';
 import {questById} from './master-quest-ui.js';
-import {schoolMastery,techniqueMastery,techniqueCost,MASTERY_TIERS} from './progression-ui.js';
+import {schoolMastery,techniqueMastery,techniqueCost,MASTERY_TIERS,RANKS} from './progression-ui.js';
 export function validSkillState(s){
   return Boolean(s&&Number.isSafeInteger(s.round)&&s.round>0&&Number.isInteger(s.focus)&&s.focus>=0&&s.focus<=100&&Array.isArray(s.ready)&&s.ready.length===4&&s.ready.every(t=>Number.isSafeInteger(t)&&t>=0)&&Number.isInteger(s.armed)&&(s.armed===0||skillById(s.armed))&&Number.isInteger(s.streak)&&s.streak>=0&&s.streak<=3&&Number.isInteger(s.ward)&&s.ward>=0&&s.ward<=1&&(s.last_applied==null||s.last_applied===0||!!skillById(s.last_applied)));
 }
@@ -95,7 +95,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   }
   function renderTree(now=clock()){
     if(equipPending&&now-equipPending.at>5000){equipPending=null;feedback='No loadout confirmation. Reopen the skill tree.';treeStamp='';}
-    const key=JSON.stringify([inventory?.learned_skills,inventory?.skill_slots,progression?.school_xp,progression?.technique_xp,progression?.stance,Boolean(fight),equipPending?.slot,equipPending?.id,feedback]);
+    const key=JSON.stringify([inventory?.learned_skills,inventory?.skill_slots,progression?.school_xp,progression?.technique_xp,progression?.stance,progression?.rank,inventory?.school_quests,Boolean(fight),equipPending?.slot,equipPending?.id,feedback]);
     if(key===treeStamp)return;treeStamp=key;
     const learned=SKILLS.filter(s=>learnedSkill(inventory,s.id));
     find('skill-learned').textContent=learned.length+' / '+SKILLS.length+' learned';
@@ -124,7 +124,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
         const tm=techniqueMastery(progression,s.id),cost=techniqueCost(progression,s);
         details.textContent=cost+' focus'+(cost!==s.cost?' (−'+tm.discount+')':'')+' · '+(s.cooldown/20)+'s cooldown · '+roleText(s)+(s.streak?' · Streak '+s.streak:'');
         const proficiency=document.createElement('small');proficiency.textContent=owned?MASTERY_TIERS[tm.tier]+' proficiency · '+tm.xp+(tm.next===null?' XP · MAX':' / '+tm.next+' XP'):'';
-        req.textContent=equipped?'Equipped':owned?'Learned':s.rank?'Complete '+(questById(s.quest)?.title??'school trial')+' · Rank '+(s.rank+1)+' · '+s.mastery+' school XP · '+s.proficiency+' XP in '+skillById(s.prerequisite).name:'Complete '+(questById(s.quest)?.title??'school trial');
+        req.textContent=equipped?'Equipped':owned?'Learned':s.rank?'Requires: '+(questById(s.quest)?.title??'school trial')+(inventory?.school_quests?.[s.quest-1]?.[0]===4?' (complete)':'')+' · '+(RANKS[s.rank]?.name??'Rank '+(s.rank+1))+' (current: '+(RANKS[progression?.rank??0]?.name??'Novice')+') · school XP '+(progression?.school_xp?.[school-1]??0)+'/'+s.mastery+' · '+skillById(s.prerequisite).name+' XP '+(progression?.technique_xp?.[s.prerequisite-1]??0)+'/'+s.proficiency:'Complete '+(questById(s.quest)?.title??'school trial');
         if(s.chain)details.textContent+=' · Chain after '+skillById(s.chain).name;
         if(s.opening)details.textContent+=' · Counter opening';
         else if(s.advanced)details.textContent+=' · Advanced encounter';

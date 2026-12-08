@@ -45,7 +45,8 @@ export function schoolRequirements(q){
   return parts.length?'Requires · '+parts.join(' · '):'Requires · Skiff license';
 }
 export function schoolReward(q){
-  const skill=skillById(q.id);
+  const candidate=skillById(q.id);
+  const skill=candidate?.quest===q.id&&!candidate.rank?candidate:null;
   return 'Reward · '+q.coins+' coins + '+q.materials+' materials'+(q.parts?' + '+q.parts+' '+PART_NAMES[q.master-1]:'')+(skill?' + '+skill.name:'')+(q.unlock?' + school training seal':'')+(q.permit?' + permanent regional boss permit':'')+(q.title_reward?' + title: '+q.title_reward:'');
 }
 
