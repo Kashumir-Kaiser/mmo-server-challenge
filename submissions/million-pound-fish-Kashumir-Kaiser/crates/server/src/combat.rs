@@ -187,13 +187,14 @@ mod tests{
     #[test]
     fn telegraphs_are_species_and_phase_specific_without_consecutive_attacks(){
         assert!(Profile::for_species(5).is_none());assert!(Profile::for_species(14).is_none());
+        for id in 22..=crate::species::COUNT as u8{assert_eq!(Profile::for_species(id),Profile::for_species(crate::species::family(id)));}
         assert_eq!(Profile::for_species(6).unwrap().attack(0,1),Attack::Surge);
         assert_eq!(Profile::for_species(9).unwrap().attack(0,1),Attack::Dive);
         assert_eq!(Profile::for_species(13).unwrap().attack(0,1),Attack::Armor);
         assert_eq!(Profile::for_species(15).unwrap().attack(0,1),Attack::Lightning);
         let p=Profile::for_species(17).unwrap();
         assert_eq!(p.attack(0,2),Attack::Dive);assert_eq!(p.attack(1,2),Attack::Surge);assert_eq!(p.attack(2,2),Attack::Lightning);
-        for species in 1..=21{
+        for species in 1..=crate::species::COUNT as u8{
             if let Some(p)=Profile::for_species(species){
                 for phase in 0..3{for turn in 0..100{
                     if p.attack(phase,turn)!=Attack::Steady{assert_eq!(p.attack(phase,turn+1),Attack::Steady);}

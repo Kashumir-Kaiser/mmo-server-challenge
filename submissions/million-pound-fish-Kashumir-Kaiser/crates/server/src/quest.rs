@@ -310,6 +310,25 @@ mod tests{
         }
     }
     #[test]
+    fn tide_family_counts_for_old_catch_harvest_and_discovery_quests(){
+        let mut b=Book::default();let g=gear();
+        for id in [1usize,5]{b.progress[id-1].state=State::Complete;}
+        accept(&mut b,9,0,0,g);
+        catch(&mut b,1,CatchEvent{species:26,..caught()});
+        catch(&mut b,1,CatchEvent{species:23,breaks:1,..caught()});
+        assert_eq!(b.snapshot(g)[8][2],0);
+        catch(&mut b,1,CatchEvent{species:23,..caught()});
+        assert_eq!(b.snapshot(g)[8][2],1);assert_eq!(b.snapshot(g)[8][0],3);
+        accept(&mut b,29,0,1,g);
+        b.credit(Event::Harvest{island:2,weight:400,species:23});
+        b.credit(Event::Harvest{island:1,weight:400,species:26});
+        assert_eq!(b.snapshot(g)[28][1],0);
+        for _ in 0..2{b.credit(Event::Harvest{island:1,weight:400,species:23});}
+        assert_eq!(b.snapshot(g)[28][0],3);
+        let seen=GearView{species_seen:crate::species::quest_discoveries(0,3),..g};
+        accept(&mut b,25,0,2,seen);assert_eq!(b.snapshot(seen)[24][0],3);
+    }
+    #[test]
     fn chain_gear_and_replay_safe_commission(){
         let mut b=Book::default();let g=gear();
         assert_eq!(b.snapshot(GearView{license:false,..g})[0][0],0);

@@ -217,7 +217,7 @@
         "min_weight": 300,
         "max_misses": 0,
         "min_score": 0,
-        "label": "Land one Emberfin Carp (at least 300 lb) without a failed check in Dragonhook waters.",
+        "label": "Land one Emberfin Carp (at least 300 lb) without a failed check in Dragonhook waters. Equivalent tide specimens count.",
         "species": 6
       }
     ],
@@ -252,7 +252,7 @@
         "species": 9,
         "min_weight": 0,
         "max_misses": 0,
-        "label": "Land one Silver Taiji Koi without a failed check in Yin-Yang waters."
+        "label": "Land one Silver Taiji Koi without a failed check in Yin-Yang waters. Equivalent tide specimens count."
       }
     ],
     "coins": 65,
@@ -280,7 +280,7 @@
       {
         "kind": "harvest",
         "goal": 3,
-        "label": "Harvest three Jade Shoalfish at Jade Current's market.",
+        "label": "Harvest three Jade Shoalfish at Jade Current's market. Equivalent tide specimens count.",
         "species": 11
       }
     ],
@@ -313,7 +313,7 @@
         "min_weight": 350,
         "max_misses": 0,
         "min_score": 0,
-        "label": "Land one Thunderjaw Pike (at least 350 lb) without a failed check in Stormfang waters.",
+        "label": "Land one Thunderjaw Pike (at least 350 lb) without a failed check in Stormfang waters. Equivalent tide specimens count.",
         "species": 15
       }
     ],
@@ -444,7 +444,7 @@
         "kind": "catch",
         "goal": 1,
         "species": 6,
-        "label": "Land 1 Emberfin Carp in local waters."
+        "label": "Land 1 Emberfin Carp in local waters. Equivalent tide specimens count."
       }
     ],
     "coins": 85,
@@ -473,7 +473,7 @@
         "kind": "catch",
         "goal": 1,
         "species": 9,
-        "label": "Land 1 Silver Taiji Koi in local waters."
+        "label": "Land 1 Silver Taiji Koi in local waters. Equivalent tide specimens count."
       }
     ],
     "coins": 85,
@@ -502,7 +502,7 @@
         "kind": "harvest",
         "goal": 2,
         "species": 12,
-        "label": "Harvest 2 Lantern Ray at this island's market."
+        "label": "Harvest 2 Lantern Ray at this island's market. Equivalent tide specimens count."
       }
     ],
     "coins": 85,
@@ -531,7 +531,7 @@
         "kind": "catch",
         "goal": 1,
         "species": 15,
-        "label": "Land 1 Thunderjaw Pike in local waters."
+        "label": "Land 1 Thunderjaw Pike in local waters. Equivalent tide specimens count."
       }
     ],
     "coins": 85,
@@ -561,7 +561,7 @@
         "kind": "catch",
         "goal": 1,
         "species": 7,
-        "label": "Land 1 Crimson Hornfish in local waters."
+        "label": "Land 1 Crimson Hornfish in local waters. Equivalent tide specimens count."
       }
     ],
     "coins": 110,
@@ -593,7 +593,7 @@
         "goal": 1,
         "species": 10,
         "max_misses": 0,
-        "label": "Land 1 Moon Mirrorfish without a failed check in local waters."
+        "label": "Land 1 Moon Mirrorfish without a failed check in local waters. Equivalent tide specimens count."
       }
     ],
     "coins": 110,
@@ -624,7 +624,7 @@
         "kind": "catch",
         "goal": 1,
         "species": 13,
-        "label": "Land 1 Emerald Shellback in local waters."
+        "label": "Land 1 Emerald Shellback in local waters. Equivalent tide specimens count."
       }
     ],
     "coins": 110,
@@ -656,7 +656,7 @@
         "goal": 1,
         "species": 16,
         "min_score": 150,
-        "label": "Land 1 Stormcrest Shark with at least 150 contribution points in local waters."
+        "label": "Land 1 Stormcrest Shark with at least 150 contribution points in local waters. Equivalent tide specimens count."
       }
     ],
     "coins": 110,
@@ -680,13 +680,13 @@
         "kind": "discovery",
         "goal": 1,
         "species": 5,
-        "label": "Discover Bronze Dragon Carp in the fish atlas (previous discoveries count)."
+        "label": "Discover Bronze Dragon Carp in the fish atlas (previous discoveries count). Equivalent tide specimens count."
       },
       {
         "kind": "discovery",
         "goal": 1,
         "species": 6,
-        "label": "Discover Emberfin Carp in the fish atlas (previous discoveries count)."
+        "label": "Discover Emberfin Carp in the fish atlas (previous discoveries count). Equivalent tide specimens count."
       }
     ],
     "coins": 30,
@@ -709,13 +709,13 @@
         "kind": "discovery",
         "goal": 1,
         "species": 8,
-        "label": "Discover Cloudveil Koi in the fish atlas (previous discoveries count)."
+        "label": "Discover Cloudveil Koi in the fish atlas (previous discoveries count). Equivalent tide specimens count."
       },
       {
         "kind": "discovery",
         "goal": 1,
         "species": 9,
-        "label": "Discover Silver Taiji Koi in the fish atlas (previous discoveries count)."
+        "label": "Discover Silver Taiji Koi in the fish atlas (previous discoveries count). Equivalent tide specimens count."
       }
     ],
     "coins": 30,
@@ -738,13 +738,13 @@
         "kind": "discovery",
         "goal": 1,
         "species": 11,
-        "label": "Discover Jade Shoalfish in the fish atlas (previous discoveries count)."
+        "label": "Discover Jade Shoalfish in the fish atlas (previous discoveries count). Equivalent tide specimens count."
       },
       {
         "kind": "discovery",
         "goal": 1,
         "species": 12,
-        "label": "Discover Lantern Ray in the fish atlas (previous discoveries count)."
+        "label": "Discover Lantern Ray in the fish atlas (previous discoveries count). Equivalent tide specimens count."
       }
     ],
     "coins": 30,
@@ -767,13 +767,13 @@
         "kind": "discovery",
         "goal": 1,
         "species": 14,
-        "label": "Discover Slate Mackerel in the fish atlas (previous discoveries count)."
+        "label": "Discover Slate Mackerel in the fish atlas (previous discoveries count). Equivalent tide specimens count."
       },
       {
         "kind": "discovery",
         "goal": 1,
         "species": 15,
-        "label": "Discover Thunderjaw Pike in the fish atlas (previous discoveries count)."
+        "label": "Discover Thunderjaw Pike in the fish atlas (previous discoveries count). Equivalent tide specimens count."
       }
     ],
     "coins": 30,
@@ -796,7 +796,7 @@
         "kind": "harvest",
         "goal": 2,
         "species": 6,
-        "label": "Harvest 2 Emberfin Carp at this island's market."
+        "label": "Harvest 2 Emberfin Carp at this island's market. Equivalent tide specimens count."
       }
     ],
     "coins": 45,
@@ -819,7 +819,7 @@
         "kind": "harvest",
         "goal": 2,
         "species": 9,
-        "label": "Harvest 2 Silver Taiji Koi at this island's market."
+        "label": "Harvest 2 Silver Taiji Koi at this island's market. Equivalent tide specimens count."
       }
     ],
     "coins": 45,
@@ -842,7 +842,7 @@
         "kind": "harvest",
         "goal": 2,
         "species": 12,
-        "label": "Harvest 2 Lantern Ray at this island's market."
+        "label": "Harvest 2 Lantern Ray at this island's market. Equivalent tide specimens count."
       }
     ],
     "coins": 45,
@@ -865,7 +865,7 @@
         "kind": "harvest",
         "goal": 2,
         "species": 15,
-        "label": "Harvest 2 Thunderjaw Pike at this island's market."
+        "label": "Harvest 2 Thunderjaw Pike at this island's market. Equivalent tide specimens count."
       }
     ],
     "coins": 45,
@@ -1011,7 +1011,7 @@
       {
         "kind": "discovery",
         "goal": 1,
-        "label": "Record the Moon Mirrorfish in your atlas.",
+        "label": "Record the Moon Mirrorfish in your atlas. Equivalent tide specimens count.",
         "species": 10
       }
     ],
@@ -1042,7 +1042,7 @@
       {
         "kind": "discovery",
         "goal": 1,
-        "label": "Record a Lantern Ray in the atlas.",
+        "label": "Record a Lantern Ray in the atlas. Equivalent tide specimens count.",
         "species": 12
       }
     ],
@@ -1098,7 +1098,7 @@
       {
         "kind": "harvest",
         "goal": 2,
-        "label": "Harvest two Crimson Hornfish at Dragonhook's market.",
+        "label": "Harvest two Crimson Hornfish at Dragonhook's market. Equivalent tide specimens count.",
         "species": 7
       }
     ],
@@ -1157,7 +1157,7 @@
       {
         "kind": "harvest",
         "goal": 3,
-        "label": "Harvest three Lantern Rays at Jade Current's market.",
+        "label": "Harvest three Lantern Rays at Jade Current's market. Equivalent tide specimens count.",
         "species": 12
       },
       {

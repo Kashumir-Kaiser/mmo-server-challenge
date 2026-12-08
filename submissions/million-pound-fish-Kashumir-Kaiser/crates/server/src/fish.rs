@@ -1533,6 +1533,30 @@ mod tests {
         assert_eq!(game.accounts[&token].material,2);
     }
     #[test]
+    fn highest_tide_id_settles_harvests_and_survives_reconnect(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(148);
+        let (x,y,layer)=crate::harbor::arrival(4).unwrap();let at=Place{x,y,layer,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
+        for tick in [1,30]{
+            game.act(1,at,None,Action::Cast,tick,false,&mut rng);
+            {let f=game.fights.get_mut(&1).unwrap();f.species=33;f.weight=1800;f.value=621;f.remaining=1;
+                f.combat=crate::combat::Profile::for_species(33);f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+            game.resolve(1,tick+20,&mut rng);
+        }
+        let g=&game.accounts[&key];assert_eq!(g.species_seen,0);assert_eq!(g.ecology_seen,1<<11);assert_eq!(g.blueprints,8);
+        assert_eq!(g.quest_gear().species_seen,1<<15);assert_eq!(g.bag.last(),Some(&(1800,621,33)));assert_eq!(g.progression.xp,160);
+        let seen_updates=game.out.iter().filter(|(id,v)|*id==1&&v["type"]=="ecology"&&v["seen"]==json!(1<<11)).count();
+        assert_eq!(seen_updates,1);
+        let i=&crate::harbor::islands()[3];let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Harvest{revision:2,index:0},51,false,&mut rng);
+        assert_eq!(game.accounts[&key].regional_parts,[0,0,0,3]);assert_eq!(game.accounts[&key].material,10);
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},52,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="ecology"&&v["seen"]==json!(1<<11)));
+        assert_eq!(game.accounts[&key].species_seen,0);assert_eq!(game.accounts[&key].bag.len(),1);
+    }
+    #[test]
     fn regional_species_creel_and_harvest_are_authoritative(){
         let mut game=Fishery::default();let mut rng=SplitMix64(88);
         let (x,y,layer)=crate::harbor::arrival(1).unwrap();
