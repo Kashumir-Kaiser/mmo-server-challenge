@@ -25,7 +25,7 @@ export function paintCivilian(r,p,type,dir,frame){
    P([[7,9+bob],[17,9+bob],[19,18],[6,18]],body);R(9,11+bob,7,3,trim);
    R(8,4+bob,9,6,skin);R(7,2+bob,11,4,hair);R(9,2+bob,7,1,hi);R(15,6+bob,1,1,'#394750');
    R(5,11+bob+step,3,5,body);R(17,11+bob-step,3,5,body);R(5,15+bob+step,3,2,skin);R(17,15+bob-step,3,2,skin);
-   if(type===2){R(7,4+bob,3,7,hair);R(17,4+bob,2,6,hair);R(18,16,6,6,'#a57d50');R(19,14,4,2,'#dcbe85');}
+   if(type===2){R(7,4+bob,3,7,hair);R(17,4+bob,2,6,hair);}
    if(type===3){R(7,2,11,2,'#75654d');R(5,4,16,1,'#615742');R(9,12,7,6,'#b39870');R(9,12,1,6,'#8b795d');}
    if(elder){R(8,7+bob,8,2,'#c4c3ac');R(20,12,2,11,'#9c7850');R(18,11,4,2,'#bda47a');R(8,10,10,2,trim);}
  }

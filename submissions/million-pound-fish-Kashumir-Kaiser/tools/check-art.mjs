@@ -318,6 +318,16 @@ for(let t=0;t<6400;t+=100){
 }
 const fisher=schedules.get(16),fishing=fisher.segments.find(q=>q.activity==='fish');
 assert(fishing.end-fishing.start>=16000);assert.equal(mask(Math.floor(fishing.a.x/25),Math.floor(fishing.a.y/25)+1),2,'Fishing stop must have adjacent water');
+// Check the actual animated float pixels in every waiting/reeling phase.
+// The pier's boarding slip is nearby but is not the intended fishing water.
+for(let t=1000;t<8400;t+=53){
+ let float=null;
+ paintTownActivity({fillStyle:'',fillRect(x,y,w,h){if(this.fillStyle==='#d69569'&&w===3&&h===3)float=[x+1,y+1];}},{px:0,py:0,dir:0,job:12,activity:'fish',activityAge:t},()=>{});
+ assert(float);
+ assert.equal(mask(Math.floor((fishing.a.x*1.28+float[0])/32),Math.floor((fishing.a.y*1.28+float[1])/32)),2,'Float landed outside open water');
+}
+const flowerBeds=new Set(STARTER_TOWN.props.filter(p=>p[2]==='bed').map(([x,y])=>x+':'+y));
+for(const q of schedules.get(9).segments.filter(q=>q.activity==='water'))assert(flowerBeds.has(Math.floor(q.a.x/25)+':'+(Math.floor(q.a.y/25)+1)),'Watering stop must face a garden bed');
 // All new people are visible on their authored routes and can be clicked.
 assert.equal(a.town(0,1862.5,1862.5,0,true).length,0,'No phantom villages in empty sectors');
 const {x:cx,y:cy}=cellCenter([377,305]);

@@ -126,8 +126,8 @@ export function paintTownActivity(g,npc,blit){
   R(5,-13,5,3,'#638b65');R(9,-11,2,3,skin);
   R(10,tilt?-7:-10,7,5,'#4b7f87');R(11,tilt?-7:-10,5,1,'#97b9af');
   R(9,tilt?-9:-12,3,3,'#6f9e9e');
-  line(sign*16,tilt?-5:-9,sign*21,tilt?-3:-12,'#56838a');
-  if(tilt){for(let i=0;i<3;i++)R(20+i, -2+(i%2),1,2,'#9ac5bf');R(17,2,7,1,'#64865e');}
+  line(sign*16,tilt?-5:-9,sign*(tilt?10:21),tilt?9:-12,'#56838a');
+  if(tilt){for(let i=0;i<4;i++){const v=11+i*4+phase%2;R(9-i,v,1,2,'#9ac5bf');}R(5,24,6,1,'#6a9c85');}
  }else if(activity==='tools'||activity==='saw'){
   if(activity==='tools'){R(9,-8,6,6,'#8b674b');R(10,-10,4,2,'#a9865a');R(12,-13,2,5,'#8e9f99');}
   else {const u=phase%2?10:8;R(7,-4,14,3,'#a77a4d');R(u,-11,3,5,'#8b613e');R(u+2,-8,8,2,'#a4b4ac');for(let i=0;i<4;i++)R(u+3+i*2,-6,1,1,'#778780');}
@@ -149,7 +149,7 @@ export function paintTownActivity(g,npc,blit){
   R(5,-12,5,3,'#817360');R(9,-12,3,3,skin);
   line(sign*10,-11,tipX,tipY,'#b18f5f');
   if(activity==='fish'){
-   const bobX=sign*(20+Math.round(6*swing)),bobY=30+(phase%2);
+   const bobX=sign*(8+Math.round(4*swing)),bobY=30+(phase%2)-(reeling?Math.round(10*(t-7000)/1400):0);
    // The terminal pier cell has water immediately to its south. During
    // the cast the float travels toward that water, then stays there.
    const v=casting?Math.round(-9+(bobY+9)*t/1000):bobY;

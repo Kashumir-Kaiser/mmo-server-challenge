@@ -360,7 +360,7 @@ export function createWorldArt(ctx, mask, village) {
     if(job===2){const y=13-action;r(2,y+2,9,2,'#8c694d');r(4,y-1,3,3,'#ecddac');r(8,y,2,2,'#c6976d');}
     if(job===3){r(10,10,5,1,'#e4bf76');r(12,11,2,2,'#e4bf76');r(hand,work?7:15,3,3,skin);}
     if(job===4){r(dir?3:20,13,2,10,'#8c6a48');r(dir?3:18,13,4,1,'#c0a477');}
-    if(job===5){r(6,12+bob,12,9,'#73573c');r(7,13+bob,10,7,'#c69b64');r(7,13+bob,10,1,'#eed2a0');r(9,15+bob,1,5,'#8e6b47');r(15,15+bob,1,5,'#8e6b47');}
+    if(job===5&&walk){r(6,12+bob,12,9,'#73573c');r(7,13+bob,10,7,'#c69b64');r(7,13+bob,10,1,'#eed2a0');r(9,15+bob,1,5,'#8e6b47');r(15,15+bob,1,5,'#8e6b47');}
     if(job===6){const x=dir?2:17;r(x,15+bob,7,5,'#aa7d52');r(x+1,13+bob,5,1,'#d6b480');r(x,17+bob,7,1,'#e2bf8c');}
   }))));
   for(let type=0;type<5;type++)towns[9+type]=Array.from({length:2},(_,dir)=>Array.from({length:3},(_,f)=>sprite(25,25,(r,p)=>paintCivilian(r,p,type,dir,f))));
