@@ -15,6 +15,7 @@
     <button id="pack" aria-label="Inventory (I)" title="Inventory · I"><canvas width="12" height="12"></canvas><kbd>I</kbd></button>
     <button id="crew" aria-label="Nearby anglers (P)" title="Nearby anglers · P"><canvas width="12" height="12"></canvas><kbd>P</kbd></button>
     <button id="skill-tree" aria-label="Skill tree (K)" title="Skill tree · K"><canvas width="12" height="12" aria-hidden="true"></canvas><kbd>K</kbd></button>
+    <button id="dev-button" type="button" hidden title="Local development tools (F2)" aria-label="Local development tools (F2)">DEV <kbd>F2</kbd></button>
   </nav>
   <div id="bearing"><span class="compass-disc"><span id="arrow" aria-hidden="true">↑</span></span><div><small id="bearing-direction">N</small><strong id="objective">Pier</strong><small id="bearing-distance">—</small></div></div>
   <div id="messages"><strong id="activity">Ready to cast</strong><p id="notice" role="status">Meet Old Tern to begin your first-fish quest.</p></div>
@@ -53,6 +54,19 @@
   <aside id="catch-result" role="status" hidden><canvas id="catch-art" width="114" height="60" aria-hidden="true"></canvas><div><strong id="catch-title"></strong><b id="catch-weight"></b><span id="catch-detail"></span><small id="catch-score"></small></div></aside>
   <section id="panel" role="dialog" aria-labelledby="panel-title" hidden>
     <header class="panel-heading"><div><small class="panel-kicker">ANGLER'S COMPANION</small><h2 id="panel-title"></h2></div><button id="close" aria-label="Close panel">× <kbd>Esc</kbd></button></header>
+    <div id="dev-panel" hidden>
+      <p class="dev-warning">LOCAL SANDBOX · Not a competition account. Changes affect only your current test account.</p>
+      <div class="section-title"><h3>Account presets</h3><small>Server-authoritative</small></div>
+      <button type="button" class="dev-preset" data-dev-preset="everything"><strong>Everything / restock</strong><small>1,000,000 coins, max gear, all techniques, quests, permits, fittings, title and sample fish.</small></button>
+      <button type="button" class="dev-preset" data-dev-preset="progression"><strong>Funded progression</strong><small>Skiff and supplies unlocked. Start school quests and equipment upgrades from scratch. Available on land or sea.</small></button>
+      <button type="button" class="dev-preset" data-dev-preset="fresh"><strong>Fresh start</strong><small>Remove fishing progress and inventory. Jump to Ternhaven first.</small></button>
+      <button type="button" class="dev-preset" data-dev-preset="bosses"><strong>Reset regional bosses</strong><small>Clear first-clear records and cooldowns without removing permits or equipment.</small></button>
+      <div class="section-title"><h3>Test location</h3><small>Dev-only instant jump</small></div>
+      <label class="ferry-select-label" for="dev-destination">Destination</label><select id="dev-destination" class="ferry-select"></select>
+      <button type="button" id="dev-jump">Jump to location</button>
+      <p class="muted-note">Leave any fishing encounter before using a preset or jumping. A jump discards any current ferry ticket.</p>
+      <p id="dev-feedback" role="status" aria-live="polite"></p>
+    </div>
     <div id="inventory" hidden>
       <div class="stats ledger-stats"><span><small>CREEL</small><b id="catchCount">0</b><small>fish</small></span><span><small>PURSE</small><b id="cash">0</b><small>coins</small></span><span><small>SUPPLIES</small><b id="mat">0</b><small>materials</small></span></div>
       <nav class="ledger-tabs" aria-label="Inventory sections"><button type="button" data-ledger="creel" aria-pressed="true">Creel</button><button type="button" data-ledger="journal" aria-pressed="false">Journal</button><button type="button" data-ledger="appearance" aria-pressed="false">Angler</button><button type="button" data-ledger="quests" aria-pressed="false">Quests</button><button type="button" data-ledger="species" aria-pressed="false">Fish atlas</button></nav>

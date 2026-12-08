@@ -2,6 +2,7 @@ import { createWorldArt, CAST_MS } from "./art.js";
 import { lakeDepthName } from "./deep-art.js";
 import { landingDuration } from "./boss-art.js";
 import {createFerryNavigator,ferryDistance} from './ferry-route.js';
+import {DEV_LOCATIONS,canDevJump,canDevPreset} from './dev-ui.js';
 import {BOSSES,bossById,bossNear,bossPosition,bossAvailability,bossPermitted,bossCleared,bossPhase} from './boss-catalog.js';
 import { islandIdentity } from "./coastal-art.js";
 import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFootprints } from "./character-art.js";
@@ -59,6 +60,7 @@ const mask = (cx, cy) =>
     16,
   );
 let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
+let devMode=false,devPending=null;
 const skillUI=createSkillUI($,(op,args)=>act(op,args));skillUI.reset();
 const advancedChecks=createAdvancedChecks($,()=>fight,()=>elapsed(),()=>log,()=>sent,submitCheck);advancedChecks.reset();
 const chart=harborChart($("minimap"),$("big-map"),localStorage);
@@ -93,9 +95,10 @@ function ferryOrigin(){
 function atCaptain(){return ferryOrigin()!==null;}
 let ferryPending=null,ferryRide=null,ferryFinish=null,lastFerryOrigin=null,activeMaster=null,activeQuestId=null,masterPending=null,questRefreshAt=-Infinity,schoolLedgerStamp="",supplyPending=null;
 function showPanel(id){
+  if(id==="dev-panel"&&!devMode)return;
   panel=id;
   $("panel").hidden=!id;
-  for(const name of ["inventory","shop","social","chart","head-chat","skills","ferry","master-chat"])$(name).hidden=name!==id;
+  for(const name of ["inventory","shop","social","chart","head-chat","skills","ferry","master-chat","dev-panel"])$(name).hidden=name!==id;
   if(!id){document.activeElement?.blur();return;}
   closeTalk();keys.clear();move();
   $("panel").dataset.panel=id;
@@ -103,7 +106,8 @@ function showPanel(id){
   if(id==="ferry")renderFerry();
   if(id==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);
   if(id==="master-chat")renderMaster();
-  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head",skills:"Skill tree",ferry:"Inter-island ferry","master-chat":activeMaster?.name??"Fishing master"}[id];
+  if(id==="dev-panel")renderDev();
+  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head",skills:"Skill tree",ferry:"Inter-island ferry","master-chat":activeMaster?.name??"Fishing master","dev-panel":"Local testing tools"}[id];
   if(id==="inventory"){selectLedger("creel");act("bag",{page:0});const slot=$("inventory").querySelector('[data-slot="0"]');if(slot){slot.focus({preventScroll:true});return;}}
   if(id==="chart"){chart.recenter(x,y);mapAt=-Infinity;}
   if(id==="head-chat"){headMenu();($("quest-choice").disabled?$("help-choice"):$("quest-choice")).focus({preventScroll:true});return;}
@@ -119,6 +123,38 @@ $("pack").onclick=()=>showPanel(panel==="inventory"?null:"inventory");
 $("crew").onclick=()=>showPanel(panel==="social"?null:"social");
 $("skill-tree").onclick=()=>{if(me)showPanel(panel==="skills"?null:"skills");};
 $("close").onclick=()=>showPanel(null);
+const devDest=$("dev-destination");
+for(const loc of DEV_LOCATIONS){const option=document.createElement("option");option.value=String(loc.id);option.textContent=loc.label;devDest.append(option);}
+function renderDev(){
+  const available=devMode&&!!me&&!!inventory&&!fight&&!devPending;
+  for(const button of $("dev-panel").querySelectorAll("[data-dev-preset]"))button.disabled=!canDevPreset(button.dataset.devPreset,layer,available);
+  for(const option of devDest.options)option.disabled=!canDevJump(Number(option.value),inventory);
+  if(devDest.selectedOptions[0]?.disabled)devDest.value="0";
+  devDest.disabled=!available;
+  $("dev-jump").disabled=!available||!canDevJump(Number(devDest.value),inventory);
+  $("dev-button").hidden=!devMode;
+  $("dev-button").disabled=!me||!!fight;
+}
+function devRequest(op,args){
+  if(!devMode||!me||!inventory||fight||devPending||sock?.readyState!==1)return;
+  if(ferryRide)pauseFerry("Crossing paused.");
+  keys.clear();moveVector(0,0);
+  devPending={op,at:performance.now()};
+  $("dev-feedback").textContent="Awaiting server confirmation…";renderDev();
+  act(op,args);
+}
+$("dev-button").onclick=()=>{if(devMode&&me&&!fight)showPanel(panel==="dev-panel"?null:"dev-panel");};
+for(const button of $("dev-panel").querySelectorAll("[data-dev-preset]"))button.onclick=()=>{
+  const preset=button.dataset.devPreset;
+  if(!canDevPreset(preset,layer,devMode&&!!inventory&&!fight&&!devPending))return;
+  if(preset!=="bosses"&&!window.confirm("Replace this local test account's fishing progress and inventory with the selected preset?"))return;
+  devRequest("dev_preset",{preset});
+};
+devDest.onchange=renderDev;
+$("dev-jump").onclick=()=>{
+  const destination=Number(devDest.value);
+  if(canDevJump(destination,inventory))devRequest("dev_jump",{destination});
+};
 $("fight-crew").onclick=()=>showPanel("social");
 $("leave-line").onclick=()=>act("leave");
 $("prev").onclick=()=>act("bag",{page:bagPage-1});
@@ -185,7 +221,7 @@ function connect() {
     buffer = b.slice(i);
   };
   ws.onclose = () => {
-    me = 0;
+    me = 0;devMode=false;devPending=null;$("dev-button").hidden=true;$("dev-feedback").textContent="";
     peers.clear();visibility.reset();
     keys.clear();
     lastMove = "";
@@ -294,6 +330,12 @@ function finish() {
   $("cast").textContent = "Cast a line";
 }
 function game(m) {
+  if(m.type==="dev_mode"){
+    devMode=m.enabled===true;renderDev();
+    if(devMode){$("connection").textContent="● LOCAL DEV";note("Sandbox account ready. Use DEV or F2 to replenish, reset or jump to a test location.");}
+    else if(panel==="dev-panel")showPanel(null);
+    return;
+  }
   if (m.type === "busy") {
     castRequest.clear();
     note(
@@ -316,6 +358,7 @@ function game(m) {
   }
   if (m.type === "inventory") {
     inventory=m;
+    if(devMode)renderDev();
     if(ferryFinish&&m.ferry_ticket==null){ferryFinish=null;}
     if(ferryRide&&m.ferry_ticket!==ferryRide.destination)pauseFerry('Passage completed.');
     if(ferryPending&&m.ferry_order===ferryPending.order+1&&m.ferry_ticket===ferryPending.destination){
@@ -370,6 +413,11 @@ function game(m) {
         : m.deep?"Diving gear ready. Sail northwest to the Leviathan Trench.":"Improve your first blank to unlock diving in the Leviathan Trench.";
   }
   if (m.type === "notice") {
+    if(devMode&&m.text.startsWith("Dev:")){
+      const jumped=devPending?.op==="dev_jump"&&m.text==="Dev: Arrived at test location.";
+      devPending=null;$("dev-feedback").textContent=m.text.slice(5);renderDev();
+      if(jumped&&panel==="dev-panel"){showPanel(null);footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.transition=null;mapAt=-Infinity;}
+    }
     castRequest.reject(m.text);
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
@@ -557,6 +605,7 @@ for (const event of ["keydown", "keyup"])
     if (!me || e.target.tagName === "INPUT") return;
     const k = direction(e.key.toLowerCase());
     const press=event==="keydown"&&!e.repeat;
+    if(press&&k==="f2"&&devMode&&!fight){e.preventDefault();showPanel(panel==="dev-panel"?null:"dev-panel");return;}
     if(k==="escape"&&press){e.preventDefault();if(panel)showPanel(null);else if(fight)act("leave");else if(ferryRide)pauseFerry("Crossing paused.");else closeTalk();return;}
     if(press&&(k==="p"||k==="k"||(!fight&&(k==="i"||k==="m")))){
       e.preventDefault();
@@ -1101,6 +1150,7 @@ function scene(now) {
     chart.render(x,y,peers,target,panel==="chart",layer);mapAt=now;
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
+  if(devPending&&now-devPending.at>8000){devPending=null;$("dev-feedback").textContent="No confirmation. Check your account before retrying.";if(devMode)renderDev();}
   if(ferryRide||inventory?.ferry_ticket!=null)renderFerryControls();
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
