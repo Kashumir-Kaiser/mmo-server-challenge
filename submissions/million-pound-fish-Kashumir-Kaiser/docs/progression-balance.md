@@ -77,4 +77,4 @@ All 36 component refinements together cost 21,120 coins, 768 common materials, 3
 
 Four mythical recipes together require an additional 10,000 coins, 170 materials, 80 regional parts, eight guardian cores and four Leviathan essence, excluding the prerequisite +3 legendary masterworks. Their benefits are contextual rather than a further global tier of upgrades. New relic state is transmitted separately; the kit tuple still has four slots and one 16-bit ownership mask. The endgame resource requirement is optional and provisional until live testing.
 
-Worst-case modeled inventory size with all four mythical slots active is 1,292 bytes including framing; the separate maximum relic record is 54 bytes including framing. Rust packet-size regressions cover both. No new state is sent on ordinary movement ticks.
+Worst-case modeled inventory size with all four mythical slots active is 1,292 bytes including framing; the separate maximum relic record is 48 bytes including framing. Rust packet-size regressions cover both. No new state is sent on ordinary movement ticks.

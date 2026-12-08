@@ -346,6 +346,9 @@ async def main(url):
         await fish([deep], deep, boss=True)
         gain=deep.latest['payout']['xp']
         assert gain>=700
+        assert deep.latest['payout']['abyssal_essence'] and deep.latest['payout']['new_schematics']
+        await deep.until(lambda: deep.latest.get('relics',{}).get('record',[0,0])[:2]==[15,1])
+        relic_record=list(deep.latest['relics']['record'])
         await deep.until(lambda: deep.latest['progression']['record']['xp']==before+gain)
         record=dict(deep.latest['progression']['record'])
         assert record['best']==1_000_000
@@ -371,6 +374,8 @@ async def main(url):
         restored = await Angler.open(url, token)
         players.append(restored)
         assert restored.latest['inventory']['fish'][0] == 1_000_000
+        await restored.until(lambda: 'relics' in restored.latest)
+        assert restored.latest['relics']['record']==relic_record
         assert restored.latest['progression']['record']==record
         assert restored.latest['inventory']['boat'] and restored.latest['inventory']['deep']
         balance=restored.latest['inventory']['cash']
@@ -387,7 +392,7 @@ async def main(url):
         await restored.until(lambda: 'Creel changed' in restored.latest.get('notice', {}).get('text', ''))
         assert restored.latest['inventory']['count'] == remaining
         assert restored.latest['inventory']['cash'] == balance+10_000
-        print('All three boss phases landed, reconnect restored the trophy and cultivation record, sale credited exactly once.')
+        print('All three boss phases landed, reconnect restored the trophy and cultivation record, relics preserved, sale credited exactly once.')
     finally:
         await asyncio.gather(*(p.close() for p in players), return_exceptions=True)
 
