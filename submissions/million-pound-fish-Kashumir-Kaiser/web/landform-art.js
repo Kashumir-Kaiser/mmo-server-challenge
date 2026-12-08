@@ -101,16 +101,39 @@ export function paintFormation(g,sx,sy,x,y,occupied,kind){
  if(kind==='reef')paintSubmergedShelf(g,sx,sy,x,y,occupied);
  else paintProjectedFormation(g,sx,sy,x,y,occupied,kind);
 }
-export function paintSlope(g,sx,sy,x,y,level,height,theme=0){
- // Bilinear heights sampled from real neighbors, including tree cells.
- const samples=Array.from({length:3},(_,j)=>Array.from({length:3},(_,i)=>height(x+i-1,y+j-1)));
- const low=[['#91a36a','#8a9c65','#80905d'],['#78a593','#779d8d','#718e80'],['#65a36c','#709a68','#799363'],['#64766f','#6c7a71','#78867e']][theme]??['#91a36a','#8a9c65','#80905d'];
- const high=['#888a79','#929386','#a4a396','#b5b2a3','#c4c0af','#d3cdba'];
- for(let v=0;v<32;v+=2)for(let u=0;u<32;u+=2){
-   const a=(u+1)/32-.5,b=(v+1)/32-.5,i=a<0?0:1,j=b<0?0:1,f=a<0?a+1:a,t=b<0?b+1:b;
-   const z=(samples[j][i]*(1-f)+samples[j][i+1]*f)*(1-t)+(samples[j+1][i]*(1-f)+samples[j+1][i+1]*f)*t;
-   const X=x*32+u,Y=y*32+v,n=materialNoise(X,Y),s=z+(n-.5)*1.5;
-   g.fillStyle=s<4?low[clamp(Math.floor(s),0,2)]:high[clamp(Math.floor((s-4)*.72),0,5)];
-   g.fillRect(sx+u,sy+v,2,2);
+// Walkable slopes are lit according to their normal instead of being painted
+// in concentric elevation rings. Quantized palettes are built once per biome.
+const slopePalettes=new Map();
+function slopePalette(grass){
+ let cached=slopePalettes.get(grass);if(cached)return cached;
+ const rgb=c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16));
+ const a=rgb(grass),b=rgb('#9f9c88');
+ cached=Array.from({length:13},(_,m)=>Array.from({length:11},(_,l)=>{
+  const t=m/12,q=(l-5)*4;
+  return '#'+a.map((c,i)=>clamp(Math.round(c+(b[i]-c)*t+q),0,255).toString(16).padStart(2,'0')).join('');
+ }));
+ slopePalettes.set(grass,cached);return cached;
+}
+export function paintSlope(g,sx,sy,x,y,level,height,theme=0,grass){
+ const base=grass??['#90a36a','#78a593','#65a36c','#64766f'][theme]??'#90a36a';
+ const palette=slopePalette(base);
+ const samples=Array.from({length:5},(_,j)=>Array.from({length:5},(_,i)=>height(x+i-2,y+j-2)));
+ const mix=(a,b,t)=>a+(b-a)*t;
+ const at=(i,j)=>samples[j][i],gx=(i,j)=>(at(i+1,j)-at(i-1,j))*.5,gy=(i,j)=>(at(i,j+1)-at(i,j-1))*.5;
+ for(let v=0;v<32;v+=2){
+  let last='',run=0;
+  for(let u=0;u<=32;u+=2){
+   let c='';
+   if(u<32){
+    const a=(u+1)/32-.5,b=(v+1)/32-.5,i=a<0?1:2,j=b<0?1:2,f=a<0?a+1:a,t=b<0?b+1:b;
+    const bilinear=fn=>mix(mix(fn(i,j),fn(i+1,j),f),mix(fn(i,j+1),fn(i+1,j+1),f),t);
+    const z=bilinear(at),dx=bilinear(gx),dy=bilinear(gy),X=x*32+u,Y=y*32+v;
+    const n=smooth(X,Y,46)*.75+smooth(X+37,Y-21,22)*.25;
+    const material=clamp((z-1.4+(n-.5)*2.4)/7.6,0,1);
+    const light=clamp(Math.round(5+dy*1.9+dx*.75+(n-.5)*2.4),0,10);
+    c=palette[Math.round(material*12)][light];
+   }
+   if(c!==last){if(last){g.fillStyle=last;g.fillRect(sx+run,sy+v,u-run,2);}run=u;last=c;}
+  }
  }
 }
