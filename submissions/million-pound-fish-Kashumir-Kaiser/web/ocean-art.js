@@ -63,9 +63,9 @@ export function createOceanArt(atlas,g,y0){
   ctx.fillStyle='#35484a';ctx.fillRect(u-3,v-5,7,8);ctx.fillStyle=self?'#e0b577':'#9eaf9b';ctx.fillRect(u-2,v-4,5,4);ctx.fillStyle='#e5bb8d';ctx.fillRect(u-2,v-8,5,4);ctx.fillStyle='#456c70';ctx.fillRect(u-4,v-9,9,2);
   const smoke=(now%1000)/1000;ctx.fillStyle='#aebfba';const sx=px+(dir===2?-20:dir===1?20:0),sy=by-39;ctx.fillRect(Math.round(sx+smoke*9),Math.round(sy-smoke*10),4,2);
  }
- function sky(ctx,now,worldX,worldY,ox,oy,w,h,night,shadow=false){
-  if(night>.7)return;const span=600,drift=(now*.018)%span,ax=Math.floor((worldX-drift)/span),ay=Math.floor(worldY/span);
-  const before=ctx.globalAlpha??1;ctx.globalAlpha=before*(shadow?.12:.24)*(1-night);
+ function sky(ctx,now,worldX,worldY,ox,oy,w,h,night,shadow=false,weather=null){
+  if(night>.7)return;const span=600,drift=now*.018,ax=Math.floor((worldX-drift)/span),ay=Math.floor(worldY/span);
+  const cloud=weather?.cloud??.35,before=ctx.globalAlpha??1;ctx.globalAlpha=before*(shadow?.06+.12*cloud:.12+.28*cloud)*(1-night);
   for(let a=ax-2;a<=ax+2;a++)for(let b=ay-2;b<=ay+2;b++){const seed=hash(a,b);if(seed%3===0)continue;const px=ox+(a*span+drift+seed%340)*1.28,py=oy+(b*span+120+(seed>>>9)%300)*1.28;if(px<-200||py<-100||px>w+80||py>h+80)continue;
    if(shadow){ctx.fillStyle='#183d47';for(const [u,v,ww,hh] of [[0,12,72,14],[12,4,52,28],[30,0,35,36]])ctx.fillRect(Math.round(px+u+20),Math.round(py+v+22),ww,hh);}
    else draw(ctx,clouds[seed%3],px,py,1.35);

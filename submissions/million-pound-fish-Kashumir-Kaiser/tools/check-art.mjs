@@ -16,6 +16,7 @@ import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame,paintFlag
 import {CENTRAL_ISLANDS,centralCell,centralBounds} from '../web/central-islands.js';
 import {masterHomeAt} from '../web/masters.js';
 import {sunProjection,projectedPolygons,createShadowPlan,rasterizeShadowChunk,paintShadowChunk,paintActorShadow} from '../web/shadow-art.js';
+import {WEATHER_MODES,weatherAt,lightningAt,paintWeather,paintRainImpact} from '../web/weather-art.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
 import {paintBeach,beachTransition} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter,ISLAND_BOUNDS,oceanRock} from '../web/world-layout.js';
@@ -350,6 +351,36 @@ for(const [k,list] of shadowPlan.bins){
   for(let v=y/2;v<(y+h)/2;v++)for(let u=x/2;u<(x+w)/2;u++){const k=v*128+u;assert.equal(mask[k],0);mask[k]=1;}
  }
 }
+// Real regional weather must be continuous across spatial and temporal
+// cells, bounded, deterministic, and support all five natural conditions.
+const naturalWeather=new Set();
+for(let t=0;t<105000*28;t+=17771)for(let x=0;x<=10000;x+=1000)for(let y=0;y<=10000;y+=2000){
+ const a=weatherAt(t,x,y),b=weatherAt(t+50,x+2,y+2);
+ naturalWeather.add(a.mode);assert.deepEqual(a,weatherAt(t,x,y));
+ for(const k of ['cloud','rain','fog','storm','wind']){assert(a[k]>=0&&a[k]<=1);assert(Math.abs(a[k]-b[k])<.025,'Weather front jumped');}
+}
+assert.equal(naturalWeather.size,5,'Natural weather must actually visit every condition');
+for(const mode of WEATHER_MODES.slice(1)){
+ const w=weatherAt(0,0,0,mode);assert.equal(w.mode,mode);assert.deepEqual(w,weatherAt(999999,8500,9000,mode));
+ let maxDrops=0,impacts=0;
+ for(let t=0;t<24000;t+=137){
+  const g={globalAlpha:.7,fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger));assert(x>=0&&y>=0&&w>0&&h>0&&x+w<=384&&y+h<=256);assert(this.globalAlpha>=0&&this.globalAlpha<=.7+1e-9);}};
+  const drops=paintWeather(g,{now:t,ox:-1234,oy:-5678,W:384,H:256},w,t);
+  assert.equal(g.globalAlpha,.7);assert(drops<=96);maxDrops=Math.max(maxDrops,drops);
+  if(paintRainImpact({globalAlpha:1,fillRect(x,y,w,h){assert(x>=-15&&x+w<=16&&y>=-15&&y+h<=16);}},0,0,0,t,w))impacts++;
+  assert(lightningAt(t,w.storm)>=0&&lightningAt(t,w.storm)<=.12);
+ }
+ if(mode==='rain'||mode==='storm'){assert(maxDrops>10);assert(impacts>0);}else{assert.equal(maxDrops,0);assert.equal(impacts,0);}
+}
+assert.equal(lightningAt(1000,0),0);
+const weatherCamera=cellCenter([391,303]);
+assert(a.setWeatherOverride('storm'));a.world(800,weatherCamera.x,weatherCamera.y,1,false,DAY_MS*.52);
+assert.equal(a.lightState().weather.mode,'storm');
+assert(a.lightState().sun.alpha<coastalLight(DAY_MS*.52).sun.alpha*.3);
+const weatherReads=maskReads;
+for(let t=900;t<2400;t+=97)a.world(t,weatherCamera.x,weatherCamera.y,1,false,DAY_MS*.52);
+assert.equal(maskReads,weatherReads,'Weather must not scan the terrain each frame');
+assert(!a.setWeatherOverride('invalid'));assert(a.setWeatherOverride('auto'));
 // Island identities, regional palettes, bounded light and actual sorted draws.
 const names=new Set(),regions=new Set();
 for(const [x,y] of STARTER_SECTORS){const v=islandIdentity(x,y);names.add(v.name);regions.add(v.theme);assert.equal(v.id,y*3+x);}

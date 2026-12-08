@@ -12,6 +12,7 @@ import { sceneryBounds } from './visibility.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from './vegetation-art.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame} from './ambient-art.js';
 import {createShadowPlan,paintShadowChunk} from './shadow-art.js';
+import {WEATHER_MODES,weatherAt,paintWeather,paintRainImpact} from './weather-art.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter } from './world-layout.js';
 import { paintBeach, beachTransition, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralHeight,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
@@ -510,7 +511,8 @@ export function createWorldArt(ctx, mask, village) {
     blit(g,s,x,y,scale);g.fillStyle=hatStyles[visualIndex(style,4)].color;g.fillRect(x+7*scale,y+2*scale,3*scale,scale);
   }
   const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt(),palms=createPalmArt(sprite);
-  let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0,skyView=null;
+  let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0,skyView=null,weatherOverride='auto';
+  function setWeatherOverride(mode){if(!WEATHER_MODES.includes(mode))return false;weatherOverride=mode;return true;}
   function fishPortrait(target,weight,species){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
     if(weight===1000000){bossArt.portrait(g,target.width,target.height);return;}
@@ -643,11 +645,13 @@ export function createWorldArt(ctx, mask, village) {
     if(!c.scenery)c.scenery=[];else c.scenery.length=0;
     for(const item of vegetation.bins.get(key)||[])c.scenery.push(item);
     if(!c.ambient)c.ambient=[];else c.ambient.length=0;
+    if(!c.weatherWater)c.weatherWater=[];else c.weatherWater.length=0;
     for(let j=0;j<CHUNK;j++)for(let i=0;i<CHUNK;i++){
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
       const d=districtCell(x,y),theme=arterialRoad(x,y)||starterProp(x,y)||pierPart(x,y)?0:d?islandIdentity(d.ix,d.iy).theme:0;
       const decor=(kind,u,v,extra={})=>c.scenery.push({kind,x:sx+u,y:sy+v,theme,seed:h,...extra});
       const region=centralCell(x,y);
+      if(!submerged&&!region&&!pierPart(x,y)&&(m===2||m===6)&&h%2===0)c.weatherWater.push([sx+16,sy+16,h]);
       if(oceanRock(x,y)){blit(g,water[0][h%4],sx,sy);paintOceanRock(g,sx,sy,x,y,h);}
       else if(region&&m!==10){
         const i=region.island,kind=region.kind,t=i.theme,beach=centralBeach(x,y),tile=coastTile(x,y);
@@ -732,7 +736,10 @@ export function createWorldArt(ctx, mask, village) {
   }
   function world(now,x,y,layer,defer=false,clock=now){
     W=ctx.canvas?.width||384; H=ctx.canvas?.height||256;
-    light=coastalLight(clock);light.wind=windAt(now,x*SCALE,y*SCALE);lightNow=now;visibleLamps.length=0;visibleGulls.length=0;seenAmbient.clear();
+    light=coastalLight(clock);light.weather=weatherAt(clock,x,y,weatherOverride);
+    light.wind=windAt(now,x*SCALE,y*SCALE,light.weather.wind);
+    light.sun.alpha*=1-.82*light.weather.cloud;
+    lightNow=now;visibleLamps.length=0;visibleGulls.length=0;seenAmbient.clear();
     const sceneItems=[];seenVegetation.clear();
     const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
@@ -744,9 +751,9 @@ export function createWorldArt(ctx, mask, village) {
     // Project over ground before any characters or scenery; static shadow
     // rasters share the existing chunk lifetime and do not need canvases.
     if(!deep&&light.sun.alpha>.002)for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)paintShadowChunk(ctx,chunks.get(cy*64+cx),shadowPlan,cx,cy,ox,oy,light.sun);
-    skyView=deep?null:{now,x,y,ox,oy,W,H};
-    if(skyView)schoolArt.ocean.sky(ctx,now,x,y,ox,oy,W,H,light.night,true);
-    const seaPhase=Math.floor(now/220);
+    skyView=deep?null:{now,x,y,ox,oy,W,H,clock};
+    if(skyView)schoolArt.ocean.sky(ctx,now,x,y,ox,oy,W,H,light.night,true,light.weather);
+    const seaPhase=Math.floor(now/220);let rainImpacts=0;
     // Gulls are tied to island circuits, not the current chunk. Check only
     // sectors whose flight envelopes can intersect the viewport.
     if(!deep&&light.night<=.7){
@@ -769,6 +776,11 @@ export function createWorldArt(ctx, mask, village) {
       if(deep)for(const anchor of c.deep)deepArt.animate(ctx,anchor,bx,by,now,W,H);
       else {
         for(const anchor of c.ambient)coastArt.surface(ctx,anchor,bx,by,now,light,W,H);
+        if(light.weather.rain>.04&&rainImpacts<36)for(const [u,v,seed] of c.weatherWater){
+          if(rainImpacts>=36)break;
+          const px=bx+u,py=by+v;if(px<-10||py<-6||px>W+10||py>H+6)continue;
+          if(paintRainImpact(ctx,px,py,seed,now,light.weather))rainImpacts++;
+        }
         for(const a of ambientPlan.bins.get(cy*64+cx)||[]){
           if(seenAmbient.has(a.id)||!ambientVisible(a,ox,oy,W,H))continue;
           seenAmbient.add(a.id);
@@ -791,11 +803,11 @@ export function createWorldArt(ctx, mask, village) {
           sceneItems.push({y:foot,kind:item.kind,key:plant?'plant:'+item.vegetationId:'scenery:'+item.kind+':'+(px-ox)+':'+(py-oy),bounds:plant?{left:px,top:py,right:px+item.w,bottom:py+item.h}:sceneryBounds(item.kind,px,py),draw:()=>{
             if(item.kind==='home'){if(item.master)masterArt.drawHall(ctx,item.master,px,py);else {blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}}
             else if(item.kind==='schoolhome')schoolArt.house(ctx,item.theme,item.job,px,py,item.master);
-            else if(item.kind==='schooltree')schoolArt.tree(ctx,item.theme,px,py,item.variant,item.w,item.h,windAt(now,px-ox,py-oy));
-            else if(item.kind==='schoolfeature')schoolArt.feature(ctx,item.theme,item.feature,px,py,now,item.seed,windAt(now,px-ox,py-oy));
+            else if(item.kind==='schooltree')schoolArt.tree(ctx,item.theme,px,py,item.variant,item.w,item.h,windAt(now,px-ox,py-oy,light.weather.wind));
+            else if(item.kind==='schoolfeature')schoolArt.feature(ctx,item.theme,item.feature,px,py,now,item.seed,windAt(now,px-ox,py-oy,light.weather.wind));
             else if(item.kind==='ferry')ctx.drawImage(atlas,ferry.x+item.part*32,ferry.y,32,32,px,py,32,32);
-            else if(item.kind==='tree')blitPlant(ctx,tree[item.theme][item.variant][windFrame(now,px-ox,py-oy,item.seed)],px,py,item.w,item.h);
-            else if(item.kind==='palm')blitPlant(ctx,palms[windFrame(now,px-ox,py-oy,item.seed)],px,py,item.w,item.h);
+            else if(item.kind==='tree')blitPlant(ctx,tree[item.theme][item.variant][windFrame(now,px-ox,py-oy,item.seed,light.weather.wind)],px,py,item.w,item.h);
+            else if(item.kind==='palm')blitPlant(ctx,palms[windFrame(now,px-ox,py-oy,item.seed,light.weather.wind)],px,py,item.w,item.h);
             else if(item.kind==='prop')blit(ctx,props[item.variant],px,py);
             else if(item.kind==='flower')coastArt.flowers(ctx,px,py,item.theme);
             else if(item.kind==='sign')blit(ctx,sign,px,py);
@@ -813,7 +825,7 @@ export function createWorldArt(ctx, mask, village) {
           ctx.fillStyle='#69a69f';ctx.fillRect(px,py-f,1,1);ctx.fillRect(px+4,py-3-f,1,1);
         }else {
           const motion=waveMotion(now,seed,kind,nearX[dir],nearY[dir],span);
-          const before=ctx.globalAlpha??1;ctx.globalAlpha=before*motion.opacity;
+          const before=ctx.globalAlpha??1;ctx.globalAlpha=before*Math.min(1,motion.opacity*(1+(deep?0:light.weather.wind*.55)));
           blit(ctx,kind===1?foam[dir][motion.frame]:ripple[motion.frame],px+motion.dx,py+motion.dy);
           ctx.globalAlpha=before;
         }
@@ -825,9 +837,10 @@ export function createWorldArt(ctx, mask, village) {
   function drawDepth(items){for(const item of depthOrder(items))item.draw();}
   function finishWorld(){
     if(submerged)return;
-    if(skyView){const s=skyView;schoolArt.ocean.sky(ctx,s.now,s.x,s.y,s.ox,s.oy,s.W,s.H,light.night,false);}
+    if(skyView){const s=skyView;schoolArt.ocean.sky(ctx,s.now,s.x,s.y,s.ox,s.oy,s.W,s.H,light.night,false,light.weather);}
     for(const g of visibleGulls)coastArt.gull(ctx,g.px,g.py,g.pose,light);
     coastArt.tint(ctx,W,H,light);
+    if(skyView)paintWeather(ctx,skyView,light.weather,skyView.clock);
     for(const lamp of visibleLamps)coastArt.lampLight(ctx,lamp.x,lamp.y,light,lightNow,lamp.seed);
   }
   function lightState(){return light;}
@@ -1084,5 +1097,5 @@ export function createWorldArt(ctx, mask, village) {
     if(!speciesArt.centered(ctx,species,Math.floor(age/95)%5,px,py,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
   }
-  return {masterPortrait:masterArt.portrait,world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
+  return {masterPortrait:masterArt.portrait,world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,setWeatherOverride,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
 }

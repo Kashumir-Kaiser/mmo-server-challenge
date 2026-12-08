@@ -131,6 +131,7 @@ function renderDev(){
   devDest.disabled=!available;
   $("dev-jump").disabled=!available||!canDevJump(Number(devDest.value),inventory);
   $("dev-speed").disabled=!available;
+  $("dev-weather").disabled=!devMode||!me;
   $("dev-speed-apply").disabled=!available||Number($("dev-speed").value)===devSpeed;
   $("dev-button").hidden=!devMode;
   $("dev-button").disabled=!me||!!fight;
@@ -150,6 +151,7 @@ for(const button of $("dev-panel").querySelectorAll("[data-dev-preset]"))button.
   if(preset!=="bosses"&&!window.confirm("Replace this local test account's fishing progress and inventory with the selected preset?"))return;
   devRequest("dev_preset",{preset});
 };
+$("dev-weather").onchange=()=>{if(devMode&&me)art.setWeatherOverride($("dev-weather").value);};
 $("dev-speed").onchange=renderDev;
 $("dev-speed-apply").onclick=()=>{
   const multiplier=Number($("dev-speed").value);
@@ -226,7 +228,7 @@ function connect() {
     buffer = b.slice(i);
   };
   ws.onclose = () => {
-    me = 0;devMode=false;devPending=null;devSpeed=1;$("dev-speed").value="1";$("dev-button").hidden=true;$("dev-feedback").textContent="";
+    me = 0;devMode=false;devPending=null;devSpeed=1;$("dev-speed").value="1";$("dev-weather").value="auto";art.setWeatherOverride("auto");$("dev-button").hidden=true;$("dev-feedback").textContent="";
     peers.clear();visibility.reset();
     keys.clear();
     lastMove = "";
@@ -336,7 +338,7 @@ function finish() {
 }
 function game(m) {
   if(m.type==="dev_mode"){
-    devMode=m.enabled===true;renderDev();
+    devMode=m.enabled===true;if(!devMode){$("dev-weather").value="auto";art.setWeatherOverride("auto");}renderDev();
     if(devMode){$("connection").textContent="● LOCAL DEV";note("Sandbox account ready. Use DEV or F2 to replenish, reset or jump to a test location.");}
     else if(panel==="dev-panel")showPanel(null);
     return;
@@ -1169,7 +1171,7 @@ function scene(now) {
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
   $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
     layer===1?cell===6?ABYSS_NAME:bossNear(x,y,layer)?bossNear(x,y,layer).name+" · Challenge waters":centralShoalAt(x,y,layer)?centralShoalAt(x,y,layer).short+" · Rare shoal":centralWaterRegion(x,y)?.name??"Open water":fishingPier(x,y)?"Fishing pier":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+island.name;
-  $("island-time").textContent=layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?island.region+" · ":"")+light.period+" · "+light.time;
+  $("island-time").textContent=layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?island.region+" · ":"")+light.period+" · "+light.time+" · "+light.weather.label;
   $("boat").hidden=boardingLayer(cell,layer)===null;
   $("boat").disabled=!inventory?.boat||!!ferryRide;
   $("boat").textContent=layer===1?"Go ashore · B":inventory?.boat?"Board · B":"Skiff locked";

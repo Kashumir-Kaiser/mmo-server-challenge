@@ -2,13 +2,13 @@
 // timers, new canvases, per-frame terrain scans, or gameplay state.
 const mod=(a,b)=>((a%b)+b)%b,TAU=Math.PI*2;
 const hash=(x,y)=>(Math.imul(x+17,374761393)^Math.imul(y+31,668265263))>>>0;
-export function windAt(now,x,y){
+export function windAt(now,x,y,weatherWind=0){
  // Neighboring objects share slowly moving gusts, not unrelated animations.
  const t=now/1000,w=x*.009+y*.005;
- return .48+.28*Math.sin(t*.83-w)+.17*Math.sin(t*2.1-w*1.7);
+ return Math.min(1,.48+.28*Math.sin(t*.83-w)+.17*Math.sin(t*2.1-w*1.7)+weatherWind*.28);
 }
-export function windFrame(now,x,y,seed){
- const f=windAt(now,x,y)+.12*Math.sin(now*.003+seed%13);
+export function windFrame(now,x,y,seed,weatherWind=0){
+ const f=windAt(now,x,y,weatherWind)+.12*Math.sin(now*.003+seed%13);
  return f<.30?0:f<.67?1:2;
 }
 // Add anchors once, then store references in every chunk intersecting their
@@ -51,7 +51,7 @@ export function ambientVisible(a,ox,oy,w,h){
 }
 // Smoke and incense: analytic lifetimes, no mutable particle pool.
 export function paintAmbient(g,a,ox,oy,now,light){
- const x=a.x+ox,y=a.y+oy,seed=a.seed,kind=a.kind,wind=windAt(now,a.x,a.y);
+ const x=a.x+ox,y=a.y+oy,seed=a.seed,kind=a.kind,wind=windAt(now,a.x,a.y,light.weather?.wind??0);
  const prev=g.globalAlpha??1;
  const r=(u,v,w,h,c)=>{g.fillStyle=c;g.fillRect(Math.round(x+u),Math.round(y+v),w,h);};
  try{

@@ -65,6 +65,9 @@
       <label class="ferry-select-label" for="dev-speed">Walking, sailing and diving</label><select id="dev-speed" class="ferry-select"><option value="1">1× — 100 units/s</option><option value="2">2× — 200 units/s</option><option value="4">4× — 400 units/s</option><option value="8">8× — 800 units/s</option><option value="16">16× — 1,600 units/s</option></select>
       <button type="button" id="dev-speed-apply">Apply movement speed</button>
       <p class="muted-note">Collision stays enabled. A paid ferry ticket keeps travel at 1× until discarded or completed. Reconnecting resets speed.</p>
+      <div class="section-title"><h3>Weather preview</h3><small>Visual only</small></div>
+      <label class="ferry-select-label" for="dev-weather">Regional weather override</label><select id="dev-weather" class="ferry-select"><option value="auto">Automatic regional weather</option><option value="clear">Clear skies</option><option value="cloudy">Overcast</option><option value="rain">Rain</option><option value="fog">Sea fog</option><option value="storm">Thunderstorm</option></select>
+      <p class="muted-note">Applies immediately in this browser. Reconnecting returns to automatic weather.</p>
       <div class="section-title"><h3>Test location</h3><small>Dev-only instant jump</small></div>
       <label class="ferry-select-label" for="dev-destination">Destination</label><select id="dev-destination" class="ferry-select"></select>
       <button type="button" id="dev-jump">Jump to location</button>
