@@ -1,0 +1,163 @@
+// Ternhaven: a modest fishing village. All new landscape details are
+// walkable ground artwork, baked into the existing terrain chunks.
+const key=(x,y)=>y*400+x;
+const inside=(x,y)=>x>=0&&x<400&&y>=0&&y<400;
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+const hash=(x,y)=>{let h=(Math.imul(x+17,374761393)^Math.imul(y+31,668265263))>>>0;h=Math.imul(h^(h>>>13),1274126177);return (h^(h>>>16))>>>0;};
+function noise(x,y,scale){
+ const a=Math.floor(x/scale),b=Math.floor(y/scale),u=x/scale-a,v=y/scale-b,f=u*u*(3-2*u),t=v*v*(3-2*v),n=(a,b)=>hash(a,b)/4294967295;
+ return (n(a,b)*(1-f)+n(a+1,b)*f)*(1-t)+(n(a,b+1)*(1-f)+n(a+1,b+1)*f)*t;
+}
+export const villageGreen=(x,y)=>x>=374&&x<=380&&y>=304&&y<=306;
+const dirs=[[-1,0],[1,0],[0,-1],[0,1]];
+const cart=(x,y)=>(y===305&&x>=335&&x<=392)||(y===321&&x>=335&&x<=382)||(x===382&&y>=305&&y<=330)||(y===330&&x>=382&&x<=392);
+const homes=new Set(['home','cottage']);
+export const ruralPathColors=['#929361','#ad9e70','#bda97e','#c7b588','#d4c095'];
+const grass=['#879b63','#8b9f65','#90a369','#94a66c','#99a970'];
+function greenLink(x,y,X,Y){
+ if(!villageGreen(x,y)||!villageGreen(X,Y))return true;
+ return y===305&&Y===305||x===376&&X===376&&Math.min(y,Y)>=305;
+}
+export function createVillageGroundPlan(town,mask,beach,ridge,pier){
+ const roads=new Set(town.roads.map(([x,y])=>key(x,y))),props=new Map(town.props.map(p=>[key(p[0],p[1]),p]));
+ const road=(x,y)=>inside(x,y)&&(roads.has(key(x,y))||pier(x,y)==='pier');
+ const plots=new Map(),ground=new Set(),paths=new Map(),fields=[],yards=[];
+ const usable=(x,y)=>inside(x,y)&&mask(x,y)===1&&!road(x,y)&&!props.has(key(x,y))&&!pier(x,y)&&!beach(x,y)&&ridge(x,y)===0;
+ const reserve=(x,y)=>{if(inside(x,y)&&!beach(x,y)&&!ridge(x,y)&&!pier(x,y)&&(mask(x,y)===0||mask(x,y)===1))ground.add(key(x,y));};
+ for(const [x,y] of [...town.roads,...town.props])for(let j=-3;j<=3;j++)for(let i=-3;i<=3;i++)if(Math.abs(i)+Math.abs(j)<=4)reserve(x+i,y+j);
+ for(const [x,y] of town.roads){
+  const links=[];
+  for(const [dx,dy] of dirs){
+   const X=x+dx,Y=y+dy,door=dy===-1&&homes.has(props.get(key(X,Y))?.[2]);
+   if(!door&&(!road(X,Y)||!greenLink(x,y,X,Y)))continue;
+   links.push({dx,dy,door,width:door?7:cart(x,y)&&cart(X,Y)?9:6});
+  }
+  paths.set(key(x,y),{x,y,links,cart:cart(x,y)});
+ }
+ // Named patches of vegetable gardens and smallholding fields, rather
+ // than random individual crop tiles. Each complete patch is validated.
+ const specs=[[338,310,4,3,'cabbage'],[347,310,5,3,'root'],[337,325,3,2,'herb'],[348,325,3,3,'cabbage'],[338,337,4,3,'root'],[346,339,4,3,'herb'],[368,298,3,3,'herb'],[377,316,3,3,'cabbage']];
+ for(const [x,y,w,h,kind] of specs){
+  const cells=[];
+  for(let j=0;j<h;j++)for(let i=0;i<w;i++)if(usable(x+i,y+j)&&!plots.has(key(x+i,y+j)))cells.push([x+i,y+j]);
+  if(cells.length!==w*h)continue;
+  const field={id:fields.length,kind,x,y,w,h};fields.push(field);
+  for(const [X,Y] of cells){plots.set(key(X,Y),{kind:'field',field});reserve(X,Y);}
+ }
+ for(const [x,y,k,v] of town.props)if(homes.has(k)){
+  const candidates=hash(x,y)%2?[[-1,0],[1,0],[0,-1]]:[[1,0],[-1,0],[0,-1]];
+  for(const [dx,dy] of candidates){
+   const X=x+dx,Y=y+dy;if(!usable(X,Y)||plots.has(key(X,Y)))continue;
+   const style=k==='home'?['fish','wood','table','fish','herb','fish','wash'][v]??'herb':x>=380&&y>=300?'fish':x<=358&&y>=320?'herb':hash(x,y)%4===0?'wood':hash(x,y)%3===0?'wash':'herb';
+   const yard={kind:'yard',style,owner:[x,y],x:X,y:Y,seed:hash(X,Y)};
+   plots.set(key(X,Y),yard);yards.push(yard);reserve(X,Y);break;
+  }
+ }
+ return {paths,plots,ground,fields,yards,pathAt:(x,y)=>paths.get(key(x,y)),plotAt:(x,y)=>plots.get(key(x,y)),groundAt:(x,y)=>ground.has(key(x,y))};
+}
+function segment(u,v,ax,ay,bx,by,wa,wb){
+ const dx=bx-ax,dy=by-ay,t=clamp(((u-ax)*dx+(v-ay)*dy)/(dx*dx+dy*dy||1),0,1);
+ return Math.hypot(u-ax-t*dx,v-ay-t*dy)-(wa+(wb-wa)*t);
+}
+export function pathDistance(path,u,v){
+ if(!path?.links.length)return Infinity;
+ // Sample the exact shared cross-section at the boundary; no seam from
+ // a perpendicular branch. Interiors bend around a displaced center.
+ if(u===0||u===32||v===0||v===32){
+  const l=path.links.find(l=>l.dx===-1&&u===0||l.dx===1&&u===32||l.dy===-1&&v===0||l.dy===1&&v===32);
+  if(l)return Math.abs((l.dx?v:u)-16)-l.width;
+ }
+ const s=hash(path.x,path.y),cx=16+s%5-2,cy=16+(s>>>8)%5-2;let d=Infinity;
+ for(const l of path.links){
+  const bx=16+l.dx*16,by=16+l.dy*16,ax=bx-l.dx*6,ay=by-l.dy*6;
+  d=Math.min(d,segment(u,v,cx,cy,ax,ay,path.cart?8:6,l.width),segment(u,v,ax,ay,bx,by,l.width,l.width));
+ }
+ return d;
+}
+export function paintVillageRoad(r,path){
+ if(!path?.links.length)return 0;
+ let painted=0;
+ for(let v=0;v<32;v+=2){
+  let last=-1,start=0;
+  for(let u=0;u<=32;u+=2){
+   let tone=-1;
+   if(u<32){
+    const n=noise(path.x*32+u+1,path.y*32+v+1,12),d=pathDistance(path,u+1,v+1)+(n-.5)*2;
+    if(d<2.2){
+     tone=d>1?0:d>-.7?1:d>-2.5?2:n<.32?2:n>.77?4:3;
+     if(path.cart&&path.links.length===2&&path.links[0].dx===-path.links[1].dx&&path.links[0].dy===-path.links[1].dy){
+      const k=path.links[0].dx?Math.abs(v+1-16):Math.abs(u+1-16);if(k>=3&&k<5&&d<-3&&n<.7)tone=2;
+     }
+    }
+   }
+   if(last!==tone){if(last>=0){r(start,v,u-start,2,ruralPathColors[last]);painted+=(u-start)*2;}start=u;last=tone;}
+  }
+ }
+ return painted;
+}
+export function paintVillageGrass(r,x,y,green=false){
+ for(let v=0;v<32;v+=4){
+  let old=-1,start=0;
+  for(let u=0;u<=32;u+=4){
+   const n=u===32?-1:clamp(Math.floor((noise(x*32+u+2,y*32+v+2,112)*.78+noise(x*32+u+2,y*32+v+2,27)*.22)*5),0,4);
+   if(n!==old){if(old>=0)r(start,v,u-start,4,grass[old]);old=n;start=u;}
+  }
+ }
+ for(let j=0;j<(green?6:10);j++){
+  const s=hash(x*13+j,y*17),u=2+s%28,v=2+(s>>>9)%28;
+  r(u,v,2,1,j%3?'#a6b477':'#738d54');if(!green&&j%3===0)r(u,v-1,1,2,'#789056');
+ }
+}
+function soilPatch(r){
+ for(let v=-11;v<=11;v++){
+  const h=Math.floor(13*Math.sqrt(Math.max(0,1-(v/11.5)**2))),a=16-h,b=16+h+1;
+  r(a,17+v,b-a,1,'#9c9867');if(b-a>4&&Math.abs(v)<11)r(a+2,17+v,b-a-4,1,'#b4a278');
+ }
+}
+export function paintVillagePlot(r,plot,x,y){
+ if(plot.kind==='field'){
+  const f=plot.field,X0=x*32,Y0=y*32,L=f.x*32,T=f.y*32,R=(f.x+f.w)*32,B=(f.y+f.h)*32;
+  for(let v=0;v<32;v+=2){
+   let prev='',start=0;
+   for(let u=0;u<=32;u+=2){
+    let c='';
+    if(u<32){
+     const X=X0+u+1,Y=Y0+v+1,edge=Math.min(X-L,R-X,Y-T,B-Y),n=noise(X,Y,17),furrow=(X-L+2)%12;
+     if(edge>2+(n-.5)*3)c=edge<5?'#9b875c':furrow<3?'#775b40':furrow<5?'#b39665':n>.62?'#a68a60':'#9b7c52';
+    }
+    if(c!==prev){if(prev)r(start,v,u-start,2,prev);prev=c;start=u;}
+   }
+  }
+  for(let u=2;u<=29;u++)for(let v=3;v<=28;v++){
+   const X=X0+u,Y=Y0+v;
+   if((X-L+2)%12!==8||(Y-T+3)%11!==6||Math.min(X-L,R-X,Y-T,B-Y)<8)continue;
+   if(f.kind==='cabbage'){
+    r(u-2,v+1,5,2,'#5f7049');r(u-1,v-1,3,3,'#548153');r(u-2,v,5,2,'#76975e');r(u,v-1,2,2,'#b2bf7a');
+   }else if(f.kind==='root'){
+    r(u-1,v,3,2,'#6b7747');r(u,v-2,1,4,'#6e9c54');r(u-1,v-1,3,1,'#9ab16b');r(u,v+2,1,1,'#d19b61');
+   }else{
+    r(u-2,v,5,2,'#55784d');r(u-1,v-2,1,3,'#8fac6c');r(u+1,v-1,1,3,'#a4b978');if(hash(X,Y)%5===0)r(u,v-2,1,1,'#dfc58b');
+   }
+  }
+  return;
+ }
+ soilPatch(r);const s=plot.seed;
+ if(plot.style==='herb'){
+  for(let j=0;j<2;j++){const v=10+j*9;r(5,v,22,5,'#8c704d');r(6,v,20,1,'#bd9c6c');for(let u=7;u<25;u+=5){r(u,v+1,3,3,'#628351');r(u+1,v,1,3,'#9bb474');if((u+j+s)%4===0)r(u+1,v,1,1,'#e2c98b');}}
+ }else if(plot.style==='fish'){
+  r(5,10,22,15,'#a78e66');r(6,11,20,13,'#c3ae87');
+  for(let j=0;j<12;j+=3)for(let i=0;i<18;i+=3){r(7+i,12+j,1,1,'#8a7b5b');r(8+i,13+j,1,1,'#8a7b5b');}
+  for(let u=6;u<27;u+=5){r(u,10,3,2,'#b46f51');r(u,24,3,1,'#d1b37b');}
+ }else if(plot.style==='wood'){
+  for(let j=0;j<3;j++){const v=11+j*5,u=5+(s>>>j)%5;r(u,v,17,3,'#806344');r(u+1,v,15,1,'#c4a072');r(u+2,v+1,12,1,'#a98156');}
+ }else if(plot.style==='wash'){
+  r(6,10,9,7,'#8a8570');r(7,10,7,5,'#b8b6a0');r(8,11,5,3,'#8aa5a1');
+  r(18,14,7,8,'#c9b68c');r(19,15,5,6,'#e1d7bb');r(20,17,3,1,'#b68d78');r(9,23,12,2,'#b9a984');
+ }else{
+  r(5,12,22,10,'#9b8967');for(let u=6;u<26;u+=5)r(u,13,4,7,'#c7ae7d');
+  r(7,15,3,3,'#d2a777');r(20,17,3,2,'#d7c6a0');
+ }
+}
+export function paintVillageDoorstep(r){
+ for(let v=23;v<32;v++){r(7,v,18,1,ruralPathColors[0]);r(9,v,14,1,ruralPathColors[1]);r(11,v,10,1,ruralPathColors[3]);}
+}

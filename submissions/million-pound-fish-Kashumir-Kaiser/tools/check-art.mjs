@@ -9,6 +9,7 @@ import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
 import {cottageLook,paintCottage} from '../web/village-fill.js';
+import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen} from '../web/village-ground.js';
 import {coastalThemes} from '../web/coastal-art.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from '../web/vegetation-art.js';
 import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
@@ -21,7 +22,7 @@ import {reflectionWater,waterRectangles,withWaterClip,reflectionMotion,reflectio
 import {seaReflectionBands} from '../web/landform-art.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
 import {paintBeach,beachTransition} from '../web/island-art.js';
-import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter,ISLAND_BOUNDS,oceanRock} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter,ISLAND_BOUNDS,oceanRock,pierPart} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(512*1024).fill(null);
 const atlasRects=[],boardBlits=[],gullPaints=[];let atlasOrigin=[0,0],boardSource=null;
@@ -156,6 +157,38 @@ for(let y=270;y<350;y++)for(let x=275;x<325;x++){
  }
 }
 assert(plants>100&&clearings>0,'Natural clearing and undergrowth variation');
+// Rural ground artwork stays on its intended plots and connects doors.
+const rural=createVillageGroundPlan(STARTER_TOWN,mask,beachBand,ridgeHeight,pierPart);
+assert.equal(rural.paths.size,STARTER_TOWN.roads.length);
+assert(rural.fields.length>=6,'Village needs contiguous cultivated fields');
+assert(rural.yards.length>=36,'Most homes need an adjoining yard');
+const villageProps=new Set(STARTER_TOWN.props.map(([x,y])=>y*400+x));
+for(const [k,p] of rural.plots){
+ const x=k%400,y=Math.floor(k/400);
+ assert.equal(mask(x,y),1);assert(!arterialRoad(x,y)&&!villageProps.has(k)&&!pierPart(x,y)&&!beachBand(x,y)&&ridgeHeight(x,y)===0);
+ if(p.kind==='yard')assert(Math.abs(x-p.owner[0])+Math.abs(y-p.owner[1])===1);
+ groundRaster(r=>paintVillagePlot(r,p,x,y));
+}
+let greenCoverage=0;
+for(let y=304;y<=306;y++)for(let x=374;x<=380;x++){
+ assert(villageGreen(x,y));paintVillageRoad((u,v,w,h)=>greenCoverage+=w*h,rural.pathAt(x,y));
+}
+assert(greenCoverage<21*1024*.46,'Village common must be mostly grass');
+for(const path of rural.paths.values()){
+ groundRaster(r=>paintVillageRoad(r,path));
+ for(const l of path.links){
+  const next=rural.pathAt(path.x+l.dx,path.y+l.dy);
+  if(!next||l.door)continue;
+  const back=next.links.find(k=>k.dx===-l.dx&&k.dy===-l.dy);
+  assert(back&&back.width===l.width,'Connected paths must match');
+  for(let q=5;q<=27;q++){
+   const u=l.dx?l.dx>0?32:0:q,v=l.dy?l.dy>0?32:0:q;
+   assert.equal(pathDistance(path,u,v),pathDistance(next,u-l.dx*32,v-l.dy*32),'Road seam mismatch');
+  }
+ }
+}
+for(const [x,y,k] of STARTER_TOWN.props)if(k==='home'||k==='cottage')assert(rural.pathAt(x,y+1).links.some(l=>l.door));
+for(let i=0;i<20;i++){assert(groundRaster(r=>paintVillageGrass(r,335+i,321,i%2===0)).every(Boolean));groundRaster(r=>paintVillageDoorstep(r));}
 const a=createWorldArt(fake(),mask,village);
 const overhang=veg.all.find(p=>crossed.get(p.vegetationId)>1&&p.kind==='palm');
 const canopyItems=a.world(0,(overhang.x+overhang.w/2)/1.28,(overhang.y+overhang.h/2)/1.28,0,true,DAY_MS*.5);

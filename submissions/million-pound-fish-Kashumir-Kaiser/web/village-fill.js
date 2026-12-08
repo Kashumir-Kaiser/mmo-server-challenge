@@ -23,7 +23,8 @@ export function cottageLook(x,y,seed,variant){
  return {district:'residential',theme:y<=295?1:0,variant:seed%4===0?1:variant};
 }
 export function paintCottage(r,p,theme,kind){
- const roof=coastalMix(theme.roof,['#a76850','#5a7882','#82764e','#738a80'][kind],.40);
+ // Salt-weathered terracotta, slate and timber.
+ const roof=coastalMix(theme.roof,['#9e624b','#647c7d','#8d805c','#798677'][kind],.62);
  const edge=coastalMix(roof,'#463d39',.58),hi=coastalMix(roof,'#f4d6a2',.48),shade=coastalMix(roof,'#524c41',.35),wood='#805b40';
  const box=(x,y,w,h,col)=>{r(x,y,w,h,edge);r(x+1,y+1,w-2,h-2,col);r(x+1,y+1,1,h-2,'#e0c69d');r(x+w-4,y+1,3,h-2,'#a08d72');};
  const win=(x,y)=>{r(x,y,4,5,edge);r(x+1,y+1,2,3,'#80aaa4');r(x+1,y+1,2,1,'#c7d6bd');};
@@ -32,12 +33,13 @@ export function paintCottage(r,p,theme,kind){
   p([[x,b-2],[q,y],[e,y+1],[x+w,b-2],[x+w,b],[x,b]],edge);
   p([[x+1,b-2],[q,y+1],[e,y+2],[x+w-2,b-2]],roof);
   p([[e,y+2],[x+w-2,b-2],[x+Math.floor(w*.65),b-2],[x+Math.floor(w*.65),y+2]],shade);
+  for(let yy=y+3;yy<b-2;yy+=3){const inset=Math.max(2,Math.ceil((b-yy)*w/(3*h))),end=x+Math.floor(w*.64);for(let u=x+inset;u+2<end;u+=5)r(u+((yy-y)%2),yy,2,1,hi);}
   r(q,y+1,Math.max(1,e-q),1,hi);r(x+1,b-1,w-2,1,hi);
  };
  const pot=(x,y)=>{r(x,y,4,3,wood);r(x+1,y-3,2,3,'#547a4d');r(x,y-3,4,1,theme.flower);};
  if(kind===0){ // Broad gabled family cottage, chimney and flower boxes.
   r(20,4,4,12,edge);r(21,5,2,10,'#ad8067');r(19,3,6,2,'#986f54');
-  box(3,14,22,13,'#e0c6a0');tileRoof(0,5,28,11);door();pot(2,25);pot(22,25);
+  box(3,14,22,13,'#e0c6a0');tileRoof(0,5,28,11);r(4,24,5,1,'#b9a383');r(19,23,4,1,'#b9a383');door();pot(2,25);pot(22,25);
  }else if(kind===1){ // Narrow two-floor saltbox, dormer and upper windows.
   box(5,9,18,18,'#d9d0af');tileRoof(3,1,23,10);r(4,18,20,2,wood);r(6,20,16,1,'#e6d4a8');door(20);
   r(1,23,6,4,wood);r(2,22,4,2,'#bd986e');r(22,24,4,3,'#9e8062');

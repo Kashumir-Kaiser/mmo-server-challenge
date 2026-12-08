@@ -8,6 +8,7 @@ import {bossBySpecies,bossNear} from './boss-catalog.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { createVillageFillArt, cottageLook } from './village-fill.js';
+import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,villageGreen} from './village-ground.js';
 import { sceneryBounds } from './visibility.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from './vegetation-art.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame} from './ambient-art.js';
@@ -528,6 +529,7 @@ export function createWorldArt(ctx, mask, village) {
   const inside=(x,y)=>x>=0&&y>=0&&x<400&&y<400;
   const tileMask=(x,y)=>inside(x,y)?mask(x,y):0;
   const vegetation=createVegetationPlan(tileMask),seenVegetation=new Set();
+  const villageGround=createVillageGroundPlan(STARTER_TOWN,tileMask,beachBand,ridgeHeight,pierPart);
   const ambientPlan=createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,tileMask,cottageLook,masterHomeAt),seenAmbient=new Set();
   const shadowPlan=createShadowPlan({vegetation:vegetation.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt});
   const isReflectionWater=(x,y)=>reflectionWater(tileMask(x,y),centralCell(x,y),pierPart(x,y),oceanRock(x,y));
@@ -552,39 +554,9 @@ export function createWorldArt(ctx, mask, village) {
   }
   const fillArt=createVillageFillArt(sprite,blit);
   const roadAt=(x,y)=>arterialRoad(x,y)||pierPart(x,y)==='pier';
-  const plazaAt=(x,y)=>x>=374&&x<=380&&y>=304&&y<=306;
-  function paintRoad(g,x,y,sx,sy,seed,theme){
-    if(!roadAt(x,y))return;
-    const palette=coastalThemes[theme],rect=(dx,dy,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+dx,sy+dy,w,h);};
-    if(plazaAt(x,y)){
-      // One paved square: globally aligned masonry, no border at internal cells.
-      rect(0,0,32,32,'#c4b99b');
-      for(let v=0;v<32;v+=4)for(let u=0;u<32;u+=8){
-        const X=x*32+u,Y=y*32+v,n=hash(X>>3,Y>>2);
-        rect(u,v,8,4,['#c7bd9e','#c0b597','#cbbfa2','#bcb196'][n%4]);
-        rect(u,v,8,1,'#b3a78a');
-        rect(u+((Y>>2)&1)*4,v,1,4,'#b3a78a');
-      }
-      const rim=(side,dx,dy)=>{if(plazaAt(x+dx,y+dy))return;
-        const vert=dx!==0,edge=dx>0||dy>0?29:0;
-        const stripe=(a,b)=>vert?rect(edge,a,3,b-a,'#94886b'):rect(a,edge,b-a,3,'#94886b');
-        if(roadAt(x+dx,y+dy)){stripe(0,9);stripe(23,32);}else stripe(0,32);
-      };rim('w',-1,0);rim('e',1,0);rim('n',0,-1);rim('s',0,1);
-      return;
-    }
-    {
-      const west=roadAt(x-1,y),east=roadAt(x+1,y);
-      const north=roadAt(x,y-1)||['home','cottage'].includes(starterProp(x,y-1)?.[2]),south=roadAt(x,y+1);
-      for(const [inset,color] of [[0,'#8a805f'],[1,palette.path],[3,coastalMix(palette.path,'#e4d0a3',.35)]]){
-        const lo=9+inset,hi=23-inset;
-        rect(west?0:lo,lo,(east?32:hi)-(west?0:lo),hi-lo,color);
-        rect(lo,north?0:lo,hi-lo,(south?32:hi)-(north?0:lo),color);
-      }
-      for(let i=0;i<3;i++){
-        const u=11+(seed+i*7)%10,v=11+((seed>>>9)+i*3)%10;
-        rect(u,v,2,1,coastalMix(palette.path,'#786b50',.25));
-      }
-    }
+  function paintRoad(g,x,y,sx,sy){
+    const path=villageGround.pathAt(x,y);
+    if(path)paintVillageRoad((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},path);
   }
   function paintVillage(g,x,y,sx,sy,seed,theme,decor){
     const prop=starterProp(x,y);if(!prop)return;
@@ -592,7 +564,7 @@ export function createWorldArt(ctx, mask, village) {
     const rect=(u,z,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+z,w,h);};
     if(kind==='home'||kind==='cottage'){
       paintGroundPatch(rect,16,24,15,7,['#a09472','#b3a17a','#d5c098'],seed);
-      for(const [inset,color] of [[0,'#8a805f'],[1,palette.path],[3,coastalMix(palette.path,'#e4d0a3',.35)]])rect(9+inset,23,14-2*inset,9,color);
+      paintVillageDoorstep(rect);
       if(kind==='home')decor('home',0,0,{job:v});
       else {
         const look=cottageLook(x,y,seed,v);decor('cottage',2,0,{variant:look.variant,theme:look.theme});
@@ -615,8 +587,8 @@ export function createWorldArt(ctx, mask, village) {
       // Tree crowns and exact foot positions come from the shared vegetation index.
     }
     else if(kind==='bed'){
-      rect(2,3,28,8,'#876647');rect(3,4,26,6,'#674f3e');rect(3,3,26,1,'#b79465');
-      for(let i=0;i<7;i++){rect(5+i*3,4,1,5,'#59864c');rect(4+i*3,3+(i%2),3,2,[palette.flower,'#f5cd7d','#e5b4cd'][(seed+i)%3]);}
+      paintGroundPatch(rect,16,8,14,6,['#98865b','#806443','#b3996b'],seed);
+      for(let i=0;i<7;i++){const u=5+i*3,z=5+((seed>>>i)%4);rect(u,z,1,5,'#59864c');rect(u-1,z,3,2,[palette.flower,'#f5cd7d','#d5b09d'][(seed+i)%3]);rect(u,z-1,1,2,'#e4d2a3');}
       decor('fence',4,10);
     }else if(kind==='lamp')decor('lamp',12,8);
     else if(kind==='sign')decor('sign',1,1);
@@ -700,6 +672,7 @@ export function createWorldArt(ctx, mask, village) {
         const beach=beachBand(x,y),height=ridgeHeight(x,y);
         if(height>0)paintHighland(g,sx,sy,x,y,h,height);
         else if(beach||beachTransition(x,y))paintBeach(g,sx,sy,x,y,h,beach);
+        else if(villageGround.groundAt(x,y))paintVillageGrass((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},x,y,villageGreen(x,y));
         else blit(g,land[h%3],sx,sy);
         paintCoast(g,x,y,sx,sy,tile,m);
         if(palmCell(x,y)){
@@ -709,8 +682,10 @@ export function createWorldArt(ctx, mask, village) {
         }
         waveCandidate(c,x,y,sx,sy,m,h,tile);
         if(m===1){
-          if(mainland(x,y)&&!roadAt(x,y)&&!starterProp(x,y)&&(beach===0||beach>=3))understory(g,sx,sy,x,y,beach?'dune':height>=7?'scree':'grass',theme);
-          paintRoad(g,x,y,sx,sy,h,theme);
+          const plot=villageGround.plotAt(x,y);
+          if(plot)paintVillagePlot((u,v,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+u,sy+v,w,h);},plot,x,y);
+          else if(mainland(x,y)&&!roadAt(x,y)&&!starterProp(x,y)&&!villageGround.groundAt(x,y)&&(beach===0||beach>=3))understory(g,sx,sy,x,y,beach?'dune':height>=7?'scree':'grass',theme);
+          paintRoad(g,x,y,sx,sy);
         }
         if(x===386&&(y===STARTER_TOWN.fishingRow||y===STARTER_TOWN.ferryRow)){
           // The paved road meets a widening timber approach to the pier.
