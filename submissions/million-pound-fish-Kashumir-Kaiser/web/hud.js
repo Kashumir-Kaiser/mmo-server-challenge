@@ -1,7 +1,10 @@
+import { mapProjection, mapMarker } from "./harbor-ui.js";
+import { checkPlacement } from "./skill-ui.js";
 const iconColors = { o:"#382e29", g:"#b67c4d", l:"#e1b576", b:"#537d85", w:"#f3ddaf" };
 const icons = {
   pack:["............","....oooo....","...og..go...","..oooooooo..","..ogllllgo..",".oggggggggo.",".ollllllllo.",".ogggwwgggo.",".ogggwwgggo.",".oggggggggo.","..oooooooo..","............"],
-  crew:["............","...ooo..oo..","..owwwoowwo.","..owwwoowwo.","...ooo..oo..","..obbbobbbo.",".obbbbbobbbo",".obbbbbobbbo",".ooooooooooo","............","............","............"]
+  crew:["............","............","..ooo..ooo..",".owwwoowwwo.",".owwwoowwwo.","..ooo..ooo..","..obboobbo..",".obbboobbbo.",".obbboobbbo.",".oooooooooo.","............","............"],
+  "skill-tree":["............",".....oo.....","....owwo....","....owwo....",".....oo.....","..oooooooo..","..o..oo..o..",".ooo.oo.ooo.",".oboo..oobo.",".ooo....ooo.","............","............"]
 };
 
 export function paintIcons(find){
@@ -72,23 +75,28 @@ export function localMap(canvas,mask){
     }
   }
   const pen=canvas.getContext("2d");
-  return (x,y,peers,target)=>{
-    const sx=Math.max(0,Math.min(370,Math.floor(x/25)-15));
-    const sy=Math.max(0,Math.min(370,Math.floor(y/25)-15));
-    pen.imageSmoothingEnabled=false;pen.drawImage(atlas,sx,sy,30,30,0,0,90,90);
+  return (x,y,peers,target,overview=false,layer=0)=>{
+    const {sx,sy,size,position}=mapProjection(x,y,overview);
+    pen.imageSmoothingEnabled=false;pen.drawImage(atlas,sx,sy,size,size,0,0,90,90);
+    if(overview){pen.fillStyle='#b5d2c326';for(let i=1;i<8;i++){const v=Math.round(i*90/8);pen.fillRect(v,0,1,90);pen.fillRect(0,v,90,1);}}
     const dot=(wx,wy,size,color)=>{
-      pen.fillStyle=color;
-      pen.fillRect(Math.round((wx/25-sx)*3-size/2),Math.round((wy/25-sy)*3-size/2),size,size);
+      const [px,py]=position(wx,wy);if(px<0||px>=90||py<0||py>=90)return;
+      pen.fillStyle=color;pen.fillRect(Math.round(px-size/2),Math.round(py-size/2),size,size);
     };
-    for(const p of peers.values())if(Number.isFinite(p.x))dot(p.x,p.y,2,"#8ae5df");
-    dot(target.x,target.y,4,"#efb263");dot(x,y,5,"#243e41");dot(x,y,3,"#fff2c8");
+    for(const p of peers.values())if(Number.isFinite(p.x))dot(p.x,p.y,2,(p.flags&3)===layer?"#8ae5df":"#83a3a1");
+    const [tx,ty]=position(target.x,target.y),m=mapMarker(tx,ty);
+    if(m.outside){
+      pen.fillStyle='#e9c180';
+      const ux=Math.cos(m.angle),uy=Math.sin(m.angle);
+      for(let j=0;j<4;j++){const xx=m.x-ux*j,yy=m.y-uy*j;pen.fillRect(Math.round(xx-uy*j*.55),Math.round(yy+ux*j*.55),1,1);pen.fillRect(Math.round(xx+uy*j*.55),Math.round(yy-ux*j*.55),1,1);}
+    }else {dot(target.x,target.y,6,'#624c37');dot(target.x,target.y,4,'#efb263');}
+    dot(x,y,5,"#243e41");dot(x,y,3,"#fff2c8");
   };
 }
 
 export function positionCheck(box,scene,spot){
-  const width=scene.clientWidth,height=scene.clientHeight;
-  const margin=6,roomX=Math.max(0,width-box.offsetWidth-margin*2);
-  const roomY=Math.max(0,height-box.offsetHeight-margin*2);
-  box.style.left=(margin+Math.round(spot[0]*roomX))+"px";
-  box.style.top=(margin+Math.round(spot[1]*roomY))+"px";
+  const hud=scene.querySelector("#fight-hud"),wheel=scene.querySelector("#skill-wheel");
+  const obstacle=wheel&&!wheel.hidden?{left:wheel.offsetLeft,top:wheel.offsetTop,right:wheel.offsetLeft+wheel.offsetWidth,bottom:wheel.offsetTop+wheel.offsetHeight}:null;
+  const {x,y}=checkPlacement(scene.clientWidth,scene.clientHeight,box.offsetWidth,box.offsetHeight,spot,hud&&!hud.hidden?hud.offsetTop+hud.offsetHeight:0,obstacle);
+  box.style.left=x+"px";box.style.top=y+"px";
 }

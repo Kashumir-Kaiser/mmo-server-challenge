@@ -1,0 +1,103 @@
+// A shared explored-cell atlas drives both map views. Panning only samples it.
+const GRID=400,CELL=25,FOG="#1d343f";
+const colors=["#98765a","#b4c28c","#427c86","#e2ca98","","","#2e5369"];
+const clamp=(n,lo,hi)=>Math.max(lo,Math.min(hi,n));
+export function harborChart(mini,chart,storage){
+  const atlas=document.createElement("canvas");
+  atlas.width=atlas.height=GRID;
+  const ink=atlas.getContext("2d");
+  let seen=new Uint8Array(GRID*GRID/8),key="",last=-1,dirty=false,timer;
+  let centerX=200,centerY=200,span=72,drag=null;
+  function save(){
+    clearTimeout(timer);timer=undefined;
+    if(!dirty||!key)return;
+    try{storage.setItem(key,btoa(String.fromCharCode(...seen)));dirty=false;}catch{}
+  }
+  function paint(x,y,mask){ink.fillStyle=colors[mask(x,y)];ink.fillRect(x,y,1,1);}
+  function reset(token,mask){
+    save();key=token?"mpf-chart-v1-"+token:"";last=-1;dirty=false;
+    seen=new Uint8Array(GRID*GRID/8);ink.fillStyle=FOG;ink.fillRect(0,0,GRID,GRID);
+    if(!key)return;
+    try{
+      const raw=atob(storage.getItem(key)||"");
+      if(raw.length!==seen.length)return;
+      for(let i=0;i<raw.length;i++)seen[i]=raw.charCodeAt(i);
+      for(let i=0;i<GRID*GRID;i++)if(seen[i>>3]&(1<<(i&7)))paint(i%GRID,Math.floor(i/GRID),mask);
+    }catch{}
+  }
+  function discover(wx,wy,mask){
+    if(!key)return;
+    const cx=clamp(Math.floor(wx/CELL),0,399),cy=clamp(Math.floor(wy/CELL),0,399),here=cy*GRID+cx;
+    if(here===last)return;
+    last=here;
+    for(let y=Math.max(0,cy-2);y<=Math.min(399,cy+2);y++)
+      for(let x=Math.max(0,cx-2);x<=Math.min(399,cx+2);x++){
+        const i=y*GRID+x,bit=1<<(i&7);
+        if((cx-x)**2+(cy-y)**2>4||(seen[i>>3]&bit))continue;
+        seen[i>>3]|=bit;paint(x,y,mask);dirty=true;
+      }
+    if(dirty&&timer===undefined)timer=setTimeout(save,900);
+  }
+  function view(canvas,x,y,w){
+    const h=w*canvas.height/canvas.width;
+    return {left:clamp(x-w/2,0,GRID-w),top:clamp(y-h/2,0,GRID-h),w,h};
+  }
+  function draw(canvas,v,wx,wy,peers,goal,layer=0){
+    // The atlas is still the sole terrain source. Grid markings are purely
+    // decorative; undiscovered cells and peer visibility are never inferred.
+    const pen=canvas.getContext("2d"),scale=canvas.width/v.w;
+    pen.imageSmoothingEnabled=false;pen.drawImage(atlas,v.left,v.top,v.w,v.h,0,0,canvas.width,canvas.height);
+    if(canvas===chart){
+      pen.fillStyle='#b2c9bb26';
+      for(let n=Math.ceil(v.left/50)*50;n<v.left+v.w;n+=50)pen.fillRect(Math.round((n-v.left)*scale),0,1,canvas.height);
+      for(let n=Math.ceil(v.top/50)*50;n<v.top+v.h;n+=50)pen.fillRect(0,Math.round((n-v.top)*scale),canvas.width,1);
+    }
+    function known(x,y){
+      if(!Number.isFinite(x)||!Number.isFinite(y))return false;
+      const i=clamp(Math.floor(y/CELL),0,399)*GRID+clamp(Math.floor(x/CELL),0,399);
+      return Boolean(seen[i>>3]&(1<<(i&7)));
+    }
+    function pos(x,y){return [(x/CELL-v.left)*scale,(y/CELL-v.top)*scale];}
+    function dot(x,y,color,size,outline=null){
+      if(!known(x,y))return;
+      const [px,py]=pos(x,y);
+      if(px<0||px>=canvas.width||py<0||py>=canvas.height)return;
+      if(outline){pen.fillStyle=outline;pen.fillRect(Math.round(px-size/2-1),Math.round(py-size/2-1),size+2,size+2);}
+      pen.fillStyle=color;pen.fillRect(Math.round(px-size/2),Math.round(py-size/2),size,size);
+    }
+    for(const p of peers.values())dot(p.x,p.y,(p.flags&3)===layer?'#91dfd2':'#7fa8b0',3,'#244a50');
+    if(goal&&known(goal.x,goal.y)){
+      const [px,py]=pos(goal.x,goal.y);
+      if(px>=5&&px<canvas.width-5&&py>=5&&py<canvas.height-5){
+        dot(goal.x,goal.y,'#f1c67e',5,'#654f3c');
+      }else{
+        const cx=canvas.width/2,cy=canvas.height/2,dx=px-cx,dy=py-cy,k=Math.min((cx-5)/Math.max(Math.abs(dx),.01),(cy-5)/Math.max(Math.abs(dy),.01));
+        const ex=cx+dx*k,ey=cy+dy*k,a=Math.atan2(dy,dx),ux=Math.cos(a),uy=Math.sin(a);
+        pen.fillStyle='#f1c67e';for(let j=0;j<5;j++){pen.fillRect(Math.round(ex-ux*j-uy*j*.5),Math.round(ey-uy*j+ux*j*.5),1,1);pen.fillRect(Math.round(ex-ux*j+uy*j*.5),Math.round(ey-uy*j-ux*j*.5),1,1);}
+      }
+    }
+    dot(wx,wy,'#fff2c8',3,'#152b31');
+  }
+  function pan(dx,dy){
+    const v=view(chart,centerX,centerY,span);
+    centerX=clamp(v.left+v.w/2+dx,v.w/2,GRID-v.w/2);
+    centerY=clamp(v.top+v.h/2+dy,v.h/2,GRID-v.h/2);
+  }
+  function zoom(factor){span=clamp(span*factor,18,400);pan(0,0);}
+  chart.onpointerdown=e=>{drag=[e.clientX,e.clientY];chart.setPointerCapture(e.pointerId);};
+  chart.onpointermove=e=>{
+    if(!drag)return;
+    const units=span/chart.getBoundingClientRect().width;
+    pan((drag[0]-e.clientX)*units,(drag[1]-e.clientY)*units);drag=[e.clientX,e.clientY];
+  };
+  chart.onlostpointercapture=()=>{drag=null;};
+  chart.addEventListener("wheel",e=>{e.preventDefault();zoom(e.deltaY<0?.8:1.25);},{passive:false});
+  window.addEventListener("pagehide",save);
+  reset(null);
+  return {reset,discover,save,pan,zoom,recenter(x,y){centerX=x/CELL;centerY=y/CELL;},
+    render(x,y,peers,goal,expanded,layer=0){
+      draw(mini,view(mini,x/CELL,y/CELL,30),x,y,peers,goal,layer);
+      if(expanded){draw(chart,view(chart,centerX,centerY,span),x,y,peers,goal,layer);const label=document.getElementById('chart-scale');if(label)label.textContent=Math.round(span*CELL).toLocaleString()+' units across';}
+    }
+  };
+}
