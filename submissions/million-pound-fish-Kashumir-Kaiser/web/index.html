@@ -20,7 +20,7 @@
   <div id="messages"><strong id="activity">Ready to cast</strong><p id="notice" role="status">Meet Old Tern to begin your first-fish quest.</p></div>
   <div class="actions">
     <button id="talk">Interact <kbd>E</kbd></button><button id="cast">Cast <kbd>Space</kbd></button><button id="boss-challenge" type="button" hidden disabled>Challenge boss</button>
-    <button id="boat" hidden></button><button id="deep" hidden>Dive <kbd>V</kbd></button>
+    <button id="ferry-resume" type="button" hidden>Resume ferry</button><button id="ferry-discard" type="button" hidden>Discard ticket</button><button id="boat" hidden></button><button id="deep" hidden>Dive <kbd>V</kbd></button>
     <button id="use" title="Haul bait">Bait <kbd>Q</kbd></button>
   </div>
   <div id="dpad" aria-label="Movement"><button data-key="w" aria-label="North">↑</button><button data-key="a" aria-label="West">←</button><button data-key="s" aria-label="South">↓</button><button data-key="d" aria-label="East">→</button></div>
@@ -87,7 +87,7 @@
       <div class="merchant-banner"><canvas id="ferry-portrait" width="32" height="32" aria-hidden="true"></canvas><div><small>INTER-ISLAND FERRY · PASSAGE OFFICE</small><h3>Choose your next island</h3><p>Visit the four fishing schools. Return to Ternhaven for free.</p></div></div>
       <div class="ferry-ticket"><div class="ferry-route"><span id="ferry-origin">TERNHAVEN</span><b>→</b><span id="ferry-target">DRAGONHOOK</span></div><div class="stats ledger-stats"><span><small>PASSAGE</small><b id="ferry-cost">25 coins</b></span><span><small>YOUR PURSE</small><b id="ferry-cash">0 coins</b></span></div></div>
       <label class="ferry-select-label" for="ferry-destination">Destination</label><select id="ferry-destination" class="ferry-select"></select><p id="ferry-description" class="muted-note"></p><div id="ferry-master" class="ferry-master" hidden><canvas id="ferry-master-portrait" width="48" height="56" aria-hidden="true"></canvas><small id="ferry-master-name"></small></div><p id="ferry-requirement"></p><button id="ferry-go" type="button">Pay fare &amp; depart</button><p id="ferry-feedback" role="status" aria-live="polite"></p>
-      <p class="muted-note">After finishing the quest you can also sail there in your own skiff for free.</p>
+      <p class="muted-note">The ferry follows a physical crossing at normal sailing speed. Esc or movement pauses the route; resume with your paid ticket. You can also sail there manually for free.</p>
     </div>
     <div id="shop" hidden>
       <div class="merchant-banner"><canvas id="merchant-portrait" width="32" height="32" aria-hidden="true"></canvas><div><small>MARIS · FISH MARKET</small><h3>Fresh from the tide</h3><p>Sell or harvest your most recent catch.</p></div></div>

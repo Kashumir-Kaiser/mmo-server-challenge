@@ -1,6 +1,7 @@
 import { createWorldArt, CAST_MS } from "./art.js";
 import { lakeDepthName } from "./deep-art.js";
 import { landingDuration } from "./boss-art.js";
+import {createFerryNavigator,ferryDistance} from './ferry-route.js';
 import {BOSSES,bossById,bossNear,bossPosition,bossAvailability,bossPermitted,bossCleared,bossPhase} from './boss-catalog.js';
 import { islandIdentity } from "./coastal-art.js";
 import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFootprints } from "./character-art.js";
@@ -90,7 +91,7 @@ function ferryOrigin(){
   return layer===0&&!!d?.coastal&&Math.hypot(x-d.x-275,y-d.y)<=26?0:null;
 }
 function atCaptain(){return ferryOrigin()!==null;}
-let ferryPending=null,lastFerryOrigin=null,activeMaster=null,activeQuestId=null,masterPending=null,questRefreshAt=-Infinity,schoolLedgerStamp="",supplyPending=null;
+let ferryPending=null,ferryRide=null,ferryFinish=null,lastFerryOrigin=null,activeMaster=null,activeQuestId=null,masterPending=null,questRefreshAt=-Infinity,schoolLedgerStamp="",supplyPending=null;
 function showPanel(id){
   panel=id;
   $("panel").hidden=!id;
@@ -141,8 +142,12 @@ function core(op, size, write) {
   frame(op, b);
 }
 function move() {
+  if(ferryRide)pauseFerry('Crossing paused. Your ticket can be resumed.');
   const dx = Number(keys.has("d")) - Number(keys.has("a")),
     dy = Number(keys.has("s")) - Number(keys.has("w"));
+  moveVector(dx,dy);
+}
+function moveVector(dx,dy){
   if (lastMove === dx + "," + dy) return;
   lastMove = dx + "," + dy;
   core(2, 12, (v) => {
@@ -189,7 +194,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("enter-harbor").disabled = false;
@@ -259,6 +264,7 @@ function read(op, v) {
       x = f(8);
       y = f(12);
       layer = v.getUint8(17);
+      driveFerry();
       break;
     case 136:
       note(
@@ -308,6 +314,12 @@ function game(m) {
   }
   if (m.type === "inventory") {
     inventory=m;
+    if(ferryFinish&&m.ferry_ticket==null){ferryFinish=null;}
+    if(ferryRide&&m.ferry_ticket!==ferryRide.destination)pauseFerry('Passage completed.');
+    if(ferryPending&&m.ferry_order===ferryPending.order+1&&m.ferry_ticket===ferryPending.destination){
+      ferryPending=null;if(panel==='ferry'){showPanel(null);resumeFerry();}
+    }
+    renderFerryControls();
     if(supplyPending&&m.supply_orders>supplyPending.order){supplyPending=null;$("guest-supply-feedback").textContent='Supply pack received.';}
     skillUI.receiveInventory(m);if(panel==='skills')skillUI.renderTree();
     questUI.receive(m.quest);
@@ -362,11 +374,10 @@ function game(m) {
     if(m.text.startsWith("Workshop:")){equipmentUI.notice(m.text);if(panel==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);}
     if(m.text.startsWith('Tackle merchant:')){supplyPending=null;$("guest-supply-feedback").textContent=m.text.slice(16).trim();if(panel==='master-chat')renderSupply();}
     if(panel==='master-chat'&&m.text.startsWith('School training:')){masterPending=null;$("master-quest-feedback").textContent=m.text.slice(17).trim();renderMasterProgress();}
-    if(panel==="ferry"){
-      $("ferry-feedback").textContent=m.text;
-      ferryPending=null;
-      if(m.text.startsWith("Passage accepted"))showPanel(null);
-      else renderFerry();
+    if(m.text.startsWith('Ferry:')){
+      ferryPending=null;ferryFinish=null;
+      if(panel==="ferry"){$("ferry-feedback").textContent=m.text.slice(6).trim();renderFerry();}
+      renderFerryControls();
     }
     note(m.text);
   }
@@ -492,11 +503,11 @@ for (let i = 0; i < 9; i++) {
   $("pads").append(b);
 }
 function castStatus(){
-  const moving=Number(keys.has("d"))!==Number(keys.has("a"))||Number(keys.has("s"))!==Number(keys.has("w"));
+  const moving=!!ferryRide||Number(keys.has("d"))!==Number(keys.has("a"))||Number(keys.has("s"))!==Number(keys.has("w"));
   return castAvailability(x,y,layer,moving);
 }
 function startCast(bossId=0){
-  if(!me||sock?.readyState!==1||panel)return;
+  if(!me||sock?.readyState!==1||panel||ferryRide)return;
   if(fight){act("leave");return;}
   if(castRequest.pending())return;
   const status=castStatus();
@@ -519,19 +530,20 @@ function updateCastControls(){
   challenge.hidden=!b||!!fight;challenge.disabled=!me||pending||!!fight||!gate.ready;
   if(b){const name=gate.seconds?"Challenge · "+gate.seconds+"s":bossPermitted(inventory,b)?"Challenge boss":"Boss permit required";if(challenge.textContent!==name)challenge.textContent=name;challenge.title=b.name+" · "+gate.reason;}
   if(!fight){
-    const activity=pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast":status==="moving"?"Stop moving to cast":"Explore the harbor · fishing from piers and boats";
+    const activity=ferryRide?"Ferry to "+ferryName(ferryRide.destination):pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast":status==="moving"?"Stop moving to cast":"Explore the harbor · fishing from piers and boats";
     if($("activity").textContent!==activity)$("activity").textContent=activity;
   }
 }
 $("cast").onclick = ()=>startCast();
 $("boss-challenge").onclick=()=>{const b=bossNear(x,y,layer);if(b)startCast(b.id);};
 $("boat").onclick = () => {
+  if(ferryRide)return;
   if(!inventory?.boat){note("Finish Old Tern’s first-fish quest to unlock your skiff.");return;}
   const next=boardingLayer(mask(Math.floor(x/25),Math.floor(y/25)),layer);
   if(next!==null)core(4,5,v=>v.setUint8(4,next));
   else note("Board or land in the marked water slip just south of the pier tip.");
 };
-$("deep").onclick = () => {if(layer!==2&&!inventory?.deep){note("Complete the quest and upgrade your rod blank before diving.");return;}core(4,5,v=>v.setUint8(4,layer===2?1:2));};
+$("deep").onclick = () => {if(ferryRide)return;if(layer!==2&&!inventory?.deep){note("Complete the quest and upgrade your rod blank before diving.");return;}core(4,5,v=>v.setUint8(4,layer===2?1:2));};
 $("use").onclick = () => core(3, 4);
 for (const id of ["sell", "harvest", "claim"]) $(id).onclick = () => act(id);
 for (const part of ["blank", "line"])
@@ -543,7 +555,7 @@ for (const event of ["keydown", "keyup"])
     if (!me || e.target.tagName === "INPUT") return;
     const k = direction(e.key.toLowerCase());
     const press=event==="keydown"&&!e.repeat;
-    if(k==="escape"&&press){e.preventDefault();if(panel)showPanel(null);else if(fight)act("leave");else closeTalk();return;}
+    if(k==="escape"&&press){e.preventDefault();if(panel)showPanel(null);else if(fight)act("leave");else if(ferryRide)pauseFerry("Crossing paused.");else closeTalk();return;}
     if(press&&(k==="p"||k==="k"||(!fight&&(k==="i"||k==="m")))){
       e.preventDefault();
       const id=k==="i"?"inventory":k==="m"?"chart":k==="k"?"skills":"social";
@@ -816,6 +828,60 @@ function renderSchoolLedger(){
 }
 $("master-advice").onclick=()=>{if(activeMaster)$("master-speech").textContent=activeMaster.advice;};
 $("master-bye").onclick=()=>showPanel(null);
+function ferryGoal(destination){
+  if(destination===0)return {x:9787.5,y:7637.5,layer:0};
+  const i=CENTRAL_ISLANDS.find(i=>i.id===destination);return i?{...centralPort(i),layer:3}:null;
+}
+function ferryName(id){return id===0?'Ternhaven':CENTRAL_ISLANDS.find(i=>i.id===id)?.name??'Harbor';}
+function renderFerryControls(){
+  const ticket=inventory?.ferry_ticket,active=Number.isInteger(ticket)&&ticket>=0&&ticket<=4;
+  $("ferry-resume").hidden=!active||!!fight;
+  $("ferry-resume").disabled=!me||!!ferryFinish||layer===2;
+  $("ferry-resume").textContent=ferryRide?'Pause ferry':'Resume ferry';
+  $("ferry-discard").hidden=!active||!!fight||!!ferryRide;
+  $("ferry-discard").disabled=!!ferryFinish;
+}
+function pauseFerry(message){
+  if(!ferryRide)return;
+  ferryRide=null;keys.clear();moveVector(0,0);renderFerryControls();if(message)note(message);
+}
+function resumeFerry(){
+  const destination=inventory?.ferry_ticket,goal=ferryGoal(destination);
+  if(!me||fight||panel||ferryFinish||ferryRide||castRequest.pending()||!goal||!inventory?.boat)return;
+  if(layer===2){note('Surface before resuming your ferry.');return;}
+  keys.clear();moveVector(0,0);
+  const nav=createFerryNavigator(mask,{x,y,layer},goal);
+  if(!nav){note('No legal passage from here. Sail or walk to a harbor first.');return;}
+  ferryRide={destination,order:inventory.ferry_order,nav,position:[x,y,layer],progressAt:tick,stoppedAt:null,layerSentAt:-Infinity};
+  renderFerryControls();
+  note('Ferry to '+ferryName(destination)+' · about '+Math.ceil(ferryDistance(nav.route,{x,y})/100)+' seconds of sailing and walking. Esc or movement pauses.');
+}
+function driveFerry(){
+  const ride=ferryRide;if(!ride)return;
+  if(fight||panel||inventory?.ferry_ticket!==ride.destination){pauseFerry('Crossing paused.');return;}
+  if(x!==ride.position[0]||y!==ride.position[1]||layer!==ride.position[2]){ride.position=[x,y,layer];ride.progressAt=tick;}
+  if(tick-ride.progressAt>100){pauseFerry('Crossing stalled. Resume to recalculate your route.');return;}
+  const cmd=ride.nav.next({x,y,layer});
+  if(cmd.kind==='blocked'){pauseFerry('Passage blocked. Resume to recalculate your route.');return;}
+  if(cmd.kind==='move'){ride.stoppedAt=null;ride.layerSentAt=-Infinity;moveVector(cmd.dx,cmd.dy);return;}
+  // Stop before changing layer or acknowledging arrival, with one tick
+  // between commands. Repeat a lost layer request no faster than 10 ticks.
+  if(ride.stoppedAt===null){moveVector(0,0);ride.stoppedAt=tick;return;}
+  if(tick<=ride.stoppedAt)return;
+  if(cmd.kind==='layer'){
+    if(tick-ride.layerSentAt>=10){ride.layerSentAt=tick;core(4,5,v=>v.setUint8(4,cmd.layer));}
+    return;
+  }
+  ferryFinish={order:ride.order,at:performance.now()};ferryRide=null;moveVector(0,0);
+  act('finish_travel',{order:ride.order,cancel:false});renderFerryControls();
+}
+$("ferry-resume").onclick=()=>{if(ferryRide)pauseFerry('Crossing paused.');else resumeFerry();};
+$("ferry-discard").onclick=()=>{
+  if(!me||fight||ferryRide||ferryFinish||inventory?.ferry_ticket==null)return;
+  if(!window.confirm('Discard your passage ticket? The fare is not refunded.'))return;
+  ferryFinish={order:inventory.ferry_order,at:performance.now()};
+  act('finish_travel',{order:inventory.ferry_order,cancel:true});renderFerryControls();
+};
 function selectedFerry(){
   const origin=ferryOrigin();
   return origin===null?null:ferryDestinations(origin).find(i=>i.id===Number($("ferry-destination").value))??null;
@@ -837,9 +903,9 @@ function renderFerry(){
   if(master){$("ferry-master-name").textContent=master.name+" · "+master.title;art.masterPortrait($("ferry-master-portrait"),master);}
   $("ferry-cost").textContent=fare?fare+" coins":"Free";
   $("ferry-cash").textContent=cash.toLocaleString()+" coins";
-  $("ferry-requirement").textContent=!inventory?.boat?"Complete Old Tern’s first-fish quest first.":cash<fare?"Sell catches at the market to afford the fare.":"Ready to depart. Your skiff license lets you explore all four islands.";
-  select.disabled=ferryPending!==null;
-  $("ferry-go").disabled=ferryPending!==null||!dest||!inventory?.boat||cash<fare||origin===null;
+  $("ferry-requirement").textContent=inventory?.ferry_ticket!=null?"You already have a passage ticket. Close this panel and resume or discard it.":!inventory?.boat?"Complete Old Tern’s first-fish quest first.":cash<fare?"Sell catches at the market to afford the fare.":"Ready to depart. Your skiff license lets you explore all four islands.";
+  select.disabled=ferryPending!==null||inventory?.ferry_ticket!=null;
+  $("ferry-go").disabled=ferryPending!==null||inventory?.ferry_ticket!=null||!dest||!inventory?.boat||cash<fare||origin===null;
 }
 $("ferry-destination").onchange=renderFerry;
 function meetCaptain(){
@@ -850,11 +916,11 @@ function meetCaptain(){
 }
 $("ferry-go").onclick=()=>{
   const dest=selectedFerry();
-  if(ferryPending!==null||!dest||!atCaptain()||!inventory?.boat||inventory.cash<(dest.id===0?0:inventory.ferry_fare??FERRY_FARE))return;
-  keys.clear();move();ferryPending=performance.now();$("ferry-feedback").textContent="Requesting passage…";renderFerry();act("travel",{destination:dest.id});
+  if(ferryPending!==null||inventory?.ferry_ticket!=null||!dest||!atCaptain()||!inventory?.boat||inventory.cash<(dest.id===0?0:inventory.ferry_fare??FERRY_FARE))return;
+  keys.clear();move();ferryPending={at:performance.now(),order:inventory.ferry_order,destination:dest.id};$("ferry-feedback").textContent="Requesting passage…";renderFerry();act("travel",{destination:dest.id,order:ferryPending.order});
 };
 function interact(){
-  if(!me||fight||panel)return;
+  if(!me||fight||panel||ferryRide)return;
   // The four marked harbor slips are the only shared land/skiff cells.
   if(boardingLayer(mask(Math.floor(x/25),Math.floor(y/25)),layer)!==null)$("boat").click();
   else if(atCaptain())meetCaptain();
@@ -883,7 +949,9 @@ function updateTalk(){
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
   if(panel==="ferry"&&!atCaptain())showPanel(null);
-  if(panel==="ferry"&&ferryPending!==null&&performance.now()-ferryPending>8000){ferryPending=null;$("ferry-feedback").textContent="No ferry confirmation. Try again.";renderFerry();}
+  if(ferryFinish&&performance.now()-ferryFinish.at>8000){ferryFinish=null;renderFerryControls();note("No ferry confirmation. Resume the ticket if it remains available.");}
+  if(ferryRide)talkButton.disabled=true;
+  if(panel==="ferry"&&ferryPending!==null&&performance.now()-ferryPending.at>8000){ferryPending=null;$("ferry-feedback").textContent="No ferry confirmation. Try again.";renderFerry();}
   if(panel==="head-chat"&&!head)showPanel(null);
   if(panel==="head-chat")questUI.frame();
   if(panel==="master-chat"&&master?.id!==activeMaster?.id)showPanel(null);
@@ -1021,6 +1089,7 @@ function scene(now) {
     if(localBoss&&bossPermitted(inventory,localBoss)&&!bossCleared(inventory,localBoss)){
       target=layer===1?{...bossPosition(localBoss),label:localBoss.name+" · Challenge"}:layer===3?{...centralBoarding(localRegion),label:"Board skiff · "+localBoss.name}:target;
     }
+    if(ferryRide){const goal=ferryGoal(ferryRide.destination);if(goal)target={...goal,label:"Ferry · "+ferryName(ferryRide.destination)};}
     const bearing=bearingInfo(x,y,target);
     $("objective").textContent=target.label;$("bearing-direction").textContent=bearing.compass;
     $("bearing-distance").textContent=bearing.distance.toLocaleString()+" units";
@@ -1029,16 +1098,17 @@ function scene(now) {
     chart.render(x,y,peers,target,panel==="chart",layer);mapAt=now;
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
+  if(ferryRide||inventory?.ferry_ticket!=null)renderFerryControls();
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
   $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
     layer===1?cell===6?ABYSS_NAME:bossNear(x,y,layer)?bossNear(x,y,layer).name+" · Challenge waters":centralShoalAt(x,y,layer)?centralShoalAt(x,y,layer).short+" · Rare shoal":centralWaterRegion(x,y)?.name??"Open water":fishingPier(x,y)?"Fishing pier":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+island.name;
   $("island-time").textContent=layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?island.region+" · ":"")+light.period+" · "+light.time;
   $("boat").hidden=boardingLayer(cell,layer)===null;
-  $("boat").disabled=!inventory?.boat;
+  $("boat").disabled=!inventory?.boat||!!ferryRide;
   $("boat").textContent=layer===1?"Go ashore · B":inventory?.boat?"Board · B":"Skiff locked";
   $("deep").hidden=!(cell&4);
-  $("deep").disabled=layer!==2&&!inventory?.deep;
+  $("deep").disabled=!!ferryRide||layer!==2&&!inventory?.deep;
   $("deep").textContent=layer===2?"Surface · V":"Dive · V";
   updateCastControls();
   if(fight){advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);skillUI.update(tick,sent,now);}

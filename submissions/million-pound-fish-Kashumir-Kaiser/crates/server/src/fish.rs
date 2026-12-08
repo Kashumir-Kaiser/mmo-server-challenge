@@ -469,17 +469,17 @@ impl Fishery {
                 self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
             }
             Action::Travel { destination,order } => {
-                let Some(origin)=place.port() else {return self.notice(id, "Meet the ferry captain on foot at the pier.");};
+                let Some(origin)=place.port() else {return self.notice(id, "Ferry: Meet the ferry captain on foot at the pier.");};
                 if !place.still || self.roles.contains_key(&id) {
-                    return self.notice(id, "Stop at the ferry captain before departing.");
+                    return self.notice(id, "Ferry: Stop at the ferry captain before departing.");
                 }
                 if destination==origin || crate::harbor::arrival(destination).is_none() {
-                    return self.notice(id, "Choose a different available ferry destination.");
+                    return self.notice(id, "Ferry: Choose a different available ferry destination.");
                 }
                 let fare=crate::harbor::fare(destination);
                 let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 if g.first_fish != FirstFish::Complete {
-                    return self.notice(id, "Complete Old Tern's first-fish quest before leaving.");
+                    return self.notice(id, "Ferry: Complete Old Tern's first-fish quest before leaving.");
                 }
                 if g.ferry_ticket.is_some(){
                     self.inventory(id);
@@ -491,7 +491,7 @@ impl Fishery {
                 }
                 let Some(next)=g.ferry_order.checked_add(1)else{return self.notice(id,"Ferry: Ticket limit reached.");};
                 if g.cash < fare {
-                    return self.notice(id, "Sell catches to afford the 25-coin ferry fare.");
+                    return self.notice(id, "Ferry: Sell catches to afford the 25-coin ferry fare.");
                 }
                 g.cash -= fare;
                 g.ferry_order=next;

@@ -412,3 +412,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 [data-rarity=Boss] #fight-title{color:#f4cd86;}
 
 .guest-supply{margin:10px 0;border-color:#a7895f;background:#314643;}.guest-supply button{width:100%;margin-top:6px;}#guest-supply-feedback{font-size:.85em;}#school-title{color:#f0d394;}
+
+#ferry-resume{border-color:#d4b47a;background:#395b5c;color:#f2d6a1;}#ferry-discard{font-size:.8em;}
