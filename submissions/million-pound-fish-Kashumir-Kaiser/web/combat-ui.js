@@ -44,7 +44,7 @@ export function createCombatUI($,send){
     else if(!state?.line.chosen||f.combat.line.chosen){state=f.combat;if(state.line.chosen)pending=false;}
     render();
   }
-  function receive(m){if(m.round!==round||!validCombat(m.combat)||!m.combat.line.chosen)return false;state=m.combat;pending=false;render();return true;}
+  function receive(m){if(m.round!==round||!validCombat(m.combat)||(!m.combat.line.chosen&&m.source!=='supply')||(state?.line.chosen&&!m.combat.line.chosen))return false;state=m.combat;if(state.line.chosen)pending=false;render();return true;}
   function choose(tactic){if(!state||closed||pending||state.line.chosen||!TACTICS.includes(tactic))return false;pending=true;render();send('tactic',{round,tactic});return true;}
   function update(sent){if(closed!==!!sent){closed=!!sent;render();}}
   function notice(message){if(message.startsWith('Combat:')&&pending){pending=false;render();}}

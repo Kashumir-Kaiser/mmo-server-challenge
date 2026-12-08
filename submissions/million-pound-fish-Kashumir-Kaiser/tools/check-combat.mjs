@@ -21,6 +21,8 @@ assert.equal($('combat-tension').dataset.danger,'high');assert(!$('tactic-brace'
 ui.update(true);assert(!ui.choose('brace'));assert($('tactic-brace').disabled);
 ui.begin({round:8,combat:snapshot});assert(ui.choose('brace'));ui.notice('Combat: That fishing check has ended.');
 ui.reset();assert($('combat-hud').hidden);assert(!ui.choose('release'));
+ui.begin({round:9,combat:snapshot});assert(ui.receive({round:9,source:'supply',combat:{...snapshot,line:{...snapshot.line,tension:0}}}));assert.equal($('combat-tension').value,0);assert(!$('tactic-brace').disabled);
+assert(!ui.receive({round:8,source:'supply',combat:snapshot}));
 assert.equal(COMBAT_PROFILES.length,13);
 assert.equal(new Set(COMBAT_PROFILES.map(p=>p.species)).size,13);
 for(const p of COMBAT_PROFILES){assert.equal(p.phases.length,p.intensity>=3?3:1);for(const pattern of p.phases){assert(pattern.length>0);for(const attack of pattern){assert(attack!=='steady'&&Object.hasOwn(ATTACKS,attack));}}}

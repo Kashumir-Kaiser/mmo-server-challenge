@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import {ITEMS,STOCK_MAX,RECOVERY_LIMIT,validStock,canBuy,createSuppliesUI} from '../web/supplies-ui.js';
+const s={stock:[5,5,5,5,5,5],bait:0,revision:1},m={boat:true,cash:1000,kit:[0,[0,0,0,0],0,8]};
+assert(validStock(s));assert(!validStock({...s,bait:5}));assert(!validStock({...s,stock:[100,0,0,0,0,0]}));assert(!validStock({...s,bait:1,stock:[0,0,0,0,0,0]}));
+assert.equal(STOCK_MAX,99);assert.equal(RECOVERY_LIMIT,2);
+for(const d of ITEMS){assert(canBuy(m,s,d,5));assert(!canBuy({...m,boat:false},s,d,1));assert(!canBuy({...m,cash:d.coins-1},s,d,1));assert(!canBuy({...m,kit:[0,[],0,0]},s,d,1));assert(!canBuy(m,{...s,stock:Array(6).fill(98)},d,5));}
+const node=()=>({children:[],dataset:{},append(...v){this.children.push(...v)},replaceChildren(...v){this.children=v}});
+globalThis.document={createElement:node};const nodes=new Map(),$=id=>{if(!nodes.has(id))nodes.set(id,node());return nodes.get(id)};
+let now=0;const actions=[],ui=createSuppliesUI($,(op,args)=>actions.push({op,...args}),()=>now);
+ui.reset();ui.receiveInventory(m);assert(ui.receive(s));
+assert(ui.choose(2));assert(!ui.choose(3));assert.deepEqual(actions.at(-1),{op:'select_bait',item:2,revision:1});
+assert(ui.receive({...s,bait:2,revision:2}));assert.equal($('bait-select').value,'2');assert(!ui.receive(s));
+assert(ui.buy(5,5));assert.deepEqual(actions.at(-1),{op:'buy_supply',item:5,quantity:5,revision:2});
+ui.receive({...s,bait:2,revision:3,stock:[5,5,5,5,10,5]});
+ui.begin({round:10,combat:{recovery:[0,0]}});assert(!$('recovery-hud').hidden);assert(ui.recover(5));assert(!ui.recover(6));assert(!ui.choose(1));assert(!ui.buy(1,1));
+assert.deepEqual(actions.at(-1),{op:'recover',item:5,round:10,revision:3});
+ui.combatState({round:10,combat:{recovery:[1,1]}});ui.receive({...s,bait:2,revision:4,stock:[5,5,5,5,9,5]});assert(!ui.recover(6));
+ui.begin({round:10,combat:{recovery:[0,0]}});assert(!ui.recover(6));
+ui.begin({round:11,combat:{recovery:[1,0]}});assert(ui.recover(6));ui.combatState({round:11,combat:{recovery:[2,1]}});ui.receive({...s,bait:2,revision:5,stock:[5,5,5,5,9,4]});
+ui.begin({round:12,combat:{recovery:[2,0]}});assert(!ui.recover(4));assert.equal($('recovery-remaining').textContent,'0 / 2 uses left');
+ui.begin(null);assert($('recovery-hud').hidden);assert(ui.choose(0));now=8001;ui.tick(now);assert(!$('bait-select').disabled);
+ui.begin({round:13});assert($('recovery-hud').hidden);assert(!ui.recover(4));ui.begin(null);ui.reset();
+console.log('Supply stock, purchase gates, bait selection, recovery limit, stale packets and timeout checks passed.');

@@ -1,0 +1,69 @@
+{
+  "max_stock": 99,
+  "encounter_limit": 2,
+  "items": [
+    {
+      "id": 1,
+      "name": "Kelp Chum",
+      "short": "Kelp",
+      "kind": "bait",
+      "coins": 12,
+      "min_rank": 1,
+      "uncommon": 18,
+      "rare": 0,
+      "description": "Shift 18 percentage points from common to uncommon regional fish."
+    },
+    {
+      "id": 2,
+      "name": "Pearl Scent Lure",
+      "short": "Pearl",
+      "kind": "bait",
+      "coins": 28,
+      "min_rank": 2,
+      "uncommon": 0,
+      "rare": 10,
+      "description": "Shift 10 percentage points from common to rare regional fish."
+    },
+    {
+      "id": 3,
+      "name": "Abyssal Trophy Chum",
+      "short": "Trophy",
+      "kind": "bait",
+      "coins": 65,
+      "min_rank": 4,
+      "uncommon": 0,
+      "rare": 18,
+      "description": "Shift 18 percentage points from common to rare regional fish."
+    },
+    {
+      "id": 4,
+      "name": "Spirit Tea",
+      "short": "Tea",
+      "kind": "focus",
+      "coins": 35,
+      "min_rank": 1,
+      "amount": 25,
+      "description": "Restore up to 25 focus before the current check."
+    },
+    {
+      "id": 5,
+      "name": "Saltwater Elixir",
+      "short": "Elixir",
+      "kind": "endurance",
+      "coins": 45,
+      "min_rank": 2,
+      "amount": 35,
+      "description": "Restore up to 35 personal endurance before the current check."
+    },
+    {
+      "id": 6,
+      "name": "Cooling Salve",
+      "short": "Salve",
+      "kind": "tension",
+      "coins": 50,
+      "min_rank": 2,
+      "amount": 30,
+      "description": "Remove up to 30 existing line tension before the current check."
+    }
+  ]
+}

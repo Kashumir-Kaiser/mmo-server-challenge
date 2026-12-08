@@ -61,6 +61,9 @@ pub enum Action {
     EquipFitting { fitting:u8 },
     ForgeComponent { component:u8, revision:u32 },
     EquipComponent { slot:u8, component:u8, revision:u32 },
+    BuySupply { item:u8, quantity:u8, revision:u32 },
+    SelectBait { item:u8, revision:u32 },
+    Recover { item:u8, revision:u32, round:u64 },
     EquipSkill { slot:u8, skill:u8 },
     UseSkill { round:u64, skill:u8 },
     Tactic { round:u64, tactic:crate::combat::Tactic },
@@ -110,6 +113,7 @@ struct Gear {
     blueprints:u8,
     fittings:crate::equipment::Loadout,
     tackle:crate::tackle::Loadout,
+    supplies:crate::supplies::Stock,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
     supply_orders:u32,
@@ -135,6 +139,7 @@ struct Member {
     applied_skills:u32,
     skills:crate::skills::Encounter,
     combat:crate::combat::Line,
+    recovery:crate::supplies::Uses,
 }
 struct Fight {
     owner: u32,
@@ -235,6 +240,7 @@ impl Gear {
         }
         g.fittings.equip(1).expect("dev active fitting");
         g.tackle=crate::tackle::Loadout::dev_everything();
+        g.supplies=crate::supplies::Stock::dev_everything();
         g.bag=(1..=crate::species::COUNT as u8).filter_map(crate::species::dev_sample).collect();
         g.dev_supplies();
         g
@@ -409,6 +415,10 @@ impl Fishery {
         let g = &self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
+    fn supplies(&mut self,id:u32){
+        let stock=self.accounts[&self.tokens[&id]].supplies.snapshot();
+        self.out.push((id,json!({"type":"supplies","record":stock})));
+    }
     fn progression(&mut self, id: u32) {
         let p=&self.accounts[&self.tokens[&id]].progression;
         self.out.push((id,json!({"type":"progression","record":p})));
@@ -419,7 +429,7 @@ impl Fishery {
     fn combat_snapshot(f:&Fight,m:&Member,g:&Gear)->Value{
         json!({"stamina":f.remaining,"stamina_max":f.phase_max.max(f.remaining),
             "intensity":f.combat.map_or(0,|p|p.intensity),"attack":f.attack,"line":m.combat,
-            "damage":m.breaks,"damage_limit":g.line_limit()})
+            "damage":m.breaks,"damage_limit":g.line_limit(),"recovery":[m.recovery.total,u8::from(m.recovery.this_round)]})
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -448,7 +458,7 @@ impl Fishery {
         f.end = f.start + check_limit(f.kind) as u32 + 4;
         for m in &mut f.members {
             m.answer = None;
-            m.combat.next_round();
+            m.combat.next_round();m.recovery.this_round=false;
         }
         self.deadlines.insert((f.end, f.round), f.owner);
         self.broadcast(&f);
@@ -500,11 +510,11 @@ impl Fishery {
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
                 self.progression(id);
-                self.inventory(id)
+                self.inventory(id);self.supplies(id);
             }
         }
         match action {
-            Action::Resume { .. } => { self.progression(id); self.inventory(id); }
+            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); }
             Action::SetStance { revision, school } => {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
@@ -552,7 +562,7 @@ impl Fishery {
                     g.bosses=crate::bosses::Record::default();
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
-                let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision);
+                let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision);
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
@@ -560,8 +570,8 @@ impl Fishery {
                     Preset::Bosses=>unreachable!(),
                 };
                 // Keep order generations monotonic across test resets.
-                g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);
-                self.progression(id);self.inventory(id);self.notice(id,match preset{
+                g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);
+                self.progression(id);self.inventory(id);self.supplies(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
                     Preset::Fresh=>"Dev: Fresh player progression restored.",
@@ -716,6 +726,7 @@ impl Fishery {
                     );
                 }
                 let region=crate::quest::region(place.x,place.y,place.layer);
+                let mut bait_spent=0;
                 let fish=if let Some(id_boss)=requested{
                     let Some(b)=crate::bosses::definition(id_boss)else{return self.notice(id,"Boss challenge: Unknown challenge.");};
                     if !crate::bosses::near(b,place.x,place.y,place.layer)||region!=Some(b.id){
@@ -731,8 +742,10 @@ impl Fishery {
                     g.bosses.begin(b,tick);
                     crate::species::Catch{species:b.species,weight:b.weight,value:b.value,pulls:b.phases[0].pulls}
                 }else{
-                    let rare_bonus=self.accounts[&self.tokens[&id]].progression.rare_bonus();
-                    crate::species::select_with_luck(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),place.layer==2,rare_bonus,rng)
+                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let eligible=place.layer!=2&&region.is_some_and(|r|(1..=4).contains(&r));
+                    let bias=if let Some((item,bias))=g.supplies.take_bait(eligible){bait_spent=item;bias}else{Default::default()};
+                    crate::species::select_with_bait(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),place.layer==2,g.progression.rare_bonus(),bias,rng)
                 };
                 let f = Fight {
                     owner: id,
@@ -748,6 +761,7 @@ impl Fishery {
                         applied_skills:0,
                         skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(),..Default::default()},
                         combat:self.accounts[&self.tokens[&id]].combat_line(),
+                        recovery:crate::supplies::Uses::default(),
                     }],
                     invites: HashSet::new(),
                     departed: HashSet::new(),
@@ -770,6 +784,7 @@ impl Fishery {
                 self.roles.insert(id, (id, 1));
                 self.changed.push(id);
                 if requested.is_some(){self.inventory(id);}
+                if bait_spent!=0{self.supplies(id);self.notice(id,&format!("Supplies: Used {} for this cast.",crate::supplies::name(bait_spent).unwrap()));}
                 self.round(f, tick, rng);
             }
             Action::Invite { target } => {
@@ -824,6 +839,7 @@ impl Fishery {
                         applied_skills:0,
                         skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(),..Default::default()},
                         combat:self.accounts[&self.tokens[&id]].combat_line(),
+                        recovery:crate::supplies::Uses::default(),
                 });
                 self.roles.insert(id, (target, role));
                 self.changed.push(id);
@@ -889,6 +905,43 @@ impl Fishery {
                     return self.notice(id,&format!("Technique: {reason}"));
                 }
                 self.out.push((id,Self::skill_snapshot(f.round,m,g)));
+            }
+            Action::BuySupply { item,quantity,revision } => {
+                if !place.still||!place.shop()||self.roles.contains_key(&id){
+                    return self.notice(id,"Supplies: Buy supplies at a market while stationary, outside a fight.");
+                }
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                if let Err(reason)=g.supplies.buy(item,quantity,revision,g.first_fish==FirstFish::Complete,g.progression.rank,&mut g.cash){
+                    self.supplies(id);return self.notice(id,&format!("Supplies: {reason}"));
+                }
+                self.inventory(id);self.supplies(id);self.notice(id,"Supplies: Purchase confirmed.");
+            }
+            Action::SelectBait { item,revision } => {
+                if !place.still||self.roles.contains_key(&id){return self.notice(id,"Supplies: Stop and leave your line before changing bait.");}
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                if let Err(reason)=g.supplies.select(item,revision){
+                    self.supplies(id);return self.notice(id,&format!("Supplies: {reason}"));
+                }
+                self.supplies(id);self.notice(id,"Supplies: Bait selection confirmed.");
+            }
+            Action::Recover { item,revision,round } => {
+                let Some(&(owner,_))=self.roles.get(&id)else{return self.notice(id,"Supplies: Recovery requires advanced fishing combat.");};
+                let f=self.fights.get_mut(&owner).unwrap();
+                if f.combat.is_none()||round!=f.round||tick>f.start.saturating_add(check_limit(f.kind) as u32){
+                    return self.notice(id,"Supplies: Not an active advanced check.");
+                }
+                let m=f.members.iter_mut().find(|m|m.id==id).unwrap();
+                if m.answer.is_some(){return self.notice(id,"Supplies: Recover before submitting your check.");}
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                match g.supplies.recover(item,revision,&mut m.recovery,&mut m.skills.focus,&mut m.combat){
+                    Err(reason)=>return self.notice(id,&format!("Supplies: {reason}")),
+                    Ok(amount)=>{
+                        let m=f.members.iter().find(|m|m.id==id).unwrap();
+                        self.out.push((id,json!({"type":"combat_state","round":round,"source":"supply","combat":Self::combat_snapshot(f,m,g)})));
+                        self.out.push((id,Self::skill_snapshot(round,m,g)));
+                        self.supplies(id);self.notice(id,&format!("Supplies: {} recovered {amount}.",crate::supplies::name(item).unwrap()));
+                    }
+                }
             }
             Action::ForgeComponent { component,revision } => {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
@@ -1498,6 +1551,54 @@ mod tests {
         assert_eq!(reply["items"][2][0],1);
         game.act(1,shop,None,Action::Sell{revision:19,index:18},2,false,&mut rng);
         assert_eq!(game.accounts[&game.tokens[&1]].bag[0].0,2);
+    }
+    #[test]
+    fn supplies_spend_only_on_eligible_cast_and_recovery_is_round_bound(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(141);
+        let i=&crate::harbor::islands()[0];
+        let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=4;g.blank=4;g.line=4;g.cash=1000;}
+        game.act(1,shop,None,Action::BuySupply{item:2,quantity:5,revision:0},1,false,&mut rng);
+        game.act(1,shop,None,Action::BuySupply{item:2,quantity:5,revision:0},2,false,&mut rng);
+        game.act(1,shop,None,Action::BuySupply{item:5,quantity:5,revision:1},3,false,&mut rng);
+        game.act(1,shop,None,Action::BuySupply{item:6,quantity:5,revision:2},4,false,&mut rng);
+        game.act(1,shop,None,Action::SelectBait{item:2,revision:3},5,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,385);
+        game.act(1,dock(),None,Action::Cast,6,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[1],5);
+        game.act(1,dock(),None,Action::Recover{item:5,revision:4,round:game.fights[&1].round},7,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[4],5);
+        game.act(1,dock(),None,Action::Leave,8,false,&mut rng);
+        let (x,y,layer)=crate::harbor::arrival(1).unwrap();let pier=Place{x,y,layer,still:true};
+        game.act(1,pier,None,Action::Cast,9,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[1],4);
+        game.act(1,pier,None,Action::Cast,10,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[1],4);
+        game.act(1,pier,None,Action::Leave,11,false,&mut rng);
+        let deep=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,deep,None,Action::Cast,12,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[1],4);
+        let round=game.fights[&1].round;
+        {let m=&mut game.fights.get_mut(&1).unwrap().members[0];m.combat.endurance=60;m.combat.tension=70;}
+        game.act(1,deep,None,Action::Recover{item:5,revision:5,round:round+1},13,false,&mut rng);
+        game.act(1,deep,None,Action::Recover{item:5,revision:5,round},14,false,&mut rng);
+        game.act(1,deep,None,Action::Recover{item:6,revision:6,round},15,false,&mut rng);
+        {let m=&game.fights[&1].members[0];assert_eq!((m.combat.endurance,m.combat.tension,m.recovery.total),(95,70,1));}
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[4],4);
+        {let m=&mut game.fights.get_mut(&1).unwrap().members[0];m.answer=Some((10,150));}
+        game.resolve(1,40,&mut rng);
+        let round=game.fights[&1].round;
+        game.act(1,deep,None,Action::Recover{item:6,revision:6,round},41,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].recovery.total,2);
+        {let m=&mut game.fights.get_mut(&1).unwrap().members[0];m.answer=Some((10,150));}
+        game.resolve(1,60,&mut rng);
+        let round=game.fights[&1].round;
+        game.act(1,deep,None,Action::Recover{item:5,revision:7,round},61,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0,4,0,0,4,4]);
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},62,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="supplies"&&v["record"]["revision"]==7));
     }
     #[test]
     fn components_are_market_bound_and_survive_reconnect(){
@@ -2374,6 +2475,7 @@ mod tests {
         assert_eq!(g.species_seen,(1u32<<crate::species::COUNT)-1);
         assert_eq!(g.fittings.owned(),15);assert_eq!(g.blueprints,15);
         assert_eq!(g.tackle.snapshot(8),(4095,[0;4],0,8));
+        assert_eq!(g.supplies.snapshot().stock,[99;crate::supplies::COUNT]);
         assert_eq!(g.learned_skills(),crate::skills::ALL_MASK);
         assert_eq!(g.skill_loadout.slots(),[9,10,11,12]);
         assert_eq!(g.master_quests.permits(),15);assert!(g.master_quests.completed(42));
@@ -2386,6 +2488,7 @@ mod tests {
         assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&key].master_quests.permits(),0);
         assert_eq!(game.accounts[&key].progression.xp,0);
         assert_eq!(game.accounts[&key].tackle.snapshot(0).0,0);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0;crate::supplies::COUNT]);
         assert_eq!(game.accounts[&key].progression.school_xp,[0;4]);assert_eq!(game.accounts[&key].progression.technique_xp,[0;crate::skills::COUNT]);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Fresh},3,false,&mut rng);
         assert!(!game.boat(1));assert_eq!(game.accounts[&key].cash,0);

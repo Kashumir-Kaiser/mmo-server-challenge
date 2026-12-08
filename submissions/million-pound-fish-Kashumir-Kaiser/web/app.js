@@ -30,6 +30,7 @@ import {fishName,speciesById} from './fish-visuals.js';
 import {createSpeciesUI} from './species-ui.js';
 import {createEquipmentUI,fittingById} from './equipment-ui.js';
 import {createTackleUI} from './tackle-ui.js';
+import {createSuppliesUI} from './supplies-ui.js';
 import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,QUEST_CATEGORIES,categoryName,questStory,schoolSummary,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability} from './master-quest-ui.js';
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -244,7 +245,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();tackleUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();tackleUI.reset();suppliesUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
@@ -335,7 +336,7 @@ function read(op, v) {
 function finish() {
   fight = null;
   castRequest.clear();visualFight=null;
-  fishingUI.finish();combatUI.reset();skillUI.setFishing(false);advancedChecks.reset();
+  fishingUI.finish();combatUI.reset();suppliesUI.begin(null);skillUI.setFishing(false);advancedChecks.reset();
   if(panel==="skills"||panel==="social")showPanel(null);
   $("scene").classList.remove("fighting");
   $("check").hidden = true;
@@ -380,8 +381,9 @@ function game(m) {
   }
   if (m.type === 'market_bag') marketUI.receive(m);
   if (m.type === 'progression') {progressionUI.receive(m.record);skillUI.receiveProgression(m.record);if(panel==='skills')skillUI.renderTree();}
+  if(m.type==='supplies')suppliesUI.receive(m.record);
   if (m.type === "inventory") {
-    inventory=m;tackleUI.summary(m);
+    inventory=m;tackleUI.summary(m);suppliesUI.receiveInventory(m);
     if(devMode)renderDev();
     if(ferryFinish&&m.ferry_ticket==null){ferryFinish=null;}
     if(ferryRide&&m.ferry_ticket!==ferryRide.destination)pauseFerry('Passage completed.');
@@ -441,6 +443,7 @@ function game(m) {
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
     if(m.text.startsWith("Tackle:"))tackleUI.notice(m.text);
+    if(m.text.startsWith("Supplies:"))suppliesUI.notice(m.text);
     if(m.text.startsWith("Workshop:")){equipmentUI.notice(m.text);if(panel==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);}
     if(m.text.startsWith('Tackle merchant:')){supplyPending=null;$("guest-supply-feedback").textContent=m.text.slice(16).trim();if(panel==='master-chat')renderSupply();}
     if(panel==='master-chat'&&m.text.startsWith('School training:')){masterPending=null;$("master-quest-feedback").textContent=m.text.slice(17).trim();renderMasterProgress();}
@@ -479,7 +482,7 @@ function game(m) {
     if(fresh&&keys.size){keys.clear();move();}
     fight = m;
     $("check").hidden = false;
-    combatUI.begin(m);fishingUI.begin(m,me,nameFor,fresh);
+    combatUI.begin(m);suppliesUI.begin(m);fishingUI.begin(m,me,nameFor,fresh);
     skillUI.begin(m,me);skillUI.update(tick,sent);
     $("standings").hidden = false;
     $("invite").replaceChildren();
@@ -519,7 +522,7 @@ function game(m) {
         (m.members.length === 1 ? "Solo line" : m.members.length + " anglers"),
     );
   }
-  if (m.type === "combat_state") combatUI.receive(m);
+  if (m.type === "combat_state") {combatUI.receive(m);suppliesUI.combatState(m);}
   if (m.type === "skill_state") {skillUI.stateMessage(m);skillUI.update(tick,sent);}
   if (m.type === "skill_result") {skillUI.resultMessage(m);}
   if (m.type === "payout") {
@@ -551,7 +554,7 @@ const elapsed = () => (fight ? tick - fight.start : -1);
 function submitCheck(entries){
   if(!fight||sent||!Array.isArray(entries))return;
   log=entries.map(pair=>[...pair]);sent=true;
-  skillUI.update(tick,true);combatUI.update(true);
+  skillUI.update(tick,true);combatUI.update(true);suppliesUI.tick(performance.now(),true);
   act("check",{round:fight.round,log});
 }
 function input(v) {
@@ -725,6 +728,7 @@ const combatUI=createCombatUI($,act);combatUI.reset();
 const speciesUI=createSpeciesUI($,art);
 const equipmentUI=createEquipmentUI($,act);
 const tackleUI=createTackleUI($,act);
+const suppliesUI=createSuppliesUI($,act);suppliesUI.reset();
 const harborUI=createHarborUI($,art);
 const marketUI=createMarketUI($,harborUI.marketCatch,act);
 const progressionUI=createProgressionUI($,act);progressionUI.reset();
@@ -1201,6 +1205,7 @@ function scene(now) {
   $("deep").disabled=!!ferryRide||layer!==2&&!inventory?.deep;
   $("deep").textContent=layer===2?"Surface · V":"Dive · V";
   updateCastControls();
+  suppliesUI.tick(now,!!fight&&(sent||elapsed()>checkLimit(fight.kind)));
   if(fight){combatUI.update(sent||elapsed()>checkLimit(fight.kind));advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);skillUI.update(tick,sent,now);}
   fishingUI.frame(now);
   requestAnimationFrame(scene);

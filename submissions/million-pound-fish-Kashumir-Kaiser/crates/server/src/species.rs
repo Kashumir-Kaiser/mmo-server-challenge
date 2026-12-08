@@ -45,7 +45,16 @@ pub struct Catch{pub species:u8,pub weight:u32,pub value:u32,pub pulls:u32}
 pub fn select(region:Option<u8>,shoal:bool,boss:bool,rng:&mut SplitMix64)->Catch{
     select_with_luck(region,shoal,boss,0,rng)
 }
+#[cfg(test)]
 pub fn select_with_luck(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,rng:&mut SplitMix64)->Catch{
+    select_with_bait(region,shoal,boss,rare_bonus,crate::supplies::Bias::default(),rng)
+}
+fn regional_odds(common:u32,uncommon:u32,luck:u32,bait:crate::supplies::Bias)->(u32,u32){
+    let rare_shift=common.min(luck.min(20)+bait.rare.min(18));
+    let uncommon_shift=(common-rare_shift).min(bait.uncommon.min(18));
+    (common-rare_shift-uncommon_shift,uncommon+uncommon_shift)
+}
+pub fn select_with_bait(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,rng:&mut SplitMix64)->Catch{
     let defs=catalog();
     if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)};}
     if let Some(r @ 1..=4)=region{
@@ -53,8 +62,8 @@ pub fn select_with_luck(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,rn
         let roll=rng.below(100);
         let common=if shoal{defs[start].shoal_chance}else{defs[start].chance};
         let uncommon=if shoal{defs[start+1].shoal_chance}else{defs[start+1].chance};
-        // Shift percentage points from common to rare, not extra RNG draws.
-        let common=common.saturating_sub(rare_bonus.min(20));
+        // Shift percentage points from common, not extra RNG draws.
+        let (common,uncommon)=regional_odds(common,uncommon,rare_bonus,bait);
         let chosen=&defs[start+if roll<common{0}else if roll<common+uncommon{1}else{2}];
         let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
         return Catch{species:chosen.id,weight,value:(10+weight/4)*chosen.price/100,pulls:crate::balance::regional_pulls(chosen.pulls,chosen.min,chosen.max,weight)};
@@ -96,6 +105,26 @@ pub fn blueprint(id:u8)->u8{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn bait_redistributes_only_regional_odds_and_never_affects_bosses(){
+        use crate::supplies::Bias;
+        assert_eq!(regional_odds(65,28,0,Bias{uncommon:18,rare:0}),(47,46));
+        assert_eq!(regional_odds(65,28,8,Bias{uncommon:0,rare:10}),(47,28));
+        assert_eq!(regional_odds(55,30,8,Bias{uncommon:0,rare:18}),(29,30));
+        assert_eq!(regional_odds(55,30,20,Bias{uncommon:18,rare:18}),(0,47));
+        for shoal in [false,true]{let mut a=SplitMix64(42);let mut b=SplitMix64(42);
+            for _ in 0..1000{
+                assert_eq!(select_with_bait(None,shoal,false,8,Bias{uncommon:18,rare:18},&mut a),select(None,shoal,false,&mut b));
+            }
+        }
+        let mut a=SplitMix64(19);let mut b=SplitMix64(19);
+        assert_eq!(select_with_bait(Some(1),true,true,8,Bias{uncommon:18,rare:18},&mut a),select(None,false,true,&mut b));
+        assert_eq!(a.0,b.0);
+        for region in 1..=4{let mut rng=SplitMix64(67);let mut rare=0;
+            for _ in 0..10000{let f=select_with_bait(Some(region),true,false,8,Bias{uncommon:0,rare:18},&mut rng);assert_eq!(definition(f.species).unwrap().region,region);if f.species==7+(region-1)*3{rare+=1;}}
+            assert!((3800..4400).contains(&rare));
+        }
+    }
     #[test]
     fn original_weights_and_rng_are_preserved(){
         for shoal in [false,true]{
