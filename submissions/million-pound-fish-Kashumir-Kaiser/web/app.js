@@ -18,11 +18,11 @@ import {SKILL_KEYS} from "./skill-catalog.js";
 import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
 import {CENTRAL_ISLANDS,centralAt,centralPort,centralBoarding,centralShop,centralShopAt,centralPier,centralPortAt,centralWaterRegion,centralShoalAt,ferryDestinations,boardingLayer,walkLayer} from "./central-islands.js";
-import {MASTERS,masterNear,masterForIsland,masterPosition} from './masters.js';
+import {MASTERS,GUESTS,NPCS,masterNear,masterForIsland,masterPosition} from './masters.js';
 import {fishName,speciesById} from './fish-visuals.js';
 import {createSpeciesUI} from './species-ui.js';
 import {createEquipmentUI,fittingById} from './equipment-ui.js';
-import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,QUEST_CATEGORIES,categoryName,questStory,schoolSummary} from './master-quest-ui.js';
+import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,QUEST_CATEGORIES,categoryName,questStory,schoolSummary,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability} from './master-quest-ui.js';
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -90,7 +90,7 @@ function ferryOrigin(){
   return layer===0&&!!d?.coastal&&Math.hypot(x-d.x-275,y-d.y)<=26?0:null;
 }
 function atCaptain(){return ferryOrigin()!==null;}
-let ferryPending=null,lastFerryOrigin=null,activeMaster=null,activeQuestId=null,masterPending=null,questRefreshAt=-Infinity,schoolLedgerStamp="";
+let ferryPending=null,lastFerryOrigin=null,activeMaster=null,activeQuestId=null,masterPending=null,questRefreshAt=-Infinity,schoolLedgerStamp="",supplyPending=null;
 function showPanel(id){
   panel=id;
   $("panel").hidden=!id;
@@ -189,7 +189,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("enter-harbor").disabled = false;
@@ -308,6 +308,7 @@ function game(m) {
   }
   if (m.type === "inventory") {
     inventory=m;
+    if(supplyPending&&m.supply_orders>supplyPending.order){supplyPending=null;$("guest-supply-feedback").textContent='Supply pack received.';}
     skillUI.receiveInventory(m);if(panel==='skills')skillUI.renderTree();
     questUI.receive(m.quest);
     if(panel==='inventory'&&ledgerTab==='quests')renderSchoolLedger();
@@ -318,7 +319,7 @@ function game(m) {
         const claimed=p.cycle!==masterPending.cycle;
         masterPending=null;
         $("master-quest-feedback").textContent=claimed?'Reward received. Your training is recorded.':'Quest accepted. Check each objective below.';
-        if(claimed&&activeMaster){activeQuestId=schoolFocus(inventory,activeMaster,tick)?.id??activeQuestId;}
+        if(claimed&&activeMaster){activeQuestId=schoolFocus(inventory,activeMaster,tick)?.id??activeQuestId;refreshMasterOptions();}
       }
       renderMasterProgress();
     }
@@ -359,6 +360,7 @@ function game(m) {
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
     if(m.text.startsWith("Workshop:")){equipmentUI.notice(m.text);if(panel==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);}
+    if(m.text.startsWith('Tackle merchant:')){supplyPending=null;$("guest-supply-feedback").textContent=m.text.slice(16).trim();if(panel==='master-chat')renderSupply();}
     if(panel==='master-chat'&&m.text.startsWith('School training:')){masterPending=null;$("master-quest-feedback").textContent=m.text.slice(17).trim();renderMasterProgress();}
     if(panel==="ferry"){
       $("ferry-feedback").textContent=m.text;
@@ -693,7 +695,7 @@ function nearbySign(){
 }
 function meetMaster(master){
   if(!me||fight||masterNear(x,y,layer)?.id!==master.id)return;
-  activeMaster=master;activeQuestId=schoolFocus(inventory,master,tick)?.id??null;masterPending=null;$("master-quest-feedback").textContent="";showPanel("master-chat");
+  activeMaster=master;activeQuestId=schoolFocus(inventory,master,tick)?.id??null;masterPending=null;$("master-quest-feedback").textContent="";$("guest-supply-feedback").textContent="";showPanel("master-chat");
 }
 function renderMaster(){
   if(!activeMaster)return;
@@ -703,19 +705,40 @@ function renderMaster(){
   $("master-title").textContent=m.title;
   $("master-technique").textContent=m.technique;
   $("master-speech").textContent=m.greeting;
-  const select=$("master-quest-select");
-  select.replaceChildren(...QUEST_CATEGORIES.map(category=>{
-    const group=document.createElement("optgroup");group.label=categoryName(category);
-    for(const q of questsForMaster(m.id).filter(q=>q.category===category)){
-      const o=document.createElement("option");o.value=String(q.id);o.textContent=q.title;group.append(o);
-    }
-    return group;
-  }));
+  $("master-select-label").textContent=m.id<=4?"Training & commissions":"Guest stories";
+  refreshMasterOptions();
   renderMasterProgress();
 }
+function refreshMasterOptions(){
+  if(!activeMaster)return;
+  const select=$("master-quest-select"),qs=visibleQuests(inventory,activeMaster.id,tick);
+  const current=Array.from(select.options,o=>Number(o.value));
+  const ordered=QUEST_CATEGORIES.flatMap(c=>qs.filter(q=>q.category===c));
+  if(current.length===ordered.length&&current.every((id,i)=>id===ordered[i].id))return;
+  select.replaceChildren(...QUEST_CATEGORIES.filter(c=>qs.some(q=>q.category===c)).map(category=>{
+    const group=document.createElement("optgroup");group.label=categoryName(category);
+    for(const q of qs.filter(q=>q.category===category)){const o=document.createElement("option");o.value=String(q.id);o.textContent=q.title;group.append(o);}
+    return group;
+  }));
+  if(!qs.some(q=>q.id===activeQuestId))activeQuestId=schoolFocus(inventory,activeMaster,tick)?.id??null;
+}
+function renderSupply(){
+  const box=$("guest-supply"),active=activeMaster?.service==='supplies';
+  box.hidden=!active;if(!active)return;
+  const state=supplyAvailability(inventory,masterNear(x,y,layer)?.id===activeMaster.id,!!fight,!!supplyPending);
+  $("guest-supply-status").textContent=state.reason;$("guest-supply-buy").disabled=!state.ready||!!masterPending;
+}
+$("guest-supply-buy").onclick=()=>{
+  if(panel!=="master-chat"||activeMaster?.service!=="supplies"||masterPending)return;
+  const state=supplyAvailability(inventory,masterNear(x,y,layer)?.id===activeMaster.id,!!fight,!!supplyPending);
+  if(!state.ready)return;
+  supplyPending={order:state.order,at:performance.now()};
+  $("guest-supply-feedback").textContent="Requesting supply pack…";renderSupply();act("buy_supplies",{order:state.order});
+};
 function renderMasterProgress(){
+  refreshMasterOptions();renderSupply();
   const m=activeMaster,q=questById(activeQuestId);
-  if(!m||!q||q.master!==m.id)return;
+  if(!m||!q||questGiver(q)!==m.id)return;
   const p=schoolProgress(inventory,q,tick),action=schoolAction(p),button=$("master-quest-action"),select=$("master-quest-select");
   for(const o of select.options){
     const def=questById(Number(o.value)),progress=schoolProgress(inventory,def,tick),label=def.title+" · "+schoolStatus(progress,tick);
@@ -724,8 +747,8 @@ function renderMasterProgress(){
   select.value=String(q.id);select.disabled=!!masterPending;
   $("master-quest-title").textContent=(q.category==="main"?"Chapter "+q.chapter+" · ":"")+q.title;
   $("master-quest-story").textContent=questStory(q,p);
-  const summary=schoolSummary(inventory,m,tick);
-  $("master-school-progress").textContent="Story "+summary.done+"/"+summary.total+(summary.permit?" · Boss permit earned":"");
+  const summary=m.id<=4?schoolSummary(inventory,m,tick):guestSummary(inventory,m,tick);
+  $("master-school-progress").textContent=(m.id<=4?"Story ":"Guest quests ")+summary.done+"/"+summary.total+(summary.permit?" · Boss permit earned":"");
   $("master-quest-objective").textContent=schoolRequirements(q);
   $("master-quest-status").textContent=masterPending?"Waiting for server…":schoolStatus(p,tick);
   $("master-quest-reward").textContent=schoolReward(q)+(q.repeat_ticks?" · Repeatable ("+Math.ceil(q.repeat_ticks/20)+"s cooldown)":"");
@@ -745,7 +768,7 @@ $("master-quest-select").onchange=()=>{
 };
 $("master-quest-action").onclick=()=>{
   const m=activeMaster,q=questById(activeQuestId),p=q&&schoolProgress(inventory,q,tick),action=schoolAction(p);
-  if(!m||q?.master!==m.id||!action||masterPending||!inventory?.boat||masterNear(x,y,layer)?.id!==m.id||fight)return;
+  if(!m||(!q||questGiver(q)!==m.id)||!action||masterPending||!inventory?.boat||masterNear(x,y,layer)?.id!==m.id||fight)return;
   masterPending={id:q.id,from:p.state,cycle:p.cycle,at:performance.now()};
   $("master-quest-feedback").textContent="";
   renderMasterProgress();act("master_quest",{quest:q.id,cycle:action.cycle,turn_in:action.turn_in});
@@ -759,19 +782,20 @@ function renderSchoolLedger(){
   schoolLedgerStamp=stamp;
   const list=$("school-quest-list");
   const openGroups=new Map(Array.from(list.querySelectorAll("details[data-group]"),el=>[el.dataset.group,el.open]));
-  list.replaceChildren(...MASTERS.map(m=>{
+  list.replaceChildren(...NPCS.map(m=>{
     const section=document.createElement("section"),heading=document.createElement("h3");
     heading.textContent=m.name+" · "+m.school;section.append(heading);
-    const summary=schoolSummary(inventory,m,tick),meter=document.createElement("progress"),caption=document.createElement("small");
+    const summary=m.id<=4?schoolSummary(inventory,m,tick):guestSummary(inventory,m,tick),meter=document.createElement("progress"),caption=document.createElement("small");
     meter.max=summary.total;meter.value=summary.done;meter.setAttribute("aria-label",m.name+" story completion");
     const b=bossById(m.id);
-    caption.textContent=summary.done+"/"+summary.total+" chapters"+(b&&bossCleared(inventory,b)?" · Boss cleared":summary.permit?" · Boss permit earned":"");
+    caption.textContent=summary.done+"/"+summary.total+(m.id<=4?" chapters":" guest quests")+(b&&bossCleared(inventory,b)?" · Boss cleared":summary.permit?" · Boss permit earned":"");
     caption.className="school-story-progress";section.append(meter,caption);
-    for(const category of QUEST_CATEGORIES){
+    const visible=visibleQuests(inventory,m.id,tick);
+    for(const category of QUEST_CATEGORIES.filter(c=>visible.some(q=>q.category===c))){
       const group=document.createElement("details"),label=document.createElement("summary");
       group.className="school-quest-group";group.dataset.group=m.id+":"+category;
       group.open=openGroups.get(group.dataset.group)??(category==="main");label.textContent=categoryName(category);group.append(label);
-      for(const q of questsForMaster(m.id).filter(q=>q.category===category)){
+      for(const q of visible.filter(q=>q.category===category)){
         const p=schoolProgress(inventory,q,tick),row=document.createElement("article"),title=document.createElement("strong"),info=document.createElement("small"),objective=document.createElement("p");
         row.className="school-ledger-row";row.dataset.state=p?.state??'loading';
         title.textContent=(q.chapter?"Chapter "+q.chapter+" · ":"")+q.title;
@@ -788,6 +812,7 @@ function renderSchoolLedger(){
   $("school-seals").textContent=MASTERS.filter(m=>((inventory?.training_unlocks??0)&(1<<(m.id-1)))!==0).map(m=>m.school).join(" · ")||"None yet";
   $("school-permits").textContent=MASTERS.filter(m=>schoolSummary(inventory,m,tick).permit).map(m=>m.school).join(" · ")||"None yet";
   $("school-bosses").textContent=BOSSES.filter(b=>bossCleared(inventory,b)).map(b=>b.name).join(" · ")||"None yet";
+  $("school-title").textContent=earnedTitle(inventory)??"None yet";
 }
 $("master-advice").onclick=()=>{if(activeMaster)$("master-speech").textContent=activeMaster.advice;};
 $("master-bye").onclick=()=>showPanel(null);
@@ -862,6 +887,7 @@ function updateTalk(){
   if(panel==="head-chat"&&!head)showPanel(null);
   if(panel==="head-chat")questUI.frame();
   if(panel==="master-chat"&&master?.id!==activeMaster?.id)showPanel(null);
+  if(supplyPending&&performance.now()-supplyPending.at>8000){supplyPending=null;$("guest-supply-feedback").textContent="No confirmation. Check your supplies before trying again.";if(panel==="master-chat")renderSupply();}
   if(panel==="master-chat"&&masterPending&&performance.now()-masterPending.at>8000){masterPending=null;$("master-quest-feedback").textContent="No confirmation received. Try again.";renderMasterProgress();}
   if(!talking)return;
   const npc=near?art.npcNear(x,y,talking.job,talking.village):null;
@@ -983,6 +1009,15 @@ function scene(now) {
     }
     const localRegion=layer===1?centralWaterRegion(x,y):central;
     const localBoss=localRegion&&bossById(localRegion.id);
+    // Once mandatory school guidance is exhausted, show the local guest's
+    // available/ready story without diverting an active boss objective.
+    if(layer===3&&localMaster&&schoolGuide(inventory,localMaster,tick).kind==='ferry'){
+      const guest=GUESTS.find(g=>g.island===localMaster.island),q=guest&&schoolFocus(inventory,guest,tick),p=q&&schoolProgress(inventory,q,tick);
+      if(p&&['available','ready','active'].includes(p.state)){
+        const guide=schoolGuide(inventory,guest,tick);
+        target={...(guide.kind==='market'?centralShop(central):guide.kind==='pier'?centralPort(central):masterPosition(guest)),label:guide.label};
+      }
+    }
     if(localBoss&&bossPermitted(inventory,localBoss)&&!bossCleared(inventory,localBoss)){
       target=layer===1?{...bossPosition(localBoss),label:localBoss.name+" · Challenge"}:layer===3?{...centralBoarding(localRegion),label:"Board skiff · "+localBoss.name}:target;
     }

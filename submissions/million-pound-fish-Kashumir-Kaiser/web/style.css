@@ -410,3 +410,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #fight-boss-rule{font-size:10px;line-height:1.3;color:#f1cf9a;margin:6px 0 2px;}
 .species-card[data-rarity=Boss] small{color:#f2c98b;}
 [data-rarity=Boss] #fight-title{color:#f4cd86;}
+
+.guest-supply{margin:10px 0;border-color:#a7895f;background:#314643;}.guest-supply button{width:100%;margin-top:6px;}#guest-supply-feedback{font-size:.85em;}#school-title{color:#f0d394;}

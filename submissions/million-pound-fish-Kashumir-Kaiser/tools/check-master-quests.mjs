@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {MASTERS} from '../web/masters.js';
 import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolSummary,questStory} from '../web/master-quest-ui.js';
-assert.equal(QUESTS.length,36);
+assert.equal(QUESTS.length,44);
 const snapshot={school_quests:QUESTS.map(q=>[q.prerequisites.length?0:1,0,0,0,0])};
 for(const m of MASTERS){
  const qs=questsForMaster(m.id);assert.equal(qs.length,9);assert.equal(qs.filter(q=>q.category==='main').length,5);assert.equal(qs.filter(q=>q.category==='side').length,3);assert.equal(qs.filter(q=>q.category==='commission').length,1);assert.equal(schoolFocus(snapshot,m).id,m.id);

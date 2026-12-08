@@ -1,8 +1,10 @@
 // Stable NPC ids and positions, shared with Rust quest validation.
 import data from './masters.json' with {type:'json'};
 import {CENTRAL_ISLANDS,centralCell} from './central-islands.js';
-export const MASTERS=data;
-export const masterById=id=>MASTERS.find(m=>m.id===id)??null;
+export const NPCS=data;
+export const MASTERS=NPCS.slice(0,4);
+export const GUESTS=NPCS.slice(4);
+export const masterById=id=>NPCS.find(m=>m.id===id)??null;
 export const masterForIsland=id=>MASTERS.find(m=>m.island===id)??null;
 export function masterPosition(m){
   const i=CENTRAL_ISLANDS.find(i=>i.id===m.island);
@@ -10,12 +12,11 @@ export function masterPosition(m){
 }
 export function masterHomeAt(cx,cy){
   const c=centralCell(cx,cy);if(c?.kind!=='home')return null;
-  const m=masterForIsland(c.island.id);
-  return m&&cx===c.island.cx+m.home[0]&&cy===c.island.cy+m.home[1]?m:null;
+  return NPCS.find(m=>m.island===c.island.id&&cx===c.island.cx+m.home[0]&&cy===c.island.cy+m.home[1])??null;
 }
 export function masterNear(x,y,layer){
   if(layer!==3||!Number.isFinite(x)||!Number.isFinite(y))return null;
-  for(const m of MASTERS){
+  for(const m of NPCS){
     const p=masterPosition(m);
     if((x-p.x)**2+(y-p.y)**2<=44**2)return m;
   }

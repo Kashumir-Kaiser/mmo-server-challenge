@@ -1,9 +1,9 @@
 // Original, small pixel-art interpretations. No animation frames or external
-// game sprites are bundled. Four characters, three idle poses, two portraits
-// and four distinctive halls are rasterized once into a separate 256x176 atlas.
-import {MASTERS} from './masters.js';
+// game sprites are bundled. Eight characters, three idle poses, two portraits
+// and eight distinctive residences are rasterized once into a 256x352 atlas.
+import {NPCS} from './masters.js';
 export function createMasterArt(){
-  const atlas=Object.assign(document.createElement('canvas'),{width:256,height:176});
+  const atlas=Object.assign(document.createElement('canvas'),{width:256,height:44*NPCS.length});
   const g=atlas.getContext('2d');g.imageSmoothingEnabled=false;
   const rect=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h);};
   function art(m,ox,oy,scale,frame,portrait=false){
@@ -16,7 +16,7 @@ export function createMasterArt(){
       r(5,25,7,2,ink);r(13,25,6,2,ink);
       r(6,14+y,12,9-y,ink);r(7,15+y,10,7-y,p.body);
       r(7,15+y,2,6,p.light);r(8,20,8,1,p.trim);
-      if(id===1||id===4){
+      if(id===1||id===4||id===5||id===8){
         r(3,14+y,4,7,ink);r(4,15+y,3,5,p.skin);
         r(17,14+y,4,7,ink);r(17,15+y,3,5,p.skin);
         r(5,16+y,1,3,p.shade);r(19,16+y,1,3,p.shade);
@@ -27,8 +27,12 @@ export function createMasterArt(){
       if(id===2){r(10,14+y,2,7,p.trim);r(12,15+y,2,6,p.light);r(6,22,12,2,p.body);}
       if(id===3){r(7,17+y,3,3,p.trim);r(8,18+y,1,1,p.body);r(15,16+y,4,4,p.pants);}
       if(id===4){r(8,15+y,8,2,p.trim);r(11,17+y,2,5,p.trim);}
+      if(id===5){r(6,15+y,12,2,p.trim);r(9,18+y,6,4,p.roof);r(10,19+y,4,2,p.trim);}
+      if(id===6){r(6,16+y,12,5,p.light);r(7,17+y,10,4,p.body);r(10,15+y,3,7,p.trim);r(5,22,14,2,p.body);}
+      if(id===7){r(7,15+y,2,7,p.trim);r(13,17+y,5,5,p.pants);r(14,18+y,3,1,p.trim);}
+      if(id===8){r(7,15+y,9,1,p.trim);r(7,16+y,3,5,p.light);r(14,15+y,2,7,p.trim);}
       // A personal rod, no extra simulated entity.
-      const rx=id===2?3:21;
+      const rx=id===2||id===6?3:21;
       r(rx,5+(frame===1?1:0),1,20,'#423d35');r(rx,7,1,4,p.trim);r(rx+1,17,2,2,ink);
     }else{
       r(4,17,16,10,p.body);r(5,18,14,2,p.light);r(10,21,4,5,p.trim);
@@ -49,6 +53,18 @@ export function createMasterArt(){
     }else if(id===3){
       r(5,3+y,14,5,p.hair);r(7,1+y,5,3,p.hair);r(12,2+y,5,2,p.hairLight);r(5,6+y,5,2,p.hair);
       r(7,7+y,4,1,p.hair);r(13,7+y,4,1,p.hair);r(10,12+y,4,1,ink);r(9,11+y,1,1,ink);r(14,11+y,1,1,ink);
+    }else if(id===5){
+      // Squared mountain hat, headband and mustache.
+      r(4,3+y,16,5,p.hair);r(6,1+y,12,3,p.roof);r(3,5+y,18,2,p.trim);r(7,7+y,10,1,p.hair);r(8,12+y,8,1,p.hair);r(10,13+y,4,1,p.shade);
+    }else if(id===6){
+      // Broad bamboo hat and long pale beard.
+      r(8,1+y,8,2,p.trim);r(5,3+y,14,2,p.roofLight);r(2,5+y,20,2,p.trim);r(5,7+y,2,5,p.hair);r(17,7+y,2,5,p.hair);r(8,12+y,8,2,p.hair);r(10,14+y,4,3,p.hair);r(11,17+y,2,2,p.hairLight);
+    }else if(id===7){
+      // Tied cloth band and loose dark hair.
+      r(5,3+y,14,4,p.hair);r(6,1+y,8,3,p.hair);r(15,2+y,3,4,p.hairLight);r(4,5+y,15,2,p.trim);r(3,6+y,2,5,p.trim);r(9,12+y,6,1,p.shade);
+    }else if(id===8){
+      // Angular crest, swept hair and dark brow.
+      r(5,3+y,14,5,p.hair);r(8,1+y,12,3,p.hair);r(15,y,5,4,p.hairLight);r(5,6+y,3,3,p.hair);r(7,8+y,4,1,ink);r(13,8+y,4,1,ink);r(10,12+y,4,1,p.shade);
     }else{
       r(5,3+y,14,5,p.hair);r(7,1+y,8,3,p.hair);r(11,y,4,3,p.hair);r(15,2+y,3,4,p.hairLight);
       r(5,5+y,3,4,p.hair);r(16,6+y,3,4,p.hair);r(7,8+y,4,1,ink);r(13,7+y,4,1,ink);
@@ -76,9 +92,13 @@ export function createMasterArt(){
     if(id===2){r(13,8,3,4,p.wall);r(14,8,3,2,p.symbol);r(16,10,2,2,p.wall);r(0,26,7,3,'#77937e');r(25,26,7,3,'#77937e');}
     if(id===3){r(13,9,6,1,p.roof);r(15,8,2,4,p.roof);r(1,23,6,6,wood);r(2,24,4,1,p.trim);r(25,25,6,4,wood);}
     if(id===4){r(17,8,2,1,p.roof);r(15,9,3,1,p.roof);r(13,10,3,1,p.roof);r(1,23,5,6,'#879495');r(26,23,5,6,'#879495');}
+    if(id===5){r(0,15,32,2,p.trim);for(const x of [1,25]){r(x,22,6,7,wood);r(x+1,23,4,2,p.symbol);}r(13,9,6,2,p.roof);}
+    if(id===6){r(1,14,2,15,p.roof);r(29,14,2,15,p.roof);r(3,25,7,4,'#789c87');r(22,25,7,4,'#789c87');r(14,8,4,4,p.wall);}
+    if(id===7){r(0,17,9,2,p.trim);r(1,19,6,10,p.roof);r(2,21,4,6,p.wall);r(23,22,8,7,wood);r(24,23,6,1,p.trim);}
+    if(id===8){r(1,18,7,10,p.roof);r(2,19,5,8,p.wall);for(let y=21;y<27;y+=2)r(3,y,3,1,p.roof);r(25,17,5,12,p.roof);r(26,19,3,7,p.symbol);}
     r(8,29,16,2,'#bfa580');
   }
-  for(const m of MASTERS){
+  for(const m of NPCS){
     const y=(m.id-1)*44;
     for(let f=0;f<3;f++)art(m,f*24,y+8,1,f);
     // Portraits use integer 1x pixels enlarged at the destination.

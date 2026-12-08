@@ -12,7 +12,7 @@ import { sceneryBounds } from './visibility.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell } from './world-layout.js';
 import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
-import {MASTERS,masterPosition,masterHomeAt} from './masters.js';
+import {NPCS,masterPosition,masterHomeAt} from './masters.js';
 import {createMasterArt} from './master-art.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
@@ -808,7 +808,7 @@ export function createWorldArt(ctx, mask, village) {
     {character:{name:'Harbor captain',role:'Ferry captain',lines:['Choose your next island or return to Ternhaven.']},job:3,village:12+i.id,position:centralPort(i)},
     {character:{name:'Island merchant',role:'Fishmonger',lines:['Sell your catches or commission better fishing gear here.']},job:0,village:12+i.id,position:centralShop(i)}
   ]));
-  townActors.push(...MASTERS.map(m=>({character:{name:m.name,role:m.title,lines:[m.greeting,m.advice]},job:7,village:12+m.island,master:m,position:masterPosition(m)})));
+  townActors.push(...NPCS.map(m=>({character:{name:m.name,role:m.title,lines:[m.greeting,m.advice]},job:m.id<=4?7:8,village:12+m.island,master:m,position:masterPosition(m)})));
   function town(now,x,y,layer,defer=false){
     for(const npc of townActors)npc.visible=false;
     const visible=[];
