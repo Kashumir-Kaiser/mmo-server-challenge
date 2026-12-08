@@ -28,6 +28,7 @@ mod roamers;
 mod field;
 mod spirit;
 mod records;
+mod village;
 mod equipment;
 mod tackle;
 mod supplies;

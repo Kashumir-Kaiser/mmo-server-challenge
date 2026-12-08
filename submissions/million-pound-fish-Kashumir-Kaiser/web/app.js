@@ -21,6 +21,7 @@ import { createAdvancedChecks } from "./advanced-checks.js";
 import { createFishingUI } from "./fishing-ui.js";
 import {createCombatUI,TACTICS} from "./combat-ui.js";
 import { createHarborUI, createMarketUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
+import {createVillageUI} from "./village-services-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
@@ -108,7 +109,7 @@ function atCaptain(){return ferryOrigin()!==null;}
 let ferryPending=null,ferryRide=null,ferryFinish=null,lastFerryOrigin=null,activeMaster=null,activeQuestId=null,masterPending=null,questRefreshAt=-Infinity,schoolLedgerStamp="",supplyPending=null;
 function showPanel(id){
   if(id==="dev-panel"&&!devMode)return;
-  if(panel==='shop'&&id!=='shop')marketUI.close();
+  if(panel==='shop'&&id!=='shop'){villageUI.close();marketUI.close();}
   if(panel==='inventory'&&id!=='inventory')recordsUI.close();
   panel=id;
   $("panel").hidden=!id;
@@ -118,7 +119,7 @@ function showPanel(id){
   $("panel").dataset.panel=id;
   if(id==="skills"){$("skill-timer-note").hidden=!fight;skillUI.renderTree();}
   if(id==="ferry")renderFerry();
-  if(id==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region);tackleUI.render(inventory,region);spiritUI.render(inventory,region);marketUI.open();}
+  if(id==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region);tackleUI.render(inventory,region);spiritUI.render(inventory,region);villageUI.open(region,inventory,tick);marketUI.open();}
   if(id==="master-chat")renderMaster();
   if(id==="dev-panel")renderDev();
   $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Village head",skills:"Skill tree",ferry:"Inter-island ferry","master-chat":activeMaster?.name??"Fishing master","dev-panel":"Local testing tools"}[id];
@@ -253,7 +254,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();recordsUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();recordsUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();villageUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
@@ -388,6 +389,7 @@ function game(m) {
     $("creel-empty").hidden=m.items.length!==0;pack.bag(m);
   }
   if (m.type === 'market_bag') marketUI.receive(m);
+  if(m.type==='village_board')villageUI.receive(m);
   if (m.type === 'progression') {progressionUI.receive(m.record);skillUI.receiveProgression(m.record);if(panel==='skills')skillUI.renderTree();}
   if(m.type==='supplies'){suppliesUI.receive(m.record);spiritUI.receiveSupplies(m.record);}
   if(m.type==='relics'){tackleUI.receiveRelics(m.record);spiritUI.receiveRelics(m.record);}
@@ -424,7 +426,7 @@ function game(m) {
     if(panel==="ferry")renderFerry();
     if(panel==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(m,region);tackleUI.render(m,region);spiritUI.render(m,region);}
     harborUI.inventory(m);pack.update(m);
-    if(panel==='shop')marketUI.refresh();
+    if(panel==='shop'){villageUI.inventory(m);marketUI.refresh();}
     if(panel==="inventory")act("bag",{page:bagPage});
     for (const part of ["blank", "line"]) {
       const level = m[part];
@@ -453,7 +455,7 @@ function game(m) {
       devPending=null;$("dev-feedback").textContent=m.text.slice(5);renderDev();
       if(jumped&&panel==="dev-panel"){showPanel(null);footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.transition=null;mapAt=-Infinity;}
     }
-    marketUI.notice(m.text);progressionUI.notice(m.text);combatUI.notice(m.text);
+    marketUI.notice(m.text);villageUI.notice(m.text);progressionUI.notice(m.text);combatUI.notice(m.text);
     castRequest.reject(m.text);
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
@@ -763,7 +765,8 @@ const skiffUI=createSkiffUI($,act);skiffUI.reset();
 const suppliesUI=createSuppliesUI($,act);suppliesUI.reset();
 const spiritUI=createSpiritUI($,act);spiritUI.reset();
 const harborUI=createHarborUI($,art);
-const marketUI=createMarketUI($,harborUI.marketCatch,act);
+const villageUI=createVillageUI($,act,(offer,window)=>marketUI.deliver(offer,window));
+const marketUI=createMarketUI($,(fish,pending)=>{harborUI.marketCatch(fish);villageUI.selection(fish,pending);},act);
 const progressionUI=createProgressionUI($,act);progressionUI.reset();
 const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
 questUI.reset();
@@ -1231,7 +1234,7 @@ function scene(now) {
     if(me)chart.discover(x,y,mask);
     chart.render(x,y,peers,target,panel==="chart",layer,roamerViews(tick),inventory?.boat?fieldMarkers(tick,speciesUI.grounds()):[]);mapAt=now;
   }
-  if(panel==="shop")harborUI.commission(inventory,tick);
+  if(panel==="shop"){harborUI.commission(inventory,tick);villageUI.tick(tick);}
   if(devPending&&now-devPending.at>8000){devPending=null;$("dev-feedback").textContent="No confirmation. Check your account before retrying.";if(devMode)renderDev();}
   if(ferryRide||inventory?.ferry_ticket!=null)renderFerryControls();
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();

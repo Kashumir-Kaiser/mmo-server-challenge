@@ -55,6 +55,8 @@ pub enum Action {
     SetBuild { revision:u32, attributes:[u8;5] },
     SetStance { revision:u32, school:u8 },
     MarketBag { page: usize, request: u32 },
+    VillageBoard { region:u8, request:u32 },
+    DeliverVillage { offer:u8, window:u32, revision:u32, index:usize },
     AtlasRecords { region:u8, request:u32 },
     ClaimCollection { collection:u8, request:u32, region:u8 },
     Sell { revision: u32, index: usize },
@@ -126,6 +128,7 @@ struct Gear {
     supplies:crate::supplies::Stock,
     spirit:crate::spirit::Stock,
     records:crate::records::Book,
+    village:crate::village::Book,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -262,6 +265,7 @@ impl Gear {
         g.skiff=crate::skiff::Rig::dev_everything();
         g.bag=(1..=crate::species::COUNT as u8).filter_map(crate::species::dev_sample).collect();
         g.records=crate::records::Book::dev_everything(&g.bag);
+        g.village=crate::village::Book::dev_everything();
         g.dev_supplies();
         g
     }
@@ -453,6 +457,10 @@ impl Fishery {
     fn relics(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
         self.out.push((id,json!({"type":"relics","record":record})));
+    }
+    fn village_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
+        let book=&self.accounts[&self.tokens[&id]].village;let window=crate::village::window(tick);
+        self.out.push((id,json!({"type":"village_board","region":region,"request":request,"window":window,"standing":book.standing(),"claimed":book.claimed(region,window)})));
     }
     fn atlas_records(&mut self,id:u32,region:u8,request:u32){
         if region>=6{return;}
@@ -714,6 +722,29 @@ impl Fishery {
                 if result.is_ok(){self.inventory(id);}
                 self.atlas_records(id,region,request);
                 match result{Ok(())=>self.notice(id,"Atlas: Collection reward claimed."),Err(reason)=>self.notice(id,&format!("Atlas: {reason}"))}
+            }
+            Action::VillageBoard{region,request}=>{
+                // Reads need no stationary check, so opening the shop can
+                // race the movement-stop packet without losing the board.
+                let actual=if place.shop(){Some(crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0))}else{None};
+                if actual!=Some(region){return self.notice(id,"Village: Visit the requesting market to view its orders.");}
+                self.village_board(id,region,request,tick);
+            }
+            Action::DeliverVillage{offer,window,revision,index}=>{
+                if !place.shop()||!place.still||self.roles.contains_key(&id){return self.notice(id,"Village: Stand still at the market outside fishing.");}
+                let region=crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0);
+                let Some((home,o))=crate::village::offer(offer)else{return self.notice(id,"Village: Unknown order.");};
+                if home!=region{return self.notice(id,"Village: Deliver to the requesting village market.");}
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let result=(||->Result<(),&'static str>{
+                    if revision!=g.bag_revision{return Err("Creel changed. Select the catch again.");}
+                    let next=g.bag_revision.checked_add(1).ok_or("Transaction limit reached.")?;
+                    let slot=g.bag.len().checked_sub(1).and_then(|last|last.checked_sub(index)).ok_or("That catch is no longer available.")?;
+                    let d=g.village.prepare(region,o,g.first_fish==FirstFish::Complete,window,tick,g.bag[slot],g.cash,g.material)?;
+                    g.bag.remove(slot);g.bag_revision=next;g.cash=d.cash;g.material=d.materials;g.village.complete(region,o,window,&d);Ok(())
+                })();
+                if result.is_ok(){self.inventory(id);}
+                match result{Ok(())=>self.notice(id,"Village: Order delivered. Payment and local standing earned."),Err(reason)=>self.notice(id,&format!("Village: {reason}"))}
             }
             Action::MarketBag { page, request } => {
                 // Like Bag, this is a bounded read of the player's own creel.
@@ -2142,6 +2173,29 @@ mod tests {
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
+    fn village_delivery_consumes_only_one_selected_catch_and_survives_resume(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(404);
+        let i=&crate::harbor::islands()[0];let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);let key=game.tokens[&1].clone();
+        let (_,o)=crate::village::offer(4).unwrap();let target=crate::village::target(1,o,0);
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.bag=vec![(300,85,target),(300,85,target),(100,35,1)];}
+        game.act(1,shop,None,Action::DeliverVillage{offer:4,window:0,revision:0,index:0},1,false,&mut rng);
+        assert_eq!(game.accounts[&key].bag.len(),3);
+        game.act(1,Place{still:false,..shop},None,Action::DeliverVillage{offer:4,window:0,revision:0,index:1},2,false,&mut rng);
+        assert_eq!(game.accounts[&key].bag.len(),3);
+        game.act(1,shop,None,Action::DeliverVillage{offer:4,window:0,revision:0,index:1},3,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.bag.len(),g.bag_revision,g.cash,g.village.standing()),(2,1,105,[0,1,0,0,0]));
+        game.act(1,shop,None,Action::DeliverVillage{offer:4,window:0,revision:0,index:1},4,false,&mut rng);
+        game.act(1,shop,None,Action::DeliverVillage{offer:4,window:0,revision:1,index:1},5,false,&mut rng);
+        assert_eq!(game.accounts[&key].bag.len(),2);
+        game.act(1,shop,None,Action::DeliverVillage{offer:4,window:0,revision:1,index:1},6000,false,&mut rng);
+        assert_eq!(game.accounts[&key].bag.len(),2);
+        game.disconnect(1);game.act(2,shop,None,Action::Resume{token:Some(key)},6001,false,&mut rng);
+        game.act(2,shop,None,Action::VillageBoard{region:1,request:9},6002,false,&mut rng);
+        let v=&game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="village_board").unwrap().1;
+        assert_eq!(v["standing"],json!([0,1,0,0,0]));assert_eq!(v["window"],1);assert_eq!(v["claimed"],0);
     }
     #[test]
     fn atlas_records_follow_settlement_not_creel_and_rewards_are_one_time(){

@@ -63,17 +63,17 @@ export function createMarketUI($,preview,send){
     $('market-next').disabled=!snapshot||page+1>=snapshot.pages||pending;
     $('market-page').textContent=snapshot?(page+1)+' / '+snapshot.pages:'…';
     $('sell').disabled=$('harvest').disabled=!fish||pending;
-    preview(fish);
+    preview(fish,pending);
   }
   function load(target=page){
     if(!active)return;
     page=Math.max(0,target);snapshot=null;selected=null;pending=false;
     request=(request+1)>>>0;render();send('market_bag',{page,request});
   }
-  function trade(op){
-    if(!active||pending||selected===null||!snapshot?.items[selected])return;
-    const args={revision:snapshot.revision,index:snapshot.page*8+selected};
-    pending=true;render();$('market-feedback').textContent='Awaiting market confirmation…';send(op,args);
+  function trade(op,extra={}){
+    if(!active||pending||selected===null||!snapshot?.items[selected])return false;
+    const args={...extra,revision:snapshot.revision,index:snapshot.page*8+selected};
+    pending=true;render();$('market-feedback').textContent='Awaiting market confirmation…';send(op,args);return true;
   }
   $('market-select').onchange=()=>{
     const raw=$('market-select').value,i=Number(raw);
@@ -87,7 +87,8 @@ export function createMarketUI($,preview,send){
     close(){active=false;snapshot=null;selected=null;pending=false;render();},
     refresh(){if(active){if(pending)$('market-feedback').textContent='Creel updated. Select your next catch.';load();}},
     receive(m){if(!active||m.request!==request)return;snapshot=m;page=m.page;selected=null;pending=false;render();},
-    notice(text){if(!active||!text.startsWith('Market:'))return;$('market-feedback').textContent=text.slice(7).trim();if(pending)load();}
+    deliver(offer,window){return trade('deliver_village',{offer,window});},
+    notice(text){if(!active||(!text.startsWith('Market:')&&!text.startsWith('Village:')))return;$('market-feedback').textContent=text.slice(text.indexOf(':')+1).trim();if(pending)load();}
   };
 }
 

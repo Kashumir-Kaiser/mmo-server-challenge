@@ -1,6 +1,7 @@
 // Client-only pixel art. All artwork is rasterized once into a shared atlas.
 // Nothing here reads/writes network state, collision, or game rules.
 import { fishFamily } from './fish-visuals.js';
+import villageServices from './village-services.json' with {type:'json'};
 import {createSpeciesArt} from './species-art.js';
 import { createDeepArt } from './deep-art.js';
 import { createBossArt, bossPose, regionalBossPose, drawRegionalWake, landingDuration } from './boss-art.js';
@@ -863,7 +864,7 @@ export function createWorldArt(ctx, mask, village) {
   const townActors=STARTER_TOWN.actors.map(n=>({character:n.name?{name:n.name,role:n.role,lines:n.lines}:characters[n.job],job:n.job,village:100+n.id,schedule:schedules.get(n.id),visible:false}));
   townActors.push(...CENTRAL_ISLANDS.flatMap(i=>[
     {character:{name:'Harbor captain',role:'Ferry captain',lines:['Choose your next island or return to Ternhaven.']},job:3,village:12+i.id,position:centralPort(i)},
-    {character:{name:'Island merchant',role:'Fishmonger',lines:['Sell your catches or commission better fishing gear here.']},job:0,village:12+i.id,position:centralShop(i)}
+    {character:{name:villageServices.villages[i.id].merchant,role:villageServices.villages[i.id].role,lines:[villageServices.villages[i.id].specialty,'Bring the exact fish requested by our local artisans to earn their trust.']},job:0,village:12+i.id,position:centralShop(i)}
   ]));
   townActors.push(...NPCS.map(m=>({character:{name:m.name,role:m.title,lines:[m.greeting,m.advice]},job:m.id<=4?7:8,village:12+m.island,master:m,position:masterPosition(m)})));
   function town(now,x,y,layer,defer=false){
