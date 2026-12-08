@@ -29,6 +29,7 @@ mod field;
 mod spirit;
 mod records;
 mod village;
+mod association;
 mod equipment;
 mod tackle;
 mod supplies;

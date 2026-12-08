@@ -57,6 +57,17 @@ impl Stock{
         if *cash<cost{return Err("Not enough coins.");}
         *cash-=cost;*slot=count;self.revision=next;Ok(())
     }
+    // Association exchange is restricted to existing purchasable supplies.
+    // The caller checks chapter rank and marks before this stock mutation.
+    pub fn association_pack(&mut self,id:u8,quantity:u8,revision:u32,rank:u8)->Result<(),&'static str>{
+        let next=self.next(revision)?;
+        let d=item(id).ok_or("Unknown supply.")?;
+        if d.spirit_region!=0||!(2..=3).contains(&quantity){return Err("Unknown association pack.");}
+        if rank<d.min_rank{return Err("Cultivation rank too low for this supply.");}
+        let slot=&mut self.counts[(id-1) as usize];
+        let count=slot.checked_add(quantity).filter(|&n|n<=catalog().max_stock).ok_or("Supply stack is full.")?;
+        *slot=count;self.revision=next;Ok(())
+    }
     pub fn craft_bait(&mut self,id:u8,quantity:u8,revision:u32)->Result<(),&'static str>{
         let next=self.next(revision)?;
         if spirit_region(id).is_none()||quantity!=3{return Err("Unknown spirit bait recipe.");}

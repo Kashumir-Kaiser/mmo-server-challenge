@@ -56,6 +56,10 @@ pub enum Action {
     SetStance { revision:u32, school:u8 },
     MarketBag { page: usize, request: u32 },
     VillageBoard { region:u8, request:u32 },
+    AssociationBoard { region:u8, request:u32 },
+    JoinAssociation { region:u8, request:u32 },
+    ClaimAssociation { region:u8, kind:u8, window:u32, request:u32 },
+    ExchangeAssociation { region:u8, pack:u8, revision:u32, request:u32 },
     DeliverVillage { offer:u8, window:u32, revision:u32, index:usize },
     AtlasRecords { region:u8, request:u32 },
     ClaimCollection { collection:u8, request:u32, region:u8 },
@@ -129,6 +133,7 @@ struct Gear {
     spirit:crate::spirit::Stock,
     records:crate::records::Book,
     village:crate::village::Book,
+    association:crate::association::Book,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -266,6 +271,7 @@ impl Gear {
         g.bag=(1..=crate::species::COUNT as u8).filter_map(crate::species::dev_sample).collect();
         g.records=crate::records::Book::dev_everything(&g.bag);
         g.village=crate::village::Book::dev_everything();
+        g.association=crate::association::Book::dev_everything();
         g.dev_supplies();
         g
     }
@@ -457,6 +463,10 @@ impl Fishery {
     fn relics(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
         self.out.push((id,json!({"type":"relics","record":record})));
+    }
+    fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
+        let g=&self.accounts[&self.tokens[&id]];
+        self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing()})));
     }
     fn village_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let book=&self.accounts[&self.tokens[&id]].village;let window=crate::village::window(tick);
@@ -722,6 +732,35 @@ impl Fishery {
                 if result.is_ok(){self.inventory(id);}
                 self.atlas_records(id,region,request);
                 match result{Ok(())=>self.notice(id,"Atlas: Collection reward claimed."),Err(reason)=>self.notice(id,&format!("Atlas: {reason}"))}
+            }
+            Action::AssociationBoard{region,request}=>{
+                let actual=if place.shop(){Some(crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0))}else{None};
+                if actual!=Some(region){return self.notice(id,"Association: Visit the chapter's market.");}
+                self.association_board(id,region,request,tick);
+            }
+            Action::JoinAssociation{region,request}|Action::ClaimAssociation{region,request,..}|Action::ExchangeAssociation{region,request,..}=>{
+                if !place.shop()||!place.still||self.roles.contains_key(&id){return self.notice(id,"Association: Stand still at the chapter market outside fishing.");}
+                let actual=crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0);
+                if region!=actual||region>=5{return self.notice(id,"Association: Visit the correct chapter market.");}
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let exchange=matches!(&action,Action::ExchangeAssociation{..});
+                let result=(||->Result<&'static str,&'static str>{
+                    if g.first_fish!=FirstFish::Complete{return Err("Earn the skiff license first.");}
+                    match action{
+                        Action::JoinAssociation{..}=>{g.association.join(region,true,g.village.standing()[region as usize])?;Ok("Chapter membership confirmed.")}
+                        Action::ClaimAssociation{kind,window,..}=>{g.association.claim(region,kind,window,tick)?;Ok("Contribution marks earned.")}
+                        Action::ExchangeAssociation{pack,revision,..}=>{
+                            let p=crate::association::pack(region,pack).ok_or("Unknown pack.")?;
+                            g.association.can_exchange(region,p)?;
+                            g.supplies.association_pack(p.item,p.quantity,revision,g.progression.rank)?;
+                            g.association.spend(region,p);Ok("Association provisions received.")
+                        }
+                        _=>unreachable!()
+                    }
+                })();
+                if exchange{self.supplies(id);}
+                self.association_board(id,region,request,tick);
+                match result{Ok(message)=>self.notice(id,&format!("Association: {message}")),Err(reason)=>self.notice(id,&format!("Association: {reason}"))}
             }
             Action::VillageBoard{region,request}=>{
                 // Reads need no stationary check, so opening the shop can
@@ -1433,6 +1472,7 @@ impl Fishery {
                     won:m.id==winner,owner_won:winner==owner,discovery,
                 };
                 g.records.credit(credit);
+                g.association.credit(credit);
                 let xp=g.progression.credit(credit);
                 let learned=g.learned_skills();
                 let mastered_before=g.progression.mastered_mask(m.applied_skills);
@@ -2173,6 +2213,40 @@ mod tests {
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
+    fn association_membership_commissions_and_supply_exchange_are_server_owned(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(420);
+        let i=&crate::harbor::islands()[0];let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);let key=game.tokens[&1].clone();
+        game.act(1,shop,None,Action::JoinAssociation{region:1,request:1},1,false,&mut rng);
+        assert!(!game.accounts[&key].association.member(1));
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=1;
+            let (_,o)=crate::village::offer(4).unwrap();
+            for w in 0..3{let d=g.village.prepare(1,o,true,w,w*6000,(300,85,crate::village::target(1,o,w)),0,0).unwrap();g.village.complete(1,o,w,&d);}
+        }
+        game.act(1,shop,None,Action::JoinAssociation{region:2,request:2},12000,false,&mut rng);
+        assert!(!game.accounts[&key].association.member(2));
+        game.act(1,shop,None,Action::JoinAssociation{region:1,request:3},12001,false,&mut rng);
+        assert!(game.accounts[&key].association.member(1));
+        let at=Place{x:(i.cx as f32+i.edge as f32+9.5)*25.,y:(i.cy as f32+0.5)*25.,layer:1,still:true};
+        for j in 0..3{
+            let t=12010+j*30;game.act(1,at,None,Action::Cast,t,false,&mut rng);
+            {let f=game.fights.get_mut(&1).unwrap();f.species=5;f.weight=300;f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+            game.resolve(1,t+20,&mut rng);
+        }
+        assert_eq!(game.accounts[&key].association.rows(12100)[1],[1,0,0,3,0,0]);
+        game.act(1,shop,None,Action::ClaimAssociation{region:1,kind:0,window:1,request:4},12110,false,&mut rng);
+        game.act(1,shop,None,Action::ClaimAssociation{region:1,kind:0,window:1,request:4},12111,false,&mut rng);
+        assert_eq!(game.accounts[&key].association.rows(12111)[1],[1,2,2,0,0,1]);
+        game.act(1,shop,None,Action::ExchangeAssociation{region:1,pack:1,revision:99,request:5},12112,false,&mut rng);
+        assert_eq!(game.accounts[&key].association.rows(12112)[1][2],2);
+        game.act(1,shop,None,Action::ExchangeAssociation{region:1,pack:1,revision:0,request:6},12113,false,&mut rng);
+        game.act(1,shop,None,Action::ExchangeAssociation{region:1,pack:1,revision:0,request:6},12114,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!(g.supplies.snapshot().stock[0],3);assert_eq!(g.association.rows(12114)[1],[1,2,0,0,0,1]);
+        game.disconnect(1);game.act(2,shop,None,Action::Resume{token:Some(key)},12115,false,&mut rng);
+        game.act(2,shop,None,Action::AssociationBoard{region:1,request:7},12116,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="association_board"&&v["request"]==7&&v["rows"][1]==json!([1,2,0,0,0,1])));
     }
     #[test]
     fn village_delivery_consumes_only_one_selected_catch_and_survives_resume(){
