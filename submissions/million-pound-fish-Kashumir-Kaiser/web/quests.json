@@ -1,0 +1,352 @@
+[
+  {
+    "id": 1,
+    "master": 1,
+    "title": "A Rod Is Not Enough",
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "min_weight": 200,
+        "min_score": 0,
+        "label": "Land 2 fish weighing at least 200 lb in this school's waters."
+      }
+    ],
+    "coins": 25,
+    "materials": 2,
+    "prerequisites": []
+  },
+  {
+    "id": 2,
+    "master": 2,
+    "title": "Still Water, Steady Hands",
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "min_weight": 0,
+        "max_misses": 0,
+        "min_score": 0,
+        "label": "Land 2 fish without any failed checks in this school's waters."
+      }
+    ],
+    "coins": 25,
+    "materials": 2,
+    "prerequisites": []
+  },
+  {
+    "id": 3,
+    "master": 3,
+    "title": "Better Together",
+    "objectives": [
+      {
+        "kind": "crew_or_solo",
+        "goal": 3,
+        "label": "Help the owner land a fish as an invited helper with at least 5% contribution, or personally win 3 regional catches."
+      }
+    ],
+    "coins": 25,
+    "materials": 2,
+    "prerequisites": []
+  },
+  {
+    "id": 4,
+    "master": 4,
+    "title": "Earn the Right to Challenge",
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 1,
+        "min_weight": 350,
+        "min_score": 0,
+        "label": "Land 1 fish weighing at least 350 lb in this school's waters."
+      }
+    ],
+    "coins": 25,
+    "materials": 2,
+    "prerequisites": []
+  },
+  {
+    "id": 5,
+    "master": 1,
+    "title": "Reinforce the Grip",
+    "objectives": [
+      {
+        "kind": "equipment",
+        "goal": 1,
+        "min_blank": 1,
+        "min_line": 0,
+        "label": "Own rod blank level 2 or higher."
+      },
+      {
+        "kind": "catch",
+        "goal": 3,
+        "min_weight": 250,
+        "min_score": 0,
+        "label": "Land 3 fish weighing at least 250 lb in this school's waters."
+      }
+    ],
+    "coins": 40,
+    "materials": 3,
+    "prerequisites": [
+      1
+    ]
+  },
+  {
+    "id": 6,
+    "master": 2,
+    "title": "Follow the Current",
+    "objectives": [
+      {
+        "kind": "equipment",
+        "goal": 1,
+        "min_blank": 0,
+        "min_line": 1,
+        "label": "Own fishing line level 2 or higher."
+      },
+      {
+        "kind": "catch",
+        "goal": 2,
+        "min_weight": 150,
+        "max_misses": 0,
+        "min_score": 0,
+        "label": "Land 2 fish weighing at least 150 lb without any failed checks in this school's waters."
+      }
+    ],
+    "coins": 40,
+    "materials": 3,
+    "prerequisites": [
+      2
+    ]
+  },
+  {
+    "id": 7,
+    "master": 3,
+    "title": "The Working Harbor",
+    "objectives": [
+      {
+        "kind": "harvest",
+        "goal": 2,
+        "label": "Harvest 2 catches at this island's market."
+      },
+      {
+        "kind": "crew_or_solo",
+        "goal": 2,
+        "label": "Help the owner land a fish as an invited helper with at least 5% contribution, or personally win 2 regional catches."
+      }
+    ],
+    "coins": 40,
+    "materials": 3,
+    "prerequisites": [
+      3
+    ]
+  },
+  {
+    "id": 8,
+    "master": 4,
+    "title": "Measured Challenge",
+    "objectives": [
+      {
+        "kind": "equipment",
+        "goal": 1,
+        "min_blank": 1,
+        "min_line": 0,
+        "label": "Own rod blank level 2 or higher."
+      },
+      {
+        "kind": "catch",
+        "goal": 2,
+        "min_weight": 300,
+        "min_score": 0,
+        "label": "Land 2 fish weighing at least 300 lb in this school's waters."
+      }
+    ],
+    "coins": 40,
+    "materials": 3,
+    "prerequisites": [
+      4
+    ]
+  },
+  {
+    "id": 9,
+    "master": 1,
+    "title": "Trial of the Iron Stance",
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 3,
+        "min_weight": 350,
+        "min_score": 0,
+        "label": "Land 3 fish weighing at least 350 lb in this school's waters."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "min_weight": 300,
+        "max_misses": 0,
+        "min_score": 0,
+        "label": "Land 1 fish weighing at least 300 lb without any failed checks in this school's waters."
+      }
+    ],
+    "coins": 65,
+    "materials": 4,
+    "prerequisites": [
+      5
+    ],
+    "min_blank": 1,
+    "unlock": 1
+  },
+  {
+    "id": 10,
+    "master": 2,
+    "title": "Trial of Still Water",
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 3,
+        "min_weight": 200,
+        "max_misses": 0,
+        "min_score": 0,
+        "label": "Land 3 fish weighing at least 200 lb without any failed checks in this school's waters."
+      }
+    ],
+    "coins": 65,
+    "materials": 4,
+    "prerequisites": [
+      6
+    ],
+    "min_line": 1,
+    "unlock": 2
+  },
+  {
+    "id": 11,
+    "master": 3,
+    "title": "Trial of the Jade Crew",
+    "objectives": [
+      {
+        "kind": "crew_or_solo",
+        "goal": 5,
+        "label": "Help the owner land a fish as an invited helper with at least 5% contribution, or personally win 5 regional catches."
+      },
+      {
+        "kind": "harvest",
+        "goal": 3,
+        "label": "Harvest 3 catches at this island's market."
+      }
+    ],
+    "coins": 65,
+    "materials": 4,
+    "prerequisites": [
+      7
+    ],
+    "unlock": 3
+  },
+  {
+    "id": 12,
+    "master": 4,
+    "title": "Trial of the Stormfang",
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "min_weight": 300,
+        "min_score": 100,
+        "label": "Land 2 fish weighing at least 300 lb with at least 100 contribution points per catch in this school's waters."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "min_weight": 350,
+        "max_misses": 0,
+        "min_score": 0,
+        "label": "Land 1 fish weighing at least 350 lb without any failed checks in this school's waters."
+      }
+    ],
+    "coins": 65,
+    "materials": 4,
+    "prerequisites": [
+      8
+    ],
+    "min_blank": 1,
+    "unlock": 4
+  },
+  {
+    "id": 13,
+    "master": 1,
+    "title": "Dragonhook Supply Commission",
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "min_weight": 200,
+        "min_score": 0,
+        "label": "Land 2 fish weighing at least 200 lb in this school's waters."
+      }
+    ],
+    "coins": 12,
+    "materials": 1,
+    "prerequisites": [
+      9
+    ],
+    "repeat_ticks": 1200
+  },
+  {
+    "id": 14,
+    "master": 2,
+    "title": "Yin-Yang Practice Commission",
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "min_weight": 0,
+        "max_misses": 0,
+        "min_score": 0,
+        "label": "Land 2 fish without any failed checks in this school's waters."
+      }
+    ],
+    "coins": 12,
+    "materials": 1,
+    "prerequisites": [
+      10
+    ],
+    "repeat_ticks": 1200
+  },
+  {
+    "id": 15,
+    "master": 3,
+    "title": "Jade Current Provision Commission",
+    "objectives": [
+      {
+        "kind": "harvest",
+        "goal": 3,
+        "label": "Harvest 3 catches at this island's market."
+      }
+    ],
+    "coins": 12,
+    "materials": 1,
+    "prerequisites": [
+      11
+    ],
+    "repeat_ticks": 1200
+  },
+  {
+    "id": 16,
+    "master": 4,
+    "title": "Stormfang Challenge Commission",
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 2,
+        "min_weight": 250,
+        "min_score": 75,
+        "label": "Land 2 fish weighing at least 250 lb with at least 75 contribution points per catch in this school's waters."
+      }
+    ],
+    "coins": 12,
+    "materials": 1,
+    "prerequisites": [
+      12
+    ],
+    "repeat_ticks": 1200
+  }
+]

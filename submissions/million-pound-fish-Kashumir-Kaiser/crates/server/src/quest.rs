@@ -1,111 +1,217 @@
-//! Small, event-driven school quest book. Only commands and completed catches
-//! touch progress; movement, visibility, and the 20 Hz simulation do not.
-use serde::{Deserialize, Serialize};
+//! Event-driven, data-defined school quests. No work in the simulation tick.
+//! Stable IDs index compact, fixed-size account state. Reward cycles make
+//! replayed accept/claim messages harmless, including repeatable commissions.
+use serde::Deserialize;
 use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+pub const COUNT:usize=16;
+#[derive(Clone,Copy,Debug,Deserialize)]
 #[serde(rename_all="snake_case")]
-enum Objective { HeavyCatch, CleanCatch, CrewOrSolo }
+enum Kind { Catch, CrewOrSolo, Equipment, Harvest }
 
-#[derive(Debug, Deserialize)]
-pub struct Quest {
-    kind: Objective,
-    pub goal:u8,
-    weight:u32,
-    pub coins:u64,
-    pub materials:u32,
+#[derive(Debug,Deserialize)]
+struct Objective{
+    kind:Kind,
+    goal:u8,
+    #[serde(default)] min_weight:u32,
+    #[serde(default)] max_misses:Option<u8>,
+    #[serde(default)] min_score:u32,
+    #[serde(default)] min_blank:u8,
+    #[serde(default)] min_line:u8,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Master {
+#[derive(Debug,Deserialize)]
+pub struct Quest{
+    pub id:u8,
+    pub master:u8,
+    prerequisites:Vec<u8>,
+    objectives:Vec<Objective>,
+    #[serde(default)] min_blank:u8,
+    #[serde(default)] min_line:u8,
+    pub coins:u64,
+    pub materials:u32,
+    #[serde(default)] unlock:Option<u8>,
+    #[serde(default)] repeat_ticks:u32,
+}
+
+#[derive(Debug,Deserialize)]
+pub struct Master{
     pub id:u8,
     pub island:u8,
     stand:[i32;2],
-    pub quest:Quest,
 }
 
-fn masters()->&'static [Master;4] {
+fn masters()->&'static [Master;4]{
     static MASTERS:OnceLock<[Master;4]>=OnceLock::new();
     MASTERS.get_or_init(||{
-        let m:[Master;4]=serde_json::from_str(include_str!("../../../web/masters.json")).expect("master quest definitions");
-        for (i,def) in m.iter().enumerate() {
-            assert_eq!(def.id as usize,i+1);
-            assert!(def.quest.goal>0);
-            assert!(crate::harbor::islands().iter().any(|island|island.id==def.island));
+        let defs:[Master;4]=serde_json::from_str(include_str!("../../../web/masters.json")).expect("master definitions");
+        for (i,m) in defs.iter().enumerate(){
+            assert_eq!(m.id as usize,i+1);
+            assert!(crate::harbor::islands().iter().any(|island|island.id==m.island));
         }
-        m
+        defs
     })
 }
 pub fn definition(id:u8)->Option<&'static Master>{
     id.checked_sub(1).and_then(|i|masters().get(i as usize))
+}
+fn catalog()->&'static [Quest;COUNT]{
+    static QUESTS:OnceLock<[Quest;COUNT]>=OnceLock::new();
+    QUESTS.get_or_init(||{
+        let defs:[Quest;COUNT]=serde_json::from_str(include_str!("../../../web/quests.json")).expect("quest definitions");
+        let mut unlocks=0u16;
+        for (i,q) in defs.iter().enumerate(){
+            assert_eq!(q.id as usize,i+1);
+            assert!(definition(q.master).is_some());
+            assert!((1..=2).contains(&q.objectives.len()));
+            assert!(q.objectives.iter().all(|o|o.goal>0&&o.min_blank<=4&&o.min_line<=4));
+            assert!(q.min_blank<=4&&q.min_line<=4);
+            assert!(q.prerequisites.iter().all(|&id|id>0&&id<q.id&&defs[id as usize-1].repeat_ticks==0));
+            if let Some(id)=q.unlock{
+                assert!((1..=16).contains(&id)&&q.repeat_ticks==0);
+                let bit=1u16<<(id-1);assert_eq!(unlocks&bit,0);unlocks|=bit;
+            }
+        }
+        defs
+    })
+}
+pub fn quest(id:u8)->Option<&'static Quest>{
+    id.checked_sub(1).and_then(|i|catalog().get(i as usize))
 }
 pub fn position(m:&Master)->(f32,f32){
     let i=crate::harbor::islands().iter().find(|i|i.id==m.island).expect("master island");
     (((i.cx+m.stand[0]) as f32+0.5)*25.,((i.cy+m.stand[1]) as f32+0.5)*25.)
 }
 pub fn near(m:&Master,x:f32,y:f32,layer:u8)->bool{
-    let (px,py)=position(m);
-    layer==3&&(x-px).hypot(y-py)<=44.
+    let (px,py)=position(m);layer==3&&(x-px).hypot(y-py)<=44.
 }
-// On-foot catches must occur on a central pier. A skiff can also fish the
-// waters within 900 units of an island center. Regions never overlap.
-// Starter fish and the northwest diving encounter cannot count.
+// All four 900-unit fishing regions are disjoint. On foot, only piers count.
 pub fn region(x:f32,y:f32,layer:u8)->Option<u8>{
     if layer!=1&&layer!=3{return None;}
     if layer==3&&!crate::harbor::central_pier(x,y){return None;}
     crate::harbor::islands().iter().find(|i|{
-        let cx=(i.cx as f32+0.5)*25.;let cy=(i.cy as f32+0.5)*25.;
-        let dx=x-cx;let dy=y-cy;dx*dx+dy*dy<=900.*900.
+        let dx=x-(i.cx as f32+0.5)*25.;let dy=y-(i.cy as f32+0.5)*25.;
+        dx*dx+dy*dy<=900.*900.
+    }).map(|i|i.id)
+}
+pub fn shop_region(x:f32,y:f32,layer:u8)->Option<u8>{
+    if layer!=3{return None;}
+    crate::harbor::islands().iter().find(|i|{
+        let cx=(i.cx as f32+6.5)*25.;let cy=(i.cy as f32-1.5)*25.;
+        (x-cx).hypot(y-cy)<=39.
     }).map(|i|i.id)
 }
 
-#[derive(Default,Clone,Copy,Debug,PartialEq,Eq,Serialize)]
-#[serde(rename_all="snake_case")]
-pub enum State { #[default] Available, Active, Ready, Complete }
+#[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
+enum State{#[default] Unstarted,Active,Ready,Complete}
+#[derive(Default,Clone,Copy,Debug)]
+struct Progress{state:State,counts:[u8;2],cycle:u32,available_at:u32}
 
-#[derive(Default,Clone,Copy,Debug,PartialEq,Eq,Serialize)]
-pub struct Progress { pub state:State, pub count:u8 }
+#[derive(Clone,Copy,Debug)]
+pub struct GearView{pub license:bool,pub blank:u8,pub line:u8}
 
-#[derive(Default,Serialize)]
-#[serde(transparent)]
-pub struct Book([Progress;4]);
-
+#[derive(Default)]
+pub struct Book{
+    progress:[Progress;COUNT],
+    active:u16,
+    unlocks:u16,
+}
 #[derive(Clone,Copy)]
-pub struct CatchEvent {
+pub struct CatchEvent{
     pub won:bool,
+    pub owner_won:bool,
     pub weight:u32,
     pub breaks:u8,
     pub role:u8,
     pub score:u32,
     pub total:u64,
 }
-impl Book {
-    pub fn interact(&mut self,m:&Master,turn_in:bool)->Result<Option<(u64,u32)>, &'static str>{
-        let p=&mut self.0[(m.id-1) as usize];
-        match (p.state,turn_in){
-            (State::Available,false)=>{p.state=State::Active;Ok(None)}
-            (State::Ready,true)=>{p.state=State::Complete;Ok(Some((m.quest.coins,m.quest.materials)))}
-            (State::Available,true)=>Err("Accept the training quest first."),
-            (State::Active,_)=>Err("Finish your training objective first."),
-            (State::Ready,false)=>Err("Report your success to claim the reward."),
-            (State::Complete,_)=>Err("This training reward has already been claimed."),
-        }
+#[derive(Clone,Copy)]
+pub enum Event{
+    Catch{island:u8,catch:CatchEvent},
+    Harvest{island:u8,weight:u32},
+    Equipment(GearView),
+}
+#[derive(Debug,PartialEq,Eq)]
+pub struct Reward{pub coins:u64,pub materials:u32}
+
+impl Book{
+    fn eligible(&self,q:&Quest,g:GearView)->bool{
+        g.license&&g.blank>=q.min_blank&&g.line>=q.min_line
+            &&q.prerequisites.iter().all(|&id|self.progress[id as usize-1].state==State::Complete)
     }
-    pub fn credit(&mut self,island:u8,event:CatchEvent){
-        // Four fixed slots; only a completed fishing encounter invokes this.
-        for m in masters().iter().filter(|m|m.island==island){
-            let p=&mut self.0[(m.id-1) as usize];
-            if p.state!=State::Active{continue;}
-            let q=&m.quest;
-            let amount=match q.kind{
-                Objective::HeavyCatch if event.won&&event.weight>=q.weight=>1,
-                Objective::CleanCatch if event.won&&event.breaks==0=>1,
-                Objective::CrewOrSolo if event.role==2&&event.score>0&&event.score as u64*20>=event.total=>q.goal,
-                Objective::CrewOrSolo if event.won=>1,
-                _=>0,
+    // Wire: [state, objective 1, objective 2, claim generation, cooldown tick].
+    // State 0 locked, 1 available, 2 active, 3 ready, 4 complete.
+    // A completed repeatable quest becomes available at its cooldown tick.
+    pub fn snapshot(&self,g:GearView)->[[u32;5];COUNT]{
+        std::array::from_fn(|i|{
+            let p=self.progress[i];
+            let s=match p.state{
+                State::Unstarted=>if self.eligible(&catalog()[i],g){1}else{0},
+                State::Active=>2,State::Ready=>3,State::Complete=>4,
             };
-            p.count=p.count.saturating_add(amount).min(q.goal);
-            if p.count>=q.goal{p.state=State::Ready;}
+            [s,p.counts[0] as u32,p.counts[1] as u32,p.cycle,p.available_at]
+        })
+    }
+    pub fn unlocks(&self)->u16{self.unlocks}
+    pub fn interact(&mut self,q:&Quest,cycle:u32,turn_in:bool,tick:u32,g:GearView)->Result<Option<Reward>,&'static str>{
+        let i=(q.id-1) as usize;
+        let p=self.progress[i];
+        if p.cycle!=cycle{return Err("Quest state changed. Reopen the quest to synchronize.");}
+        if !self.eligible(q,g){return Err("Complete the prerequisite training and equipment requirements first.");}
+        if turn_in{
+            if p.state!=State::Ready{return Err("Finish every objective before reporting.");}
+            let next=p.cycle.checked_add(1).ok_or("Commission limit reached.")?;
+            self.progress[i].state=State::Complete;
+            self.progress[i].cycle=next;
+            self.progress[i].available_at=if q.repeat_ticks>0{tick.saturating_add(q.repeat_ticks)}else{0};
+            self.active&=!(1u16<<i);
+            if let Some(id)=q.unlock{self.unlocks|=1u16<<(id-1);}
+            return Ok(Some(Reward{coins:q.coins,materials:q.materials}));
+        }
+        match p.state{
+            State::Unstarted=>{},
+            State::Complete if q.repeat_ticks>0&&tick>=p.available_at=>{},
+            State::Complete if q.repeat_ticks>0=>return Err("Commission is on cooldown."),
+            State::Complete=>return Err("This training reward has already been claimed."),
+            State::Active=>return Err("Finish your active objectives first."),
+            State::Ready=>return Err("Report your success to claim the reward."),
+        }
+        self.progress[i]=Progress{state:State::Active,cycle:p.cycle,..Progress::default()};
+        self.active|=1u16<<i;
+        // Already-upgraded equipment is credited immediately, not purchased twice.
+        self.credit(Event::Equipment(g));
+        Ok(None)
+    }
+    pub fn credit(&mut self,event:Event){
+        if self.active==0{return;}
+        let defs=catalog();
+        let mut pending=self.active;
+        while pending!=0{
+            let i=pending.trailing_zeros() as usize;
+            pending&=pending-1;
+            let q=&defs[i];
+            let island=definition(q.master).expect("quest master").island;
+            let p=&mut self.progress[i];
+            for (slot,o) in q.objectives.iter().enumerate(){
+                if p.counts[slot]>=o.goal{continue;}
+                let amount=match (o.kind,event){
+                    (Kind::Catch,Event::Catch{island:here,catch:c}) if here==island&&c.won
+                        &&c.weight>=o.min_weight&&c.score>=o.min_score
+                        &&o.max_misses.map_or(true,|n|c.breaks<=n)=>1,
+                    (Kind::CrewOrSolo,Event::Catch{island:here,catch:c}) if here==island=>{
+                        if c.role==2&&c.owner_won&&c.score>0&&c.score as u64*20>=c.total{o.goal}
+                        else if c.won{1}else{0}
+                    },
+                    (Kind::Harvest,Event::Harvest{island:here,weight}) if here==island&&weight>=o.min_weight=>1,
+                    (Kind::Equipment,Event::Equipment(g)) if g.blank>=o.min_blank&&g.line>=o.min_line=>o.goal,
+                    _=>0,
+                };
+                p.counts[slot]=p.counts[slot].saturating_add(amount).min(o.goal);
+            }
+            if q.objectives.iter().enumerate().all(|(j,o)|p.counts[j]==o.goal){
+                p.state=State::Ready;self.active&=!(1u16<<i);
+            }
         }
     }
 }
@@ -113,50 +219,73 @@ impl Book {
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn event()->CatchEvent{CatchEvent{won:true,weight:400,breaks:0,role:1,score:100,total:100}}
+    fn gear()->GearView{GearView{license:true,blank:1,line:1}}
+    fn caught()->CatchEvent{CatchEvent{won:true,owner_won:true,weight:400,breaks:0,role:1,score:150,total:150}}
+    fn catch(b:&mut Book,island:u8,c:CatchEvent){b.credit(Event::Catch{island,catch:c});}
+    fn accept(b:&mut Book,id:u8,cycle:u32,tick:u32,g:GearView){assert_eq!(b.interact(quest(id).unwrap(),cycle,false,tick,g),Ok(None));}
+    fn claim(b:&mut Book,id:u8,cycle:u32,tick:u32,g:GearView)->Reward{b.interact(quest(id).unwrap(),cycle,true,tick,g).unwrap().unwrap()}
     #[test]
-    fn all_masters_have_valid_geometry(){
+    fn catalog_and_master_geometry(){
+        assert_eq!(catalog().len(),COUNT);
         let map=tide::map::TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
-        assert_eq!(masters().len(),4);
         for m in masters(){
             let (x,y)=position(m);
             assert!(map.allowed_at(x,y,3));assert!(!map.allowed_at(x,y,0));
-            assert!(near(m,x+44.,y,3));assert!(!near(m,x+44.1,y,3));
-            assert!(!near(m,x,y,1));
-            let (px,py,l)=crate::harbor::arrival(m.island).unwrap();
-            assert_eq!(region(px,py,l),Some(m.island));
+            assert!(near(m,x+44.,y,3));assert!(!near(m,x+44.1,y,3));assert!(!near(m,x,y,1));
+            let (px,py,l)=crate::harbor::arrival(m.island).unwrap();assert_eq!(region(px,py,l),Some(m.island));
         }
-        assert!(definition(0).is_none());assert!(definition(5).is_none());
+        assert!(quest(0).is_none());assert!(quest(17).is_none());
         assert_eq!(region(1050.,1050.,2),None);assert_eq!(region(9712.5,7637.5,0),None);
+        for (i,a) in crate::harbor::islands().iter().enumerate(){
+            for b in &crate::harbor::islands()[i+1..]{
+                assert!(((a.cx-b.cx) as f32*25.).hypot((a.cy-b.cy) as f32*25.)>1800.);
+            }
+        }
     }
     #[test]
-    fn acceptance_regional_credit_and_one_time_reward(){
-        let mut b=Book::default();let m=definition(1).unwrap();
-        assert!(b.interact(m,true).is_err());
-        b.credit(1,event());assert_eq!(b.0[0].count,0);
-        assert_eq!(b.interact(m,false),Ok(None));
-        b.credit(2,event());assert_eq!(b.0[0].count,0);
-        b.credit(1,CatchEvent{weight:199,..event()});assert_eq!(b.0[0].count,0);
-        b.credit(1,CatchEvent{won:false,..event()});assert_eq!(b.0[0].count,0);
-        b.credit(1,event());assert_eq!(b.0[0],Progress{state:State::Active,count:1});
-        assert!(b.interact(m,true).is_err());
-        b.credit(1,event());assert_eq!(b.0[0],Progress{state:State::Ready,count:2});
-        assert_eq!(b.interact(m,true),Ok(Some((25,2))));
-        assert!(b.interact(m,true).is_err());b.credit(1,event());
-        assert_eq!(b.0[0],Progress{state:State::Complete,count:2});
+    fn chain_gear_and_replay_safe_commission(){
+        let mut b=Book::default();let g=gear();
+        assert_eq!(b.snapshot(GearView{license:false,..g})[0][0],0);
+        assert_eq!(b.snapshot(g)[4][0],0);
+        assert!(b.interact(quest(5).unwrap(),0,false,0,g).is_err());
+        accept(&mut b,1,0,0,g);
+        catch(&mut b,2,caught());
+        catch(&mut b,1,CatchEvent{weight:199,..caught()});
+        assert_eq!(b.snapshot(g)[0][1],0);
+        catch(&mut b,1,caught());catch(&mut b,1,caught());
+        assert_eq!(claim(&mut b,1,0,10,g),Reward{coins:25,materials:2});
+        assert!(b.interact(quest(1).unwrap(),0,true,11,g).is_err());
+        let low=GearView{blank:0,..g};accept(&mut b,5,0,11,low);
+        for _ in 0..3{catch(&mut b,1,caught());}
+        assert_eq!(b.snapshot(low)[4][0],2);
+        b.credit(Event::Equipment(g));assert_eq!(b.snapshot(g)[4][0],3);
+        claim(&mut b,5,0,20,g);assert_eq!(b.snapshot(low)[8][0],0);
+        accept(&mut b,9,0,21,g);
+        for _ in 0..3{catch(&mut b,1,caught());}
+        claim(&mut b,9,0,30,g);assert_eq!(b.unlocks(),1);
+        accept(&mut b,13,0,31,g);catch(&mut b,1,caught());catch(&mut b,1,caught());
+        claim(&mut b,13,0,40,g);
+        assert!(b.interact(quest(13).unwrap(),1,false,1239,g).is_err());
+        accept(&mut b,13,1,1240,g);catch(&mut b,1,caught());catch(&mut b,1,caught());
+        assert!(b.interact(quest(13).unwrap(),0,true,1241,g).is_err());
+        claim(&mut b,13,1,1241,g);assert_eq!(b.snapshot(g)[12][3],2);
     }
     #[test]
-    fn control_cooperation_and_competition_objectives(){
-        let mut b=Book::default();
-        for id in 2..=4{b.interact(definition(id).unwrap(),false).unwrap();}
-        b.credit(2,CatchEvent{breaks:1,..event()});assert_eq!(b.0[1].count,0);
-        b.credit(2,event());b.credit(2,event());assert_eq!(b.0[1].state,State::Ready);
-        b.credit(3,CatchEvent{won:false,role:2,score:4,total:100,..event()});assert_eq!(b.0[2].count,0);
-        b.credit(3,CatchEvent{won:false,role:3,score:90,..event()});assert_eq!(b.0[2].count,0);
-        b.credit(3,CatchEvent{won:false,role:2,score:5,total:100,..event()});assert_eq!(b.0[2].state,State::Ready);
-        let mut solo=Book::default();solo.interact(definition(3).unwrap(),false).unwrap();
-        for _ in 0..3{solo.credit(3,event());}assert_eq!(solo.0[2].state,State::Ready);
-        b.credit(4,CatchEvent{weight:349,..event()});assert_eq!(b.0[3].count,0);
-        b.credit(4,event());assert_eq!(b.0[3].state,State::Ready);
+    fn crew_clean_and_regional_harvest(){
+        let mut b=Book::default();let g=gear();
+        accept(&mut b,2,0,0,g);accept(&mut b,3,0,0,g);accept(&mut b,4,0,0,g);
+        catch(&mut b,2,CatchEvent{breaks:1,..caught()});assert_eq!(b.snapshot(g)[1][1],0);
+        catch(&mut b,2,caught());catch(&mut b,2,caught());assert_eq!(b.snapshot(g)[1][0],3);
+        catch(&mut b,3,CatchEvent{won:false,role:2,score:4,total:100,..caught()});
+        catch(&mut b,3,CatchEvent{won:false,owner_won:false,role:2,score:80,total:100,..caught()});
+        assert_eq!(b.snapshot(g)[2][1],0);
+        catch(&mut b,3,CatchEvent{won:false,role:2,score:5,total:100,..caught()});
+        claim(&mut b,3,0,1,g);accept(&mut b,7,0,2,g);
+        catch(&mut b,3,caught());catch(&mut b,3,caught());
+        b.credit(Event::Harvest{island:1,weight:400});assert_eq!(b.snapshot(g)[6][1],0);
+        b.credit(Event::Harvest{island:3,weight:400});b.credit(Event::Harvest{island:3,weight:400});
+        assert_eq!(b.snapshot(g)[6][0],3);
+        catch(&mut b,4,CatchEvent{weight:349,..caught()});assert_eq!(b.snapshot(g)[3][1],0);
+        catch(&mut b,4,caught());assert_eq!(b.snapshot(g)[3][0],3);
     }
 }

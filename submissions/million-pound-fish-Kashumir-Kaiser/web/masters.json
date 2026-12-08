@@ -19,15 +19,6 @@
     "description": "A fiercely confident angler who believes strength begins with an unshakable stance.",
     "greeting": "Ha! So you crossed the sea to learn from me? Plant your feet first. The fish should be the one afraid of the rod.",
     "advice": "Raw power without a firm grip is just a broken rod waiting to happen. Master the first pull before dreaming of opening the Heavenly Gate.",
-    "quest": {
-      "title": "A Rod Is Not Enough",
-      "objective": "Land two fish weighing at least 200 lb in Dragonhook waters.",
-      "kind": "heavy_catch",
-      "goal": 2,
-      "weight": 200,
-      "coins": 25,
-      "materials": 2
-    },
     "palette": {
       "hair": "#252c30",
       "hairLight": "#4b5250",
@@ -63,15 +54,6 @@
     "description": "A patient elder who values timing, balance and the ability to redirect a giant fish's force.",
     "greeting": "Sit quietly, young angler. Listen to the water before you pull. Every force has a direction, and every direction has its opposite.",
     "advice": "When the fish surges, yield; when it tires, guide it. The strongest line is not always the thickest one.",
-    "quest": {
-      "title": "Still Water, Steady Hands",
-      "objective": "Land two fish without a line break in Yin-Yang waters.",
-      "kind": "clean_catch",
-      "goal": 2,
-      "weight": 0,
-      "coins": 25,
-      "materials": 2
-    },
     "palette": {
       "hair": "#e4e4db",
       "hairLight": "#ffffff",
@@ -107,15 +89,6 @@
     "description": "An inventive, energetic cousin whose island teaches anglers to fish together.",
     "greeting": "Hey, cousin! You've got good timing. A giant fish is a lot easier to handle when someone has your back.",
     "advice": "Don't fight your crew for the catch. A good helper earns their share by keeping the line alive. Bring a friend, or practice on your own.",
-    "quest": {
-      "title": "Better Together",
-      "objective": "Help a crew land a fish with meaningful contribution in Jade Current waters, or land three fish yourself there.",
-      "kind": "crew_or_solo",
-      "goal": 3,
-      "weight": 0,
-      "coins": 25,
-      "materials": 2
-    },
     "palette": {
       "hair": "#353e40",
       "hairLight": "#6b7165",
@@ -151,15 +124,6 @@
     "description": "A demanding rival who measures an angler's worth by the quality of their catches.",
     "greeting": "Another challenger? Names mean nothing at my pier. Show me a catch worthy of Stormfang, and perhaps I will remember yours.",
     "advice": "A rival is not your enemy. A sloppy pull is. Prove that you can handle a heavy fish before asking for my advanced techniques.",
-    "quest": {
-      "title": "Earn the Right to Challenge",
-      "objective": "Win a catch of at least 350 lb in Stormfang waters.",
-      "kind": "heavy_catch",
-      "goal": 1,
-      "weight": 350,
-      "coins": 25,
-      "materials": 2
-    },
     "palette": {
       "hair": "#3d333c",
       "hairLight": "#795b63",

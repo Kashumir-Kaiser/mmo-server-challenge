@@ -48,7 +48,7 @@ pub enum Action {
     Check { round: u64, log: Vec<[u16; 2]> },
     Travel { destination: u8 },
     FirstFish { turn_in: bool },
-    MasterQuest { master:u8, turn_in:bool },
+    MasterQuest { quest:u8, cycle:u32, turn_in:bool },
     Bag { page: usize },
     Sell,
     Harvest,
@@ -152,6 +152,9 @@ fn shuffle_checks(rng: &mut SplitMix64, previous: Option<u8>) -> [u8; 4] {
     order
 }
 impl Gear {
+    fn quest_gear(&self)->crate::quest::GearView{
+        crate::quest::GearView{license:self.first_fish==FirstFish::Complete,blank:self.blank,line:self.line}
+    }
     fn next_check(&mut self, rng: &mut SplitMix64) -> u8 {
         if self.check_cursor == 0 {
             self.check_order = shuffle_checks(rng, self.last_check);
@@ -303,7 +306,7 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"master_quests":g.master_quests,"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -389,10 +392,11 @@ impl Fishery {
                 };
                 self.inventory(id)
             }
-            Action::MasterQuest { master,turn_in } => {
-                let Some(m)=crate::quest::definition(master) else {
-                    return self.notice(id,"School training: Unknown master.");
+            Action::MasterQuest { quest,cycle,turn_in } => {
+                let Some(q)=crate::quest::quest(quest) else {
+                    return self.notice(id,"School training: Unknown quest.");
                 };
+                let m=crate::quest::definition(q.master).expect("quest master");
                 if !place.still||self.roles.contains_key(&id)||!crate::quest::near(m,place.x,place.y,place.layer) {
                     return self.notice(id,"School training: Stand beside the master on foot.");
                 }
@@ -400,8 +404,9 @@ impl Fishery {
                 if g.first_fish!=FirstFish::Complete{
                     return self.notice(id,"School training: Earn your skiff license first.");
                 }
-                match g.master_quests.interact(m,turn_in){
-                    Ok(Some((coins,materials)))=>{g.cash+=coins;g.material+=materials;}
+                let gear=g.quest_gear();
+                match g.master_quests.interact(q,cycle,turn_in,tick,gear){
+                    Ok(Some(reward))=>{g.cash+=reward.coins;g.material+=reward.materials;}
                     Ok(None)=>{}
                     Err(reason)=>{
                         let message=format!("School training: {reason}");
@@ -562,7 +567,10 @@ impl Fishery {
                         if matches!(action, Action::Sell) {
                             g.cash += value as u64
                         } else {
-                            g.material += 1 + weight / 200
+                            g.material += 1 + weight / 200;
+                            if let Some(island)=crate::quest::shop_region(place.x,place.y,place.layer){
+                                g.master_quests.credit(crate::quest::Event::Harvest{island,weight});
+                            }
                         }
                     }
                     Action::Craft { part } => {
@@ -590,7 +598,9 @@ impl Fishery {
                             } else {
                                 g.line += 1
                             }
-                            g.craft = None
+                            g.craft = None;
+                            let gear=g.quest_gear();
+                            g.master_quests.credit(crate::quest::Event::Equipment(gear));
                         }
                         _ => return self.notice(id, "Commission is not ready."),
                     },
@@ -656,7 +666,7 @@ impl Fishery {
                     v
                 };
                 if let Some(island)=region {
-                    g.master_quests.credit(island,crate::quest::CatchEvent{won:m.id==winner,weight:f.weight,breaks:m.breaks,role:m.role,score:m.score,total});
+                    g.master_quests.credit(crate::quest::Event::Catch{island,catch:crate::quest::CatchEvent{won:m.id==winner,owner_won:winner==owner,weight:f.weight,breaks:m.breaks,role:m.role,score:m.score,total}});
                 }
                 self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"score":m.score,"cash":cash})));
                 self.inventory(m.id);
@@ -885,7 +895,7 @@ mod tests {
         let master=crate::quest::definition(1).unwrap();
         let (x,y)=crate::quest::position(master);
         let at_master=Place{x,y,layer:3,still:true};
-        let action=|turn_in|Action::MasterQuest{master:1,turn_in};
+        let action=|turn_in|Action::MasterQuest{quest:1,cycle:0,turn_in};
         game.act(1,at_master,None,action(false),0,false,&mut rng);
         let token=game.tokens[&1].clone();
         game.accounts.get_mut(&token).unwrap().first_fish=FirstFish::Complete;

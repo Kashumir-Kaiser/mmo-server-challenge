@@ -341,3 +341,10 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .school-ledger-row p{font-size:.85em;margin:4px 0;}
 .school-ledger-row[data-state=ready] small{color:#efd38a;}
 .school-ledger-row[data-state=complete] small{color:#9fcea0;}
+
+.master-objective{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 10px;margin:10px 0;}
+.master-objective>small:first-child{grid-column:1/-1;line-height:1.4;}
+.master-objective progress{width:100%;accent-color:#93c79f;}
+#school-quest-list>section{margin:12px 0 20px;}
+.school-ledger-row[data-state=locked]{opacity:.75;}
+.school-ledger-row[data-state=cooldown] small{color:#ddb985;}
