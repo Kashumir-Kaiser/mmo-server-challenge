@@ -1,6 +1,9 @@
 // Ternhaven: one mainland, twelve districts, four eastern harbors.
 // Coordinates agree with tools/map.py and server harbor.rs.
 import {centralSlip} from './central-islands.js';
+import rocks from './ocean-rocks.json' with {type:'json'};
+const rockCells=new Set(rocks.map(([x,y])=>y*400+x));
+export const oceanRock=(x,y)=>x>=0&&x<400&&y>=0&&y<400&&rockCells.has(y*400+x);
 export const ISLAND_NAME="Ternhaven";
 export const DISTRICT_COLS=[330,355,380],DISTRICT_ROWS=[305,330,355,380];
 export const STARTER_SECTORS=DISTRICT_ROWS.flatMap((_,iy)=>DISTRICT_COLS.map((_,ix)=>[ix,iy]));

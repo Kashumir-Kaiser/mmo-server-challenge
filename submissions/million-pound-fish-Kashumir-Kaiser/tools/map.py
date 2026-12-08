@@ -11,6 +11,7 @@ RIDGE_PEAKS = [[296,279,12,15],[292,300,12,16],[305,321,11,16],[294,344,13,16],[
 ABYSS_X, ABYSS_Y, ABYSS_RADIUS = 42, 42, 34
 BLOCKED = {tuple(c[:2]) for c in village['homes'] + village['trees'] + village['cottages']}
 CENTRAL_ISLANDS = json.loads((root / 'web' / 'central-islands.json').read_text())
+OCEAN_ROCKS = {tuple(p) for p in json.loads((root / 'web' / 'ocean-rocks.json').read_text())}
 CENTRAL_CELLS = {}
 for island in CENTRAL_ISLANDS:
     cx, cy, edge = island['cx'], island['cy'], island['edge']
@@ -77,6 +78,7 @@ def palm_cell(x, y):
 
 def terrain(x, y):
     if (x,y) in CENTRAL_CELLS: return CENTRAL_CELLS[x,y]
+    if (x,y) in OCEAN_ROCKS: return 0
     d = district(x, y)
     if d:
         cx, cy, coastal = d

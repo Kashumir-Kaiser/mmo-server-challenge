@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,districtCell,starterAt,mainland,pierPart,isSlipCell,fishingPier,nearestDistrict,nearestHarbor,arterialRoad,FERRY_FARE,ISLAND_BOUNDS,ABYSS_CELL,ABYSS_CENTER,abyssCell,ridgeHeight,mountainCell,palmCell,beachBand} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,districtCell,starterAt,mainland,pierPart,isSlipCell,fishingPier,nearestDistrict,nearestHarbor,arterialRoad,FERRY_FARE,ISLAND_BOUNDS,ABYSS_CELL,ABYSS_CENTER,abyssCell,ridgeHeight,mountainCell,palmCell,beachBand,oceanRock} from '../web/world-layout.js';
 import {centralMask,CENTRAL_ISLANDS,centralPort,centralShop,centralPier,centralSlip,boardingLayer,ferryDestinations} from '../web/central-islands.js';
 const map=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/),rows=map.slice(2);
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
@@ -11,7 +11,7 @@ const blocked=new Set([...village.homes,...village.trees,...village.cottages].ma
 let zero=0,land=0,slips=0,palms=0,summits=0,beaches=0,foothills=0,deep=0;
 for(let y=0;y<400;y++)for(let x=0;x<400;x++){
   const d=districtCell(x,y),part=pierPart(x,y),dx=d?x-d.cx:999,dy=d?y-d.cy:999;
-  const expected=centralMask(x,y)??(d&&blocked.has(dx+','+dy)||part==='ferry'?0:
+  const expected=centralMask(x,y)??(oceanRock(x,y)||d&&blocked.has(dx+','+dy)||part==='ferry'?0:
     part==='pier'?1:part==='slip'?3:mainland(x,y)?(mountainCell(x,y)||palmCell(x,y)?0:1):abyssCell(x,y)?6:2);
   assert.equal(parseInt(rows[y][x],16),expected,'Map cell '+x+','+y);
   if(expected===0)zero++;if(expected===1)land++;
