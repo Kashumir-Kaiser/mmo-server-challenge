@@ -271,3 +271,21 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #head-choices button{touch-action:manipulation}
 
 #tools button{justify-content:center}#tools canvas{display:block;flex:0 0 23px}#crew kbd{line-height:1}
+
+/* Reserved skills interface: no invented abilities or input bindings. */
+.skill-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px;background:#274b50;border:1px solid #789488}
+#panel .skill-banner h3{margin:2px 0;color:#f4dba8;font-size:1.25rem}
+.skill-placeholder{font:700 10px monospace;letter-spacing:.08em;border:1px solid #af9d78;padding:4px 6px;color:#e2c799}
+.skill-preview{position:relative;margin:10px 0;background:#1b3c41;border:1px solid #557e76;padding:10px 10px 6px;text-align:center}
+.skill-preview svg{display:block;width:100%;height:auto;max-height:210px}
+.skill-preview-note{font:10px monospace;color:#b0c8b9;letter-spacing:.08em;padding:5px}
+#skill-wheel{position:absolute;right:max(10px,env(safe-area-inset-right));bottom:max(10px,env(safe-area-inset-bottom));z-index:2;width:128px;height:150px;pointer-events:none;display:flex;align-items:center;flex-direction:column;gap:5px}
+.skill-wheel-label{display:flex;align-items:center;gap:5px;padding:3px 5px;background:#193b40e8;border:1px solid #789488;white-space:nowrap;font:700 9px monospace;color:#e7cd9b}
+.skill-wheel-label small{font-size:9px;color:#a5c3b6}
+.skill-ring{width:116px;height:116px;position:relative;border:2px solid #c6a77c;border-radius:50%;background:#17393ddc;box-shadow:inset 0 0 0 5px #294e51,0 0 0 2px #183337}
+.skill-ring::before{content:"";position:absolute;inset:19px;border:1px dashed #75998b;border-radius:50%}
+.skill-core,.skill-slot{position:absolute;display:grid;place-items:center;border-radius:50%;font:700 18px Georgia,serif;transform:translate(-50%,-50%)}
+.skill-core{left:50%;top:50%;width:34px;height:34px;color:#e4c58f;background:#345b59;border:1px solid #b9a783}
+.skill-slot{width:29px;height:29px;font-style:normal;background:#233e42;border:1px solid #81988c;color:#a3bdb0;box-shadow:inset 0 0 0 2px #1b343a}
+.slot-n{left:50%;top:15%}.slot-e{left:85%;top:50%}.slot-s{left:50%;top:85%}.slot-w{left:15%;top:50%}
+@media(max-width:440px),(max-height:480px){#skill-wheel{width:98px;height:112px;gap:3px}.skill-ring{width:86px;height:86px}.skill-slot{width:23px;height:23px}.skill-core{width:25px;height:25px;font-size:14px}.skill-ring::before{inset:13px}.skill-wheel-label{padding:2px 3px;font-size:8px;gap:3px}.skill-wheel-label small{font-size:8px}}

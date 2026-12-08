@@ -30,7 +30,7 @@ for(const [key,[u,v]] of fill.lamps){
   assert(u>=0&&u+8<=32&&v>=0&&v+16<=32,"Lamp footprint outside road");
   for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++)assert.equal(mask(ix*50+24+x,iy*50+24+y),1);
 }
-const iconPixels={pack:[],crew:[]};
+const iconPixels={pack:[],crew:[],"skill-tree":[]};
 paintIcons(id=>({querySelector:()=>({getContext:()=>({fillRect(x,y,w,h){iconPixels[id].push([x,y,w,h]);}})})}));
 const crew=iconPixels.crew;const xs=crew.map(v=>v[0]),ys=crew.map(v=>v[1]);
 assert.equal(Math.min(...xs)+Math.max(...xs),11);assert.equal(Math.min(...ys)+Math.max(...ys),11);

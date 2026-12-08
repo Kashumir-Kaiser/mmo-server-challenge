@@ -14,6 +14,7 @@
   <nav id="tools" aria-label="Angler tools">
     <button id="pack" aria-label="Inventory (I)" title="Inventory · I"><canvas width="12" height="12"></canvas><kbd>I</kbd></button>
     <button id="crew" aria-label="Nearby anglers (P)" title="Nearby anglers · P"><canvas width="12" height="12"></canvas><kbd>P</kbd></button>
+    <button id="skill-tree" aria-label="Skill tree (K)" title="Skill tree · K"><canvas width="12" height="12" aria-hidden="true"></canvas><kbd>K</kbd></button>
   </nav>
   <div id="bearing"><span class="compass-disc"><span id="arrow" aria-hidden="true">↑</span></span><div><small id="bearing-direction">N</small><strong id="objective">Pier</strong><small id="bearing-distance">—</small></div></div>
   <div id="messages"><strong id="activity">Ready to cast</strong><p id="notice" role="status">Cast from the pier to catch your first fish.</p></div>
@@ -28,6 +29,10 @@
     <header><div><small id="fight-title">Fish on the line</small><strong id="fight-weight">0 lb</strong></div><b id="fight-pulls">0 pulls left</b></header>
     <div id="fight-phases" aria-label="Boss phases" hidden><span>Sounding</span><span>Crosscurrent</span><span>Final ascent</span></div>
     <ol id="fight-contrib" aria-label="Crew contributions"></ol>
+  </aside>
+  <aside id="skill-wheel" aria-label="Fishing skill circle, placeholder; skills not yet available" hidden>
+    <div class="skill-wheel-label"><span>SKILLS</span><small>Placeholder</small></div>
+    <div class="skill-ring" aria-hidden="true"><div class="skill-core">✦</div><i class="skill-slot slot-n">·</i><i class="skill-slot slot-e">·</i><i class="skill-slot slot-s">·</i><i class="skill-slot slot-w">·</i></div>
   </aside>
   <div id="check" hidden>
     <header class="check-head"><span class="check-emblem" aria-hidden="true"></span><strong id="check-title">Strike</strong></header>
@@ -51,6 +56,14 @@
       <div class="item-card"><span id="item-preview"></span><div><strong id="item-name"></strong><p id="item-detail"></p></div></div></div>
       <div id="ledger-journal" hidden><div class="section-title"><h3>Fishing journal</h3><small>This connection only</small></div><div class="journal-stats"><div><small>Personal catches</small><b id="journal-caught">0</b></div><div><small>Heaviest landed</small><b id="journal-best">—</b></div><div><small>Crew catches</small><b id="journal-shares">0</b></div><div><small>Share coins</small><b id="journal-coins">0</b></div></div><p id="journal-legend" class="legend-record"></p><p id="journal-empty" class="empty-ledger">Confirmed fishing results will appear here.</p><ol id="journal-entries"></ol></div>
       <div id="ledger-appearance" hidden><h3>Your angler</h3><div class="appearance-picker"><canvas id="inventory-portrait" width="40" height="46" aria-hidden="true"></canvas><div><small>Hat accent · local appearance</small><div id="inventory-hats" class="hat-options" role="group" aria-label="Hat accent"></div></div></div><p class="muted-note">Cosmetic choice saved on this device. Multiplayer role colors stay the same.</p></div>
+    </div>
+    <div id="skills" hidden>
+      <div class="skill-banner"><div><small>ANGLER'S COMPANION</small><h3>Skill tree</h3></div><span class="skill-placeholder">PLACEHOLDER</span></div>
+      <div class="skill-preview" aria-label="Placeholder for the future skill tree">
+        <svg viewBox="0 0 360 190" aria-hidden="true"><path d="M180 38 V70 M70 70 H290 M70 70 V102 M180 70 V102 M290 70 V102 M70 138 V162 M180 138 V162 M290 138 V162" fill="none" stroke="#688b80" stroke-width="2" stroke-dasharray="4 4"/><circle cx="180" cy="28" r="22" fill="#31585a" stroke="#c4ad7a" stroke-width="2"/><path d="M180 12 L184 23 196 28 184 33 180 44 176 33 164 28 176 23Z" fill="#d4b784"/><g fill="#203f44" stroke="#829d91" stroke-width="2"><rect x="48" y="102" width="44" height="36" rx="5"/><rect x="158" y="102" width="44" height="36" rx="5"/><rect x="268" y="102" width="44" height="36" rx="5"/><circle cx="70" cy="170" r="8"/><circle cx="180" cy="170" r="8"/><circle cx="290" cy="170" r="8"/></g><g fill="#9fbcb0" font-size="18" text-anchor="middle"><text x="70" y="126">?</text><text x="180" y="126">?</text><text x="290" y="126">?</text></g></svg>
+        <div class="skill-preview-note">Reserved for future abilities</div>
+      </div>
+      <p class="muted-note">Skills are not implemented yet. No abilities, points or bonuses are available.</p><p id="skill-timer-note" class="muted-note" hidden>Fishing timers continue while this panel is open. Press K or Esc to return.</p>
     </div>
     <div id="chart" hidden><div class="chart-banner"><div><small>EXPLORER’S CHART</small><h3>Beyond the harbor</h3></div><span class="chart-compass">✦ N</span></div><div class="chart-paper"><canvas id="big-map" width="400" height="300" aria-label="Explored waters"></canvas><span class="chart-scale" id="chart-scale"></span></div><div class="chart-legend"><span><i class="legend-you"></i>You</span><span><i class="legend-peer"></i>Anglers</span><span><i class="legend-goal"></i>Destination</span><span><i class="legend-fog"></i>Uncharted</span></div><div class="chart-controls"><button id="zoom-out" aria-label="Zoom out">−</button><button id="map-center">Center on me</button><button id="zoom-in" aria-label="Zoom in">+</button></div><p class="muted-note">Drag or use arrow keys to pan. Scroll or use + / − to zoom. Waters are revealed as you travel.</p></div>
     <div id="head-chat" hidden><div class="merchant-banner"><canvas id="head-portrait" width="32" height="32" aria-hidden="true"></canvas><div><small>OLD TERN · VILLAGE HEAD</small><h3>A fisher’s first tale</h3><p>Every voyage begins with a single catch.</p></div></div><p id="head-speech"></p><button type="button" id="quest-choice" class="quest-card"><span class="section-title"><strong>Your first fish</strong><small id="quest-status">Available</small></span><span id="quest-steps"><span>Accept</span><span>Catch</span><span>Report</span><span>Complete</span></span><small>Reward · 1 crafting material</small><span id="quest-action">Accept quest</span></button><p id="quest-feedback" role="status" aria-live="polite"></p><div id="head-choices"><button type="button" id="help-choice">Ask for help (controls)</button><button type="button" id="bye-choice">Goodbye</button></div></div>

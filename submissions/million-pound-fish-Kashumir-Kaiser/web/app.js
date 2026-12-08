@@ -11,6 +11,8 @@ import { createFishingUI } from "./fishing-ui.js";
 import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
+import { createSkillUI } from "./skill-ui.js";
+import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -46,6 +48,7 @@ const mask = (cx, cy) =>
     16,
   );
 let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
+const skillUI=createSkillUI($);skillUI.reset();
 const chart=harborChart($("minimap"),$("big-map"),localStorage);
 paintIcons($);
 $("map-toggle").onclick=()=>{if(me&&!fight)showPanel(panel==="chart"?null:"chart");};
@@ -62,7 +65,7 @@ window.addEventListener("resize",resize);
 const checkResize=new ResizeObserver(()=>{
   if(fight)positionCheck($("check"),$("scene"),checkSpot);
 });
-checkResize.observe($("check"));checkResize.observe($("fight-hud"));
+checkResize.observe($("check"));checkResize.observe($("fight-hud"));checkResize.observe($("skill-wheel"));
 resize();
 const harbor=()=>({x:Math.floor(x/1250)*1250,y:Math.floor(y/1250)*1250});
 function atShop(){
@@ -76,11 +79,12 @@ function atCaptain(){
 function showPanel(id){
   panel=id;
   $("panel").hidden=!id;
-  for(const name of ["inventory","shop","social","chart","head-chat"])$(name).hidden=name!==id;
+  for(const name of ["inventory","shop","social","chart","head-chat","skills"])$(name).hidden=name!==id;
   if(!id){document.activeElement?.blur();return;}
   closeTalk();keys.clear();move();
   $("panel").dataset.panel=id;
-  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head"}[id];
+  if(id==="skills")$("skill-timer-note").hidden=!fight;
+  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head",skills:"Skill tree"}[id];
   if(id==="inventory"){selectLedger("creel");act("bag",{page:0});const slot=$("inventory").querySelector('[data-slot="0"]');if(slot){slot.focus({preventScroll:true});return;}}
   if(id==="chart"){chart.recenter(x,y);mapAt=-Infinity;}
   if(id==="head-chat"){headMenu();($("quest-choice").disabled?$("help-choice"):$("quest-choice")).focus({preventScroll:true});return;}
@@ -89,11 +93,12 @@ function showPanel(id){
 function headMenu(){questUI.open();}
 $("quest-choice").onclick=()=>questUI.click();
 $("help-choice").onclick=()=>{
-  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 for patterns, I for your pack, M for your chart and Esc to close. On touch, use the on-screen controls.";
+  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 for patterns, I for your pack, M for your chart, K for the skill tree and Esc to close. On touch, use the on-screen controls.";
 };
 $("bye-choice").onclick=()=>showPanel(null);
 $("pack").onclick=()=>showPanel(panel==="inventory"?null:"inventory");
 $("crew").onclick=()=>showPanel(panel==="social"?null:"social");
+$("skill-tree").onclick=()=>{if(me)showPanel(panel==="skills"?null:"skills");};
 $("close").onclick=()=>showPanel(null);
 $("fight-crew").onclick=()=>showPanel("social");
 $("leave-line").onclick=()=>act("leave");
@@ -158,7 +163,7 @@ function connect() {
   };
   ws.onclose = () => {
     me = 0;
-    peers.clear();
+    peers.clear();visibility.reset();
     keys.clear();
     lastMove = "";
     buffer = new Uint8Array();
@@ -254,7 +259,8 @@ function read(op, v) {
 function finish() {
   fight = null;
   castRequest.clear();visualFight=null;
-  fishingUI.finish();
+  fishingUI.finish();skillUI.reset();
+  if(panel==="skills"||panel==="social")showPanel(null);
   $("scene").classList.remove("fighting");
   $("check").hidden = true;
   $("standings").hidden = true;
@@ -349,6 +355,7 @@ function game(m) {
     fight = m;
     $("check").hidden = false;
     fishingUI.begin(m,me,nameFor,fresh);
+    skillUI.setFishing(true);
     $("standings").hidden = false;
     $("invite").replaceChildren();
     $("activity").textContent =
@@ -481,9 +488,9 @@ for (const event of ["keydown", "keyup"])
     const k = direction(e.key.toLowerCase());
     const press=event==="keydown"&&!e.repeat;
     if(k==="escape"&&press){e.preventDefault();if(panel)showPanel(null);else if(fight)act("leave");else closeTalk();return;}
-    if(press&&(k==="p"||(!fight&&(k==="i"||k==="m")))){
+    if(press&&(k==="p"||k==="k"||(!fight&&(k==="i"||k==="m")))){
       e.preventDefault();
-      const id=k==="i"?"inventory":k==="m"?"chart":"social";
+      const id=k==="i"?"inventory":k==="m"?"chart":k==="k"?"skills":"social";
       showPanel(panel===id?null:id);return;
     }
     if(panel){
@@ -669,7 +676,7 @@ function updateTalk(){
   }
 }
 const selfMotion = {dir:0,distance:0,moving:false};
-const peerMotion = new WeakMap();
+const peerMotion = new WeakMap(),visibility=createOcclusion();
 function motionAt(state,px,py,now,currentLayer,trail=null) {
   const dx=px-(state.x??px),dy=py-(state.y??py),d=Math.hypot(dx,dy);
   const previousLayer=state.layer;
@@ -691,20 +698,28 @@ function scene(now) {
   const items=art.world(now,x,y,layer,true,Date.now()),labels=[];
   const motion=motionAt(selfMotion,x,y,now,layer,me?footprints:null);
   if(layer===0)footprints.draw(ctx,now,ox,oy,scale,W,H);
-  const enqueue=(y,draw)=>items.push({y,draw});
-  const villagers=art.town(now,x,y,layer,true),playerSprites=[];
-  for(const npc of villagers)enqueue(npc.py,()=>art.drawTownActor(npc));
-  // Existing interpolation and authoritative coordinates are untouched.
-  for (const [, p] of peers) {
-    if (p.x == null) continue;
-    const t = Math.max(0,Math.min(1,(now - p.at) / 100));
+  const villagers=art.town(now,x,y,layer,true),players=[];
+  for(const npc of villagers)items.push({y:npc.py,key:'npc:'+npc.village+':'+npc.job,bounds:actorBounds(npc.px,npc.py,0),draw:()=>art.drawTownActor(npc)});
+  // Reserve our real screen position first. Only overlapping remote
+  // portraits move visually; all network and interaction coordinates remain exact.
+  const self={x:W/2,y:H/2,layer,id:me};
+  for(const [id,p] of peers){
+    if(id===me||!Number.isFinite(p.x)||!Number.isFinite(p.y))continue;
+    const t=Math.max(0,Math.min(1,(now-p.at)/100));
     const px=p.oldX+(p.x-p.oldX)*t,py=p.oldY+(p.y-p.oldY)*t;
-    let state=peerMotion.get(p);
-    if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
-    const screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
-    playerSprites.push({x:screenX,y:screenY,flags:p.flags});
-    const motion=motionAt(state,px,py,now,p.flags&3);
-    if(screenX>=-40&&screenX<=W+40&&screenY>=-40&&screenY<=H+40)enqueue(screenY,()=>art.actor(screenX,screenY,p.flags,false,p.name,now,0,0,motion,null,labels));
+    if(!Number.isFinite(px)||!Number.isFinite(py))continue;
+    let state=peerMotion.get(p);if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
+    const movement=motionAt(state,px,py,now,p.flags&3),screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
+    if(screenX>=-40&&screenX<=W+40&&screenY>=-40&&screenY<=H+40)players.push({id,x:screenX,y:screenY,wx:px,wy:py,layer:p.flags&3,flags:p.flags,name:p.name,movement});
+  }
+  const crowd=arrangePlayers(players,self,(p,dx,dy)=>{
+    const wx=p.wx+dx/scale,wy=p.wy+dy/scale;
+    return wx>=0&&wx<=10000&&wy>=0&&wy<=10000&&Boolean(mask(Math.floor(wx/25),Math.floor(wy/25))&(1<<p.layer));
+  });
+  for(const p of crowd.display){
+    items.push({y:p.y,key:'player:'+p.id,bounds:actorBounds(p.x,p.y,p.layer,Boolean(p.flags>>2)),
+      draw:()=>art.actor(p.x,p.y,p.flags,false,'',now,0,0,p.dx||p.dy?{...p.movement,mooring:mask(Math.floor((p.wx+p.dx/scale)/25),Math.floor((p.wy+p.dy/scale)/25))===3}:p.movement)});
+    labels.push(()=>drawPlayerLabel(ctx,p.name,p.x,p.y-(p.layer===1?25:30)));
   }
   let pose=null;
   if(fight){
@@ -719,17 +734,19 @@ function scene(now) {
     const age=castRequest.age(now);
     if(me&&age!==null)pose=art.castPose(now,age,layer);
   }
-  enqueue(H/2,()=>art.actor(W/2,H/2,layer|((fight?.members.find((r)=>r[0]===me)?.[1]||0)<<2),
-    true,me?"You":"",now,0,0,motion,pose,labels,{hat,blank:inventory?.blank,line:inventory?.line}));
-  playerSprites.push({x:W/2,y:H/2,flags:layer});
-  art.drawDepth(items);
-  // Preserve main’s readable NPC overlap treatment, using true sprite positions.
+  const selfFlags=layer|((fight?.members.find(r=>r[0]===me)?.[1]||0)<<2);
+  const drawSelf=()=>art.actor(W/2,H/2,selfFlags,true,'',now,0,0,motion,pose,null,{hat,blank:inventory?.blank,line:inventory?.line});
+  const focus={y:H/2,bounds:actorBounds(W/2,H/2,layer,!!pose)};
+  items.push({y:H/2,self:true,draw:drawSelf});
+  // Foot-Y order remains correct. Fade only later-drawn objects that overlap
+  // our body, with a clipped reinforcement pass for dense overlapping covers.
+  items.sort((a,b)=>a.y-b.y||Number(!!a.self)-Number(!!b.self));
+  const covered=visibility.draw(ctx,items,me?focus:null,now);
+  if(covered>1){
+    const b=focus.bounds;ctx.save();ctx.beginPath();ctx.rect(b.left,b.top,b.right-b.left,b.bottom-b.top);ctx.clip();
+    ctx.globalAlpha=.64;drawSelf();ctx.restore();
+  }
   for(const npc of villagers){
-    let intersects=false;ctx.save();ctx.beginPath();
-    for(const p of playerSprites){const half=(p.flags&3)===1?17:10,head=p.y-23;
-      if(p.y<npc.py||head>=npc.py+2||Math.abs(p.x-npc.px)>=half+12)continue;
-      ctx.rect(p.x-half,head,half*2,26);intersects=true;}
-    if(intersects){ctx.clip();ctx.globalAlpha=.72;art.drawTownActor(npc);}ctx.restore();
     if(Math.hypot(x-npc.wx,y-npc.wy)<95){const state=inventory?.quest;labels.push(()=>art.townLabel(npc,npc.job===4?(state==="ready"?"?":state==="available"?"!":""):""));}
   }
   if(visualLanding){
@@ -738,6 +755,8 @@ function scene(now) {
   }
   art.finishWorld();
   for(const label of labels)label();
+  drawCrowdCounts(ctx,crowd.overflow);
+  if(me){drawLocalMarker(ctx,W/2,H/2,layer);drawPlayerLabel(ctx,'You',W/2,H/2-(layer===1?25:30),true);}
   updateTalk();
   const h=harbor(),cell=mask(Math.floor(x/25),Math.floor(y/25));
   const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
