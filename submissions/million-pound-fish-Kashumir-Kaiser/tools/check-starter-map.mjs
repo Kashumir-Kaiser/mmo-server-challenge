@@ -1,38 +1,39 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {STARTER_SECTORS,starterSector,starterAt,mainland,isCausewayCell,isSlipCell,fishingPier,nearestHarbor,FERRY_FARE} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,districtCell,starterAt,mainland,pierPart,isSlipCell,fishingPier,nearestDistrict,nearestHarbor,arterialRoad,FERRY_FARE} from '../web/world-layout.js';
 const map=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/),rows=map.slice(2);
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
 assert.equal(map[0],'free 1');assert.equal(map[1],'hotspot 1');
 assert.equal(rows.length,400);assert(rows.every(row=>row.length===400));
 assert.equal(STARTER_SECTORS.length,12);assert.equal(FERRY_FARE,25);
 const blocked=new Set([...village.homes,...village.trees,...village.cottages].map(([x,y])=>x+','+y));
-let zero=0,bridges=0,land=0,slips=0;
+let zero=0,land=0,slips=0;
 for(let y=0;y<400;y++)for(let x=0;x<400;x++){
-  const dx=x%50-24,dy=y%50-24,starter=starterSector(Math.floor(x/50),Math.floor(y/50));
-  let expected=starter&&(blocked.has(dx+','+dy)||dy===-1&&dx>=9&&dx<=11)?0:
-    starter&&(mainland(dx,dy)||dy===0&&dx>=7&&dx<=12)?1:
-    isSlipCell(x,y)||isCausewayCell(x,y)?3:(x-200)**2+(y-200)**2<=32**2?6:2;
+  const d=districtCell(x,y),part=pierPart(x,y),dx=d?x-d.cx:999,dy=d?y-d.cy:999;
+  const expected=d&&blocked.has(dx+','+dy)||part==='ferry'?0:
+    part==='pier'?1:part==='slip'?3:mainland(x,y)?1:(x-200)**2+(y-200)**2<=32**2?6:2;
   assert.equal(Number(rows[y][x]),expected,'Map cell '+x+','+y);
   if(expected===0)zero++;if(expected===1)land++;
-  if(expected===3){if(isSlipCell(x,y))slips++;else bridges++;}
+  if(expected===3){assert(isSlipCell(x,y),'No causeway or other shared cells');slips++;}
+  if(expected&1)assert(x>=316&&y>=291,'Free terrain must stay inside southeast island');
+  if(arterialRoad(x,y))assert(expected&1,'Main street blocked at '+x+','+y);
 }
-assert(zero<=32000);assert.equal(slips,12);
+assert(zero<=32000);assert.equal(slips,4);
 for(let y=0;y<400;y+=10)for(let x=0;x<400;x+=10)assert(rows.slice(y,y+10).some(row=>/[1-9]/.test(row.slice(x,x+10))));
 for(const [ix,iy] of STARTER_SECTORS){
-  const x=ix*50+24,y=iy*50+24,wx=(x+.5)*25,wy=(y+.5)*25;
+  const {cx:x,cy:y,x:wx,y:wy,coastal}=districtCenter(ix,iy);
   assert.equal(rows[y][x],'1');assert(starterAt(wx,wy));
-  assert(fishingPier(wx+200,wy));assert(!fishingPier(wx,wy));assert(!fishingPier(wx+300,wy+25));
-  assert.equal(nearestHarbor(wx,wy).ix,ix);assert.equal(nearestHarbor(wx,wy).iy,iy);
+  assert.equal(fishingPier(wx+200,wy),coastal);assert(!fishingPier(wx,wy));assert(!fishingPier(wx+300,wy+25));
+  assert.equal(nearestDistrict(wx,wy).ix,ix);assert.equal(nearestDistrict(wx,wy).iy,iy);
+  assert.equal(nearestHarbor(wx,wy).ix,2);assert.equal(nearestHarbor(wx,wy).iy,iy);
   assert(village.cottages.length>=30);
   for(const [dx,dy] of village.cottages)assert.equal(rows[y+dy][x+dx],'0');
-  for(const [dx,dy] of village.lamps)assert.equal(rows[y+dy][x+dx],'1');
+  for(const [dx,dy] of village.lamps){assert.equal(rows[y+dy][x+dx],'1');assert(!arterialRoad(x+dx,y+dy),'Lamp on road');}
   for(const [x0,y0,x1,y1] of village.roads)for(let u=x0;u<=x1;u++)for(let v=y0;v<=y1;v++)assert(Number(rows[y+v][x+u])&1,'Blocked road');
   for(const [px,py,len] of village.people)for(let i=0;i<=len;i++)assert(Number(rows[Math.floor((wy+py)/25)][Math.floor((wx+px+i)/25)])&1,'NPC route blocked');
 }
 assert.equal(rows[180][200],'6','Ferry arrival is navigable');
-console.log('12 starter islands, '+village.cottages.length+' solid cottages, '+village.lamps.length+' lamp sites per harbor. '+land+' dry cells, '+bridges+' raised crossing cells, '+zero+' blocked cells. All 160,000 terrain cells match geometry.');
-
+console.log('One southeast starter island; 12 districts, '+slips+' eastern boarding slips, '+land+' dry cells and '+zero+' blocked cells. All 160,000 terrain cells match geometry.');
 // Approximate the official chase requirement with actual seeded hotspot
 // points and four-neighbour free-layer path lengths. This does not replace
 // the live official hold, which also measures crowd behaviour and latency.

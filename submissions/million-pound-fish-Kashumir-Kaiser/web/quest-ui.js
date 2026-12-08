@@ -1,8 +1,8 @@
 // Mirror Place::village_head in fish.rs. Keep quest requests and rewards
 // server-authoritative; the UI never advances the quest on its own.
-import { starterAt } from './world-layout.js';
+import { districtAt } from './world-layout.js';
 export function atVillageHead(x,y,layer){
-  return layer===0&&starterAt(x,y)&&Math.hypot(x%1250-537.5,y%1250-687.5)<=44;
+  const d=districtAt(x,y);return layer===0&&!!d&&Math.hypot(x-d.x+75,y-d.y-75)<=44;
 }
 const states={
   available:['Available','Accept quest','Welcome to the green. Would you bring me news of your first catch? The fishing pier lies east.'],

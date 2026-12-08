@@ -1,25 +1,26 @@
 import assert from 'node:assert/strict';
 import {atVillageHead,createQuestUI} from '../web/quest-ui.js';
-import {STARTER_SECTORS,starterSector,mainland,isCausewayCell,isSlipCell} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad} from '../web/world-layout.js';
 import {castAvailability} from '../web/cast-state.js';
 import {readFileSync} from 'node:fs';
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 for(const [ix,iy] of STARTER_SECTORS){
-  const x=ix*1250,y=iy*1250;
-  assert(atVillageHead(x+537.5,y+687.5,0));
-  assert(atVillageHead(x+581.5,y+687.5,0));
-  assert(!atVillageHead(x+581.6,y+687.5,0));
-  assert(!atVillageHead(x+537.5,y+687.5,1));
-  const cx=ix*50+36,cy=iy*50+24;
-  assert.equal(terrain[cy][cx],'1');assert.equal(terrain[cy][cx-1],'1');assert.equal(terrain[cy+1][cx],'3');
-  assert.equal(castAvailability(x+912.5,y+612.5,0),'ready');
-  assert.equal(castAvailability(x+925,y+612.5,0),'location');
-  assert.equal(castAvailability(x+912.5,y+637.5,0),'location');
-  assert.equal(castAvailability(x+912.5,y+637.5,1),'ready');
+  const {x,y,cx,cy,coastal}=districtCenter(ix,iy);
+  assert(atVillageHead(x-75,y+75,0));
+  assert(atVillageHead(x-31,y+75,0));
+  assert(!atVillageHead(x-30.9,y+75,0));
+  assert(!atVillageHead(x-75,y+75,1));
+  if(coastal){
+    assert.equal(terrain[cy][cx+12],'1');assert.equal(terrain[cy][cx+11],'1');assert.equal(terrain[cy+1][cx+12],'3');
+    assert.equal(castAvailability(x+300,y,0),'ready');
+    assert.equal(castAvailability(x+312.5,y,0),'location');
+    assert.equal(castAvailability(x+300,y+25,0),'location');
+    assert.equal(castAvailability(x+300,y+25,1),'ready');
+  }else assert.equal(castAvailability(x+200,y,0),'location');
 }
 // All allowed terrain/layer pairs and free layers remain connected.
 function checkConnectivity(layers){
-  const seen=new Uint8Array(400*400*layers),queue=[24*400+24];seen[queue[0]]=1;
+  const seen=new Uint8Array(400*400*layers),queue=[DISTRICT_ROWS[0]*400+DISTRICT_COLS[0]];seen[queue[0]]=1;
   for(let i=0;i<queue.length;i++){
     const z=queue[i],layer=Math.floor(z/160000),cell=z%160000,x=cell%400,y=Math.floor(cell/400);
     const visit=(c,l)=>{const k=l*160000+c;if(!seen[k]&&(parseInt(terrain[Math.floor(c/400)][c%400],16)&(1<<l))){seen[k]=1;queue.push(k);}};

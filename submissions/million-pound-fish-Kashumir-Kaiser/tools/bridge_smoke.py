@@ -167,10 +167,13 @@ async def main(url):
         for _ in range(400):
             p = await Angler.open(url)
             players.append(p)
+            # Use only the four real eastern quay districts for fishing fixtures.
+            if p.x != 9512.5:
+                continue
             docks[p.x, p.y].append(p)
             group = max(docks.values(), key=len)
             if len(group) >= 6 and len(docks) >= 2:
-                deep = next(p for p in players if p not in group)
+                deep = next(p for p in players if p.x == 9512.5 and p not in group)
                 break
         else:
             raise AssertionError('insufficient co-located players')
@@ -207,7 +210,7 @@ async def main(url):
         await owner.core(2, 'ff', 1., 0.)
         await owner.until(lambda: 'ended' in owner.latest)
         print('Helper protected owner, faster thief won, full party defended, movement cancelled, duplicate checks paid once.', flush=True)
-        hx, hy = math.floor(deep.x/1250)*1250, math.floor(deep.y/1250)*1250
+        hx, hy = deep.x-612.5, deep.y-612.5
         # Accept on the green, then walk back along the main road to fish.
         await deep.walk(hx+562.5,hy+612.5)
         await deep.walk(hx+562.5,hy+687.5)

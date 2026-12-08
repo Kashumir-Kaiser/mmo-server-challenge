@@ -7,7 +7,7 @@ import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalA
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { villageFill, createVillageFillArt } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
-import { starterSector, mainland, causewayAxes, isCausewayCell, isSlipCell } from './world-layout.js';
+import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad } from './world-layout.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -58,122 +58,73 @@ export function createWorldArt(ctx, mask, village) {
       if(i%4===0)r(x+1,y-1,1,1,'#c8c58a');
     }
   }));
-  // Bake the enlarged island once, including its sheltered eastern fishing inlet.
+  // Real mainland edge, not twelve separate island stamps. A reusable
+  // 3x3-neighborhood atlas rounds the sand bands at the actual cell seam.
+  // Bake only patterns present on Ternhaven, once at initialization.
   const nearX=[-1,1,0,0,-1,1,-1,1],nearY=[0,0,-1,1,-1,-1,1,1];
-  const SHORE_TILES=25, SHORE_SIZE=SHORE_TILES*TILE, SHORE_CENTER=SHORE_SIZE/2;
-  const SHORE_OFFSET=24-Math.floor(SHORE_TILES/2);
-  const shore=canvas(SHORE_SIZE,SHORE_SIZE),sg=shore.getContext('2d');
+  const shore=canvas(512,1024),sg=shore.getContext('2d'),coastTiles=new Map(),bakedPatterns=new Set();
   sg.imageSmoothingEnabled=false;
-  const field = (u,v) => Math.min(336-Math.max(Math.abs(u-SHORE_CENTER),Math.abs(v-SHORE_CENTER)),576-Math.abs(u-SHORE_CENTER)-Math.abs(v-SHORE_CENTER));
-  const coastTiles=Array.from({length:SHORE_TILES*SHORE_TILES},(_,i)=>{
-    const dx=i%SHORE_TILES-12,dy=Math.floor(i/SHORE_TILES)-12;
-    return {land:mainland(dx,dy),pier:(dy===0&&dx>=7&&dx<=12)||(dy===-1&&dx>=8&&dx<=11)||(dx===12&&dy===1),band:false,waves:[]};
-  });
-  const N=SHORE_SIZE*SHORE_SIZE, occupancy=new Uint8Array(N), distance=new Uint16Array(N);
-  for(let v=0;v<SHORE_SIZE;v++)for(let u=0;u<SHORE_SIZE;u++)
-    occupancy[v*SHORE_SIZE+u]=Number(coastTiles[(v>>5)*SHORE_TILES+(u>>5)].land);
-  // Two-pass integer chamfer distance to the real shore. Startup only.
-  for(let v=0;v<SHORE_SIZE;v++)for(let u=0;u<SHORE_SIZE;u++){
-    const k=v*SHORE_SIZE+u,a=occupancy[k];
-    distance[k]=(u>0&&occupancy[k-1]!==a)||(u+1<SHORE_SIZE&&occupancy[k+1]!==a)||
-      (v>0&&occupancy[k-SHORE_SIZE]!==a)||(v+1<SHORE_SIZE&&occupancy[k+SHORE_SIZE]!==a)?0:3000;
-  }
-  for(let v=0;v<SHORE_SIZE;v++)for(let u=0;u<SHORE_SIZE;u++){
-    const k=v*SHORE_SIZE+u,a=occupancy[k];let d=distance[k];
-    if(u&&occupancy[k-1]===a)d=Math.min(d,distance[k-1]+3);
-    if(v&&occupancy[k-SHORE_SIZE]===a)d=Math.min(d,distance[k-SHORE_SIZE]+3);
-    if(v&&u&&occupancy[k-SHORE_SIZE-1]===a)d=Math.min(d,distance[k-SHORE_SIZE-1]+4);
-    if(v&&u+1<SHORE_SIZE&&occupancy[k-SHORE_SIZE+1]===a)d=Math.min(d,distance[k-SHORE_SIZE+1]+4);
-    distance[k]=d;
-  }
-  for(let v=SHORE_SIZE-1;v>=0;v--)for(let u=SHORE_SIZE-1;u>=0;u--){
-    const k=v*SHORE_SIZE+u,a=occupancy[k];let d=distance[k];
-    if(u+1<SHORE_SIZE&&occupancy[k+1]===a)d=Math.min(d,distance[k+1]+3);
-    if(v+1<SHORE_SIZE&&occupancy[k+SHORE_SIZE]===a)d=Math.min(d,distance[k+SHORE_SIZE]+3);
-    if(v+1<SHORE_SIZE&&u&&occupancy[k+SHORE_SIZE-1]===a)d=Math.min(d,distance[k+SHORE_SIZE-1]+4);
-    if(v+1<SHORE_SIZE&&u+1<SHORE_SIZE&&occupancy[k+SHORE_SIZE+1]===a)d=Math.min(d,distance[k+SHORE_SIZE+1]+4);
-    distance[k]=d;
-  }
   const groundColors=['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#d9c58d','#b9b77a','#a4ad70'];
   const waterColors=['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a'];
   const palette=groundColors.concat(waterColors);
-  // Exact one-pixel damp sand/water seam; smooth rounded bands remain
-  // on their respective sides of the authoritative boundary.
-  function shoreColor(u,v){
-    const k=v*SHORE_SIZE+u,actual=distance[k]/3,d=field(u,v);
-    if(coastTiles[(v>>5)*SHORE_TILES+(u>>5)].pier)return -1;
-    if(occupancy[k]){
-      if(actual<1)return 0;
-      if(actual<3)return 1;
-      if(actual<6)return 2;
-      const inland=Math.min(actual+2,Math.max(actual*.45,d+3));
-      if(inland<10)return 3;
-      if(inland<17)return 4;
-      if(inland<21)return 5;
-      if(inland<25)return 6;
-      if(inland<28)return 7;
-      return -1;
+  function bakeCoast(pattern){
+    if(bakedPatterns.has(pattern))return;
+    bakedPatterns.add(pattern);
+    const px=(pattern%16)*TILE,py=Math.floor(pattern/16)*TILE,dry=Boolean(pattern&16);
+    const opposite=[];
+    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
+      if(Boolean(pattern&(1<<((j+1)*3+i+1)))!==dry)opposite.push([i*TILE,j*TILE]);
     }
-    if(actual<1)return 8;
-    if(actual<3)return 9;
-    if(actual>=24)return -1;
-    const depth=Math.max(actual*.75,Math.min(actual+3,Math.max(0,-d)*.65+actual*.35));
-    return depth<6?10:depth<10?11:depth<15?12:depth<20?13:14;
-  }
-  for(let v=0;v<SHORE_SIZE;v++){
-    let old=-1,run=0;
-    for(let u=0;u<=SHORE_SIZE;u++){
-      let band=-1;
-      if(u<SHORE_SIZE){
-        band=shoreColor(u,v);
-        if(band>=0)coastTiles[(v>>5)*SHORE_TILES+(u>>5)].band=true;
+    function band(u,v){
+      let d=Infinity;
+      for(const [x,y] of opposite){
+        const dx=Math.max(x-u-.5,u+.5-(x+32),0),dy=Math.max(y-v-.5,v+.5-(y+32),0);
+        d=Math.min(d,Math.hypot(dx,dy));
       }
-      if(band!==old){
-        if(old>=0){sg.fillStyle=palette[old];sg.fillRect(run,v,u-run,1);}
-        old=band;run=u;
+      if(dry)return d<1?0:d<3?1:d<6?2:d<10?3:d<17?4:d<21?5:d<25?6:d<28?7:-1;
+      return d<1?8:d<3?9:d<6?10:d<10?11:d<15?12:d<20?13:d<24?14:-1;
+    }
+    for(let v=0;v<32;v++){
+      let last=-1,run=0;
+      for(let u=0;u<=32;u++){
+        const color=u===32?-1:band(u,v);
+        if(color!==last){
+          if(last>=0){sg.fillStyle=palette[last];sg.fillRect(px+run,py+v,u-run,1);}
+          last=color;run=u;
+        }
       }
     }
-  }
-  // Decals cannot cross the true shoreline.
-  for(let i=0;i<2300;i++){
-    const h=hash(i,831),u=h%SHORE_SIZE,v=(h>>>9)%SHORE_SIZE,k=v*SHORE_SIZE+u,actual=distance[k]/3;
-    const band=shoreColor(u,v);
-    if(band<0||actual<3)continue;
-    const dry=occupancy[k]!==0,shell=dry&&actual>7&&band>=3&&band<=5&&i%23===0;
-    // A shell must also stay within its own solid tile (no pier overlap).
-    const fullShell=shell&&(u%32)<30&&(v%32)>0&&(v%32)<31;
-    sg.fillStyle=dry?(fullShell?'#fff0c4':i%3===0?'#bba77f':'#e9d7a6'):(i%3===0?'#a4cbb2':'#6ba89b');
-    sg.fillRect(u,v,fullShell?3:1,1);
-    if(fullShell){sg.fillRect(u+1,v-1,1,1);sg.fillStyle='#b69d7e';sg.fillRect(u+1,v+1,1,1);}
-  }
-  // Foam sits offshore of real land; normals follow the smooth contour.
-  for(let i=0;i<48;i++){
-    const a=(i+.5)*Math.PI*2/48,dx=Math.cos(a),dy=Math.sin(a);
-    let u=-1,v=-1;
-    for(let r=150;r<SHORE_CENTER-3;r++){
-      const x=Math.round(SHORE_CENTER+dx*r),y=Math.round(SHORE_CENTER+dy*r);
-      if(x<1||y<1||x>=SHORE_SIZE-1||y>=SHORE_SIZE-1)break;
-      const k=y*SHORE_SIZE+x,tile=coastTiles[(y>>5)*SHORE_TILES+(x>>5)];
-      if(!tile.pier&&!occupancy[k]&&distance[k]>=36){u=x;v=y;break;}
+    // Small embedded sand grains and shell fragments stay in the correct
+    // material, so neither the collision seam nor the inlet gets crossed.
+    for(let i=0;i<18;i++){
+      const h=hash(pattern,i+991),u=2+h%28,v=2+(h>>>8)%28,b=band(u,v);
+      if(b<0||b===0||b===8)continue;
+      sg.fillStyle=dry?(i%5===0?'#fff0c4':'#bba77f'):(i%3===0?'#a4cbb2':'#6ba89b');
+      sg.fillRect(px+u,py+v,1,1);
     }
-    if(u<0||v<0)continue;
-    if(u>SHORE_CENTER+190&&Math.abs(v-SHORE_CENTER)<100)continue;
-    const gx=field(u+2,v)-field(u-2,v),gy=field(u,v+2)-field(u,v-2);
-    let dir=0,score=-Infinity;
-    for(let j=0;j<8;j++){
-      const dot=(gx*nearX[j]+gy*nearY[j])*(j<4?1:.70710678);
-      if(dot>score){score=dot;dir=j;}
+  }
+  for(let y=289;y<=395;y++)for(let x=314;x<=394;x++){
+    if(pierPart(x,y))continue;
+    let pattern=0;
+    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)if(mainland(x+i,y+j))pattern|=1<<((j+1)*3+i+1);
+    if(pattern===0||pattern===511)continue;
+    bakeCoast(pattern);
+    const dry=Boolean(pattern&16),waves=[];
+    if(!dry&&hash(x,y)%3===0){
+      let best=-1,score=-Infinity;
+      for(let i=0;i<8;i++){
+        const d=mainland(x+nearX[i],y+nearY[i])?(i<4?2:1):-1;
+        if(d>score){score=d;best=i;}
+      }
+      if(best>=0&&score>0)waves.push([6,6,best,hash(x,y)%6]);
     }
-    const ti=u>>5,tj=v>>5;
-    coastTiles[tj*SHORE_TILES+ti].waves.push([u-ti*TILE-10,v-tj*TILE-10,dir,i%6]);
+    coastTiles.set(y*400+x,{pattern,land:dry,band:true,waves});
   }
-  function coastTile(x,y){
-    if(!starterSector(Math.floor(x/50),Math.floor(y/50)))return null;
-    const i=x%50-SHORE_OFFSET,j=y%50-SHORE_OFFSET;
-    return i>=0&&i<SHORE_TILES&&j>=0&&j<SHORE_TILES?coastTiles[j*SHORE_TILES+i]:null;
-  }
+  function coastTile(x,y){return coastTiles.get(y*400+x)||null;}
   function paintCoast(g,x,y,sx,sy,tile,m){
-    if(tile?.band&&tile.land===(m===1||m===0)&&!tile.pier&&m!==3)g.drawImage(shore,(x%50-SHORE_OFFSET)*TILE,(y%50-SHORE_OFFSET)*TILE,TILE,TILE,sx,sy,TILE,TILE);
+    if(tile?.band&&tile.land===(m===1||m===0)&&m!==3){
+      g.drawImage(shore,(tile.pattern%16)*TILE,Math.floor(tile.pattern/16)*TILE,TILE,TILE,sx,sy,TILE,TILE);
+    }
   }
   const dock=Array.from({length:3},(_,v)=>sprite(32,32,r=>{
     // Planks cover the full dual-layer cell, including the edge rails.
@@ -561,7 +512,7 @@ export function createWorldArt(ctx, mask, village) {
   }
 
   // The bounded chunk cache keeps static terrain/decoration off the frame's draw loop.
-  const chunks=new Map(),pool=[];let submerged=false,aboveDeck=true;
+  const chunks=new Map(),pool=[];let submerged=false;
   const inside=(x,y)=>x>=0&&y>=0&&x<400&&y<400;
   const tileMask=(x,y)=>inside(x,y)?mask(x,y):0;
   // Wave anchors are computed at startup and copied into each cached chunk.
@@ -588,12 +539,16 @@ export function createWorldArt(ctx, mask, village) {
   const beds=new Set(village.beds.map(([x,y])=>key(x,y)));
   const groves=new Map(village.trees.map(([x,y,kind])=>[key(x,y),kind]));
   const boards=new Set(village.signs.map(([x,y])=>key(x,y)));
-  function paintVillage(g,x,y,sx,sy,seed,theme,decor){
-    const cell=key(x,y),palette=coastalThemes[theme];
-    const rect=(dx,dy,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+dx,sy+dy,w,h);};
-    if(roads.has(cell)){
-      const west=roads.has(key(x-1,y)),east=roads.has(key(x+1,y));
-      const north=roads.has(key(x,y-1)),south=roads.has(key(x,y+1));
+  function roadAt(x,y){
+    const d=districtCell(x,y);
+    return arterialRoad(x,y)||!!d&&roads.has(key(x-d.cx,y-d.cy));
+  }
+  function paintRoad(g,x,y,sx,sy,seed,theme){
+    if(!roadAt(x,y))return;
+    const palette=coastalThemes[theme],rect=(dx,dy,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+dx,sy+dy,w,h);};
+    {
+      const west=roadAt(x-1,y),east=roadAt(x+1,y);
+      const north=roadAt(x,y-1),south=roadAt(x,y+1);
       for(const [inset,color] of [[0,'#8a805f'],[1,palette.path],[3,coastalMix(palette.path,'#e4d0a3',.35)]]){
         const lo=9+inset,hi=23-inset;
         rect(west?0:lo,lo,(east?32:hi)-(west?0:lo),hi-lo,color);
@@ -604,6 +559,10 @@ export function createWorldArt(ctx, mask, village) {
         rect(u,v,2,1,coastalMix(palette.path,'#786b50',.25));
       }
     }
+  }
+  function paintVillage(g,x,y,sx,sy,seed,theme,decor){
+    const cell=key(x,y),palette=coastalThemes[theme];
+    const rect=(dx,dy,w,h,color)=>{g.fillStyle=color;g.fillRect(sx+dx,sy+dy,w,h);};
     if(x===-2&&y===1){rect(3,19,25,9,'#788b5e');decor('well',3,3);}
     if(x===-1&&y===2)for(const top of [5,20])decor('bench',5,top);
     const house=homeSlots.findIndex(([hx,hy])=>hx===x&&hy===y);
@@ -645,34 +604,6 @@ export function createWorldArt(ctx, mask, village) {
     r(12,9,1,9,'#cdb790');r(10,17,5,3,'#a67f54');r(11,17,3,1,'#e2bf8c');
     if(Math.floor(now/300)%4===0)r(16,17,2,1,'#c6d9bd');
   }
-  // Raised walkways preserve the shared terrain contract. From the water
-  // layer the deck is shown overhead, with its supports in the water.
-  function drawCauseway(g,x,y,sx,sy,h){
-    const {vertical,horizontal}=causewayAxes(x,y);
-    const r=(u,v,w,z,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);};
-    blit(g,water[0][h%4],sx,sy);
-    if(!aboveDeck){
-      r(0,0,32,32,'#245762');
-      g.globalAlpha=.25;r(0,0,32,32,'#c0ae88');g.globalAlpha=1;
-      for(const [u,v] of [[1,1],[26,1],[1,26],[26,26]]){
-        r(u,v,5,5,'#496469');r(u+1,v+1,3,3,'#9b977d');
-      }
-      if(horizontal){r(0,0,32,2,'#9d967d');r(0,30,32,2,'#9d967d');}
-      if(vertical){r(0,0,2,32,'#9d967d');r(30,0,2,32,'#9d967d');}
-      return;
-    }
-    r(0,0,32,32,'#72543f');
-    for(let i=0;i<8;i++){
-      const color=['#c7a778','#b89266','#d6b78b'][(i+h%3)%3];
-      if(horizontal)r(i*4,1,3,30,color);else r(1,i*4,30,3,color);
-    }
-    if(horizontal){r(0,0,32,2,'#e1c39b');r(0,30,32,2,'#886346');}
-    if(vertical){r(0,0,2,32,'#e1c39b');r(30,0,2,32,'#886346');}
-    for(const [u,v] of [[1,1],[27,1],[1,27],[27,27]]){
-      r(u,v,4,4,'#5e4a3a');r(u,v,4,1,'#e5cca1');
-    }
-    if(horizontal&&vertical){r(12,12,8,8,'#e0bd82');r(15,15,2,2,'#745947');}
-  }
   function chunk(cx,cy){
     const key=cy*64+cx;let c=chunks.get(key);
     if(c){chunks.delete(key);chunks.set(key,c);return c;}
@@ -685,12 +616,12 @@ export function createWorldArt(ctx, mask, village) {
     if(!c.ambient)c.ambient=[];else c.ambient.length=0;
     for(let j=0;j<CHUNK;j++)for(let i=0;i<CHUNK;i++){
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
-      const dx=x%50-24,dy=y%50-24,starter=starterSector(Math.floor(x/50),Math.floor(y/50)),theme=islandIdentity(Math.floor(x/50),Math.floor(y/50)).theme;
+      const d=districtCell(x,y),dx=d?x-d.cx:999,dy=d?y-d.cy:999,coastal=!!d?.coastal,theme=d?islandIdentity(d.ix,d.iy).theme:0;
       const decor=(kind,u,v,extra={})=>c.scenery.push({kind,x:sx+u,y:sy+v,theme,seed:h,...extra});
       if(submerged&&m===6){
         deepArt.paintTile(g,sx,sy,x,y,h,c.deep);
         waveCandidate(c,x,y,sx,sy,m,h,null);
-      }else if(starter&&dy===-1 && dx>=8 && dx<=11){
+      }else if(coastal&&dy===-1 && dx>=8 && dx<=11){
         blit(g,water[0][h%4],sx,sy);
         if(dx===8){
           blit(g,dock[h%3],sx,sy);decor('home',0,0,{job:0});
@@ -698,7 +629,7 @@ export function createWorldArt(ctx, mask, village) {
           // Split into the existing three cells so chunk seams do not hide the ferry.
           decor('ferry',0,0,{part:dx-9});
         }
-      }else if(starter&&dy===0 && dx>=7 && dx<=12 && m===1){
+      }else if(coastal&&dy===0 && dx>=7 && dx<=12 && m===1){
         blit(g,dx===12?boarding:dock[h%3],sx,sy);
         if(dx===7)decor('sign',9,0);
         if(dx===10)decor('lamp',3,-14);
@@ -707,16 +638,15 @@ export function createWorldArt(ctx, mask, village) {
         blit(g,land[h%3],sx,sy);
         paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
-        if(starter&&dx===6&&dy===0){
+        if(coastal&&dx===6&&dy===0){
           // Three boards taper into the sand before the full-width pier.
           for(let k=0;k<3;k++){
             g.fillStyle='#8c694c';g.fillRect(sx+12+k*7,sy+7-k*2,6,18+k*4);
             g.fillStyle='#cbab79';g.fillRect(sx+12+k*7,sy+7-k*2,5,16+k*4);
           }
         }
-        if(starter)paintVillage(g,dx,dy,sx,sy,h,theme,decor);
-      } else if(m===3&&isCausewayCell(x,y)&&!isSlipCell(x,y)){
-        drawCauseway(g,x,y,sx,sy,h);
+        if(m===1)paintRoad(g,x,y,sx,sy,h,theme);
+        if(d)paintVillage(g,dx,dy,sx,sy,h,theme,decor);
       } else if(m===3){
         blit(g,water[0][h%4],sx,sy);
         g.fillStyle='#a2c7b4';
@@ -738,7 +668,7 @@ export function createWorldArt(ctx, mask, village) {
     W=ctx.canvas?.width||384; H=ctx.canvas?.height||256;
     light=coastalLight(clock);lightNow=now;visibleLamps.length=0;visibleGulls.length=0;
     const sceneItems=[];
-    const deep=layer===2,onDeck=layer===0;if(deep!==submerged||onDeck!==aboveDeck){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;aboveDeck=onDeck;}
+    const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
     ctx.imageSmoothingEnabled=false;ctx.fillStyle='#102d37';ctx.fillRect(0,0,W,H);
     // Keep every visible chunk resident until its animated pass completes.
@@ -749,11 +679,7 @@ export function createWorldArt(ctx, mask, village) {
     // Gulls are tied to island circuits, not the current chunk. Check only
     // sectors whose flight envelopes can intersect the viewport.
     if(!deep&&light.night<=.7){
-      const rx=W/(2*SCALE)+390,ry=H/(2*SCALE)+390;
-      const ix0=Math.max(0,Math.floor((x-rx)/1250)),ix1=Math.min(7,Math.floor((x+rx)/1250));
-      const iy0=Math.max(0,Math.floor((y-ry)/1250)),iy1=Math.min(7,Math.floor((y+ry)/1250));
-      for(let iy=iy0;iy<=iy1;iy++)for(let ix=ix0;ix<=ix1;ix++)for(let bird=0;bird<GULL_COUNT;bird++){
-        if(!starterSector(ix,iy))continue;
+      for(const [ix,iy] of HARBOR_SECTORS)for(let bird=0;bird<GULL_COUNT;bird++){
         const pose=gullPose(now,ix,iy,bird),px=ox+pose.wx*SCALE,py=oy+pose.wy*SCALE;
         if(px<-20||px>W+20||py<-20||py>H+40)continue;
         visibleGulls.push({px,py,pose});coastArt.gullShadow(ctx,px,py,pose,light);
@@ -813,7 +739,7 @@ export function createWorldArt(ctx, mask, village) {
 
   const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
   const wave=(t)=>.5-.5*Math.cos(t*2*Math.PI);
-  // Every island has seven local decorative occupations. Paths are short,
+  // Every district has seven local occupations. Paths are short,
   // deterministic and restricted to existing land/pier cells.
   const characters=[
     {name:'Maris',role:'Fishmonger',lines:['Fresh from the tide, darling! The sea provides if you listen.','My blue awning keeps the catch cool. Bring your best fish to the pier.']},
@@ -824,16 +750,16 @@ export function createWorldArt(ctx, mask, village) {
     {name:'Kai',role:'Dockhand',lines:['Another crate, another tide. Good to see a new face!','The gulls steal more bait than the fish around here.']},
     {name:'Luma',role:'Villager',lines:['I collect shells with little spirals. Each one is a tiny sea story.','Look for the lavender roof. That is where I keep my treasures.']},
   ];
-  const townActors=characters.map((character,job)=>({character,job,visible:false}));
+  const guide={name:'Harbor guide',role:'Town guide',lines:['Follow the main avenue east to the fishing quay.','Finish Old Tern’s quest before launching a boat or paying the ferry captain.']};
+  const townActors=STARTER_SECTORS.flatMap(([ix,iy])=>characters.map((character,job)=>({character:job===3&&ix!==2?guide:character,job,ix,iy,village:iy*3+ix,visible:false})));
   function town(now,x,y,layer,defer=false){
     for(const npc of townActors)npc.visible=false;
     const visible=[];
     if(layer===2)return visible;
-    const ix=Math.floor(x/1250),iy=Math.floor(y/1250);
-    if(!starterSector(ix,iy))return visible;
-    const cx=(ix*50+24.5)*25,cy=(iy*50+24.5)*25;
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE);
     for(const npc of townActors){
+      const {ix,iy}=npc,{x:cx,y:cy}=districtCenter(ix,iy);
+      if(Math.abs(cx-x)>W/(2*SCALE)+340||Math.abs(cy-y)>H/(2*SCALE)+200)continue;
       const [bx,by,length]=village.people[npc.job],seed=hash(ix*11+npc.job,iy);
       // Walk the whole route at constant speed and pause only at its ends.
       const duration=length*55,pause=1100;
@@ -845,7 +771,7 @@ export function createWorldArt(ctx, mask, village) {
       if(px<-25||px>W+25||py<-25||py>H+25||!(tileMask(Math.floor(wx/25),Math.floor(wy/25))&1))continue;
       const walking=progress>0&&progress<duration;
       const frame=walking?1+Math.floor(distance/4)%2:npc.job<4?3+Math.floor((now+seed%900)/650)%2:0;
-      Object.assign(npc,{visible:true,wx,wy,px,py,village:iy*8+ix,sprite:towns[npc.job][returning&&length?1:0][frame]});
+      Object.assign(npc,{visible:true,wx,wy,px,py,village:iy*3+ix,sprite:towns[npc.job][returning&&length?1:0][frame]});
       visible.push(npc);
       if(!defer)drawTownActor(npc);
     }
@@ -864,7 +790,7 @@ export function createWorldArt(ctx, mask, village) {
       ctx.fillStyle='#263e41';ctx.fillText(marker,npc.px,y+8);
     }
   }
-  // At most seven reused records; local proximity and sprite hit tests.
+  // Reuse district actor records; local proximity and sprite hit tests.
   function npcNear(x,y,job=-1,village=-1,px=null,py=null){
     let best=null,score=44*44;
     for(const npc of townActors){

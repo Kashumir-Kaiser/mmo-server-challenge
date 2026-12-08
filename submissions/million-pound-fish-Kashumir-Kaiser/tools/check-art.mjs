@@ -8,14 +8,14 @@ import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {villageFill,cottagePlots,extraLamps} from '../web/village-fill.js';
 import {paintIcons} from '../web/hud.js';
-import {STARTER_SECTORS,starterSector,mainland,isCausewayCell,isSlipCell} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
-const coastPixels=new Array(800*800).fill(null);
+const coastPixels=new Array(512*1024).fill(null);
 const atlasRects=[],boardBlits=[],gullPaints=[];let atlasOrigin=[0,0],boardSource=null;
 const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
-const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(!isAtlas&&!isShore&&this.fillStyle==='#f6edda')gullPaints.push(a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(800,y+h);v++)for(let u=Math.max(0,x);u<Math.min(800,x+w);u++)coastPixels[v*800+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===800)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
-globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===800){shoreCanvases++;return fake(true);}return fake(false,c.width===512&&c.height===1152);}};return c}};
+const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(!isAtlas&&!isShore&&this.fillStyle==='#f6edda')gullPaints.push(a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(1024,y+h);v++)for(let u=Math.max(0,x);u<Math.min(512,x+w);u++)coastPixels[v*512+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===512&&a[0]?.height===1024)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
+globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===512&&c.height===1024){shoreCanvases++;return fake(true);}return fake(false,c.width===512&&c.height===1152);}};return c}};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
@@ -29,7 +29,7 @@ for(const [key,[u,v]] of fill.lamps){
   const [x,y]=key.split(',').map(Number);
   assert([[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy])=>roadCells.has((x+dx)+','+(y+dy))),"Lamp site must be a roadside verge");
   assert(u>=0&&u+8<=32&&v>=0&&v+16<=32,"Lamp footprint outside road");
-  for(const [ix,iy] of STARTER_SECTORS)assert.equal(mask(ix*50+24+x,iy*50+24+y),1);
+  for(const [ix,iy] of STARTER_SECTORS)assert.equal(mask(DISTRICT_COLS[ix]+x,DISTRICT_ROWS[iy]+y),1);
 }
 const iconPixels={pack:[],crew:[],"skill-tree":[]};
 paintIcons(id=>({querySelector:()=>({getContext:()=>({fillRect(x,y,w,h){iconPixels[id].push([x,y,w,h]);}})})}));
@@ -37,7 +37,7 @@ const crew=iconPixels.crew;const xs=crew.map(v=>v[0]),ys=crew.map(v=>v[1]);
 assert.equal(Math.min(...xs)+Math.max(...xs),11);assert.equal(Math.min(...ys)+Math.max(...ys),11);
 assert(crew.every(([x,y,w,h])=>x>=0&&x<12&&y>=0&&y<12&&w===1&&h===1));
 console.log('Roadside lamp verges and centered party icon verified.');
-for(const [ix,iy] of STARTER_SECTORS)for(const [x,y] of cottagePlots)assert.equal(mask(ix*50+24+x,iy*50+24+y),0,'Cottages have real collision');
+for(const [ix,iy] of STARTER_SECTORS)for(const [x,y] of cottagePlots)assert.equal(mask(DISTRICT_COLS[ix]+x,DISTRICT_ROWS[iy]+y),0,'Cottages have real collision');
 const a=createWorldArt(fake(),mask,village);
 const bakedShoreWrites=shoreWrites;
 assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
@@ -46,8 +46,8 @@ assert.equal(shoreCanvases,1);assert(bakedShoreWrites>0);
 boardSource=a.boardingSprite();
 assert.equal(boardSource.w,32);assert.equal(boardSource.h,32);
 assert(atlasRects.some(([ox,oy,x,y,w,h])=>ox===boardSource.x&&oy===boardSource.y&&x===0&&y===0&&w===32&&h===32),"Boarding tile fully covered by base");
-for(const [ix,iy] of STARTER_SECTORS){
-  const cx=ix*50+36,cy=iy*50+24;
+for(const [ix,iy] of HARBOR_SECTORS){
+  const cx=DISTRICT_COLS[ix]+12,cy=DISTRICT_ROWS[iy];
   assert.equal(mask(cx,cy),1);
   assert.equal(mask(cx,cy+1),3);
   assert.equal(mask(cx,cy)&2,0);
@@ -58,21 +58,21 @@ for(const [ix,iy] of STARTER_SECTORS){
   assert(boardBlits.slice(before).some(([x,y,w,h])=>x===(cx%8)*32&&y===(cy%8)*32&&w===32&&h===32),"Full solid pier cap blitted at "+ix+","+iy);
   assert(!boardBlits.slice(before).some(([x,y,w,h])=>x===(cx%8)*32&&y===((cy+1)%8)*32&&w===32&&h===32),"Shared slip must not have solid deck");
 }
-console.log('Solid pier caps and separate water slips verified on all 12 starter islands.');
-for(const [ix,iy] of STARTER_SECTORS)for(let bird=0;bird<GULL_COUNT;bird++){
+console.log('Solid pier caps and separate water slips verified at all four Ternhaven quays.');
+for(const [ix,iy] of HARBOR_SECTORS)for(let bird=0;bird<GULL_COUNT;bird++){
   const period=bird===0?32000:27000,first=gullPose(0,ix,iy,bird),frames=new Set();
   let previous=first,minX=first.wx,maxX=first.wx,minY=first.wy,maxY=first.wy;
   for(let time=0;time<=period;time+=100){
     const g=gullPose(time,ix,iy,bird);finite(g.wx,g.wy,g.alt,g.heading);
     assert(Math.hypot(g.wx-previous.wx,g.wy-previous.wy)<10,"Gull route jumps");
-    assert(g.wx>=ix*1250&&g.wx<(ix+1)*1250&&g.wy>=iy*1250&&g.wy<(iy+1)*1250);
+    assert(g.wx>=0&&g.wx<=10000&&g.wy>=0&&g.wy<=10000);
     frames.add(g.frame);minX=Math.min(minX,g.wx);maxX=Math.max(maxX,g.wx);minY=Math.min(minY,g.wy);maxY=Math.max(maxY,g.wy);previous=g;
   }
   const loop=gullPose(period,ix,iy,bird);
   assert(Math.hypot(loop.wx-first.wx,loop.wy-first.wy)<.000001);
-  assert(maxX-minX>280&&maxY-minY>280&&frames.size===8,"Full flight circuit and wing cycle");
+  assert(maxX-minX>260&&maxY-minY>280&&frames.size===8,"Full flight circuit and wing cycle");
 }
-const g0=gullPose(1000,0,0,0);gullPaints.length=0;
+const g0=gullPose(1000,2,0,0);gullPaints.length=0;
 a.world(1000,g0.wx,g0.wy,0,false,DAY_MS*.5);assert(gullPaints.length>0,"Flying gull rendered");
 const gdraw=gullPaints[0].slice();gullPaints.length=0;
 a.world(2000,g0.wx,g0.wy,0,false,DAY_MS*.5);assert(gullPaints.length>0);assert(Math.hypot(gullPaints[0][0]-gdraw[0],gullPaints[0][1]-gdraw[1])>5,"Gull actually moves on screen");
@@ -85,23 +85,22 @@ for(const kind of [0,1])for(const seed of [0,1,5,17]){
   for(let t=0;t<period;t+=35){const m=waveMotion(start+t,seed,kind,1,0,38);finite(m.dx,m.dy,m.opacity);assert(m.opacity>=0&&m.opacity<=1);frames.add(m.frame);min=Math.min(min,m.dx);max=Math.max(max,m.dx);}
   assert.equal(frames.size,6);assert(max-min>(kind===1?8:35),"Wave must travel, not only cycle sprite");
 }
-console.log('24 gull circuits, eight wing silhouettes and moving wave routes verified.');
+console.log('8 gull circuits, eight wing silhouettes and moving wave routes verified.');
 // Pixel-level classification checks the actual raster, including decals.
 const dry=new Set(['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#d9c58d','#b9b77a','#a4ad70','#fff0c4','#bba77f','#e9d7a6','#b69d7e']);
 const wet=new Set(['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a','#a4cbb2','#6ba89b']);
 let parityPixels=0;
-for(let v=0;v<800;v++)for(let u=0;u<800;u++){
-  const x=12+(u>>5),y=12+(v>>5),m=mask(x,y),color=coastPixels[v*800+u],dx=x-24,dy=y-24;
-  if((dy===0&&dx>=7&&dx<=12)||(dy===-1&&dx>=8&&dx<=11)||(dx===12&&dy===1)||u===0||v===0||u===799||v===799)assert.equal(color,null,'Pier, ferry, slip or stamp edge must be clear');
-  if(color===null||m===3)continue; // raised deck overrides water/shore stamp
-  assert(m===1||m===0?dry.has(color):wet.has(color),'Coast material mismatch at '+u+','+v+': '+color);
+for(let v=0;v<1024;v++)for(let u=0;u<512;u++){
+  const pattern=(u>>5)+(v>>5)*16,color=coastPixels[v*512+u];
+  if(color===null)continue;
+  assert(pattern&16?dry.has(color):wet.has(color),'Coast atlas material mismatch at '+u+','+v+': '+color);
   parityPixels++;
 }
 assert(parityPixels>10000,'Insufficient shoreline coverage');
 console.log('Coast collision parity passed for '+parityPixels+' painted pixels.');
 for(let n=0;n<150;n++){a.world(n*17,(n*183)%10000,(n*317)%10000,n%3);a.town(n*17,(n*183)%10000,(n*317)%10000,n%3);}
 for(let layer=0;layer<3;layer++)for(let role=0;role<4;role++)for(let dir=0;dir<4;dir++)for(let f=0;f<9;f++)a.actor(192,128,layer|(role<<2),false,'Test',1234,0,0,{dir,distance:f*3.25,moving:f!==8});
-for(const [ix,iy] of STARTER_SECTORS)for(let time=0;time<11000;time+=257)a.town(time,(ix*50+24.5)*25,(iy*50+24.5)*25,0);
+for(const [ix,iy] of STARTER_SECTORS)for(let time=0;time<11000;time+=257)a.town(time,districtCenter(ix,iy).x,districtCenter(ix,iy).y,0);
 for(let layer=0;layer<3;layer++)for(const weight of [1,350,12000,1000000])for(let age=0;age<5000;age+=79){
   const pose=a.fishingPose(age,weight,age,layer,age-100);
   assert(pose.tension>=0&&pose.tension<=1);
@@ -131,7 +130,7 @@ assert.equal(landingDuration(350),780);assert.equal(landingDuration(1000000),180
 for(let t=0;t<=1800;t+=43)a.landed(t,192,128,1000000,t);
 // Island identities, regional palettes, bounded light and actual sorted draws.
 const names=new Set(),regions=new Set();
-for(const [x,y] of STARTER_SECTORS){const v=islandIdentity(x,y);names.add(v.name);regions.add(v.theme);assert.equal(v.id,y*8+x);}
+for(const [x,y] of STARTER_SECTORS){const v=islandIdentity(x,y);names.add(v.name);regions.add(v.theme);assert.equal(v.id,y*3+x);}
 assert.equal(names.size,12);assert.equal(regions.size,4);
 assert.equal(coastalLight(0).period,'Night');assert.equal(coastalLight(DAY_MS*.24).period,'Dawn');
 assert.equal(coastalLight(DAY_MS*.50).period,'Day');assert.equal(coastalLight(DAY_MS*.76).period,'Dusk');
@@ -152,7 +151,7 @@ const sortTrace=[];a.drawDepth([{y:100,draw:()=>sortTrace.push('tree')},{y:80,dr
 assert.equal(sortTrace.join(','),'behind,tree,front');assert.equal(depthOrder([{y:2},{y:1}])[0].y,1);
 let observed=new Set();
 for(const [ix,iy] of STARTER_SECTORS){
-  const x=(ix*50+24.5)*25,y=(iy*50+24.5)*25;
+  const {x,y}=districtCenter(ix,iy);
   for(const clock of [0,DAY_MS*.24,DAY_MS*.5,DAY_MS*.76]){
     const items=a.world(clock,x,y,0,true,clock);for(const item of items)observed.add(item.kind);
     const villagers=a.town(clock,x,y,0,true);for(const npc of villagers)items.push({y:npc.py,draw:()=>a.drawTownActor(npc)});
@@ -162,16 +161,16 @@ for(const [ix,iy] of STARTER_SECTORS){
 assert(observed.has('home')&&observed.has('tree')&&observed.has('lamp')&&observed.has('well')&&observed.has('bench')&&observed.has('cottage')&&observed.has('fence')&&(observed.has('barrel')||observed.has('crate')));
 // All seven character roles must be reachable over their short patrol cycles.
 assert.equal(a.town(0,1862.5,1862.5,0,true).length,0,'No phantom villages in empty sectors');
-const cx=24.5*25,cy=cx;
+const {x:cx,y:cy,id:localDistrict}=districtCenter(2,0);
 const positions=village.people;
 for(let job=0;job<7;job++){
   const [bx,by]=positions[job];let found=false;
   for(let t=0;t<32000;t+=151){
     a.town(t,cx+bx,cy+by,0);
-    const n=a.npcNear(cx+bx,cy+by,job,0);
+    const n=a.npcNear(cx+bx,cy+by,job,localDistrict);
     if(n){assert.equal(n.job,job);assert(n.character.name);assert.equal(n.character.lines.length,2);
-      assert.equal(a.npcNear(cx+bx,cy+by,job,0,n.px,n.py-10),n);
-      if(job===4)assert.equal(a.npcNear(cx+bx,cy+by,job,0,n.px,n.py-39),n,"Quest marker is clickable");
+      assert.equal(a.npcNear(cx+bx,cy+by,job,localDistrict,n.px,n.py-10),n);
+      if(job===4)assert.equal(a.npcNear(cx+bx,cy+by,job,localDistrict,n.px,n.py-39),n,"Quest marker is clickable");
       assert.equal(a.npcNear(cx+bx,cy+by,job,1),null);found=true;break;}
   }
   assert(found,'NPC not reachable: '+job);

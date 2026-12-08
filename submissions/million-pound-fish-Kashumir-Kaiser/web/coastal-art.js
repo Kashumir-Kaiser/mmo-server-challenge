@@ -1,5 +1,6 @@
 // Cosmetic island identity, sun cycle and village animation. None of these
 // functions changes the terrain, time on the server, or interaction ranges.
+import { districtCenter } from './world-layout.js';
 export const DAY_MS=12*60*1000;
 const themes=[
   {name:'Driftwood',roof:'#bb916c',leaves:['#496b4d','#648857','#81a468','#a8bd79'],flag:'#d4ad72',flower:'#f1d38e',path:'#c5b489'},
@@ -8,15 +9,9 @@ const themes=[
   {name:'Moonstone',roof:'#8b91b1',leaves:['#3e6264','#557b7a','#769b91','#aac3b3'],flag:'#b7b0d4',flower:'#d6b8d8',path:'#b9b4aa'}
 ];
 export const coastalThemes=themes;
-const prefixes=['Salt','Gull','Pearl','Drift','Cedar','Coral','Moon','Amber'];
-const suffixes=['haven','wick','cove','reach','port','bay','stead','point'];
-const islands=Array.from({length:64},(_,id)=>{
-  const x=id%8,y=Math.floor(id/8),theme=(x+3*y+Math.floor(x/2))%4;
-  return {id,name:prefixes[x]+suffixes[y],theme,region:themes[theme].name};
-});
-export function islandIdentity(ix,iy){
-  return islands[Math.max(0,Math.min(7,Math.floor(iy)))*8+Math.max(0,Math.min(7,Math.floor(ix)))];
-}
+const districtNames=['Juniper Green','Saltmarket','North Quay','Cedar Lane','Old Town','Coral Quay','Orchard Ward','Lantern Square','Pearl Quay','Driftwood Row','Garden Ward','South Quay'];
+const districts=Array.from({length:12},(_,id)=>{const theme=(id%3+Math.floor(id/3))%4;return {id,name:districtNames[id],theme,region:themes[theme].name};});
+export function islandIdentity(ix,iy){return districts[Math.max(0,Math.min(3,Math.floor(iy)))*3+Math.max(0,Math.min(2,Math.floor(ix)))];}
 function rgb(c){return [1,3,5].map(i=>parseInt(c.slice(i,i+2),16));}
 export function coastalMix(a,b,amount){
   const u=rgb(a),v=rgb(b);return '#'+u.map((n,i)=>Math.round(n+(v[i]-n)*amount).toString(16).padStart(2,'0')).join('');
@@ -44,12 +39,12 @@ export function coastalLight(clock){
 // Fixed world-space flight circuits, independent of chunks and cameras.
 export const GULL_COUNT=2;
 export function gullPose(now,ix,iy,bird=0){
-  const id=iy*8+ix,period=bird===0?32000:27000;
+  const id=iy*3+ix,period=bird===0?32000:27000,center=districtCenter(ix,iy);
   const phase=((now+id*1733+bird*11713)%period+period)%period/period;
   const t=phase*Math.PI*2,sign=bird===0?1:-1,a=t*sign;
-  const rx=bird===0?330:279,ry=bird===0?286:326;
-  const wx=ix*1250+612.5+rx*Math.cos(a)+22*Math.cos(2*a+.4),
-    wy=iy*1250+612.5+ry*Math.sin(a)+18*Math.sin(2*a+.7);
+  const rx=bird===0?175:142,ry=bird===0?230:178;
+  const wx=center.x+120+rx*Math.cos(a)+22*Math.cos(2*a+.4),
+    wy=center.y+ry*Math.sin(a)+18*Math.sin(2*a+.7);
   const dx=sign*(-rx*Math.sin(a)-44*Math.sin(2*a+.4)),
     dy=sign*(ry*Math.cos(a)+36*Math.cos(2*a+.7));
   const flap=Math.floor((now+id*67+bird*140)/115)%8;

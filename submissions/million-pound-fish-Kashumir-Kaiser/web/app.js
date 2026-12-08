@@ -13,7 +13,7 @@ import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
-import { starterAt, nearestHarbor, fishingPier, isSlipCell, isCausewayCell, FERRY_FARE } from "./world-layout.js";
+import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -23,8 +23,8 @@ let sock,
   me = 0,
   tick = 0,
   seq = 0,
-  x = 612.5,
-  y = 612.5,
+  x = 8262.5,
+  y = 7637.5,
   layer = 0,
   hx = 5000,
   hy = 5000,
@@ -71,13 +71,14 @@ const checkResize=new ResizeObserver(()=>{
 checkResize.observe($("check"));checkResize.observe($("fight-hud"));checkResize.observe($("skill-wheel"));
 resize();
 const harbor=()=>nearestHarbor(x,y);
+const district=()=>nearestDistrict(x,y);
 function atShop(){
-  const h=harbor();
-  return layer===0&&starterAt(x,y)&&Math.hypot(x-h.x-812.5,y-h.y-587.5)<=39;
+  const d=districtAt(x,y);
+  return layer===0&&!!d&&Math.hypot(x-d.x-200,y-d.y+25)<=39;
 }
 function atCaptain(){
-  const h=harbor();
-  return layer===0&&starterAt(x,y)&&Math.hypot(x-h.x-887.5,y-h.y-612.5)<=26;
+  const d=districtAt(x,y);
+  return layer===0&&!!d?.coastal&&Math.hypot(x-d.x-275,y-d.y)<=26;
 }
 function showPanel(id){
   panel=id;
@@ -595,7 +596,7 @@ const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weigh
 const harborUI=createHarborUI($,art);
 const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
 questUI.reset();
-const journalPlace=()=>layer===2?lakeDepthName(x,y):layer===1?"Open water":starterAt(x,y)?islandIdentity(Math.floor(x/1250),Math.floor(y/1250)).name:"Raised causeway";
+const journalPlace=()=>layer===2?lakeDepthName(x,y):layer===1?"Open water":ISLAND_NAME+" · "+islandIdentity(district().ix,district().iy).name;
 harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);art.npcPortrait($("ferry-portrait"),3,0);
 let visualLanding = null, visualFight = null;
 const castRequest=createCastRequest();
@@ -640,9 +641,9 @@ function talkNearby(){
   talkTo(npc);
 }
 function nearbySign(){
-  const h=harbor();
-  if(!starterAt(x,y))return null;
-  return village.signs.find(([dx,dy])=>Math.hypot(x-h.x-612.5-dx*25+6,y-h.y-612.5-dy*25+6)<17);
+  const d=districtAt(x,y);
+  if(!d)return null;
+  return village.signs.find(([dx,dy])=>Math.hypot(x-d.x-dx*25+6,y-d.y-dy*25+6)<17);
 }
 function renderFerry(){
   const fare=inventory?.ferry_fare??FERRY_FARE,cash=inventory?.cash??0;
@@ -662,7 +663,7 @@ $("ferry-go").onclick=()=>{
 };
 function interact(){
   if(!me||fight||panel)return;
-  // Boarding slips and raised causeways have a shared layer cell.
+  // The four marked harbor slips are the only shared land/skiff cells.
   if(mask(Math.floor(x/25),Math.floor(y/25))===3)$("boat").click();
   else if(atCaptain())meetCaptain();
   else if(atShop())showPanel("shop");
@@ -745,15 +746,9 @@ function scene(now) {
   });
   for(const p of crowd.display){
     const pxCell=Math.floor((p.wx+p.dx/scale)/25),pyCell=Math.floor((p.wy+p.dy/scale)/25);
-    const belowDeck=layer===0&&p.layer===1&&isCausewayCell(pxCell,pyCell)&&mask(pxCell,pyCell)===3&&!isSlipCell(pxCell,pyCell);
     items.push({y:p.y,key:'player:'+p.id,bounds:actorBounds(p.x,p.y,p.layer,Boolean(p.flags>>2)),
-      draw:()=>{
-        const before=ctx.globalAlpha??1;
-        if(belowDeck)ctx.globalAlpha=before*.60;
-        art.actor(p.x,p.y,p.flags,false,'',now,0,0,p.dx||p.dy?{...p.movement,mooring:isSlipCell(pxCell,pyCell)}:p.movement);
-        ctx.globalAlpha=before;
-      }});
-    labels.push(()=>drawPlayerLabel(ctx,belowDeck?'↓ '+p.name:p.name,p.x,p.y-(p.layer===1?25:30)));
+      draw:()=>art.actor(p.x,p.y,p.flags,false,'',now,0,0,p.dx||p.dy?{...p.movement,mooring:isSlipCell(pxCell,pyCell)}:p.movement)});
+    labels.push(()=>drawPlayerLabel(ctx,p.name,p.x,p.y-(p.layer===1?25:30)));
   }
   let pose=null;
   if(fight){
@@ -792,12 +787,12 @@ function scene(now) {
   drawCrowdCounts(ctx,crowd.overflow);
   if(me){drawLocalMarker(ctx,W/2,H/2,layer);drawPlayerLabel(ctx,'You',W/2,H/2-(layer===1?25:30),true);}
   updateTalk();
-  const h=harbor(),cell=mask(Math.floor(x/25),Math.floor(y/25));
+  const h=harbor(),d=district(),cell=mask(Math.floor(x/25),Math.floor(y/25));
   const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
-  const target=seekHead?{x:h.x+537.5,y:h.y+687.5,label:"Old Tern"}:
-    inventory?.quest==="active"?{x:h.x+812.5,y:h.y+612.5,label:"First catch"}:
-    inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{x:h.x+887.5,y:h.y+612.5,label:"Ferry to central waters"}:{x:h.x+912.5,y:h.y+637.5,label:"Launch your skiff"}):layer===2?{x:hx,y:hy,label:"Shoal"}:{x:5000,y:5000,label:"Central lake"}):
-      {x:h.x+537.5,y:h.y+687.5,label:"Old Tern"};
+  const target=seekHead?{x:d.x-75,y:d.y+75,label:"Old Tern"}:
+    inventory?.quest==="active"?{x:h.x+200,y:h.y,label:"Eastern fishing pier"}:
+    inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{x:h.x+275,y:h.y,label:"Ferry to central waters"}:{x:h.x+300,y:h.y+25,label:"Launch your skiff"}):layer===2?{x:hx,y:hy,label:"Shoal"}:{x:5000,y:5000,label:"Central lake"}):
+      {x:d.x-75,y:d.y+75,label:"Old Tern"};
   if(now-mapAt>=140){
     const bearing=bearingInfo(x,y,target);
     $("objective").textContent=target.label;$("bearing-direction").textContent=bearing.compass;
@@ -807,10 +802,10 @@ function scene(now) {
     chart.render(x,y,peers,target,panel==="chart",layer);mapAt=now;
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
-  const island=islandIdentity(Math.floor(x/1250),Math.floor(y/1250)),light=art.lightState();
-  const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy),causeway=cell===3&&isCausewayCell(cx,cy)&&!slip;
-  $("place").textContent=layer===2?lakeDepthName(x,y):slip?"Skiff boarding slip":causeway?(layer?"Causeway underpass":"Raised causeway"):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
-    layer?"Open water":fishingPier(x,y)?"Fishing pier":island.name+" · Starter harbor";
+  const island=islandIdentity(d.ix,d.iy),light=art.lightState();
+  const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
+  $("place").textContent=layer===2?lakeDepthName(x,y):slip?"Skiff boarding slip":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+    layer?"Open water":fishingPier(x,y)?"Fishing pier":ISLAND_NAME+" · "+island.name;
   $("island-time").textContent=layer===2?"Underwater":(starterAt(x,y)&&(layer===0||slip)?island.region+" · ":"")+light.period+" · "+light.time;
   $("boat").hidden=cell!==3;
   $("boat").disabled=layer===0&&!inventory?.boat;

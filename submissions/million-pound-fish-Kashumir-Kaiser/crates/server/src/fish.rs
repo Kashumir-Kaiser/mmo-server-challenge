@@ -19,16 +19,20 @@ impl Place {
         self.layer == other.layer && (self.x - other.x).hypot(self.y - other.y) <= 40.
     }
     fn village_head(self) -> bool {
-        self.layer == 0 && crate::harbor::starter_at(self.x, self.y) && ((self.x % 1250.) - 537.5).hypot((self.y % 1250.) - 687.5) <= 44.
+        self.layer == 0 && crate::harbor::district(self.x,self.y)
+            .is_some_and(|(x,y,_)| (self.x-x+75.).hypot(self.y-y-75.) <= 44.)
     }
     fn shop(self) -> bool {
-        self.layer == 0 && crate::harbor::starter_at(self.x, self.y) && ((self.x % 1250.) - 812.5).hypot((self.y % 1250.) - 587.5) <= 39.
+        self.layer == 0 && crate::harbor::district(self.x,self.y)
+            .is_some_and(|(x,y,_)| (self.x-x-200.).hypot(self.y-y+25.) <= 39.)
     }
     pub fn captain(self) -> bool {
-        self.layer == 0 && crate::harbor::starter_at(self.x, self.y) && ((self.x % 1250.) - 887.5).hypot((self.y % 1250.) - 612.5) <= 26.
+        self.layer == 0 && crate::harbor::district(self.x,self.y)
+            .is_some_and(|(x,y,coastal)| coastal && (self.x-x-275.).hypot(self.y-y) <= 26.)
     }
     fn dock(self) -> bool {
-        crate::harbor::starter_at(self.x,self.y) && (775.0..925.0).contains(&(self.x % 1250.)) && (600.0..625.0).contains(&(self.y % 1250.))
+        crate::harbor::district(self.x,self.y).is_some_and(|(x,y,coastal)| coastal
+            && (162.5..312.5).contains(&(self.x-x)) && (-12.5..12.5).contains(&(self.y-y)))
     }
 }
 
@@ -819,7 +823,7 @@ mod tests {
     fn first_fish_credits_the_catch_and_rewards_once_at_the_head() {
         let mut game = Fishery::default();
         let mut rng = SplitMix64(42);
-        let head = Place { x: 537.5, y: 687.5, ..dock() };
+        let head = Place { x: 9437.5, y: 7712.5, ..dock() };
         let quest = |turn_in| Action::FirstFish { turn_in };
         game.act(1, dock(), None, quest(false), 0, false, &mut rng);
         let token = game.tokens[&1].clone();
@@ -853,8 +857,8 @@ mod tests {
     fn starter_progression_and_paid_ferry() {
         let mut game = Fishery::default();
         let mut rng = SplitMix64(9);
-        let head = Place {x:537.5,y:687.5,..dock()};
-        let captain = Place {x:887.5,..dock()};
+        let head = Place {x:9437.5,y:7712.5,..dock()};
+        let captain = Place {x:9787.5,..dock()};
         game.act(1, captain, None, Action::Travel, 0, false, &mut rng);
         let token = game.tokens[&1].clone();
         assert!(!game.boat(1)); assert!(!game.deep(1)); assert!(game.transfers.is_empty());
@@ -893,24 +897,24 @@ mod tests {
     }
     fn dock() -> Place {
         Place {
-            x: 812.5,
-            y: 612.5,
+            x: 9712.5,
+            y: 7637.5,
             layer: 0,
             still: true,
         }
     }
     #[test]
     fn extended_pier_is_fishable_but_boarding_slip_is_not() {
-        for (ix,iy) in crate::harbor::SECTORS {
-                let x = ix as f32 * 1250.;
-                let y = iy as f32 * 1250.;
-                for (dx, dy, valid) in [(775.,600.,true),(912.5,612.5,true),(924.9,624.9,true),(925.,612.5,false),(912.5,637.5,false),(774.9,612.5,false)] {
-                    assert_eq!(Place { x: x + dx, y: y + dy, ..dock() }.dock(), valid);
-                }
+        for (cx,cy) in crate::harbor::SECTORS {
+            let x = (cx as f32+0.5)*25.;
+            let y = (cy as f32+0.5)*25.;
+            for (dx,dy,valid) in [(162.5,-12.5,true),(300.,0.,true),(312.4,12.4,true),(312.5,0.,false),(300.,25.,false),(162.4,0.,false)] {
+                assert_eq!(Place{x:x+dx,y:y+dy,..dock()}.dock(), valid && cx==380);
+            }
         }
         let mut g = Fishery::default();
         let mut rng = SplitMix64(42);
-        g.act(1, Place { x: 912.5, ..dock() }, None, Action::Cast, 0, false, &mut rng);
+        g.act(1, Place { x: 9812.5, ..dock() }, None, Action::Cast, 0, false, &mut rng);
         assert!(g.fights.contains_key(&1));
     }
     #[test]

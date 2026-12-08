@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import {castAvailability,createCastRequest,CAST_REPLY_LIMIT} from '../web/cast-state.js';
-import {STARTER_SECTORS,starterSector,mainland,isCausewayCell,isSlipCell} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad} from '../web/world-layout.js';
 // Exact parity with server Place::dock's half-open rectangle on all islands.
 for(const [ix,iy] of STARTER_SECTORS){
-  const x=ix*1250,y=iy*1250;
-  for(const [dx,dy] of [[775,600],[812.5,612.5],[899.9,624.9],[912.5,612.5],[924.9,624.9]])assert.equal(castAvailability(x+dx,y+dy,0),'ready');
-  for(const [dx,dy] of [[612.5,612.5],[774.9,612.5],[925,612.5],[912.5,637.5],[800,599.9],[800,625],[812.5,587.5]])assert.equal(castAvailability(x+dx,y+dy,0),'location');
+  const {x,y,coastal}=districtCenter(ix,iy);
+  for(const [dx,dy] of [[162.5,-12.5],[200,0],[287.4,12.4],[300,0],[312.4,12.4]])assert.equal(castAvailability(x+dx,y+dy,0),coastal?'ready':'location');
+  for(const [dx,dy] of [[0,0],[162.4,0],[312.5,0],[300,25],[187.5,-12.6],[187.5,12.5],[200,-25]])assert.equal(castAvailability(x+dx,y+dy,0),'location');
 }
-assert.equal(castAvailability(812.5,612.5,0,true),'moving');
+assert.equal(castAvailability(9712.5,7637.5,0,true),'moving');
 assert.equal(castAvailability(5000,5000,1),'ready');
 assert.equal(castAvailability(5000,5000,2),'ready');
 assert.equal(castAvailability(5000,5000,1,true),'moving');
