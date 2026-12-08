@@ -316,3 +316,6 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #check[data-kind=memory] #pads button:disabled{opacity:.46;cursor:not-allowed;transform:none}
 #check[data-state=blackout]{border-color:#8da9a0}
 #check[data-kind=memory] #check-progress[hidden]{display:flex!important;visibility:hidden}
+
+/* Starter-harbor passage office. */
+.ferry-ticket{border:2px solid #bca77c;background:#254b4e;padding:10px;margin:8px 0}.ferry-route{display:flex;align-items:center;justify-content:space-between;gap:5px;font:700 10px monospace;color:#ecd7a7;padding:7px 0 12px;border-bottom:1px dashed #b9a67a}.ferry-route b{color:#e6bd7a;font-size:18px}#ferry-go{width:100%;background:#e1bd80;color:#263d40;font-weight:bold;padding:10px}#ferry-go:disabled{background:#38575a;color:#a9bdb4;opacity:.7}#ferry-feedback{min-height:1em;font-size:.8rem;color:#cbe0af}

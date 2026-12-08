@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {STARTER_SECTORS,starterSector,starterAt,mainland,isCausewayCell,isSlipCell,fishingPier,nearestHarbor,FERRY_FARE} from '../web/world-layout.js';
+const map=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/),rows=map.slice(2);
+const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
+assert.equal(map[0],'free 1');assert.equal(map[1],'hotspot 1');
+assert.equal(rows.length,400);assert(rows.every(row=>row.length===400));
+assert.equal(STARTER_SECTORS.length,12);assert.equal(FERRY_FARE,25);
+const blocked=new Set([...village.homes,...village.trees,...village.cottages].map(([x,y])=>x+','+y));
+let zero=0,bridges=0,land=0,slips=0;
+for(let y=0;y<400;y++)for(let x=0;x<400;x++){
+  const dx=x%50-24,dy=y%50-24,starter=starterSector(Math.floor(x/50),Math.floor(y/50));
+  let expected=starter&&(blocked.has(dx+','+dy)||dy===-1&&dx>=9&&dx<=11)?0:
+    starter&&(mainland(dx,dy)||dy===0&&dx>=7&&dx<=12)?1:
+    isSlipCell(x,y)||isCausewayCell(x,y)?3:(x-200)**2+(y-200)**2<=32**2?6:2;
+  assert.equal(Number(rows[y][x]),expected,'Map cell '+x+','+y);
+  if(expected===0)zero++;if(expected===1)land++;
+  if(expected===3){if(isSlipCell(x,y))slips++;else bridges++;}
+}
+assert(zero<=32000);assert.equal(slips,12);
+for(let y=0;y<400;y+=10)for(let x=0;x<400;x+=10)assert(rows.slice(y,y+10).some(row=>/[1-9]/.test(row.slice(x,x+10))));
+for(const [ix,iy] of STARTER_SECTORS){
+  const x=ix*50+24,y=iy*50+24,wx=(x+.5)*25,wy=(y+.5)*25;
+  assert.equal(rows[y][x],'1');assert(starterAt(wx,wy));
+  assert(fishingPier(wx+200,wy));assert(!fishingPier(wx,wy));assert(!fishingPier(wx+300,wy+25));
+  assert.equal(nearestHarbor(wx,wy).ix,ix);assert.equal(nearestHarbor(wx,wy).iy,iy);
+  assert(village.cottages.length>=30);
+  for(const [dx,dy] of village.cottages)assert.equal(rows[y+dy][x+dx],'0');
+  for(const [dx,dy] of village.lamps)assert.equal(rows[y+dy][x+dx],'1');
+  for(const [x0,y0,x1,y1] of village.roads)for(let u=x0;u<=x1;u++)for(let v=y0;v<=y1;v++)assert(Number(rows[y+v][x+u])&1,'Blocked road');
+  for(const [px,py,len] of village.people)for(let i=0;i<=len;i++)assert(Number(rows[Math.floor((wy+py)/25)][Math.floor((wx+px+i)/25)])&1,'NPC route blocked');
+}
+assert.equal(rows[180][200],'6','Ferry arrival is navigable');
+console.log('12 starter islands, '+village.cottages.length+' solid cottages, '+village.lamps.length+' lamp sites per harbor. '+land+' dry cells, '+bridges+' raised crossing cells, '+zero+' blocked cells. All 160,000 terrain cells match geometry.');
+
+// Approximate the official chase requirement with actual seeded hotspot
+// points and four-neighbour free-layer path lengths. This does not replace
+// the live official hold, which also measures crowd behaviour and latency.
+const core=JSON.parse(readFileSync(new URL('../data/core.json',import.meta.url),'utf8'));
+function random(seed){
+  let state=BigInt(seed),mask=(1n<<64n)-1n;
+  return ()=>{state=(state+0x9E3779B97F4A7C15n)&mask;let z=state;
+    z=((z^(z>>30n))*0xBF58476D1CE4E5B9n)&mask;z=((z^(z>>27n))*0x94D049BB133111EBn)&mask;z^=z>>31n;
+    return Number(z>>11n)/2**53;};
+}
+const freeCell=(x,y)=>Boolean(Number(rows[y]?.[x])&1);
+function hotspotPoint(next,previous){
+  const lo=core.hotspot.margin,hi=core.world.size-lo,span=hi-lo;
+  const reflect=v=>{const t=((v-lo)%(2*span)+2*span)%(2*span);return lo+(t>span?2*span-t:t);};
+  for(let i=0;i<1000;i++){
+    let x,y;
+    if(!previous){x=lo+span*next();y=lo+span*next();}
+    else{const angle=next()*Math.PI*2;x=reflect(previous[0]+Math.cos(angle)*core.hotspot.max_jump);y=reflect(previous[1]+Math.sin(angle)*core.hotspot.max_jump);}
+    if(freeCell(Math.floor(x/25),Math.floor(y/25)))return[x,y];
+  }
+  throw Error('Hotspot sample exhausted draws');
+}
+function pathDistance(a,b){
+  const ax=Math.floor(a[0]/25),ay=Math.floor(a[1]/25),bx=Math.floor(b[0]/25),by=Math.floor(b[1]/25);
+  const d=new Int16Array(160000);d.fill(-1);const start=ay*400+ax,q=[start];d[start]=0;
+  for(let i=0;i<q.length;i++){
+    const c=q[i],x=c%400,y=Math.floor(c/400);
+    if(x===bx&&y===by)return d[c]*25;
+    for(const [xx,yy] of [[x+1,y],[x-1,y],[x,y+1],[x,y-1]])if(xx>=0&&xx<400&&yy>=0&&yy<400&&freeCell(xx,yy)){
+      const n=yy*400+xx;if(d[n]<0){d[n]=d[c]+1;q.push(n);}
+    }
+  }
+  throw Error('Disconnected hotspot');
+}
+let maxPath=0,routeCount=0;
+for(const seed of [42,1,2,3,4,5,6,7,8,9]){
+  const next=random(seed);let a=hotspotPoint(next,null);
+  for(let i=0;i<5;i++){
+    const b=hotspotPoint(next,a),distance=pathDistance(a,b);
+    maxPath=Math.max(maxPath,distance);routeCount++;a=b;
+  }
+}
+assert(maxPath<=core.world.speed*(core.hotspot.every_ticks/core.world.tick_hz-1),'Sampled chase route exceeds travel budget');
+console.log(routeCount+' seeded hotspot routes; longest '+maxPath+' units. Official live hold still required.');

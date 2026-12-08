@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import {atVillageHead,createQuestUI} from '../web/quest-ui.js';
+import {STARTER_SECTORS,starterSector,mainland,isCausewayCell,isSlipCell} from '../web/world-layout.js';
 import {castAvailability} from '../web/cast-state.js';
 import {readFileSync} from 'node:fs';
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
-for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++){
+for(const [ix,iy] of STARTER_SECTORS){
   const x=ix*1250,y=iy*1250;
   assert(atVillageHead(x+537.5,y+687.5,0));
   assert(atVillageHead(x+581.5,y+687.5,0));
@@ -29,7 +30,10 @@ function checkConnectivity(layers){
   assert.equal(queue.length,allowed,"All allowed cell/layer pairs reachable");
   return allowed;
 }
-console.log('Connected free layers: '+checkConnectivity(2)+'; all layers: '+checkConnectivity(3));
+console.log('Connected free layers: '+checkConnectivity(1)+'; all layers: '+checkConnectivity(3));
+assert.equal(STARTER_SECTORS.length,12);
+assert(!atVillageHead(1250+537.5,1250+687.5,0));
+assert.equal(castAvailability(1250+812.5,1250+612.5,0),'location');
 const els=new Map();
 const fake=()=>({dataset:{},children:[],textContent:'',disabled:false});
 const find=id=>{if(!els.has(id))els.set(id,fake());return els.get(id);};
@@ -47,7 +51,7 @@ ui.receive('active');assert.equal(find('quest-feedback').textContent,'Quest acce
 assert.equal(find('quest-status').dataset.state,'active');assert(!ui.click());assert.equal(calls.length,1);
 ui.receive('ready');assert.equal(find('quest-action').textContent,'Report catch & claim reward');
 assert(ui.click());assert.deepEqual(calls[1],{op:'first_fish',turn_in:true});
-ui.receive('complete');assert.equal(find('quest-feedback').textContent,'Reward received: 1 crafting material.');
+ui.receive('complete');assert.equal(find('quest-feedback').textContent,'Reward received: 1 crafting material and your skiff license.');
 assert(find('quest-steps').children.every(c=>c.dataset.state==='done'));
 assert(!ui.click());assert.equal(calls.length,2);
 ui.reset();ui.receive('available');ui.click();assert(ui.notice('Speak to Old Tern on the village green.'));assert(!find('quest-choice').disabled);

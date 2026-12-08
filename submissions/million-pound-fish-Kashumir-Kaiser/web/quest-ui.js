@@ -1,13 +1,14 @@
 // Mirror Place::village_head in fish.rs. Keep quest requests and rewards
 // server-authoritative; the UI never advances the quest on its own.
+import { starterAt } from './world-layout.js';
 export function atVillageHead(x,y,layer){
-  return layer===0&&Math.hypot(x%1250-537.5,y%1250-687.5)<=44;
+  return layer===0&&starterAt(x,y)&&Math.hypot(x%1250-537.5,y%1250-687.5)<=44;
 }
 const states={
   available:['Available','Accept quest','Welcome to the green. Would you bring me news of your first catch? The fishing pier lies east.'],
   active:['In progress','Quest in progress','Stand on the pier, cast with Space and land a fish. Then come tell me how it went.'],
   ready:['Ready to report','Report catch & claim reward','You landed one! Tell me about it and take a crafting material. The fish stays in your pack.'],
-  complete:['Completed','Quest completed','The village has another angler. The pier workshop can put that material to good use.']
+  complete:['Completed','Quest completed','The village has another angler! Your skiff license is unlocked. Sail from the slip, or pay Captain Orin for passage to the central waters.']
 };
 const keys=Object.keys(states);
 export function createQuestUI(find,send,near,now){
@@ -30,7 +31,7 @@ export function createQuestUI(find,send,near,now){
   function receive(value){
     const previous=state;state=Object.hasOwn(states,value)?value:null;
     if(pending&&state!==pending.from){
-      message=state==='complete'?'Reward received: 1 crafting material.':state==='active'||state==='ready'?'Quest accepted.':'Quest state updated.';
+      message=state==='complete'?'Reward received: 1 crafting material and your skiff license.':state==='active'||state==='ready'?'Quest accepted.':'Quest state updated.';
       pending=null;
     }else if(!pending&&previous!==state){message='';}
     render();

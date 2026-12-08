@@ -19,16 +19,16 @@ impl Place {
         self.layer == other.layer && (self.x - other.x).hypot(self.y - other.y) <= 40.
     }
     fn village_head(self) -> bool {
-        self.layer == 0 && ((self.x % 1250.) - 537.5).hypot((self.y % 1250.) - 687.5) <= 44.
+        self.layer == 0 && crate::harbor::starter_at(self.x, self.y) && ((self.x % 1250.) - 537.5).hypot((self.y % 1250.) - 687.5) <= 44.
     }
     fn shop(self) -> bool {
-        self.layer == 0 && ((self.x % 1250.) - 812.5).hypot((self.y % 1250.) - 587.5) <= 39.
+        self.layer == 0 && crate::harbor::starter_at(self.x, self.y) && ((self.x % 1250.) - 812.5).hypot((self.y % 1250.) - 587.5) <= 39.
     }
     pub fn captain(self) -> bool {
-        self.layer == 0 && ((self.x % 1250.) - 887.5).hypot((self.y % 1250.) - 612.5) <= 26.
+        self.layer == 0 && crate::harbor::starter_at(self.x, self.y) && ((self.x % 1250.) - 887.5).hypot((self.y % 1250.) - 612.5) <= 26.
     }
     fn dock(self) -> bool {
-        (775.0..925.0).contains(&(self.x % 1250.)) && (600.0..625.0).contains(&(self.y % 1250.))
+        crate::harbor::starter_at(self.x,self.y) && (775.0..925.0).contains(&(self.x % 1250.)) && (600.0..625.0).contains(&(self.y % 1250.))
     }
 }
 
@@ -84,6 +84,7 @@ struct Gear {
     check_order: [u8; 4],
     check_cursor: usize,
     last_check: Option<u8>,
+    last_travel: Option<u32>,
 }
 struct Member {
     id: u32,
@@ -120,6 +121,7 @@ pub struct Fishery {
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
+    transfers: Vec<u32>,
 }
 
 fn token() -> String {
@@ -281,18 +283,20 @@ impl Fishery {
     pub fn role(&self, id: u32) -> u8 {
         self.roles.get(&id).map_or(0, |m| m.1)
     }
+    pub fn boat(&self, id: u32) -> bool {
+        self.tokens.get(&id).and_then(|t| self.accounts.get(t))
+            .is_some_and(|g| g.first_fish == FirstFish::Complete)
+    }
     pub fn deep(&self, id: u32) -> bool {
-        self.tokens
-            .get(&id)
-            .and_then(|t| self.accounts.get(t))
-            .is_some_and(|g| g.blank > 0)
+        self.tokens.get(&id).and_then(|t| self.accounts.get(t))
+            .is_some_and(|g| g.first_fish == FirstFish::Complete && g.blank > 0)
     }
     fn notice(&mut self, id: u32, text: &str) {
         self.out.push((id, json!({"type":"notice","text":text})))
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -385,7 +389,26 @@ impl Fishery {
                 let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
                 self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
             }
-            Action::Travel => {} // The world handles movement on the simulation thread.
+            Action::Travel => {
+                if !place.captain() || !place.still || self.roles.contains_key(&id) {
+                    return self.notice(id, "Meet Captain Orin on foot at the end of the pier.");
+                }
+                let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                if g.first_fish != FirstFish::Complete {
+                    return self.notice(id, "Complete Old Tern's first-fish quest before leaving.");
+                }
+                if g.last_travel.is_some_and(|last| tick.saturating_sub(last) < 40) {
+                    return;
+                }
+                if g.cash < crate::harbor::FERRY_FARE {
+                    return self.notice(id, "Sell catches to afford the 25-coin ferry fare.");
+                }
+                g.cash -= crate::harbor::FERRY_FARE;
+                g.last_travel = Some(tick);
+                self.transfers.push(id);
+                self.inventory(id);
+                self.notice(id, "Welcome to the central waters. Your skiff is unlocked.");
+            }
             Action::Cast => {
                 if self.roles.contains_key(&id)
                     || !place.still
@@ -674,7 +697,8 @@ pub enum Input {
 }
 pub struct Reply {
     pub frames: Vec<(u32, Vec<u8>)>,
-    pub players: Vec<(u32, u8, bool)>,
+    pub players: Vec<(u32, u8, bool, bool)>,
+    pub transfers: Vec<u32>,
     deadline: Option<u32>,
 }
 pub struct Worker {
@@ -708,7 +732,7 @@ impl Worker {
                     game.changed.dedup();
                     let players = std::mem::take(&mut game.changed)
                         .into_iter()
-                        .map(|id| (id, game.role(id), game.deep(id)))
+                        .map(|id| (id, game.role(id), game.boat(id), game.deep(id)))
                         .collect();
                     let frames = game
                         .out
@@ -725,6 +749,7 @@ impl Worker {
                     if results
                         .send(Reply {
                             players,
+                            transfers: std::mem::take(&mut game.transfers),
                             frames,
                             deadline,
                         })
@@ -825,6 +850,37 @@ mod tests {
         }
     }
     #[test]
+    fn starter_progression_and_paid_ferry() {
+        let mut game = Fishery::default();
+        let mut rng = SplitMix64(9);
+        let head = Place {x:537.5,y:687.5,..dock()};
+        let captain = Place {x:887.5,..dock()};
+        game.act(1, captain, None, Action::Travel, 0, false, &mut rng);
+        let token = game.tokens[&1].clone();
+        assert!(!game.boat(1)); assert!(!game.deep(1)); assert!(game.transfers.is_empty());
+        game.act(1, head, None, Action::FirstFish{turn_in:false}, 1, false, &mut rng);
+        game.act(1, dock(), None, Action::Cast, 2, false, &mut rng);
+        let f = game.fights.get_mut(&1).unwrap();
+        f.remaining=1; f.members[0].answer=Some((10,150));
+        game.resolve(1,20,&mut rng);
+        assert!(!game.boat(1));
+        game.act(1,head,None,Action::FirstFish{turn_in:true},21,false,&mut rng);
+        assert!(game.boat(1)); assert!(!game.deep(1));
+        game.act(1,captain,None,Action::Travel,22,false,&mut rng);
+        assert!(game.transfers.is_empty());
+        game.accounts.get_mut(&token).unwrap().cash=50;
+        game.act(1,captain,None,Action::Travel,23,false,&mut rng);
+        game.act(1,captain,None,Action::Travel,24,false,&mut rng);
+        assert_eq!(game.transfers,vec![1]);
+        assert_eq!(game.accounts[&token].cash,25);
+        game.accounts.get_mut(&token).unwrap().blank=1;
+        assert!(game.deep(1));
+        game.disconnect(1);
+        game.act(2,head,None,Action::Resume{token:Some(token)},70,false,&mut rng);
+        assert!(game.boat(2)); assert!(game.deep(2));
+        assert!(!Place{x:1250.+812.5,y:1250.+612.5,..dock()}.dock());
+    }
+    #[test]
     fn check_vectors() {
         let cases: Vec<(u8, u16, Vec<[u16; 2]>, u32, u16)> =
             serde_json::from_str(include_str!("../../../tools/check-vectors.json")).unwrap();
@@ -845,14 +901,12 @@ mod tests {
     }
     #[test]
     fn extended_pier_is_fishable_but_boarding_slip_is_not() {
-        for iy in 0..8 {
-            for ix in 0..8 {
+        for (ix,iy) in crate::harbor::SECTORS {
                 let x = ix as f32 * 1250.;
                 let y = iy as f32 * 1250.;
                 for (dx, dy, valid) in [(775.,600.,true),(912.5,612.5,true),(924.9,624.9,true),(925.,612.5,false),(912.5,637.5,false),(774.9,612.5,false)] {
                     assert_eq!(Place { x: x + dx, y: y + dy, ..dock() }.dock(), valid);
                 }
-            }
         }
         let mut g = Fishery::default();
         let mut rng = SplitMix64(42);

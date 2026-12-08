@@ -47,7 +47,7 @@ export function gullPose(now,ix,iy,bird=0){
   const id=iy*8+ix,period=bird===0?32000:27000;
   const phase=((now+id*1733+bird*11713)%period+period)%period/period;
   const t=phase*Math.PI*2,sign=bird===0?1:-1,a=t*sign;
-  const rx=bird===0?222:166,ry=bird===0?178:210;
+  const rx=bird===0?330:279,ry=bird===0?286:326;
   const wx=ix*1250+612.5+rx*Math.cos(a)+22*Math.cos(2*a+.4),
     wy=iy*1250+612.5+ry*Math.sin(a)+18*Math.sin(2*a+.7);
   const dx=sign*(-rx*Math.sin(a)-44*Math.sin(2*a+.4)),

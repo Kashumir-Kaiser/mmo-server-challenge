@@ -4,6 +4,7 @@ import asyncio
 from collections import defaultdict
 import json
 import struct
+import math
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
@@ -41,6 +42,8 @@ class Angler:
                     self.id, self.tick, self.x, self.y = struct.unpack_from('<IIff', body)
                 elif op == 135:
                     self.tick, _, self.x, self.y, _, self.layer = struct.unpack_from('<IIffBB', body)
+                elif op == 136:
+                    self.latest['reject'] = tuple(body)
                 elif op == 177:
                     event = json.loads(body)
                     self.latest[event['type']] = event
@@ -62,6 +65,18 @@ class Angler:
     async def core(self, op, fmt, *args):
         self.seq += 1
         await self.send(op, struct.pack('<I'+fmt, self.seq, *args))
+
+    async def walk(self, x, y):
+        # Follow an exact axis-aligned route, stopping at each waypoint.
+        for axis, target in [('x', x), ('y', y)]:
+            current = getattr(self, axis)
+            if abs(current-target) <= 5:
+                continue
+            sign = 1. if target > current else -1.
+            await self.core(2, 'ff', sign if axis == 'x' else 0., sign if axis == 'y' else 0.)
+            await self.until(lambda: (getattr(self, axis)-target)*sign >= -2.5)
+            await self.core(2, 'ff', 0., 0.)
+            await asyncio.sleep(.15)
 
     async def close(self):
         await self.socket.close()
@@ -153,10 +168,9 @@ async def main(url):
             p = await Angler.open(url)
             players.append(p)
             docks[p.x, p.y].append(p)
-            if p.x == 4562.5 and p.y in (4362.5, 5612.5):
-                deep = p
             group = max(docks.values(), key=len)
-            if len(group) >= 6 and deep and deep not in group[:6]:
+            if len(group) >= 6 and len(docks) >= 2:
+                deep = next(p for p in players if p not in group)
                 break
         else:
             raise AssertionError('insufficient co-located players')
@@ -164,6 +178,8 @@ async def main(url):
         keep = set(group[:6] + [deep])
         await asyncio.gather(*(p.close() for p in players if p not in keep))
         players = list(keep)
+        assert all(not p.latest['inventory']['boat'] for p in players)
+        await asyncio.gather(*(p.walk(p.x+200,p.y) for p in group[:6]))
         for partner, invited in [(helper, True), (thief, False)]:
             owner.latest.pop('fight', None)
             await owner.act('cast')
@@ -191,25 +207,59 @@ async def main(url):
         await owner.core(2, 'ff', 1., 0.)
         await owner.until(lambda: 'ended' in owner.latest)
         print('Helper protected owner, faster thief won, full party defended, movement cancelled, duplicate checks paid once.', flush=True)
+        hx, hy = math.floor(deep.x/1250)*1250, math.floor(deep.y/1250)*1250
+        # Accept on the green, then walk back along the main road to fish.
+        await deep.walk(hx+562.5,hy+612.5)
+        await deep.walk(hx+562.5,hy+687.5)
+        await deep.walk(hx+537.5,hy+687.5)
+        await deep.act('first_fish',turn_in=False)
+        await deep.until(lambda: deep.latest['inventory']['quest']=='active')
+        await deep.walk(hx+562.5,hy+687.5)
+        await deep.walk(hx+562.5,hy+612.5)
+        await deep.walk(hx+887.5,hy+612.5)
+        await deep.act('travel')
+        await deep.until(lambda: 'Complete Old Tern' in deep.latest.get('notice',{}).get('text',''))
+        await deep.walk(hx+912.5,hy+612.5)
+        await deep.walk(hx+912.5,hy+637.5)
+        await deep.core(4,'B',1)
+        await deep.until(lambda: deep.latest.get('reject')==(4,17))
+        assert deep.layer==0
+        await deep.walk(hx+912.5,hy+612.5)
         await deep.act('cast')
         await deep.until(lambda: 'fight' in deep.latest)
         await fish([deep], deep)
-        await deep.act('harvest')
-        await deep.until(lambda: deep.latest['inventory']['material'] >= 1)
-        await deep.act('craft', part='blank')
+        await deep.until(lambda: deep.latest['inventory']['quest']=='ready')
+        assert not deep.latest['inventory']['boat']
+        await deep.walk(hx+562.5,hy+612.5)
+        await deep.walk(hx+562.5,hy+687.5)
+        await deep.walk(hx+537.5,hy+687.5)
+        await deep.act('first_fish',turn_in=True)
+        await deep.until(lambda: deep.latest['inventory']['boat'])
+        await deep.walk(hx+562.5,hy+687.5)
+        await deep.walk(hx+562.5,hy+612.5)
+        await deep.walk(hx+812.5,hy+612.5)
+        await deep.act('craft',part='blank')
         await deep.until(lambda: deep.latest['inventory']['finish'])
-        await deep.until(lambda: deep.tick >= deep.latest['inventory']['finish'])
+        await deep.until(lambda: deep.tick>=deep.latest['inventory']['finish'])
         await deep.act('claim')
-        await deep.until(lambda: deep.latest['inventory']['blank'] == 1)
-        await deep.core(4, 'B', 1)
-        # Solid planks reject boarding. Move to Orin beside the moored ferry.
-        await deep.core(2, 'ff', 1., 0.)
-        await deep.until(lambda: deep.x >= 4637.5)
-        await deep.core(2, 'ff', 0., 0.)
+        await deep.until(lambda: deep.latest['inventory']['deep'])
+        while deep.latest['inventory']['cash']<25:
+            if deep.latest['inventory']['count']==0:
+                deep.latest.pop('fight',None)
+                await deep.act('cast')
+                await deep.until(lambda:'fight' in deep.latest)
+                await fish([deep],deep)
+            count=deep.latest['inventory']['count']
+            await deep.act('sell')
+            await deep.until(lambda:deep.latest['inventory']['count']<count)
+        cash=deep.latest['inventory']['cash']
+        await deep.walk(hx+887.5,hy+612.5)
         await deep.act('travel')
         await deep.until(lambda: deep.layer == 1 and deep.x == 5000 and deep.y == 4500)
+        assert deep.latest['inventory']['cash']==cash-25
         await deep.core(4, 'B', 2)
         await deep.until(lambda: deep.layer == 2)
+        deep.latest.pop('fight',None)
         await deep.act('cast')
         await deep.until(lambda: deep.latest['fight']['weight'] == 1_000_000)
         await fish([deep], deep, boss=True)
@@ -220,8 +270,11 @@ async def main(url):
         restored = await Angler.open(url, token)
         players.append(restored)
         assert restored.latest['inventory']['fish'][0] == 1_000_000
+        assert restored.latest['inventory']['boat'] and restored.latest['inventory']['deep']
+        balance=restored.latest['inventory']['cash']
+        await restored.walk(restored.x+200,restored.y)
         await restored.act('sell')
-        await restored.until(lambda: restored.latest['inventory']['cash'] == 10_000)
+        await restored.until(lambda: restored.latest['inventory']['cash'] == balance+10_000)
         print('All three boss phases landed, reconnect restored the trophy, sale credited exactly once.')
     finally:
         await asyncio.gather(*(p.close() for p in players), return_exceptions=True)

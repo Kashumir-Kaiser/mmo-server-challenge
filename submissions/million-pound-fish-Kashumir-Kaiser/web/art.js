@@ -7,6 +7,7 @@ import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalA
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { villageFill, createVillageFillArt } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
+import { starterSector, mainland, causewayAxes, isCausewayCell, isSlipCell } from './world-layout.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -57,15 +58,16 @@ export function createWorldArt(ctx, mask, village) {
       if(i%4===0)r(x+1,y-1,1,1,'#c8c58a');
     }
   }));
-  // Bake one shared square coastline, including the sand under the first boards.
+  // Bake the enlarged island once, including its sheltered eastern fishing inlet.
   const nearX=[-1,1,0,0,-1,1,-1,1],nearY=[0,0,-1,1,-1,-1,1,1];
-  const SHORE_TILES=15, SHORE_SIZE=SHORE_TILES*TILE, SHORE_CENTER=SHORE_SIZE/2;
+  const SHORE_TILES=25, SHORE_SIZE=SHORE_TILES*TILE, SHORE_CENTER=SHORE_SIZE/2;
+  const SHORE_OFFSET=24-Math.floor(SHORE_TILES/2);
   const shore=canvas(SHORE_SIZE,SHORE_SIZE),sg=shore.getContext('2d');
   sg.imageSmoothingEnabled=false;
-  const field = (u,v) => 208 - Math.max(Math.abs(u-SHORE_CENTER),Math.abs(v-SHORE_CENTER));
+  const field = (u,v) => Math.min(336-Math.max(Math.abs(u-SHORE_CENTER),Math.abs(v-SHORE_CENTER)),576-Math.abs(u-SHORE_CENTER)-Math.abs(v-SHORE_CENTER));
   const coastTiles=Array.from({length:SHORE_TILES*SHORE_TILES},(_,i)=>{
-    const dx=i%SHORE_TILES-7,dy=Math.floor(i/SHORE_TILES)-7;
-    return {land:Math.max(Math.abs(dx),Math.abs(dy))<=6,pier:dy===0&&dx>6,band:false,waves:[]};
+    const dx=i%SHORE_TILES-12,dy=Math.floor(i/SHORE_TILES)-12;
+    return {land:mainland(dx,dy),pier:(dy===0&&dx>=7&&dx<=12)||(dy===-1&&dx>=8&&dx<=11)||(dx===12&&dy===1),band:false,waves:[]};
   });
   const N=SHORE_SIZE*SHORE_SIZE, occupancy=new Uint8Array(N), distance=new Uint16Array(N);
   for(let v=0;v<SHORE_SIZE;v++)for(let u=0;u<SHORE_SIZE;u++)
@@ -148,14 +150,14 @@ export function createWorldArt(ctx, mask, village) {
   for(let i=0;i<48;i++){
     const a=(i+.5)*Math.PI*2/48,dx=Math.cos(a),dy=Math.sin(a);
     let u=-1,v=-1;
-    for(let r=100;r<235;r++){
+    for(let r=150;r<SHORE_CENTER-3;r++){
       const x=Math.round(SHORE_CENTER+dx*r),y=Math.round(SHORE_CENTER+dy*r);
       if(x<1||y<1||x>=SHORE_SIZE-1||y>=SHORE_SIZE-1)break;
       const k=y*SHORE_SIZE+x,tile=coastTiles[(y>>5)*SHORE_TILES+(x>>5)];
       if(!tile.pier&&!occupancy[k]&&distance[k]>=36){u=x;v=y;break;}
     }
     if(u<0||v<0)continue;
-    if(u>SHORE_CENTER+70&&Math.abs(v-SHORE_CENTER)<32)continue;
+    if(u>SHORE_CENTER+190&&Math.abs(v-SHORE_CENTER)<100)continue;
     const gx=field(u+2,v)-field(u-2,v),gy=field(u,v+2)-field(u,v-2);
     let dir=0,score=-Infinity;
     for(let j=0;j<8;j++){
@@ -166,11 +168,12 @@ export function createWorldArt(ctx, mask, village) {
     coastTiles[tj*SHORE_TILES+ti].waves.push([u-ti*TILE-10,v-tj*TILE-10,dir,i%6]);
   }
   function coastTile(x,y){
-    const i=x%50-17,j=y%50-17;
+    if(!starterSector(Math.floor(x/50),Math.floor(y/50)))return null;
+    const i=x%50-SHORE_OFFSET,j=y%50-SHORE_OFFSET;
     return i>=0&&i<SHORE_TILES&&j>=0&&j<SHORE_TILES?coastTiles[j*SHORE_TILES+i]:null;
   }
   function paintCoast(g,x,y,sx,sy,tile,m){
-    if(tile?.band&&tile.land===(m===1||m===0)&&!tile.pier&&m!==3)g.drawImage(shore,(x%50-17)*TILE,(y%50-17)*TILE,TILE,TILE,sx,sy,TILE,TILE);
+    if(tile?.band&&tile.land===(m===1||m===0)&&!tile.pier&&m!==3)g.drawImage(shore,(x%50-SHORE_OFFSET)*TILE,(y%50-SHORE_OFFSET)*TILE,TILE,TILE,sx,sy,TILE,TILE);
   }
   const dock=Array.from({length:3},(_,v)=>sprite(32,32,r=>{
     // Planks cover the full dual-layer cell, including the edge rails.
@@ -558,7 +561,7 @@ export function createWorldArt(ctx, mask, village) {
   }
 
   // The bounded chunk cache keeps static terrain/decoration off the frame's draw loop.
-  const chunks=new Map(),pool=[];let submerged=false;
+  const chunks=new Map(),pool=[];let submerged=false,aboveDeck=true;
   const inside=(x,y)=>x>=0&&y>=0&&x<400&&y<400;
   const tileMask=(x,y)=>inside(x,y)?mask(x,y):0;
   // Wave anchors are computed at startup and copied into each cached chunk.
@@ -642,6 +645,34 @@ export function createWorldArt(ctx, mask, village) {
     r(12,9,1,9,'#cdb790');r(10,17,5,3,'#a67f54');r(11,17,3,1,'#e2bf8c');
     if(Math.floor(now/300)%4===0)r(16,17,2,1,'#c6d9bd');
   }
+  // Raised walkways preserve the shared terrain contract. From the water
+  // layer the deck is shown overhead, with its supports in the water.
+  function drawCauseway(g,x,y,sx,sy,h){
+    const {vertical,horizontal}=causewayAxes(x,y);
+    const r=(u,v,w,z,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);};
+    blit(g,water[0][h%4],sx,sy);
+    if(!aboveDeck){
+      r(0,0,32,32,'#245762');
+      g.globalAlpha=.25;r(0,0,32,32,'#c0ae88');g.globalAlpha=1;
+      for(const [u,v] of [[1,1],[26,1],[1,26],[26,26]]){
+        r(u,v,5,5,'#496469');r(u+1,v+1,3,3,'#9b977d');
+      }
+      if(horizontal){r(0,0,32,2,'#9d967d');r(0,30,32,2,'#9d967d');}
+      if(vertical){r(0,0,2,32,'#9d967d');r(30,0,2,32,'#9d967d');}
+      return;
+    }
+    r(0,0,32,32,'#72543f');
+    for(let i=0;i<8;i++){
+      const color=['#c7a778','#b89266','#d6b78b'][(i+h%3)%3];
+      if(horizontal)r(i*4,1,3,30,color);else r(1,i*4,30,3,color);
+    }
+    if(horizontal){r(0,0,32,2,'#e1c39b');r(0,30,32,2,'#886346');}
+    if(vertical){r(0,0,2,32,'#e1c39b');r(30,0,2,32,'#886346');}
+    for(const [u,v] of [[1,1],[27,1],[1,27],[27,27]]){
+      r(u,v,4,4,'#5e4a3a');r(u,v,4,1,'#e5cca1');
+    }
+    if(horizontal&&vertical){r(12,12,8,8,'#e0bd82');r(15,15,2,2,'#745947');}
+  }
   function chunk(cx,cy){
     const key=cy*64+cx;let c=chunks.get(key);
     if(c){chunks.delete(key);chunks.set(key,c);return c;}
@@ -654,12 +685,12 @@ export function createWorldArt(ctx, mask, village) {
     if(!c.ambient)c.ambient=[];else c.ambient.length=0;
     for(let j=0;j<CHUNK;j++)for(let i=0;i<CHUNK;i++){
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
-      const dx=x%50-24,dy=y%50-24,theme=islandIdentity(Math.floor(x/50),Math.floor(y/50)).theme;
+      const dx=x%50-24,dy=y%50-24,starter=starterSector(Math.floor(x/50),Math.floor(y/50)),theme=islandIdentity(Math.floor(x/50),Math.floor(y/50)).theme;
       const decor=(kind,u,v,extra={})=>c.scenery.push({kind,x:sx+u,y:sy+v,theme,seed:h,...extra});
       if(submerged&&m===6){
         deepArt.paintTile(g,sx,sy,x,y,h,c.deep);
         waveCandidate(c,x,y,sx,sy,m,h,null);
-      }else if(dy===-1 && dx>=8 && dx<=11){
+      }else if(starter&&dy===-1 && dx>=8 && dx<=11){
         blit(g,water[0][h%4],sx,sy);
         if(dx===8){
           blit(g,dock[h%3],sx,sy);decor('home',0,0,{job:0});
@@ -667,7 +698,7 @@ export function createWorldArt(ctx, mask, village) {
           // Split into the existing three cells so chunk seams do not hide the ferry.
           decor('ferry',0,0,{part:dx-9});
         }
-      }else if(dy===0 && dx>=7 && dx<=12 && m===1){
+      }else if(starter&&dy===0 && dx>=7 && dx<=12 && m===1){
         blit(g,dx===12?boarding:dock[h%3],sx,sy);
         if(dx===7)decor('sign',9,0);
         if(dx===10)decor('lamp',3,-14);
@@ -676,14 +707,16 @@ export function createWorldArt(ctx, mask, village) {
         blit(g,land[h%3],sx,sy);
         paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
-        if(dx===6&&dy===0){
+        if(starter&&dx===6&&dy===0){
           // Three boards taper into the sand before the full-width pier.
           for(let k=0;k<3;k++){
             g.fillStyle='#8c694c';g.fillRect(sx+12+k*7,sy+7-k*2,6,18+k*4);
             g.fillStyle='#cbab79';g.fillRect(sx+12+k*7,sy+7-k*2,5,16+k*4);
           }
         }
-        paintVillage(g,dx,dy,sx,sy,h,theme,decor);
+        if(starter)paintVillage(g,dx,dy,sx,sy,h,theme,decor);
+      } else if(m===3&&isCausewayCell(x,y)&&!isSlipCell(x,y)){
+        drawCauseway(g,x,y,sx,sy,h);
       } else if(m===3){
         blit(g,water[0][h%4],sx,sy);
         g.fillStyle='#a2c7b4';
@@ -705,7 +738,7 @@ export function createWorldArt(ctx, mask, village) {
     W=ctx.canvas?.width||384; H=ctx.canvas?.height||256;
     light=coastalLight(clock);lightNow=now;visibleLamps.length=0;visibleGulls.length=0;
     const sceneItems=[];
-    const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;}
+    const deep=layer===2,onDeck=layer===0;if(deep!==submerged||onDeck!==aboveDeck){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;aboveDeck=onDeck;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
     ctx.imageSmoothingEnabled=false;ctx.fillStyle='#102d37';ctx.fillRect(0,0,W,H);
     // Keep every visible chunk resident until its animated pass completes.
@@ -716,10 +749,11 @@ export function createWorldArt(ctx, mask, village) {
     // Gulls are tied to island circuits, not the current chunk. Check only
     // sectors whose flight envelopes can intersect the viewport.
     if(!deep&&light.night<=.7){
-      const rx=W/(2*SCALE)+270,ry=H/(2*SCALE)+270;
+      const rx=W/(2*SCALE)+390,ry=H/(2*SCALE)+390;
       const ix0=Math.max(0,Math.floor((x-rx)/1250)),ix1=Math.min(7,Math.floor((x+rx)/1250));
       const iy0=Math.max(0,Math.floor((y-ry)/1250)),iy1=Math.min(7,Math.floor((y+ry)/1250));
       for(let iy=iy0;iy<=iy1;iy++)for(let ix=ix0;ix<=ix1;ix++)for(let bird=0;bird<GULL_COUNT;bird++){
+        if(!starterSector(ix,iy))continue;
         const pose=gullPose(now,ix,iy,bird),px=ox+pose.wx*SCALE,py=oy+pose.wy*SCALE;
         if(px<-20||px>W+20||py<-20||py>H+40)continue;
         visibleGulls.push({px,py,pose});coastArt.gullShadow(ctx,px,py,pose,light);
@@ -796,7 +830,7 @@ export function createWorldArt(ctx, mask, village) {
     const visible=[];
     if(layer===2)return visible;
     const ix=Math.floor(x/1250),iy=Math.floor(y/1250);
-    if(ix<0||ix>7||iy<0||iy>7)return visible;
+    if(!starterSector(ix,iy))return visible;
     const cx=(ix*50+24.5)*25,cy=(iy*50+24.5)*25;
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE);
     for(const npc of townActors){

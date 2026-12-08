@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {castAvailability,createCastRequest,CAST_REPLY_LIMIT} from '../web/cast-state.js';
+import {STARTER_SECTORS,starterSector,mainland,isCausewayCell,isSlipCell} from '../web/world-layout.js';
 // Exact parity with server Place::dock's half-open rectangle on all islands.
-for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++){
+for(const [ix,iy] of STARTER_SECTORS){
   const x=ix*1250,y=iy*1250;
   for(const [dx,dy] of [[775,600],[812.5,612.5],[899.9,624.9],[912.5,612.5],[924.9,624.9]])assert.equal(castAvailability(x+dx,y+dy,0),'ready');
   for(const [dx,dy] of [[612.5,612.5],[774.9,612.5],[925,612.5],[912.5,637.5],[800,599.9],[800,625],[812.5,587.5]])assert.equal(castAvailability(x+dx,y+dy,0),'location');

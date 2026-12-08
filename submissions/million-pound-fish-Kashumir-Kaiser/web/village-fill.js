@@ -1,14 +1,14 @@
 import {coastalThemes,coastalMix} from './coastal-art.js';
 // Explicit cosmetic plots, away from shared roads, NPC routes and shore.
-export const cottagePlots=[[-2,-4],[0,-4],[2,-4],[-2,-2],[1,-2],[2,1],[0,2],[4,4]];
+export const cottagePlots=[[-2,-4],[0,-4],[2,-4],[-2,-2],[1,-2],[2,1],[0,2],[4,4],[-7,-7],[-5,-7],[-3,-7],[-1,-7],[1,-7],[3,-7],[5,-7],[7,-7],[-7,-4],[-7,-1],[-7,2],[-7,5],[-5,7],[-2,7],[0,7],[2,7],[4,7],[7,5],[7,7],[5,-6],[-1,-6],[-6,5],[8,4],[8,-5]];
 // Roadside verges, never the road or patrol cells.
-export const extraLamps=[[-1,-4,12,8],[1,-4,12,8],[5,-3,12,8],[-5,-2,12,8],[-3,-2,12,8],[3,-2,12,8],[-5,0,12,8],[-3,1,12,8],[-1,1,12,8],[5,1,12,8],[-5,3,12,8],[0,4,12,8],[3,4,12,8],[-5,5,12,8]];
+export const extraLamps=[[-7,-9,12,8],[-4,-9,12,8],[-1,-9,12,8],[2,-9,12,8],[5,-9,12,8],[-9,-7,12,8],[0,-7,12,8],[-7,-6,12,8],[-9,-4,12,8],[-7,-3,12,8],[-5,-2,12,8],[-9,-1,12,8],[-3,-1,12,8],[0,-1,12,8],[3,-1,12,8],[1,1,12,8],[-6,2,12,8],[5,3,12,8],[-9,5,12,8],[-7,6,12,8],[-4,6,12,8],[-1,6,12,8],[2,6,12,8],[5,6,12,8],[-7,9,12,8],[-4,9,12,8],[-1,9,12,8],[2,9,12,8]];
 export function villageFill(village){
   const key=(x,y)=>x+','+y,blocked=new Set([...village.homes,...village.trees,...village.beds,...village.signs,[-2,1],[-1,2],[4,1]].map(([x,y])=>key(x,y)));
   for(const [x,y,X,Y] of village.roads)for(let i=x;i<=X;i++)for(let j=y;j<=Y;j++)blocked.add(key(i,j));
   for(const [x,y,length] of village.people)for(let i=Math.floor((x+12.5)/25);i<=Math.floor((x+length+12.5)/25);i++)blocked.add(key(i,Math.floor((y+12.5)/25)));
-  const plots=new Map(cottagePlots.filter(([x,y])=>!blocked.has(key(x,y))).map(([x,y],i)=>[key(x,y),i]));
-  const lamps=new Map(extraLamps.filter(([x,y])=>!blocked.has(key(x,y))&&!plots.has(key(x,y))).map(([x,y,u,v])=>[key(x,y),[u,v]]));
+  const plots=new Map((village.cottages||cottagePlots).filter(([x,y])=>!blocked.has(key(x,y))).map(([x,y],i)=>[key(x,y),i]));
+  const lamps=new Map((village.lamps||extraLamps).filter(([x,y])=>!blocked.has(key(x,y))&&!plots.has(key(x,y))).map(([x,y,u,v])=>[key(x,y),[u,v]]));
   return {plots,lamps};
 }
 export function createVillageFillArt(sprite,blit){

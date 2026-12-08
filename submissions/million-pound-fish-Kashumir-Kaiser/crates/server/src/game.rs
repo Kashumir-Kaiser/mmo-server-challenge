@@ -30,6 +30,7 @@ pub struct Player {
     shared: Peer,
     use_total: u64,
     last_use: Option<u32>,
+    boat: bool,
     deep: bool,
 }
 impl Player {
@@ -116,8 +117,7 @@ impl World {
         if name.is_empty() || name.len() > 16 {
             name = format!("Angler{id}")
         }
-        let x = (self.rng.below(8) * 1250 + 800) as f32 + 12.5;
-        let y = (self.rng.below(8) * 1250 + 600) as f32 + 12.5;
+        let (x,y) = crate::harbor::spawn(self.rng.below(crate::harbor::SECTORS.len() as u32) as usize);
         let slot = self.free.pop().unwrap_or_else(|| {
             self.players.push(None);
             self.views.push(View::default());
@@ -143,6 +143,7 @@ impl World {
             shared: peer,
             use_total: 0,
             last_use: None,
+            boat: false,
             deep: false,
         });
     }
@@ -204,7 +205,7 @@ impl World {
                 if layer >= 4 || !self.map.allowed_at(p.x, p.y, layer) {
                     return reject(out, C_LAYER, 16);
                 }
-                if !self.map.is_free(layer) && !p.deep {
+                if !self.map.is_free(layer) && !(match layer { 1 => p.boat, 2 => p.deep, _ => false }) {
                     return reject(out, C_LAYER, 17);
                 }
                 if p.layer != layer {
@@ -220,26 +221,6 @@ impl World {
                 let Some(action) = crate::fish::command(&bytes) else {
                     return;
                 };
-                if matches!(action, crate::fish::Action::Travel) {
-                    let message = if !place.captain() || !place.still || p.role != 0 {
-                        "Meet Captain Orin on foot at the end of the pier."
-                    } else if !p.deep {
-                        "Commission and claim your first rod blank before the crossing."
-                    } else {
-                        // The central lake is in the same shared world. Only the
-                        // explicit ferry action moves a player between harbors.
-                        p.x = 5000.;
-                        p.y = 4500.;
-                        p.layer = 1;
-                        p.armed = false;
-                        self.fish.inputs.push(Input::Leave(id));
-                        "Welcome to the central lake. Press V to dive."
-                    };
-                    let i = begin(out, 0xb1);
-                    serde_json::to_writer(&mut *out, &serde_json::json!({"type":"notice","text":message})).unwrap();
-                    end(out, i);
-                    return;
-                }
                 if matches!(
                     action,
                     crate::fish::Action::Cast | crate::fish::Action::Join { .. }
@@ -286,11 +267,22 @@ impl World {
                     self.views[slot].events.extend_from_slice(&frame)
                 }
             }
-            for (id, role, deep) in reply.players {
+            for (id, role, boat, deep) in reply.players {
                 if let Some(&slot) = self.ids.get(&id) {
                     let p = self.players[slot].as_mut().unwrap();
                     p.role = role;
+                    p.boat = boat;
                     p.deep = deep
+                }
+            }
+            for id in reply.transfers {
+                if let Some(&slot) = self.ids.get(&id) {
+                    let p = self.players[slot].as_mut().unwrap();
+                    let (x,y)=crate::harbor::FERRY_ARRIVAL;
+                    if p.boat && self.map.allowed_at(x,y,1) {
+                        p.x=x; p.y=y; p.layer=1; p.dir=(0.,0.); p.role=0; p.armed=false;
+                        self.fish.inputs.push(Input::Leave(id));
+                    }
                 }
             }
         }

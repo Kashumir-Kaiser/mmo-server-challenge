@@ -15,7 +15,7 @@ export function harborChart(mini,chart,storage){
   }
   function paint(x,y,mask){ink.fillStyle=colors[mask(x,y)];ink.fillRect(x,y,1,1);}
   function reset(token,mask){
-    save();key=token?"mpf-chart-v1-"+token:"";last=-1;dirty=false;
+    save();key=token?"mpf-chart-v2-"+token:"";last=-1;dirty=false;
     seen=new Uint8Array(GRID*GRID/8);ink.fillStyle=FOG;ink.fillRect(0,0,GRID,GRID);
     if(!key)return;
     try{

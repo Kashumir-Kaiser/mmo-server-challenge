@@ -13,6 +13,7 @@ import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
+import { starterAt, nearestHarbor, fishingPier, isSlipCell, isCausewayCell, FERRY_FARE } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -22,7 +23,7 @@ let sock,
   me = 0,
   tick = 0,
   seq = 0,
-  x = 812.5,
+  x = 612.5,
   y = 612.5,
   layer = 0,
   hx = 5000,
@@ -69,24 +70,25 @@ const checkResize=new ResizeObserver(()=>{
 });
 checkResize.observe($("check"));checkResize.observe($("fight-hud"));checkResize.observe($("skill-wheel"));
 resize();
-const harbor=()=>({x:Math.floor(x/1250)*1250,y:Math.floor(y/1250)*1250});
+const harbor=()=>nearestHarbor(x,y);
 function atShop(){
   const h=harbor();
-  return layer===0&&Math.hypot(x-h.x-812.5,y-h.y-587.5)<=39;
+  return layer===0&&starterAt(x,y)&&Math.hypot(x-h.x-812.5,y-h.y-587.5)<=39;
 }
 function atCaptain(){
   const h=harbor();
-  return layer===0&&Math.hypot(x-h.x-887.5,y-h.y-612.5)<=26;
+  return layer===0&&starterAt(x,y)&&Math.hypot(x-h.x-887.5,y-h.y-612.5)<=26;
 }
 function showPanel(id){
   panel=id;
   $("panel").hidden=!id;
-  for(const name of ["inventory","shop","social","chart","head-chat","skills"])$(name).hidden=name!==id;
+  for(const name of ["inventory","shop","social","chart","head-chat","skills","ferry"])$(name).hidden=name!==id;
   if(!id){document.activeElement?.blur();return;}
   closeTalk();keys.clear();move();
   $("panel").dataset.panel=id;
   if(id==="skills")$("skill-timer-note").hidden=!fight;
-  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head",skills:"Skill tree"}[id];
+  if(id==="ferry")renderFerry();
+  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head",skills:"Skill tree",ferry:"Captain Orin · Ferry"}[id];
   if(id==="inventory"){selectLedger("creel");act("bag",{page:0});const slot=$("inventory").querySelector('[data-slot="0"]');if(slot){slot.focus({preventScroll:true});return;}}
   if(id==="chart"){chart.recenter(x,y);mapAt=-Infinity;}
   if(id==="head-chat"){headMenu();($("quest-choice").disabled?$("help-choice"):$("quest-choice")).focus({preventScroll:true});return;}
@@ -249,7 +251,7 @@ function read(op, v) {
         {
           15: "Give the bait trap a second.",
           16: "Change layers at a pier or inside the central lake.",
-          17: "Improve your rod blank to dive.",
+          17: layer===0?"Finish Old Tern’s first-fish quest to unlock your skiff.":"Complete the quest and improve your rod blank to dive.",
         }[v.getUint8(1)] || "Action unavailable.",
       );
       break;
@@ -293,6 +295,7 @@ function game(m) {
   if (m.type === "inventory") {
     inventory=m;
     questUI.receive(m.quest);
+    if(panel==="ferry")renderFerry();
     harborUI.inventory(m);pack.update(m);
     if(panel==="inventory")act("bag",{page:bagPage});
     for (const part of ["blank", "line"]) {
@@ -319,13 +322,18 @@ function game(m) {
     $("claim").hidden = !m.finish;
     $("goal").textContent = m.finish
       ? "Commission underway. Claim it after five seconds."
-      : m.blank
-        ? "Meet Captain Orin at the ferry for the central lake crossing."
-        : "Harvest a catch and improve your blank to unlock the deep lake.";
+      : !m.boat
+        ? "Complete Old Tern’s quest to unlock a skiff."
+        : m.deep?"Your diving gear is ready. Sail or take Captain Orin’s ferry.":"Improve your first blank to unlock diving in the central lake.";
   }
   if (m.type === "notice") {
     castRequest.reject(m.text);
     questUI.notice(m.text);
+    if(panel==="ferry"){
+      $("ferry-feedback").textContent=m.text;
+      if(m.text.startsWith("Welcome to the central waters"))showPanel(null);
+      else renderFerry();
+    }
     note(m.text);
   }
   if (m.type === "invite") {
@@ -476,10 +484,11 @@ function updateCastControls(){
 }
 $("cast").onclick = startCast;
 $("boat").onclick = () => {
+  if(layer===0&&!inventory?.boat){note("Finish Old Tern’s first-fish quest to unlock your skiff.");return;}
   if(mask(Math.floor(x/25),Math.floor(y/25))===3)core(4,5,v=>v.setUint8(4,layer===1?0:1));
   else note("Board or land in the marked water slip just south of the pier tip.");
 };
-$("deep").onclick = () => core(4, 5, (v) => v.setUint8(4, layer === 2 ? 1 : 2));
+$("deep").onclick = () => {if(layer!==2&&!inventory?.deep){note("Complete the quest and upgrade your rod blank before diving.");return;}core(4,5,v=>v.setUint8(4,layer===2?1:2));};
 $("use").onclick = () => core(3, 4);
 for (const id of ["sell", "harvest", "claim"]) $(id).onclick = () => act(id);
 for (const part of ["blank", "line"])
@@ -586,8 +595,8 @@ const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weigh
 const harborUI=createHarborUI($,art);
 const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
 questUI.reset();
-const journalPlace=()=>layer===2?lakeDepthName(x,y):layer===1?"Open water":islandIdentity(Math.floor(x/1250),Math.floor(y/1250)).name;
-harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);
+const journalPlace=()=>layer===2?lakeDepthName(x,y):layer===1?"Open water":starterAt(x,y)?islandIdentity(Math.floor(x/1250),Math.floor(y/1250)).name:"Raised causeway";
+harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);art.npcPortrait($("ferry-portrait"),3,0);
 let visualLanding = null, visualFight = null;
 const castRequest=createCastRequest();
 const footprints=createFootprints();
@@ -632,15 +641,28 @@ function talkNearby(){
 }
 function nearbySign(){
   const h=harbor();
+  if(!starterAt(x,y))return null;
   return village.signs.find(([dx,dy])=>Math.hypot(x-h.x-612.5-dx*25+6,y-h.y-612.5-dy*25+6)<17);
 }
-function meetCaptain(){
-  if(inventory?.blank){keys.clear();move();act("travel");closeTalk();}
-  else note("Captain Orin · Catch a fish, harvest it at the blue shop and claim your first blank. Then I can take you across.");
+function renderFerry(){
+  const fare=inventory?.ferry_fare??FERRY_FARE,cash=inventory?.cash??0;
+  $("ferry-cost").textContent=fare+" coins";
+  $("ferry-cash").textContent=cash.toLocaleString()+" coins";
+  $("ferry-requirement").textContent=!inventory?.boat?"Complete Old Tern’s first-fish quest first.":cash<fare?"Sell catches at the market to afford the fare.":"Ready to depart. Your skiff is included; diving still requires a rod upgrade.";
+  $("ferry-go").disabled=!inventory?.boat||cash<fare||!atCaptain();
 }
+function meetCaptain(){
+  if(!me||fight||!atCaptain())return;
+  $("ferry-feedback").textContent="";
+  showPanel("ferry");
+}
+$("ferry-go").onclick=()=>{
+  if(!atCaptain()||!inventory?.boat||inventory.cash<(inventory.ferry_fare??FERRY_FARE))return;
+  keys.clear();move();$("ferry-go").disabled=true;$("ferry-feedback").textContent="Requesting passage…";act("travel");
+};
 function interact(){
   if(!me||fight||panel)return;
-  // The separate water slip is the only shared land/skiff cell.
+  // Boarding slips and raised causeways have a shared layer cell.
   if(mask(Math.floor(x/25),Math.floor(y/25))===3)$("boat").click();
   else if(atCaptain())meetCaptain();
   else if(atShop())showPanel("shop");
@@ -662,10 +684,11 @@ function updateTalk(){
   const edge=mask(Math.floor(x/25),Math.floor(y/25))===3;
   const sign=layer===0&&nearbySign();
   const head=atVillageHead(x,y,layer);
-  const action=edge?(layer?"Go ashore · E":"Board · E"):atCaptain()?"Ferry · E":atShop()?"Shop · E":head?"Old Tern · Quest · E":sign?"Read sign · E":near?"Talk · E":"Interact · E";
+  const action=edge?(layer?"Go ashore · E":inventory?.boat?"Board · E":"Skiff locked · E"):atCaptain()?"Ferry · E":atShop()?"Shop · E":head?"Old Tern · Quest · E":sign?"Read sign · E":near?"Talk · E":"Interact · E";
   talkButton.disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge&&!head);
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
+  if(panel==="ferry"&&!atCaptain())showPanel(null);
   if(panel==="head-chat"&&!head)showPanel(null);
   if(panel==="head-chat")questUI.frame();
   if(!talking)return;
@@ -692,7 +715,7 @@ function motionAt(state,px,py,now,currentLayer,trail=null) {
     state.at=now;
   } else if(d>=100){state.distance=0;state.at=-Infinity;}
   state.x=px;state.y=py;state.moving=now-(state.at??-Infinity)<170;
-  state.mooring=mask(Math.floor(px/25),Math.floor(py/25))===3;
+  state.mooring=isSlipCell(Math.floor(px/25),Math.floor(py/25));
   return state;
 }
 function scene(now) {
@@ -721,9 +744,16 @@ function scene(now) {
     return wx>=0&&wx<=10000&&wy>=0&&wy<=10000&&Boolean(mask(Math.floor(wx/25),Math.floor(wy/25))&(1<<p.layer));
   });
   for(const p of crowd.display){
+    const pxCell=Math.floor((p.wx+p.dx/scale)/25),pyCell=Math.floor((p.wy+p.dy/scale)/25);
+    const belowDeck=layer===0&&p.layer===1&&isCausewayCell(pxCell,pyCell)&&mask(pxCell,pyCell)===3&&!isSlipCell(pxCell,pyCell);
     items.push({y:p.y,key:'player:'+p.id,bounds:actorBounds(p.x,p.y,p.layer,Boolean(p.flags>>2)),
-      draw:()=>art.actor(p.x,p.y,p.flags,false,'',now,0,0,p.dx||p.dy?{...p.movement,mooring:mask(Math.floor((p.wx+p.dx/scale)/25),Math.floor((p.wy+p.dy/scale)/25))===3}:p.movement)});
-    labels.push(()=>drawPlayerLabel(ctx,p.name,p.x,p.y-(p.layer===1?25:30)));
+      draw:()=>{
+        const before=ctx.globalAlpha??1;
+        if(belowDeck)ctx.globalAlpha=before*.60;
+        art.actor(p.x,p.y,p.flags,false,'',now,0,0,p.dx||p.dy?{...p.movement,mooring:isSlipCell(pxCell,pyCell)}:p.movement);
+        ctx.globalAlpha=before;
+      }});
+    labels.push(()=>drawPlayerLabel(ctx,belowDeck?'↓ '+p.name:p.name,p.x,p.y-(p.layer===1?25:30)));
   }
   let pose=null;
   if(fight){
@@ -765,11 +795,9 @@ function scene(now) {
   const h=harbor(),cell=mask(Math.floor(x/25),Math.floor(y/25));
   const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
   const target=seekHead?{x:h.x+537.5,y:h.y+687.5,label:"Old Tern"}:
-    inventory?.quest==="active"?{x:h.x+812.5,y:h.y+612.5,label:"First catch"}:inventory?.blank
-    ? layer===0?{x:h.x+887.5,y:h.y+612.5,label:"Captain Orin"}:
-      layer===2?{x:hx,y:hy,label:"Shoal"}:{x:5000,y:5000,label:"Central lake"}
-    : inventory?.finish||inventory?.count||inventory?.material
-      ? {x:h.x+812.5,y:h.y+608,label:"Pier shop"}:{x:h.x+812.5,y:h.y+612.5,label:"Fishing pier"};
+    inventory?.quest==="active"?{x:h.x+812.5,y:h.y+612.5,label:"First catch"}:
+    inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{x:h.x+887.5,y:h.y+612.5,label:"Ferry to central waters"}:{x:h.x+912.5,y:h.y+637.5,label:"Launch your skiff"}):layer===2?{x:hx,y:hy,label:"Shoal"}:{x:5000,y:5000,label:"Central lake"}):
+      {x:h.x+537.5,y:h.y+687.5,label:"Old Tern"};
   if(now-mapAt>=140){
     const bearing=bearingInfo(x,y,target);
     $("objective").textContent=target.label;$("bearing-direction").textContent=bearing.compass;
@@ -780,12 +808,15 @@ function scene(now) {
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
   const island=islandIdentity(Math.floor(x/1250),Math.floor(y/1250)),light=art.lightState();
-  $("place").textContent=layer===2?lakeDepthName(x,y):cell===3?"Skiff boarding slip":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
-    layer?"Open water":(x%1250>=775&&x%1250<925&&y%1250>=600&&y%1250<625)?"Fishing pier":island.name;
-  $("island-time").textContent=layer===2?"Underwater":(layer===0||cell===3?island.region+" · ":"")+light.period+" · "+light.time;
+  const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy),causeway=cell===3&&isCausewayCell(cx,cy)&&!slip;
+  $("place").textContent=layer===2?lakeDepthName(x,y):slip?"Skiff boarding slip":causeway?(layer?"Causeway underpass":"Raised causeway"):atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+    layer?"Open water":fishingPier(x,y)?"Fishing pier":island.name+" · Starter harbor";
+  $("island-time").textContent=layer===2?"Underwater":(starterAt(x,y)&&(layer===0||slip)?island.region+" · ":"")+light.period+" · "+light.time;
   $("boat").hidden=cell!==3;
-  $("boat").textContent=layer===1?"Go ashore · B":"Board · B";
+  $("boat").disabled=layer===0&&!inventory?.boat;
+  $("boat").textContent=layer===1?"Go ashore · B":inventory?.boat?"Board · B":"Skiff locked";
   $("deep").hidden=!(cell&4);
+  $("deep").disabled=layer!==2&&!inventory?.deep;
   $("deep").textContent=layer===2?"Surface · V":"Dive · V";
   updateCastControls();
   if(fight){advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);}
