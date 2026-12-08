@@ -11,7 +11,7 @@ import { createVillageFillArt } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter } from './world-layout.js';
 import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
-import {CENTRAL_ISLANDS,centralCell,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
+import {CENTRAL_ISLANDS,centralCell,centralHeight,centralShape,centralBounds,centralBeach,centralPort,centralShop,centralShoalAt,walkLayer} from './central-islands.js';
 import {NPCS,masterPosition,masterHomeAt} from './masters.js';
 import {createMasterArt} from './master-art.js';
 import {createSchoolArt,paintSchoolGround} from './school-art.js';
@@ -591,7 +591,7 @@ export function createWorldArt(ctx, mask, village) {
           if(x===i.cx+i.edge+1)decor('sign',4,2,{theme:t});
           if(x===i.cx+i.edge+2)decor('lamp',3,-14,{theme:t});
         }else{
-          if(region.height>0)paintHighland(g,sx,sy,x,y,h,region.height);
+          if(region.height>0)paintHighland(g,sx,sy,x,y,h,region.height,centralHeight,t,(a,b)=>centralCell(a,b)?.kind==='rock');
           else if(beach)paintBeach(g,sx,sy,x,y,h,beach);
           else {
             g.fillStyle=i.colors[0];g.fillRect(sx,sy,TILE,TILE);

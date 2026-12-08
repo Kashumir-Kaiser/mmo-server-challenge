@@ -17,12 +17,13 @@ CENTRAL_CELLS = {}
 for island in CENTRAL_ISLANDS:
     cx, cy, edge = island['cx'], island['cy'], island['edge']
     obstacles = {tuple(p[:2]) for p in island['plots'] + island['trees'] + island.get('features', [])}
+    roads = {tuple(p) for p in island['roads']}
     profile = island['profile']
     for (a,l,r),(b,L,R) in zip(profile,profile[1:]):
         for dy in range(a,b+1):
             left,right = (l*(b-dy)+L*(dy-a))//(b-a), (r*(b-dy)+R*(dy-a))//(b-a)
             for dx in range(left,right+1):
-                road = dy==0 or (dx==0 and -11<=dy<=11) or (dy==-2 and 0<=dx<=6) or (dy==4 and -5<=dx<=4) or (abs(dx)<=3 and abs(dy)<=3)
+                road = (dx,dy) in roads
                 h = 0
                 for rx0,ry0,rx,ry in island['ridge']:
                     aa,bb=rx*rx,ry*ry

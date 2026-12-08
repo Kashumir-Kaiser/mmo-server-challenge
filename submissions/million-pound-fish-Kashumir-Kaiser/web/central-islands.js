@@ -6,7 +6,7 @@ const GRID=400,key=(x,y)=>y*GRID+x;
 const cells=new Map(),shapes=new Uint8Array(GRID*GRID);
 const inside=(x,y)=>x>=0&&x<GRID&&y>=0&&y<GRID;
 export function centralShape(x,y){return inside(x,y)?shapes[key(x,y)]:0;}
-function road(dx,dy){return dy===0||(dx===0&&dy>=-11&&dy<=11)||(dy===-2&&dx>=0&&dx<=6)||(dy===4&&dx>=-5&&dx<=4);}
+export const centralHeight=(x,y)=>centralCell(x,y)?.height??0;
 function height(i,dx,dy){
   let h=0;
   for(const [x,y,rx,ry] of i.ridge){
@@ -16,6 +16,7 @@ function height(i,dx,dy){
   return h;
 }
 for(const i of islandData){
+  const roads=new Set(i.roads.map(([x,y])=>key(x+i.cx,y+i.cy)));
   const plots=new Map(i.plots.map(([x,y,j])=>[key(x+i.cx,y+i.cy),j])),trees=new Set(i.trees.map(([x,y])=>key(x+i.cx,y+i.cy))),features=new Map((i.features??[]).map(([x,y,k])=>[key(x+i.cx,y+i.cy),k]));
   for(let k=0;k<i.profile.length-1;k++){
     const [a,l,r]=i.profile[k],[b,L,R]=i.profile[k+1];
@@ -25,8 +26,8 @@ for(const i of islandData){
         const x=i.cx+dx,y=i.cy+dy,k=key(x,y),h=height(i,dx,dy),plaza=Math.abs(dx)<=3&&Math.abs(dy)<=3;
         if(!inside(x,y)||shapes[k])throw Error('Invalid central island bounds or overlap');
         shapes[k]=i.id;
-        const kind=plots.has(k)?'home':trees.has(k)?'tree':features.has(k)?'feature':road(dx,dy)||plaza?'road':h>=10?'rock':'land';
-        cells.set(k,{island:i,kind,job:plots.get(k),feature:features.get(k),height:kind==='land'||kind==='rock'?h:0,plaza,mask:['home','tree','rock','feature'].includes(kind)?0:8});
+        const kind=plots.has(k)?'home':trees.has(k)?'tree':features.has(k)?'feature':roads.has(k)?'road':h>=10?'rock':'land';
+        cells.set(k,{island:i,kind,job:plots.get(k),feature:features.get(k),height:h,plaza,mask:['home','tree','rock','feature'].includes(kind)?0:8});
       }
     }
   }

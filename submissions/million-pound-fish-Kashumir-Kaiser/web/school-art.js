@@ -104,10 +104,17 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
     r(u,v,2,2,c);
    }
   }else{
-   const horizontal=dy===0||dy===-2||dy===4,vertical=dx===0;
-   if(horizontal){r(0,8,32,16,s.edge);r(0,9,32,14,s.path);r(0,10,32,1,s.trim);r(0,21,32,1,s.trim);for(let a=3;a<32;a+=8)r(a,13,1,7,s.shade);}
-   if(vertical){r(8,0,16,32,s.edge);r(9,0,14,32,s.path);r(10,0,1,32,s.trim);r(21,0,1,32,s.trim);for(let a=3;a<32;a+=8)r(13,a,7,1,s.shade);}
+   const path=(a,b)=>{const c=centralCell(a,b);return c?.island===i&&['road','pier'].includes(c.kind);};
+   const N=path(x,y-1)||centralCell(x,y-1)?.kind==='home',S=path(x,y+1),W=path(x-1,y),E=path(x+1,y);
+   for(const [inset,c] of [[0,s.edge],[2,s.path],[4,s.stone]]){
+     const lo=8+inset,hi=24-inset;
+     r(W?0:lo,lo,(E?32:hi)-(W?0:lo),hi-lo,c);
+     r(lo,N?0:lo,hi-lo,(S?32:hi)-(N?0:lo),c);
+   }
   }
+ }else if(region.kind==='home'){
+  // Frontage joins the south road at the exact cell boundary.
+  r(10,21,12,11,s.edge);r(12,22,8,10,s.path);
  }else if(region.kind==='feature'&&region.feature==='pond'){
   r(0,0,32,32,'#527f7b');r(2,2,28,28,'#609b91');
   for(const [a,b,w,h] of [[0,-1,32,3],[0,30,32,3],[-1,0,3,32],[30,0,3,32]]){const nx=x+(a<0?-1:a===30?1:0),ny=y+(b<0?-1:b===30?1:0);if(centralCell(nx,ny)?.feature!=='pond')r(Math.max(0,a),Math.max(0,b),Math.min(w,32-Math.max(0,a)),Math.min(h,32-Math.max(0,b)),s.stone);}
@@ -115,11 +122,9 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
   else {r(15,16,8,2,'#b5c3a0');r(13,15,3,4,'#d3a372');r(18,16,2,1,'#e9d4bb');}
   r(3+seed%12,24,8,1,'#85b3a4');
  }else if(region.kind==='land'&&!region.height){
-  // Landscaped school grounds: paving, flowers, cultivated beds, slate shards.
-  if(t===0){if(Math.abs(dx)<=8&&Math.abs(dy)<=11){r(2,2,28,28,'#aa8e59');for(let a=3;a<30;a+=8)r(a,(seed%4)*5+3,5,1,'#c6ae72');}else if(seed%3===0){r(10,12,8,3,'#c28b54');r(12,10,2,2,'#edba74');}}
-  else if(t===1){if(dx<0&&dy>3||dx>3&&dy<0){for(let a=3;a<31;a+=5)r(a,3+seed%5,2,23,'#aab99c');}if(seed%3===0){r(8,12,6,2,'#dcdec0');r(10,11,2,4,'#eaccc7');}}
-  else if(t===2){if(Math.abs(dx)>=5&&Math.abs(dx)<=13&&dy>3&&dy<13){r(1,2,30,28,'#a78e5c');for(let a=3;a<31;a+=7){r(a,3,3,26,'#5a8654');r(a+1,5,1,22,'#9fc17b');}}else if(seed%4===0){r(5,15,11,2,'#ad8e62');r(8,17,7,2,'#dbc38c');}}
-  else {if(Math.abs(dx)<=9&&Math.abs(dy)<=11){r(2,2,28,28,'#7e8e88');r(3,3,26,1,'#99a69d');r(16,5,1,24,'#647875');}else if(seed%3===0){r(6,16,9,3,'#9ba8a1');r(10,13,6,3,'#718781');}}
+  // Small irregular clusters instead of stamped full-cell rectangles.
+  const col=t===0?'#c6ae72':t===1?'#aab99c':t===2?'#9fc17b':'#99a69d';
+  for(let j=0;j<6;j++){const a=3+(seed+j*13)%26,b=3+((seed>>>8)+j*17)%26;r(a,b,2+(seed+j)%3,1,col);}
  }
 }
 export function createSchoolArt(){

@@ -1,31 +1,19 @@
 // Ocean ornaments share the school atlas, and are entirely client-side.
 // Rock collision comes from ocean-rocks.json; reefs are visibly submerged.
 import {oceanRock} from './world-layout.js';
+import {paintFormation} from './landform-art.js';
 const hash=(x,y)=>(Math.imul(x+73,73856093)^Math.imul(y+127,19349663))>>>0;
 function poly(r,points,c){
  const lo=Math.min(...points.map(p=>p[1])),hi=Math.max(...points.map(p=>p[1]));for(let y=lo;y<hi;y++){const xs=[];for(let i=0,j=points.length-1;i<points.length;j=i++){const [a,b]=points[j],[d,e]=points[i];if((b>y+.5)!==(e>y+.5))xs.push(a+(y+.5-b)*(d-a)/(e-b));}xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)r(a,y,b-a,1,c);}}
 }
 export function reefCell(x,y){const a=Math.floor(x/8),b=Math.floor(y/8),h=hash(a,b);const cx=a*8+2+h%4,cy=b*8+2+(h>>>9)%4;return h%4!==0&&(x-cx)**2+(y-cy)**2<=2+(h%3);}
 export function paintReef(g,sx,sy,x,y,seed){
- const r=(a,b,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+a,sy+b,w,h);};
- // Soft turquoise shelf, darker submerged basalt and muted coral.
- for(let v=0;v<32;v+=4)for(let u=0;u<32;u+=4){const d=Math.hypot(u-14,v-16);if(d<15)r(u,v,4,4,d<8?'#367e7a':'#428e88');}
- poly(r,[[4,22],[8,13],[14,9],[19,11],[25,18],[28,25],[19,27],[9,26]],'#326f71');
- poly(r,[[6,21],[11,13],[15,12],[20,14],[23,21],[17,23],[9,24]],'#508c83');
- for(let k=0;k<3;k++){const h=hash(x+k*11,y),a=6+h%21,b=15+(h>>>8)%11;r(a,b-4,2,6,k%2?'#b08f7c':'#779d7d');r(a-2,b-3,6,1,k%2?'#b08f7c':'#779d7d');}
- r(5+seed%8,5,11,1,'#75aaa0');r(17,27,8,1,'#65a39a');
+ paintFormation(g,sx,sy,x,y,reefCell,'reef');
+ // A few coral fans, not a repeated rock icon in every cell.
+ if(seed%5===0){const u=9+seed%14,v=10+(seed>>>8)%14;g.fillStyle='#a99479';g.fillRect(sx+u,sy+v,2,5);g.fillRect(sx+u-2,sy+v+1,6,1);}
 }
 export function paintOceanRock(g,sx,sy,x,y,seed){
- const r=(a,b,w,h,c)=>{g.fillStyle=c;g.fillRect(sx+a,sy+b,w,h);};
- r(0,0,32,32,'#407e85');
- for(let v=0;v<32;v+=4)for(let u=0;u<32;u+=4){if(Math.hypot(u-14,v-16)<17)r(u,v,4,4,'#5c9d98');}
- const l=oceanRock(x-1,y)?0:3,rr=oceanRock(x+1,y)?32:29,top=oceanRock(x,y-1)?0:4,bot=oceanRock(x,y+1)?32:29;
- poly(r,[[l,bot-5],[l+1,top+7],[l+9,top],[rr-8,top+1],[rr,top+10],[rr,bot-4],[rr-6,bot],[l+5,bot]],'#394e54');
- poly(r,[[l+2,bot-7],[l+4,top+8],[l+10,top+2],[rr-9,top+3],[rr-3,top+10],[rr-3,bot-6],[rr-8,bot-3],[l+7,bot-3]],'#798784');
- poly(r,[[l+4,top+8],[l+10,top+2],[rr-10,top+4],[rr-15,top+12],[l+9,top+17]],'#a5aaa0');
- poly(r,[[rr-15,top+12],[rr-3,top+10],[rr-3,bot-6],[rr-8,bot-3],[rr-18,bot-6]],'#536567');
- for(let a=0;a<4;a++){const h=hash(x+a,y),u=6+h%19,v=10+(h>>>8)%15;r(u,v,3+h%3,1,'#aeb0a1');}
- if(!oceanRock(x,y+1)){r(5,30,9,1,'#b8d4c6');r(18,29,10,2,'#9bc8b9');}
+ paintFormation(g,sx,sy,x,y,oceanRock,'sea');
 }
 export function createOceanArt(atlas,g,y0){
  let x=0,y=y0,row=0;const bake=(w,h,paint)=>{if(x+w>atlas.width){x=0;y+=row;row=0;}if(y+h>atlas.height)throw Error('Ocean atlas overflow');const s={x,y,w,h};const r=(a,b,w,h,c)=>{const l=Math.max(0,a),t=Math.max(0,b),rr=Math.min(s.w,a+w),bb=Math.min(s.h,b+h);if(rr<=l||bb<=t)return;g.fillStyle=c;g.fillRect(s.x+l,s.y+t,rr-l,bb-t);};paint(r,(q,c)=>poly(r,q,c));x+=w;row=Math.max(row,h);return s;};
