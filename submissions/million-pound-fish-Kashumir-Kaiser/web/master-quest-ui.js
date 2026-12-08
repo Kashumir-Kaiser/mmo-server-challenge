@@ -36,3 +36,17 @@ export function schoolRequirements(q){
 export function schoolReward(q){
   return 'Reward · '+q.coins+' coins + '+q.materials+' materials'+(q.unlock?' + school training seal (future techniques)':'');
 }
+
+export function schoolGuide(inventory,master,tick=0){
+  const q=schoolFocus(inventory,master,tick),p=q&&schoolProgress(inventory,q,tick);
+  if(!p||p.state==='ready'||p.state==='available')return {kind:'master',label:master.name+(p?.state==='ready'?' · Report success':' · Training')};
+  if(p.state==='active'){
+    // Prioritize equipment upgrades, then a harvest if a fish is in the creel.
+    // An empty creel needs a fishing trip, not a visit to the empty market.
+    const incomplete=q.objectives.filter((o,i)=>p.counts[i]<o.goal);
+    if(incomplete.some(o=>o.kind==='equipment'))return {kind:'market',label:master.name+' · Upgrade equipment'};
+    if(incomplete.some(o=>o.kind==='harvest')&&(inventory?.count??0)>0)return {kind:'market',label:master.name+' · Harvest catches'};
+    return {kind:'pier',label:master.name+' · Fishing trial'};
+  }
+  return {kind:'ferry',label:'Ferry landing'};
+}

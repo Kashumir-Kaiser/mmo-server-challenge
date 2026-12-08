@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {MASTERS} from '../web/masters.js';
-import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward} from '../web/master-quest-ui.js';
+import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide} from '../web/master-quest-ui.js';
 assert.equal(QUESTS.length,16);
 const snapshot={school_quests:QUESTS.map(q=>[q.prerequisites.length?0:1,0,0,0,0])};
 for(const m of MASTERS){
@@ -22,3 +22,13 @@ for(const m of MASTERS){
  }
 }
 console.log('16 quest definitions, prerequisites, multi-objective snapshots, selection, reward cycles and cooldowns passed.');
+
+const state={school_quests:QUESTS.map(q=>[0,0,0,0,0]),count:0};
+state.school_quests[0]=[1,0,0,0,0];assert.equal(schoolGuide(state,MASTERS[0]).kind,'master');
+state.school_quests[0]=[3,2,0,0,0];assert.equal(schoolGuide(state,MASTERS[0]).kind,'master');
+state.school_quests[0]=[4,2,0,1,0];state.school_quests[4]=[2,0,0,0,0];assert.equal(schoolGuide(state,MASTERS[0]).kind,'market');
+state.school_quests[4]=[2,1,0,0,0];assert.equal(schoolGuide(state,MASTERS[0]).kind,'pier');
+state.school_quests[6]=[2,0,0,0,0];assert.equal(schoolGuide(state,MASTERS[2]).kind,'pier');state.count=1;assert.equal(schoolGuide(state,MASTERS[2]).kind,'market');
+state.school_quests[6]=[2,2,0,0,0];assert.equal(schoolGuide(state,MASTERS[2]).kind,'pier');
+state.school_quests[6]=[4,2,2,1,0];assert.equal(schoolGuide(state,MASTERS[2]).kind,'ferry');
+console.log('Compass selects master, equipment shop, harvest shop, fishing pier and ferry as appropriate.');
