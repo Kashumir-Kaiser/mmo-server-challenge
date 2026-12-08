@@ -3,13 +3,14 @@
 use serde::Deserialize;
 use std::sync::OnceLock;
 
-pub const COUNT:usize=12;
+pub const BASE_COUNT:usize=12;
+pub const COUNT:usize=24;
 pub const START_FOCUS:u8=60;
 pub const MAX_FOCUS:u8=100;
 pub const HIT_FOCUS:u8=15;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize)]
 #[serde(rename_all="snake_case")]
-enum Effect{Score,Guard,Pulls,Repair,OwnerGuard,StreakScore,Heaven,Ward,CrewScore,Risk}
+enum Effect{Score,Guard,Pulls,Repair,OwnerGuard,StreakScore,Heaven,Ward,CrewScore,Risk,Relief,Renew,Ascension,Stillwater,RiskHeaven}
 #[derive(Debug,Deserialize)]
 pub struct Skill{
     pub id:u8,
@@ -22,13 +23,28 @@ pub struct Skill{
     pub cooldown:u32,
     pub roles:u8,
     pub streak:u8,
+    #[serde(default)] rank:u8,
+    #[serde(default)] mastery:u16,
+    #[serde(default)] prerequisite:u8,
+    #[serde(default)] proficiency:u16,
+    #[serde(default)] pub chain:u8,
+    #[serde(default)] pub advanced:bool,
+    #[serde(default)] pub opening:bool,
 }
 fn catalog()->&'static [Skill;COUNT]{
     static DATA:OnceLock<[Skill;COUNT]>=OnceLock::new();
     DATA.get_or_init(||{
         let defs:[Skill;COUNT]=serde_json::from_str(include_str!("../../../web/skills.json")).expect("skill definitions");
         for (i,s) in defs.iter().enumerate(){
-            assert_eq!(s.id as usize,i+1);assert_eq!(s.quest,s.id);assert!((1..=4).contains(&s.school));
+            assert_eq!(s.id as usize,i+1);assert!((1..=4).contains(&s.school));
+            if i<BASE_COUNT{assert_eq!(s.quest,s.id);assert_eq!(s.rank,0);}
+            else{
+                assert!((17..=24).contains(&s.quest)&&s.rank>0&&s.rank<=8&&s.mastery>0&&s.mastery<=150);
+                assert!((1..=BASE_COUNT as u8).contains(&s.prerequisite)&&s.proficiency<=75);
+                assert_eq!(defs[s.prerequisite as usize-1].school,s.school);
+                assert!(s.chain==0||((1..=BASE_COUNT as u8).contains(&s.chain)&&defs[s.chain as usize-1].school==s.school));
+                assert!(!s.opening||s.advanced);
+            }
             assert!(s.cost>0&&s.cost<=MAX_FOCUS&&s.cooldown>0&&s.roles&!14==0&&s.roles!=0);
             assert!(s.bonus<=100&&s.quality<=150&&s.streak<=3);
         }
@@ -38,21 +54,38 @@ fn catalog()->&'static [Skill;COUNT]{
 pub fn definition(id:u8)->Option<&'static Skill>{
     id.checked_sub(1).and_then(|i|catalog().get(i as usize))
 }
-pub fn unlocked(completed:u16)->u16{completed&((1u16<<COUNT)-1)}
-fn owned(mask:u16,id:u8)->bool{(1..=COUNT as u8).contains(&id)&&mask&(1u16<<(id-1))!=0}
+pub fn unlocked(completed:u16)->u32{u32::from(completed)&((1u32<<BASE_COUNT)-1)}
+fn owned(mask:u32,id:u8)->bool{(1..=COUNT as u8).contains(&id)&&mask&(1u32<<(id-1))!=0}
+pub fn learned(book:&crate::quest::Book,p:&crate::progression::Record)->u32{
+    let mut mask=unlocked(book.completed_mask());
+    for s in &catalog()[BASE_COUNT..]{
+        if p.rank>=s.rank&&p.school_xp[(s.school-1) as usize]>=s.mastery&&book.completed(s.quest)
+            &&owned(mask,s.prerequisite)&&p.technique_xp[(s.prerequisite-1) as usize]>=s.proficiency{
+            mask|=1u32<<(s.id-1);
+        }
+    }
+    mask
+}
+pub fn is_crew_score(id:u8)->bool{definition(id).is_some_and(|s|s.effect==Effect::CrewScore)}
+pub fn check_context(id:u8,advanced:bool,opening:bool)->Result<(),&'static str>{
+    let s=definition(id).ok_or("Unknown technique.")?;
+    if s.advanced&&!advanced{return Err("This technique requires an advanced fish encounter.");}
+    if s.opening&&!opening{return Err("Counter an attack to expose a personal opening first.");}
+    Ok(())
+}
 
 #[derive(Default,Debug)]
 pub struct Loadout([u8;4]);
 impl Loadout{
     pub fn slots(&self)->[u8;4]{self.0}
     pub fn any(&self)->bool{self.0!=[0;4]}
-    pub fn equip(&mut self,slot:u8,id:u8,mask:u16)->Result<(),&'static str>{
+    pub fn equip(&mut self,slot:u8,id:u8,mask:u32)->Result<(),&'static str>{
         if slot>=4{return Err("Unknown skill slot.");}
         if id!=0&&!owned(mask,id){return Err("Complete the matching school quest to learn that technique.");}
         if id!=0{for s in &mut self.0{if *s==id{*s=0;}}}
         self.0[slot as usize]=id;Ok(())
     }
-    pub fn auto_equip(&mut self,id:u8,mask:u16){
+    pub fn auto_equip(&mut self,id:u8,mask:u32){
         if owned(mask,id)&&!self.0.contains(&id){
             if let Some(slot)=self.0.iter().position(|&s|s==0){let _=self.equip(slot as u8,id,mask);}
         }
@@ -65,9 +98,11 @@ pub struct Encounter{
     pub armed:u8,
     pub streak:u8,
     pub ward:u8,
+    // Only the immediately preceding verified, applied technique can chain.
+    pub last_applied:u8,
 }
 impl Default for Encounter{
-    fn default()->Self{Self{focus:START_FOCUS,ready:[0;4],armed:0,streak:0,ward:0}}
+    fn default()->Self{Self{focus:START_FOCUS,ready:[0;4],armed:0,streak:0,ward:0,last_applied:0}}
 }
 #[derive(Default,Clone,Copy,Debug)]
 pub struct Outcome{
@@ -75,21 +110,24 @@ pub struct Outcome{
     pub pulls:u32,
     pub guard:bool,
     pub repair:u8,
+    pub relief:u8,
+    pub renew:u8,
     pub extra_damage:u8,
     pub applied:bool,
 }
 impl Encounter{
     #[cfg(test)]
-    pub fn activate(&mut self,loadout:&Loadout,unlocked:u16,id:u8,role:u8,tick:u32)->Result<(),&'static str>{
+    pub fn activate(&mut self,loadout:&Loadout,unlocked:u32,id:u8,role:u8,tick:u32)->Result<(),&'static str>{
         self.activate_with_discount(loadout,unlocked,id,role,tick,0)
     }
-    pub fn activate_with_discount(&mut self,loadout:&Loadout,unlocked:u16,id:u8,role:u8,tick:u32,discount:u8)->Result<(),&'static str>{
+    pub fn activate_with_discount(&mut self,loadout:&Loadout,unlocked:u32,id:u8,role:u8,tick:u32,discount:u8)->Result<(),&'static str>{
         let s=definition(id).ok_or("Unknown technique.")?;
         if !owned(unlocked,id){return Err("Technique not learned.");}
         let slot=loadout.0.iter().position(|&v|v==id).ok_or("Technique not equipped.")?;
         if self.armed!=0{return Err("Only one technique may be prepared per check.");}
         if role>3||s.roles&(1u8<<role)==0{return Err("Technique unavailable for your current fishing role.");}
         if self.streak<s.streak{return Err("Build a longer streak of successful checks first.");}
+        if s.chain!=0&&self.last_applied!=s.chain{return Err("Apply the prerequisite technique in the immediately preceding successful check.");}
         if s.effect==Effect::Ward&&self.ward>0{return Err("A Taiji ward is already active.");}
         if tick<self.ready[slot]{return Err("Technique is on cooldown.");}
         let cost=s.cost.saturating_sub(discount).max(1);
@@ -110,6 +148,7 @@ impl Encounter{
     }
     pub fn resolve(&mut self,quality:u16)->Outcome{
         let id=std::mem::take(&mut self.armed);
+        self.last_applied=0;
         let mut o=Outcome::default();
         let hit=quality>0;
         if let Some(s)=definition(id){
@@ -125,6 +164,12 @@ impl Encounter{
                 Effect::Ward=>{self.ward=s.bonus as u8;o.applied=true;}
                 Effect::Risk if qualified=>{o.score_pct=s.bonus;o.applied=true;}
                 Effect::Risk if !hit=>{o.extra_damage=1;}
+                Effect::Relief if qualified=>{o.relief=s.bonus as u8;o.applied=true;}
+                Effect::Renew if qualified=>{o.renew=s.bonus as u8;o.applied=true;}
+                Effect::Ascension if qualified=>{o.score_pct=s.bonus;o.pulls=3;o.applied=true;}
+                Effect::Stillwater if qualified=>{o.relief=s.bonus as u8;o.repair=1;o.applied=true;}
+                Effect::RiskHeaven if qualified=>{o.score_pct=s.bonus;o.pulls=2;o.applied=true;}
+                Effect::RiskHeaven if !hit=>{o.extra_damage=2;}
                 _=>{}
             }
         }
@@ -141,6 +186,37 @@ impl Encounter{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn advanced_unlocks_require_trial_rank_mastery_and_prerequisite_proficiency(){
+        let mut book=crate::quest::Book::default();let mut p=crate::progression::Record::default();
+        for id in [1,5,9,17,21]{book.test_complete(id);}
+        assert_eq!(learned(&book,&p),0x111);
+        p.rank=2;p.school_xp[0]=10;p.technique_xp[4]=4;
+        assert!(!owned(learned(&book,&p),13));
+        p.technique_xp[4]=5;assert!(owned(learned(&book,&p),13));
+        assert!(!owned(learned(&book,&p),17));
+        p.rank=3;p.school_xp[0]=30;p.technique_xp[4]=15;
+        assert!(owned(learned(&book,&p),17));assert!(!owned(learned(&book,&p),21));
+        p.rank=4;p.school_xp[0]=75;p.technique_xp[8]=15;
+        assert!(owned(learned(&book,&p),21));assert!(!owned(learned(&book,&p),24));
+        assert!(check_context(17,false,true).is_err());assert!(check_context(17,true,false).is_err());
+        assert!(check_context(17,true,true).is_ok());assert!(check_context(13,false,false).is_ok());
+    }
+    #[test]
+    fn advanced_chain_and_risk_effects_do_not_bypass_existing_gates(){
+        let mut l=Loadout::default();let all=(1u32<<COUNT)-1;
+        l.equip(0,13,all).unwrap();l.equip(1,24,all).unwrap();l.equip(2,18,all).unwrap();
+        let mut e=Encounter::default();
+        assert!(e.activate(&l,all,13,1,0).is_err());
+        e.last_applied=5;e.activate(&l,all,13,1,0).unwrap();
+        assert_eq!(e.resolve(110).pulls,2);assert_eq!(e.last_applied,0);
+        e.focus=100;e.streak=1;e.activate(&l,all,24,1,1).unwrap();
+        let o=e.resolve(0);assert_eq!(o.extra_damage,2);assert!(!o.applied);
+        e.focus=100;e.streak=1;e.activate(&l,all,24,1,401).unwrap();
+        let o=e.resolve(140);assert_eq!((o.pulls,o.score_pct),(2,100));
+        e.focus=100;e.activate(&l,all,18,1,402).unwrap();assert_eq!(e.resolve(99).relief,0);
+        e.focus=100;e.activate(&l,all,18,1,582).unwrap();assert_eq!(e.resolve(100).relief,25);
+    }
     #[test]
     fn slots_unlocks_and_duplicate_move(){
         let mut l=Loadout::default();

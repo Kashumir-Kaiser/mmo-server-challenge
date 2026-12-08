@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import {SKILLS,SKILL_KEYS,skillById,learnedSkill,skillsForSchool} from '../web/skill-catalog.js';
 import {questById} from '../web/master-quest-ui.js';
 import {validSkillState,skillAvailability,createSkillUI,checkPlacement} from '../web/skill-ui.js';
-assert.equal(SKILLS.length,12);
-assert.equal(new Set(SKILLS.map(s=>s.id)).size,12);
+assert.equal(SKILLS.length,24);
+assert.equal(new Set(SKILLS.map(s=>s.id)).size,24);
 assert(SKILLS.every(s=>/^\p{Script=Han}$/u.test(s.glyph)),'Every technique glyph must be a single Han character');
 assert.deepEqual(SKILL_KEYS,['q','r','f','t']);
-for(let i=1;i<=4;i++){assert.equal(skillsForSchool(i).length,3);for(const s of skillsForSchool(i)){assert.equal(questById(s.quest).master,i);assert.equal(skillById(s.id),s);assert(learnedSkill({learned_skills:1<<(s.id-1)},s.id));}}
+for(let i=1;i<=4;i++){assert.equal(skillsForSchool(i).length,6);for(const s of skillsForSchool(i)){assert.equal(questById(s.quest).master,i);assert.equal(skillById(s.id),s);assert(learnedSkill({learned_skills:1<<(s.id-1)},s.id));}}
 const inv={learned_skills:4095,skill_slots:[1,5,7,10]},fight={round:42,start:100,kind:2,members:[[1,1,0],[2,2,0]]};
 const state={round:42,focus:60,ready:[0,0,0,0],armed:0,streak:0,ward:0,damage:0,damage_limit:5};
 assert(validSkillState(state));assert(!validSkillState({...state,focus:101}));assert(!validSkillState({...state,ready:[0]}));
@@ -27,7 +27,7 @@ const node=()=>({children:[],dataset:{},style:{setProperty(){}},setAttribute(){}
 const dom=new Map(),$=id=>{if(!dom.has(id))dom.set(id,node());return dom.get(id)};
 globalThis.document={createElement:node};
 let now=0;const packets=[],ui=createSkillUI($,(op,args)=>packets.push([op,args]),()=>now);
-ui.reset();ui.receiveInventory(inv);ui.renderTree();assert.equal($('skill-schools').children.length,4);assert.equal($('skill-learned').textContent,'12 / 12 learned');
+ui.reset();ui.receiveInventory(inv);ui.renderTree();assert.equal($('skill-schools').children.length,4);assert.equal($('skill-learned').textContent,'12 / 24 learned');
 ui.begin(fight,1);ui.update(100,false);assert(!ui.activate(0));assert(!ui.stateMessage({...state,round:41}));
 assert(ui.stateMessage(state));ui.update(100,false);assert(ui.activate(0));assert(!ui.activate(0));assert.deepEqual(packets,[['use_skill',{round:42,skill:1}]]);
 assert.equal($('skill-focus').textContent,'60');assert.equal($('skill-wheel-status').textContent,'Streak 0 · Damage 0/5');ui.stateMessage({...state,focus:40,armed:1,ready:[200,0,0,0]});ui.update(101,false);
@@ -41,4 +41,17 @@ const select=$('skill-loadout').children[0].children[1];select.value='9';select.
 ui.receiveProgression(mastery);ui.receiveInventory({...inv,skill_slots:[9,5,7,10]});ui.renderTree();assert.equal($('skill-loadout').children[0].children[1].value,'9');
 const obstacle={left:650,top:408,right:794,bottom:590};
 const pos=checkPlacement(800,600,262,180,[1,1],100,obstacle);assert(pos.x+262<=obstacle.left-6||pos.y+180<=obstacle.top-6);
-console.log('Twelve quest-linked skills, role/focus/streak/cooldown gates, stale packets, authoritative activation, loadouts and wheel placement passed.');
+const advancedInv={learned_skills:(1<<24)-1,skill_slots:[13,17,21,24]};
+const advancedFight={...fight,combat:{line:{opening:true}}};
+const full={...state,focus:100,streak:3,last_applied:5};
+assert.equal(skillAvailability(advancedInv,state,advancedFight,1,100,false,0).reason,'Chain after Dragon Coil');
+assert(skillAvailability(advancedInv,full,advancedFight,1,100,false,0).ready);
+assert.equal(skillAvailability(advancedInv,full,fight,1,100,false,1).reason,'Advanced encounter only');
+assert.equal(skillAvailability(advancedInv,full,{...advancedFight,combat:{line:{opening:false}}},1,100,false,1).reason,'Requires a counterattack opening');
+assert(skillAvailability(advancedInv,full,advancedFight,1,100,false,1).ready);
+assert(skillAvailability(advancedInv,full,advancedFight,1,100,false,2).ready);
+assert(skillAvailability(advancedInv,full,advancedFight,1,100,false,3).ready);
+assert(!validSkillState({...state,last_applied:255}));
+ui.receiveInventory(advancedInv);ui.renderTree();assert.equal($('skill-learned').textContent,'24 / 24 learned');
+for(const s of SKILLS.slice(12)){assert(s.rank>0&&s.mastery>0&&s.proficiency>0);assert.equal(skillById(s.prerequisite).school,s.school);}
+console.log('24 skills, advanced unlock requirements, chain and combat gates, role/focus/streak/cooldown checks and authoritative loadouts passed.');

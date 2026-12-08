@@ -129,7 +129,7 @@ struct Member {
     misses:u8,
     guard_used:bool,
     // One credit per actually applied technique in each completed catch.
-    applied_skills:u16,
+    applied_skills:u32,
     skills:crate::skills::Encounter,
     combat:crate::combat::Line,
 }
@@ -198,6 +198,7 @@ fn harvest_materials(weight: u32, species: u8) -> u32 {
 }
 
 impl Gear {
+    fn learned_skills(&self)->u32{crate::skills::learned(&self.master_quests,&self.progression)}
     #[cfg(feature="devtools")]
     fn dev_supplies(&mut self){
         self.cash=1_000_000;
@@ -218,7 +219,7 @@ impl Gear {
         g.species_seen=(1u32<<crate::species::COUNT)-1;
         g.blueprints=15;
         g.master_quests.dev_complete();
-        let unlocked=crate::skills::unlocked(g.master_quests.completed_mask());
+        let unlocked=g.learned_skills();
         for id in 1..=4{
             g.fittings.forge(id,g.blueprints,g.blank,g.line,&mut g.cash,&mut g.material,&mut g.regional_parts).expect("dev fitting");
             g.skill_loadout.equip(id-1,id+8,unlocked).expect("dev technique");
@@ -397,14 +398,14 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn progression(&mut self, id: u32) {
         let p=&self.accounts[&self.tokens[&id]].progression;
         self.out.push((id,json!({"type":"progression","record":p})));
     }
     fn skill_snapshot(round:u64,m:&Member,g:&Gear)->Value{
-        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"damage":m.breaks,"misses":m.misses,"damage_limit":g.progression.line_limit(g.line)})
+        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"last_applied":m.skills.last_applied,"damage":m.breaks,"misses":m.misses,"damage_limit":g.progression.line_limit(g.line)})
     }
     fn combat_snapshot(f:&Fight,m:&Member,g:&Gear)->Value{
         json!({"stamina":f.remaining,"stamina_max":f.phase_max.max(f.remaining),
@@ -527,7 +528,7 @@ impl Fishery {
                 if let Err(reason)=p.breakthrough(rank) {
                     return self.notice(id,&format!("Rank: {reason}"));
                 }
-                self.progression(id);
+                self.progression(id);self.inventory(id);
                 self.notice(id,"Rank: Breakthrough achieved!");
             }
             #[cfg(feature="devtools")]
@@ -601,8 +602,8 @@ impl Fishery {
                     Ok(Some(reward))=>{g.cash=g.cash.saturating_add(reward.coins);g.material=g.material.saturating_add(reward.materials);
                         let slot=(m.island-1) as usize;
                         g.regional_parts[slot]=g.regional_parts[slot].saturating_add(reward.parts);
-                        let unlocked=crate::skills::unlocked(g.master_quests.completed_mask());
-                        g.skill_loadout.auto_equip(q.id,unlocked);
+                        let unlocked=g.learned_skills();
+                        if q.id<=crate::skills::BASE_COUNT as u8{g.skill_loadout.auto_equip(q.id,unlocked);}
                     }
                     Ok(None)=>{}
                     Err(reason)=>{
@@ -843,7 +844,7 @@ impl Fishery {
             Action::EquipSkill { slot,skill } => {
                 if self.roles.contains_key(&id){return self.notice(id,"Technique: Change your loadout outside fishing encounters.");}
                 let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
-                let learned=crate::skills::unlocked(g.master_quests.completed_mask());
+                let learned=g.learned_skills();
                 if let Err(reason)=g.skill_loadout.equip(slot,skill,learned){return self.notice(id,&format!("Technique: {reason}"));}
                 self.inventory(id);
             }
@@ -871,7 +872,10 @@ impl Fishery {
                 let m=f.members.iter_mut().find(|m|m.id==id).unwrap();
                 if m.answer.is_some(){return self.notice(id,"Technique: Prepare before submitting the check.");}
                 let g=&self.accounts[&self.tokens[&id]];
-                let learned=crate::skills::unlocked(g.master_quests.completed_mask());
+                let learned=g.learned_skills();
+                if let Err(reason)=crate::skills::check_context(skill,f.combat.is_some(),m.combat.opening){
+                    return self.notice(id,&format!("Technique: {reason}"));
+                }
                 if let Err(reason)=m.skills.activate_with_discount(&g.skill_loadout,learned,skill,role,tick,g.progression.technique_discount(skill)){
                     return self.notice(id,&format!("Technique: {reason}"));
                 }
@@ -993,9 +997,18 @@ impl Fishery {
                 let score=score+score*bonus/100;
                 let raw=pulls+effect.pulls+g.progression.strength_pulls(q)+g.progression.stance_pulls(q);
                 let effective=phase.map_or(raw,|p|p.effective_pulls(q,raw));
-                if effect.repair>0{
-                    effect.applied=m.breaks>0;
-                    m.breaks=m.breaks.saturating_sub(effect.repair);
+                if effect.repair>0||effect.relief>0||effect.renew>0{
+                    // Credit only actual recovery of pre-existing damage or resources.
+                    effect.applied=false;
+                    if effect.repair>0&&m.breaks>0{
+                        effect.applied=true;m.breaks=m.breaks.saturating_sub(effect.repair);
+                    }
+                    if f.combat.is_some(){
+                        let before=(m.combat.tension,m.combat.endurance);
+                        m.combat.tension=m.combat.tension.saturating_sub(effect.relief);
+                        m.combat.endurance=m.combat.endurance.saturating_add(effect.renew).min(m.combat.endurance_max);
+                        effect.applied|=before!=(m.combat.tension,m.combat.endurance);
+                    }
                 }
                 let (effective,score)=if let Some(profile)=f.combat{
                     let result=m.combat.settle_attack(profile,f.attack,q,effective,m.id==owner&&owner_guard);
@@ -1003,7 +1016,7 @@ impl Fishery {
                     m.breaks=m.breaks.saturating_add(result.damage);
                     // Release never awards contribution or pull damage, even
                     // when a phase bonus or offensive technique is prepared.
-                    if !m.combat.productive()&&(effect.score_pct>0||effect.pulls>0||armed==11){effect.applied=false;}
+                    if !m.combat.productive()&&(effect.score_pct>0||effect.pulls>0||crate::skills::is_crew_score(armed)){effect.applied=false;}
                     (result.pulls,score*result.score_pct/100)
                 }else{(effective,score)};
                 m.score=m.score.saturating_add(score);
@@ -1019,7 +1032,7 @@ impl Fishery {
                 if let Some(profile)=f.combat{let result=m.combat.settle_attack(profile,f.attack,0,0,m.id==owner&&owner_guard);m.breaks=m.breaks.saturating_add(result.damage);}
             }
             if armed!=0{
-                if effect.applied{m.applied_skills|=1u16<<(armed-1);}
+                if effect.applied{m.applied_skills|=1u32<<(armed-1);if q>0{m.skills.last_applied=armed;}}
                 self.out.push((m.id,json!({"type":"skill_result","round":f.round,"skill":armed,"applied":effect.applied,"focus":m.skills.focus})));
             }
         }
@@ -1118,7 +1131,7 @@ impl Fishery {
                     won:m.id==winner,owner_won:winner==owner,discovery,
                 };
                 let xp=g.progression.credit(credit);
-                let learned=crate::skills::unlocked(g.master_quests.completed_mask());
+                let learned=g.learned_skills();
                 let mastery_changed=g.progression.credit_mastery(credit,m.applied_skills,learned);
                 let changed=mastery_changed||before!=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
                 self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp})));
@@ -1727,6 +1740,37 @@ mod tests {
         }
     }
     #[test]
+    fn advanced_skill_chain_uses_only_previous_applied_round_and_credits_high_bits(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(136);
+        let at=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {
+            let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            for id in [1,5,9,17]{g.master_quests.test_complete(id);}
+            g.progression.rank=3;g.progression.school_xp[0]=30;g.progression.technique_xp[4]=15;
+            let mask=g.learned_skills();g.skill_loadout.equip(0,5,mask).unwrap();g.skill_loadout.equip(1,13,mask).unwrap();g.skill_loadout.equip(2,17,mask).unwrap();
+        }
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        let round=game.fights[&1].round;
+        game.act(1,at,None,Action::UseSkill{round,skill:13},2,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].skills.armed,0);
+        game.act(1,at,None,Action::UseSkill{round,skill:17},3,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].skills.armed,0);
+        {let m=&mut game.fights.get_mut(&1).unwrap().members[0];m.skills.streak=2;}
+        game.act(1,at,None,Action::UseSkill{round,skill:5},4,false,&mut rng);
+        game.fights.get_mut(&1).unwrap().members[0].answer=Some((10,150));
+        game.resolve(1,20,&mut rng);
+        let round=game.fights[&1].round;assert_eq!(game.fights[&1].members[0].skills.last_applied,5);
+        game.act(1,at,None,Action::UseSkill{round,skill:13},21,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].skills.armed,13);
+        {let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;f.members[0].answer=Some((10,150));}
+        game.resolve(1,40,&mut rng);
+        assert_eq!(game.accounts[&key].progression.technique_xp[12],8);
+        assert_eq!(game.accounts[&key].progression.technique_xp[4],23);
+        assert_eq!(game.accounts[&key].bag.last().unwrap().2,17);
+    }
+    #[test]
     fn attack_telegraph_and_opening_are_authoritative_personal_and_round_bound(){
         use crate::combat::{Attack,Tactic,Reaction};
         let mut game=Fishery::default();let mut rng=SplitMix64(134);
@@ -2132,10 +2176,11 @@ mod tests {
         game.act(1,dock(),None,Action::Resume{token:None},0,false,&mut rng);
         let g=game.accounts.get_mut(&game.tokens[&1]).unwrap();
         g.master_quests.test_max_snapshot();
+        g.progression.rank=8;g.progression.school_xp=[150;4];g.progression.technique_xp=[75;crate::skills::COUNT];
         g.first_fish=FirstFish::Complete;g.cash=u64::MAX;g.material=u32::MAX;
         g.blank=4;g.line=4;g.supply_orders=u32::MAX;g.ferry_order=u32::MAX;g.ferry_ticket=Some(4);
         g.regional_parts=[u32::MAX;4];g.species_seen=(1<<21)-1;g.blueprints=15;g.bag.push((1_000_000,10_000,17));g.craft=Some((true,u32::MAX));
-        for b in 1..=4{let def=crate::bosses::definition(b).unwrap();g.bosses.begin(def,u32::MAX);g.bosses.clear(def);g.skill_loadout.equip(b-1,b+8,4095).unwrap();}
+        for b in 1..=4{let def=crate::bosses::definition(b).unwrap();g.bosses.begin(def,u32::MAX);g.bosses.clear(def);g.skill_loadout.equip(b-1,b+20,(1u32<<crate::skills::COUNT)-1).unwrap();}
         game.inventory(1);
         let mut frame=game.out.last().unwrap().1.clone();
         frame["count"]=json!(u64::MAX);
@@ -2156,18 +2201,18 @@ mod tests {
         assert_eq!(g.bag.len(),crate::species::COUNT);
         assert_eq!(g.species_seen,(1u32<<crate::species::COUNT)-1);
         assert_eq!(g.fittings.owned(),15);assert_eq!(g.blueprints,15);
-        assert_eq!(crate::skills::unlocked(g.master_quests.completed_mask()),4095);
+        assert_eq!(g.learned_skills(),(1u32<<crate::skills::COUNT)-1);
         assert_eq!(g.skill_loadout.slots(),[9,10,11,12]);
         assert_eq!(g.master_quests.permits(),15);assert!(g.master_quests.completed(42));
         assert_eq!(g.bosses.cleared(),15);assert!(game.boat(1)&&game.deep(1));
         assert_eq!(g.progression.rank,8);assert_eq!(g.progression.xp,16000);
-        assert_eq!(g.progression.school_xp,[150;4]);assert_eq!(g.progression.technique_xp,[75;12]);assert_eq!(g.progression.stance,0);
+        assert_eq!(g.progression.school_xp,[150;4]);assert_eq!(g.progression.technique_xp,[75;crate::skills::COUNT]);assert_eq!(g.progression.stance,0);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Bosses},1,false,&mut rng);
         assert_eq!(game.accounts[&key].bosses.cleared(),0);assert_eq!(game.accounts[&key].master_quests.permits(),15);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Progression},2,false,&mut rng);
         assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&key].master_quests.permits(),0);
         assert_eq!(game.accounts[&key].progression.xp,0);
-        assert_eq!(game.accounts[&key].progression.school_xp,[0;4]);assert_eq!(game.accounts[&key].progression.technique_xp,[0;12]);
+        assert_eq!(game.accounts[&key].progression.school_xp,[0;4]);assert_eq!(game.accounts[&key].progression.technique_xp,[0;crate::skills::COUNT]);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Fresh},3,false,&mut rng);
         assert!(!game.boat(1));assert_eq!(game.accounts[&key].cash,0);
         game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},4,false,&mut rng);

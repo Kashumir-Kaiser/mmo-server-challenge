@@ -166,7 +166,7 @@ pub enum Event{
     Catch{island:u8,catch:CatchEvent},
     Harvest{island:u8,weight:u32,species:u8},
     Equipment(GearView),
-    Technique{island:u8,skills:u16},
+    Technique{island:u8,skills:u32},
 }
 #[derive(Debug,PartialEq,Eq)]
 pub struct Reward{pub coins:u64,pub materials:u32,pub parts:u32}
@@ -214,7 +214,7 @@ impl Book{
     pub(crate) fn test_grant_permit(&mut self,id:u8){assert!((1..=4).contains(&id));self.permits|=1u8<<(id-1);}
     // Only the original twelve technique-granting quests participate.
     pub fn completed_mask(&self)->u16{
-        self.progress[..crate::skills::COUNT].iter().enumerate().fold(0,|mask,(i,p)|if p.state==State::Complete{mask|(1u16<<i)}else{mask})
+        self.progress[..crate::skills::BASE_COUNT].iter().enumerate().fold(0,|mask,(i,p)|if p.state==State::Complete{mask|(1u16<<i)}else{mask})
     }
     pub fn interact(&mut self,q:&Quest,cycle:u32,turn_in:bool,tick:u32,g:GearView)->Result<Option<Reward>,&'static str>{
         let i=(q.id-1) as usize;
@@ -268,7 +268,7 @@ impl Book{
                     },
                     (Kind::Harvest,Event::Harvest{island:here,weight,species}) if here==island&&weight>=o.min_weight&&o.species.map_or(true,|id|id==species)=>1,
                     (Kind::Equipment,Event::Equipment(g)) if g.blank>=o.min_blank&&g.line>=o.min_line=>o.goal,
-                    (Kind::Technique,Event::Technique{island:here,skills}) if here==island&&o.skill.map_or(false,|id|skills&(1u16<<(id-1))!=0)=>1,
+                    (Kind::Technique,Event::Technique{island:here,skills}) if here==island&&o.skill.map_or(false,|id|skills&(1u32<<(id-1))!=0)=>1,
                     (Kind::Discovery,Event::Equipment(g)) if o.species.map_or(false,|id|g.species_seen&(1u32<<(id-1))!=0)=>o.goal,
                     (Kind::Fitting,Event::Equipment(g)) if o.fitting.map_or(false,|id|g.fittings&(1u8<<(id-1))!=0)=>o.goal,
                     (Kind::BossClear,Event::Equipment(g))=>((g.boss_cleared&15).count_ones().min(o.goal as u32) as u8).saturating_sub(p.counts[slot]),

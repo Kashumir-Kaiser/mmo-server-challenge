@@ -4,7 +4,7 @@ import {checkLimit} from './check.js';
 import {questById} from './master-quest-ui.js';
 import {schoolMastery,techniqueMastery,techniqueCost,MASTERY_TIERS} from './progression-ui.js';
 export function validSkillState(s){
-  return Boolean(s&&Number.isSafeInteger(s.round)&&s.round>0&&Number.isInteger(s.focus)&&s.focus>=0&&s.focus<=100&&Array.isArray(s.ready)&&s.ready.length===4&&s.ready.every(t=>Number.isSafeInteger(t)&&t>=0)&&Number.isInteger(s.armed)&&(s.armed===0||skillById(s.armed))&&Number.isInteger(s.streak)&&s.streak>=0&&s.streak<=3&&Number.isInteger(s.ward)&&s.ward>=0&&s.ward<=1);
+  return Boolean(s&&Number.isSafeInteger(s.round)&&s.round>0&&Number.isInteger(s.focus)&&s.focus>=0&&s.focus<=100&&Array.isArray(s.ready)&&s.ready.length===4&&s.ready.every(t=>Number.isSafeInteger(t)&&t>=0)&&Number.isInteger(s.armed)&&(s.armed===0||skillById(s.armed))&&Number.isInteger(s.streak)&&s.streak>=0&&s.streak<=3&&Number.isInteger(s.ward)&&s.ward>=0&&s.ward<=1&&(s.last_applied==null||s.last_applied===0||!!skillById(s.last_applied)));
 }
 export function skillAvailability(inventory,state,fight,me,tick,sent,slot,pending=false,progression=null){
   const id=inventory?.skill_slots?.[slot],skill=skillById(id);
@@ -21,6 +21,9 @@ export function skillAvailability(inventory,state,fight,me,tick,sent,slot,pendin
   const role=fight.members.find(m=>m[0]===me)?.[1]??0;
   if(!(skill.roles&(1<<role)))return blocked('Wrong fishing role');
   if(skill.streak>state.streak)return blocked('Needs '+skill.streak+' consecutive hits');
+  if(skill.chain&&state.last_applied!==skill.chain)return blocked('Chain after '+skillById(skill.chain).name);
+  if(skill.advanced&&!fight.combat)return blocked('Advanced encounter only');
+  if(skill.opening&&!fight.combat?.line?.opening)return blocked('Requires a counterattack opening');
   if(skill.effect==='ward'&&state.ward)return blocked('Ward already active');
   if(seconds>0)return {...blocked('Cooldown'),seconds};
   if(state.focus<cost)return blocked('Not enough focus');
@@ -74,11 +77,11 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
     if(!dirty&&lastTick===tick&&lastSent===sent)return;
     dirty=false;lastTick=tick;lastSent=sent;
     const slots=Array.from({length:4},(_,i)=>skillAvailability(inventory,state,fight,me,tick,sent,i,!!pending,progression));
-    const key=JSON.stringify([state?.focus,state?.streak,state?.ward,state?.damage,state?.damage_limit,state?.armed,slots.map(a=>[a.skill?.id,a.cost,a.ready,a.reason,a.seconds]),feedback]);
+    const key=JSON.stringify([state?.focus,state?.streak,state?.ward,state?.damage,state?.damage_limit,state?.armed,state?.last_applied,slots.map(a=>[a.skill?.id,a.cost,a.ready,a.reason,a.seconds]),feedback]);
     if(key===stamp)return;stamp=key;
     find('skill-focus').textContent=state?String(state.focus):'—';
     find('skill-focus-meter').value=state?.focus??0;
-    find('skill-wheel-status').textContent=state?(state.ward?'Ward '+state.ward+' · ':'')+'Streak '+state.streak+' · Damage '+(state.damage??0)+(Number.isInteger(state.damage_limit)?'/'+state.damage_limit:''):'Learn techniques from the island masters.';
+    find('skill-wheel-status').textContent=state?(state.ward?'Ward '+state.ward+' · ':'')+'Streak '+state.streak+' · Damage '+(state.damage??0)+(Number.isInteger(state.damage_limit)?'/'+state.damage_limit:'')+(state.last_applied?' · Chain: '+skillById(state.last_applied).short:''):'Learn techniques from the island masters.';
     find('skill-feedback').textContent=feedback;
     for(let i=0;i<4;i++){
       const a=slots[i],b=find('skill-slot-'+i),s=a.skill;
@@ -121,7 +124,10 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
         const tm=techniqueMastery(progression,s.id),cost=techniqueCost(progression,s);
         details.textContent=cost+' focus'+(cost!==s.cost?' (−'+tm.discount+')':'')+' · '+(s.cooldown/20)+'s cooldown · '+roleText(s)+(s.streak?' · Streak '+s.streak:'');
         const proficiency=document.createElement('small');proficiency.textContent=owned?MASTERY_TIERS[tm.tier]+' proficiency · '+tm.xp+(tm.next===null?' XP · MAX':' / '+tm.next+' XP'):'';
-        req.textContent=equipped?'Equipped':owned?'Learned':'Complete '+(questById(s.quest)?.title??'school trial');
+        req.textContent=equipped?'Equipped':owned?'Learned':s.rank?'Complete '+(questById(s.quest)?.title??'school trial')+' · Rank '+(s.rank+1)+' · '+s.mastery+' school XP · '+s.proficiency+' XP in '+skillById(s.prerequisite).name:'Complete '+(questById(s.quest)?.title??'school trial');
+        if(s.chain)details.textContent+=' · Chain after '+skillById(s.chain).name;
+        if(s.opening)details.textContent+=' · Counter opening';
+        else if(s.advanced)details.textContent+=' · Advanced encounter';
         body.append(name,desc,details,proficiency,req);card.append(glyph,body);section.append(card);
       }
       return section;

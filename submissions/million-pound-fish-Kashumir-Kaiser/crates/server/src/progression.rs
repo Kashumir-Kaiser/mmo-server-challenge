@@ -164,14 +164,14 @@ impl Record {
     // completed catch, and each represented school at most once per catch.
     // Winning a catch or helping a winning owner is required; losing
     // challengers still receive ordinary XP but not school mastery.
-    pub fn credit_mastery(&mut self,e:Credit,applied:u16,learned:u16)->bool{
+    pub fn credit_mastery(&mut self,e:Credit,applied:u32,learned:u32)->bool{
         if applied&learned==0 || !(e.won||(e.role==2&&e.owner_won)) || reward(e)==0{return false;}
         let rules=&catalog().mastery;
         let Some(&gain)=e.species.checked_sub(1).and_then(|i|rules.species_credit.get(i as usize)) else{return false;};
         let mut schools=0u8;let mut changed=false;
         let mask=applied&learned;
         for i in 0..crate::skills::COUNT{
-            if mask&(1u16<<i)==0{continue;}
+            if mask&(1u32<<i)==0{continue;}
             let Some(skill)=crate::skills::definition(i as u8+1)else{continue;};
             schools|=1u8<<(skill.school-1);
             let xp=&mut self.technique_xp[i];
