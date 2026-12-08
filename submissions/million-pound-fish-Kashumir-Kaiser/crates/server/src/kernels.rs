@@ -56,27 +56,20 @@ impl Kernel {
         {
             // Only the validated dispatch type can call a feature-specific
             // function. Tests and benchmarks use select() too.
-            if self == Self::Avx512 && xs.len() == 16 {
-                // SAFETY: dispatcher verified AVX-512F, and both slices
-                // contain 16 readable floats. loadu has no alignment condition.
-                return unsafe { x86::mask16(xs.as_ptr(), ys.as_ptr(), px, py, radius_sq) };
+            if self == Self::Avx512 && xs.len() >= 8 {
+                // SAFETY: AVX-512F detected. Masked loads access only
+                // the valid lanes; 8..16 readable floats in each slice.
+                return unsafe { x86::mask512(xs.as_ptr(), ys.as_ptr(), xs.len(), px, py, radius_sq) };
             }
             if self != Self::Scalar && xs.len() >= 8 {
-                let mut out = (0u16, 0u16);
-                let blocks = xs.len() / 8;
-                for j in 0..blocks {
-                    let i = j * 8;
-                    // SAFETY: dispatcher verified AVX2; these full blocks are
-                    // within both slices, including the final full block.
-                    let (a,b) = unsafe { x86::mask8(xs[i..].as_ptr(), ys[i..].as_ptr(), px, py, radius_sq) };
-                    out.0 |= (a as u16) << i;
-                    out.1 |= (b as u16) << i;
-                }
-                let i = blocks * 8;
-                if i < xs.len() {
-                    let (a,b) = candidate_masks(&xs[i..], &ys[i..], px, py, radius_sq);
-                    out.0 |= a << i;
-                    out.1 |= b << i;
+                // SAFETY: AVX2 detected. Only complete 8-lane blocks are
+                // read; the remainder uses the independent scalar path.
+                let n = xs.len() & !7;
+                let mut out = unsafe { x86::mask256(xs.as_ptr(),ys.as_ptr(),n,px,py,radius_sq) };
+                if n < xs.len() {
+                    let (a,b) = candidate_masks(&xs[n..],&ys[n..],px,py,radius_sq);
+                    out.0 |= a << n;
+                    out.1 |= b << n;
                 }
                 return out;
             }
@@ -124,26 +117,75 @@ mod x86 {
     use super::ENTRY_SQ;
     use std::arch::x86_64::*;
 
-    // Match the scalar operation order exactly; no reciprocal approximation,
-    // no fused multiply-add, no reading past the end of a slice.
+    // The near radius is a subset of the entry radius. In this case the
+    // outer mask *is* the entry mask; skip the redundant comparison.
+    #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn mask8(xs: *const f32, ys: *const f32, px: f32, py: f32, r2: f32) -> (u8, u8) {
-        let dx = _mm256_sub_ps(_mm256_loadu_ps(xs), _mm256_set1_ps(px));
-        let dy = _mm256_sub_ps(_mm256_loadu_ps(ys), _mm256_set1_ps(py));
-        let d = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
-        let outer = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(d, _mm256_set1_ps(r2))) as u8;
-        let entry = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(d, _mm256_set1_ps(ENTRY_SQ))) as u8;
-        (outer, entry & outer)
+    unsafe fn mask8<const ONE: bool>(
+        xs: *const f32, ys: *const f32, px: __m256, py: __m256,
+        r2: __m256, entry2: __m256,
+    ) -> (u16,u16) {
+        let dx = _mm256_sub_ps(_mm256_loadu_ps(xs),px);
+        let dy = _mm256_sub_ps(_mm256_loadu_ps(ys),py);
+        let d = _mm256_add_ps(_mm256_mul_ps(dx,dx),_mm256_mul_ps(dy,dy));
+        let outer = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(d,r2)) as u16;
+        let entry = if ONE { outer } else {
+            (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(d,entry2)) as u16) & outer
+        };
+        (outer,entry)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mask256_inner<const ONE: bool>(
+        xs: *const f32, ys: *const f32, n: usize, px: f32, py: f32, r2: f32,
+    ) -> (u16,u16) {
+        // Broadcast once for both complete vectors. Preserve the exact
+        // two products and addition (no FMA/reciprocal approximations).
+        let px = _mm256_set1_ps(px);
+        let py = _mm256_set1_ps(py);
+        let r2 = _mm256_set1_ps(r2);
+        let entry2 = _mm256_set1_ps(ENTRY_SQ);
+        let (a,b) = mask8::<ONE>(xs,ys,px,py,r2,entry2);
+        if n == 16 {
+            let (c,d) = mask8::<ONE>(xs.add(8),ys.add(8),px,py,r2,entry2);
+            (a | (c << 8),b | (d << 8))
+        } else { (a,b) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn mask256(
+        xs: *const f32, ys: *const f32, n: usize, px: f32, py: f32, r2: f32,
+    ) -> (u16,u16) {
+        debug_assert!(n == 8 || n == 16);
+        if r2 <= ENTRY_SQ {
+            mask256_inner::<true>(xs,ys,n,px,py,r2)
+        } else {
+            mask256_inner::<false>(xs,ys,n,px,py,r2)
+        }
     }
 
     #[target_feature(enable = "avx512f")]
-    pub unsafe fn mask16(xs: *const f32, ys: *const f32, px: f32, py: f32, r2: f32) -> (u16, u16) {
-        let dx = _mm512_sub_ps(_mm512_loadu_ps(xs), _mm512_set1_ps(px));
-        let dy = _mm512_sub_ps(_mm512_loadu_ps(ys), _mm512_set1_ps(py));
-        let d = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
-        let outer = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d, _mm512_set1_ps(r2));
-        let entry = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d, _mm512_set1_ps(ENTRY_SQ));
-        (outer, entry & outer)
+    pub unsafe fn mask512(
+        xs: *const f32, ys: *const f32, n: usize, px: f32, py: f32, r2: f32,
+    ) -> (u16,u16) {
+        debug_assert!((8..=16).contains(&n));
+        let valid = u16::MAX >> (16-n);
+        // Masked loads do not read masked-off memory. Full blocks use
+        // ordinary unaligned loads. Mask off invalid lanes after compare.
+        let (vx,vy) = if n == 16 {
+            (_mm512_loadu_ps(xs),_mm512_loadu_ps(ys))
+        } else {
+            (_mm512_maskz_loadu_ps(valid,xs),_mm512_maskz_loadu_ps(valid,ys))
+        };
+        let dx = _mm512_sub_ps(vx,_mm512_set1_ps(px));
+        let dy = _mm512_sub_ps(vy,_mm512_set1_ps(py));
+        let d = _mm512_add_ps(_mm512_mul_ps(dx,dx),_mm512_mul_ps(dy,dy));
+        let outer = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d,_mm512_set1_ps(r2)) & valid;
+        let entry = if r2 <= ENTRY_SQ { outer } else {
+            _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d,_mm512_set1_ps(ENTRY_SQ)) & outer
+        };
+        (outer,entry)
     }
 }
 
@@ -202,6 +244,24 @@ mod tests {
                 assert_eq!(black_box(checksum), expected);
                 eprintln!("aoi={} candidates={} ns/candidate={:.3}", name, count,
                     start.elapsed().as_secs_f64() * 1e9 / count as f64);
+            }
+        }
+    }
+
+    #[test]
+    fn optimized_tail_and_entry_radius_boundaries() {
+        for name in ["scalar","avx2","avx512"] {
+            let Ok(kernel) = Dispatch::select(name) else { continue };
+            for n in 0..=LANES {
+                // Separate exact-size allocations, including partial vectors.
+                let xs: Box<[f32]> = (0..n).map(|i| match i % 4 {
+                    0 => 50., 1 => 150., 2 => 155., _ => 0.,
+                }).collect::<Vec<_>>().into_boxed_slice();
+                let ys = vec![0.;n].into_boxed_slice();
+                for r2 in [0.,2500.,ENTRY_SQ,f32::from_bits(ENTRY_SQ.to_bits()+1),24025.] {
+                    assert_eq!(kernel.masks(&xs,&ys,0.,0.,r2),
+                        candidate_masks(&xs,&ys,0.,0.,r2),"{name} n={n} r2={r2}");
+                }
             }
         }
     }

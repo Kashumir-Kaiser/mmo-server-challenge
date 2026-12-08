@@ -378,3 +378,16 @@ seeds and realistic workloads. No special-case runtime rules, fixed seed
 assumptions, profile data or precompiled binary enter the official build.
 Normal build.sh/run.sh remain unchanged; no scoring-box PGO or performance
 gain is claimed. The PGO pipeline has not yet been executed end-to-end.
+
+## Phase 6 continued: narrower near-radius SIMD and masked tails
+
+The AVX2 distance kernel broadcasts viewer coordinates and radii once
+for a full 16-lane block instead of dispatching two separate 8-lane
+calls. A compile-time Boolean specialization removes the redundant
+entry-radius comparison whenever outer radius <= entry radius. The
+AVX-512 backend uses hardware-masked loads for 8..15 lanes, with a valid
+lane mask on the result; 16 lanes use ordinary loads. Small tails still
+use scalar arithmetic. Existing CPU dispatch and exact rounded
+multiply/add comparisons are unchanged. All kernels continue to be
+checked against the scalar reference; added exact-size tail cases and
+the entry-radius boundary itself. No measured speedup is claimed.
