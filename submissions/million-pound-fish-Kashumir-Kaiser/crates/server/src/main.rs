@@ -26,6 +26,7 @@ mod fish;
 mod game;
 mod kernels;
 mod movement;
+mod training;
 #[cfg(target_os = "linux")]
 mod rx_batch;
 mod net;
@@ -69,6 +70,7 @@ fn main() {
         .unwrap_or(0);
 
     raise_fd_limit();
+    crate::training::init();
     affinity::init();
     rayon::ThreadPoolBuilder::new()
         .num_threads(workers)

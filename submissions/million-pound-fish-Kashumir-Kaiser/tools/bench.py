@@ -107,6 +107,7 @@ def stop(proc):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+    return proc.returncode
 
 def digest(path):
     h = hashlib.sha256()
@@ -133,6 +134,13 @@ def run_case(args, profile, seed, out):
         env.pop(name,None)
     env.update(settings)
     env["HOTSPOT_SEED"] = str(seed)
+    env.pop("TIDE_PGO_TRAIN", None)
+    env.pop("LLVM_PROFILE_FILE", None)
+    if args.profile_dir is not None:
+        env["TIDE_PGO_TRAIN"] = "1"
+        env["LLVM_PROFILE_FILE"] = str(args.profile_dir / f"{seed}-{profile}-%p-%m.profraw")
+        settings["TIDE_PGO_TRAIN"] = env["TIDE_PGO_TRAIN"]
+        settings["LLVM_PROFILE_FILE"] = env["LLVM_PROFILE_FILE"]
     bot_seed = seed ^ 0x5A17C0DE
     scmd = [str(server), "--bind", "127.0.0.1", "--port", str(args.port),
             "--ports", "16", "--terrain", str(args.terrain), "--transport", "udp"]
@@ -178,7 +186,13 @@ def run_case(args, profile, seed, out):
                     except subprocess.TimeoutExpired:
                         row["status"] = "timeout"
         finally:
-            stop(proc)
+            server_exit = stop(proc)
+    row["server_exit"] = server_exit
+    if args.profile_dir is not None:
+        if server_exit != 0:
+            row["status"] = "profile-shutdown-failed"
+        elif not any(args.profile_dir.glob(f"{seed}-{profile}-*.profraw")):
+            row["status"] = "profile-missing"
     row["bot_exit"] = code
     report = {}
     if (out / "referee.json").exists():
@@ -239,6 +253,8 @@ def main():
         p.add_argument("--pin-"+role, help="server role-specific CPU list (Linux)")
     p.add_argument("--server", type=Path, default=ENTRY / "target/release/tide-server")
     p.add_argument("--baseline-server", type=Path)
+    p.add_argument("--profile-dir", type=Path,
+                   help="LLVM raw profile directory; training binaries only")
     p.add_argument("--bot", type=Path, default=ROOT / "target/release/tide-bot")
     p.add_argument("--terrain", type=Path, default=ENTRY / "terrain.txt")
     p.add_argument("--out", type=Path,
@@ -265,6 +281,11 @@ def main():
             setattr(args, name, path)
             if name != "out" and not path.is_file():
                 p.error(f"missing {name}: {path}")
+    if args.profile_dir is not None:
+        args.profile_dir = args.profile_dir.resolve()
+        if "baseline" in args.profiles:
+            p.error("profile collection is for the instrumented current server only")
+        args.profile_dir.mkdir(parents=True, exist_ok=True)
     args.out.mkdir(parents=True, exist_ok=False)
     print("LOCAL comparison only: server and load generator share this machine.")
     print(f"Results: {args.out}", flush=True)

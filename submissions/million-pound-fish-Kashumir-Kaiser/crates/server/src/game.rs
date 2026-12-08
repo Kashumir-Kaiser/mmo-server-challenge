@@ -378,7 +378,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     let mut scratch = Vec::new();
     let mut samples = Vec::<[u64; 7]>::with_capacity(100);
     let (mut candidates, mut bytes) = (0, 0);
-    loop {
+    while !crate::training::requested() {
         let start = Instant::now();
         for io in &ios {
             std::mem::swap(&mut *io.inbox.lock().unwrap(), &mut scratch);

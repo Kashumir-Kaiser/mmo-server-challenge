@@ -344,3 +344,37 @@ pinning wins over Linux scheduling. Use measured p99 and referee validity.
 - Tests cover byte-identical STATE packing and shared buffer lifetime,
   pointer identity and recycling. No capacity or wall-clock gain is claimed.
 - c9d2e8f and both preceding phase-5 commits passed conformance CI.
+
+## Phase 6 continued: reproducible profile-guided optimization (local only)
+
+LLVM PGO now has a development pipeline, `tools/pgo.py`. It builds
+baseline, instrumented and profile-use executables from the same source,
+compiler and CPU target in separate directories. The instrumented server
+receives normal UDP traffic on varied seeds, exits normally on SIGTERM
+only with TIDE_PGO_TRAIN=1, and writes raw profiles at process exit.
+The harness verifies the normal exit and profile files, uses the LLVM
+profdata executable bundled with the exact Rust toolchain, and evaluates
+the optimized build on disjoint seeds against an equivalently compiled
+non-PGO executable. The profile runtime may sample/update counters across
+threads; the data is a training signal, not an exact event count.
+
+Development prerequisites: Linux/WSL2, rustup with the current entry's
+Rust toolchain, matching LLVM tools, Python 3, unmodified upstream referee.
+From the repository root:
+
+    cargo build --release --locked -p tide-bot
+    cd submissions/million-pound-fish-Kashumir-Kaiser
+    rustup component add llvm-tools-preview
+    python3 tools/pgo.py --self-test
+    python3 tools/pgo.py --train-count 500 --eval-count 2000
+
+Use a smaller workload if the local referee voids or the instrumented
+binary cannot sustain the training load. On the actual target or a
+compatible machine, compare `--target-cpu icelake-server` to generic
+compilation; do not run a CPU-specific executable on an unsupported host.
+The output directory records build configuration, raw/merged profiles,
+all logs and comparable referee results. Use independent evaluation
+seeds and realistic workloads. No special-case runtime rules, fixed seed
+assumptions, profile data or precompiled binary enter the official build.
+Normal build.sh/run.sh remain unchanged; no scoring-box PGO or performance
+gain is claimed. The PGO pipeline has not yet been executed end-to-end.
