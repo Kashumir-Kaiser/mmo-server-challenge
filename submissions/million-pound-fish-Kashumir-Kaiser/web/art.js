@@ -117,6 +117,7 @@ export function createWorldArt(ctx, mask, village) {
     }
   }
   const dryShape=(x,y)=>mainland(x,y)||Boolean(centralShape(x,y));
+  const centralRock=(x,y)=>centralCell(x,y)?.kind==='rock';
   for(const bounds of [ISLAND_BOUNDS,...centralBounds])for(let y=Math.max(0,bounds.top-2);y<=Math.min(399,bounds.bottom+2);y++)for(let x=Math.max(0,bounds.left-2);x<=Math.min(399,bounds.right+2);x++){
     if(pierPart(x,y)||['pier','slip'].includes(centralCell(x,y)?.kind))continue;
     let pattern=0;
@@ -610,7 +611,7 @@ export function createWorldArt(ctx, mask, village) {
       const d=districtCell(x,y),theme=arterialRoad(x,y)||starterProp(x,y)||pierPart(x,y)?0:d?islandIdentity(d.ix,d.iy).theme:0;
       const decor=(kind,u,v,extra={})=>c.scenery.push({kind,x:sx+u,y:sy+v,theme,seed:h,...extra});
       const region=centralCell(x,y);
-      if(oceanRock(x,y)){paintOceanRock(g,sx,sy,x,y,h);}
+      if(oceanRock(x,y)){blit(g,water[0][h%4],sx,sy);paintOceanRock(g,sx,sy,x,y,h);}
       else if(region&&m!==10){
         const i=region.island,kind=region.kind,t=i.theme,beach=centralBeach(x,y),tile=coastTile(x,y);
         if(kind==='pier'){
@@ -618,7 +619,7 @@ export function createWorldArt(ctx, mask, village) {
           if(x===i.cx+i.edge+1)decor('sign',4,2,{theme:t});
           if(x===i.cx+i.edge+2)decor('lamp',3,-14,{theme:t});
         }else{
-          if(region.height>0)paintHighland(g,sx,sy,x,y,h,region.height,centralHeight,t,(a,b)=>centralCell(a,b)?.kind==='rock',i.colors[0]);
+          if(region.height>0)paintHighland(g,sx,sy,x,y,h,region.height,centralHeight,t,centralRock,i.colors[0]);
           else if(beach||beachTransition(x,y,centralBeach))paintBeach(g,sx,sy,x,y,h,beach,centralBeach,centralShape,i.colors[0],3);
           else {
             g.fillStyle=i.colors[0];g.fillRect(sx,sy,TILE,TILE);

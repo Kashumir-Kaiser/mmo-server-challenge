@@ -8,7 +8,7 @@ import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
-import {paintProjectedFormation,paintSubmergedShelf,paintSlope} from '../web/landform-art.js';
+import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
 import {paintBeach,beachTransition} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
@@ -42,19 +42,31 @@ function groundRaster(paint){
  });
  return pixels;
 }
-// Plan-oblique terrain must have a real south face, not a ring outline.
-const solid=(x,y)=>x>=0&&x<4&&y>=0&&y<5;
-const landform=(x,y,kind='cliff')=>groundRaster(r=>paintProjectedFormation({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}},0,0,x,y,solid,kind));
-const capColors=new Set(['#9c9d89','#b2b29f','#c6c2ac','#ded1b4']);
-const wallColors=new Set(['#494f47','#606358','#777769','#8e8b7a','#a6a08c','#555b50']);
-const summit=landform(1,2),neighborSummit=landform(2,2),upperFace=landform(1,3),lowerFace=landform(1,4);
-assert(summit.every(Boolean)&&neighborSummit.every(Boolean)&&upperFace.every(Boolean)&&lowerFace.every(Boolean));
-assert(capColors.has(summit[12*32+31])&&capColors.has(neighborSummit[12*32]),'A shared interior edge must not become a wall');
-assert(wallColors.has(upperFace[24*32+16])&&wallColors.has(lowerFace[12*32+16]),'South cliff face must span cell boundaries');
-assert.equal(lowerFace[31*32+16],'#555b50','Cliff foot must end at the collision boundary');
+// Verify several actual cliff faces across a connected, multi-cell mountain.
+const solid=(x,y)=>((x-6)**2/23+(y-7)**2/35<1)||((x-10)**2/9+(y-4)**2/12<1);
+const landform=(x,y,kind='cliff',occupied=solid)=>groundRaster(r=>paintProjectedFormation({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}},0,0,x,y,occupied,kind));
+const capColors=new Set(['#a5a28a','#b7b29a','#c8c0a7','#dad0b6']);
+const wallColors=new Set(['#4d5149','#626253','#797565','#908976','#ada38d']);
+const summary=formationRelief(6,7,solid,'cliff');
+assert(summary.height>=summary.step*4,'A mountain must have several elevation tiers');
+assert.deepEqual(summary,formationRelief(7,7,solid,'cliff'),'Connected cells share one elevation field');
+const column=[];
+let caps=0,walls=0;
+for(let y=0;y<15;y++)for(let x=0;x<13;x++)if(solid(x,y)){
+ const p=landform(x,y);
+ caps+=p.filter(c=>capColors.has(c)).length;walls+=p.filter(c=>wallColors.has(c)).length;
+ if(x===6)for(let row=0;row<32;row++)column.push(p[row*32+16]);
+}
+assert(caps>1024&&walls>1024,'Distinct top and vertical surfaces');
+let faces=0,wasFace=false;
+for(const c of column){const face=wallColors.has(c);if(face&&!wasFace)faces++;wasFace=face;}
+assert(faces>=3,'Several separately exposed cliff faces along a north-south cut');
+const reliefRock=(x,y)=>(x===1&&y>=1&&y<=3)||(y===2&&x>=0&&x<=3)||(x===2&&y===3);
+const seaRelief=formationRelief(1,2,reliefRock,'sea');
+assert(seaRelief.height>=seaRelief.step*2,'Sea rocks need smaller raised tiers');
 const single=(x,y)=>x===0&&y===0;
 const reef=groundRaster(r=>paintSubmergedShelf({set fillStyle(c){this.color=c;},fillRect(u,v,w,h){r(u,v,w,h,this.color);}},0,0,0,0,single));
-assert.equal(reef[0],null,'Rounded submerged shelf should leave open water in corner');
+assert.equal(reef[0],null,'Rounded submerged shelf leaves open water in corner');
 assert(reef[16*32+16],'Shelf must have a visible interior');
 
 // Actual materials must respond to slope direction and interpolate at tile seams.

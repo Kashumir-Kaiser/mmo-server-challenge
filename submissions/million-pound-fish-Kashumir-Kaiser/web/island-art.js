@@ -1,5 +1,5 @@
 // Static terrain art and animated palm silhouettes for Ternhaven.
-import { ridgeHeight, ABYSS_CELL, beachBand, mainland } from './world-layout.js';
+import { ridgeHeight, ABYSS_CELL, beachBand, mainland, mountainCell } from './world-layout.js';
 import {paintFormation,paintSlope} from './landform-art.js';
 function islandHash(x,y){return (Math.imul(x+31,73856093)^Math.imul(y+97,19349663))>>>0;}
 function islandMix(a,b,t){const u=[1,3,5].map(i=>parseInt(a.slice(i,i+2),16)),v=[1,3,5].map(i=>parseInt(b.slice(i,i+2),16));return '#'+u.map((x,i)=>Math.round(x+(v[i]-x)*t).toString(16).padStart(2,'0')).join('');}
@@ -55,9 +55,10 @@ export function paintBeach(g,sx,sy,x,y,h,band,bandAt=beachBand,landAt=mainland,g
   else {r(u-2,v,7,2,'#ae8a60');r(u+1,v-2,2,5,'#bd9a6c');r(u,v,2,1,'#ead1a0');}
  }
 }
-export function paintHighland(g,sx,sy,x,y,h,level,height=ridgeHeight,theme=0,solid=(a,b)=>height(a,b)>=10,grass){
+export function paintHighland(g,sx,sy,x,y,h,level,height=ridgeHeight,theme=0,solid=height===ridgeHeight?mountainCell:(a,b)=>height(a,b)>=10,grass){
+ // Ground stays visible between the rounded rock contour and blocked cells.
+ paintSlope(g,sx,sy,x,y,level,height,theme,grass);
  if(solid(x,y))paintFormation(g,sx,sy,x,y,solid,'cliff');
- else paintSlope(g,sx,sy,x,y,level,height,theme,grass);
 }
 export function createPalmArt(sprite){
   return Array.from({length:3},(_,frame)=>sprite(32,44,(r,p)=>{
