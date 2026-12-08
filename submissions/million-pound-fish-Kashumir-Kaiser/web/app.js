@@ -30,6 +30,7 @@ import {fishName,speciesById} from './fish-visuals.js';
 import {createSpeciesUI} from './species-ui.js';
 import {createEquipmentUI,fittingById} from './equipment-ui.js';
 import {createTackleUI} from './tackle-ui.js';
+import {createSkiffUI} from './skiff-ui.js';
 import {createSuppliesUI} from './supplies-ui.js';
 import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,QUEST_CATEGORIES,categoryName,questStory,schoolSummary,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability} from './master-quest-ui.js';
 const $ = (id) => document.getElementById(id),
@@ -245,7 +246,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();tackleUI.reset();suppliesUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
@@ -383,8 +384,9 @@ function game(m) {
   if (m.type === 'progression') {progressionUI.receive(m.record);skillUI.receiveProgression(m.record);if(panel==='skills')skillUI.renderTree();}
   if(m.type==='supplies')suppliesUI.receive(m.record);
   if(m.type==='relics')tackleUI.receiveRelics(m.record);
+  if(m.type==='skiff')skiffUI.receive(m.record);
   if (m.type === "inventory") {
-    inventory=m;tackleUI.summary(m);suppliesUI.receiveInventory(m);
+    inventory=m;tackleUI.summary(m);suppliesUI.receiveInventory(m);skiffUI.receiveInventory(m);
     if(devMode)renderDev();
     if(ferryFinish&&m.ferry_ticket==null){ferryFinish=null;}
     if(ferryRide&&m.ferry_ticket!==ferryRide.destination)pauseFerry('Passage completed.');
@@ -444,6 +446,7 @@ function game(m) {
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
     if(m.text.startsWith("Tackle:"))tackleUI.notice(m.text);
+    if(m.text.startsWith("Skiff:"))skiffUI.notice(m.text);
     if(m.text.startsWith("Supplies:"))suppliesUI.notice(m.text);
     if(m.text.startsWith("Workshop:")){equipmentUI.notice(m.text);if(panel==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);}
     if(m.text.startsWith('Tackle merchant:')){supplyPending=null;$("guest-supply-feedback").textContent=m.text.slice(16).trim();if(panel==='master-chat')renderSupply();}
@@ -729,6 +732,7 @@ const combatUI=createCombatUI($,act);combatUI.reset();
 const speciesUI=createSpeciesUI($,art);
 const equipmentUI=createEquipmentUI($,act);
 const tackleUI=createTackleUI($,act);
+const skiffUI=createSkiffUI($,act);skiffUI.reset();
 const suppliesUI=createSuppliesUI($,act);suppliesUI.reset();
 const harborUI=createHarborUI($,art);
 const marketUI=createMarketUI($,harborUI.marketCatch,act);
@@ -1118,7 +1122,7 @@ function scene(now) {
   for(const p of crowd.display)if(p.layer===1)boats.push(p);
   art.drawBoatReflections(boats,now);
   if(fight)art.catchFish(now,W/2,H/2,fight.weight,pose,fight.species);
-  const drawSelf=()=>art.actor(W/2,H/2,selfFlags,true,'',now,0,0,motion,pose,null,{hat,blank:inventory?.blank,line:inventory?.line});
+  const drawSelf=()=>art.actor(W/2,H/2,selfFlags,true,'',now,0,0,motion,pose,null,{hat,blank:inventory?.blank,line:inventory?.line,skiffTrim:skiffUI.trimColor()});
   const focus={y:H/2,bounds:actorBounds(W/2,H/2,layer,!!pose,Boolean(selfFlags&16))};
   items.push({y:H/2,self:true,draw:drawSelf});
   // Foot-Y order remains correct. Fade only later-drawn objects that overlap
@@ -1206,6 +1210,7 @@ function scene(now) {
   $("deep").disabled=!!ferryRide||layer!==2&&!inventory?.deep;
   $("deep").textContent=layer===2?"Surface · V":"Dive · V";
   updateCastControls();
+  skiffUI.tick(now);
   suppliesUI.tick(now,!!fight&&(sent||elapsed()>checkLimit(fight.kind)));
   if(fight){combatUI.update(sent||elapsed()>checkLimit(fight.kind));advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);skillUI.update(tick,sent,now);}
   fishingUI.frame(now);

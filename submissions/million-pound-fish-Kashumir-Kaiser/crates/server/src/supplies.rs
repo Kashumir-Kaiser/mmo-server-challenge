@@ -80,7 +80,7 @@ impl Stock{
         let next=self.next(revision)?;
         let d=item(id).ok_or("Unknown recovery item.")?;
         if d.kind==Kind::Bait{return Err("Bait is not a recovery item.");}
-        if uses.this_round||uses.total>=catalog().encounter_limit{return Err("Recovery limit reached.");}
+        if uses.this_round||uses.total>=uses.limit(){return Err("Recovery limit reached.");}
         let slot=&mut self.counts[(id-1) as usize];
         if *slot==0{return Err("You do not own this supply.");}
         let (target,max,subtract)=match d.kind{
@@ -99,7 +99,11 @@ impl Stock{
     pub fn dev_everything()->Self{Self{counts:[99;COUNT],selected:0,revision:0}}
 }
 #[derive(Default,Debug)]
-pub struct Uses{pub total:u8,pub this_round:bool}
+pub struct Uses{pub total:u8,pub this_round:bool,bonus:u8}
+impl Uses{
+    pub fn with_bonus(bonus:u8)->Self{Self{bonus:bonus.min(1),..Default::default()}}
+    pub fn limit(&self)->u8{catalog().encounter_limit+self.bonus}
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -118,6 +122,19 @@ mod tests{
         assert_eq!((s.selected,s.counts[0],s.revision),(0,0,7));assert!(s.take_bait(true).is_none());
         s.counts[0]=98;assert!(s.buy(1,5,7,true,8,&mut cash).is_err());
         s.revision=u32::MAX;assert!(s.buy(1,1,u32::MAX,true,8,&mut cash).is_err());assert_eq!(cash,940);
+    }
+    #[test]
+    fn medical_locker_allows_exactly_one_extra_recovery_across_rounds(){
+        let mut s=Stock{counts:[5;COUNT],..Default::default()};
+        let mut u=Uses::with_bonus(255);let mut focus=0;let mut l=crate::combat::Line::new(0);
+        assert_eq!(u.limit(),3);
+        for rev in 0..3{
+            u.this_round=false;focus=0;assert_eq!(s.recover(4,rev,&mut u,&mut focus,&mut l),Ok(25));
+            assert!(s.recover(4,rev+1,&mut u,&mut focus,&mut l).is_err());
+        }
+        u.this_round=false;focus=0;assert!(s.recover(4,3,&mut u,&mut focus,&mut l).is_err());
+        assert_eq!((u.total,s.counts[3],s.revision),(3,2,3));
+        assert_eq!(Uses::default().limit(),2);
     }
     #[test]
     fn recovery_is_actual_bounded_and_personal(){

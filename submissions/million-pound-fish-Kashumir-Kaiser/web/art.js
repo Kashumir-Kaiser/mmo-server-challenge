@@ -1062,6 +1062,11 @@ export function createWorldArt(ctx, mask, village) {
       if(pose?.cast)customHat=[px+([0,-2,-3,1,3,1][pose.frame])-3,by-17];
       else if(fishing)customHat=[px+[2,0,-1,-3,-1][pose.f]-3,by-15+(pose.f===3?1:0)];
       blit(ctx,skiffRail[boatDir],px-17,by-13);
+      // Paint only the local hull rail, never collision or network flags.
+      if(self&&appearance?.skiffTrim){ctx.fillStyle=appearance.skiffTrim;
+        if(boatDir===1||boatDir===2)ctx.fillRect(px-8,by+4,17,2);
+        else ctx.fillRect(px-5,by+7,10,1);
+      }
     }else{
       if(pose?.cast){blit(ctx,casts[pal][pose.frame],px-15,py-24);customHat=[px+[0,-2,-3,1,3,1][pose.frame]-3,py-22];}
       else if(fishing){blit(ctx,anglers[pal][pose.f],px-13,py-22);customHat=[px+[2,0,-1,-3,-1][pose.f]-3,py-20+(pose.f===3?1:0)];}

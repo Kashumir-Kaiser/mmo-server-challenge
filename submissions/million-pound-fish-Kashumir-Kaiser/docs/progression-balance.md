@@ -78,3 +78,7 @@ All 36 component refinements together cost 21,120 coins, 768 common materials, 3
 Four mythical recipes together require an additional 10,000 coins, 170 materials, 80 regional parts, eight guardian cores and four Leviathan essence, excluding the prerequisite +3 legendary masterworks. Their benefits are contextual rather than a further global tier of upgrades. New relic state is transmitted separately; the kit tuple still has four slots and one 16-bit ownership mask. The endgame resource requirement is optional and provisional until live testing.
 
 Worst-case modeled inventory size with all four mythical slots active is 1,292 bytes including framing; the separate maximum relic record is 48 bytes including framing. Rust packet-size regressions cover both. No new state is sent on ordinary movement ticks.
+
+## Skiff outfitter economy
+
+All four utilities and three cosmetic trims cost 1,810 coins and 48 materials combined. Utilities cost 1,340 coins and 48 materials; trims cost 470 coins. Only one utility and one trim can be equipped. The five-point sounder bonus changes regional rare-fish selection only in surface water; no extra RNG draw, movement changes or new terrain access. The third recovery use has its ordinary item cost and cannot bypass round limits. The skiff is optional; these purchases are not progression gates. The four-field snapshot is separate from inventory.

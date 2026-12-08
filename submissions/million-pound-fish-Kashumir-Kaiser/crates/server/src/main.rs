@@ -26,6 +26,7 @@ mod species;
 mod equipment;
 mod tackle;
 mod supplies;
+mod skiff;
 mod skills;
 mod bosses;
 mod harbor;

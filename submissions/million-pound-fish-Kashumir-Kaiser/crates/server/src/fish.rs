@@ -62,6 +62,8 @@ pub enum Action {
     ForgeComponent { component:u8, revision:u32 },
     RefineComponent { component:u8, revision:u32 },
     EquipComponent { slot:u8, component:u8, revision:u32 },
+    BuySkiffItem { item:u8, revision:u32 },
+    EquipSkiffItem { slot:u8, item:u8, revision:u32 },
     BuySupply { item:u8, quantity:u8, revision:u32 },
     SelectBait { item:u8, revision:u32 },
     Recover { item:u8, revision:u32, round:u64 },
@@ -115,6 +117,7 @@ struct Gear {
     fittings:crate::equipment::Loadout,
     tackle:crate::tackle::Loadout,
     supplies:crate::supplies::Stock,
+    skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
     supply_orders:u32,
@@ -208,9 +211,10 @@ fn harvest_materials(weight: u32, species: u8) -> u32 {
 
 impl Gear {
     fn line_limit(&self)->u8{self.progression.line_limit(self.line).saturating_add(self.tackle.line_capacity())}
-    fn starting_focus(&self)->u8{self.progression.starting_focus().saturating_add(self.tackle.start_focus()).min(crate::skills::MAX_FOCUS)}
-    fn combat_line(&self)->crate::combat::Line{
-        crate::combat::Line::with_tackle(self.progression.attributes[2],self.tackle.endurance(),self.tackle.reel_saving(),self.tackle.reel_relief()).with_attack_relief(self.tackle.attack_relief())
+    fn starting_focus(&self,layer:u8)->u8{self.progression.starting_focus().saturating_add(self.tackle.start_focus()).saturating_add(self.skiff.effects(layer).focus).min(crate::skills::MAX_FOCUS)}
+    fn combat_line(&self,layer:u8)->crate::combat::Line{
+        let mut line=crate::combat::Line::with_tackle(self.progression.attributes[2],self.tackle.endurance(),self.tackle.reel_saving(),self.tackle.reel_relief()).with_attack_relief(self.tackle.attack_relief());
+        line.tension=line.tension.saturating_sub(self.skiff.effects(layer).tension);line
     }
     fn learned_skills(&self)->u32{crate::skills::learned(&self.master_quests,&self.progression)}
     #[cfg(feature="devtools")]
@@ -242,6 +246,7 @@ impl Gear {
         g.fittings.equip(1).expect("dev active fitting");
         g.tackle=crate::tackle::Loadout::dev_everything();
         g.supplies=crate::supplies::Stock::dev_everything();
+        g.skiff=crate::skiff::Rig::dev_everything();
         g.bag=(1..=crate::species::COUNT as u8).filter_map(crate::species::dev_sample).collect();
         g.dev_supplies();
         g
@@ -416,6 +421,10 @@ impl Fishery {
         let g = &self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
+    fn skiff(&mut self,id:u32){
+        let record=self.accounts[&self.tokens[&id]].skiff.snapshot();
+        self.out.push((id,json!({"type":"skiff","record":record})));
+    }
     fn relics(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
         self.out.push((id,json!({"type":"relics","record":record})));
@@ -434,7 +443,7 @@ impl Fishery {
     fn combat_snapshot(f:&Fight,m:&Member,g:&Gear)->Value{
         json!({"stamina":f.remaining,"stamina_max":f.phase_max.max(f.remaining),
             "intensity":f.combat.map_or(0,|p|p.intensity),"attack":f.attack,"line":m.combat,
-            "damage":m.breaks,"damage_limit":g.line_limit(),"recovery":[m.recovery.total,u8::from(m.recovery.this_round)]})
+            "damage":m.breaks,"damage_limit":g.line_limit(),"recovery":[m.recovery.total,u8::from(m.recovery.this_round)],"recovery_limit":m.recovery.limit()})
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -515,11 +524,11 @@ impl Fishery {
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
                 self.progression(id);
-                self.inventory(id);self.supplies(id);self.relics(id);
+                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);
             }
         }
         match action {
-            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); }
+            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id); }
             Action::SetStance { revision, school } => {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
@@ -567,7 +576,7 @@ impl Fishery {
                     g.bosses=crate::bosses::Record::default();
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
-                let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision);
+                let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
@@ -575,8 +584,8 @@ impl Fishery {
                     Preset::Bosses=>unreachable!(),
                 };
                 // Keep order generations monotonic across test resets.
-                g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);
-                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.notice(id,match preset{
+                g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
+                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
                     Preset::Fresh=>"Dev: Fresh player progression restored.",
@@ -750,7 +759,7 @@ impl Fishery {
                     let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                     let eligible=place.layer!=2&&region.is_some_and(|r|(1..=4).contains(&r));
                     let bias=if let Some((item,bias))=g.supplies.take_bait(eligible){bait_spent=item;bias}else{Default::default()};
-                    crate::species::select_with_bait(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),place.layer==2,g.progression.rare_bonus(),bias,rng)
+                    crate::species::select_with_bait(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),place.layer==2,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,rng)
                 };
                 let f = Fight {
                     owner: id,
@@ -764,9 +773,9 @@ impl Fishery {
                         misses:0,
                         guard_used:false,
                         applied_skills:0,
-                        skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(),..Default::default()},
-                        combat:self.accounts[&self.tokens[&id]].combat_line(),
-                        recovery:crate::supplies::Uses::default(),
+                        skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(place.layer),..Default::default()},
+                        combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),
+                        recovery:crate::supplies::Uses::with_bonus(self.accounts[&self.tokens[&id]].skiff.effects(place.layer).recovery),
                     }],
                     invites: HashSet::new(),
                     departed: HashSet::new(),
@@ -842,9 +851,9 @@ impl Fishery {
                         misses:0,
                         guard_used:false,
                         applied_skills:0,
-                        skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(),..Default::default()},
-                        combat:self.accounts[&self.tokens[&id]].combat_line(),
-                        recovery:crate::supplies::Uses::default(),
+                        skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(place.layer),..Default::default()},
+                        combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),
+                        recovery:crate::supplies::Uses::with_bonus(self.accounts[&self.tokens[&id]].skiff.effects(place.layer).recovery),
                 });
                 self.roles.insert(id, (target, role));
                 self.changed.push(id);
@@ -910,6 +919,28 @@ impl Fishery {
                     return self.notice(id,&format!("Technique: {reason}"));
                 }
                 self.out.push((id,Self::skill_snapshot(f.round,m,g)));
+            }
+            Action::BuySkiffItem { item,revision } => {
+                if !place.still||!place.shop()||self.roles.contains_key(&id){
+                    return self.notice(id,"Skiff: Stand still at a market outside a fishing encounter.");
+                }
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                if g.ferry_ticket.is_some(){return self.notice(id,"Skiff: Finish or discard your ferry ticket first.");}
+                if let Err(reason)=g.skiff.buy(item,revision,g.first_fish==FirstFish::Complete,g.progression.rank,&mut g.cash,&mut g.material){
+                    self.skiff(id);self.inventory(id);return self.notice(id,&format!("Skiff: {reason}"));
+                }
+                self.inventory(id);self.skiff(id);self.notice(id,"Skiff: Item purchased. Install it at any market.");
+            }
+            Action::EquipSkiffItem { slot,item,revision } => {
+                if !place.still||!place.shop()||self.roles.contains_key(&id){
+                    return self.notice(id,"Skiff: Stand still at a market outside a fishing encounter.");
+                }
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                if g.ferry_ticket.is_some(){return self.notice(id,"Skiff: Finish or discard your ferry ticket first.");}
+                if let Err(reason)=g.skiff.equip(slot,item,revision,g.first_fish==FirstFish::Complete){
+                    self.skiff(id);return self.notice(id,&format!("Skiff: {reason}"));
+                }
+                self.skiff(id);self.notice(id,"Skiff: Loadout updated.");
             }
             Action::BuySupply { item,quantity,revision } => {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
@@ -2024,6 +2055,46 @@ mod tests {
         assert!(game.out.iter().any(|(id,v)|*id==5&&v["type"]=="relics"&&v["record"]==json!([15,2,2])));
     }
     #[test]
+    fn skiff_modules_are_market_bound_and_effects_are_surface_only(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(147);
+        let i=&crate::harbor::islands()[0];
+        let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=4;g.blank=4;g.line=4;g.cash=2000;g.material=50;}
+        game.act(1,dock(),None,Action::BuySkiffItem{item:2,revision:0},1,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,2000);
+        game.act(1,shop,None,Action::BuySkiffItem{item:2,revision:0},2,false,&mut rng);
+        game.act(1,shop,None,Action::BuySkiffItem{item:2,revision:0},3,false,&mut rng);
+        game.act(1,shop,None,Action::EquipSkiffItem{slot:0,item:2,revision:1},4,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.skiff.snapshot()),(1780,42,(2,2,0,2)));
+        assert_eq!(g.combat_line(1).tension,12);
+        for layer in [0,2,3]{assert_eq!(g.combat_line(layer).tension,20);}
+        game.act(1,shop,None,Action::BuySkiffItem{item:3,revision:2},5,false,&mut rng);
+        game.act(1,shop,None,Action::EquipSkiffItem{slot:0,item:3,revision:3},6,false,&mut rng);
+        // Existing regional boss location is a valid surface-water cast point.
+        let b=crate::bosses::definition(1).unwrap();let (x,y)=crate::bosses::position(b);
+        let surface=Place{x,y,layer:1,still:true};
+        game.act(1,surface,None,Action::Cast,7,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].recovery.limit(),3);
+        assert_eq!(game.fights[&1].members[0].combat.tension,20);
+        game.act(1,shop,None,Action::EquipSkiffItem{slot:0,item:2,revision:4},8,false,&mut rng);
+        assert_eq!(game.accounts[&key].skiff.snapshot(),(6,3,0,4));
+        game.act(1,surface,None,Action::Leave,9,false,&mut rng);
+        let deep=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,deep,None,Action::Cast,10,false,&mut rng);
+        assert_eq!(game.fights[&1].members[0].recovery.limit(),2);
+        game.act(1,deep,None,Action::Leave,11,false,&mut rng);
+        game.act(1,shop,None,Action::BuySkiffItem{item:4,revision:4},12,false,&mut rng);
+        game.act(1,shop,None,Action::EquipSkiffItem{slot:0,item:4,revision:5},13,false,&mut rng);
+        game.act(1,shop,None,Action::BuySkiffItem{item:5,revision:6},14,false,&mut rng);
+        game.act(1,shop,None,Action::EquipSkiffItem{slot:1,item:5,revision:7},15,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!(g.starting_focus(1),70);assert_eq!(g.starting_focus(2),60);
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},16,false,&mut rng);
+        assert_eq!(game.accounts[&key].skiff.snapshot(),(30,4,5,8));
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="skiff"&&v["record"]==json!([30,4,5,8])));
+    }
+    #[test]
     fn mythical_component_crafting_and_equipping_are_market_bound_and_atomic(){
         let mut game=Fishery::default();let mut rng=SplitMix64(145);
         let i=&crate::harbor::islands()[0];
@@ -2624,6 +2695,11 @@ mod tests {
         assert!(serde_json::to_vec(frame).unwrap().len()+3<=tide::udp::REL_MAX);
     }
     #[test]
+    fn skiff_snapshot_fits_reliable_lane(){
+        let frame=json!({"type":"skiff","record":[127,4,7,u32::MAX]});
+        assert!(serde_json::to_vec(&frame).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
     fn maximum_relic_snapshot_fits_reliable_lane(){
         let frame=json!({"type":"relics","record":[15,99,u32::MAX]});
         assert!(serde_json::to_vec(&frame).unwrap().len()+3<=tide::udp::REL_MAX);
@@ -2661,6 +2737,7 @@ mod tests {
         assert_eq!(g.fittings.owned(),15);assert_eq!(g.blueprints,15);
         assert_eq!(g.tackle.snapshot(8),(65535,[0;4],0,8));
         assert_eq!(g.tackle.relic_snapshot(),(15,99,0));
+        assert_eq!(g.skiff.snapshot(),(127,0,0,0));
         assert_eq!(g.tackle.refinement_snapshot(),(0,[99;4]));
         assert_eq!(g.supplies.snapshot().stock,[99;crate::supplies::COUNT]);
         assert_eq!(g.learned_skills(),crate::skills::ALL_MASK);
@@ -2676,6 +2753,7 @@ mod tests {
         assert_eq!(game.accounts[&key].progression.xp,0);
         assert_eq!(game.accounts[&key].tackle.snapshot(0).0,0);
         assert_eq!(game.accounts[&key].tackle.refinement_snapshot(),(0,[0;4]));
+        assert_eq!(game.accounts[&key].skiff.snapshot().0,0);
         assert_eq!(game.accounts[&key].tackle.relic_snapshot().0,0);assert_eq!(game.accounts[&key].tackle.relic_snapshot().1,0);
         assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0;crate::supplies::COUNT]);
         assert_eq!(game.accounts[&key].progression.school_xp,[0;4]);assert_eq!(game.accounts[&key].progression.technique_xp,[0;crate::skills::COUNT]);
