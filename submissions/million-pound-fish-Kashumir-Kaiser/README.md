@@ -58,6 +58,7 @@ node tools/check-master-quests.mjs
 node tools/check-species.mjs
 node tools/check-fittings.mjs
 node tools/check-skills.mjs
+node tools/check-bosses.mjs
 node tools/check-art.mjs
 ../../target/release/tide-bot --port 7000 --seed 42 --terrain terrain.txt --mode check --count 200 --secs 120
 ```

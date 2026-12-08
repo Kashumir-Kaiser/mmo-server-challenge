@@ -753,9 +753,9 @@ impl Fishery {
                 // Skill wards and crew protection take priority over the
                 // once-per-encounter fitting guard. Risk damage is separate.
                 if !effect.guard&&!(m.id==owner&&owner_guard)&&!crate::equipment::absorb_miss(g.fittings.equipped(),&mut m.guard_used){
-                    m.breaks=m.breaks.saturating_add(1+phase.map_or(0,|p|p.miss_damage));
+                    m.breaks=m.breaks.saturating_add(1);
                 }
-                m.breaks=m.breaks.saturating_add(effect.extra_damage);
+                m.breaks=m.breaks.saturating_add(effect.extra_damage+phase.map_or(0,|p|p.miss_damage));
             }
             if armed!=0{
                 if effect.applied{m.applied_skills|=1u16<<(armed-1);}

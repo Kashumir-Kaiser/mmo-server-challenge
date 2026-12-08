@@ -1,9 +1,10 @@
 // Each non-legendary species has a unique silhouette/palette/pattern.
-// Bake 16 x 5 frames into a single 190 x 320 atlas, then only blit.
+// Bake all ordinary and regional boss frames into one 190 x 420 atlas.
+// The legacy Leviathan keeps its dedicated phase atlas.
 import {SPECIES,speciesById} from './fish-visuals.js';
 const W=38,H=20,FRAMES=5;
 export function createSpeciesArt(){
-  const atlas=Object.assign(document.createElement('canvas'),{width:W*FRAMES,height:H*16});
+  const atlas=Object.assign(document.createElement('canvas'),{width:W*FRAMES,height:H*SPECIES.length});
   const g=atlas.getContext('2d');g.imageSmoothingEnabled=false;
   for(const s of SPECIES){
     if(s.region===5)continue;
@@ -63,6 +64,11 @@ export function createSpeciesArt(){
       else if(s.pattern==='horn'){p([[28,6],[31,1],[32,7]],accent);r(x,y+2,w,1,accent);}
       else if(s.pattern==='lightning'){r(x+5,y,4,1,accent);r(x+3,y+1,4,1,accent);r(x+6,y+2,4,1,accent);r(x+4,y+3,3,1,accent);}
       else{r(x+3,y,1,5,accent);r(x+1,y+2,5,1,accent);r(x+8,y+1,2,1,accent);}
+      // Each regional boss has an individual silhouette detail.
+      if(s.boss===1){p([[25,6],[26,0],[29,0],[30,6]],accent);p([[32,6],[35,2],[35,8]],accent);r(14,10,10,1,belly);}
+      if(s.boss===2){r(16,6,4,3,ink);r(24,10,5,3,ink);r(18,7,1,1,belly);r(26,11,1,1,belly);p([[7,8],[3,1],[1,0],[3,8]],accent);}
+      if(s.boss===3){for(const [a,b] of [[14,6],[20,4],[25,7],[18,10]]){r(a,b,3,3,ink);r(a+1,b+1,1,1,accent);}p([[15,4],[17,0],[19,4]],accent);}
+      if(s.boss===4){p([[18,7],[20,0],[24,0],[26,7]],accent);r(30,12,5,1,ink);r(31,13,1,1,belly);r(33,13,1,1,belly);}
       r(eye[0],eye[1],2,2,'#1e3137');r(eye[0],eye[1],1,1,'#fff0ce');
     }
   }
@@ -71,5 +77,7 @@ export function createSpeciesArt(){
     const f=((frame%FRAMES)+FRAMES)%FRAMES;
     ctx.drawImage(atlas,f*W,(id-1)*H,W,H,Math.round(x),Math.round(y),W*scale,H*scale);return true;
   }
-  return {blit};
+  function centered(ctx,id,frame,x,y,scale=1){return blit(ctx,id,frame,x-W*scale/2,y-H*scale/2,scale);}
+  function portrait(ctx,id,w,h){return centered(ctx,id,0,w/2,h/2,Math.max(1,Math.min(3,Math.floor(Math.min(w/W,h/H)))));}
+  return {blit,centered,portrait};
 }

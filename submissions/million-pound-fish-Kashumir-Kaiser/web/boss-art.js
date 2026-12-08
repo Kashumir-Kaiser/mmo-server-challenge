@@ -2,7 +2,30 @@
 // performance, never the reverse. No collision, timing or scoring changes.
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 const wave=t=>.5-.5*Math.cos(t*2*Math.PI);
-export const landingDuration=weight=>weight===1000000?1800:780;
+import {bossBySpecies} from './boss-catalog.js';
+export const landingDuration=(weight,species)=>weight===1000000?1800:bossBySpecies(species)?1400:780;
+// Regional bosses use large sprites and phase-specific, school-colored wakes.
+export function regionalBossPose(now,age,layer,pulseAt,stage,stageAge,species){
+  const b=bossBySpecies(species);stage=clamp(Math.trunc(stage),0,2);
+  const t=Math.max(0,stageAge),speed=[1,0.72,0.9,1.36][b.id-1];
+  const surge=wave(t*speed/[1700,1100,800][stage]),roll=Math.sin(t*speed/[400,280,190][stage]);
+  const feedback=clamp(1-(now-pulseAt)/450,0,1),tension=clamp(.52+stage*.12+.2*surge+.12*feedback,0,1);
+  return {cast:false,load:1,tension,f:tension>.72?3:2,scale:3,extension:1,feedback,phase:age,dx:80+18*surge-6*feedback,dy:23+roll*(8+stage*5),tail:Math.floor(t*speed/[155,110,80][stage])%5,bossStage:stage,stageAge:t,hookOffset:48};
+}
+const regionalColors=['#e3ae66','#b7cee3','#9dd4a0','#b2a8ef'];
+export function drawRegionalWake(ctx,x,y,pose,species){
+  const b=bossBySpecies(species);if(!b)return;
+  const t=pose.stageAge??0,stage=pose.bossStage??0,c=regionalColors[b.id-1],r=46+stage*7;
+  ctx.fillStyle=c;
+  for(let i=0;i<12;i++){
+    const a=i*Math.PI/6+t*.002*(b.id===4?2:1),px=Math.round(x+Math.cos(a)*r),py=Math.round(y+Math.sin(a)*(15+stage*4));
+    if(b.id===3&&stage>0){ctx.fillRect(px,py,2,2);ctx.fillRect(px+2,py+1,3,1);}
+    else if(b.id===4){ctx.fillRect(px,py,4,1);ctx.fillRect(px+3,py-2,1,2);}
+    else if(b.id===2){ctx.fillRect(px,py,3,1);ctx.fillRect(Math.round(2*x-px),py+4,2,1);}
+    else{ctx.fillRect(px,py,2,1);ctx.fillRect(px+1,py-1,1,3);}
+  }
+}
+
 export function bossPose(now,age,layer,pulseAt,stage=0,stageAge=age){
   stage=clamp(Math.trunc(stage),0,2);
   const t=Math.max(0,stageAge),feedback=clamp(1-(now-pulseAt)/500,0,1);

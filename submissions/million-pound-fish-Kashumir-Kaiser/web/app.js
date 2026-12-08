@@ -927,7 +927,7 @@ function scene(now) {
     if(fight.phase!==visualFight.stage){visualFight.stage=fight.phase;visualFight.stageAt=now;visualFight.pulseAt=now;}
     if(fight.remaining<visualFight.remaining)visualFight.pulseAt=now;
     visualFight.remaining=fight.remaining;
-    pose=art.fishingPose(now,fight.weight,now-visualFight.at,layer,visualFight.pulseAt,visualFight.stage,now-visualFight.stageAt);
+    pose=art.fishingPose(now,fight.weight,now-visualFight.at,layer,visualFight.pulseAt,visualFight.stage,now-visualFight.stageAt,fight.species);
     art.catchFish(now,W/2,H/2,fight.weight,pose,fight.species);
   }else{
     if(castRequest.expire(now))note("No casting confirmation received. Try again.");
@@ -952,7 +952,7 @@ function scene(now) {
   skillUI.drawPulse(ctx,W/2,H/2,now);
   if(visualLanding){
     art.landed(now,W/2,H/2,visualLanding.weight,now-visualLanding.at,visualLanding.species);
-    if(now-visualLanding.at>landingDuration(visualLanding.weight))visualLanding=null;
+    if(now-visualLanding.at>landingDuration(visualLanding.weight,visualLanding.species))visualLanding=null;
   }
   art.finishWorld();
   for(const label of labels)label();

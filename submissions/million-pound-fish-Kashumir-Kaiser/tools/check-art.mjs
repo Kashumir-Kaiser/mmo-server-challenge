@@ -113,7 +113,7 @@ for(const w of familyWeights.values()){a.fishPortrait({width:114,height:60,getCo
 const beforeSpecies=canvases;
 for(const s of SPECIES){
   a.fishPortrait({width:114,height:60,getContext:()=>fake()},s.min,s.id);
-  const pose=a.fishingPose(1500,s.min,1500,1);a.catchFish(1500,192,128,s.min,pose,s.id);a.landed(400,192,128,s.min,400,s.id);
+  const pose=a.fishingPose(1500,s.min,1500,1,-Infinity,0,1500,s.id);a.catchFish(1500,192,128,s.min,pose,s.id);a.landed(400,192,128,s.min,400,s.id);
 }
 assert.equal(canvases,beforeSpecies,'Species rendering must reuse cached atlases');
 // All four underwater depth zones and transitions, using the real terrain.
@@ -265,6 +265,6 @@ assert.equal(shoreCanvases,1,'One shared shoreline canvas only');
 assert.equal(shoreWrites,bakedShoreWrites,'Shoreline must never be rasterized again');
 assert(shoreBlits>0,'Shared coastline texture must be reused');
 // Two fixed cached atlases were added: masters (256x176) and named fish
-// (190x320). The existing chunk pool and shoreline atlas caps stay unchanged.
+// (190x420). The existing chunk pool and shoreline atlas caps stay unchanged.
 assert(canvases<=20,'Canvas allocation cap exceeded');
 console.log('Renderer smoke passed; '+canvases+' allocated canvases including atlas; '+draws+' finite draw calls.');

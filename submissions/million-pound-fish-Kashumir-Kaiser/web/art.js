@@ -3,7 +3,8 @@
 import { fishFamily } from './fish-visuals.js';
 import {createSpeciesArt} from './species-art.js';
 import { createDeepArt } from './deep-art.js';
-import { createBossArt, bossPose, landingDuration } from './boss-art.js';
+import { createBossArt, bossPose, regionalBossPose, drawRegionalWake, landingDuration } from './boss-art.js';
+import {bossBySpecies,bossNear} from './boss-catalog.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { villageFill, createVillageFillArt } from './village-fill.js';
@@ -514,8 +515,9 @@ export function createWorldArt(ctx, mask, village) {
   function fishPortrait(target,weight,species){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
     if(weight===1000000){bossArt.portrait(g,target.width,target.height);return;}
+    if(speciesArt.portrait(g,species,target.width,target.height))return;
     const s=fish[fishFamily(weight)][0],scale=Math.max(1,Math.min(3,Math.floor(Math.min(target.width/s.w,target.height/s.h))));
-    if(!speciesArt.blit(g,species,0,(target.width-s.w*scale)/2,(target.height-s.h*scale)/2,scale))blit(g,s,(target.width-s.w*scale)/2,(target.height-s.h*scale)/2,scale);
+    blit(g,s,(target.width-s.w*scale)/2,(target.height-s.h*scale)/2,scale);
   }
 
   // The bounded chunk cache keeps static terrain/decoration off the frame's draw loop.
@@ -702,7 +704,10 @@ export function createWorldArt(ctx, mask, village) {
         const tile=coastTile(x,y);
         paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
-        if(!submerged&&m===2&&centralShoalAt((x+.5)*25,(y+.5)*25,1)){
+        if(!submerged&&m===2&&bossNear((x+.5)*25,(y+.5)*25,1)){
+          g.fillStyle='#c69f62';g.fillRect(sx+7+h%12,sy+9,4,1);g.fillStyle='#edd29b';g.fillRect(sx+12,sy+20,2,2);
+          c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
+        }else if(!submerged&&m===2&&centralShoalAt((x+.5)*25,(y+.5)*25,1)){
           g.fillStyle='#6fbba0';g.fillRect(sx+4+h%9,sy+5+(h>>>8)%15,4,1);g.fillStyle='#bddcbd';g.fillRect(sx+20,sy+18,2,1);
           c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
         }else if(!submerged&&(m===2||m===6)&&!tile?.band&&h%5===0)c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
@@ -893,10 +898,11 @@ export function createWorldArt(ctx, mask, village) {
     }
   }
   // Purely visual rhythm: no hit timing, RNG, check or physical force changes.
-  function fishingPose(now,weight,age,layer,pulseAt=-Infinity,bossStage=0,stageAge=age){
+  function fishingPose(now,weight,age,layer,pulseAt=-Infinity,bossStage=0,stageAge=age,species){
     const load=clamp(Math.log10(Math.max(1,weight))/6,0,1);
     if(age<CAST_MS)return castPose(now,age,layer);
     if(weight===1000000)return bossPose(now,age,layer,pulseAt,bossStage,stageAge);
+    if(bossBySpecies(species))return regionalBossPose(now,age,layer,pulseAt,bossStage,stageAge,species);
     const phase=Math.max(0,age-CAST_MS),cast=false;
     const rhythm=wave(phase/(1850+load*1150));
     const surge=wave(phase/(640+load*430));
@@ -1021,7 +1027,8 @@ export function createWorldArt(ctx, mask, village) {
     if(weight===1000000){bossArt.drawEncounter(ctx,x,y,pose);return;}
     const s=fish[fishFamily(weight)][pose.tail],scale=pose.scale;
     const px=x+pose.dx,py=y+pose.dy;
-    if(!speciesArt.blit(ctx,species,pose.tail,px-s.w*scale/2,py-s.h*scale/2,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
+    if(bossBySpecies(species))drawRegionalWake(ctx,px,py,pose,species);
+    if(!speciesArt.centered(ctx,species,pose.tail,px,py,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     // Fin and tail spray strengthens with the visual pull. No particle objects.
     if(pose.tension>.4){
       const count=pose.load>.85?8:4;
@@ -1034,11 +1041,11 @@ export function createWorldArt(ctx, mask, village) {
     }
   }
   function landed(now,x,y,weight,age,species){
-    if(age<0||age>landingDuration(weight))return;
+    if(age<0||age>landingDuration(weight,species))return;
     if(weight===1000000){bossArt.landed(ctx,x,y,age);return;}
-    const t=age/780,scale=1,s=fish[fishFamily(weight)][Math.floor(age/95)%5];
+    const t=age/landingDuration(weight,species),scale=bossBySpecies(species)?2:1,s=fish[fishFamily(weight)][Math.floor(age/95)%5];
     const px=x+55*(1-t),py=y+18*(1-t)-Math.sin(Math.PI*t)*28;
-    if(!speciesArt.blit(ctx,species,Math.floor(age/95)%5,px-s.w*scale/2,py-s.h*scale/2,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
+    if(!speciesArt.centered(ctx,species,Math.floor(age/95)%5,px,py,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
     if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
   }
   return {masterPortrait:masterArt.portrait,world,town,npcNear,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
