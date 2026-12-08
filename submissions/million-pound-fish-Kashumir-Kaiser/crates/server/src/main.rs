@@ -16,6 +16,7 @@
 mod fish;
 mod quest;
 mod species;
+mod equipment;
 mod harbor;
 mod game;
 mod net;

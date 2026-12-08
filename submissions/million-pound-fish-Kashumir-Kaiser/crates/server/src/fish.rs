@@ -53,6 +53,8 @@ pub enum Action {
     Sell,
     Harvest,
     Craft { part: String },
+    Forge { fitting:u8 },
+    EquipFitting { fitting:u8 },
     Claim,
 }
 pub fn command(bytes: &[u8]) -> Option<Action> {
@@ -88,6 +90,7 @@ struct Gear {
     species_seen:u32,
     regional_parts:[u32;4],
     blueprints:u8,
+    fittings:crate::equipment::Loadout,
     landed: bool,
     first_fish: FirstFish,
     master_quests: crate::quest::Book,
@@ -103,6 +106,8 @@ struct Member {
     score: u32,
     answer: Option<(u16, u16)>,
     breaks: u8,
+    misses:u8,
+    guard_used:bool,
 }
 struct Fight {
     owner: u32,
@@ -312,7 +317,7 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
@@ -478,6 +483,8 @@ impl Fishery {
                         score: 10,
                         answer: None,
                         breaks: 0,
+                        misses:0,
+                        guard_used:false,
                     }],
                     invites: HashSet::new(),
                     departed: HashSet::new(),
@@ -534,6 +541,8 @@ impl Fishery {
                     score: 0,
                     answer: None,
                     breaks: 0,
+                        misses:0,
+                        guard_used:false,
                 });
                 self.roles.insert(id, (target, role));
                 self.changed.push(id);
@@ -558,6 +567,26 @@ impl Fishery {
                 if f.members.iter().all(|m| m.answer.is_some()) {
                     self.resolve(owner, tick, rng)
                 }
+            }
+            Action::Forge { fitting } => {
+                let Some(def)=crate::equipment::definition(fitting)else{return self.notice(id,"Workshop: Unknown fitting.");};
+                if !place.still||self.roles.contains_key(&id)||crate::quest::shop_region(place.x,place.y,place.layer)!=Some(def.region){
+                    return self.notice(id,"Workshop: Forge this fitting at its island market while standing still.");
+                }
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                if g.first_fish!=FirstFish::Complete{return self.notice(id,"Workshop: Earn your skiff license first.");}
+                if let Err(reason)=g.fittings.forge(fitting,g.blueprints,g.blank,g.line,&mut g.cash,&mut g.material,&mut g.regional_parts){
+                    return self.notice(id,&format!("Workshop: {reason}"));
+                }
+                self.inventory(id);self.notice(id,"Workshop: Fitting forged. Equip it at any market.");
+            }
+            Action::EquipFitting { fitting } => {
+                if !place.still||!place.shop()||self.roles.contains_key(&id){
+                    return self.notice(id,"Workshop: Change fittings at a market when not fishing.");
+                }
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                if let Err(reason)=g.fittings.equip(fitting){return self.notice(id,&format!("Workshop: {reason}"));}
+                self.inventory(id);self.notice(id,if fitting==0{"Workshop: Fitting removed."}else{"Workshop: Fitting equipped."});
             }
             Action::Sell | Action::Harvest | Action::Craft { .. } | Action::Claim => {
                 if !place.shop() {
@@ -625,10 +654,13 @@ impl Fishery {
             let m = &mut f.members[i];
             let g = &self.accounts[&self.tokens[&m.id]];
             if let Some((_, q)) = m.answer.filter(|a| a.1 > 0) {
-                m.score += [100, 70, 50, 35, 25][rank] * q as u32 / 100;
-                f.remaining = f.remaining.saturating_sub(1 + g.blank as u32)
+                let score=[100, 70, 50, 35, 25][rank] * q as u32 / 100;
+                let (score,pulls)=crate::equipment::success(g.fittings.equipped(),m.role,q,score,1+g.blank as u32);
+                m.score += score;
+                f.remaining = f.remaining.saturating_sub(pulls);
             } else {
-                m.breaks += 1;
+                m.misses=m.misses.saturating_add(1);
+                if !crate::equipment::absorb_miss(g.fittings.equipped(),&mut m.guard_used){m.breaks+=1;}
             }
         }
         if f.remaining == 0 && f.weight == 1_000_000 && f.phase < 2 {
@@ -674,7 +706,7 @@ impl Fishery {
                     v
                 };
                 if let Some(island)=region {
-                    g.master_quests.credit(crate::quest::Event::Catch{island,catch:crate::quest::CatchEvent{won:m.id==winner,owner_won:winner==owner,weight:f.weight,species:f.species,breaks:m.breaks,role:m.role,score:m.score,total}});
+                    g.master_quests.credit(crate::quest::Event::Catch{island,catch:crate::quest::CatchEvent{won:m.id==winner,owner_won:winner==owner,weight:f.weight,species:f.species,breaks:m.misses,role:m.role,score:m.score,total}});
                 }
                 self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash})));
                 self.inventory(m.id);
@@ -952,6 +984,35 @@ mod tests {
         game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},23,false,&mut rng);
         assert_eq!(game.accounts[&token].regional_parts,[3,0,0,0]);
         assert_eq!(game.accounts[&token].blueprints,1);
+    }
+    #[test]
+    fn forge_is_regional_equip_is_safe_and_guard_does_not_hide_misses(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(89);
+        let i=&crate::harbor::islands()[1];
+        let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        {
+            let g=game.accounts.get_mut(&token).unwrap();g.first_fish=FirstFish::Complete;
+            g.cash=200;g.material=8;g.regional_parts=[5;4];g.blueprints=2;g.line=1;
+        }
+        game.act(1,dock(),None,Action::Forge{fitting:2},1,false,&mut rng);
+        assert_eq!(game.accounts[&token].cash,200);
+        game.act(1,shop,None,Action::Forge{fitting:2},2,false,&mut rng);
+        game.act(1,shop,None,Action::Forge{fitting:2},3,false,&mut rng);
+        let g=&game.accounts[&token];assert_eq!(g.cash,50);assert_eq!(g.material,2);assert_eq!(g.regional_parts,[5,0,5,5]);assert_eq!(g.fittings.owned(),2);
+        game.act(1,shop,None,Action::EquipFitting{fitting:2},4,false,&mut rng);
+        let (x,y,layer)=crate::harbor::arrival(2).unwrap();let pier=Place{x,y,layer,still:true};
+        game.act(1,pier,None,Action::Cast,5,false,&mut rng);
+        game.act(1,shop,None,Action::EquipFitting{fitting:0},6,false,&mut rng);
+        assert_eq!(game.accounts[&token].fittings.equipped(),2);
+        game.resolve(1,20,&mut rng);let f=&game.fights[&1];
+        assert_eq!(f.members[0].misses,1);assert_eq!(f.members[0].breaks,0);assert!(f.members[0].guard_used);
+        game.resolve(1,40,&mut rng);let f=&game.fights[&1];
+        assert_eq!(f.members[0].misses,2);assert_eq!(f.members[0].breaks,1);
+        game.disconnect(1);
+        game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},41,false,&mut rng);
+        assert_eq!(game.accounts[&token].fittings.equipped(),2);
     }
     #[test]
     fn retired_trace_never_scores() {

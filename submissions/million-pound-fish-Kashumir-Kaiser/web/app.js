@@ -19,6 +19,7 @@ import {CENTRAL_ISLANDS,centralAt,centralPort,centralShop,centralShopAt,centralP
 import {MASTERS,masterNear,masterForIsland,masterPosition} from './masters.js';
 import {fishName,speciesById} from './fish-visuals.js';
 import {createSpeciesUI} from './species-ui.js';
+import {createEquipmentUI,fittingById} from './equipment-ui.js';
 import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide} from './master-quest-ui.js';
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -97,6 +98,7 @@ function showPanel(id){
   $("panel").dataset.panel=id;
   if(id==="skills")$("skill-timer-note").hidden=!fight;
   if(id==="ferry")renderFerry();
+  if(id==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);
   if(id==="master-chat")renderMaster();
   $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Nearby anglers",chart:"Harbor chart","head-chat":"Old Tern · Village head",skills:"Skill tree",ferry:"Inter-island ferry","master-chat":activeMaster?.name??"Fishing master"}[id];
   if(id==="inventory"){selectLedger("creel");act("bag",{page:0});const slot=$("inventory").querySelector('[data-slot="0"]');if(slot){slot.focus({preventScroll:true});return;}}
@@ -185,7 +187,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;schoolLedgerStamp="";speciesUI.reset();harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
     $("enter-harbor").disabled = false;
@@ -318,6 +320,7 @@ function game(m) {
       renderMasterProgress();
     }
     if(panel==="ferry")renderFerry();
+    if(panel==="shop")equipmentUI.render(m,layer===3?centralAt(x,y)?.id??0:0);
     harborUI.inventory(m);pack.update(m);
     if(panel==="inventory")act("bag",{page:bagPage});
     for (const part of ["blank", "line"]) {
@@ -351,6 +354,7 @@ function game(m) {
   if (m.type === "notice") {
     castRequest.reject(m.text);
     questUI.notice(m.text);
+    if(m.text.startsWith("Workshop:")){equipmentUI.notice(m.text);if(panel==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);}
     if(panel==='master-chat'&&m.text.startsWith('School training:')){masterPending=null;$("master-quest-feedback").textContent=m.text.slice(17).trim();renderMasterProgress();}
     if(panel==="ferry"){
       $("ferry-feedback").textContent=m.text;
@@ -618,6 +622,7 @@ const pack=fieldPack($,art);pack.reset();
 const nameFor=id=>id===me?"You":peers.get(id)?.name||"Angler "+id;
 const fishingUI=createFishingUI($,(canvas,weight,species)=>art.fishPortrait(canvas,weight,species));
 const speciesUI=createSpeciesUI($,art);
+const equipmentUI=createEquipmentUI($,act);
 const harborUI=createHarborUI($,art);
 const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
 questUI.reset();
@@ -631,6 +636,8 @@ function updateGearArt(){
   const blank=inventory?.blank??0,line=inventory?.line??0,look=equipmentLook(blank,line);
   paintGear($('gear-art'),blank,line);paintGear($('shop-gear-art'),blank,line);
   $('gear-material').textContent=look.blank.name+' blank · '+look.line.name+' line';
+  const fitting=fittingById(inventory?.fitting);
+  if(fitting)$('gear-material').textContent+=' · '+fitting.name;
   $('shop-gear-material').textContent=$('gear-material').textContent;
 }
 function updateHat(){
@@ -926,6 +933,7 @@ function scene(now) {
       renderMasterProgress();
     }
     if(panel==='inventory'&&ledgerTab==='quests')renderSchoolLedger();
+    if(panel==='shop')equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0,now);
   }
   if(now-mapAt>=140){
     let target=seekHead?{x:d.x-75,y:d.y+75,label:"Old Tern"}:

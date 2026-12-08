@@ -361,3 +361,12 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .species-card[data-rarity=Rare] small,[data-rarity=Rare] #fight-title{color:#dcb7ed;}
 .species-card[data-rarity=Legendary] small{color:#f4ce83;}
 .species-card[data-rarity=Uncommon] small{color:#a9d5ba;}
+
+.fitting-equipped{display:flex;flex-wrap:wrap;align-items:center;gap:8px;background:#24474b;padding:8px;border:1px solid #6b8880;}
+.fitting-equipped b{flex:1;}
+.fitting-card{border:1px solid #4d6e6c;background:#234247;padding:10px;margin:7px 0;}
+.fitting-card p{font-size:.85em;margin:6px 0;line-height:1.4;}
+.fitting-card small{display:block;margin:6px 0;}
+.fitting-card button{width:100%;margin-top:4px;}
+.fitting-card[data-state=equipped]{border-color:#bda878;}
+.fitting-card[data-state=locked]{opacity:.78;}
