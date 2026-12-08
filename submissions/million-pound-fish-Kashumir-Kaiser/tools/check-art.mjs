@@ -9,7 +9,7 @@ import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
 import {cottageLook,paintCottage} from '../web/village-fill.js';
-import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen} from '../web/village-ground.js';
+import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen,villagePlace} from '../web/village-ground.js';
 import {coastalThemes} from '../web/coastal-art.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from '../web/vegetation-art.js';
 import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
@@ -189,6 +189,20 @@ for(const path of rural.paths.values()){
 }
 for(const [x,y,k] of STARTER_TOWN.props)if(k==='home'||k==='cottage')assert(rural.pathAt(x,y+1).links.some(l=>l.door));
 for(let i=0;i<20;i++){assert(groundRaster(r=>paintVillageGrass(r,335+i,321,i%2===0)).every(Boolean));groundRaster(r=>paintVillageDoorstep(r));}
+// Check actual plant centers through both horizontal and vertical tile edges.
+const field={x:10,y:10,w:3,h:3,kind:'cabbage'};
+const fieldRaster=new Array(96*96).fill(null);
+for(let y=10;y<13;y++)for(let x=10;x<13;x++){
+ const p=groundRaster(r=>paintVillagePlot(r,{kind:'field',field},x,y));
+ for(let v=0;v<32;v++)for(let u=0;u<32;u++)fieldRaster[((y-10)*32+v)*96+(x-10)*32+u]=p[v*32+u];
+}
+for(let y=8;y<=88;y++)for(let x=8;x<=88;x++)if(x%12===6&&y%11===3)assert.equal(fieldRaster[y*96+x],'#b2bf7a','Crop row interrupted at tile edge');
+assert.equal(villagePlace(377,305,'Other'),'Village Green');
+assert.equal(villagePlace(386,305,'Other'),'Fishing Quay');
+assert.equal(villagePlace(386,330,'Other'),'Ferry Landing');
+assert.equal(villagePlace(345,329,'Other'),'Orchard Hamlet');
+assert.equal(villagePlace(345,346,'Other'),'Garden Hamlet');
+assert.equal(villagePlace(20,20,'Other'),'Other');
 const a=createWorldArt(fake(),mask,village);
 const overhang=veg.all.find(p=>crossed.get(p.vegetationId)>1&&p.kind==='palm');
 const canopyItems=a.world(0,(overhang.x+overhang.w/2)/1.28,(overhang.y+overhang.h/2)/1.28,0,true,DAY_MS*.5);

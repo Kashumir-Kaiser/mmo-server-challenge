@@ -11,7 +11,7 @@ const themes=[
   {name:'Moonstone',roof:'#8b91b1',leaves:['#3e6264','#557b7a','#769b91','#aac3b3'],flag:'#b7b0d4',flower:'#d6b8d8',path:'#b9b4aa'}
 ];
 export const coastalThemes=themes;
-const districtNames=['Juniper Green','Saltmarket','North Quay','Cedar Lane','Old Town','Coral Quay','Orchard Ward','Lantern Square','Pearl Quay','Driftwood Row','Garden Ward','South Quay'];
+const districtNames=['West Pastures','Market Gardens','Village Green','Orchard Hamlet','Kitchen Gardens','Ferry Lane','Garden Hamlet','South Meadows','Shell Strand','Windward Pasture','Lowland Groves','South Headland'];
 const districts=Array.from({length:12},(_,id)=>{const theme=(id%3+Math.floor(id/3))%4;return {id,name:districtNames[id],theme,region:themes[theme].name};});
 export function islandIdentity(ix,iy){return districts[Math.max(0,Math.min(3,Math.floor(iy)))*3+Math.max(0,Math.min(2,Math.floor(ix)))];}
 function rgb(c){return [1,3,5].map(i=>parseInt(c.slice(i,i+2),16));}

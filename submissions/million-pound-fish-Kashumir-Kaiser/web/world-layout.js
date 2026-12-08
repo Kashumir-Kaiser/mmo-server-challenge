@@ -1,4 +1,4 @@
-// Ternhaven: one mainland, twelve districts, four eastern harbors.
+// Ternhaven: one mainland, twelve internal sectors, two eastern quays.
 // Coordinates agree with tools/map.py and server harbor.rs.
 import {centralSlip} from './central-islands.js';
 import rocks from './ocean-rocks.json' with {type:'json'};

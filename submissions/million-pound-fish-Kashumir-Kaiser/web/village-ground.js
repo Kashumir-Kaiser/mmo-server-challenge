@@ -9,6 +9,18 @@ function noise(x,y,scale){
  return (n(a,b)*(1-f)+n(a+1,b)*f)*(1-t)+(n(a,b+1)*(1-f)+n(a+1,b+1)*f)*t;
 }
 export const villageGreen=(x,y)=>x>=374&&x<=380&&y>=304&&y<=306;
+// Public-facing names refer to actual village landmarks, not internal sectors.
+export function villagePlace(x,y,fallback){
+ if(x>=373&&x<=380&&y>=304&&y<=309)return 'Village Green';
+ if(x>=384&&y>=301&&y<=309)return 'Fishing Quay';
+ if(x>=381&&y>=326&&y<=334)return 'Ferry Landing';
+ if(x>=335&&x<=358&&y>=318&&y<=334)return 'Orchard Hamlet';
+ if(x>=334&&x<=355&&y>=337&&y<=350)return 'Garden Hamlet';
+ if(x>=365&&x<=382&&y>=292&&y<=301)return 'North Cottages';
+ if(x>=335&&x<=364&&y>=302&&y<=317)return 'Market Gardens';
+ if(x>=365&&x<=382&&y>=310&&y<=321)return 'Cottage Lane';
+ return fallback;
+}
 const dirs=[[-1,0],[1,0],[0,-1],[0,1]];
 const cart=(x,y)=>(y===305&&x>=335&&x<=392)||(y===321&&x>=335&&x<=382)||(x===382&&y>=305&&y<=330)||(y===330&&x>=382&&x<=392);
 const homes=new Set(['home','cottage']);
@@ -128,9 +140,13 @@ export function paintVillagePlot(r,plot,x,y){
     if(c!==prev){if(prev)r(start,v,u-start,2,prev);prev=c;start=u;}
    }
   }
-  for(let u=2;u<=29;u++)for(let v=3;v<=28;v++){
+  // Clip the plants themselves instead of dropping centers near tile edges.
+  const tileRect=r;
+  r=(a,b,w,h,c)=>{const l=Math.max(0,a),t=Math.max(0,b),R=Math.min(32,a+w),B=Math.min(32,b+h);if(R>l&&B>t)tileRect(l,t,R-l,B-t,c);};
+  const mod=(n,d)=>((n%d)+d)%d;
+  for(let u=mod(6-X0+L+2,12)-2;u<34;u+=12)for(let v=mod(3-Y0+T+3,11)-3;v<35;v+=11){
    const X=X0+u,Y=Y0+v;
-   if((X-L+2)%12!==8||(Y-T+3)%11!==6||Math.min(X-L,R-X,Y-T,B-Y)<8)continue;
+   if(Math.min(X-L,R-X,Y-T,B-Y)<8)continue;
    if(f.kind==='cabbage'){
     r(u-2,v+1,5,2,'#5f7049');r(u-1,v-1,3,3,'#548153');r(u-2,v,5,2,'#76975e');r(u,v-1,2,2,'#b2bf7a');
    }else if(f.kind==='root'){
