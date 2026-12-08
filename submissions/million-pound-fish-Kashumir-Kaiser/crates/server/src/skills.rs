@@ -228,8 +228,8 @@ mod tests{
         b.test_complete(41);p.school_xp[3]=29;assert!(!owned(learned(&b,&p),26));
         p.school_xp[3]=150;p.technique_xp[24]=14;assert!(!owned(learned(&b,&p),26));
         p.technique_xp[24]=15;assert!(owned(learned(&b,&p),26));
-        b.test_complete(42);p.technique_xp[11]=34;assert!(!owned(learned(&b,&p),32));
-        p.technique_xp[11]=35;assert!(owned(learned(&b,&p),32));
+        b.test_complete(42);p.technique_xp[23]=34;assert!(!owned(learned(&b,&p),32));
+        p.technique_xp[23]=35;assert!(owned(learned(&b,&p),32));
         for id in [38,43,44]{b.test_complete(id);}
         assert_eq!(learned(&b,&p),ALL_MASK);assert_eq!(ALL_MASK,u32::MAX);
         let mut l=Loadout::default();l.equip(0,32,ALL_MASK).unwrap();
