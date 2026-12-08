@@ -21,7 +21,7 @@ import {MASTERS,masterNear,masterForIsland,masterPosition} from './masters.js';
 import {fishName,speciesById} from './fish-visuals.js';
 import {createSpeciesUI} from './species-ui.js';
 import {createEquipmentUI,fittingById} from './equipment-ui.js';
-import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide} from './master-quest-ui.js';
+import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,QUEST_CATEGORIES,categoryName,questStory,schoolSummary} from './master-quest-ui.js';
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -698,8 +698,12 @@ function renderMaster(){
   $("master-technique").textContent=m.technique;
   $("master-speech").textContent=m.greeting;
   const select=$("master-quest-select");
-  select.replaceChildren(...questsForMaster(m.id).map(q=>{
-    const o=document.createElement("option");o.value=String(q.id);o.textContent=q.title;return o;
+  select.replaceChildren(...QUEST_CATEGORIES.map(category=>{
+    const group=document.createElement("optgroup");group.label=categoryName(category);
+    for(const q of questsForMaster(m.id).filter(q=>q.category===category)){
+      const o=document.createElement("option");o.value=String(q.id);o.textContent=q.title;group.append(o);
+    }
+    return group;
   }));
   renderMasterProgress();
 }
@@ -712,7 +716,10 @@ function renderMasterProgress(){
     if(o.textContent!==label)o.textContent=label;
   }
   select.value=String(q.id);select.disabled=!!masterPending;
-  $("master-quest-title").textContent=q.title;
+  $("master-quest-title").textContent=(q.category==="main"?"Chapter "+q.chapter+" · ":"")+q.title;
+  $("master-quest-story").textContent=questStory(q,p);
+  const summary=schoolSummary(inventory,m,tick);
+  $("master-school-progress").textContent="Story "+summary.done+"/"+summary.total+(summary.permit?" · Boss permit earned":"");
   $("master-quest-objective").textContent=schoolRequirements(q);
   $("master-quest-status").textContent=masterPending?"Waiting for server…":schoolStatus(p,tick);
   $("master-quest-reward").textContent=schoolReward(q)+(q.repeat_ticks?" · Repeatable ("+Math.ceil(q.repeat_ticks/20)+"s cooldown)":"");
@@ -741,26 +748,36 @@ function renderSchoolLedger(){
   // No repeated DOM rebuilds for unchanged snapshots or idle accounts.
   // Include only the displayed seconds of active commission cooldowns.
   const cooldowns=(inventory?.school_quests??[]).map(p=>p[4]>tick?Math.ceil((p[4]-tick)/20):0);
-  const stamp=JSON.stringify([inventory?.school_quests??null,inventory?.training_unlocks??0,cooldowns]);
+  const stamp=JSON.stringify([inventory?.school_quests??null,inventory?.training_unlocks??0,inventory?.boss_permits??0,cooldowns]);
   if(stamp===schoolLedgerStamp)return;
   schoolLedgerStamp=stamp;
   const list=$("school-quest-list");
   list.replaceChildren(...MASTERS.map(m=>{
     const section=document.createElement("section"),heading=document.createElement("h3");
     heading.textContent=m.name+" · "+m.school;section.append(heading);
-    for(const q of questsForMaster(m.id)){
-      const p=schoolProgress(inventory,q,tick),row=document.createElement("article"),title=document.createElement("strong"),info=document.createElement("small"),objective=document.createElement("p");
-      row.className="school-ledger-row";row.dataset.state=p?.state??'loading';
-      title.textContent=q.title+(q.repeat_ticks?" · Commission":"");
-      info.textContent=schoolStatus(p,tick);
-      objective.textContent=q.objectives.map((o,i)=>(p?.counts[i]??0)+"/"+o.goal+" · "+o.label).join(" | ");
-      row.append(title,info,objective);
-      if(p?.state==='locked'){const req=document.createElement("small");req.textContent=schoolRequirements(q);row.append(req);}
-      section.append(row);
+    const summary=schoolSummary(inventory,m,tick),meter=document.createElement("progress"),caption=document.createElement("small");
+    meter.max=summary.total;meter.value=summary.done;meter.setAttribute("aria-label",m.name+" story completion");
+    caption.textContent=summary.done+"/"+summary.total+" chapters"+(summary.permit?" · Boss permit earned":"");
+    caption.className="school-story-progress";section.append(meter,caption);
+    for(const category of QUEST_CATEGORIES){
+      const group=document.createElement("details"),label=document.createElement("summary");
+      group.className="school-quest-group";group.open=category==="main";label.textContent=categoryName(category);group.append(label);
+      for(const q of questsForMaster(m.id).filter(q=>q.category===category)){
+        const p=schoolProgress(inventory,q,tick),row=document.createElement("article"),title=document.createElement("strong"),info=document.createElement("small"),objective=document.createElement("p");
+        row.className="school-ledger-row";row.dataset.state=p?.state??'loading';
+        title.textContent=(q.chapter?"Chapter "+q.chapter+" · ":"")+q.title;
+        info.textContent=schoolStatus(p,tick);
+        objective.textContent=q.objectives.map((o,i)=>(p?.counts[i]??0)+"/"+o.goal+" · "+o.label).join(" | ");
+        row.append(title,info,objective);
+        if(p?.state==='locked'){const req=document.createElement("small");req.textContent=schoolRequirements(q);row.append(req);}
+        group.append(row);
+      }
+      section.append(group);
     }
     return section;
   }));
   $("school-seals").textContent=MASTERS.filter(m=>((inventory?.training_unlocks??0)&(1<<(m.id-1)))!==0).map(m=>m.school).join(" · ")||"None yet";
+  $("school-permits").textContent=MASTERS.filter(m=>schoolSummary(inventory,m,tick).permit).map(m=>m.school).join(" · ")||"None yet";
 }
 $("master-advice").onclick=()=>{if(activeMaster)$("master-speech").textContent=activeMaster.advice;};
 $("master-bye").onclick=()=>showPanel(null);

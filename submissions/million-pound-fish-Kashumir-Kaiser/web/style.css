@@ -398,3 +398,10 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .technique-card p{margin:5px 0;font-size:.82em;line-height:1.35;}
 .technique-card small{display:block;margin:3px 0;color:#bad1bc;}
 @media(max-width:440px),(max-height:480px){#skill-wheel{width:104px;height:146px}.skill-wheel-label{width:94px}.skill-wheel-label progress{width:48px}.skill-slot{width:26px;height:26px}.skill-slot span{font-size:12px}.skill-slot small{font-size:7px}.skill-core{font-size:12px}#skill-wheel-status,#skill-feedback{font-size:8px;max-width:104px}}
+
+/* Story chapters, optional work and repeatable commissions share the same quest panel. */
+.master-quest-story{padding:8px 10px;border-left:2px solid #bda878;background:#203c40;font-style:italic;line-height:1.45;}
+#master-school-progress,.school-story-progress{display:block;color:#b8d5b3;margin:5px 0;}
+#school-quest-list section>progress{width:100%;height:8px;accent-color:#93c79f;}
+.school-quest-group{margin:8px 0;border:1px solid #49676b;padding:6px 8px;background:#203b40;}
+.school-quest-group summary{cursor:pointer;font-size:.9em;font-weight:600;color:#dccb9d;}

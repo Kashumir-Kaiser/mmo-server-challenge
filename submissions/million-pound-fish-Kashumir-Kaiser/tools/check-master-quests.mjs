@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import {MASTERS} from '../web/masters.js';
-import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide} from '../web/master-quest-ui.js';
-assert.equal(QUESTS.length,16);
+import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolSummary,questStory} from '../web/master-quest-ui.js';
+assert.equal(QUESTS.length,36);
 const snapshot={school_quests:QUESTS.map(q=>[q.prerequisites.length?0:1,0,0,0,0])};
 for(const m of MASTERS){
- const qs=questsForMaster(m.id);assert.equal(qs.length,4);assert.equal(schoolFocus(snapshot,m).id,m.id);
+ const qs=questsForMaster(m.id);assert.equal(qs.length,9);assert.equal(qs.filter(q=>q.category==='main').length,5);assert.equal(qs.filter(q=>q.category==='side').length,3);assert.equal(qs.filter(q=>q.category==='commission').length,1);assert.equal(schoolFocus(snapshot,m).id,m.id);
  for(const q of qs){
    assert.equal(questById(q.id),q);assert(q.prerequisites.every(id=>id<q.id&&questById(id)));
-   assert(q.objectives.length>=1&&q.objectives.length<=2);assert(schoolRequirements(q));assert(schoolReward(q));
+   assert(q.objectives.length>=1&&q.objectives.length<=2);assert(schoolRequirements(q));assert(schoolReward(q));assert(q.brief&&q.complete);assert.equal(questStory(q,{state:'active'}),q.brief);assert.equal(questStory(q,{state:'ready'}),q.complete);
    const row=(s,a=0,b=0,g=0,t=0)=>{snapshot.school_quests[q.id-1]=[s,a,b,g,t];return schoolProgress(snapshot,q,0);};
    assert.equal(schoolStatus(row(0)),'Locked');assert.equal(schoolAction(row(0)),null);
    assert.equal(schoolMarker(row(1)),'!');assert.deepEqual(schoolAction(row(1)),{label:'Accept quest',turn_in:false,cycle:0});
@@ -21,7 +21,7 @@ for(const m of MASTERS){
    row(q.prerequisites.length?0:1);
  }
 }
-console.log('16 quest definitions, prerequisites, multi-objective snapshots, selection, reward cycles and cooldowns passed.');
+console.log('36 quest definitions, prerequisites, multi-objective snapshots, selection, reward cycles and cooldowns passed.');
 
 const state={school_quests:QUESTS.map(q=>[0,0,0,0,0]),count:0};
 state.school_quests[0]=[1,0,0,0,0];assert.equal(schoolGuide(state,MASTERS[0]).kind,'master');
@@ -32,3 +32,24 @@ state.school_quests[6]=[2,0,0,0,0];assert.equal(schoolGuide(state,MASTERS[2]).ki
 state.school_quests[6]=[2,2,0,0,0];assert.equal(schoolGuide(state,MASTERS[2]).kind,'pier');
 state.school_quests[6]=[4,2,2,1,0];assert.equal(schoolGuide(state,MASTERS[2]).kind,'ferry');
 console.log('Compass selects master, equipment shop, harvest shop, fishing pier and ferry as appropriate.');
+
+for(const m of MASTERS){
+ const ss={school_quests:QUESTS.map(q=>[0,0,0,0,0]),boss_permits:0,skill_slots:[],count:0};
+ const main=questsForMaster(m.id).filter(q=>q.category==='main');
+ assert.deepEqual(main.map(q=>q.chapter),[1,2,3,4,5]);
+ for(const q of main.slice(0,3))ss.school_quests[q.id-1]=[4,q.objectives[0].goal,q.objectives[1]?.goal??0,1,0];
+ const commission=questsForMaster(m.id).find(q=>q.category==='commission');
+ ss.school_quests[commission.id-1]=[1,0,0,0,0];
+ ss.school_quests[main[3].id-1]=[1,0,0,0,0];
+ assert.equal(schoolFocus(ss,m).id,main[3].id);
+ ss.school_quests[main[3].id-1]=[2,0,0,0,0];
+ assert(schoolGuide(ss,m).label.startsWith('Equip '));
+ ss.skill_slots=[main[3].objectives[0].skill,0,0,0];
+ assert.equal(schoolGuide(ss,m).kind,'pier');
+ assert.deepEqual(schoolSummary(ss,m),{done:3,total:5,permit:false});
+ for(const q of main.slice(3))ss.school_quests[q.id-1]=[4,q.objectives[0].goal,q.objectives[1]?.goal??0,1,0];
+ ss.boss_permits=1<<(m.id-1);
+ assert.deepEqual(schoolSummary(ss,m),{done:5,total:5,permit:true});
+ assert(schoolReward(main[4]).includes('boss permit'));
+}
+console.log('All four five-chapter stories, side quests, main-story priority, skill guidance and permit indicators passed.');

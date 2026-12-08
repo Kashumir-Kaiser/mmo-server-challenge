@@ -1,8 +1,13 @@
 // Compact authoritative quest snapshots. Data definitions are shared with Rust.
 import data from './quests.json' with {type:'json'};
 import {skillById} from './skill-catalog.js';
+import {PART_NAMES} from './fish-visuals.js';
+import {fittingById,fittingState} from './equipment-ui.js';
 export const QUESTS=data;
-const byMaster=Array.from({length:5},(_,id)=>QUESTS.filter(q=>q.master===id));
+export const QUEST_CATEGORIES=['main','side','commission'];
+export const categoryName=c=>({main:'Main story',side:'Side quests',commission:'Repeatable commission'})[c]??'Training';
+const categoryRank=q=>QUEST_CATEGORIES.indexOf(q.category);
+const byMaster=Array.from({length:5},(_,id)=>QUESTS.filter(q=>q.master===id).sort((a,b)=>categoryRank(a)-categoryRank(b)||a.chapter-b.chapter||a.id-b.id));
 export const questsForMaster=id=>byMaster[id]??[];
 export const questById=id=>QUESTS[id-1]?.id===id?QUESTS[id-1]:null;
 export function schoolProgress(inventory,q,tick=0){
@@ -23,7 +28,9 @@ export function schoolFocus(inventory,master,tick=0){
   const qs=questsForMaster(master.id);
   let best=null,bestRank=Infinity;
   for(const q of qs){
-    const p=schoolProgress(inventory,q,tick),rank=({ready:0,active:1,available:2,cooldown:3,complete:4,locked:5})[p?.state]??6;
+    const p=schoolProgress(inventory,q,tick),c=categoryRank(q);
+    // Report finished tasks first, then advance the story before optional jobs.
+    const rank=p?.state==='ready'?0:p?.state==='active'?1+c*2:p?.state==='available'?2+c*2:({cooldown:7,complete:8,locked:9})[p?.state]??10;
     if(rank<bestRank){best=q;bestRank=rank;}
   }
   return best;
@@ -36,9 +43,15 @@ export function schoolRequirements(q){
 }
 export function schoolReward(q){
   const skill=skillById(q.id);
-  return 'Reward · '+q.coins+' coins + '+q.materials+' materials'+(skill?' + '+skill.name:'')+(q.unlock?' + school training seal':'');
+  return 'Reward · '+q.coins+' coins + '+q.materials+' materials'+(q.parts?' + '+q.parts+' '+PART_NAMES[q.master-1]:'')+(skill?' + '+skill.name:'')+(q.unlock?' + school training seal':'')+(q.permit?' + permanent regional boss permit':'');
 }
 
+export function questStory(q,p){return p?.state==='complete'||p?.state==='ready'?q.complete:q.brief;}
+export function schoolSummary(inventory,master,tick=0){
+  const main=questsForMaster(master.id).filter(q=>q.category==='main');
+  const done=main.filter(q=>schoolProgress(inventory,q,tick)?.state==='complete').length;
+  return {done,total:main.length,permit:Boolean((inventory?.boss_permits??0)&(1<<(master.id-1)))};
+}
 export function schoolGuide(inventory,master,tick=0){
   const q=schoolFocus(inventory,master,tick),p=q&&schoolProgress(inventory,q,tick);
   if(!p||p.state==='ready'||p.state==='available')return {kind:'master',label:master.name+(p?.state==='ready'?' · Report success':' · Training')};
@@ -47,6 +60,13 @@ export function schoolGuide(inventory,master,tick=0){
     // An empty creel needs a fishing trip, not a visit to the empty market.
     const incomplete=q.objectives.filter((o,i)=>p.counts[i]<o.goal);
     if(incomplete.some(o=>o.kind==='equipment'))return {kind:'market',label:master.name+' · Upgrade equipment'};
+    const fitting=incomplete.find(o=>o.kind==='fitting');
+    if(fitting){
+      const def=fittingById(fitting.fitting),s=fittingState(inventory,def,master.id);
+      return s.blueprint&&(s.canForge||(inventory?.count??0)>0)?{kind:'market',label:master.name+' · Forge '+def.name}:{kind:'pier',label:master.name+' · Collect '+(s.blueprint?def.part_name:'rare blueprint')};
+    }
+    const technique=incomplete.find(o=>o.kind==='technique');
+    if(technique&&!inventory?.skill_slots?.includes(technique.skill))return {kind:'pier',label:'Equip '+skillById(technique.skill).short+' · K'};
     if(incomplete.some(o=>o.kind==='harvest')&&(inventory?.count??0)>0)return {kind:'market',label:master.name+' · Harvest catches'};
     return {kind:'pier',label:master.name+' · Fishing trial'};
   }
