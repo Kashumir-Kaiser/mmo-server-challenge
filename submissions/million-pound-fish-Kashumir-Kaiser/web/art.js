@@ -9,6 +9,7 @@ import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalA
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { createVillageFillArt, cottageLook } from './village-fill.js';
 import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,villageGreen} from './village-ground.js';
+import {createDomesticPlan,domesticItems,paintDomesticAnimal,paintDomesticFixture} from './domestic-art.js';
 import { sceneryBounds } from './visibility.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from './vegetation-art.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame} from './ambient-art.js';
@@ -530,6 +531,7 @@ export function createWorldArt(ctx, mask, village) {
   const tileMask=(x,y)=>inside(x,y)?mask(x,y):0;
   const vegetation=createVegetationPlan(tileMask),seenVegetation=new Set();
   const villageGround=createVillageGroundPlan(STARTER_TOWN,tileMask,beachBand,ridgeHeight,pierPart);
+  const domestic=createDomesticPlan(STARTER_TOWN,villageGround,tileMask,beachBand,ridgeHeight,pierPart),seenDomestic=new Set();
   const ambientPlan=createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,tileMask,cottageLook,masterHomeAt),seenAmbient=new Set();
   const shadowPlan=createShadowPlan({vegetation:vegetation.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt});
   const isReflectionWater=(x,y)=>reflectionWater(tileMask(x,y),centralCell(x,y),pierPart(x,y),oceanRock(x,y));
@@ -726,7 +728,7 @@ export function createWorldArt(ctx, mask, village) {
     light.wind=windAt(now,x*SCALE,y*SCALE,light.weather.wind);
     light.sun.alpha*=1-.82*light.weather.cloud;
     lightNow=now;visibleLamps.length=0;visibleGulls.length=0;seenAmbient.clear();
-    const sceneItems=[];seenVegetation.clear();
+    const sceneItems=[];seenVegetation.clear();seenDomestic.clear();
     const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
     ctx.imageSmoothingEnabled=false;ctx.fillStyle='#102d37';ctx.fillRect(0,0,W,H);
@@ -781,6 +783,13 @@ export function createWorldArt(ctx, mask, village) {
           // Water and insects at ground depth; smoke after its source roof.
           const y=a.y+oy+(a.kind==='smoke'||a.kind==='incense'?48:a.kind==='insect'?5:0);
           sceneItems.push({y,kind:'ambient-'+a.kind,key:'ambient:'+a.id,draw:()=>paintAmbient(ctx,a,ox,oy,now,light)});
+        }
+        for(const d of domesticItems(domestic,cx,cy,seenDomestic,ox,oy,W,H,clock)){
+          const {a,p,x,y,animal}=d;
+          if(animal)coastArt.shadow(ctx,x,y,a.kind==='dog'?14:a.kind==='cat'?9:6,light);
+          sceneItems.push({y,kind:'domestic-'+a.kind,key:'domestic:'+a.id,...(!animal?{bounds:{left:x-15,top:y-22,right:x+16,bottom:y+3}}:{}),draw:()=>{
+            if(animal)paintDomesticAnimal(ctx,a,p,x,y);else paintDomesticFixture(ctx,a,x,y,now,light);
+          }});
         }
         for(const item of c.scenery){
           const px=bx+item.x,py=by+item.y;

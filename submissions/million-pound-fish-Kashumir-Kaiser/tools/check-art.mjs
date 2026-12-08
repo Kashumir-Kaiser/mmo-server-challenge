@@ -11,6 +11,7 @@ import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/sch
 import {cottageLook,paintCottage} from '../web/village-fill.js';
 import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen,villagePlace} from '../web/village-ground.js';
 import {coastalThemes} from '../web/coastal-art.js';
+import {createDomesticPlan,domesticPose,domesticItems,paintDomesticAnimal,paintDomesticFixture} from '../web/domestic-art.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory} from '../web/vegetation-art.js';
 import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame,paintFlag,drawWindTree} from '../web/ambient-art.js';
@@ -203,7 +204,51 @@ assert.equal(villagePlace(386,330,'Other'),'Ferry Landing');
 assert.equal(villagePlace(345,329,'Other'),'Orchard Hamlet');
 assert.equal(villagePlace(345,346,'Other'),'Garden Hamlet');
 assert.equal(villagePlace(20,20,'Other'),'Other');
+// Household animals stay on real routes and return to their home at night.
+const domestic=createDomesticPlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart);
+assert.deepEqual(domestic.all,createDomesticPlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart).all);
+const domesticCounts={};
+for(const a of domestic.all){
+ domesticCounts[a.kind]=(domesticCounts[a.kind]||0)+1;
+ if(a.points){
+  const [start,end]=[a.dawn,a.dusk];
+  const night=domesticPose(a,0);assert.equal(night.state,'sleep');assert.equal(night.x,a.home.x);assert.equal(night.y,a.home.y);
+  assert.equal(domesticPose(a,end).state,'sleep');
+  for(const t of [start-1,start,start+1,end-1,end,end+1]){const p=domesticPose(a,t);assert(Math.hypot(p.x-a.home.x,p.y-a.home.y)<.1);}
+  const steps=a.segments.flatMap(s=>Array.from({length:11},(_,i)=>s.start+(s.end-s.start)*i/10));
+  for(const t of steps){
+   const p=domesticPose(a,start+t/(a.cycles*a.length)*(end-start)),cx=Math.floor(p.x/32),cy=Math.floor(p.y/32);
+   assert.equal(mask(cx,cy),1);assert(!rural.plotAt(cx,cy)&&!villageProps.has(cy*400+cx)&&!pierPart(cx,cy));
+   if(a.kind!=='dog')assert(!arterialRoad(cx,cy));
+  }
+  for(const state of ['walk','peck','sit','sniff','sleep'])for(const dir of [-1,1])for(let frame=0;frame<4;frame++){
+   let n=0;paintDomesticAnimal({fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger));assert(w>0&&h>0&&x>=-17&&x+w<=17&&y>=-13&&y+h<=3);n++;}},a,{state,dir,frame},0,0);
+   assert(n>5&&n<=30);
+  }
+ }else{
+  const yard=rural.plotAt(a.cx,a.cy);assert.equal(yard.style,a.kind==='laundry'?'wash':'fish');assert.deepEqual(yard.owner,a.owner);
+  const frames=new Set();
+  for(let t=0;t<2400;t+=139){
+   let n=0;const calls=[];
+   paintDomesticFixture({fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger));assert(w>0&&h>0&&x>=-16&&x+w<=17&&y>=-22&&y+h<=3);n++;calls.push([x,y,w,h]);}},a,0,0,t,{weather:{wind:1}});
+   assert(n<170);frames.add(JSON.stringify(calls));
+  }
+  assert(frames.size>3,'Cloth must actually move');
+ }
+}
+assert.equal(domesticCounts.chicken,9);assert.equal(domesticCounts.cat,5);assert.equal(domesticCounts.dog,3);assert(domesticCounts.laundry>=4&&domesticCounts.netrack>=5);
+const seenPets=new Set(),allPets=[];
+for(const k of domestic.bins.keys())allPets.push(...domesticItems(domestic,k%64,Math.floor(k/64),seenPets,0,0,12800,12800,DAY_MS*.5));
+assert.equal(allPets.length,domestic.all.length);assert.equal(seenPets.size,domestic.all.length);
 const a=createWorldArt(fake(),mask,village);
+const samplePet=domestic.all.find(p=>p.kind==='chicken'),petPose=domesticPose(samplePet,DAY_MS*.5);
+const petItems=a.world(1000,petPose.x/1.28,petPose.y/1.28,0,true,DAY_MS*.5);
+assert(petItems.some(i=>i.key==='domestic:'+samplePet.id));assert.equal(new Set(petItems.filter(i=>i.key.startsWith('domestic:')).map(i=>i.key)).size,petItems.filter(i=>i.key.startsWith('domestic:')).length);
+for(const i of petItems.filter(i=>i.key.startsWith('domestic:')))i.draw();
+const petReads=maskReads,petCanvases=canvases;
+for(let t=1100;t<1800;t+=100)a.world(t,petPose.x/1.28,petPose.y/1.28,0,true,DAY_MS*.5+t);
+assert.equal(maskReads,petReads,'Warm domestic animation cannot query terrain');assert.equal(canvases,petCanvases);
+assert(!a.world(1000,petPose.x/1.28,petPose.y/1.28,2,true,DAY_MS*.5).some(i=>i.key.startsWith('domestic:')));
 const overhang=veg.all.find(p=>crossed.get(p.vegetationId)>1&&p.kind==='palm');
 const canopyItems=a.world(0,(overhang.x+overhang.w/2)/1.28,(overhang.y+overhang.h/2)/1.28,0,true,DAY_MS*.5);
 const plantKeys=canopyItems.filter(p=>p.key.startsWith('plant:')).map(p=>p.key);
