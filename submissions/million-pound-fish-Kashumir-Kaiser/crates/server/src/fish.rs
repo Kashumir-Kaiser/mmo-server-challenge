@@ -233,6 +233,9 @@ impl Gear {
 }
 // Recall opens 300 ms after the pattern is concealed at tick 20.
 const MEMORY_INPUT_TICK: u16 = 26;
+// 600 ms for client tick staleness, transport and worker delivery. The
+// common round deadline still applies; it is not an extra playing window.
+const CHECK_RECEIPT_GRACE: u32 = 12;
 fn check_limit(kind: u8) -> u16 {
     if kind == 3 { 220 } else { 120 }
 }
@@ -313,7 +316,15 @@ fn rhythm_targets(seed: u16) -> [[u16; 2]; 4] {
     targets
 }
 
+fn verify_live(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u16)> {
+    let last = log.last()?[0] as u32;
+    if elapsed.saturating_sub(last) > CHECK_RECEIPT_GRACE { return None; }
+    verify(kind, seed, log, elapsed)
+}
+
 fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u16)> {
+    let expected = match kind { 0 => 1, 2 => 3, 3 => 16, 4 => 4, _ => return None };
+    if log.len() != expected { return None; }
     let last = log.last()?[0];
     if last as u32 > elapsed + 1
         || last > check_limit(kind)
@@ -562,9 +573,9 @@ impl Fishery {
                 self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
             }
             Action::MarketBag { page, request } => {
-                if !place.shop() || !place.still || self.roles.contains_key(&id) {
-                    return self.notice(id, "Market: Stand still at a market outside a fishing encounter.");
-                }
+                // Like Bag, this is a bounded read of the player's own creel.
+                // Only mutation needs a stationary market position. This
+                // avoids racing the MOVE-stop packet when opening the shop.
                 let g = &self.accounts[&self.tokens[&id]];
                 let pages = g.bag.len().div_ceil(8).max(1);
                 let page = page.min(pages - 1);
@@ -754,7 +765,7 @@ impl Fishery {
                     return;
                 }
                 member.answer =
-                    Some(verify(f.kind, f.seed, &log, tick - f.start).unwrap_or((u16::MAX, 0)));
+                    Some(verify_live(f.kind, f.seed, &log, tick - f.start).unwrap_or((u16::MAX, 0)));
                 if f.members.iter().all(|m| m.answer.is_some()) {
                     self.resolve(owner, tick, rng)
                 }
@@ -1636,6 +1647,34 @@ mod tests {
         game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(token.clone())},8,false,&mut rng);
         game.act(2,at,None,Action::BuySupplies{order:0},9,false,&mut rng);
         assert_eq!(game.accounts[&token].supply_orders,1);
+    }
+    #[test]
+    fn live_checks_allow_bounded_delivery_delay_but_reject_backdating() {
+        let log = [[10, 0]];
+        assert_eq!(verify_live(0, 2, &log, 9), Some((10, 150)));
+        assert_eq!(verify_live(0, 2, &log, 10 + CHECK_RECEIPT_GRACE), Some((10, 150)));
+        assert_eq!(verify_live(0, 2, &log, 10 + CHECK_RECEIPT_GRACE + 1), None);
+        assert_eq!(verify_live(0, 2, &log, 8), None);
+        assert_eq!(verify_live(0, 2, &[[10,0],[11,0]], 11), None);
+        // A valid shape and seed do not make an old submission valid.
+        let mut game=Fishery::default();let mut rng=SplitMix64(121);let at=dock();
+        game.act(1,at,None,Action::Cast,0,false,&mut rng);
+        let (round,start)={
+            let f=game.fights.get_mut(&1).unwrap();f.kind=0;f.seed=2;f.remaining=10;
+            (f.round,f.start)
+        };
+        game.act(1,at,None,Action::Check{round,log:log.to_vec()},start+23,false,&mut rng);
+        let f=&game.fights[&1];
+        assert_eq!(f.members[0].score,10);assert_eq!(f.members[0].breaks,1);
+        assert_eq!(f.remaining,10);assert_ne!(f.round,round);
+        let (round,start)={
+            let f=game.fights.get_mut(&1).unwrap();f.kind=0;f.seed=2;
+            (f.round,f.start)
+        };
+        game.act(1,at,None,Action::Check{round,log:log.to_vec()},start+12,false,&mut rng);
+        let f=&game.fights[&1];
+        assert_eq!(f.members[0].score,160);assert_eq!(f.members[0].breaks,1);
+        assert_eq!(f.remaining,9);
     }
     #[test]
     fn retired_trace_never_scores() {

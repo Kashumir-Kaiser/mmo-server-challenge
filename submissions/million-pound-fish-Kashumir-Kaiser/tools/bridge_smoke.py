@@ -169,7 +169,7 @@ def rhythm_targets(seed):
 
 
 async def fish(crew, leader, boss=False):
-    """Solve the same checks as a player. Delay receipt of the fastest input."""
+    """Solve the same checks as a player, submitting promptly with a small delivery delay."""
     seen = set()
     kinds = set()
     previous = None
@@ -199,11 +199,12 @@ async def fish(crew, leader, boss=False):
             else:
                 log = [[t if p is leader else t+5, zone] for t, zone in rhythm_targets(f['seed'])]
             logs.append((p, log))
-        last = max(log[-1][0] for _, log in logs)
-        await crew[0].until(lambda: crew[0].tick >= f['start'] + last)
-        for p, log in sorted(logs, key=lambda row: row[0] is leader):
+        async def deliver(p, log):
+            delay = 2 if p is leader else 0
+            await p.until(lambda: p.tick >= f['start'] + log[-1][0] + delay)
             await p.act('check', round=f['round'], log=log)
             await p.act('check', round=f['round'], log=log)
+        await asyncio.gather(*(deliver(p, log) for p, log in logs))
     for p in crew:
         await p.until(lambda: 'payout' in p.latest)
     if boss:
