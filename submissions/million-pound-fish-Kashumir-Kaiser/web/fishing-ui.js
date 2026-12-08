@@ -127,7 +127,7 @@ export function createFishingUI($,drawPortrait){
     result.dataset.tone=v.tone;
     $("catch-title").textContent=v.title;
     const perfected=perfectedNames(m.perfected);
-    $("catch-detail").textContent=v.detail+(perfected.length?" · Perfected: "+perfected.join(", "):"")+(m.xp?' · +'+m.xp.toLocaleString()+' XP':'')+(m.first_clear?" · First clear! +"+bossBySpecies(m.species).first_coins+" coins and "+bossBySpecies(m.species).first_parts+" regional parts.":"");
+    $("catch-detail").textContent=v.detail+(perfected.length?" · Perfected: "+perfected.join(", "):"")+(m.guardian_core?" · Guardian core earned":"")+(m.xp?' · +'+m.xp.toLocaleString()+' XP':'')+(m.first_clear?" · First clear! +"+bossBySpecies(m.species).first_coins+" coins and "+bossBySpecies(m.species).first_parts+" regional parts.":"");
     const species=speciesById(m.species);
     $("catch-weight").textContent=v.weight===null?"":(species?species.name+" · ":"")+v.weight.toLocaleString()+" lb";
     result.dataset.rarity=species?.rarity??"";

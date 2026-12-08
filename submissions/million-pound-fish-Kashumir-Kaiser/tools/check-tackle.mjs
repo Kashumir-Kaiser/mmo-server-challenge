@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {COMPONENTS,SLOTS,componentState,kitView,createTackleUI} from '../web/tackle-ui.js';
+import {COMPONENTS,SLOTS,componentState,kitView,createTackleUI,refinementView,componentLevel,refinementState} from '../web/tackle-ui.js';
 assert.equal(COMPONENTS.length,12);assert.equal(SLOTS.length,4);
 for(const d of COMPONENTS){
  const m={boat:true,kit:[0,[0,0,0,0],7,8],cash:d.coins,material:d.materials,regional_parts:[12,12,12,12],blank:4,line:4,blueprints:15,boss_cleared:15};
@@ -31,4 +31,26 @@ $('tackle-list').children[0].children[1].onclick();assert.deepEqual(actions.at(-
 ui.notice('Tackle: Loadout changed. Review your components.');assert(!$('tackle-list').children[0].children[1].disabled);
 const original=$('tackle-list').children;ui.tick(m,0);assert.equal($('tackle-list').children,original);
 $('tackle-list').children[0].children[1].onclick();assert($('tackle-list').children[0].children[1].disabled);now=8001;ui.tick(m,0,now);assert(!$('tackle-list').children[0].children[1].disabled);
-console.log('12 component recipes, rarity gates, exclusive slots, revision confirmations and removal passed.');
+for(const d of COMPONENTS){
+ assert.equal(d.refinements.length,3);assert.equal(d.refinements[2].cores,1);
+ const max={...m,kit:[4095,[3,6,9,12],9,8],refine:[0,[99,99,99,99]],cash:100000,material:1000,regional_parts:[100,100,100,100]};
+ for(let l=0;l<3;l++){
+   const v={...max,refine:[l<<((d.id-1)*2),[99,99,99,99]]};
+   assert.equal(componentLevel(v,d.id),l);assert(refinementState(v,d,d.region).canRefine);
+   assert(!refinementState(v,d,0).canRefine);
+   assert(!refinementState({...v,cash:0},d,d.region).canRefine);
+   assert(!refinementState({...v,kit:[0,[0,0,0,0],9,8]},d,d.region).canRefine);
+   if(l===2){assert(!refinementState({...v,refine:[v.refine[0],[0,0,0,0]]},d,d.region).canRefine);assert(!refinementState({...v,boss_cleared:0},d,d.region).canRefine);}
+ }
+ assert(!refinementState({...max,refine:[0xffffff,[99,99,99,99]]},d,d.region).canRefine);
+}
+ui.reset();m={...m,kit:[4,[3,0,0,0],10,8],refine:[0,[2,0,0,0]],cash:10000,material:200,regional_parts:[100,100,100,100]};ui.render(m,1);
+let upgrade=$('tackle-list').children[0].children[4].children[5];assert(!upgrade.disabled);upgrade.onclick();upgrade.onclick();
+assert.deepEqual(actions.at(-1),{op:'refine_component',component:3,revision:10});
+m={...m,kit:[4,[3,0,0,0],11,8],refine:[16,[2,0,0,0]]};ui.render(m,1);
+assert($('tackle-summary').textContent.includes('Dragonheart Flywheel +1'));assert($('guardian-cores').textContent.includes('Dragonheart Core ×2'));
+assert($('tackle-list').children[0].children[4].children[1].textContent.includes('115+'));
+m={...m,kit:[4,[3,0,0,0],12,8],refine:[48,[1,0,0,0]]};ui.render(m,1);
+assert.equal($('tackle-list').children[0].children[4].dataset.masterwork,'true');
+assert.equal($('tackle-list').children[0].children[4].children.at(-1).textContent,'Masterwork · Maximum refinement');
+console.log('12 components, 36 refinements, rarity and core gates, revision-safe requests and masterwork display passed.');

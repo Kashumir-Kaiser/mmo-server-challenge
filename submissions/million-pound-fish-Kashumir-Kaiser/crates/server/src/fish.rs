@@ -60,6 +60,7 @@ pub enum Action {
     Forge { fitting:u8 },
     EquipFitting { fitting:u8 },
     ForgeComponent { component:u8, revision:u32 },
+    RefineComponent { component:u8, revision:u32 },
     EquipComponent { slot:u8, component:u8, revision:u32 },
     BuySupply { item:u8, quantity:u8, revision:u32 },
     SelectBait { item:u8, revision:u32 },
@@ -413,7 +414,7 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn supplies(&mut self,id:u32){
         let stock=self.accounts[&self.tokens[&id]].supplies.snapshot();
@@ -954,6 +955,18 @@ impl Fishery {
                 }
                 self.inventory(id);self.notice(id,"Tackle: Component crafted. Equip it at any market.");
             }
+            Action::RefineComponent { component,revision } => {
+                if !place.still||!place.shop()||self.roles.contains_key(&id){
+                    return self.notice(id,"Tackle: Stand still at a market outside a fishing encounter.");
+                }
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let a=crate::tackle::Access{license:g.first_fish==FirstFish::Complete,rank:g.progression.rank,blank:g.blank,line:g.line,blueprints:g.blueprints,boss_cleared:g.bosses.cleared(),region:crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0)};
+                if let Err(reason)=g.tackle.refine(component,revision,a,&mut g.cash,&mut g.material,&mut g.regional_parts){
+                    self.inventory(id);return self.notice(id,&format!("Tackle: {reason}"));
+                }
+                let level=g.tackle.level(component);
+                self.inventory(id);self.notice(id,&format!("Tackle: Refinement +{level} completed."));
+            }
             Action::EquipComponent { slot,component,revision } => {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
                     return self.notice(id,"Tackle: Stand still at a market outside a fishing encounter.");
@@ -1200,9 +1213,11 @@ impl Fishery {
                     v
                 };
                 let mut first_clear=false;
+                let mut guardian_core=0;
                 if let Some(b)=regional_boss{
                     if m.id==winner||(m.role==2&&winner==owner&&m.score>0&&m.score as u64*20>=total){
                         first_clear=g.bosses.clear(b);
+                        if g.tackle.award_core(b.id){guardian_core=b.id;}
                         if first_clear{
                             g.cash=g.cash.saturating_add(b.first_coins);
                             cash=cash.saturating_add(b.first_coins);
@@ -1229,7 +1244,7 @@ impl Fishery {
                 let mastery_changed=g.progression.credit_mastery(credit,m.applied_skills,learned);
                 let perfected=if mastery_changed{g.progression.mastered_mask(m.applied_skills)&!mastered_before}else{0};
                 let changed=mastery_changed||before!=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
-                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp,"perfected":perfected})));
+                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp,"perfected":perfected,"guardian_core":guardian_core})));
                 if changed { self.progression(m.id); }
                 self.inventory(m.id);
                 self.roles.remove(&m.id);
@@ -1820,11 +1835,13 @@ mod tests {
         }
         let g=&game.accounts[&key];assert_eq!(g.bag.last(),Some(&(10000,2200,18)));
         assert_eq!(g.bosses.cleared(),1);assert_eq!(g.cash,200);assert_eq!(g.regional_parts[0],8);
+        assert_eq!(g.tackle.refinement_snapshot().1,[1,0,0,0]);
         game.act(1,at,None,Action::CastBoss{boss:1},61,false,&mut rng);assert!(!game.fights.contains_key(&1));
         game.act(1,at,None,Action::CastBoss{boss:1},1803,false,&mut rng);
         for phase in 0..3{let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));game.resolve(1,1820+phase*20,&mut rng);}
         assert_eq!(game.accounts[&key].cash,200);
         assert_eq!(game.accounts[&key].regional_parts[0],8);assert_eq!(game.accounts[&key].bag.len(),2);
+        assert_eq!(game.accounts[&key].tackle.refinement_snapshot().1,[2,0,0,0]);
     }
     #[test]
     fn regional_boss_paired_hits_and_surviving_crew_rewards(){
@@ -2463,7 +2480,7 @@ mod tests {
         for b in 1..=4{let def=crate::bosses::definition(b).unwrap();g.bosses.begin(def,u32::MAX);g.bosses.clear(def);g.skill_loadout.equip(b-1,b+20,crate::skills::ALL_MASK).unwrap();}
         game.inventory(1);
         let mut frame=game.out.last().unwrap().1.clone();
-        frame["count"]=json!(u64::MAX);frame["kit"]=json!([4095,[3,6,9,12],u32::MAX,8]);
+        frame["count"]=json!(u64::MAX);frame["kit"]=json!([4095,[3,6,9,12],u32::MAX,8]);frame["refine"]=json!([0x00ff_ffff,[99;4]]);
         let bytes=serde_json::to_vec(&frame).unwrap().len()+3;
         assert!(bytes<=tide::udp::REL_MAX,"inventory frame {bytes} exceeds REL_MAX");
     }
@@ -2482,6 +2499,7 @@ mod tests {
         assert_eq!(g.species_seen,(1u32<<crate::species::COUNT)-1);
         assert_eq!(g.fittings.owned(),15);assert_eq!(g.blueprints,15);
         assert_eq!(g.tackle.snapshot(8),(4095,[0;4],0,8));
+        assert_eq!(g.tackle.refinement_snapshot(),(0,[99;4]));
         assert_eq!(g.supplies.snapshot().stock,[99;crate::supplies::COUNT]);
         assert_eq!(g.learned_skills(),crate::skills::ALL_MASK);
         assert_eq!(g.skill_loadout.slots(),[9,10,11,12]);
@@ -2495,6 +2513,7 @@ mod tests {
         assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&key].master_quests.permits(),0);
         assert_eq!(game.accounts[&key].progression.xp,0);
         assert_eq!(game.accounts[&key].tackle.snapshot(0).0,0);
+        assert_eq!(game.accounts[&key].tackle.refinement_snapshot(),(0,[0;4]));
         assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0;crate::supplies::COUNT]);
         assert_eq!(game.accounts[&key].progression.school_xp,[0;4]);assert_eq!(game.accounts[&key].progression.technique_xp,[0;crate::skills::COUNT]);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Fresh},3,false,&mut rng);

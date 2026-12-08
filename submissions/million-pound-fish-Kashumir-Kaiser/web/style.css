@@ -453,3 +453,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .tackle-slot{margin-top:10px;border-top:1px solid #54716d;padding-top:6px}.tackle-slot h4{margin:4px 0;color:#e8d5ad}.tackle-card[data-rarity=uncommon] strong{color:#a6d3a6}.tackle-card[data-rarity=rare] strong{color:#9fc9e9}.tackle-card[data-rarity=legendary] strong{color:#efc77d}.tackle-card[data-state=equipped]{box-shadow:inset 0 0 0 1px #c4aa73}.tackle-slot>button{width:100%;font-size:11px}.tackle-card small{line-height:1.35}
 
 .supply-actions{display:grid;grid-template-columns:1fr 1fr;gap:6px}#recovery-hud{margin-top:5px;pointer-events:auto}#recovery-remaining{display:block;font-size:10px;color:#b5d6d0;margin:2px 0}.supply-card strong{color:#b5d6b9}
+
+.tackle-card .refine-preview{display:block;border-top:1px solid #54716d;margin-top:5px;padding-top:5px;color:#c4d4be}.tackle-card[data-masterwork=true]{border-color:#d7b16c}.tackle-card[data-masterwork=true] strong{color:#f5d28a}#guardian-cores,#workshop-cores{color:#d6c091;font-size:11px;line-height:1.4}

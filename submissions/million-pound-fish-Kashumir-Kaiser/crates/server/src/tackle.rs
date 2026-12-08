@@ -4,11 +4,18 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 pub const COUNT:usize=12;
 pub const SLOT_COUNT:usize=4;
+pub const REFINE_MAX:u8=3;
+pub const CORE_MAX:u8=99;
 #[derive(Clone,Copy,Default,Debug,Deserialize)]
 #[serde(default)]
 pub struct Effects{
-    pub pulls:u32,pub quality:u16,pub score_pct:u32,pub opening_pulls:u32,
+    pub pulls:u32,pub quality:u16,pub score_pct:u32,pub opening_pulls:u32,pub opening_score_pct:u32,
     pub reel_saving:u8,pub reel_relief:u8,pub damage_limit:u8,pub focus:u8,pub endurance:u8,
+}
+#[derive(Debug,Deserialize)]
+pub struct Refinement{
+    pub coins:u64,pub materials:u32,pub parts:u32,pub cores:u8,pub min_rank:u8,
+    effects:Effects,
 }
 #[derive(Debug,Deserialize)]
 pub struct Component{
@@ -16,6 +23,17 @@ pub struct Component{
     pub coins:u64,pub materials:u32,pub parts:u32,
     pub min_rank:u8,pub min_blank:u8,pub min_line:u8,
     pub effects:Effects,
+    refinements:[Refinement;REFINE_MAX as usize],
+}
+fn validate_effect(slot:u8,e:Effects){
+    assert!(e.pulls<=1&&e.opening_pulls<=1&&e.quality<=150&&e.score_pct<=24&&e.opening_score_pct<=15&&e.reel_saving<=3&&e.reel_relief<=6&&e.damage_limit<=3&&e.focus<=14&&e.endurance<=24);
+    assert!(match slot{
+        0=>e.score_pct==0&&e.opening_pulls==0&&e.opening_score_pct==0&&e.reel_relief==0&&e.damage_limit==0&&e.focus==0&&e.endurance==0,
+        1=>e.pulls==0&&e.reel_saving==0&&e.reel_relief==0&&e.damage_limit==0&&e.focus==0&&e.endurance==0,
+        2=>e.pulls==0&&e.score_pct==0&&e.opening_pulls==0&&e.opening_score_pct==0&&e.reel_saving==0&&e.focus==0&&e.endurance==0,
+        3=>e.pulls==0&&e.score_pct==0&&e.opening_pulls==0&&e.opening_score_pct==0&&e.reel_saving==0&&e.reel_relief==0&&e.damage_limit==0,
+        _=>false,
+    });
 }
 fn catalog()->&'static [Component;COUNT]{
     static DATA:OnceLock<[Component;COUNT]>=OnceLock::new();
@@ -26,15 +44,12 @@ fn catalog()->&'static [Component;COUNT]{
             assert!((1..=4).contains(&d.region)&&d.coins>0&&d.materials>0);
             assert_eq!(d.parts==0,d.tier==0);
             assert!(d.min_rank<=8&&d.min_blank<=4&&d.min_line<=4);
-            let e=d.effects;
-            assert!(e.pulls<=1&&e.opening_pulls<=1&&e.quality<=150&&e.score_pct<=18&&e.reel_saving<=2&&e.reel_relief<=3&&e.damage_limit<=2&&e.focus<=8&&e.endurance<=15);
-            assert!(match d.slot{
-                0=>e.score_pct==0&&e.opening_pulls==0&&e.reel_relief==0&&e.damage_limit==0&&e.focus==0&&e.endurance==0,
-                1=>e.pulls==0&&e.reel_saving==0&&e.reel_relief==0&&e.damage_limit==0&&e.focus==0&&e.endurance==0,
-                2=>e.pulls==0&&e.score_pct==0&&e.opening_pulls==0&&e.reel_saving==0&&e.focus==0&&e.endurance==0,
-                3=>e.pulls==0&&e.score_pct==0&&e.opening_pulls==0&&e.reel_saving==0&&e.reel_relief==0&&e.damage_limit==0,
-                _=>false,
-            });
+            validate_effect(d.slot,d.effects);
+            for (i,r) in d.refinements.iter().enumerate(){
+                assert!(r.coins>0&&r.materials>0&&r.parts>0&&r.min_rank>=d.min_rank&&r.min_rank<=8);
+                assert_eq!(r.cores,u8::from(i==2));
+                validate_effect(d.slot,r.effects);
+            }
         }
         defs
     })
@@ -45,9 +60,22 @@ pub struct Access{
     pub license:bool,pub rank:u8,pub blank:u8,pub line:u8,pub blueprints:u8,pub boss_cleared:u8,pub region:u8,
 }
 #[derive(Default,Debug)]
-pub struct Loadout{owned:u16,active:[u8;SLOT_COUNT],pub revision:u32}
+pub struct Loadout{owned:u16,active:[u8;SLOT_COUNT],pub revision:u32,refinement:u32,cores:[u8;4]}
 impl Loadout{
     pub fn snapshot(&self,rank:u8)->(u16,[u8;SLOT_COUNT],u32,u8){(self.owned,self.active,self.revision,rank)}
+    // Two bits per component; no growable item instances or per-tick work.
+    pub fn refinement_snapshot(&self)->(u32,[u8;4]){(self.refinement,self.cores)}
+    pub fn level(&self,id:u8)->u8{
+        if definition(id).is_none(){return 0;}
+        ((self.refinement>>((id-1)*2))&3) as u8
+    }
+    pub fn award_core(&mut self,region:u8)->bool{
+        if !(1..=4).contains(&region){return false;}
+        let slot=&mut self.cores[(region-1) as usize];
+        if *slot>=CORE_MAX{return false;}
+        let Some(next)=self.revision.checked_add(1)else{return false;};
+        *slot+=1;self.revision=next;true
+    }
     fn owns(&self,id:u8)->bool{definition(id).is_some()&&self.owned&(1u16<<(id-1))!=0}
     fn next(&self,revision:u32)->Result<u32,&'static str>{
         if revision!=self.revision{return Err("Loadout changed. Review your components.");}
@@ -69,6 +97,24 @@ impl Loadout{
         *cash-=d.coins;*material-=d.materials;parts[region]-=d.parts;
         self.owned|=1u16<<(id-1);self.revision=next;Ok(())
     }
+    pub fn refine(&mut self,id:u8,revision:u32,a:Access,cash:&mut u64,material:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{
+        let next=self.next(revision)?;
+        let d=definition(id).ok_or("Unknown component.")?;
+        if !self.owns(id){return Err("Craft this component first.");}
+        let level=self.level(id);
+        let r=d.refinements.get(level as usize).ok_or("Already a +3 masterwork.")?;
+        if !a.license||a.rank<r.min_rank||a.blank<d.min_blank||a.line<d.min_line{return Err("Cultivation or base gear requirement not met.");}
+        if a.region!=d.region{return Err("Refine at this component's home island market.");}
+        let region=(d.region-1) as usize;
+        // A core proves a qualifying clear; the boss record is also checked,
+        // so reset-mode accounts can exercise the gate without losing stock.
+        if r.cores>0&&a.boss_cleared&(1u8<<region)==0{return Err("Defeat the local guardian for masterwork refinement.");}
+        if *cash<r.coins||*material<r.materials||parts[region]<r.parts||self.cores[region]<r.cores{return Err("Not enough coins, materials, regional parts or guardian cores.");}
+        *cash-=r.coins;*material-=r.materials;parts[region]-=r.parts;self.cores[region]-=r.cores;
+        let shift=(id-1)*2;
+        self.refinement=(self.refinement&!(3u32<<shift))|(u32::from(level+1)<<shift);
+        self.revision=next;Ok(())
+    }
     pub fn equip(&mut self,slot:u8,id:u8,revision:u32)->Result<(),&'static str>{
         let next=self.next(revision)?;
         if slot as usize>=SLOT_COUNT{return Err("Unknown component slot.");}
@@ -77,8 +123,11 @@ impl Loadout{
         self.active[slot as usize]=id;self.revision=next;Ok(())
     }
     #[cfg(feature="devtools")]
-    pub fn dev_everything()->Self{Self{owned:(1u16<<COUNT)-1,active:[0;SLOT_COUNT],revision:0}}
-    fn effect(&self,slot:usize)->Effects{definition(self.active[slot]).map_or_else(Effects::default,|d|d.effects)}
+    pub fn dev_everything()->Self{Self{owned:(1u16<<COUNT)-1,active:[0;SLOT_COUNT],revision:0,refinement:0,cores:[CORE_MAX;4]}}
+    fn effect(&self,slot:usize)->Effects{
+        let id=self.active[slot];
+        definition(id).map_or_else(Effects::default,|d|if let Some(i)=self.level(id).checked_sub(1){d.refinements[i as usize].effects}else{d.effects})
+    }
     pub fn line_capacity(&self)->u8{self.effect(2).damage_limit}
     pub fn start_focus(&self)->u8{self.effect(3).focus}
     pub fn endurance(&self)->u8{self.effect(3).endurance}
@@ -87,7 +136,7 @@ impl Loadout{
     pub fn success(&self,quality:u16,opening:bool,score:u32,pulls:u32)->(u32,u32){
         if quality==0{return (score,pulls);}
         let reel=self.effect(0);let hook=self.effect(1);
-        let bonus=if quality>=hook.quality{hook.score_pct}else{0};
+        let bonus=if quality>=hook.quality{hook.score_pct}else{0}+if opening{hook.opening_score_pct}else{0};
         let extra=if quality>=reel.quality{reel.pulls}else{0};
         (score.saturating_add(score*bonus/100),pulls+extra+if opening{hook.opening_pulls}else{0})
     }
@@ -115,8 +164,45 @@ mod tests{
         l.equip(0,0,2).unwrap();assert_eq!(l.success(150,false,100,3),(100,3));
     }
     #[test]
+    fn refinement_pays_once_and_masterwork_needs_a_guardian_core(){
+        let mut l=Loadout{owned:4,..Default::default()};
+        let a=access();let(mut cash,mut mat,mut parts)=(5000,200,[100;4]);
+        assert!(l.refine(2,0,a,&mut cash,&mut mat,&mut parts).is_err());
+        assert!(l.refine(3,0,Access{region:2,..a},&mut cash,&mut mat,&mut parts).is_err());
+        l.refine(3,0,a,&mut cash,&mut mat,&mut parts).unwrap();
+        assert_eq!(l.level(3),1);assert_eq!((cash,mat,parts[0]),(4640,182,94));
+        assert!(l.refine(3,0,a,&mut cash,&mut mat,&mut parts).is_err());
+        l.refine(3,1,a,&mut cash,&mut mat,&mut parts).unwrap();
+        assert!(l.refine(3,2,a,&mut cash,&mut mat,&mut parts).is_err());
+        assert!(l.award_core(1));assert_eq!(l.revision,3);
+        assert!(l.refine(3,3,Access{boss_cleared:0,..a},&mut cash,&mut mat,&mut parts).is_err());
+        assert!(l.refine(3,3,Access{rank:4,..a},&mut cash,&mut mat,&mut parts).is_err());
+        l.refine(3,3,a,&mut cash,&mut mat,&mut parts).unwrap();
+        assert_eq!((cash,mat,parts[0]),(2360,104,58));
+        assert_eq!(l.refinement_snapshot(),(3<<4,[0;4]));
+        assert!(l.refine(3,4,a,&mut cash,&mut mat,&mut parts).is_err());
+        l.equip(0,3,4).unwrap();assert_eq!(l.success(104,false,100,3),(100,3));assert_eq!(l.success(105,false,100,3),(100,4));
+        l.equip(0,0,5).unwrap();assert_eq!(l.level(3),3);assert_eq!(l.success(150,false,100,3),(100,3));
+        l.cores[0]=CORE_MAX;assert!(!l.award_core(1));assert!(!l.award_core(0));assert_eq!(l.revision,6);
+    }
+    #[test]
+    fn every_component_refines_independently_and_uses_only_equipped_effects(){
+        let mut l=Loadout{owned:(1u16<<COUNT)-1,cores:[99;4],..Default::default()};
+        let(mut cash,mut mat,mut parts)=(100000,10000,[10000;4]);
+        for id in 1..=COUNT as u8{
+            let d=definition(id).unwrap();let a=Access{region:d.region,..access()};
+            for level in 1..=REFINE_MAX{let revision=l.revision;l.refine(id,revision,a,&mut cash,&mut mat,&mut parts).unwrap();assert_eq!(l.level(id),level);}
+        }
+        assert_eq!(l.refinement_snapshot(),(0x00ff_ffff,[96;4]));
+        for (slot,id) in [(0,2),(1,5),(2,8),(3,11)]{let rev=l.revision;l.equip(slot,id,rev).unwrap();}
+        assert_eq!((l.reel_saving(),l.reel_relief(),l.endurance()),(3,6,24));
+        assert_eq!(l.success(135,true,100,5),(115,7));
+        assert_eq!(l.success(135,false,100,5),(100,6));
+        assert_eq!(l.success(0,true,0,0),(0,0));
+    }
+    #[test]
     fn slots_are_exclusive_and_effects_have_context(){
-        let mut l=Loadout{owned:(1u16<<COUNT)-1,active:[0;4],revision:0};
+        let mut l=Loadout{owned:(1u16<<COUNT)-1,active:[0;4],revision:0,..Default::default()};
         l.equip(0,3,0).unwrap();l.equip(1,5,1).unwrap();l.equip(2,9,2).unwrap();l.equip(3,12,3).unwrap();
         assert_eq!(l.snapshot(8),(4095,[3,5,9,12],4,8));
         assert_eq!((l.line_capacity(),l.start_focus(),l.endurance()),(2,8,10));

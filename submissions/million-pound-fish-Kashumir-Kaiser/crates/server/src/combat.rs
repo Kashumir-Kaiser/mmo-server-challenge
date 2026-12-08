@@ -71,8 +71,8 @@ impl Line {
     #[cfg(test)]
     pub fn new(endurance_points:u8)->Self{Self::with_tackle(endurance_points,0,0,0)}
     pub fn with_tackle(endurance_points:u8,extra_endurance:u8,reel_saving:u8,reel_relief:u8)->Self{
-        let max=100+endurance_points.min(8)*5+extra_endurance.min(15);
-        Self{tension:20,endurance:max,endurance_max:max,tactic:Tactic::Reel,chosen:false,last_overload:false,last_exhausted:false,opening:false,reaction:Reaction::None,reel_saving:reel_saving.min(2),reel_relief:reel_relief.min(3)}
+        let max=100+endurance_points.min(8)*5+extra_endurance.min(24);
+        Self{tension:20,endurance:max,endurance_max:max,tactic:Tactic::Reel,chosen:false,last_overload:false,last_exhausted:false,opening:false,reaction:Reaction::None,reel_saving:reel_saving.min(3),reel_relief:reel_relief.min(6)}
     }
     pub fn select(&mut self,tactic:Tactic)->bool{
         if self.chosen{return false;}
@@ -153,6 +153,13 @@ pub struct Resolution{pub pulls:u32,pub score_pct:u32,pub damage:u8}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn refined_component_caps_do_not_reduce_miss_pressure(){
+        let p=Profile::for_species(17).unwrap();let mut l=Line::with_tackle(8,255,255,255);
+        assert_eq!(l.endurance_max,164);l.settle(p,150,5);
+        assert_eq!((l.tension,l.endurance),(22,157));l.next_round();l.settle(p,0,5);
+        assert_eq!((l.tension,l.endurance),(50,153));
+    }
     #[test]
     fn component_resource_bonuses_only_reduce_successful_reel_cost(){
         let p=Profile::for_species(17).unwrap();let mut l=Line::with_tackle(8,15,2,3);

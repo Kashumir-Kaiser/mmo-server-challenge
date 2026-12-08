@@ -16,7 +16,45 @@
       "pulls": 1,
       "quality": 145
     },
-    "description": "+1 pull at quality 145+"
+    "description": "+1 pull at quality 145+",
+    "refinements": [
+      {
+        "coins": 120,
+        "materials": 6,
+        "parts": 2,
+        "cores": 0,
+        "min_rank": 2,
+        "effects": {
+          "pulls": 1,
+          "quality": 140
+        },
+        "description": "+1 pull at quality 140+"
+      },
+      {
+        "coins": 260,
+        "materials": 10,
+        "parts": 4,
+        "cores": 0,
+        "min_rank": 3,
+        "effects": {
+          "pulls": 1,
+          "quality": 135
+        },
+        "description": "+1 pull at quality 135+"
+      },
+      {
+        "coins": 500,
+        "materials": 16,
+        "parts": 8,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "pulls": 1,
+          "quality": 130
+        },
+        "description": "+1 pull at quality 130+"
+      }
+    ]
   },
   {
     "id": 2,
@@ -34,7 +72,46 @@
     "effects": {
       "reel_saving": 2
     },
-    "description": "Advanced Reel costs 2 less endurance"
+    "description": "Advanced Reel costs 2 less endurance",
+    "refinements": [
+      {
+        "coins": 240,
+        "materials": 12,
+        "parts": 4,
+        "cores": 0,
+        "min_rank": 2,
+        "effects": {
+          "reel_saving": 3
+        },
+        "description": "-3 Reel endurance cost"
+      },
+      {
+        "coins": 520,
+        "materials": 20,
+        "parts": 8,
+        "cores": 0,
+        "min_rank": 3,
+        "effects": {
+          "reel_saving": 3,
+          "pulls": 1,
+          "quality": 145
+        },
+        "description": "+1 pull at quality 145+ · -3 Reel endurance cost"
+      },
+      {
+        "coins": 1000,
+        "materials": 32,
+        "parts": 16,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "reel_saving": 3,
+          "pulls": 1,
+          "quality": 135
+        },
+        "description": "+1 pull at quality 135+ · -3 Reel endurance cost"
+      }
+    ]
   },
   {
     "id": 3,
@@ -54,7 +131,48 @@
       "quality": 120,
       "reel_saving": 1
     },
-    "description": "+1 pull at quality 120+; advanced Reel costs 1 less endurance"
+    "description": "+1 pull at quality 120+; advanced Reel costs 1 less endurance",
+    "refinements": [
+      {
+        "coins": 360,
+        "materials": 18,
+        "parts": 6,
+        "cores": 0,
+        "min_rank": 4,
+        "effects": {
+          "pulls": 1,
+          "quality": 115,
+          "reel_saving": 1
+        },
+        "description": "+1 pull at quality 115+ · -1 Reel endurance cost"
+      },
+      {
+        "coins": 780,
+        "materials": 30,
+        "parts": 12,
+        "cores": 0,
+        "min_rank": 4,
+        "effects": {
+          "pulls": 1,
+          "quality": 110,
+          "reel_saving": 1
+        },
+        "description": "+1 pull at quality 110+ · -1 Reel endurance cost"
+      },
+      {
+        "coins": 1500,
+        "materials": 48,
+        "parts": 24,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "pulls": 1,
+          "quality": 105,
+          "reel_saving": 1
+        },
+        "description": "+1 pull at quality 105+ · -1 Reel endurance cost"
+      }
+    ]
   },
   {
     "id": 4,
@@ -73,7 +191,45 @@
       "score_pct": 8,
       "quality": 100
     },
-    "description": "+8% contribution at quality 100+"
+    "description": "+8% contribution at quality 100+",
+    "refinements": [
+      {
+        "coins": 120,
+        "materials": 6,
+        "parts": 2,
+        "cores": 0,
+        "min_rank": 2,
+        "effects": {
+          "score_pct": 10,
+          "quality": 100
+        },
+        "description": "+10% contribution at quality 100+"
+      },
+      {
+        "coins": 260,
+        "materials": 10,
+        "parts": 4,
+        "cores": 0,
+        "min_rank": 3,
+        "effects": {
+          "score_pct": 12,
+          "quality": 100
+        },
+        "description": "+12% contribution at quality 100+"
+      },
+      {
+        "coins": 500,
+        "materials": 16,
+        "parts": 8,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "score_pct": 14,
+          "quality": 100
+        },
+        "description": "+14% contribution at quality 100+"
+      }
+    ]
   },
   {
     "id": 5,
@@ -91,7 +247,45 @@
     "effects": {
       "opening_pulls": 1
     },
-    "description": "+1 pull during a personal counterattack opening"
+    "description": "+1 pull during a personal counterattack opening",
+    "refinements": [
+      {
+        "coins": 240,
+        "materials": 12,
+        "parts": 4,
+        "cores": 0,
+        "min_rank": 2,
+        "effects": {
+          "opening_pulls": 1,
+          "opening_score_pct": 5
+        },
+        "description": "+1 pull during an opening · +5% contribution during an opening"
+      },
+      {
+        "coins": 520,
+        "materials": 20,
+        "parts": 8,
+        "cores": 0,
+        "min_rank": 3,
+        "effects": {
+          "opening_pulls": 1,
+          "opening_score_pct": 10
+        },
+        "description": "+1 pull during an opening · +10% contribution during an opening"
+      },
+      {
+        "coins": 1000,
+        "materials": 32,
+        "parts": 16,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "opening_pulls": 1,
+          "opening_score_pct": 15
+        },
+        "description": "+1 pull during an opening · +15% contribution during an opening"
+      }
+    ]
   },
   {
     "id": 6,
@@ -110,7 +304,45 @@
       "score_pct": 18,
       "quality": 125
     },
-    "description": "+18% contribution at quality 125+"
+    "description": "+18% contribution at quality 125+",
+    "refinements": [
+      {
+        "coins": 360,
+        "materials": 18,
+        "parts": 6,
+        "cores": 0,
+        "min_rank": 4,
+        "effects": {
+          "score_pct": 20,
+          "quality": 125
+        },
+        "description": "+20% contribution at quality 125+"
+      },
+      {
+        "coins": 780,
+        "materials": 30,
+        "parts": 12,
+        "cores": 0,
+        "min_rank": 4,
+        "effects": {
+          "score_pct": 22,
+          "quality": 125
+        },
+        "description": "+22% contribution at quality 125+"
+      },
+      {
+        "coins": 1500,
+        "materials": 48,
+        "parts": 24,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "score_pct": 24,
+          "quality": 125
+        },
+        "description": "+24% contribution at quality 125+"
+      }
+    ]
   },
   {
     "id": 7,
@@ -128,7 +360,45 @@
     "effects": {
       "damage_limit": 1
     },
-    "description": "+1 line damage capacity"
+    "description": "+1 line damage capacity",
+    "refinements": [
+      {
+        "coins": 120,
+        "materials": 6,
+        "parts": 2,
+        "cores": 0,
+        "min_rank": 2,
+        "effects": {
+          "damage_limit": 1,
+          "reel_relief": 1
+        },
+        "description": "+1 line damage capacity · -1 base Reel tension"
+      },
+      {
+        "coins": 260,
+        "materials": 10,
+        "parts": 4,
+        "cores": 0,
+        "min_rank": 3,
+        "effects": {
+          "damage_limit": 2,
+          "reel_relief": 1
+        },
+        "description": "+2 line damage capacity · -1 base Reel tension"
+      },
+      {
+        "coins": 500,
+        "materials": 16,
+        "parts": 8,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "damage_limit": 2,
+          "reel_relief": 2
+        },
+        "description": "+2 line damage capacity · -2 base Reel tension"
+      }
+    ]
   },
   {
     "id": 8,
@@ -146,7 +416,42 @@
     "effects": {
       "reel_relief": 3
     },
-    "description": "Advanced Reel generates 3 less base tension"
+    "description": "Advanced Reel generates 3 less base tension",
+    "refinements": [
+      {
+        "coins": 240,
+        "materials": 12,
+        "parts": 4,
+        "cores": 0,
+        "min_rank": 2,
+        "effects": {
+          "reel_relief": 4
+        },
+        "description": "-4 base Reel tension"
+      },
+      {
+        "coins": 520,
+        "materials": 20,
+        "parts": 8,
+        "cores": 0,
+        "min_rank": 3,
+        "effects": {
+          "reel_relief": 5
+        },
+        "description": "-5 base Reel tension"
+      },
+      {
+        "coins": 1000,
+        "materials": 32,
+        "parts": 16,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "reel_relief": 6
+        },
+        "description": "-6 base Reel tension"
+      }
+    ]
   },
   {
     "id": 9,
@@ -164,7 +469,45 @@
     "effects": {
       "damage_limit": 2
     },
-    "description": "+2 line damage capacity"
+    "description": "+2 line damage capacity",
+    "refinements": [
+      {
+        "coins": 360,
+        "materials": 18,
+        "parts": 6,
+        "cores": 0,
+        "min_rank": 4,
+        "effects": {
+          "damage_limit": 2,
+          "reel_relief": 1
+        },
+        "description": "+2 line damage capacity · -1 base Reel tension"
+      },
+      {
+        "coins": 780,
+        "materials": 30,
+        "parts": 12,
+        "cores": 0,
+        "min_rank": 4,
+        "effects": {
+          "damage_limit": 3,
+          "reel_relief": 1
+        },
+        "description": "+3 line damage capacity · -1 base Reel tension"
+      },
+      {
+        "coins": 1500,
+        "materials": 48,
+        "parts": 24,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "damage_limit": 3,
+          "reel_relief": 2
+        },
+        "description": "+3 line damage capacity · -2 base Reel tension"
+      }
+    ]
   },
   {
     "id": 10,
@@ -182,7 +525,42 @@
     "effects": {
       "focus": 4
     },
-    "description": "+4 starting focus"
+    "description": "+4 starting focus",
+    "refinements": [
+      {
+        "coins": 120,
+        "materials": 6,
+        "parts": 2,
+        "cores": 0,
+        "min_rank": 2,
+        "effects": {
+          "focus": 6
+        },
+        "description": "+6 starting focus"
+      },
+      {
+        "coins": 260,
+        "materials": 10,
+        "parts": 4,
+        "cores": 0,
+        "min_rank": 3,
+        "effects": {
+          "focus": 8
+        },
+        "description": "+8 starting focus"
+      },
+      {
+        "coins": 500,
+        "materials": 16,
+        "parts": 8,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "focus": 10
+        },
+        "description": "+10 starting focus"
+      }
+    ]
   },
   {
     "id": 11,
@@ -200,7 +578,42 @@
     "effects": {
       "endurance": 15
     },
-    "description": "+15 maximum advanced endurance"
+    "description": "+15 maximum advanced endurance",
+    "refinements": [
+      {
+        "coins": 240,
+        "materials": 12,
+        "parts": 4,
+        "cores": 0,
+        "min_rank": 2,
+        "effects": {
+          "endurance": 18
+        },
+        "description": "+18 maximum advanced endurance"
+      },
+      {
+        "coins": 520,
+        "materials": 20,
+        "parts": 8,
+        "cores": 0,
+        "min_rank": 3,
+        "effects": {
+          "endurance": 21
+        },
+        "description": "+21 maximum advanced endurance"
+      },
+      {
+        "coins": 1000,
+        "materials": 32,
+        "parts": 16,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "endurance": 24
+        },
+        "description": "+24 maximum advanced endurance"
+      }
+    ]
   },
   {
     "id": 12,
@@ -219,6 +632,44 @@
       "focus": 8,
       "endurance": 10
     },
-    "description": "+8 starting focus and +10 maximum advanced endurance"
+    "description": "+8 starting focus and +10 maximum advanced endurance",
+    "refinements": [
+      {
+        "coins": 360,
+        "materials": 18,
+        "parts": 6,
+        "cores": 0,
+        "min_rank": 4,
+        "effects": {
+          "focus": 10,
+          "endurance": 12
+        },
+        "description": "+10 starting focus · +12 maximum advanced endurance"
+      },
+      {
+        "coins": 780,
+        "materials": 30,
+        "parts": 12,
+        "cores": 0,
+        "min_rank": 4,
+        "effects": {
+          "focus": 12,
+          "endurance": 14
+        },
+        "description": "+12 starting focus · +14 maximum advanced endurance"
+      },
+      {
+        "coins": 1500,
+        "materials": 48,
+        "parts": 24,
+        "cores": 1,
+        "min_rank": 5,
+        "effects": {
+          "focus": 14,
+          "endurance": 16
+        },
+        "description": "+14 starting focus · +16 maximum advanced endurance"
+      }
+    ]
   }
 ]
