@@ -986,19 +986,21 @@ impl Fishery {
                 let score=score+score*bonus/100;
                 let raw=pulls+effect.pulls+g.progression.strength_pulls(q)+g.progression.stance_pulls(q);
                 let effective=phase.map_or(raw,|p|p.effective_pulls(q,raw));
-                let (effective,score)=if let Some(profile)=f.combat{
-                    let result=m.combat.settle(profile,q,effective);
-                    m.breaks=m.breaks.saturating_add(result.damage);
-                    // Release never awards contribution or pull damage, even
-                    // when a phase bonus or offensive technique is prepared.
-                    (result.pulls,score*result.score_pct/100)
-                }else{(effective,score)};
-                m.score=m.score.saturating_add(score);
-                f.remaining=f.remaining.saturating_sub(effective);
                 if effect.repair>0{
                     effect.applied=m.breaks>0;
                     m.breaks=m.breaks.saturating_sub(effect.repair);
                 }
+                let (effective,score)=if let Some(profile)=f.combat{
+                    let result=m.combat.settle(profile,q,effective);
+                    // A repair can only address damage incurred earlier.
+                    m.breaks=m.breaks.saturating_add(result.damage);
+                    // Release never awards contribution or pull damage, even
+                    // when a phase bonus or offensive technique is prepared.
+                    if !m.combat.productive()&&(effect.score_pct>0||effect.pulls>0){effect.applied=false;}
+                    (result.pulls,score*result.score_pct/100)
+                }else{(effective,score)};
+                m.score=m.score.saturating_add(score);
+                f.remaining=f.remaining.saturating_sub(effective);
             } else {
                 m.misses=m.misses.saturating_add(1);
                 // Skill wards and crew protection take priority over the
@@ -1716,6 +1718,30 @@ mod tests {
         }
     }
     #[test]
+    fn combat_release_suppresses_offense_and_repairs_precede_overload(){
+        use crate::combat::Tactic;
+        let mut game=Fishery::default();let mut rng=SplitMix64(132);
+        let at=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            g.master_quests.test_complete(1);g.master_quests.test_complete(6);
+            g.skill_loadout.equip(0,1,33).unwrap();g.skill_loadout.equip(1,6,33).unwrap();}
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        let round=game.fights[&1].round;
+        game.act(1,at,None,Action::Tactic{round,tactic:Tactic::Release},2,false,&mut rng);
+        game.act(1,at,None,Action::UseSkill{round,skill:1},3,false,&mut rng);
+        game.fights.get_mut(&1).unwrap().members[0].answer=Some((10,150));
+        game.resolve(1,20,&mut rng);
+        {let f=&game.fights[&1];assert_eq!(f.remaining,24);assert_eq!(f.members[0].score,10);assert_eq!(f.members[0].applied_skills,0);}
+        let round=game.fights[&1].round;
+        game.act(1,at,None,Action::UseSkill{round,skill:6},21,false,&mut rng);
+        {let m=&mut game.fights.get_mut(&1).unwrap().members[0];m.combat.tension=95;m.answer=Some((10,150));}
+        game.resolve(1,40,&mut rng);
+        let f=&game.fights[&1];assert_eq!(f.members[0].breaks,1);
+        assert!(f.members[0].combat.last_overload);assert_eq!(f.members[0].applied_skills,0);
+    }
+    #[test]
     fn combat_tactics_lock_and_resources_survive_phase_transitions(){
         use crate::combat::Tactic;
         let mut game=Fishery::default();let mut rng=SplitMix64(131);
@@ -2030,6 +2056,20 @@ mod tests {
         game.act(2,second,None,finish(3,true),109,false,&mut rng);assert_eq!(game.accounts[&token].ferry_ticket,None);
         game.accounts.get_mut(&token).unwrap().blank=1;assert!(game.deep(2));
         assert!(!Place{x:1250.+812.5,y:1250.+612.5,..dock()}.dock());
+    }
+    #[test]
+    fn advanced_combat_snapshot_fits_reliable_lane(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(133);
+        let at=Place{x:1050.,y:1050.,layer:2,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;}
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        let mut frame=game.out.iter().rev().find(|(id,v)|*id==1&&v["type"]=="fight").unwrap().1.clone();
+        assert_eq!(frame["combat"]["stamina"],24);assert_eq!(frame["combat"]["line"]["endurance"],100);
+        frame["round"]=json!(u64::MAX);frame["start"]=json!(u32::MAX);frame["end"]=json!(u32::MAX);
+        frame["members"]=json!([[u32::MAX,1,u32::MAX],[u32::MAX-1,2,u32::MAX],[u32::MAX-2,2,u32::MAX],[u32::MAX-3,3,u32::MAX],[u32::MAX-4,3,u32::MAX]]);
+        assert!(serde_json::to_vec(&frame).unwrap().len()+3<=tide::udp::REL_MAX);
     }
     #[test]
     fn maximum_progression_snapshot_fits_reliable_lane(){
