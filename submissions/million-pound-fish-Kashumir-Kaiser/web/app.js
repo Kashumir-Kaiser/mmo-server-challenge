@@ -33,7 +33,7 @@ import {createEquipmentUI,fittingById} from './equipment-ui.js';
 import {createTackleUI} from './tackle-ui.js';
 import {createSkiffUI} from './skiff-ui.js';
 import {createSuppliesUI} from './supplies-ui.js';
-import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,QUEST_CATEGORIES,categoryName,questStory,schoolSummary,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability} from './master-quest-ui.js';
+import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,QUEST_CATEGORIES,categoryName,questStory,schoolSummary,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability,validTideContractRows,mergeQuestSnapshots} from './master-quest-ui.js';
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -68,7 +68,7 @@ const mask = (cx, cy) =>
       "2",
     16,
   );
-let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
+let inventory=null, tideContractRows=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
 let devMode=false,devPending=null,devSpeed=1;
 const skillUI=createSkillUI($,(op,args)=>act(op,args));skillUI.reset();
 const advancedChecks=createAdvancedChecks($,()=>fight,()=>elapsed(),()=>log,()=>sent,submitCheck);advancedChecks.reset();
@@ -247,7 +247,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
@@ -387,7 +387,9 @@ function game(m) {
   if(m.type==='relics')tackleUI.receiveRelics(m.record);
   if(m.type==='skiff')skiffUI.receive(m.record);
   if(m.type==='ecology'&&speciesUI.receive(m.seen)&&panel==='inventory'&&ledgerTab==='species')speciesUI.render(inventory);
+  if(m.type==='tide_contracts')tideContractRows=validTideContractRows(m.rows)?m.rows:null;
   if (m.type === "inventory") {
+    m.school_quests=mergeQuestSnapshots(m.school_quests,tideContractRows);tideContractRows=null;
     inventory=m;tackleUI.summary(m);suppliesUI.receiveInventory(m);skiffUI.receiveInventory(m);
     if(devMode)renderDev();
     if(ferryFinish&&m.ferry_ticket==null){ferryFinish=null;}

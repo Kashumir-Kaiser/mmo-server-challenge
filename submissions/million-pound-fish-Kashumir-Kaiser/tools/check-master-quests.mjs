@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import {MASTERS,GUESTS} from '../web/masters.js';
 import {SKILLS} from '../web/skill-catalog.js';
-import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolSummary,questStory,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability} from '../web/master-quest-ui.js';
-assert.equal(QUESTS.length,44);
+import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolSummary,questStory,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability,validTideContractRows,mergeQuestSnapshots,tideContractTarget,BASE_QUEST_COUNT,TIDE_CONTRACT_COUNT} from '../web/master-quest-ui.js';
+assert.equal(QUESTS.length,48);assert.equal(BASE_QUEST_COUNT,44);assert.equal(TIDE_CONTRACT_COUNT,4);
 for(const skill of SKILLS){
   assert.equal(schoolReward(questById(skill.id)).includes(' + '+skill.name),!skill.rank);
   if(skill.rank)assert(!schoolReward(questById(skill.quest)).includes(' + '+skill.name));
@@ -64,13 +64,15 @@ console.log('All four five-chapter stories, side quests, main-story priority, sk
 const guestState={boat:true,cash:200,supply_orders:0,school_quests:QUESTS.map(q=>[0,0,0,0,0])};
 for(const g of GUESTS){
  const qs=questsForMaster(g.id);
- assert.equal(qs.length,2);
- assert(qs.every(q=>q.master===g.island&&questGiver(q)===g.id&&q.category==='side'&&!q.permit&&!q.unlock));
+ assert.equal(qs.length,3);
+ assert(qs.every(q=>q.master===g.island&&questGiver(q)===g.id&&!q.permit&&!q.unlock));
+ assert.equal(qs.filter(q=>q.category==='side').length,2);
+ assert.equal(qs.filter(q=>q.category==='commission').length,1);
  assert(qs.every(q=>q.prerequisites.every(id=>id<q.id)));
  assert.equal(guestSummary(guestState,g).done,0);
 }
 const hermit=GUESTS[1],hidden=questById(42);
-assert.equal(visibleQuests(guestState,hermit.id).length,1);
+assert.equal(visibleQuests(guestState,hermit.id).length,2);
 assert.equal(earnedTitle(guestState),null);
 guestState.school_quests[41]=[1,0,0,0,0];assert(visibleQuests(guestState,hermit.id).includes(hidden));
 guestState.school_quests[41]=[3,4,1,0,0];assert.equal(schoolFocus(guestState,hermit).id,42);assert.equal(earnedTitle(guestState),null);
@@ -81,4 +83,33 @@ assert(supplyAvailability(guestState).ready);assert.equal(supplyAvailability(gue
 assert(!supplyAvailability(guestState,false).ready);assert(!supplyAvailability(guestState,true,true).ready);assert(!supplyAvailability(guestState,true,false,true).ready);assert(!supplyAvailability({...guestState,cash:84}).ready);
 assert.equal(supplyAvailability({...guestState,supply_orders:1}).order,1);
 assert(!supplyAvailability({...guestState,supply_orders:0xffffffff}).ready);
-console.log('Eight guest quests, correct givers, hidden quest reveal, title and replay-safe supply order UI gates passed.');
+console.log('Eight guest story quests, four contract givers, hidden quest reveal, title and replay-safe supply order UI gates passed.');
+
+const base=Array.from({length:44},()=>[0,0,0,0,0]);
+const ext=Array.from({length:4},()=>[2,0,0,0,0]);
+assert(validTideContractRows(ext));assert(!validTideContractRows(ext.slice(1)));
+assert(!validTideContractRows([[2,99,0,0,0],...ext.slice(1)]));
+assert(!validTideContractRows([[2,0,0,0x100000000,0],...ext.slice(1)]));
+assert.equal(mergeQuestSnapshots(base,null),base);
+assert.equal(mergeQuestSnapshots(base,ext).length,48);assert.equal(base.length,44);
+const contracts={school_quests:mergeQuestSnapshots(base,ext),count:0};
+for(const q of QUESTS.slice(44)){
+ const g=GUESTS[q.master-1],p=schoolProgress(contracts,q,0);
+ assert.equal(p.state,'active');assert.equal(q.repeat_ticks,3600);assert.equal(q.prerequisites[0],q.id-8);
+ assert(q.objectives.every(o=>o.species>=22&&o.species<=33));
+ assert.equal(questGiver(q),g.id);
+ const target=tideContractTarget(q,p,0);
+ assert(target&&target.species.region===q.master&&target.wait>=0);
+ assert.equal(guestSummary(contracts,g,0).total,q.master===2?1:2); // hidden story remains locked
+ const row=[4,q.objectives[0].goal,q.objectives[1].goal,1,3610];
+ contracts.school_quests[q.id-1]=row;
+ assert.equal(schoolProgress(contracts,q,3609).state,'cooldown');
+ assert.equal(schoolProgress(contracts,q,3610).state,'available');
+ assert.deepEqual(schoolAction(schoolProgress(contracts,q,3610)),{label:'Accept quest',turn_in:false,cycle:1});
+ assert.equal(guestSummary(contracts,g,3610).done,0);
+}
+contracts.school_quests[44]=[2,0,0,0,0];
+assert.equal(tideContractTarget(questById(45),schoolProgress(contracts,questById(45),0),0).label,'Solar Flare Carp · High tide in 3:00');
+assert.equal(tideContractTarget(questById(45),schoolProgress(contracts,questById(45),3600),3600).label,'Solar Flare Carp · High tide now');
+assert.equal(schoolGuide(contracts,GUESTS[0],3600).label,'Solar Flare Carp · High tide now');
+console.log('Four exact-specimen tide commissions, split snapshot validation, repeat cooldowns, story totals and live tide guidance passed.');

@@ -4,7 +4,9 @@
 use serde::Deserialize;
 use std::sync::OnceLock;
 
-pub const COUNT:usize=44;
+// Preserve the established inventory frame; the four tide contracts use a separate frame.
+pub const BASE_COUNT:usize=44;
+pub const COUNT:usize=48;
 pub const SUPPLY_QUEST:u8=37;
 pub const SUPPLY_MERCHANT:u8=5;
 pub const SUPPLY_COST:u64=85;
@@ -301,7 +303,7 @@ mod tests{
             assert!(near(m,x+44.,y,3));assert!(!near(m,x+44.1,y,3));assert!(!near(m,x,y,1));
             let (px,py,l)=crate::harbor::arrival(m.island).unwrap();assert_eq!(region(px,py,l),Some(m.island));
         }
-        assert!(quest(0).is_none());assert!(quest(45).is_none());
+        assert!(quest(0).is_none());assert!(quest(49).is_none());
         assert_eq!(region(1050.,1050.,2),None);assert_eq!(region(9712.5,7637.5,0),None);
         for (i,a) in crate::harbor::islands().iter().enumerate(){
             for b in &crate::harbor::islands()[i+1..]{
@@ -412,6 +414,53 @@ mod tests{
         assert_eq!(claim(&mut b,42,0,1,all),Reward{coins:500,materials:12,parts:8});
         assert!(b.completed(42));assert!(!b.completed(45));
         assert!(b.interact(quest(42).unwrap(),0,true,2,all).is_err());
+    }
+    #[test]
+    fn tide_contracts_require_exact_species_and_are_repeatable(){
+        let g=gear();let mut b=Book::default();
+        for id in 45..=48u8{
+            let q=quest(id).unwrap();let i=(id-1) as usize;
+            assert_eq!(giver(q).id,id-40);assert_eq!(q.repeat_ticks,3600);
+            assert!(b.interact(q,0,false,0,g).is_err());
+            b.test_complete(id-8);
+            accept(&mut b,id,0,1,g);
+            for o in &q.objectives{
+                let species=o.species.unwrap();let parent=crate::species::family(species);
+                assert!(species>crate::species::BASE_COUNT as u8);assert_ne!(parent,species);
+                assert_eq!(crate::species::definition(species).unwrap().region,q.master);
+                let c=CatchEvent{weight:o.min_weight.max(1800),species,score:o.min_score.max(200),..caught()};
+                match o.kind{
+                    Kind::Catch=>{
+                        catch(&mut b,q.master,CatchEvent{species:parent,..c});
+                        catch(&mut b,q.master%4+1,c);
+                        catch(&mut b,q.master,CatchEvent{won:false,..c});
+                        if let Some(max)=o.max_misses{catch(&mut b,q.master,CatchEvent{breaks:max+1,..c});}
+                    }
+                    Kind::Harvest=>{
+                        b.credit(Event::Harvest{island:q.master,weight:c.weight,species:parent});
+                        b.credit(Event::Harvest{island:q.master%4+1,weight:c.weight,species});
+                    }
+                    _=>panic!("unexpected tide objective")
+                }
+            }
+            assert_eq!(b.snapshot(g)[i],[2,0,0,0,0]);
+            for o in &q.objectives{
+                let species=o.species.unwrap();let weight=o.min_weight.max(1800);
+                for _ in 0..o.goal{match o.kind{
+                    Kind::Catch=>catch(&mut b,q.master,CatchEvent{weight,species,score:o.min_score.max(200),..caught()}),
+                    Kind::Harvest=>b.credit(Event::Harvest{island:q.master,weight,species}),
+                    _=>unreachable!(),
+                }}
+            }
+            assert_eq!(b.snapshot(g)[i][0],3);
+            let reward=claim(&mut b,id,0,10,g);
+            assert_eq!(reward,Reward{coins:q.coins,materials:q.materials,parts:q.parts});
+            assert!(b.interact(q,0,true,11,g).is_err());
+            assert!(b.interact(q,1,false,3609,g).is_err());
+            accept(&mut b,id,1,3610,g);
+            assert_eq!(b.snapshot(g)[i],[2,0,0,1,0]);
+            assert!(b.interact(q,0,true,3611,g).is_err());
+        }
     }
     #[test]
     fn crew_clean_and_regional_harvest(){

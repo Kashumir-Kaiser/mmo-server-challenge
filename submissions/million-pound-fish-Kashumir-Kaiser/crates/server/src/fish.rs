@@ -420,7 +420,11 @@ impl Fishery {
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&g.master_quests.snapshot(g.quest_gear())[..],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        let quests=g.master_quests.snapshot(g.quest_gear());
+        // Keep the original inventory payload within the reliable datagram bound.
+        // Send the extension immediately before its matching inventory snapshot.
+        self.out.push((id,json!({"type":"tide_contracts","rows":&quests[crate::quest::BASE_COUNT..]})));
+        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&quests[..crate::quest::BASE_COUNT],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn ecology(&mut self,id:u32){
         let seen=self.accounts[&self.tokens[&id]].ecology_seen;
@@ -1531,6 +1535,37 @@ mod tests {
         game.act(2,at_master,None,action(true),54,false,&mut rng);
         assert_eq!(game.accounts[&token].cash,25);
         assert_eq!(game.accounts[&token].material,2);
+    }
+    #[test]
+    fn tide_contract_settlement_reconnect_and_claim_are_authoritative(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(149);
+        let(x,y)=crate::quest::position(crate::quest::definition(5).unwrap());
+        let guest=Place{x,y,layer:3,still:true};
+        let(x,y,layer)=crate::harbor::arrival(1).unwrap();let pier=Place{x,y,layer,still:true};
+        let action=|turn_in|Action::MasterQuest{quest:45,cycle:0,turn_in};
+        game.act(1,guest,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;g.master_quests.test_complete(37);}
+        game.act(1,pier,None,action(false),1,false,&mut rng);
+        assert_eq!(game.accounts[&key].master_quests.snapshot(game.accounts[&key].quest_gear())[44][0],1);
+        game.act(1,guest,None,action(false),2,false,&mut rng);
+        game.act(1,pier,None,Action::Cast,3,false,&mut rng);
+        {let f=game.fights.get_mut(&1).unwrap();f.species=23;f.weight=700;f.value=220;f.remaining=1;
+            f.combat=crate::combat::Profile::for_species(23);f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+        game.resolve(1,23,&mut rng);
+        assert_eq!(game.accounts[&key].master_quests.snapshot(game.accounts[&key].quest_gear())[44],[2,1,0,0,0]);
+        let i=&crate::harbor::islands()[0];
+        let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Harvest{revision:1,index:0},24,false,&mut rng);
+        assert_eq!(game.accounts[&key].master_quests.snapshot(game.accounts[&key].quest_gear())[44],[3,1,1,0,0]);
+        game.disconnect(1);
+        game.act(2,guest,None,Action::Resume{token:Some(key.clone())},25,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="tide_contracts"&&v["rows"][0]==json!([3,1,1,0,0])));
+        let g=&game.accounts[&key];let before=(g.cash,g.material,g.regional_parts[0]);
+        game.act(2,guest,None,action(true),26,false,&mut rng);
+        game.act(2,guest,None,action(true),27,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.regional_parts[0]),(before.0+75,before.1+3,before.2+2));
+        assert_eq!(g.master_quests.snapshot(g.quest_gear())[44],[4,1,1,1,3626]);
     }
     #[test]
     fn highest_tide_id_settles_harvests_and_survives_reconnect(){
@@ -2756,7 +2791,12 @@ mod tests {
         g.regional_parts=[u32::MAX;4];g.species_seen=(1<<21)-1;g.blueprints=15;g.bag.push((1_000_000,10_000,17));g.craft=Some((true,u32::MAX));
         for b in 1..=4{let def=crate::bosses::definition(b).unwrap();g.bosses.begin(def,u32::MAX);g.bosses.clear(def);g.skill_loadout.equip(b-1,b+20,crate::skills::ALL_MASK).unwrap();}
         game.inventory(1);
+        let extension=&game.out[game.out.len()-2].1;
+        assert_eq!(extension["type"],"tide_contracts");
+        assert_eq!(extension["rows"].as_array().unwrap().len(),crate::quest::COUNT-crate::quest::BASE_COUNT);
+        assert!(serde_json::to_vec(extension).unwrap().len()+3<=tide::udp::REL_MAX);
         let mut frame=game.out.last().unwrap().1.clone();
+        assert_eq!(frame["school_quests"].as_array().unwrap().len(),crate::quest::BASE_COUNT);
         frame["count"]=json!(u64::MAX);frame["kit"]=json!([65535,[13,14,15,16],u32::MAX,8]);frame["refine"]=json!([0x00ff_ffff,[99;4]]);
         let bytes=serde_json::to_vec(&frame).unwrap().len()+3;
         assert!(bytes<=tide::udp::REL_MAX,"inventory frame {bytes} exceeds REL_MAX");

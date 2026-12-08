@@ -1203,4 +1203,134 @@
     "complete": "Your record stands. I will not pretend I can dismiss it. I entrust you with the Rival's Forbidden Record. Study it when your cultivation is ready.",
     "manual_reward": "Rival's Forbidden Record"
   }
+,
+  {
+    "id": 45,
+    "master": 1,
+    "giver": 5,
+    "title": "The Solar Forge Order",
+    "category": "commission",
+    "chapter": 0,
+    "prerequisites": [
+      37
+    ],
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 23,
+        "min_weight": 600,
+        "label": "Win a Solar Flare Carp of at least 600 lb during Dragonhook high tide."
+      },
+      {
+        "kind": "harvest",
+        "goal": 1,
+        "species": 23,
+        "label": "Harvest a Solar Flare Carp at Dragonhook's market."
+      }
+    ],
+    "coins": 75,
+    "materials": 3,
+    "parts": 2,
+    "repeat_ticks": 3600,
+    "brief": "Solar Flare Carp appear in the high tide. My forge needs their scales, not those of the ordinary carp. Bring in a heavy specimen and harvest one here.",
+    "complete": "Excellent. These scales will temper the next order of mountain tackle. Return after the next three minutes for another contract."
+  },
+  {
+    "id": 46,
+    "master": 2,
+    "giver": 6,
+    "title": "The Two Reflections",
+    "category": "commission",
+    "chapter": 0,
+    "prerequisites": [
+      38
+    ],
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 25,
+        "max_misses": 0,
+        "label": "Win a Misty Ribbon Koi without a failed check during Yin-Yang rising tide."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 27,
+        "label": "Win a Nightglass Mirrorfish during Yin-Yang ebb tide; try the rare shoal."
+      }
+    ],
+    "coins": 105,
+    "materials": 4,
+    "parts": 3,
+    "repeat_ticks": 3600,
+    "brief": "The rising water reflects the clouds, and the ebb reflects the stars. Record one flawless mist koi and one nightglass fish. Each comes with its own tide.",
+    "complete": "The two reflections have been recorded. Rest, then read the waters again."
+  },
+  {
+    "id": 47,
+    "master": 3,
+    "giver": 7,
+    "title": "The Turning-Tide Expedition",
+    "category": "commission",
+    "chapter": 0,
+    "prerequisites": [
+      39
+    ],
+    "objectives": [
+      {
+        "kind": "harvest",
+        "goal": 2,
+        "species": 28,
+        "label": "Harvest two Verdant Needlefish at Jade Current's market (rising tide specimens)."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 29,
+        "label": "Win a Sunpetal Ray during Jade Current high tide."
+      }
+    ],
+    "coins": 80,
+    "materials": 3,
+    "parts": 2,
+    "repeat_ticks": 3600,
+    "brief": "My voyage supplies need two verdant needlefish from the rising tide, and my field log needs a sunpetal ray from high tide. The usual species will not tell us enough.",
+    "complete": "The provisions and field notes are ready. I will prepare another expedition order shortly."
+  },
+  {
+    "id": 48,
+    "master": 4,
+    "giver": 8,
+    "title": "The Ghostfin Wager",
+    "category": "commission",
+    "chapter": 0,
+    "prerequisites": [
+      40
+    ],
+    "objectives": [
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 32,
+        "min_weight": 700,
+        "min_score": 140,
+        "label": "Win a Violet Arc Pike of at least 700 lb with 140 contribution during Stormfang high tide."
+      },
+      {
+        "kind": "catch",
+        "goal": 1,
+        "species": 33,
+        "max_misses": 1,
+        "label": "Win a Ghostfin Shark with at most one failed check during Stormfang ebb tide; try the rare shoal."
+      }
+    ],
+    "coins": 125,
+    "materials": 5,
+    "parts": 3,
+    "repeat_ticks": 3600,
+    "brief": "Let us see whether you can beat the high tide and the ebb. The violet pike must weigh at least seven hundred pounds; the ghostfin must not break your rhythm.",
+    "complete": "A record worth keeping. Return after three minutes if you want to challenge it again."
+  }
 ]
