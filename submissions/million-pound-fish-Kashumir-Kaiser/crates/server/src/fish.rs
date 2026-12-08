@@ -1623,6 +1623,39 @@ mod tests {
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="supplies"&&v["record"]["revision"]==7));
     }
     #[test]
+    fn refinement_market_gate_revision_and_reconnect_preserve_masterwork(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(142);
+        let i=&crate::harbor::islands()[0];
+        let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=5;
+            g.blank=3;g.line=3;g.cash=2000;g.material=50;g.regional_parts=[20;4];
+            g.bosses.clear(crate::bosses::definition(1).unwrap());}
+        game.act(1,shop,None,Action::ForgeComponent{component:1,revision:0},1,false,&mut rng);
+        game.act(1,dock(),None,Action::RefineComponent{component:1,revision:1},2,false,&mut rng);
+        assert_eq!(game.accounts[&key].tackle.level(1),0);
+        game.act(1,shop,None,Action::RefineComponent{component:1,revision:1},3,false,&mut rng);
+        game.act(1,shop,None,Action::RefineComponent{component:1,revision:1},4,false,&mut rng);
+        assert_eq!(game.accounts[&key].tackle.level(1),1);
+        game.act(1,shop,None,Action::RefineComponent{component:1,revision:2},5,false,&mut rng);
+        game.act(1,shop,None,Action::RefineComponent{component:1,revision:3},6,false,&mut rng);
+        assert_eq!(game.accounts[&key].tackle.level(1),2);
+        assert!(game.accounts.get_mut(&key).unwrap().tackle.award_core(1));
+        let (x,y,layer)=crate::harbor::arrival(1).unwrap();let pier=Place{x,y,layer,still:true};
+        game.act(1,pier,None,Action::Cast,7,false,&mut rng);
+        game.act(1,shop,None,Action::RefineComponent{component:1,revision:4},8,false,&mut rng);
+        assert_eq!(game.accounts[&key].tackle.level(1),2);
+        game.act(1,pier,None,Action::Leave,9,false,&mut rng);
+        game.act(1,shop,None,Action::RefineComponent{component:1,revision:4},10,false,&mut rng);
+        game.act(1,shop,None,Action::EquipComponent{slot:0,component:1,revision:5},11,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.regional_parts[0]),(1040,14,6));
+        assert_eq!(g.tackle.refinement_snapshot(),(3,[0;4]));assert_eq!(g.tackle.success(130,false,100,3),(100,4));
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},12,false,&mut rng);
+        assert_eq!(game.accounts[&key].tackle.snapshot(5),(1,[1,0,0,0],6,5));
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="inventory"&&v["refine"]==json!([3,[0;4]])));
+    }
+    #[test]
     fn components_are_market_bound_and_survive_reconnect(){
         let mut game=Fishery::default();let mut rng=SplitMix64(140);
         let i=&crate::harbor::islands()[1];
@@ -1874,7 +1907,31 @@ mod tests {
         let a=&game.accounts[&game.tokens[&1]];let h=&game.accounts[&game.tokens[&2]];let r=&game.accounts[&game.tokens[&3]];
         assert_eq!(a.bosses.cleared(),4);assert_eq!(h.bosses.cleared(),4);assert_eq!(r.bosses.cleared(),0);
         assert_eq!(a.regional_parts[2],8);assert_eq!(h.regional_parts[2],8);assert_eq!(r.regional_parts[2],0);
+        assert_eq!(a.tackle.refinement_snapshot().1,[0,0,1,0]);assert_eq!(h.tackle.refinement_snapshot().1,[0,0,1,0]);assert_eq!(r.tackle.refinement_snapshot().1,[0;4]);
         assert_eq!(a.bag.last(),Some(&(15000,2800,20)));assert!(h.bag.is_empty());assert!(r.bag.is_empty());
+    }
+    #[test]
+    fn guardian_cores_require_winner_or_qualified_surviving_invited_helper(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(143);
+        let b=crate::bosses::definition(1).unwrap();let(x,y)=crate::bosses::position(b);
+        let at=Place{x,y,layer:1,still:true};
+        for id in 1..=4{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();game.accounts.get_mut(&key).unwrap().master_quests.test_grant_permit(1);
+        }
+        game.act(1,at,None,Action::CastBoss{boss:1},1,false,&mut rng);
+        for id in [2,3]{game.act(1,at,Some(at),Action::Invite{target:id},2,false,&mut rng);game.act(id,at,None,Action::Join{target:1},3,false,&mut rng);}
+        game.act(4,at,None,Action::Join{target:1},4,false,&mut rng);
+        {let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;
+            for m in &mut f.members{m.score=if m.id==1{1000}else if m.id==3{0}else{100};m.answer=Some(if m.id==3{(u16::MAX,0)}else{(10+m.id as u16,150)});}
+        }
+        game.resolve(1,20,&mut rng);
+        for id in 1..=4{
+            let g=&game.accounts[&game.tokens[&id]];
+            let qualified=id<=2;assert_eq!(g.tackle.refinement_snapshot().1[0],u8::from(qualified));
+            assert_eq!(g.bosses.cleared(),u8::from(qualified));
+            assert!(game.out.iter().any(|(who,v)|*who==id&&v["type"]=="payout"&&v["guardian_core"]==u8::from(qualified)));
+        }
     }
     #[test]
     fn regional_final_counterattack_can_cancel_the_catch(){
@@ -1895,7 +1952,7 @@ mod tests {
             f.members[1].answer=Some((10,150));
         }
         game.resolve(1,20,&mut rng);assert!(!game.fights.contains_key(&1));
-        for id in 1..=2{let g=&game.accounts[&game.tokens[&id]];assert_eq!(g.bosses.cleared(),0);assert!(g.bag.is_empty());assert_eq!(game.role(id),0);}
+        for id in 1..=2{let g=&game.accounts[&game.tokens[&id]];assert_eq!(g.bosses.cleared(),0);assert_eq!(g.tackle.refinement_snapshot().1,[0;4]);assert!(g.bag.is_empty());assert_eq!(game.role(id),0);}
     }
     #[test]
     fn ordinary_and_leviathan_final_round_require_surviving_lines() {

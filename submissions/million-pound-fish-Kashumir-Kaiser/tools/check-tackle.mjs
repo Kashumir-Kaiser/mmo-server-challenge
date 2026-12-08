@@ -39,6 +39,9 @@ for(const d of COMPONENTS){
    assert.equal(componentLevel(v,d.id),l);assert(refinementState(v,d,d.region).canRefine);
    assert(!refinementState(v,d,0).canRefine);
    assert(!refinementState({...v,cash:0},d,d.region).canRefine);
+   assert(!refinementState({...v,material:0},d,d.region).canRefine);
+   assert(!refinementState({...v,regional_parts:[0,0,0,0]},d,d.region).canRefine);
+   assert(!refinementState({...v,kit:[4095,[3,6,9,12],9,d.refinements[l].min_rank-1]},d,d.region).canRefine);
    assert(!refinementState({...v,kit:[0,[0,0,0,0],9,8]},d,d.region).canRefine);
    if(l===2){assert(!refinementState({...v,refine:[v.refine[0],[0,0,0,0]]},d,d.region).canRefine);assert(!refinementState({...v,boss_cleared:0},d,d.region).canRefine);}
  }

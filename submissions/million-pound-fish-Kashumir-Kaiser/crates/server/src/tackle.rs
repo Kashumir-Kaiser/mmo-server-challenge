@@ -66,7 +66,7 @@ impl Loadout{
     // Two bits per component; no growable item instances or per-tick work.
     pub fn refinement_snapshot(&self)->(u32,[u8;4]){(self.refinement,self.cores)}
     pub fn level(&self,id:u8)->u8{
-        if definition(id).is_none(){return 0;}
+        if !(1..=COUNT as u8).contains(&id){return 0;}
         ((self.refinement>>((id-1)*2))&3) as u8
     }
     pub fn award_core(&mut self,region:u8)->bool{
@@ -136,7 +136,7 @@ impl Loadout{
     pub fn success(&self,quality:u16,opening:bool,score:u32,pulls:u32)->(u32,u32){
         if quality==0{return (score,pulls);}
         let reel=self.effect(0);let hook=self.effect(1);
-        let bonus=if quality>=hook.quality{hook.score_pct}else{0}+if opening{hook.opening_score_pct}else{0};
+        let bonus=(if quality>=hook.quality{hook.score_pct}else{0})+(if opening{hook.opening_score_pct}else{0});
         let extra=if quality>=reel.quality{reel.pulls}else{0};
         (score.saturating_add(score*bonus/100),pulls+extra+if opening{hook.opening_pulls}else{0})
     }
