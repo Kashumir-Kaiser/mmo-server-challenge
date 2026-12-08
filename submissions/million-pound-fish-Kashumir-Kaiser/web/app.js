@@ -1,4 +1,5 @@
 import { createWorldArt, CAST_MS } from "./art.js";
+import { createFrameDecoder, createTerrainMask } from "./wire.js";
 import { lakeDepthName } from "./deep-art.js";
 import { landingDuration } from "./boss-art.js";
 import { islandIdentity } from "./coastal-art.js";
@@ -27,7 +28,6 @@ let sock,
   layer = 0,
   hx = 5000,
   hy = 5000,
-  buffer = new Uint8Array(),
   fight = null,
   log = [],
   sent = false,
@@ -42,12 +42,11 @@ const terrain = mapText
   .trim()
   .split(/\r?\n/)
   .slice(2);
-const mask = (cx, cy) =>
-  parseInt(
-    terrain[Math.max(0, Math.min(399, cy))]?.[Math.max(0, Math.min(399, cx))] ||
-      "2",
-    16,
-  );
+const mask=createTerrainMask(terrain);
+const decoder=createFrameDecoder(read);
+// Do not rewrite live DOM properties when their displayed value is unchanged.
+function textIfChanged(id,value){const el=$(id);if(el.textContent!==value)el.textContent=value;}
+function hiddenIfChanged(id,value){const el=$(id);if(el.hidden!==value)el.hidden=value;}
 let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
 const skillUI=createSkillUI($);skillUI.reset();
 const advancedChecks=createAdvancedChecks($,()=>fight,()=>elapsed(),()=>log,()=>sent,submitCheck);advancedChecks.reset();
@@ -150,25 +149,15 @@ function connect() {
     frame(1, Uint8Array.of(n.length, ...n));
   };
   ws.onmessage = (e) => {
-    const b = new Uint8Array(buffer.length + e.data.byteLength);
-    b.set(buffer);
-    b.set(new Uint8Array(e.data), buffer.length);
-    const v = new DataView(b.buffer);
-    let i = 0;
-    while (i + 2 <= b.length) {
-      const n = v.getUint16(i, true);
-      if (!n || i + n + 2 > b.length) break;
-      read(b[i + 2], new DataView(b.buffer, i + 3, n - 1));
-      i += 2 + n;
-    }
-    buffer = b.slice(i);
+    try{decoder.push(e.data);}
+    catch(err){console.error("Invalid server frame",err);ws.close(1002,"Invalid server frame");}
   };
   ws.onclose = () => {
     me = 0;
     peers.clear();visibility.reset();
     keys.clear();
     lastMove = "";
-    buffer = new Uint8Array();
+    decoder.reset();
     finish();
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
     invite = 0;
@@ -203,19 +192,17 @@ function read(op, v) {
       $("connection").textContent = "● Online";
       act("resume", { token: localStorage.getItem("mpf-token") });
       break;
-    case 130:
+    case 130: {
+      const at=performance.now();
       for (let i = 6; i + 13 <= v.byteLength; i += 13) {
-        const id = u(i);
-        let p = peers.get(id) || { name: "Angler " + id };
-        p.oldX = p.x ?? f(i + 4);
-        p.oldY = p.y ?? f(i + 8);
-        p.x = f(i + 4);
-        p.y = f(i + 8);
-        p.at = performance.now();
-        p.flags = v.getUint8(i + 12);
-        peers.set(id, p);
+        const id = u(i),px=f(i+4),py=f(i+8);
+        let p=peers.get(id);
+        if(!p){p={name:"Angler "+id};peers.set(id,p);}
+        p.oldX=p.x??px;p.oldY=p.y??py;
+        p.x=px;p.y=py;p.at=at;p.flags=v.getUint8(i+12);
       }
       break;
+    }
     case 131:
       for (let i = 6; i < v.byteLength; i += 4) peers.delete(u(i));
       break;
@@ -468,7 +455,8 @@ function updateCastControls(){
   const label=fight?"Leave line":pending?"Casting…":status==="location"?"Find a fishing pier":status==="moving"?"Stop to cast":"Cast a line";
   if(button.disabled!==disabled)button.disabled=disabled;
   if(button.textContent!==label)button.textContent=label;
-  button.title=fight?"Leave the current line":pending?"Awaiting server confirmation":castNotice[status]||"Cast a line (Space)";
+  const title=fight?"Leave the current line":pending?"Awaiting server confirmation":castNotice[status]||"Cast a line (Space)";
+  if(button.title!==title)button.title=title;
   if(!fight){
     const activity=pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast":status==="moving"?"Stop moving to cast":"Explore the harbor · fishing from piers and boats";
     if($("activity").textContent!==activity)$("activity").textContent=activity;
@@ -551,13 +539,14 @@ for (const b of $("dpad").children) {
 }
 let neighborhood = "";
 setInterval(() => {
+  // A closed social panel has no consumer for sorting/signature/DOM work.
+  if(panel!=="social"){neighborhood="";return;}
   const nearby = [...peers]
     .filter(([, p]) => Number.isFinite(p.x))
     .sort((a, b) => a[0] - b[0]);
   const signature =
     JSON.stringify(nearby.map(([id, p]) => [id, p.flags, p.name, p.flags%4===layer && Math.hypot(p.x-x,p.y-y)<=40])) +
     fight?.owner;
-  if(panel!=="social"){neighborhood="";return;}
   if (neighborhood === signature) return;
   neighborhood = signature;
   $("neighbors").replaceChildren();
@@ -663,7 +652,8 @@ function updateTalk(){
   const sign=layer===0&&nearbySign();
   const head=atVillageHead(x,y,layer);
   const action=edge?(layer?"Go ashore · E":"Board · E"):atCaptain()?"Ferry · E":atShop()?"Shop · E":head?"Old Tern · Quest · E":sign?"Read sign · E":near?"Talk · E":"Interact · E";
-  talkButton.disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge&&!head);
+  const disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge&&!head);
+  if(talkButton.disabled!==disabled)talkButton.disabled=disabled;
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
   if(panel==="head-chat"&&!head)showPanel(null);
@@ -681,7 +671,7 @@ function updateTalk(){
 }
 const selfMotion = {dir:0,distance:0,moving:false};
 const peerMotion = new WeakMap(),visibility=createOcclusion();
-function motionAt(state,px,py,now,currentLayer,trail=null) {
+function motionAt(state,px,py,now,currentLayer,trail=null,visible=true) {
   const dx=px-(state.x??px),dy=py-(state.y??py),d=Math.hypot(dx,dy);
   const previousLayer=state.layer;
   recordLayer(state,currentLayer,now,d>=100);
@@ -692,7 +682,7 @@ function motionAt(state,px,py,now,currentLayer,trail=null) {
     state.at=now;
   } else if(d>=100){state.distance=0;state.at=-Infinity;}
   state.x=px;state.y=py;state.moving=now-(state.at??-Infinity)<170;
-  state.mooring=mask(Math.floor(px/25),Math.floor(py/25))===3;
+  if(visible)state.mooring=mask(Math.floor(px/25),Math.floor(py/25))===3;
   return state;
 }
 function scene(now) {
@@ -713,8 +703,11 @@ function scene(now) {
     const px=p.oldX+(p.x-p.oldX)*t,py=p.oldY+(p.y-p.oldY)*t;
     if(!Number.isFinite(px)||!Number.isFinite(py))continue;
     let state=peerMotion.get(p);if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
-    const movement=motionAt(state,px,py,now,p.flags&3),screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
-    if(screenX>=-40&&screenX<=W+40&&screenY>=-40&&screenY<=H+40)players.push({id,x:screenX,y:screenY,wx:px,wy:py,layer:p.flags&3,flags:p.flags,name:p.name,movement});
+    const screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
+    const visible=screenX>=-40&&screenX<=W+40&&screenY>=-40&&screenY<=H+40;
+    // Keep offscreen animation history; skip terrain work for undrawn actors.
+    const movement=motionAt(state,px,py,now,p.flags&3,null,visible);
+    if(visible)players.push({id,x:screenX,y:screenY,wx:px,wy:py,layer:p.flags&3,flags:p.flags,name:p.name,movement});
   }
   const crowd=arrangePlayers(players,self,(p,dx,dy)=>{
     const wx=p.wx+dx/scale,wy=p.wy+dy/scale;
@@ -772,21 +765,22 @@ function scene(now) {
       ? {x:h.x+812.5,y:h.y+608,label:"Pier shop"}:{x:h.x+812.5,y:h.y+612.5,label:"Fishing pier"};
   if(now-mapAt>=140){
     const bearing=bearingInfo(x,y,target);
-    $("objective").textContent=target.label;$("bearing-direction").textContent=bearing.compass;
-    $("bearing-distance").textContent=bearing.distance.toLocaleString()+" units";
-    $("arrow").style.transform="rotate("+bearing.degrees+"deg)";
+    textIfChanged("objective",target.label);textIfChanged("bearing-direction",bearing.compass);
+    textIfChanged("bearing-distance",bearing.distance.toLocaleString()+" units");
+    const arrow=$("arrow"),rotation="rotate("+bearing.degrees+"deg)";
+    if(arrow.style.transform!==rotation)arrow.style.transform=rotation;
     if(me)chart.discover(x,y,mask);
     chart.render(x,y,peers,target,panel==="chart",layer);mapAt=now;
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
   const island=islandIdentity(Math.floor(x/1250),Math.floor(y/1250)),light=art.lightState();
-  $("place").textContent=layer===2?lakeDepthName(x,y):cell===3?"Skiff boarding slip":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
-    layer?"Open water":(x%1250>=775&&x%1250<925&&y%1250>=600&&y%1250<625)?"Fishing pier":island.name;
-  $("island-time").textContent=layer===2?"Underwater":(layer===0||cell===3?island.region+" · ":"")+light.period+" · "+light.time;
-  $("boat").hidden=cell!==3;
-  $("boat").textContent=layer===1?"Go ashore · B":"Board · B";
-  $("deep").hidden=!(cell&4);
-  $("deep").textContent=layer===2?"Surface · V":"Dive · V";
+  textIfChanged("place",layer===2?lakeDepthName(x,y):cell===3?"Skiff boarding slip":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+    layer?"Open water":(x%1250>=775&&x%1250<925&&y%1250>=600&&y%1250<625)?"Fishing pier":island.name);
+  textIfChanged("island-time",layer===2?"Underwater":(layer===0||cell===3?island.region+" · ":"")+light.period+" · "+light.time);
+  hiddenIfChanged("boat",cell!==3);
+  textIfChanged("boat",layer===1?"Go ashore · B":"Board · B");
+  hiddenIfChanged("deep",!(cell&4));
+  textIfChanged("deep",layer===2?"Surface · V":"Dive · V");
   updateCastControls();
   if(fight){advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);}
   fishingUI.frame(now);

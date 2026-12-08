@@ -223,3 +223,24 @@ Merged gameplay e548d3d into optimization without conflicting files.
   OS-random account token as lowercase hexadecimal.
 - Index, scoring and invitation lifecycle regressions added. This targets
   actual human gameplay; no bot-specific behavior.
+
+## Phase 4 continued: browser hot paths
+
+- Stream decoder takes complete WebSocket buffers directly and copies only
+  fragmented frames; zero length is rejected rather than retained forever.
+  STATE decodes each coordinate once and shares one arrival timestamp per
+  packet; known peers no longer repeat Map.set.
+- Terrain is decoded once into a 160,000-byte typed array; all cell reads
+  retain clamping and fallback behavior.
+- Crowd layout uses numeric nested buckets, a fast path for sorted IDs, and
+  exact monotonic blocked-origin caching. Once every candidate position at
+  an origin is occupied, subsequent identical origins can overflow without
+  retesting. Placement still respects stable ID order, layer, pure terrain
+  predicate, all existing offsets and stack counts.
+- Occlusion reuses two maps and avoids redundant alpha writes; offscreen
+  actors retain motion history without unneeded mooring reads. Hidden social
+  panel performs no sort, serialization or DOM work. Stable HUD properties
+  avoid repeated mutation.
+- Run node tools/check-render-hotpaths.mjs plus all gameplay browser checks.
+  No art, animation timing, visible range, actor limits, or server rules
+  deliberately reduced.
