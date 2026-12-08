@@ -66,7 +66,7 @@ export function harborChart(mini,chart,storage){
     const h=w*canvas.height/canvas.width;
     return {left:clamp(x-w/2,0,GRID-w),top:clamp(y-h/2,0,GRID-h),w,h};
   }
-  function draw(canvas,v,wx,wy,peers,goal,layer=0,sightings=[]){
+  function draw(canvas,v,wx,wy,peers,goal,layer=0,sightings=[],fields=[]){
     // The atlas is still the sole terrain source. Grid markings are purely
     // decorative; undiscovered cells and peer visibility are never inferred.
     const pen=canvas.getContext("2d"),scale=canvas.width/v.w;
@@ -106,6 +106,7 @@ export function harborChart(mini,chart,storage){
     for(const i of CENTRAL_ISLANDS){const p=centralShoal(i);dot(p.x,p.y,'#9ad6ad',4,'#315e62');}
     for(const b of BOSSES){const p=bossPosition(b);dot(p.x,p.y,'#efbb75',6,'#634a3b');}
     for(const s of sightings)if(s.active)dot(s.x,s.y,s.hunt.species>=52?'#f6d77d':'#d5a6f0',7,'#4e375c');
+    for(const s of fields)dot(s.x,s.y,s.secret?'#ceaff2':s.frenzy?'#f2d37b':'#9adacd',s.frenzy?7:5,'#375763');
     for(const p of peers.values())dot(p.x,p.y,(p.flags&3)===layer?'#91dfd2':'#7fa8b0',3,'#244a50');
     if(goal&&known(goal.x,goal.y)){
       const [px,py]=pos(goal.x,goal.y);
@@ -136,9 +137,9 @@ export function harborChart(mini,chart,storage){
   window.addEventListener("pagehide",save);
   reset(null);
   return {reset,discover,save,pan,zoom,recenter(x,y){centerX=x/CELL;centerY=y/CELL;},
-    render(x,y,peers,goal,expanded,layer=0,sightings=[]){
-      draw(mini,view(mini,x/CELL,y/CELL,30),x,y,peers,goal,layer,sightings);
-      if(expanded){draw(chart,view(chart,centerX,centerY,span),x,y,peers,goal,layer,sightings);const label=document.getElementById('chart-scale');if(label)label.textContent=Math.round(span*CELL).toLocaleString()+' units across';}
+    render(x,y,peers,goal,expanded,layer=0,sightings=[],fields=[]){
+      draw(mini,view(mini,x/CELL,y/CELL,30),x,y,peers,goal,layer,sightings,fields);
+      if(expanded){draw(chart,view(chart,centerX,centerY,span),x,y,peers,goal,layer,sightings,fields);const label=document.getElementById('chart-scale');if(label)label.textContent=Math.round(span*CELL).toLocaleString()+' units across';}
     }
   };
 }

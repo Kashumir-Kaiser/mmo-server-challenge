@@ -6,10 +6,12 @@ use tide::rng::SplitMix64;
 pub const BASE_COUNT:usize=21;
 pub const TIDE_COUNT:usize=33;
 pub const MUTATION_COUNT:usize=41;
-pub const COUNT:usize=53;
+pub const FIELD_START:u8=54;
+pub const COUNT:usize=57;
+pub const FIELD_MASK:u8=15;
 const TIDE_MASK:u32=(1u32<<(TIDE_COUNT-BASE_COUNT))-1;
 pub const BASE_MASK:u32=(1u32<<BASE_COUNT)-1;
-pub const EXTRA_MASK:u32=u32::MAX>>(32-(COUNT-BASE_COUNT));
+pub const EXTRA_MASK:u32=u32::MAX;
 pub const LEVIATHAN:u8=17;
 #[derive(Debug,Deserialize)]
 pub struct Species{
@@ -27,6 +29,7 @@ pub struct Species{
     #[serde(default)] pub mutation_of:Option<u8>,
     #[serde(default)] pub depth_band:Option<u8>,
     #[serde(default)] pub roamer:bool,
+    #[serde(default)] pub secret:bool,
 }
 fn catalog()->&'static [Species;COUNT]{
     static TABLE:OnceLock<[Species;COUNT]>=OnceLock::new();
@@ -62,7 +65,8 @@ fn catalog()->&'static [Species;COUNT]{
                 assert!(s.max<10_000);
             }
         }
-        for s in &defs[49..]{assert!(s.roamer&&s.min==s.max&&s.min>18_000&&s.max<1_000_000);assert_eq!((s.chance,s.shoal_chance),(0,0));assert!(s.part_yield>=6&&s.depth_band.is_none()&&s.mutation_of.is_none()&&s.parent.is_none());}
+        for s in &defs[49..53]{assert!(s.roamer&&s.min==s.max&&s.min>18_000&&s.max<1_000_000);assert_eq!((s.chance,s.shoal_chance),(0,0));assert!(s.part_yield>=6&&s.depth_band.is_none()&&s.mutation_of.is_none()&&s.parent.is_none());}
+        for (i,s) in defs[53..].iter().enumerate(){assert!(s.secret&&!s.roamer&&s.region==i as u8+1&&s.max<10_000&&s.min>=3000&&s.part_yield>=5);assert_eq!((s.chance,s.shoal_chance),(0,0));assert!(s.parent.is_none()&&s.mutation_of.is_none()&&s.depth_band.is_none());}
         defs
     })
 }
@@ -76,6 +80,8 @@ pub fn discovered(base:u32,extra:u32,id:u8)->bool{
 pub fn discover(base:&mut u32,extra:&mut u32,id:u8){
     match id{1..=21=>*base|=1u32<<(id-1),22..=53=>*extra|=1u32<<(id-22),_=>{}}
 }
+pub fn field_discovered(bits:u8,id:u8)->bool{(FIELD_START..=COUNT as u8).contains(&id)&&bits&(1<<(id-FIELD_START))!=0}
+pub fn discover_field(bits:&mut u8,id:u8){if (FIELD_START..=COUNT as u8).contains(&id){*bits|=1<<(id-FIELD_START);}}
 pub fn family(id:u8)->u8{if id<=BASE_COUNT as u8{id}else{definition(id).and_then(|s|s.parent).unwrap_or(id)}}
 pub fn quest_discoveries(base:u32,extra:u32)->u32{base|((extra&TIDE_MASK)<<4)}
 #[derive(Deserialize)]
@@ -105,8 +111,10 @@ pub fn select_with_luck(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,rn
 fn regional_odds(common:u32,uncommon:u32,luck:u32,bait:crate::supplies::Bias)->(u32,u32){
     conditioned_odds(common,uncommon,luck,bait,0)
 }
-fn conditioned_odds(common:u32,uncommon:u32,luck:u32,bait:crate::supplies::Bias,environment:u32)->(u32,u32){
-    let rare_shift=common.min(luck.min(20)+bait.rare.min(18)+environment.min(20));
+#[cfg(test)]
+fn conditioned_odds(common:u32,uncommon:u32,luck:u32,bait:crate::supplies::Bias,environment:u32)->(u32,u32){field_odds(common,uncommon,luck,bait,environment,0)}
+fn field_odds(common:u32,uncommon:u32,luck:u32,bait:crate::supplies::Bias,environment:u32,event:u32)->(u32,u32){
+    let rare_shift=common.min(luck.min(20)+bait.rare.min(18)+environment.min(20)+event.min(18));
     let uncommon_shift=(common-rare_shift).min(bait.uncommon.min(18));
     (common-rare_shift-uncommon_shift,uncommon+uncommon_shift)
 }
@@ -119,12 +127,16 @@ pub fn select_ecology(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait
     select_cast(region,shoal,boss,rare_bonus,bait,tide,false,rng)
 }
 pub fn mutation_eligible(layer:u8,regional_shoal:bool,rank:u8,blank:u8)->bool{layer==1&&regional_shoal&&rank>=3&&blank>=2}
-fn sale_value(s:&Species,weight:u32)->u32{if s.mutation_of.is_some(){500+weight/8}else if s.depth_band.is_some(){(100+weight/8)*s.price/100}else{(10+weight/4)*s.price/100}}
+fn sale_value(s:&Species,weight:u32)->u32{if s.mutation_of.is_some(){500+weight/8}else if s.depth_band.is_some()||s.secret{(100+weight/8)*s.price/100}else{(10+weight/4)*s.price/100}}
 #[cfg(test)]
 pub fn select_cast(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,rng:&mut SplitMix64)->Catch{
     select_conditioned(region,shoal,boss,rare_bonus,bait,tide,mutations,0,rng)
 }
+#[cfg(test)]
 pub fn select_conditioned(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,environment:u32,rng:&mut SplitMix64)->Catch{
+    select_field(region,shoal,boss,rare_bonus,bait,tide,mutations,environment,0,None,rng)
+}
+pub fn select_field(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,environment:u32,event:u32,secret:Option<u8>,rng:&mut SplitMix64)->Catch{
     let defs=catalog();
     if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)};}
     if let Some(r @ 1..=4)=region{
@@ -133,14 +145,15 @@ pub fn select_conditioned(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,
         let common=if shoal{defs[start].shoal_chance}else{defs[start].chance};
         let uncommon=if shoal{defs[start+1].shoal_chance}else{defs[start+1].chance};
         // Shift percentage points from common, not extra RNG draws.
-        let (common,uncommon)=conditioned_odds(common,uncommon,rare_bonus,bait,environment);
+        let (common,uncommon)=field_odds(common,uncommon,rare_bonus,bait,environment,event);
         let (band,lower,width)=if roll<common{(0,0,common)}else if roll<common+uncommon{(1,common,uncommon)}else{(2,common+uncommon,100-common-uncommon)};
         // Only substitute inside the existing rarity band; no extra RNG draw.
         let variant=tide==Some(band as u8)&&roll-lower>=width-width/ecology().variant_divisor;
         // Two disjoint points at the bottom of a shoal's rare band. Tide
         // specimens occupy its upper third, so they never lose probability.
         let mutation=mutations&&shoal&&band==2&&width>=6&&roll-lower<2;
-        let chosen=&defs[if mutation{TIDE_COUNT+(r as usize-1)*2+(roll-lower) as usize}else if variant{BASE_COUNT+(r as usize-1)*3+band}else{start+band}];
+        let exclusive=secret.filter(|&id|id==FIELD_START+r-1&&roll<crate::field::secret_chance());
+        let chosen=&defs[if let Some(id)=exclusive{(id-1) as usize}else if mutation{TIDE_COUNT+(r as usize-1)*2+(roll-lower) as usize}else if variant{BASE_COUNT+(r as usize-1)*3+band}else{start+band}];
         let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
         return Catch{species:chosen.id,weight,value:sale_value(chosen,weight),pulls:crate::balance::regional_pulls(chosen.pulls,chosen.min,chosen.max,weight)};
     }
@@ -356,9 +369,32 @@ mod tests{
         assert_eq!(a.0,b.0);
     }
     #[test]
+    fn field_events_preserve_rng_and_secret_fish_are_exactly_regional(){
+        let bait=crate::supplies::Bias::default();
+        assert_eq!(field_odds(65,28,0,bait,0,8),(57,28));
+        assert_eq!(field_odds(65,28,0,bait,0,18),(47,28));
+        for region in 1..=4{
+            let(mut a,mut b)=(SplitMix64(311),SplitMix64(311));let mut secrets=0i32;let mut old=0i32;let mut boosted=0i32;
+            for _ in 0..10000{
+                let x=select_field(Some(region),false,false,0,bait,None,false,0,0,Some(FIELD_START+region-1),&mut a);
+                let y=select_conditioned(Some(region),false,false,0,bait,None,false,0,&mut b);
+                if x.species>=FIELD_START{
+                    assert_eq!(x.species,FIELD_START+region-1);assert_eq!(family(x.species),x.species);
+                    assert_eq!(blueprint(x.species),0);secrets+=1;
+                }else{assert_eq!(x,y);}
+                let x=select_field(Some(region),false,false,0,bait,None,false,0,18,None,&mut a);
+                let y=select_conditioned(Some(region),false,false,0,bait,None,false,0,&mut b);
+                if x.species==7+(region-1)*3{boosted+=1;}if y.species==7+(region-1)*3{old+=1;}
+                assert!(x.species<FIELD_START);
+            }
+            assert!((secrets-2000).abs()<250);assert!((boosted-old-1800).abs()<250);assert_eq!(a.0,b.0);
+        }
+    }
+    #[test]
     fn discovery_masks_are_separate(){
         let(mut base,mut extra)=(0,0);
-        for id in 1..=COUNT as u8{assert!(!discovered(base,extra,id));discover(&mut base,&mut extra,id);assert!(discovered(base,extra,id));}
+        for id in 1..FIELD_START{assert!(!discovered(base,extra,id));discover(&mut base,&mut extra,id);assert!(discovered(base,extra,id));}
+        let mut field=0;for id in FIELD_START..=COUNT as u8{assert!(!field_discovered(field,id));discover_field(&mut field,id);assert!(field_discovered(field,id));assert!(!discovered(base,extra,id));}assert_eq!(field,FIELD_MASK);assert!(!field_discovered(field,53));assert!(!field_discovered(field,58));
         assert_eq!((base,extra),(BASE_MASK,EXTRA_MASK));
         for id in [0,54,255]{discover(&mut base,&mut extra,id);assert!(!discovered(base,extra,id));}
         assert_eq!(quest_discoveries(0,1<<11),1<<15);assert!(!discovered(0,1<<11,16));assert!(discovered(0,1<<11,33));

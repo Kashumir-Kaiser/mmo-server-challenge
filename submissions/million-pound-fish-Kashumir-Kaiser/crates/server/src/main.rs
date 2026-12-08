@@ -25,6 +25,7 @@ mod quest;
 mod species;
 mod conditions;
 mod roamers;
+mod field;
 mod equipment;
 mod tackle;
 mod supplies;

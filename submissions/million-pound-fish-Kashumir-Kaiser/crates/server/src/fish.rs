@@ -114,6 +114,8 @@ struct Gear {
     progression: crate::progression::Record,
     species_seen:u32,
     ecology_seen:u32,
+    field_seen:u8,
+    secret_grounds:u8,
     regional_parts:[u32;4],
     blueprints:u8,
     fittings:crate::equipment::Loadout,
@@ -240,7 +242,7 @@ impl Gear {
         let mut g=Self::dev_progression();
         g.blank=4;g.line=4;g.landed=true;
         g.progression=crate::progression::Record::dev_everything();
-        g.species_seen=crate::species::BASE_MASK;g.ecology_seen=crate::species::EXTRA_MASK;
+        g.species_seen=crate::species::BASE_MASK;g.ecology_seen=crate::species::EXTRA_MASK;g.field_seen=crate::species::FIELD_MASK;g.secret_grounds=15;
         g.blueprints=15;
         g.master_quests.dev_complete();
         let unlocked=g.learned_skills();
@@ -435,8 +437,8 @@ impl Fishery {
         self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&quests[..crate::quest::BASE_COUNT],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn ecology(&mut self,id:u32){
-        let seen=self.accounts[&self.tokens[&id]].ecology_seen;
-        self.out.push((id,json!({"type":"ecology","seen":seen})));
+        let g=&self.accounts[&self.tokens[&id]];
+        self.out.push((id,json!({"type":"ecology","seen":g.ecology_seen,"field_seen":g.field_seen,"grounds":g.secret_grounds})));
     }
     fn skiff(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].skiff.snapshot();
@@ -763,6 +765,7 @@ impl Fishery {
                     let Some(zone)=crate::species::depth_zone(place.x,place.y)else{return self.notice(id,"Dive: Fish inside the Leviathan Trench.");};Some(zone)
                 }else{None};
                 let mut bait_spent=0;
+                let mut new_ground=false;
                 let fish=if let Some((species,window))=hunt{
                     let Some(h)=crate::roamers::by_species(species)else{return self.notice(id,"Giant hunt: Unknown fish.");};
                     let Some(s)=crate::roamers::sighting(h,tick)else{return self.notice(id,"Giant hunt: The fish has moved on.");};
@@ -797,7 +800,18 @@ impl Fishery {
                     if let Some(zone)=dive_zone{
                         crate::species::select_depth_conditioned(zone,g.progression.rare_bonus(),bias,environment,rng).expect("validated depth zone")
                     }else{
-                        crate::species::select_conditioned(region,shoal||local_shoal,false,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),mutations,environment,rng)
+                        let mut event=0;let mut secret=None;
+                        if let Some(r)=region{
+                            if g.first_fish==FirstFish::Complete{
+                                event=crate::field::migration_bonus(r,place.x,place.y,place.layer,tick);
+                                if let Some(site)=crate::field::secret_at(r,place.x,place.y,place.layer){
+                                    if crate::field::eligible(site,true,g.progression.rank,g.blank,g.progression.school_tier(r)){
+                                        let bit=crate::field::bit(site);new_ground=g.secret_grounds&bit==0;g.secret_grounds|=bit;secret=Some(site.species);
+                                    }
+                                }
+                            }
+                        }
+                        crate::species::select_field(region,shoal||local_shoal,false,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),mutations,environment,event,secret,rng)
                     }
                 };
                 let f = Fight {
@@ -838,6 +852,7 @@ impl Fishery {
                 self.roles.insert(id, (id, 1));
                 self.changed.push(id);
                 if requested.is_some(){self.inventory(id);}
+                if new_ground{self.ecology(id);self.notice(id,"Discovery: You found a hidden cultivation fishing ground. Recorded in your atlas.");}
                 if bait_spent!=0{self.supplies(id);self.notice(id,&format!("Supplies: Used {} for this cast.",crate::supplies::name(bait_spent).unwrap()));}
                 self.round(f, tick, rng);
             }
@@ -1279,11 +1294,12 @@ impl Fishery {
             let region=f.region;
             for m in &f.members {
                 let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
-                let discovery=m.id==winner&&!crate::species::discovered(g.species_seen,g.ecology_seen,f.species);
+                let discovery=m.id==winner&&!(if f.species>=crate::species::FIELD_START{crate::species::field_discovered(g.field_seen,f.species)}else{crate::species::discovered(g.species_seen,g.ecology_seen,f.species)});
                 let mut cash = if m.id == winner {
                     g.bag.push((f.weight, f.value, f.species));
                     g.bag_revision = g.bag_revision.saturating_add(1);
                     crate::species::discover(&mut g.species_seen,&mut g.ecology_seen,f.species);
+                    crate::species::discover_field(&mut g.field_seen,f.species);
                     g.blueprints|=crate::species::blueprint(f.species);
                     let gear=g.quest_gear();g.master_quests.credit(crate::quest::Event::Equipment(gear));
                     g.landed = true;
@@ -2071,6 +2087,27 @@ mod tests {
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
+    }
+    #[test]
+    fn hidden_ground_discovery_and_exclusive_catch_persist(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(313);
+        let at=Place{x:3637.5,y:6387.5,layer:1,still:true};
+        let site=crate::field::secret_at(1,at.x,at.y,1).unwrap();assert_eq!(site.species,54);
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        assert_eq!(game.accounts[&key].secret_grounds,0);assert_ne!(game.fights[&1].species,54);game.leave(1);
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;g.progression.rank=4;g.progression.school_xp=[30;4];}
+        let seed=(0..1000u64).find(|&seed|{let mut r=SplitMix64(seed);r.below(100)<20}).unwrap();
+        rng=SplitMix64(seed);
+        game.act(1,at,None,Action::Cast,2,false,&mut rng);
+        assert_eq!(game.accounts[&key].secret_grounds,1);assert_eq!(game.accounts[&key].field_seen,0);
+        assert_eq!(game.fights[&1].species,54);
+        {let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+        game.resolve(1,22,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.field_seen,g.ecology_seen,g.species_seen),(1,0,0));assert_eq!(g.bag.last().unwrap().2,54);assert_eq!(g.blueprints,0);
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key)},23,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="ecology"&&v["field_seen"]==json!(1)&&v["grounds"]==json!(1)));
     }
     #[test]
     fn roaming_hunt_is_window_bound_shared_and_gated(){

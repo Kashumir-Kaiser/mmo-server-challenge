@@ -81,6 +81,11 @@ export function createSpeciesArt(){
       if(s.id===51){p([[8,8],[2,0],[0,3],[5,9]],accent);r(17,6,3,5,ink);r(18,7,1,3,belly);r(25,9,4,3,accent);}
       if(s.id===52){for(const [u,v] of [[12,7],[17,5],[22,5],[27,7]]){r(u,v,3,3,ink);r(u+1,v,2,1,accent);}p([[25,6],[28,0],[31,6]],accent);}
       if(s.id===53){p([[25,7],[29,0],[32,7]],accent);p([[16,7],[19,0],[22,7]],accent);r(30,12,5,1,ink);r(31,13,1,1,belly);r(33,13,1,1,belly);}
+      // Secret spirit fish have glowing vein patterns and unusual crests.
+      if(s.id===54){r(30,11,7,1,accent);r(32,13,5,1,accent);p([[15,6],[19,0],[22,6]],accent);}
+      if(s.id===55){r(14,7,3,3,accent);r(24,10,3,3,accent);p([[8,7],[3,1],[1,3],[5,8]],belly);}
+      if(s.id===56){for(const [u,v] of [[13,7],[18,5],[23,6],[28,8]])r(u,v,3,2,accent);p([[24,6],[27,0],[30,6]],accent);}
+      if(s.id===57){p([[15,7],[18,1],[20,7]],accent);r(11,10,6,1,accent);r(18,11,5,1,accent);r(26,9,4,1,accent);}
       // Each regional boss has an individual silhouette detail.
       if(s.boss===1){p([[25,6],[26,0],[29,0],[30,6]],accent);p([[32,6],[35,2],[35,8]],accent);r(14,10,10,1,belly);}
       if(s.boss===2){r(16,6,4,3,ink);r(24,10,5,3,ink);r(18,7,1,1,belly);r(26,11,1,1,belly);p([[7,8],[3,1],[1,0],[3,8]],accent);}

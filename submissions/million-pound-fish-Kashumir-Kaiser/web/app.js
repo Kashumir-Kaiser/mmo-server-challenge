@@ -2,6 +2,7 @@ import { createWorldArt, CAST_MS } from "./art.js";
 import { depthFishingName,depthFishingHint,depthZone } from './depth-ecology.js';
 import { serverClock,conditionHint,conditionView } from './conditions-ui.js';
 import { ROAMERS,roamerBySpecies,roamerViews,roamerView,roamerNear,roamerGate,roamerTrackLabel,paintRoamerSighting } from './roamer-ui.js';
+import {FIELD_GROUNDS,migrationView,migrationLabel,fieldHint,fieldMarkers,paintField} from './field-ui.js';
 import { landingDuration } from "./boss-art.js";
 import {createFerryNavigator,ferryDistance} from './ferry-route.js';
 import {DEV_LOCATIONS,canDevJump,canDevPreset} from './dev-ui.js';
@@ -241,7 +242,7 @@ function connect() {
   };
   ws.onclose = () => {
     me = 0;devMode=false;devPending=null;devSpeed=1;$("dev-speed").value="1";$("dev-weather").value="auto";art.setWeatherOverride("auto");$("dev-button").hidden=true;$("dev-feedback").textContent="";
-    peers.clear();visibility.reset();$("roamer-track").value="0";
+    peers.clear();visibility.reset();$("roamer-track").value="0";$("field-track").value="0";
     keys.clear();
     lastMove = "";
     buffer = new Uint8Array();
@@ -388,7 +389,7 @@ function game(m) {
   if(m.type==='supplies')suppliesUI.receive(m.record);
   if(m.type==='relics')tackleUI.receiveRelics(m.record);
   if(m.type==='skiff')skiffUI.receive(m.record);
-  if(m.type==='ecology'&&speciesUI.receive(m.seen)&&panel==='inventory'&&ledgerTab==='species')speciesUI.render(inventory);
+  if(m.type==='ecology'&&speciesUI.receive(m.seen,m.field_seen??0,m.grounds??0)&&panel==='inventory'&&ledgerTab==='species')speciesUI.render(inventory);
   if(m.type==='tide_contracts')tideContractRows=validTideContractRows(m.rows)?m.rows:null;
   if (m.type === "inventory") {
     m.school_quests=mergeQuestSnapshots(m.school_quests,tideContractRows);tideContractRows=null;
@@ -627,7 +628,10 @@ $("boss-challenge").onclick=()=>{const b=bossNear(x,y,layer);if(b)startCast(b.id
 $("roamer-challenge").onclick=()=>{const s=roamerNear(x,y,layer,tick);if(s)startCast(0,s);};
 const huntTrack=$("roamer-track");
 for(const h of ROAMERS){const option=document.createElement("option");option.value=String(h.species);option.textContent=h.name;huntTrack.append(option);}
-huntTrack.onchange=()=>{mapAt=-Infinity;};
+const fieldTrack=$("field-track");
+for(const g of FIELD_GROUNDS){const option=document.createElement('option');option.value=String(g.region);option.textContent=CENTRAL_ISLANDS[g.region-1].short+' migrating shoal';fieldTrack.append(option);}
+huntTrack.onchange=()=>{if(huntTrack.value!=='0')fieldTrack.value='0';mapAt=-Infinity;};
+fieldTrack.onchange=()=>{if(fieldTrack.value!=='0')huntTrack.value='0';mapAt=-Infinity;};
 $("boat").onclick = () => {
   if(ferryRide)return;
   if(!inventory?.boat){note("Finish the village first-fish quest to unlock your skiff.");return;}
@@ -1134,7 +1138,7 @@ function scene(now) {
   // local angler gets priority if a crowded view reaches the draw budget.
   const boats=[];if((selfFlags&3)===1)boats.push({x:W/2,y:H/2,flags:selfFlags,movement:motion,pose});
   for(const p of crowd.display)if(p.layer===1)boats.push(p);
-  if(me&&layer===1){for(const s of roamerViews(tick))if(fight?.species!==s.hunt.species)paintRoamerSighting(ctx,s,ox,oy,scale,W,H,now);}
+  if(me&&layer===1){for(const s of roamerViews(tick))if(fight?.species!==s.hunt.species)paintRoamerSighting(ctx,s,ox,oy,scale,W,H,now);if(inventory?.boat)paintField(ctx,x,y,layer,tick,speciesUI.grounds(),ox,oy,scale,W,H,now);}
   art.drawBoatReflections(boats,now);
   if(fight)art.catchFish(now,W/2,H/2,fight.weight,pose,fight.species);
   const drawSelf=()=>art.actor(W/2,H/2,selfFlags,true,'',now,0,0,motion,pose,null,{hat,blank:inventory?.blank,line:inventory?.line,skiffTrim:skiffUI.trimColor()});
@@ -1178,6 +1182,7 @@ function scene(now) {
     $('local-tide').textContent=me&&layer===2?depthFishingHint(x,y):me&&tidalRegion?(tideView(tick,tidalRegion.id)?.name??''):'';
     const fishingRegion=layer===1||layer===3&&centralPier(x,y)?tidalRegion?.id??null:null;
     $('local-conditions').textContent=me?conditionHint(tick,x,y,fishingRegion,layer===2?depthZone(x,y):null):'';
+    $('local-field').textContent=me?fieldHint(x,y,layer,tick,speciesUI.grounds(),inventory,progressionUI.record()):'';
   }
   if(now-mapAt>=140){
     let walkingGuide=null,target={...ABYSS_CENTER,label:layer===2?"Leviathan lair":"Leviathan Trench · NW"};
@@ -1206,7 +1211,7 @@ function scene(now) {
     if(localBoss&&bossPermitted(inventory,localBoss)&&!bossCleared(inventory,localBoss)){
       target=layer===1?{...bossPosition(localBoss),label:localBoss.name+" · Challenge"}:layer===3?{...centralBoarding(localRegion),label:"Board skiff · "+localBoss.name}:target;
     }
-    if(layer===1&&inventory?.boat&&!fight){const tracked=roamerView(roamerBySpecies(Number(huntTrack.value)),tick);if(tracked)target={x:tracked.x,y:tracked.y,label:roamerTrackLabel(tracked)};}
+    if(layer===1&&inventory?.boat&&!fight){const tracked=roamerView(roamerBySpecies(Number(huntTrack.value)),tick);if(tracked)target={x:tracked.x,y:tracked.y,label:roamerTrackLabel(tracked)};else{const field=migrationView(FIELD_GROUNDS[Number(fieldTrack.value)-1],tick);if(field)target={x:field.x,y:field.y,label:migrationLabel(field)};}}
     if(ferryRide){const goal=ferryGoal(ferryRide.destination);if(goal)target={...goal,label:"Ferry · "+ferryName(ferryRide.destination)};}
     const walking=walkingGuide&&!ferryRide&&layer===0;
     const bearing=bearingInfo(x,y,walking?walkingGuide.waypoint:target);
@@ -1214,7 +1219,7 @@ function scene(now) {
     $("bearing-distance").textContent=(walking?walkingGuide.distance:bearing.distance).toLocaleString()+(walking?" units on foot":" units");
     $("arrow").style.transform="rotate("+bearing.degrees+"deg)";
     if(me)chart.discover(x,y,mask);
-    chart.render(x,y,peers,target,panel==="chart",layer,roamerViews(tick));mapAt=now;
+    chart.render(x,y,peers,target,panel==="chart",layer,roamerViews(tick),inventory?.boat?fieldMarkers(tick,speciesUI.grounds()):[]);mapAt=now;
   }
   if(panel==="shop")harborUI.commission(inventory,tick);
   if(devPending&&now-devPending.at>8000){devPending=null;$("dev-feedback").textContent="No confirmation. Check your account before retrying.";if(devMode)renderDev();}

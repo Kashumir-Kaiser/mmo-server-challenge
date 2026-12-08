@@ -1212,5 +1212,97 @@
     "pattern": "lightning",
     "behavior": "A colossal shark king whose lightning, jaws and sudden dives challenge perfected techniques.",
     "roamer": true
+  },
+  {
+    "id": 54,
+    "region": 1,
+    "name": "Crimson Vein Catfish",
+    "rarity": "Secret",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 3800,
+    "max": 7300,
+    "pulls": 22,
+    "price": 120,
+    "part_yield": 5,
+    "shape": 0,
+    "colors": [
+      "#452d36",
+      "#b64c43",
+      "#f2c4a0",
+      "#ffcf7b"
+    ],
+    "pattern": "horn",
+    "behavior": "Scarlet whiskers siphon endurance; its blood-red surges demand a disciplined brace.",
+    "secret": true
+  },
+  {
+    "id": 55,
+    "region": 2,
+    "name": "Moonlit Twin-Scale Koi",
+    "rarity": "Secret",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 4100,
+    "max": 7800,
+    "pulls": 23,
+    "price": 125,
+    "part_yield": 5,
+    "shape": 0,
+    "colors": [
+      "#2b334d",
+      "#827fa9",
+      "#e5dfef",
+      "#c2f1eb"
+    ],
+    "pattern": "patch",
+    "behavior": "Twin scales regenerate when the angler loses rhythm; counter the mirror armor.",
+    "secret": true
+  },
+  {
+    "id": 56,
+    "region": 3,
+    "name": "Spirit-Vein Dragon Grouper",
+    "rarity": "Secret",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 5200,
+    "max": 8900,
+    "pulls": 25,
+    "price": 130,
+    "part_yield": 6,
+    "shape": 3,
+    "colors": [
+      "#293d3a",
+      "#709d72",
+      "#d6d9b1",
+      "#b8f08f"
+    ],
+    "pattern": "scales",
+    "behavior": "Spirit-fed scales resist ordinary pulls and recover if the fish is left unchallenged.",
+    "secret": true
+  },
+  {
+    "id": 57,
+    "region": 4,
+    "name": "Thunder-Crested Spirit Eel",
+    "rarity": "Secret",
+    "chance": 0,
+    "shoal_chance": 0,
+    "min": 6400,
+    "max": 9900,
+    "pulls": 27,
+    "price": 135,
+    "part_yield": 6,
+    "shape": 1,
+    "colors": [
+      "#302e4e",
+      "#6468b0",
+      "#c3cde8",
+      "#e9ef79"
+    ],
+    "pattern": "lightning",
+    "behavior": "Crackling fins channel lightning into rending strikes and drain endurance.",
+    "secret": true
   }
 ]

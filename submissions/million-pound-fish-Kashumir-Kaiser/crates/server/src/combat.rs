@@ -33,7 +33,7 @@ fn catalog()->&'static Catalog{
             assert_eq!(p.phases.len(),if (17..=21).contains(&p.species)||(50..=53).contains(&p.species){3}else{1});
             assert!(p.phases.iter().all(|v|!v.is_empty()&&v.len()<=4&&v.iter().all(|&a|a!=Attack::Steady)));
         }
-        assert_eq!(c.profiles.len(),33);
+        assert_eq!(c.profiles.len(),37);
         c
     })
 }

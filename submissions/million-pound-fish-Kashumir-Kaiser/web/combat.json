@@ -489,6 +489,54 @@
           "surge"
         ]
       ]
+    },
+    {
+      "species": 54,
+      "intensity": 3,
+      "name": "Crimson Vein Catfish",
+      "phases": [
+        [
+          "siphon",
+          "surge",
+          "rend"
+        ]
+      ]
+    },
+    {
+      "species": 55,
+      "intensity": 3,
+      "name": "Moonlit Twin-Scale Koi",
+      "phases": [
+        [
+          "mend",
+          "armor",
+          "dive"
+        ]
+      ]
+    },
+    {
+      "species": 56,
+      "intensity": 3,
+      "name": "Spirit-Vein Dragon Grouper",
+      "phases": [
+        [
+          "armor",
+          "mend",
+          "rend"
+        ]
+      ]
+    },
+    {
+      "species": 57,
+      "intensity": 3,
+      "name": "Thunder-Crested Spirit Eel",
+      "phases": [
+        [
+          "lightning",
+          "siphon",
+          "rend"
+        ]
+      ]
     }
   ]
 }
