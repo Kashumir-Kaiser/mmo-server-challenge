@@ -64,11 +64,15 @@ pub struct Line {
     pub last_exhausted:bool,
     pub opening:bool,
     pub reaction:Reaction,
+    #[serde(skip)] reel_saving:u8,
+    #[serde(skip)] reel_relief:u8,
 }
 impl Line {
-    pub fn new(endurance_points:u8)->Self{
-        let max=100+endurance_points.min(8)*5;
-        Self{tension:20,endurance:max,endurance_max:max,tactic:Tactic::Reel,chosen:false,last_overload:false,last_exhausted:false,opening:false,reaction:Reaction::None}
+    #[cfg(test)]
+    pub fn new(endurance_points:u8)->Self{Self::with_tackle(endurance_points,0,0,0)}
+    pub fn with_tackle(endurance_points:u8,extra_endurance:u8,reel_saving:u8,reel_relief:u8)->Self{
+        let max=100+endurance_points.min(8)*5+extra_endurance.min(15);
+        Self{tension:20,endurance:max,endurance_max:max,tactic:Tactic::Reel,chosen:false,last_overload:false,last_exhausted:false,opening:false,reaction:Reaction::None,reel_saving:reel_saving.min(2),reel_relief:reel_relief.min(3)}
     }
     pub fn select(&mut self,tactic:Tactic)->bool{
         if self.chosen{return false;}
@@ -91,10 +95,10 @@ impl Line {
         }else{
             match self.tactic{
                 Tactic::Reel=>{
-                    let cost=6+profile.intensity;
+                    let cost=(6+profile.intensity).saturating_sub(self.reel_saving);
                     let exhausted=self.endurance<cost;
                     self.endurance=self.endurance.saturating_sub(cost);
-                    self.tension=self.tension.saturating_add(profile.intensity*2+if quality<110{12}else{0});
+                    self.tension=self.tension.saturating_add((profile.intensity*2+if quality<110{12}else{0}).saturating_sub(self.reel_relief));
                     self.last_exhausted=exhausted;
                     r.pulls=if exhausted{pulls.min(1)}else{pulls};
                     r.score_pct=if exhausted{50}else{100};
@@ -149,6 +153,13 @@ pub struct Resolution{pub pulls:u32,pub score_pct:u32,pub damage:u8}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn component_resource_bonuses_only_reduce_successful_reel_cost(){
+        let p=Profile::for_species(17).unwrap();let mut l=Line::with_tackle(8,15,2,3);
+        assert_eq!(l.endurance_max,155);
+        l.settle(p,150,5);assert_eq!((l.tension,l.endurance),(25,147));
+        l.next_round();l.settle(p,0,5);assert_eq!((l.tension,l.endurance),(53,143));
+    }
     #[test]
     fn telegraphs_are_species_and_phase_specific_without_consecutive_attacks(){
         assert!(Profile::for_species(5).is_none());assert!(Profile::for_species(14).is_none());

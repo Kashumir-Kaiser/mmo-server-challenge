@@ -449,3 +449,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .technique-card[data-forbidden=true]{border-color:#a65c52}.technique-card[data-forbidden=true] strong{color:#ffc2a3}.technique-card[data-forbidden=true] .technique-glyph{color:#ef9a80}
 
 .technique-card[data-evolved=true]{box-shadow:inset 0 0 0 1px #c5aa6e;border-color:#c5aa6e}.technique-evolution{display:block;color:#c8b88e!important;line-height:1.3;margin-top:4px}.technique-card[data-evolved=true] .technique-evolution{color:#f0d59a!important;font-weight:700}.technique-card[data-evolved=true][data-forbidden=true]{border-color:#d88e73}.skill-slot[data-evolved=true] span{color:#ffe2a1;text-shadow:0 0 5px #b29a64}
+
+.tackle-slot{margin-top:10px;border-top:1px solid #54716d;padding-top:6px}.tackle-slot h4{margin:4px 0;color:#e8d5ad}.tackle-card[data-rarity=uncommon] strong{color:#a6d3a6}.tackle-card[data-rarity=rare] strong{color:#9fc9e9}.tackle-card[data-rarity=legendary] strong{color:#efc77d}.tackle-card[data-state=equipped]{box-shadow:inset 0 0 0 1px #c4aa73}.tackle-slot>button{width:100%;font-size:11px}.tackle-card small{line-height:1.35}

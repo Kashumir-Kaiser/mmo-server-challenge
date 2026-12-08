@@ -12,7 +12,7 @@ export function validCombat(c){
   return !!c&&Number.isInteger(c.stamina)&&Number.isInteger(c.stamina_max)&&c.stamina>=0&&c.stamina_max>=c.stamina&&c.stamina_max>0&&
     Number.isInteger(c.intensity)&&c.intensity>=1&&c.intensity<=4&&Object.hasOwn(ATTACKS,c.attack)&&Number.isInteger(c.damage)&&Number.isInteger(c.damage_limit)&&
     !!c.line&&Number.isInteger(c.line.tension)&&c.line.tension>=0&&c.line.tension<100&&Number.isInteger(c.line.endurance)&&
-    Number.isInteger(c.line.endurance_max)&&c.line.endurance_max>=100&&c.line.endurance_max<=140&&c.line.endurance>=0&&c.line.endurance<=c.line.endurance_max&&TACTICS.includes(c.line.tactic)&&typeof c.line.chosen==='boolean'&&typeof c.line.opening==='boolean'&&['none','countered','pressured','exposed'].includes(c.line.reaction);
+    Number.isInteger(c.line.endurance_max)&&c.line.endurance_max>=100&&c.line.endurance_max<=155&&c.line.endurance>=0&&c.line.endurance<=c.line.endurance_max&&TACTICS.includes(c.line.tactic)&&typeof c.line.chosen==='boolean'&&typeof c.line.opening==='boolean'&&['none','countered','pressured','exposed'].includes(c.line.reaction);
 }
 export function createCombatUI($,send){
   let round=null,state=null,pending=false,closed=false,last='';

@@ -1,0 +1,224 @@
+[
+  {
+    "id": 1,
+    "name": "Harbor Ratchet",
+    "slot": 0,
+    "rarity": "Uncommon",
+    "tier": 0,
+    "region": 1,
+    "coins": 80,
+    "materials": 4,
+    "parts": 0,
+    "min_rank": 1,
+    "min_blank": 0,
+    "min_line": 0,
+    "effects": {
+      "pulls": 1,
+      "quality": 145
+    },
+    "description": "+1 pull at quality 145+"
+  },
+  {
+    "id": 2,
+    "name": "Silk-Gear Reel",
+    "slot": 0,
+    "rarity": "Rare",
+    "tier": 1,
+    "region": 1,
+    "coins": 320,
+    "materials": 12,
+    "parts": 6,
+    "min_rank": 2,
+    "min_blank": 1,
+    "min_line": 1,
+    "effects": {
+      "reel_saving": 2
+    },
+    "description": "Advanced Reel costs 2 less endurance"
+  },
+  {
+    "id": 3,
+    "name": "Dragonheart Flywheel",
+    "slot": 0,
+    "rarity": "Legendary",
+    "tier": 2,
+    "region": 1,
+    "coins": 1100,
+    "materials": 28,
+    "parts": 12,
+    "min_rank": 4,
+    "min_blank": 3,
+    "min_line": 3,
+    "effects": {
+      "pulls": 1,
+      "quality": 120,
+      "reel_saving": 1
+    },
+    "description": "+1 pull at quality 120+; advanced Reel costs 1 less endurance"
+  },
+  {
+    "id": 4,
+    "name": "Tempered Hook",
+    "slot": 1,
+    "rarity": "Uncommon",
+    "tier": 0,
+    "region": 4,
+    "coins": 75,
+    "materials": 4,
+    "parts": 0,
+    "min_rank": 1,
+    "min_blank": 0,
+    "min_line": 0,
+    "effects": {
+      "score_pct": 8,
+      "quality": 100
+    },
+    "description": "+8% contribution at quality 100+"
+  },
+  {
+    "id": 5,
+    "name": "Stormglass Hook",
+    "slot": 1,
+    "rarity": "Rare",
+    "tier": 1,
+    "region": 4,
+    "coins": 360,
+    "materials": 12,
+    "parts": 6,
+    "min_rank": 2,
+    "min_blank": 1,
+    "min_line": 1,
+    "effects": {
+      "opening_pulls": 1
+    },
+    "description": "+1 pull during a personal counterattack opening"
+  },
+  {
+    "id": 6,
+    "name": "Thunderjaw Fang Hook",
+    "slot": 1,
+    "rarity": "Legendary",
+    "tier": 2,
+    "region": 4,
+    "coins": 1250,
+    "materials": 30,
+    "parts": 12,
+    "min_rank": 4,
+    "min_blank": 3,
+    "min_line": 3,
+    "effects": {
+      "score_pct": 18,
+      "quality": 125
+    },
+    "description": "+18% contribution at quality 125+"
+  },
+  {
+    "id": 7,
+    "name": "Braided Backing",
+    "slot": 2,
+    "rarity": "Uncommon",
+    "tier": 0,
+    "region": 2,
+    "coins": 85,
+    "materials": 5,
+    "parts": 0,
+    "min_rank": 1,
+    "min_blank": 0,
+    "min_line": 0,
+    "effects": {
+      "damage_limit": 1
+    },
+    "description": "+1 line damage capacity"
+  },
+  {
+    "id": 8,
+    "name": "Moon-Silk Spool",
+    "slot": 2,
+    "rarity": "Rare",
+    "tier": 1,
+    "region": 2,
+    "coins": 340,
+    "materials": 12,
+    "parts": 6,
+    "min_rank": 2,
+    "min_blank": 1,
+    "min_line": 1,
+    "effects": {
+      "reel_relief": 3
+    },
+    "description": "Advanced Reel generates 3 less base tension"
+  },
+  {
+    "id": 9,
+    "name": "Twin-Soul Pearl Spool",
+    "slot": 2,
+    "rarity": "Legendary",
+    "tier": 2,
+    "region": 2,
+    "coins": 1150,
+    "materials": 28,
+    "parts": 12,
+    "min_rank": 4,
+    "min_blank": 3,
+    "min_line": 3,
+    "effects": {
+      "damage_limit": 2
+    },
+    "description": "+2 line damage capacity"
+  },
+  {
+    "id": 10,
+    "name": "Cork Balance Handle",
+    "slot": 3,
+    "rarity": "Uncommon",
+    "tier": 0,
+    "region": 3,
+    "coins": 70,
+    "materials": 4,
+    "parts": 0,
+    "min_rank": 1,
+    "min_blank": 0,
+    "min_line": 0,
+    "effects": {
+      "focus": 4
+    },
+    "description": "+4 starting focus"
+  },
+  {
+    "id": 11,
+    "name": "Jade Counterweight",
+    "slot": 3,
+    "rarity": "Rare",
+    "tier": 1,
+    "region": 3,
+    "coins": 330,
+    "materials": 12,
+    "parts": 6,
+    "min_rank": 2,
+    "min_blank": 1,
+    "min_line": 1,
+    "effects": {
+      "endurance": 15
+    },
+    "description": "+15 maximum advanced endurance"
+  },
+  {
+    "id": 12,
+    "name": "Guardian-Shell Handle",
+    "slot": 3,
+    "rarity": "Legendary",
+    "tier": 2,
+    "region": 3,
+    "coins": 1200,
+    "materials": 28,
+    "parts": 12,
+    "min_rank": 4,
+    "min_blank": 3,
+    "min_line": 3,
+    "effects": {
+      "focus": 8,
+      "endurance": 10
+    },
+    "description": "+8 starting focus and +10 maximum advanced endurance"
+  }
+]

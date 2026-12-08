@@ -24,6 +24,7 @@ mod combat;
 mod quest;
 mod species;
 mod equipment;
+mod tackle;
 mod skills;
 mod bosses;
 mod harbor;
