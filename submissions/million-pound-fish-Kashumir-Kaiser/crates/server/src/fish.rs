@@ -1108,6 +1108,52 @@ mod tests {
         assert_eq!(game.accounts[&token].skill_loadout.slots()[0],1);
     }
     #[test]
+    fn cooperative_techniques_never_stack_or_boost_intruders(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(94);let place=dock();
+        game.act(1,place,None,Action::Cast,0,false,&mut rng);
+        game.act(1,place,Some(place),Action::Invite{target:2},1,false,&mut rng);
+        game.act(2,place,None,Action::Join{target:1},2,false,&mut rng);
+        game.act(3,place,None,Action::Join{target:1},3,false,&mut rng);
+        assert_eq!(game.role(2),2);assert_eq!(game.role(3),3);
+        // Inject learned loadouts for this resolution test; the separate
+        // quest/action test covers actual unlock and equip authorization.
+        for id in [1,2]{
+            let g=game.accounts.get_mut(&game.tokens[&id]).unwrap();
+            g.skill_loadout.equip(0,11,4095).unwrap();
+            g.skill_loadout.equip(1,7,4095).unwrap();
+        }
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.remaining=20;
+            for (i,m) in f.members.iter_mut().enumerate(){
+                m.answer=Some((10+i as u16,100));
+                if m.role!=3{
+                    let l=&game.accounts[&game.tokens[&m.id]].skill_loadout;
+                    m.skills.activate(l,4095,11,m.role,4).unwrap();
+                }
+            }
+        }
+        game.resolve(1,20,&mut rng);
+        let f=&game.fights[&1];
+        assert_eq!(f.members.iter().map(|m|m.score).collect::<Vec<_>>(),vec![135,87,50]);
+        assert_eq!(f.remaining,17);
+        // Same account and encounter, next round: only an invited helper's
+        // verified Shared Line protects the owner, not an intruder.
+        {
+            let f=game.fights.get_mut(&1).unwrap();
+            f.members[0].answer=Some((u16::MAX,0));
+            f.members[1].answer=Some((10,100));
+            f.members[2].answer=Some((u16::MAX,0));
+            let helper=&mut f.members[1];helper.skills.focus=60;
+            let l=&game.accounts[&game.tokens[&2]].skill_loadout;
+            helper.skills.activate(l,4095,7,2,21).unwrap();
+        }
+        game.resolve(1,40,&mut rng);
+        let f=&game.fights[&1];
+        assert_eq!(f.members[0].breaks,0);assert_eq!(f.members[0].misses,1);
+        assert_eq!(f.members[2].breaks,1);assert_eq!(f.members[2].misses,1);
+        assert_eq!(f.remaining,16);
+    }
+    #[test]
     fn retired_trace_never_scores() {
         for seed in 0..729u16 {
             let log = [[26, seed % 9], [27, (seed / 9) % 9], [28, (seed / 81) % 9]];

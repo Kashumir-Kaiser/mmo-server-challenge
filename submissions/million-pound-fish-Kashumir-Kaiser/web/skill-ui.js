@@ -31,6 +31,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   function setFishing(active){wheel.hidden=!active;if(!active){fight=null;state=null;pending=null;stamp='';dirty=true;}}
   function reset(){setFishing(false);inventory=null;equipPending=null;pulse=null;feedback='';treeStamp='';}
   function begin(m,id){
+    if(!fight)feedback='';
     if(fight?.round!==m.round){state=null;pending=null;stamp='';}
     fight=m;me=id;dirty=true;setFishing(true);
   }
@@ -41,6 +42,9 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   }
   function stateMessage(m,now=clock()){
     if(!fight||m.round!==fight.round||!validSkillState(m))return false;
+    // A same-round broadcast sent before activation may arrive late. The
+    // server can only arm one skill, never disarm it within that round.
+    if(state?.armed&&state.armed!==m.armed)return false;
     if(m.armed!==state?.armed&&m.armed){pulse={id:m.armed,at:now,applied:false};feedback=skillById(m.armed).name+' prepared';}
     state=m;if(pending&&m.armed===pending.id)pending=null;
     dirty=true;return true;

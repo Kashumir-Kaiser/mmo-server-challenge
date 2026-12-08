@@ -16,3 +16,7 @@ Sources:
 - Episode 340, Long Diaohai: https://www.douyin.com/video/7524184554865708329
 
 Visual appearance is a stylized interpretation rather than a frame-accurate reconstruction. The game has not obtained a license for the original character IP. Confirm permission or replace the named characters with original ones before public competition distribution. The art source code itself does not rely on third-party assets.
+
+## Gameplay techniques
+
+The twelve technique IDs in `web/skills.json` are game-design adaptations. Biểu Ca's Heavenly Gate is inspired by the Eighteen Forms family and Khương Lão's branch by Taiji. The English technique names, numerical effects, focus, cooldowns, school progression and the Jade/Stormfang branches are original game mechanics, not an assertion of a canon technique list. No cartoon footage, voice lines or official sprites are used.

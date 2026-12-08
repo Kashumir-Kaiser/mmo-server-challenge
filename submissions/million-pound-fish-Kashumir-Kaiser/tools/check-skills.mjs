@@ -27,6 +27,7 @@ ui.begin(fight,1);ui.update(100,false);assert(!ui.activate(0));assert(!ui.stateM
 assert(ui.stateMessage(state));ui.update(100,false);assert(ui.activate(0));assert(!ui.activate(0));assert.deepEqual(packets,[['use_skill',{round:42,skill:1}]]);
 assert.equal($('skill-focus').textContent,'60');ui.stateMessage({...state,focus:40,armed:1,ready:[200,0,0,0]});ui.update(101,false);
 assert.equal($('skill-focus').textContent,'40');assert.equal($('skill-slot-0').dataset.state,'armed');
+assert(!ui.stateMessage(state),'A stale same-round snapshot cannot unspend focus');ui.update(102,false);assert.equal($('skill-focus').textContent,'40');
 assert(ui.resultMessage({round:42,skill:1,applied:true}));ui.begin({...fight,round:43},1);ui.update(120,false);assert(!ui.stateMessage(state));assert(!ui.activate(0));
 ui.stateMessage({...state,round:43,focus:55,ready:[200,0,0,0]});ui.update(120,false);assert(!ui.activate(0));ui.update(200,false);assert(ui.activate(0));
 now=3100;ui.update(201,false,now);assert(ui.activate(0));ui.notice('Technique: That fishing check has ended.');
