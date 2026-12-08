@@ -24,7 +24,7 @@ pub struct AttributeRules {
 struct MasteryRules {
     school_thresholds:[u16;5],
     technique_thresholds:[u16;5],
-    species_credit:[u16;crate::species::COUNT],
+    species_credit:Vec<u16>,
     focus_discount:[u8;5],
     dragon_quality:[u16;4],
     yin_damage:[u8;4],
@@ -36,7 +36,7 @@ struct MasteryRules {
 #[derive(Deserialize)]
 struct Catalog {
     ranks: [Rank; 9],
-    species_xp: [u32; crate::species::COUNT],
+    species_xp: Vec<u32>,
     weight_step: u32,
     weight_bonus_cap: u32,
     first_discovery_pct: u32,
@@ -51,6 +51,7 @@ fn catalog() -> &'static Catalog {
         assert_eq!((c.ranks[0].xp,c.ranks[0].weight),(0,0));
         for (i,r) in c.ranks.iter().enumerate() { assert_eq!(usize::from(r.id), i); }
         assert!(c.ranks.windows(2).all(|w| w[0].xp < w[1].xp && w[0].weight < w[1].weight));
+        assert_eq!(c.species_xp.len(),crate::species::COUNT);
         assert!(c.species_xp.iter().all(|&v| v > 0 && v <= 10_000));
         assert!(c.weight_step > 0 && c.weight_bonus_cap <= 100 && c.first_discovery_pct <= 100);
         assert!((1..=100).contains(&c.minimum_share_pct));
@@ -64,6 +65,7 @@ fn catalog() -> &'static Catalog {
             assert_eq!(thresholds[0],0);
             assert!(thresholds.windows(2).all(|w|w[0]<w[1]));
         }
+        assert_eq!(m.species_credit.len(),crate::species::COUNT);
         assert!(m.species_credit.iter().all(|&v|v>0&&v<=20));
         assert_eq!(m.focus_discount[0],0);
         assert!(m.focus_discount.windows(2).all(|w|w[0]<=w[1])&&m.focus_discount[4]<=10);

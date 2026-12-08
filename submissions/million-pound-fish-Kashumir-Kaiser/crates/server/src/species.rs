@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 use tide::rng::SplitMix64;
 
 pub const BASE_COUNT:usize=21;
-pub const COUNT:usize=33;
+pub const TIDE_COUNT:usize=33;
+pub const COUNT:usize=41;
+const TIDE_MASK:u32=(1u32<<(TIDE_COUNT-BASE_COUNT))-1;
 pub const BASE_MASK:u32=(1u32<<BASE_COUNT)-1;
 pub const EXTRA_MASK:u32=(1u32<<(COUNT-BASE_COUNT))-1;
 pub const LEVIATHAN:u8=17;
@@ -21,11 +23,13 @@ pub struct Species{
     pub part_yield:u8,
     #[serde(default)] pub parent:Option<u8>,
     #[serde(default)] pub tide:Option<u8>,
+    #[serde(default)] pub mutation_of:Option<u8>,
 }
 fn catalog()->&'static [Species;COUNT]{
     static TABLE:OnceLock<[Species;COUNT]>=OnceLock::new();
     TABLE.get_or_init(||{
-        let defs:[Species;COUNT]=serde_json::from_str(include_str!("../../../web/species.json")).expect("species catalog");
+        let rows:Vec<Species>=serde_json::from_str(include_str!("../../../web/species.json")).expect("species catalog");
+        let defs:[Species;COUNT]=rows.try_into().expect("species catalog count");
         for (i,s) in defs.iter().enumerate(){
             assert_eq!(s.id as usize,i+1);assert!(s.region<=5);
             assert!(s.min>0&&s.min<=s.max&&s.pulls>0);
@@ -38,7 +42,14 @@ fn catalog()->&'static [Species;COUNT]{
         assert_eq!(defs[(LEVIATHAN-1) as usize].pulls,crate::balance::leviathan_pulls(0));
         for s in &defs[4..16]{assert!((1..=3).contains(&s.part_yield));}
         for s in &defs[17..BASE_COUNT]{assert_eq!(s.chance,0);assert_eq!(s.shoal_chance,0);assert_eq!(s.part_yield,6);}
-        for (i,s) in defs[BASE_COUNT..].iter().enumerate(){let p=&defs[4+i];assert_eq!(s.parent,Some(p.id));assert_eq!(s.tide,Some((i%3) as u8));assert_eq!((s.region,s.min,s.max,s.pulls,s.price,s.part_yield),(p.region,p.min,p.max,p.pulls,p.price,p.part_yield));assert_eq!((s.chance,s.shoal_chance),(0,0));}
+        for (i,s) in defs[BASE_COUNT..TIDE_COUNT].iter().enumerate(){let p=&defs[4+i];assert_eq!(s.parent,Some(p.id));assert_eq!(s.tide,Some((i%3) as u8));assert_eq!((s.region,s.min,s.max,s.pulls,s.price,s.part_yield),(p.region,p.min,p.max,p.pulls,p.price,p.part_yield));assert_eq!((s.chance,s.shoal_chance),(0,0));}
+        for (i,s) in defs[TIDE_COUNT..].iter().enumerate(){
+            let parent=&defs[5+(i/2)*3+i%2];
+            assert_eq!(s.mutation_of,Some(parent.id));assert_eq!(s.region,parent.region);
+            assert!(s.parent.is_none()&&s.tide.is_none());assert_eq!((s.chance,s.shoal_chance),(0,0));
+            assert!(s.min>=2000&&s.max<10_000&&s.pulls>parent.pulls);
+            assert_eq!(s.part_yield,4+(i%2) as u8);
+        }
         defs
     })
 }
@@ -47,13 +58,13 @@ pub fn definition(id:u8)->Option<&'static Species>{
 }
 // Keep the original inventory mask intact; new discoveries have their own mask.
 pub fn discovered(base:u32,extra:u32,id:u8)->bool{
-    match id{1..=21=>base&(1u32<<(id-1))!=0,22..=33=>extra&(1u32<<(id-22))!=0,_=>false}
+    match id{1..=21=>base&(1u32<<(id-1))!=0,22..=41=>extra&(1u32<<(id-22))!=0,_=>false}
 }
 pub fn discover(base:&mut u32,extra:&mut u32,id:u8){
-    match id{1..=21=>*base|=1u32<<(id-1),22..=33=>*extra|=1u32<<(id-22),_=>{}}
+    match id{1..=21=>*base|=1u32<<(id-1),22..=41=>*extra|=1u32<<(id-22),_=>{}}
 }
 pub fn family(id:u8)->u8{if id<=BASE_COUNT as u8{id}else{definition(id).and_then(|s|s.parent).unwrap_or(id)}}
-pub fn quest_discoveries(base:u32,extra:u32)->u32{base|((extra&EXTRA_MASK)<<4)}
+pub fn quest_discoveries(base:u32,extra:u32)->u32{base|((extra&TIDE_MASK)<<4)}
 #[derive(Deserialize)]
 struct Ecology{phase_ticks:u32,phases:[String;3],variant_divisor:u32}
 fn ecology()->&'static Ecology{
@@ -86,7 +97,13 @@ fn regional_odds(common:u32,uncommon:u32,luck:u32,bait:crate::supplies::Bias)->(
 pub fn select_with_bait(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,rng:&mut SplitMix64)->Catch{
     select_ecology(region,shoal,boss,rare_bonus,bait,None,rng)
 }
+#[cfg(test)]
 pub fn select_ecology(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,rng:&mut SplitMix64)->Catch{
+    select_cast(region,shoal,boss,rare_bonus,bait,tide,false,rng)
+}
+pub fn mutation_eligible(layer:u8,regional_shoal:bool,rank:u8,blank:u8)->bool{layer==1&&regional_shoal&&rank>=3&&blank>=2}
+fn sale_value(s:&Species,weight:u32)->u32{if s.mutation_of.is_some(){500+weight/8}else{(10+weight/4)*s.price/100}}
+pub fn select_cast(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,rng:&mut SplitMix64)->Catch{
     let defs=catalog();
     if boss{return Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:crate::balance::leviathan_pulls(0)};}
     if let Some(r @ 1..=4)=region{
@@ -99,9 +116,12 @@ pub fn select_ecology(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait
         let (band,lower,width)=if roll<common{(0,0,common)}else if roll<common+uncommon{(1,common,uncommon)}else{(2,common+uncommon,100-common-uncommon)};
         // Only substitute inside the existing rarity band; no extra RNG draw.
         let variant=tide==Some(band as u8)&&roll-lower>=width-width/ecology().variant_divisor;
-        let chosen=&defs[if variant{BASE_COUNT+(r as usize-1)*3+band}else{start+band}];
+        // Two disjoint points at the bottom of a shoal's rare band. Tide
+        // specimens occupy its upper third, so they never lose probability.
+        let mutation=mutations&&shoal&&band==2&&width>=6&&roll-lower<2;
+        let chosen=&defs[if mutation{TIDE_COUNT+(r as usize-1)*2+(roll-lower) as usize}else if variant{BASE_COUNT+(r as usize-1)*3+band}else{start+band}];
         let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
-        return Catch{species:chosen.id,weight,value:(10+weight/4)*chosen.price/100,pulls:crate::balance::regional_pulls(chosen.pulls,chosen.min,chosen.max,weight)};
+        return Catch{species:chosen.id,weight,value:sale_value(chosen,weight),pulls:crate::balance::regional_pulls(chosen.pulls,chosen.min,chosen.max,weight)};
     }
     // Preserve the old uniform starter/open-water weight, cash and RNG draw.
     // Partition that single draw into four named species by percentile.
@@ -121,7 +141,7 @@ pub(crate) fn dev_sample(id:u8)->Option<(u32,u32,u8)>{
     if id==LEVIATHAN{return Some((1_000_000,10_000,id));}
     if let Some(b)=crate::bosses::by_species(id){return Some((b.weight,b.value,id));}
     let weight=s.min+(s.max-s.min)/2;
-    Some((weight,(10+weight/4)*s.price/100,id))
+    Some((weight,sale_value(s,weight),id))
 }
 pub fn regional_shoal(x:f32,y:f32,layer:u8)->bool{
     layer==1&&crate::harbor::islands().iter().any(|i|{
@@ -161,12 +181,47 @@ mod tests{
         assert_eq!(tide_at(0,0),None);assert_eq!(tide_at(u32::MAX,5),None);
     }
     #[test]
+    fn mutations_are_shoal_gated_and_do_not_steal_tide_specimens_or_rng(){
+        assert!(mutation_eligible(1,true,3,2));
+        for (l,shoal,rank,blank) in [(0,true,3,2),(2,true,3,2),(3,true,3,2),(1,false,3,2),(1,true,2,2),(1,true,3,1)]{
+            assert!(!mutation_eligible(l,shoal,rank,blank));
+        }
+        let bait=crate::supplies::Bias{uncommon:0,rare:18};
+        for region in 1..=4{
+            for tide in 0..3{
+                let(mut a,mut b)=(SplitMix64(92),SplitMix64(92));let mut counts=[0;2];
+                for _ in 0..20000{
+                    let x=select_cast(Some(region),true,false,8,bait,Some(tide),true,&mut a);
+                    let y=select_ecology(Some(region),true,false,8,bait,Some(tide),&mut b);
+                    if x.species>TIDE_COUNT as u8{
+                        let s=definition(x.species).unwrap();
+                        assert_eq!(s.region,region);assert_eq!(y.species,7+(region-1)*3);
+                        assert!(s.mutation_of.is_some());assert_eq!(family(x.species),x.species);
+                        assert!((s.min..=s.max).contains(&x.weight));assert_eq!(x.value,500+x.weight/8);
+                        assert_eq!(regional_drop(x.species),Some(((region-1) as usize,s.part_yield as u32)));
+                        assert_eq!(blueprint(x.species),0);
+                        counts[(x.species-34-(region-1)*2) as usize]+=1;
+                    }else{assert_eq!(x,y);}
+                }
+                assert!(counts.iter().all(|&n|(120..280).contains(&n)));assert_eq!(a.0,b.0);
+            }
+        }
+        let(mut a,mut b)=(SplitMix64(71),SplitMix64(71));
+        for _ in 0..500{
+            assert_eq!(select_cast(Some(1),false,false,8,bait,Some(2),true,&mut a),select_ecology(Some(1),false,false,8,bait,Some(2),&mut b));
+            assert_eq!(select_cast(None,true,false,8,bait,None,true,&mut a),select_ecology(None,true,false,8,bait,None,&mut b));
+            assert_eq!(select_cast(Some(1),true,true,8,bait,Some(2),true,&mut a),select_ecology(Some(1),true,true,8,bait,Some(2),&mut b));
+        }
+        assert_eq!(a.0,b.0);
+    }
+    #[test]
     fn discovery_masks_are_separate(){
         let(mut base,mut extra)=(0,0);
         for id in 1..=COUNT as u8{assert!(!discovered(base,extra,id));discover(&mut base,&mut extra,id);assert!(discovered(base,extra,id));}
         assert_eq!((base,extra),(BASE_MASK,EXTRA_MASK));
-        for id in [0,34,255]{discover(&mut base,&mut extra,id);assert!(!discovered(base,extra,id));}
+        for id in [0,42,255]{discover(&mut base,&mut extra,id);assert!(!discovered(base,extra,id));}
         assert_eq!(quest_discoveries(0,1<<11),1<<15);assert!(!discovered(0,1<<11,16));assert!(discovered(0,1<<11,33));
+        assert!(discovered(0,1<<19,41));assert_eq!(quest_discoveries(0,1<<19),0);
     }
     #[test]
     fn bait_redistributes_only_regional_odds_and_never_affects_bosses(){

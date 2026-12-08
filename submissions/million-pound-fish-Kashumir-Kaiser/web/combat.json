@@ -24,6 +24,21 @@
       "name": "Lightning charge",
       "counter": "Release (C) or Brace (X), quality 110+",
       "description": "A verified Release or high-quality Brace counters the charge. Otherwise +24 tension and lose 8 endurance."
+    },
+    "siphon": {
+      "name": "Essence siphon",
+      "counter": "Brace (X), quality 110+",
+      "description": "A verified precise Brace interrupts the siphon. Otherwise lose 24 endurance and gain 10 tension."
+    },
+    "rend": {
+      "name": "Rending strike",
+      "counter": "Release (C) or Brace (X), quality 120+",
+      "description": "An uncanceled strike deals one additional line damage and raises tension by 8. A missed check cannot counter."
+    },
+    "mend": {
+      "name": "Mutant regeneration",
+      "counter": "Reel (Z), quality 120+",
+      "description": "A strong, non-exhausted Reel by any surviving angler prevents the fish recovering 2 stamina. Never revives a finished fish."
     }
   },
   "profiles": [
@@ -206,6 +221,98 @@
           "lightning",
           "surge",
           "armor"
+        ]
+      ]
+    },
+    {
+      "species": 34,
+      "intensity": 3,
+      "name": "Molten Crown Carp",
+      "phases": [
+        [
+          "siphon",
+          "surge"
+        ]
+      ]
+    },
+    {
+      "species": 35,
+      "intensity": 3,
+      "name": "Ironblood Hornfish",
+      "phases": [
+        [
+          "armor",
+          "rend",
+          "surge"
+        ]
+      ]
+    },
+    {
+      "species": 36,
+      "intensity": 3,
+      "name": "Wraithveil Koi",
+      "phases": [
+        [
+          "siphon",
+          "dive"
+        ]
+      ]
+    },
+    {
+      "species": 37,
+      "intensity": 3,
+      "name": "Eclipse Mirrorfish",
+      "phases": [
+        [
+          "mend",
+          "armor",
+          "dive"
+        ]
+      ]
+    },
+    {
+      "species": 38,
+      "intensity": 3,
+      "name": "Thornwing Ray",
+      "phases": [
+        [
+          "rend",
+          "dive"
+        ]
+      ]
+    },
+    {
+      "species": 39,
+      "intensity": 3,
+      "name": "Verdant Hydra Shellback",
+      "phases": [
+        [
+          "mend",
+          "armor",
+          "surge"
+        ]
+      ]
+    },
+    {
+      "species": 40,
+      "intensity": 3,
+      "name": "Voltaic Glass Pike",
+      "phases": [
+        [
+          "lightning",
+          "siphon"
+        ]
+      ]
+    },
+    {
+      "species": 41,
+      "intensity": 3,
+      "name": "Riftmaw Shark",
+      "phases": [
+        [
+          "rend",
+          "lightning",
+          "mend"
         ]
       ]
     }

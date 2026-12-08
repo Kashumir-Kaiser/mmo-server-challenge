@@ -768,7 +768,9 @@ impl Fishery {
                     let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                     let eligible=place.layer!=2&&region.is_some_and(|r|(1..=4).contains(&r));
                     let bias=if let Some((item,bias))=g.supplies.take_bait(eligible){bait_spent=item;bias}else{Default::default()};
-                    crate::species::select_ecology(region,shoal||crate::species::regional_shoal(place.x,place.y,place.layer),place.layer==2,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),rng)
+                    let local_shoal=crate::species::regional_shoal(place.x,place.y,place.layer);
+                    let mutations=crate::species::mutation_eligible(place.layer,local_shoal,g.progression.rank,g.blank);
+                    crate::species::select_cast(region,shoal||local_shoal,place.layer==2,g.progression.rare_bonus()+g.skiff.effects(place.layer).rare,bias,region.and_then(|r|crate::species::tide_at(tick,r)),mutations,rng)
                 };
                 let f = Fight {
                     owner: id,
@@ -1205,6 +1207,10 @@ impl Fishery {
             self.out.push((m.id, json!({"type":"ended","text":if boss {"The boss snapped your line."} else {"Your line snapped."}})));
             false
         });
+        if f.attack==crate::combat::Attack::Mend{
+            let countered=f.members.iter().any(|m|m.combat.reaction==crate::combat::Reaction::Countered);
+            f.remaining=crate::combat::recover_stamina(f.attack,f.remaining,f.phase_max,countered);
+        }
         if f.remaining==0&&regional_boss.is_some()&&f.phase<2{
             f.phase+=1;
             f.remaining=regional_boss.unwrap().phases[f.phase as usize].pulls+(f.members.len()-1) as u32;
@@ -1566,6 +1572,31 @@ mod tests {
         game.act(2,guest,None,action(true),27,false,&mut rng);
         let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.regional_parts[0]),(before.0+75,before.1+3,before.2+2));
         assert_eq!(g.master_quests.snapshot(g.quest_gear())[44],[4,1,1,1,3626]);
+    }
+    #[test]
+    fn mutant_settlement_uses_own_identity_and_bounded_regeneration(){
+        use crate::combat::{Attack,Profile,Tactic};
+        let mut game=Fishery::default();let mut rng=SplitMix64(150);
+        let(x,y,layer)=crate::harbor::arrival(4).unwrap();let at=Place{x,y,layer,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        {let f=game.fights.get_mut(&1).unwrap();f.species=41;f.weight=8000;f.value=1500;f.remaining=10;f.phase_max=25;
+            f.combat=Profile::for_species(41);f.attack=Attack::Mend;
+            f.members[0].combat.select(Tactic::Release);f.members[0].answer=Some((10,150));}
+        game.resolve(1,21,&mut rng);assert_eq!(game.fights[&1].remaining,12);
+        {let f=game.fights.get_mut(&1).unwrap();f.attack=Attack::Mend;f.members[0].answer=Some((10,150));}
+        game.resolve(1,41,&mut rng);assert_eq!(game.fights[&1].remaining,7);
+        {let f=game.fights.get_mut(&1).unwrap();f.attack=Attack::Mend;f.remaining=1;f.members[0].answer=Some((10,150));}
+        game.resolve(1,61,&mut rng);
+        let g=&game.accounts[&key];assert_eq!(g.bag.last(),Some(&(8000,1500,41)));assert_eq!(g.ecology_seen,1<<19);assert_eq!(g.species_seen,0);assert_eq!(g.blueprints,0);assert_eq!(g.quest_gear().species_seen,0);
+        assert!(g.progression.xp>100);assert!(!game.fights.contains_key(&1));
+        let i=&crate::harbor::islands()[3];let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Harvest{revision:1,index:0},62,false,&mut rng);
+        assert_eq!(game.accounts[&key].regional_parts,[0,0,0,5]);
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},63,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="ecology"&&v["seen"]==json!(1<<19)));
     }
     #[test]
     fn highest_tide_id_settles_harvests_and_survives_reconnect(){

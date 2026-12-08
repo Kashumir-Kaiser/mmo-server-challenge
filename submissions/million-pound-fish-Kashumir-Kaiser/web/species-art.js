@@ -64,6 +64,12 @@ export function createSpeciesArt(){
       else if(s.pattern==='horn'){p([[28,6],[31,1],[32,7]],accent);r(x,y+2,w,1,accent);}
       else if(s.pattern==='lightning'){r(x+5,y,4,1,accent);r(x+3,y+1,4,1,accent);r(x+6,y+2,4,1,accent);r(x+4,y+3,3,1,accent);}
       else{r(x+3,y,1,5,accent);r(x+1,y+2,5,1,accent);r(x+8,y+1,2,1,accent);}
+      // Mutations have luminous growths, gill scars and mineral fins, not just a new palette.
+      if(s.mutation_of){
+        if(s.id%2===0){p([[14,7],[16,1],[19,6]],accent);p([[21,7],[24,2],[26,7]],accent);r(28,10,2,1,accent);}
+        else{p([[11,9],[13,3],[16,7]],accent);p([[25,7],[29,1],[31,8]],accent);r(27,11,4,1,accent);r(25,13,3,1,accent);}
+        r(eye[0]-2,eye[1]+3,3,1,accent);
+      }
       // Each regional boss has an individual silhouette detail.
       if(s.boss===1){p([[25,6],[26,0],[29,0],[30,6]],accent);p([[32,6],[35,2],[35,8]],accent);r(14,10,10,1,belly);}
       if(s.boss===2){r(16,6,4,3,ink);r(24,10,5,3,ink);r(18,7,1,1,belly);r(26,11,1,1,belly);p([[7,8],[3,1],[1,0],[3,8]],accent);}

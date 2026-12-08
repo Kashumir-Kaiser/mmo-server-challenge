@@ -4,32 +4,34 @@ import {CENTRAL_ISLANDS,centralShoal,centralShoalAt,centralWaterRegion,centralCe
 import {createSpeciesArt} from '../web/species-art.js';
 import {speciesRows,createSpeciesUI} from '../web/species-ui.js';
 import {tideView,tideTime,variantOdds} from '../web/ecology-ui.js';
-assert.equal(SPECIES.length,33);
-assert.equal(new Set(SPECIES.map(s=>s.name)).size,33);
-assert.equal(new Set(SPECIES.map(s=>fishArtKey(s.min,s.id))).size,33);
+assert.equal(SPECIES.length,41);
+assert.equal(new Set(SPECIES.map(s=>s.name)).size,41);
+assert.equal(new Set(SPECIES.map(s=>fishArtKey(s.min,s.id))).size,41);
 for(let r=0;r<=5;r++){const list=SPECIES.filter(s=>s.region===r);assert.equal(list.reduce((a,s)=>a+s.chance,0),100);assert.equal(list.reduce((a,s)=>a+s.shoal_chance,0),100);}
 for(const s of SPECIES){assert.equal(speciesById(s.id),s);assert.equal(fishName(s.min,s.id),s.name);assert(s.id<=21?isDiscovered(1<<(s.id-1),s.id):isDiscovered(0,s.id,1<<(s.id-22)));}
 assert.equal(speciesRows({species_seen:0}).filter(r=>r.known).length,0);
 assert.equal(speciesRows({species_seen:0x1fffff}).filter(r=>r.known).length,21);
-assert.equal(speciesRows({species_seen:0x1fffff},EXTRA_SPECIES_MASK).filter(r=>r.known).length,33);
+assert.equal(speciesRows({species_seen:0x1fffff},EXTRA_SPECIES_MASK).filter(r=>r.known).length,41);
 assert.equal(speciesRows({species_seen:0},1<<11).filter(r=>r.known)[0].species.id,33);
 assert(!isDiscovered(0,16,1<<11));assert(!isDiscovered(0xffffffff,33));
-for(const s of SPECIES.slice(21)){const p=speciesById(s.parent);assert.equal(s.region,p.region);for(const key of ['min','max','pulls','price','part_yield'])assert.equal(s[key],p[key]);assert.equal(s.chance,0);assert.equal(s.shoal_chance,0);assert.equal(s.tide,p.part_yield-1);}
+for(const s of SPECIES.slice(21,33)){const p=speciesById(s.parent);assert.equal(s.region,p.region);for(const key of ['min','max','pulls','price','part_yield'])assert.equal(s[key],p[key]);assert.equal(s.chance,0);assert.equal(s.shoal_chance,0);assert.equal(s.tide,p.part_yield-1);}
 for(let r=1;r<=4;r++){assert.equal(tideView(0,r).phase,(r-1)%3);assert.equal(tideView(3599,r).seconds,1);assert.equal(tideView(3600,r).phase,r%3);assert.equal(tideView(10800,r).phase,(r-1)%3);}
 assert.equal(tideView(0,0),null);assert.equal(tideView(0,5),null);assert.equal(tideTime(180),'3:00');assert.equal(variantOdds(7),2);assert.equal(variantOdds(65),21);
 let fills=0,draws=0;const g={fillRect(x,y,w,h){assert(x>=0&&y>=0&&x+w<=190&&y+h<=SPECIES.length*20);fills++;},drawImage(...a){assert(a.slice(1).every(Number.isFinite));draws++;}};
 globalThis.document={createElement:()=>({getContext:()=>g})};
-const art=createSpeciesArt();for(const s of SPECIES.filter(s=>s.id!==17))for(let f=0;f<5;f++)assert(art.blit(g,s.id,f,0,0,2));assert(!art.blit(g,17,0,0,0));assert.equal(draws,160);assert(fills>100);
+for(const s of SPECIES.slice(33)){const p=speciesById(s.mutation_of);assert.equal(s.region,p.region);assert.equal(s.rarity,'Mutated');assert(s.min>=2000&&s.max<10000&&s.pulls>p.pulls);assert.equal(s.chance,0);assert.equal(s.shoal_chance,0);assert.equal(s.parent,undefined);}
+assert(isDiscovered(0,41,1<<19));assert(!isDiscovered(0,16,1<<19));
+const art=createSpeciesArt();for(const s of SPECIES.filter(s=>s.id!==17))for(let f=0;f<5;f++)assert(art.blit(g,s.id,f,0,0,2));assert(!art.blit(g,17,0,0,0));assert.equal(draws,200);assert(fills>100);
 for(const i of CENTRAL_ISLANDS){const p=centralShoal(i);assert.equal(centralShoalAt(p.x,p.y,1),i);assert.equal(centralShoalAt(p.x,p.y,3),null);assert.equal(centralWaterRegion(p.x,p.y),i);for(let x=-75;x<=75;x+=25)for(let y=-75;y<=75;y+=25)if(x*x+y*y<=75**2){assert.equal(centralCell(Math.floor((p.x+x)/25),Math.floor((p.y+y)/25)),null);assert.equal(centralWaterRegion(p.x+x,p.y+y),i);}}
 const canvasContext={fillRect(){},fillText(){}};
 const node=()=>({children:[],dataset:{},append(...v){this.children.push(...v)},replaceChildren(...v){this.children=v},setAttribute(){},getContext:()=>canvasContext});
 globalThis.document={createElement:node};const nodes=new Map(),$=id=>{if(!nodes.has(id))nodes.set(id,node());return nodes.get(id);};
 const ui=createSpeciesUI($,{fishPortrait(){}});
-ui.render({species_seen:0});assert.equal($('species-count').textContent,'0 / 33 discovered');
-assert(ui.receive(1<<11));ui.render({species_seen:0});assert.equal($('species-count').textContent,'1 / 33 discovered');
+ui.render({species_seen:0});assert.equal($('species-count').textContent,'0 / 41 discovered');
+assert(ui.receive(1<<11));ui.render({species_seen:0});assert.equal($('species-count').textContent,'1 / 41 discovered');
 assert(!ui.receive(EXTRA_SPECIES_MASK+1));assert(!ui.receive(-1));assert(!ui.receive(1.5));
 ui.updateTides(0);assert($('species-tides').textContent.includes('Dragonhook · Rising tide 3:00'));
 ui.updateTides(3600);assert($('species-tides').textContent.includes('Dragonhook · High tide 3:00'));
 const list=$('species-list').children;ui.render({species_seen:0});assert.equal($('species-list').children,list);
-ui.reset();ui.render({species_seen:0});assert.equal($('species-count').textContent,'0 / 33 discovered');
-console.log('33 species identities, 160 cached animation frames, split discovery masks, atlas refresh/reset, tide windows and four regional shoals passed.');
+ui.reset();ui.render({species_seen:0});assert.equal($('species-count').textContent,'0 / 41 discovered');
+console.log('41 species identities, 200 cached animation frames, split discovery masks, atlas refresh/reset, tide windows and four regional shoals passed.');

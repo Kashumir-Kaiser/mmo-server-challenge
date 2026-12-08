@@ -9,7 +9,7 @@ pub enum Tactic { #[default] Reel, Brace, Release }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize,Default)]
 #[serde(rename_all="snake_case")]
-pub enum Attack { #[default] Steady, Surge, Dive, Armor, Lightning }
+pub enum Attack { #[default] Steady, Surge, Dive, Armor, Lightning, Siphon, Rend, Mend }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Default)]
 #[serde(rename_all="snake_case")]
 pub enum Reaction { #[default] None, Countered, Pressured, Exposed }
@@ -25,15 +25,15 @@ fn catalog()->&'static Catalog{
     static DATA:OnceLock<Catalog>=OnceLock::new();
     DATA.get_or_init(||{
         let c:Catalog=serde_json::from_str(include_str!("../../../web/combat.json")).expect("combat catalog");
-        let mut seen=0u32;
+        let mut seen=0u64;
         for p in &c.profiles{
-            assert!((1..=crate::species::BASE_COUNT as u8).contains(&p.species));
-            let bit=1u32<<(p.species-1);assert_eq!(seen&bit,0);seen|=bit;
+            assert!((1..=crate::species::COUNT as u8).contains(&p.species));
+            let bit=1u64<<(p.species-1);assert_eq!(seen&bit,0);seen|=bit;
             assert!((1..=4).contains(&p.intensity));
-            assert_eq!(p.phases.len(),if p.intensity>=3{3}else{1});
+            assert_eq!(p.phases.len(),if (17..=21).contains(&p.species){3}else{1});
             assert!(p.phases.iter().all(|v|!v.is_empty()&&v.len()<=4&&v.iter().all(|&a|a!=Attack::Steady)));
         }
-        assert_eq!(c.profiles.len(),13);
+        assert_eq!(c.profiles.len(),21);
         c
     })
 }
@@ -129,12 +129,16 @@ impl Line {
                 Attack::Dive=>self.tactic==Tactic::Release,
                 Attack::Armor=>self.tactic==Tactic::Reel&&quality>=120&&!self.last_exhausted,
                 Attack::Lightning=>self.tactic==Tactic::Release||(self.tactic==Tactic::Brace&&quality>=110),
+                Attack::Siphon=>self.tactic==Tactic::Brace&&quality>=110,
+                Attack::Rend=>self.tactic==Tactic::Release||(self.tactic==Tactic::Brace&&quality>=120),
+                Attack::Mend=>self.tactic==Tactic::Reel&&quality>=120&&!self.last_exhausted,
             };
             if countered{self.opening=true;self.reaction=Reaction::Countered;}
             else{
                 let (tension,fatigue)=match attack{
-                    Attack::Steady|Attack::Armor=>(0u8,0u8),
+                    Attack::Steady|Attack::Armor|Attack::Mend=>(0u8,0u8),
                     Attack::Surge=>(18,0),Attack::Dive=>(6,12),Attack::Lightning=>(24,8),
+                    Attack::Siphon=>(10,24),Attack::Rend=>(8,0),
                 };
                 // Shared Line's verified helper protection reduces incoming
                 // attack tension, never the base tension or overload damage.
@@ -142,14 +146,19 @@ impl Line {
                 self.tension=self.tension.saturating_add(tension.saturating_sub(reduction));
                 self.endurance=self.endurance.saturating_sub(fatigue);
                 if attack==Attack::Armor{r.pulls=r.pulls.min(1);}
+                if attack==Attack::Rend{r.damage=1;}
                 self.reaction=Reaction::Pressured;
             }
         }
         // Pressure is independent of missed-check damage. A guard does not
         // protect against an overloaded line, even on a successful check.
-        if self.tension>=100{self.tension=60;r.damage=1;self.last_overload=true;}
+        if self.tension>=100{self.tension=60;r.damage=r.damage.saturating_add(1);self.last_overload=true;}
         r
     }
+}
+// One shared recovery per completed round, never per crew member and never a resurrection.
+pub fn recover_stamina(attack:Attack,remaining:u32,max:u32,countered:bool)->u32{
+    if attack==Attack::Mend&&remaining>0&&!countered{remaining.saturating_add(2).min(max)}else{remaining}
 }
 #[derive(Debug,PartialEq,Eq)]
 pub struct Resolution{pub pulls:u32,pub score_pct:u32,pub damage:u8}
@@ -157,6 +166,27 @@ pub struct Resolution{pub pulls:u32,pub score_pct:u32,pub damage:u8}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn mutated_attacks_counter_and_recover_once_without_reviving(){
+        let p=Profile::for_species(41).unwrap();assert_eq!(p.intensity,3);
+        for id in 34..=41{let q=Profile::for_species(id).unwrap();assert_ne!(q.attack(0,2),Attack::Steady);}
+        let mut a=Line::new(0);let mut b=Line::new(0);b.select(Tactic::Brace);
+        a.settle_attack(p,Attack::Siphon,120,5,false);b.settle_attack(p,Attack::Siphon,120,5,false);
+        assert_eq!(a.endurance,67);assert_eq!(b.endurance,100);assert!(b.opening);
+        let mut l=Line::new(0);l.select(Tactic::Brace);
+        assert_eq!(l.settle_attack(p,Attack::Rend,119,5,false).damage,1);
+        l.next_round();l.select(Tactic::Release);assert_eq!(l.settle_attack(p,Attack::Rend,150,5,false).damage,0);
+        l.next_round();l.select(Tactic::Release);assert_eq!(l.settle_attack(p,Attack::Rend,0,0,false).damage,1);
+        let mut l=Line::new(0);l.tension=95;
+        assert_eq!(l.settle_attack(p,Attack::Rend,150,5,false).damage,2);
+        let mut l=Line::new(0);l.settle_attack(p,Attack::Mend,120,5,false);assert!(l.opening);
+        let mut l=Line::new(0);l.endurance=0;l.settle_attack(p,Attack::Mend,150,5,false);assert!(!l.opening);
+        assert_eq!(recover_stamina(Attack::Mend,5,10,false),7);
+        assert_eq!(recover_stamina(Attack::Mend,9,10,false),10);
+        assert_eq!(recover_stamina(Attack::Mend,0,10,false),0);
+        assert_eq!(recover_stamina(Attack::Mend,5,10,true),5);
+        assert_eq!(recover_stamina(Attack::Rend,5,10,false),5);
+    }
     #[test]
     fn mythical_spool_reduces_uncountered_attack_only_on_verified_hit(){
         let p=Profile::for_species(17).unwrap();
