@@ -370,3 +370,31 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .fitting-card button{width:100%;margin-top:4px;}
 .fitting-card[data-state=equipped]{border-color:#bda878;}
 .fitting-card[data-state=locked]{opacity:.78;}
+
+/* Server-confirmed techniques; the check layout avoids the full wheel. */
+#skill-wheel{height:182px;width:144px;gap:3px;}
+.skill-wheel-label{width:118px;justify-content:space-between;}
+.skill-wheel-label progress{width:68px;height:7px;accent-color:#d9b475;}
+.skill-ring{flex:none;}
+.skill-slot{pointer-events:auto;touch-action:manipulation;cursor:pointer;padding:0;width:33px;height:33px;display:flex;flex-direction:column;justify-content:center;gap:0;line-height:1;}
+.skill-slot span{font:700 15px monospace;}
+.skill-slot small{font:700 8px monospace;color:#d9dfcc;}
+.skill-slot[data-state=ready]{border-color:var(--school-color);color:var(--school-color);background:#35545a;}
+.skill-slot[data-state=armed]{border-color:#f2cf83;color:#f2cf83;background:#555338;box-shadow:0 0 0 2px #cbaa70;}
+.skill-slot[data-state=cooldown]{color:#c5bda4;opacity:.83;}
+.skill-slot:disabled{cursor:default;}
+.skill-core{font:700 15px monospace;}
+#skill-wheel-status,#skill-feedback{background:#18363be8;padding:2px 4px;font:9px monospace;text-align:center;line-height:1.25;max-width:144px;overflow-wrap:anywhere;}
+#skill-feedback:empty{display:none;}
+#skill-loadout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;}
+#skill-loadout label{display:flex;flex-direction:column;gap:3px;min-width:0;}
+#skill-loadout select{min-width:0;width:100%;padding:7px 4px;font:inherit;color:#eee2bc;background:#24474c;border:1px solid #77948b;border-radius:3px;}
+.school-skill-tree{margin:14px 0 20px;border-left:2px solid var(--school-color);padding-left:10px;}
+.school-skill-tree h3{font-size:1rem;margin:0 0 8px;color:var(--school-color);}
+.technique-card{display:flex;gap:9px;background:#234448;border:1px solid #58756f;padding:8px;margin:7px 0;}
+.technique-card[data-state=locked]{opacity:.72;}
+.technique-card[data-state=equipped]{border-color:var(--school-color);}
+.technique-glyph{flex:none;display:grid;place-items:center;width:34px;height:34px;background:#1b3439;border:1px solid var(--school-color);font:700 19px monospace;color:var(--school-color);}
+.technique-card p{margin:5px 0;font-size:.82em;line-height:1.35;}
+.technique-card small{display:block;margin:3px 0;color:#bad1bc;}
+@media(max-width:440px),(max-height:480px){#skill-wheel{width:104px;height:146px}.skill-wheel-label{width:94px}.skill-wheel-label progress{width:48px}.skill-slot{width:26px;height:26px}.skill-slot span{font-size:12px}.skill-slot small{font-size:7px}.skill-core{font-size:12px}#skill-wheel-status,#skill-feedback{font-size:8px;max-width:104px}}

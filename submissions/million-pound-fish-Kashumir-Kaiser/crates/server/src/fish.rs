@@ -324,7 +324,7 @@ impl Fishery {
         self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":g.master_quests.snapshot(g.quest_gear()),"training_unlocks":g.master_quests.unlocks(),"learned_skills":crate::skills::unlocked(g.master_quests.completed_mask()),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
     }
     fn skill_snapshot(round:u64,m:&Member)->Value{
-        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward})
+        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"streak":m.skills.streak,"ward":m.skills.ward,"damage":m.breaks,"misses":m.misses})
     }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f

@@ -1,9 +1,134 @@
-// Presentation placeholder only. No skills, cooldowns or activation packets.
-export function createSkillUI(find){
+// Authoritative skill snapshots drive the wheel. Never predict spent focus.
+import {SKILLS,SKILL_KEYS,SCHOOL_NAMES,SCHOOL_COLORS,skillById,learnedSkill,roleText,skillsForSchool} from './skill-catalog.js';
+import {checkLimit} from './check.js';
+import {questById} from './master-quest-ui.js';
+export function validSkillState(s){
+  return Boolean(s&&Number.isSafeInteger(s.round)&&s.round>0&&Number.isInteger(s.focus)&&s.focus>=0&&s.focus<=100&&Array.isArray(s.ready)&&s.ready.length===4&&s.ready.every(t=>Number.isSafeInteger(t)&&t>=0)&&Number.isInteger(s.armed)&&(s.armed===0||skillById(s.armed))&&Number.isInteger(s.streak)&&s.streak>=0&&s.streak<=3&&Number.isInteger(s.ward)&&s.ward>=0&&s.ward<=1);
+}
+export function skillAvailability(inventory,state,fight,me,tick,sent,slot,pending=false){
+  const id=inventory?.skill_slots?.[slot],skill=skillById(id);
+  if(!skill)return {skill:null,ready:false,reason:'Empty slot',seconds:0};
+  const blocked=reason=>({skill,ready:false,reason,seconds:0});
+  if(!learnedSkill(inventory,id))return blocked('Not learned');
+  if(!fight||!validSkillState(state)||state.round!==fight.round)return blocked('Waiting for server');
+  const seconds=Math.max(0,Math.ceil((state.ready[slot]-tick)/20));
+  if(state.armed===id)return {...blocked('Prepared'),seconds};
+  if(pending)return {...blocked('Requesting'),seconds};
+  if(sent||tick>fight.start+checkLimit(fight.kind))return {...blocked('Check submitted or closed'),seconds};
+  if(state.armed)return {...blocked('One technique per check'),seconds};
+  const role=fight.members.find(m=>m[0]===me)?.[1]??0;
+  if(!(skill.roles&(1<<role)))return blocked('Wrong fishing role');
+  if(skill.streak>state.streak)return blocked('Needs '+skill.streak+' consecutive hits');
+  if(skill.effect==='ward'&&state.ward)return blocked('Ward already active');
+  if(seconds>0)return {...blocked('Cooldown'),seconds};
+  if(state.focus<skill.cost)return blocked('Not enough focus');
+  return {skill,ready:true,reason:'Ready',seconds:0};
+}
+export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   const wheel=find('skill-wheel');
-  function setFishing(active){wheel.hidden=!active;}
-  function reset(){setFishing(false);}
-  return {setFishing,reset};
+  let inventory=null,fight=null,me=0,state=null,pending=null,equipPending=null,stamp='',treeStamp='',pulse=null,feedback='',dirty=true;
+  let lastTick=0,lastSent=false;
+  function setFishing(active){wheel.hidden=!active;if(!active){fight=null;state=null;pending=null;stamp='';dirty=true;}}
+  function reset(){setFishing(false);inventory=null;equipPending=null;pulse=null;feedback='';treeStamp='';}
+  function begin(m,id){
+    if(fight?.round!==m.round){state=null;pending=null;stamp='';}
+    fight=m;me=id;dirty=true;setFishing(true);
+  }
+  function receiveInventory(m){
+    inventory=m;
+    if(equipPending&&m?.skill_slots?.[equipPending.slot]===equipPending.id){equipPending=null;feedback='Loadout confirmed.';}
+    dirty=true;treeStamp='';
+  }
+  function stateMessage(m,now=clock()){
+    if(!fight||m.round!==fight.round||!validSkillState(m))return false;
+    if(m.armed!==state?.armed&&m.armed){pulse={id:m.armed,at:now,applied:false};feedback=skillById(m.armed).name+' prepared';}
+    state=m;if(pending&&m.armed===pending.id)pending=null;
+    dirty=true;return true;
+  }
+  function resultMessage(m,now=clock()){
+    if(!fight||m.round!==fight.round||!skillById(m.skill))return false;
+    pulse={id:m.skill,at:now,applied:!!m.applied};
+    feedback=skillById(m.skill).name+(m.applied?' · condition met':' · no bonus');
+    pending=null;dirty=true;return true;
+  }
+  function notice(message){
+    if(!message.startsWith('Technique:'))return false;
+    pending=null;equipPending=null;feedback=message.slice(10).trim();dirty=true;treeStamp='';return true;
+  }
+  function activate(slot){
+    const a=skillAvailability(inventory,state,fight,me,lastTick,lastSent,slot,!!pending);
+    if(!a.ready)return false;
+    pending={id:a.skill.id,round:fight.round,at:clock()};feedback='Requesting '+a.skill.name+'…';
+    send('use_skill',{round:fight.round,skill:a.skill.id});dirty=true;update(lastTick,lastSent,clock());return true;
+  }
+  function update(tick,sent,now=clock()){
+    if(!fight)return;
+    if(pending&&now-pending.at>3000){pending=null;feedback='No activation confirmation.';dirty=true;}
+    if(!dirty&&lastTick===tick&&lastSent===sent)return;
+    dirty=false;lastTick=tick;lastSent=sent;
+    const slots=Array.from({length:4},(_,i)=>skillAvailability(inventory,state,fight,me,tick,sent,i,!!pending));
+    const key=JSON.stringify([state?.focus,state?.streak,state?.ward,state?.damage,state?.armed,slots.map(a=>[a.skill?.id,a.ready,a.reason,a.seconds]),feedback]);
+    if(key===stamp)return;stamp=key;
+    find('skill-focus').textContent=state?String(state.focus):'—';
+    find('skill-focus-meter').value=state?.focus??0;
+    find('skill-wheel-status').textContent=state?(state.ward?'Ward '+state.ward+' · ':'')+'Streak '+state.streak+' · Damage '+(state.damage??0):'Learn techniques from the island masters.';
+    find('skill-feedback').textContent=feedback;
+    for(let i=0;i<4;i++){
+      const a=slots[i],b=find('skill-slot-'+i),s=a.skill;
+      b.disabled=!a.ready;b.dataset.state=a.reason==='Prepared'?'armed':a.ready?'ready':a.seconds?'cooldown':'locked';
+      b.style.setProperty('--school-color',SCHOOL_COLORS[s?.school??0]||'#81988c');
+      b.querySelector('span').textContent=s?.glyph??'·';
+      b.querySelector('small').textContent=a.seconds?a.seconds+'s':SKILL_KEYS[i].toUpperCase();
+      b.title=(s?.name??'Empty slot')+' · '+a.reason+(s?' · '+s.cost+' focus':'');b.setAttribute('aria-label',b.title);
+      b.onclick=()=>activate(i);
+    }
+  }
+  function renderTree(now=clock()){
+    if(equipPending&&now-equipPending.at>5000){equipPending=null;feedback='No loadout confirmation. Reopen the skill tree.';treeStamp='';}
+    const key=JSON.stringify([inventory?.learned_skills,inventory?.skill_slots,Boolean(fight),equipPending?.slot,equipPending?.id,feedback]);
+    if(key===treeStamp)return;treeStamp=key;
+    const learned=SKILLS.filter(s=>learnedSkill(inventory,s.id));
+    find('skill-learned').textContent=learned.length+' / '+SKILLS.length+' learned';
+    find('skill-tree-feedback').textContent=feedback;
+    find('skill-loadout').replaceChildren(...SKILL_KEYS.map((key,slot)=>{
+      const label=document.createElement('label'),title=document.createElement('small'),select=document.createElement('select');
+      title.textContent='Slot '+(slot+1)+' · '+key.toUpperCase();select.setAttribute('aria-label',title.textContent);
+      const empty=document.createElement('option');empty.value='0';empty.textContent='Empty';select.append(empty);
+      for(const s of learned){const option=document.createElement('option');option.value=String(s.id);option.textContent=s.name;select.append(option);}
+      select.value=String(inventory?.skill_slots?.[slot]??0);select.disabled=Boolean(fight||equipPending||!inventory);
+      select.onchange=()=>{
+        if(fight||equipPending||!inventory)return;
+        const id=Number(select.value);if(id!==0&&!learnedSkill(inventory,id))return;
+        equipPending={slot,id,at:clock()};feedback='Requesting loadout change…';send('equip_skill',{slot,skill:id});treeStamp='';renderTree();
+      };
+      label.append(title,select);return label;
+    }));
+    find('skill-schools').replaceChildren(...[1,2,3,4].map(school=>{
+      const section=document.createElement('section'),header=document.createElement('h3');section.className='school-skill-tree';section.style.setProperty('--school-color',SCHOOL_COLORS[school]);header.textContent=SCHOOL_NAMES[school];section.append(header);
+      for(const s of skillsForSchool(school)){
+        const card=document.createElement('article'),glyph=document.createElement('span'),body=document.createElement('div'),name=document.createElement('strong'),desc=document.createElement('p'),details=document.createElement('small'),req=document.createElement('small');
+        const owned=learnedSkill(inventory,s.id),equipped=inventory?.skill_slots?.includes(s.id);
+        card.className='technique-card';card.dataset.state=equipped?'equipped':owned?'learned':'locked';
+        glyph.className='technique-glyph';glyph.textContent=s.glyph;name.textContent=s.name;desc.textContent=s.description;
+        details.textContent=s.cost+' focus · '+(s.cooldown/20)+'s cooldown · '+roleText(s)+(s.streak?' · Streak '+s.streak:'');
+        req.textContent=equipped?'Equipped':owned?'Learned':'Complete '+(questById(s.quest)?.title??'school trial');
+        body.append(name,desc,details,req);card.append(glyph,body);section.append(card);
+      }
+      return section;
+    }));
+  }
+  function drawPulse(ctx,x,y,now){
+    if(!pulse)return;
+    const t=(now-pulse.at)/900;
+    if(t<0||t>=1){if(t>=1)pulse=null;return;}
+    const skill=skillById(pulse.id);if(!skill)return;
+    // A bounded local visual pulse, no particles or per-frame canvases.
+    const color=SCHOOL_COLORS[skill.school],r=10+Math.floor(t*26);
+    ctx.save();ctx.globalAlpha=(1-t)*(pulse.applied ? .95 : .65);ctx.fillStyle=color;
+    for(let i=0;i<8;i++){const a=i*Math.PI/4+t*.4;const px=Math.round(x+Math.cos(a)*r),py=Math.round(y-5+Math.sin(a)*r*.55);ctx.fillRect(px,py,3,2);ctx.fillRect(px+1,py-1,1,4);}
+    ctx.restore();
+  }
+  return {setFishing,reset,begin,receiveInventory,stateMessage,resultMessage,notice,activate,update,renderTree,drawPulse};
 }
 // Preserve the seeded check placement unless the wheel overlaps it.
 // On a tiny screen with no alternative, the real check stays in front.

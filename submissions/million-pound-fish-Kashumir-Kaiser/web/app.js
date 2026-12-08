@@ -13,6 +13,7 @@ import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
+import {SKILL_KEYS} from "./skill-catalog.js";
 import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
 import {CENTRAL_ISLANDS,centralAt,centralPort,centralShop,centralShopAt,centralPier,centralPortAt,centralWaterRegion,centralShoalAt,ferryDestinations,boardingLayer,walkLayer} from "./central-islands.js";
@@ -56,7 +57,7 @@ const mask = (cx, cy) =>
     16,
   );
 let inventory=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
-const skillUI=createSkillUI($);skillUI.reset();
+const skillUI=createSkillUI($,(op,args)=>act(op,args));skillUI.reset();
 const advancedChecks=createAdvancedChecks($,()=>fight,()=>elapsed(),()=>log,()=>sent,submitCheck);advancedChecks.reset();
 const chart=harborChart($("minimap"),$("big-map"),localStorage);
 paintIcons($);
@@ -96,7 +97,7 @@ function showPanel(id){
   if(!id){document.activeElement?.blur();return;}
   closeTalk();keys.clear();move();
   $("panel").dataset.panel=id;
-  if(id==="skills")$("skill-timer-note").hidden=!fight;
+  if(id==="skills"){$("skill-timer-note").hidden=!fight;skillUI.renderTree();}
   if(id==="ferry")renderFerry();
   if(id==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);
   if(id==="master-chat")renderMaster();
@@ -109,7 +110,7 @@ function showPanel(id){
 function headMenu(){questUI.open();}
 $("quest-choice").onclick=()=>questUI.click();
 $("help-choice").onclick=()=>{
-  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 to recall memory patterns, drag matching knotwork dots and tap rhythm circles as their rings close. I opens your pack, M for your chart, K for the skill tree and Esc to close. On touch, use the on-screen controls.";
+  $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 to recall memory patterns, drag matching knotwork dots and tap rhythm circles as their rings close. I opens your pack, M for your chart, K for the skill tree. During fishing, Q/R/F/T prepare equipped techniques before submitting a check. Esc closes a panel or leaves the line. On touch, use the on-screen controls.";
 };
 $("bye-choice").onclick=()=>showPanel(null);
 $("pack").onclick=()=>showPanel(panel==="inventory"?null:"inventory");
@@ -184,7 +185,7 @@ function connect() {
     lastMove = "";
     buffer = new Uint8Array();
     finish();
-    visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();
+    visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
     questUI.reset();chart.reset(null,mask);inventory=null;layer=0;bagPage=0;ferryPending=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;schoolLedgerStamp="";speciesUI.reset();equipmentUI.reset();harborUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
@@ -275,7 +276,7 @@ function read(op, v) {
 function finish() {
   fight = null;
   castRequest.clear();visualFight=null;
-  fishingUI.finish();skillUI.reset();advancedChecks.reset();
+  fishingUI.finish();skillUI.setFishing(false);advancedChecks.reset();
   if(panel==="skills"||panel==="social")showPanel(null);
   $("scene").classList.remove("fighting");
   $("check").hidden = true;
@@ -306,6 +307,7 @@ function game(m) {
   }
   if (m.type === "inventory") {
     inventory=m;
+    skillUI.receiveInventory(m);if(panel==='skills')skillUI.renderTree();
     questUI.receive(m.quest);
     if(panel==='inventory'&&ledgerTab==='quests')renderSchoolLedger();
     if(panel==='inventory'&&ledgerTab==='species')speciesUI.render(m);
@@ -354,6 +356,7 @@ function game(m) {
   if (m.type === "notice") {
     castRequest.reject(m.text);
     questUI.notice(m.text);
+    if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
     if(m.text.startsWith("Workshop:")){equipmentUI.notice(m.text);if(panel==="shop")equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0);}
     if(panel==='master-chat'&&m.text.startsWith('School training:')){masterPending=null;$("master-quest-feedback").textContent=m.text.slice(17).trim();renderMasterProgress();}
     if(panel==="ferry"){
@@ -393,7 +396,7 @@ function game(m) {
     fight = m;
     $("check").hidden = false;
     fishingUI.begin(m,me,nameFor,fresh);
-    skillUI.setFishing(true);
+    skillUI.begin(m,me);skillUI.update(tick,sent);
     $("standings").hidden = false;
     $("invite").replaceChildren();
     $("activity").textContent =
@@ -432,6 +435,8 @@ function game(m) {
         (m.members.length === 1 ? "Solo line" : m.members.length + " anglers"),
     );
   }
+  if (m.type === "skill_state") {skillUI.stateMessage(m);skillUI.update(tick,sent);}
+  if (m.type === "skill_result") {skillUI.resultMessage(m);}
   if (m.type === "payout") {
     harborUI.record(m,me,journalPlace(),Date.now());
     // Cosmetic landing only for a server-confirmed personal catch.
@@ -461,6 +466,7 @@ const elapsed = () => (fight ? tick - fight.start : -1);
 function submitCheck(entries){
   if(!fight||sent||!Array.isArray(entries))return;
   log=entries.map(pair=>[...pair]);sent=true;
+  skillUI.update(tick,true);
   act("check",{round:fight.round,log});
 }
 function input(v) {
@@ -556,6 +562,7 @@ for (const event of ["keydown", "keyup"])
       return;
     }
     if(fight){
+      if(press&&SKILL_KEYS.includes(k)){e.preventDefault();skillUI.activate(SKILL_KEYS.indexOf(k));return;}
       if(press&&k===" "){if(fight.kind===3&&e.target.closest?.("#flow-board"))return;if(fight.kind===4&&e.target.id==="rhythm-target")return;e.preventDefault();if(fight.kind===0)input(0);}
       if(press&&fight.kind===2&&/^[1-9]$/.test(k)){e.preventDefault();input(Number(k)-1);}
       return;
@@ -915,6 +922,7 @@ function scene(now) {
   for(const npc of villagers){
     if(Math.hypot(x-npc.wx,y-npc.wy)<95){const state=inventory?.quest;labels.push(()=>art.townLabel(npc,npc.job===4?(state==="ready"?"?":state==="available"?"!":""):npc.master?schoolMarker((()=>{const q=schoolFocus(inventory,npc.master,tick);return q&&schoolProgress(inventory,q,tick);})()):""));}
   }
+  skillUI.drawPulse(ctx,W/2,H/2,now);
   if(visualLanding){
     art.landed(now,W/2,H/2,visualLanding.weight,now-visualLanding.at,visualLanding.species);
     if(now-visualLanding.at>landingDuration(visualLanding.weight))visualLanding=null;
@@ -934,6 +942,7 @@ function scene(now) {
     }
     if(panel==='inventory'&&ledgerTab==='quests')renderSchoolLedger();
     if(panel==='shop')equipmentUI.render(inventory,layer===3?centralAt(x,y)?.id??0:0,now);
+    if(panel==='skills')skillUI.renderTree(now);
   }
   if(now-mapAt>=140){
     let target=seekHead?{x:d.x-75,y:d.y+75,label:"Old Tern"}:
@@ -965,7 +974,7 @@ function scene(now) {
   $("deep").disabled=layer!==2&&!inventory?.deep;
   $("deep").textContent=layer===2?"Surface · V":"Dive · V";
   updateCastControls();
-  if(fight){advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);}
+  if(fight){advancedChecks.update(fight,elapsed(),log,sent);fishingUI.update(fight,elapsed(),log,sent);skillUI.update(tick,sent,now);}
   fishingUI.frame(now);
   requestAnimationFrame(scene);
 }

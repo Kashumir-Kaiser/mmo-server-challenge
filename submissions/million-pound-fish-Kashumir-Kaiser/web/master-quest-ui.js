@@ -1,5 +1,6 @@
 // Compact authoritative quest snapshots. Data definitions are shared with Rust.
 import data from './quests.json' with {type:'json'};
+import {skillById} from './skill-catalog.js';
 export const QUESTS=data;
 const byMaster=Array.from({length:5},(_,id)=>QUESTS.filter(q=>q.master===id));
 export const questsForMaster=id=>byMaster[id]??[];
@@ -34,7 +35,8 @@ export function schoolRequirements(q){
   return parts.length?'Requires · '+parts.join(' · '):'Requires · Skiff license';
 }
 export function schoolReward(q){
-  return 'Reward · '+q.coins+' coins + '+q.materials+' materials'+(q.unlock?' + school training seal (future techniques)':'');
+  const skill=skillById(q.id);
+  return 'Reward · '+q.coins+' coins + '+q.materials+' materials'+(skill?' + '+skill.name:'')+(q.unlock?' + school training seal':'');
 }
 
 export function schoolGuide(inventory,master,tick=0){
