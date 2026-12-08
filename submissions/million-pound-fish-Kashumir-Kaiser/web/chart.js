@@ -2,6 +2,7 @@
 import { beachBand, ridgeHeight, palmCell } from './world-layout.js';
 import {centralCell,centralBeach,CENTRAL_ISLANDS,centralShoal} from './central-islands.js';
 import {masterHomeAt} from './masters.js';
+import {BOSSES,bossPosition} from './boss-catalog.js';
 import { trenchDepth, trenchSurfaceColors } from './island-art.js';
 const GRID=400,CELL=25,FOG="#1d343f";
 const colors=["#98765a","#b4c28c","#427c86","#e2ca98","","","#2e5369"];
@@ -70,6 +71,7 @@ export function harborChart(mini,chart,storage){
       pen.fillStyle=color;pen.fillRect(Math.round(px-size/2),Math.round(py-size/2),size,size);
     }
     for(const i of CENTRAL_ISLANDS){const p=centralShoal(i);dot(p.x,p.y,'#9ad6ad',4,'#315e62');}
+    for(const b of BOSSES){const p=bossPosition(b);dot(p.x,p.y,'#efbb75',6,'#634a3b');}
     for(const p of peers.values())dot(p.x,p.y,(p.flags&3)===layer?'#91dfd2':'#7fa8b0',3,'#244a50');
     if(goal&&known(goal.x,goal.y)){
       const [px,py]=pos(goal.x,goal.y);

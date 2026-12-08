@@ -1,6 +1,7 @@
 // Presentation only. The server independently validates all check logs.
 import { sequence, needle, quality, checkLimit, MEMORY_HIDE_TICK, MEMORY_INPUT_TICK } from "./check.js";
 import {fishName,speciesById} from "./fish-visuals.js";
+import {bossBySpecies,bossPhase} from './boss-catalog.js';
 // A STATE packet may advance the tick before the next animation frame.
 // Require two consecutive scene callbacks with the answer concealed, AND
 // the server's recall threshold. Never unlock from the packet handler alone.
@@ -70,15 +71,16 @@ export function createFishingUI($,drawPortrait){
       $("cue").textContent="Get ready…";
       $("check-progress").hidden=true;
     }
-    const boss=m.weight===1000000;
+    const regional=bossBySpecies(m.species),boss=m.weight===1000000||!!regional;
     hud.classList.toggle("legend",boss);
+    const rule=$("fight-boss-rule");rule.hidden=!regional;rule.textContent=bossPhase(m)?.description??'';
     const species=speciesById(m.species);
     $("fight-title").textContent=species?.name??(boss?"Million-Pound Fish":"Fish on the line");
     hud.dataset.rarity=species?.rarity??"";
     $("fight-weight").textContent=m.weight.toLocaleString()+" lb";
     $("fight-pulls").textContent=m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
     $("fight-phases").hidden=!boss;
-    phases.forEach((p,i)=>{p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
+    phases.forEach((p,i)=>{p.textContent=regional?.phases[i].name??['Sounding','Crosscurrent','Final ascent'][i];p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
     const rows=crewRows(m.members,me,nameFor).map(r=>{
       const row=document.createElement("li");
       row.className="crew-card";row.dataset.role=r.role.toLowerCase();
@@ -122,7 +124,7 @@ export function createFishingUI($,drawPortrait){
     const v=resultPresentation(m,me,nameFor);
     result.dataset.tone=v.tone;
     $("catch-title").textContent=v.title;
-    $("catch-detail").textContent=v.detail;
+    $("catch-detail").textContent=v.detail+(m.first_clear?" · First regional clear! Bonus coins and parts awarded.":"");
     const species=speciesById(m.species);
     $("catch-weight").textContent=v.weight===null?"":(species?species.name+" · ":"")+v.weight.toLocaleString()+" lb";
     result.dataset.rarity=species?.rarity??"";
