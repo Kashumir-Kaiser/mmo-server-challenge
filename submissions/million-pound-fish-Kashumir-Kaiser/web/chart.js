@@ -1,4 +1,6 @@
 // A shared explored-cell atlas drives both map views. Panning only samples it.
+import { beachBand, ridgeHeight, palmCell } from './world-layout.js';
+import { trenchDepth, trenchSurfaceColors } from './island-art.js';
 const GRID=400,CELL=25,FOG="#1d343f";
 const colors=["#98765a","#b4c28c","#427c86","#e2ca98","","","#2e5369"];
 const clamp=(n,lo,hi)=>Math.max(lo,Math.min(hi,n));
@@ -13,9 +15,9 @@ export function harborChart(mini,chart,storage){
     if(!dirty||!key)return;
     try{storage.setItem(key,btoa(String.fromCharCode(...seen)));dirty=false;}catch{}
   }
-  function paint(x,y,mask){ink.fillStyle=colors[mask(x,y)];ink.fillRect(x,y,1,1);}
+  function paint(x,y,mask){const m=mask(x,y),height=ridgeHeight(x,y);ink.fillStyle=m===6?trenchSurfaceColors[trenchDepth(x,y)]:height>=10?'#aaa89b':height>=5?'#898a78':height>0?'#819161':palmCell(x,y)?'#557e53':m===1&&beachBand(x,y)?'#e6cc98':colors[m];ink.fillRect(x,y,1,1);}
   function reset(token,mask){
-    save();key=token?"mpf-chart-v3-"+token:"";last=-1;dirty=false;
+    save();key=token?"mpf-chart-v4-"+token:"";last=-1;dirty=false;
     seen=new Uint8Array(GRID*GRID/8);ink.fillStyle=FOG;ink.fillRect(0,0,GRID,GRID);
     if(!key)return;
     try{

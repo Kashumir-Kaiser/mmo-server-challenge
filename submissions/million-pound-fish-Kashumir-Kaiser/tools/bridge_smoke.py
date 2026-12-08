@@ -260,6 +260,13 @@ async def main(url):
         await deep.act('travel')
         await deep.until(lambda: deep.layer == 1 and deep.x == 5000 and deep.y == 4500)
         assert deep.latest['inventory']['cash']==cash-25
+        # The ferry serves the intermediate sea. Sail northwest to the endgame.
+        await deep.core(4, 'B', 2)
+        await deep.until(lambda: deep.latest.get('reject')==(4,16))
+        for target_x in [4500,4000,3500,3000,2500,2000,1500,1050]:
+            await deep.walk(target_x,4500)
+        for target_y in [4000,3500,3000,2500,2000,1500,1050]:
+            await deep.walk(1050,target_y)
         await deep.core(4, 'B', 2)
         await deep.until(lambda: deep.layer == 2)
         deep.latest.pop('fight',None)

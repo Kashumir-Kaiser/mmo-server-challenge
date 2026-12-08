@@ -13,7 +13,7 @@ import { createHarborUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
 import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
-import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE } from "./world-layout.js";
+import { ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight } from "./world-layout.js";
 import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
@@ -251,7 +251,7 @@ function read(op, v) {
       note(
         {
           15: "Give the bait trap a second.",
-          16: "Change layers at a pier or inside the central lake.",
+          16: "Change layers at a quay or inside the northwest Leviathan Trench.",
           17: layer===0?"Finish Old Tern’s first-fish quest to unlock your skiff.":"Complete the quest and improve your rod blank to dive.",
         }[v.getUint8(1)] || "Action unavailable.",
       );
@@ -325,7 +325,7 @@ function game(m) {
       ? "Commission underway. Claim it after five seconds."
       : !m.boat
         ? "Complete Old Tern’s quest to unlock a skiff."
-        : m.deep?"Your diving gear is ready. Sail or take Captain Orin’s ferry.":"Improve your first blank to unlock diving in the central lake.";
+        : m.deep?"Diving gear ready. Sail northwest to the Leviathan Trench.":"Improve your first blank to unlock diving in the Leviathan Trench.";
   }
   if (m.type === "notice") {
     castRequest.reject(m.text);
@@ -596,7 +596,7 @@ const fishingUI=createFishingUI($,(canvas,weight)=>art.fishPortrait(canvas,weigh
 const harborUI=createHarborUI($,art);
 const questUI=createQuestUI($,act,()=>Boolean(me)&&!fight&&atVillageHead(x,y,layer),()=>performance.now());
 questUI.reset();
-const journalPlace=()=>layer===2?lakeDepthName(x,y):layer===1?"Open water":ISLAND_NAME+" · "+islandIdentity(district().ix,district().iy).name;
+const journalPlace=()=>layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):layer===1?abyssCell(Math.floor(x/25),Math.floor(y/25))?ABYSS_NAME:"Open water":ISLAND_NAME+" · "+islandIdentity(district().ix,district().iy).name;
 harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);art.npcPortrait($("ferry-portrait"),3,0);
 let visualLanding = null, visualFight = null;
 const castRequest=createCastRequest();
@@ -649,7 +649,7 @@ function renderFerry(){
   const fare=inventory?.ferry_fare??FERRY_FARE,cash=inventory?.cash??0;
   $("ferry-cost").textContent=fare+" coins";
   $("ferry-cash").textContent=cash.toLocaleString()+" coins";
-  $("ferry-requirement").textContent=!inventory?.boat?"Complete Old Tern’s first-fish quest first.":cash<fare?"Sell catches at the market to afford the fare.":"Ready to depart. Your skiff is included; diving still requires a rod upgrade.";
+  $("ferry-requirement").textContent=!inventory?.boat?"Complete Old Tern’s first-fish quest first.":cash<fare?"Sell catches at the market to afford the fare.":"Ready to depart to the middle waters. Continue northwest by skiff to reach the trench.";
   $("ferry-go").disabled=!inventory?.boat||cash<fare||!atCaptain();
 }
 function meetCaptain(){
@@ -791,7 +791,7 @@ function scene(now) {
   const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
   const target=seekHead?{x:d.x-75,y:d.y+75,label:"Old Tern"}:
     inventory?.quest==="active"?{x:h.x+200,y:h.y,label:"Eastern fishing pier"}:
-    inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{x:h.x+275,y:h.y,label:"Ferry to central waters"}:{x:h.x+300,y:h.y+25,label:"Launch your skiff"}):layer===2?{x:hx,y:hy,label:"Shoal"}:{x:5000,y:5000,label:"Central lake"}):
+    inventory?.boat?(layer===0?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?{x:h.x+275,y:h.y,label:"Ferry to central waters"}:{x:h.x+300,y:h.y+25,label:"Launch your skiff"}):{...ABYSS_CENTER,label:layer===2?"Abyssal basin":"Leviathan Trench · NW"}):
       {x:d.x-75,y:d.y+75,label:"Old Tern"};
   if(now-mapAt>=140){
     const bearing=bearingInfo(x,y,target);
@@ -804,8 +804,8 @@ function scene(now) {
   if(panel==="shop")harborUI.commission(inventory,tick);
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
-  $("place").textContent=layer===2?lakeDepthName(x,y):slip?"Skiff boarding slip":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
-    layer?"Open water":fishingPier(x,y)?"Fishing pier":ISLAND_NAME+" · "+island.name;
+  $("place").textContent=layer===2?ABYSS_NAME+" · "+lakeDepthName(x,y):slip?"Skiff boarding slip":atShop()?"Blue-awning shop":atCaptain()?"Ferry landing":
+    layer?cell===6?ABYSS_NAME:"Open water":fishingPier(x,y)?"Fishing pier":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+island.name;
   $("island-time").textContent=layer===2?"Underwater":(starterAt(x,y)&&(layer===0||slip)?island.region+" · ":"")+light.period+" · "+light.time;
   $("boat").hidden=cell!==3;
   $("boat").disabled=layer===0&&!inventory?.boat;

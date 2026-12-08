@@ -8,14 +8,14 @@ import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {villageFill,cottagePlots,extraLamps} from '../web/village-fill.js';
 import {paintIcons} from '../web/hud.js';
-import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(512*1024).fill(null);
 const atlasRects=[],boardBlits=[],gullPaints=[];let atlasOrigin=[0,0],boardSource=null;
 const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
 const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(!isAtlas&&!isShore&&this.fillStyle==='#f6edda')gullPaints.push(a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(1024,y+h);v++)for(let u=Math.max(0,x);u<Math.min(512,x+w);u++)coastPixels[v*512+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===512&&a[0]?.height===1024)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
-globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===512&&c.height===1024){shoreCanvases++;return fake(true);}return fake(false,c.width===512&&c.height===1152);}};return c}};
+globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===512&&c.height===1024){shoreCanvases++;return fake(true);}return fake(false,c.width===512&&c.height===1280);}};return c}};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
@@ -87,7 +87,7 @@ for(const kind of [0,1])for(const seed of [0,1,5,17]){
 }
 console.log('8 gull circuits, eight wing silhouettes and moving wave routes verified.');
 // Pixel-level classification checks the actual raster, including decals.
-const dry=new Set(['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#d9c58d','#b9b77a','#a4ad70','#fff0c4','#bba77f','#e9d7a6','#b69d7e']);
+const dry=new Set(['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#edd3a0','#ebd09c','#ead1a0','#fff0c4','#bba77f','#e9d7a6','#b69d7e']);
 const wet=new Set(['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a','#a4cbb2','#6ba89b']);
 let parityPixels=0;
 for(let v=0;v<1024;v++)for(let u=0;u<512;u++){
@@ -111,14 +111,23 @@ const familyWeights=new Map();for(let w=1;w<1000;w++)familyWeights.set(fishFamil
 assert.equal(familyWeights.size,4);familyWeights.set(4,1000000);
 for(const w of familyWeights.values()){a.fishPortrait({width:114,height:60,getContext:()=>fake()},w);const pose=a.fishingPose(1500,w,1500,1);a.catchFish(1500,192,128,w,pose);a.landed(400,192,128,w,400);}
 // All four underwater depth zones and transitions, using the real terrain.
-assert.equal(lakeDepth(200,200),11);assert.equal(lakeDepth(232,200),0);
-for(const [cell,name] of [[231,'Sunlit shelf'],[220,'Kelp gardens'],[212,'Twilight reef'],[201,'Abyssal basin']]){
-  assert.equal(lakeDepthName(cell*25,5000),name);
-  a.world(0,cell*25,5000,2);const before=maskReads;
-  for(let t=0;t<2400;t+=93)a.world(t,cell*25,5000,2);
+assert.equal(lakeDepth(ABYSS_CELL.x,ABYSS_CELL.y),11);assert.equal(lakeDepth(ABYSS_CELL.x+ABYSS_CELL.radius,ABYSS_CELL.y),0);
+for(const [offset,name] of [[33,'Sunlit shelf'],[21,'Kelp gardens'],[13,'Twilight reef'],[1,'Abyssal basin']]){
+  const cell=ABYSS_CELL.x+offset;
+  assert.equal(lakeDepthName(cell*25,ABYSS_CENTER.y),name);
+  a.world(0,cell*25,ABYSS_CENTER.y,2);const before=maskReads;
+  for(let t=0;t<2400;t+=93)a.world(t,cell*25,ABYSS_CENTER.y,2);
   assert.equal(maskReads,before,'Warm underwater wildlife must not query terrain');
-  a.world(0,cell*25,5000,1);a.world(0,cell*25,5000,2);
+  a.world(0,cell*25,ABYSS_CENTER.y,1);a.world(0,cell*25,ABYSS_CENTER.y,2);
 }
+// Natural feature rendering uses actual blocked summit and palm cells.
+let foundPalm=false,foundPeak=false,foundBeach=false;
+for(let y=244;y<=398;y++)for(let x=254;x<=394;x++){
+  if(!foundPalm&&palmCell(x,y)){assert.equal(mask(x,y),0);const items=a.world(0,(x+.5)*25,(y+.5)*25,0,true,DAY_MS*.5);assert(items.some(i=>i.kind==='palm'));foundPalm=true;}
+  if(!foundPeak&&ridgeHeight(x,y)>=10){assert.equal(mask(x,y),0);a.world(0,(x+.5)*25,(y+.5)*25,0);foundPeak=true;}
+  if(!foundBeach&&beachBand(x,y)===4&&mask(x,y)===1){a.world(0,(x+.5)*25,(y+.5)*25,0);foundBeach=true;}
+}
+assert(foundPalm&&foundPeak&&foundBeach);
 // Phase-specific boss pose, actor/line, sprite, and extended confirmed landing.
 for(let stage=0;stage<3;stage++)for(let layer=0;layer<3;layer++)for(let t=0;t<5000;t+=71){
   const pose=a.fishingPose(t+CAST_MS,1000000,t+CAST_MS,layer,t,stage,t);

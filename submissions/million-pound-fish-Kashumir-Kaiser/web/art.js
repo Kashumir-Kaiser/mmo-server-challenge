@@ -7,7 +7,8 @@ import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalA
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash } from './character-art.js';
 import { villageFill, createVillageFillArt } from './village-fill.js';
 import { sceneryBounds } from './visibility.js';
-import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad } from './world-layout.js';
+import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell } from './world-layout.js';
+import { paintBeach, paintHighland, paintTrenchSurface, createPalmArt } from './island-art.js';
 const TILE = 32, CHUNK = 8, LIMIT = 16, SCALE = 1.28;
 
 export const CAST_MS = 760;
@@ -16,7 +17,7 @@ const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w
 
 export function createWorldArt(ctx, mask, village) {
   let W = 384, H = 256;
-  const atlas = canvas(512,1152), a = atlas.getContext('2d');
+  const atlas = canvas(512,1280), a = atlas.getContext('2d');
   let ax=0, ay=0, row=0;
   function sprite(w,h,paint) {
     if(ax+w>atlas.width){ax=0;ay+=row;row=0;}
@@ -64,7 +65,7 @@ export function createWorldArt(ctx, mask, village) {
   const nearX=[-1,1,0,0,-1,1,-1,1],nearY=[0,0,-1,1,-1,-1,1,1];
   const shore=canvas(512,1024),sg=shore.getContext('2d'),coastTiles=new Map(),bakedPatterns=new Set();
   sg.imageSmoothingEnabled=false;
-  const groundColors=['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#d9c58d','#b9b77a','#a4ad70'];
+  const groundColors=['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#edd3a0','#ebd09c','#ead1a0'];
   const waterColors=['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a'];
   const palette=groundColors.concat(waterColors);
   function bakeCoast(pattern){
@@ -103,7 +104,7 @@ export function createWorldArt(ctx, mask, village) {
       sg.fillRect(px+u,py+v,1,1);
     }
   }
-  for(let y=289;y<=395;y++)for(let x=314;x<=394;x++){
+  for(let y=ISLAND_BOUNDS.top-2;y<=Math.min(399,ISLAND_BOUNDS.bottom+2);y++)for(let x=ISLAND_BOUNDS.left-2;x<=Math.min(399,ISLAND_BOUNDS.right+2);x++){
     if(pierPart(x,y))continue;
     let pattern=0;
     for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)if(mainland(x+i,y+j))pattern|=1<<((j+1)*3+i+1);
@@ -502,7 +503,7 @@ export function createWorldArt(ctx, mask, village) {
     const s=people[1][0][0],scale=Math.max(1,Math.floor(Math.min(target.width/s.w,target.height/s.h))),x=Math.floor((target.width-s.w*scale)/2),y=Math.floor((target.height-s.h*scale)/2);
     blit(g,s,x,y,scale);g.fillStyle=hatStyles[visualIndex(style,4)].color;g.fillRect(x+7*scale,y+2*scale,3*scale,scale);
   }
-  const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt();
+  const deepArt=createDeepArt(sprite,blit),bossArt=createBossArt(sprite,blit),coastArt=createCoastalArt(),palms=createPalmArt(sprite);
   let light=coastalLight(0),visibleLamps=[],visibleGulls=[],lightNow=0;
   function fishPortrait(target,weight){
     const g=target.getContext('2d');g.imageSmoothingEnabled=false;g.clearRect(0,0,target.width,target.height);
@@ -567,7 +568,7 @@ export function createWorldArt(ctx, mask, village) {
     if(x===-1&&y===2)for(const top of [5,20])decor('bench',5,top);
     const house=homeSlots.findIndex(([hx,hy])=>hx===x&&hy===y);
     if(house>=0){decor('home',0,0,{job:house});return;}
-    if(groves.has(cell)){decor('tree',6,5,{variant:groves.get(cell)});return;}
+    if(groves.has(cell)){if(theme===1||theme===3)decor('palm',0,-12);else decor('tree',6,5,{variant:groves.get(cell)});return;}
     if(beds.has(cell)){
       rect(2,3,28,8,'#876647');rect(3,4,26,6,'#674f3e');rect(3,3,26,1,'#b79465');
       for(let i=0;i<7;i++){
@@ -635,8 +636,12 @@ export function createWorldArt(ctx, mask, village) {
         if(dx===10)decor('lamp',3,-14);
       }else if(m===1||m===0){
         const tile=coastTile(x,y);
-        blit(g,land[h%3],sx,sy);
+        const beach=beachBand(x,y),height=ridgeHeight(x,y);
+        if(height>0)paintHighland(g,sx,sy,x,y,h,height);
+        else if(beach)paintBeach(g,sx,sy,x,y,h,beach);
+        else blit(g,land[h%3],sx,sy);
         paintCoast(g,x,y,sx,sy,tile,m);
+        if(palmCell(x,y))decor('palm',0,-12);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
         if(coastal&&dx===6&&dy===0){
           // Three boards taper into the sand before the full-width pier.
@@ -655,7 +660,7 @@ export function createWorldArt(ctx, mask, village) {
         for(const u of [3,25]){g.fillStyle='#415e60';g.fillRect(sx+u,sy+24,4,4);g.fillStyle='#e6c68d';g.fillRect(sx+u+1,sy+24,2,2);}
       }
       else {
-        blit(g,water[m===6?1:0][h%4],sx,sy);
+        if(m===6)paintTrenchSurface(g,sx,sy,x,y,h);else blit(g,water[0][h%4],sx,sy);
         const tile=coastTile(x,y);
         paintCoast(g,x,y,sx,sy,tile,m);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
@@ -694,14 +699,15 @@ export function createWorldArt(ctx, mask, village) {
         for(const anchor of c.ambient)coastArt.surface(ctx,anchor,bx,by,now,light,W,H);
         for(const item of c.scenery){
           const px=bx+item.x,py=by+item.y;
-          if(px<-34||py<-34||px>W+8||py>H+25)continue;
+          if(px<-34||py<-48||px>W+8||py>H+25)continue;
           if(item.kind==='lamp'&&light.lamp>0)visibleLamps.push({x:px,y:py,seed:item.seed});
-          const foot=py+({home:29,ferry:28,tree:22,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]);
-          if(item.kind==='home'||item.kind==='tree'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='home'?16:9),foot,item.kind==='home'?25:13,light);
+          const foot=py+({home:29,ferry:28,tree:22,palm:42,prop:13,flower:13,sign:13,lamp:16,well:25,bench:10,cottage:29,fence:8,barrel:10,crate:9}[item.kind]);
+          if(item.kind==='home'||item.kind==='tree'||item.kind==='palm'||item.kind==='prop')coastArt.shadow(ctx,px+(item.kind==='home'||item.kind==='palm'?16:9),foot,item.kind==='home'?25:item.kind==='palm'?21:13,light);
           sceneItems.push({y:foot,kind:item.kind,key:'scenery:'+item.kind+':'+(px-ox)+':'+(py-oy),bounds:sceneryBounds(item.kind,px,py),draw:()=>{
             if(item.kind==='home'){blit(ctx,homes[item.theme][item.job],px,py);coastArt.home(ctx,px,py,item.job,item.theme,light,now,item.seed);}
             else if(item.kind==='ferry')ctx.drawImage(atlas,ferry.x+item.part*32,ferry.y,32,32,px,py,32,32);
             else if(item.kind==='tree')blit(ctx,tree[item.theme][item.variant][Math.floor((now+item.seed%600)/380)%3],px,py);
+            else if(item.kind==='palm')blit(ctx,palms[Math.floor((now+item.seed%900)/470)%3],px,py);
             else if(item.kind==='prop')blit(ctx,props[item.variant],px,py);
             else if(item.kind==='flower')coastArt.flowers(ctx,px,py,item.theme);
             else if(item.kind==='sign')blit(ctx,sign,px,py);
@@ -746,7 +752,7 @@ export function createWorldArt(ctx, mask, village) {
     {name:'Bram',role:'Rodsmith',lines:['A rod is only as strong as its weakest knot.','Hear that hammer? I make gear that can stand up to the deep.']},
     {name:'Nessa',role:'Innkeeper',lines:['Salt on your boots? You must have had a fine morning.','The inn smells of seaweed bread and warm tea. Make yourself at home.']},
     {name:'Orin',role:'Ferry captain',lines:['Welcome aboard, angler. Mind the shoal bearing before you sail.','Board a skiff at the pier. The open sea is no place for wet boots.']},
-    {name:'Old Tern',role:'Village head',lines:['The ocean speaks softly, until it has something important to say.','They say a fish larger than a ship sleeps beneath the central lake.']},
+    {name:'Old Tern',role:'Village head',lines:['The ocean speaks softly, until it has something important to say.','They say a fish larger than a ship sleeps beneath the far northwest trench.']},
     {name:'Kai',role:'Dockhand',lines:['Another crate, another tide. Good to see a new face!','The gulls steal more bait than the fish around here.']},
     {name:'Luma',role:'Villager',lines:['I collect shells with little spirals. Each one is a tiny sea story.','Look for the lavender roof. That is where I keep my treasures.']},
   ];

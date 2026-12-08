@@ -1,21 +1,26 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,districtCell,starterAt,mainland,pierPart,isSlipCell,fishingPier,nearestDistrict,nearestHarbor,arterialRoad,FERRY_FARE} from '../web/world-layout.js';
+import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,districtCell,starterAt,mainland,pierPart,isSlipCell,fishingPier,nearestDistrict,nearestHarbor,arterialRoad,FERRY_FARE,ISLAND_BOUNDS,ABYSS_CELL,ABYSS_CENTER,abyssCell,ridgeHeight,mountainCell,palmCell,beachBand} from '../web/world-layout.js';
 const map=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/),rows=map.slice(2);
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
 assert.equal(map[0],'free 1');assert.equal(map[1],'hotspot 1');
 assert.equal(rows.length,400);assert(rows.every(row=>row.length===400));
 assert.equal(STARTER_SECTORS.length,12);assert.equal(FERRY_FARE,25);
 const blocked=new Set([...village.homes,...village.trees,...village.cottages].map(([x,y])=>x+','+y));
-let zero=0,land=0,slips=0;
+let zero=0,land=0,slips=0,palms=0,summits=0,beaches=0,foothills=0,deep=0;
 for(let y=0;y<400;y++)for(let x=0;x<400;x++){
   const d=districtCell(x,y),part=pierPart(x,y),dx=d?x-d.cx:999,dy=d?y-d.cy:999;
   const expected=d&&blocked.has(dx+','+dy)||part==='ferry'?0:
-    part==='pier'?1:part==='slip'?3:mainland(x,y)?1:(x-200)**2+(y-200)**2<=32**2?6:2;
+    part==='pier'?1:part==='slip'?3:mainland(x,y)?(mountainCell(x,y)||palmCell(x,y)?0:1):abyssCell(x,y)?6:2;
   assert.equal(Number(rows[y][x]),expected,'Map cell '+x+','+y);
   if(expected===0)zero++;if(expected===1)land++;
   if(expected===3){assert(isSlipCell(x,y),'No causeway or other shared cells');slips++;}
-  if(expected&1)assert(x>=316&&y>=291,'Free terrain must stay inside southeast island');
+  if(expected&1)assert(x>=ISLAND_BOUNDS.left&&y>=ISLAND_BOUNDS.top,'Free terrain must stay inside southeast island');
+  if(palmCell(x,y)){assert.equal(expected,0);palms++;}
+  if(mountainCell(x,y)){assert.equal(expected,0);summits++;}
+  if(expected===1&&beachBand(x,y))beaches++;
+  if(expected===1&&ridgeHeight(x,y)>0)foothills++;
+  if(expected===6){assert(x<100&&y<100);deep++;}
   if(arterialRoad(x,y))assert(expected&1,'Main street blocked at '+x+','+y);
 }
 assert(zero<=32000);assert.equal(slips,4);
@@ -32,7 +37,10 @@ for(const [ix,iy] of STARTER_SECTORS){
   for(const [x0,y0,x1,y1] of village.roads)for(let u=x0;u<=x1;u++)for(let v=y0;v<=y1;v++)assert(Number(rows[y+v][x+u])&1,'Blocked road');
   for(const [px,py,len] of village.people)for(let i=0;i<=len;i++)assert(Number(rows[Math.floor((wy+py)/25)][Math.floor((wx+px+i)/25)])&1,'NPC route blocked');
 }
-assert.equal(rows[180][200],'6','Ferry arrival is navigable');
+assert.equal(rows[180][200],'2','Ferry arrival is navigable but not diveable');
+assert.equal(rows[ABYSS_CELL.y][ABYSS_CELL.x],'6');assert.equal(rows[200][200],'2');
+assert(palms>=150&&summits>=400&&beaches>=2000&&foothills>=1800&&deep===3625);
+console.log('Tropical terrain: '+palms+' solid palms, '+summits+' solid summits, '+beaches+' walkable beach cells, '+foothills+' foothill cells, '+deep+' northwest dive cells.');
 console.log('One southeast starter island; 12 districts, '+slips+' eastern boarding slips, '+land+' dry cells and '+zero+' blocked cells. All 160,000 terrain cells match geometry.');
 // Approximate the official chase requirement with actual seeded hotspot
 // points and four-neighbour free-layer path lengths. This does not replace
@@ -48,13 +56,18 @@ const freeCell=(x,y)=>Boolean(Number(rows[y]?.[x])&1);
 function hotspotPoint(next,previous){
   const lo=core.hotspot.margin,hi=core.world.size-lo,span=hi-lo;
   const reflect=v=>{const t=((v-lo)%(2*span)+2*span)%(2*span);return lo+(t>span?2*span-t:t);};
+  let x,y;
   for(let i=0;i<1000;i++){
-    let x,y;
     if(!previous){x=lo+span*next();y=lo+span*next();}
     else{const angle=next()*Math.PI*2;x=reflect(previous[0]+Math.cos(angle)*core.hotspot.max_jump);y=reflect(previous[1]+Math.sin(angle)*core.hotspot.max_jump);}
     if(freeCell(Math.floor(x/25),Math.floor(y/25)))return[x,y];
   }
-  throw Error('Hotspot sample exhausted draws');
+  let best=Infinity,result=null;
+  for(let y0=ISLAND_BOUNDS.top;y0<=ISLAND_BOUNDS.bottom;y0++)for(let x0=ISLAND_BOUNDS.left;x0<=ISLAND_BOUNDS.right;x0++)if(freeCell(x0,y0)){
+    const cx=(x0+.5)*25,cy=(y0+.5)*25,d=(cx-x)**2+(cy-y)**2;
+    if(d<best){best=d;result=[cx,cy];}
+  }
+  assert(result);return result;
 }
 function pathDistance(a,b){
   const ax=Math.floor(a[0]/25),ay=Math.floor(a[1]/25),bx=Math.floor(b[0]/25),by=Math.floor(b[1]/25);

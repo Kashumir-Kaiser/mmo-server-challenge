@@ -4,7 +4,7 @@ export function actorBounds(x,y,layer,fishing=false){
   const half=layer===1?18:fishing?15:11,height=layer===1?24:layer===2?23:27;
   return {left:x-half,top:y-height,right:x+half,bottom:y+5};
 }
-const dims={home:[32,32],cottage:[28,30],tree:[19,23],lamp:[8,16],
+const dims={home:[32,32],cottage:[28,30],tree:[19,23],palm:[32,44],lamp:[8,16],
   ferry:[32,32],well:[26,25],sign:[20,16],prop:[14,14],bench:[18,10],
   fence:[24,8],barrel:[8,10],crate:[9,9],flower:[13,13]};
 export function sceneryBounds(kind,x,y){
