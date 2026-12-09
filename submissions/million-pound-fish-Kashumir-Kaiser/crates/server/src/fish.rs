@@ -53,6 +53,9 @@ pub enum Action {
     CastAccess { mode:Access, boss:Option<u8>, species:Option<u8>, window:Option<u32> },
     Invite { target: u32 },
     Chat { channel:crate::chat::Channel, party:Option<u32>, request:u32, text:String },
+    DuelBoard { request:u32 },
+    DuelInvite { target:u32, request:u32 },
+    DuelAnswer { target:u32, nonce:u32, accept:bool, request:u32 },
     PartyBoard { request:u32 },
     PartyCreate { request:u32 },
     PartyInvite { party:u32, revision:u32, target:u32, request:u32 },
@@ -125,7 +128,7 @@ pub fn command(bytes: &[u8]) -> Option<Action> {
 impl Action {
     pub fn target(&self) -> Option<u32> {
         match self {
-            Self::Invite { target } | Self::Join { target } | Self::PartyInvite { target,.. } => Some(*target),
+            Self::Invite { target } | Self::Join { target } | Self::PartyInvite { target,.. } | Self::DuelInvite { target,.. } | Self::DuelAnswer { target,.. } => Some(*target),
             _ => None,
         }
     }
@@ -170,6 +173,7 @@ struct Gear {
     festivals:crate::festival::Book,
     starter:crate::starter_economy::Book,
     chat:crate::chat::Rate,
+    duel:crate::duel::Record,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -202,6 +206,7 @@ struct Fight {
     owner: u32,
     line:u64,
     access:Access,
+    duel:bool,
     party:Option<u32>,
     place: Place,
     members: Vec<Member>,
@@ -237,6 +242,7 @@ pub struct Fishery {
     accounts: HashMap<String, Gear>,
     parties:crate::party::Book,
     chat_budget:crate::chat::Budget,
+    duels:crate::duel::Book,
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
@@ -538,6 +544,55 @@ impl Fishery {
         let mut echo=event;echo["request"]=json!(request);echo["delivered"]=json!(delivered);
         self.out.push((sender,echo));
     }
+    fn duel_board(&mut self,id:u32,request:Option<u32>,tick:u32,reason:Option<&str>){
+        if let Some(key)=self.tokens.get(&id){
+            let g=&self.accounts[key];
+            self.out.push((id,json!({"type":"duel_board","request":request,"reason":reason,"offer":self.duels.current(id,tick),"record":g.duel.row(),"licensed":g.first_fish==FirstFish::Complete})));
+        }
+    }
+    fn cancel_duel_offer(&mut self,id:u32){
+        if let Some(o)=self.duels.clear(id){
+            for target in [o.from,o.to]{self.out.push((target,json!({"type":"duel_cancel","nonce":o.nonce})));}
+        }
+    }
+    fn duel_ready(&self,id:u32,place:Place,tick:u32)->bool{
+        self.tokens.get(&id).is_some_and(|key|{
+            let g=&self.accounts[key];
+            g.first_fish==FirstFish::Complete&&g.ferry_ticket.is_none()&&g.duel.ready(tick)
+                &&!self.roles.contains_key(&id)&&place.still&&(place.layer==1||place.dock())
+        })
+    }
+    fn duel_pair(&self,id:u32,place:Place,target:u32,target_place:Option<Place>,tick:u32)->bool{
+        id!=target&&self.duel_ready(id,place,tick)&&target_place.is_some_and(|p|place.near(p)&&self.duel_ready(target,p,tick))
+            &&!self.fights.values().any(|f|place.near(f.place)||target_place.is_some_and(|p|p.near(f.place)))
+    }
+    fn begin_duel(&mut self,owner:u32,rival:u32,place:Place,tick:u32,rng:&mut SplitMix64){
+        let members=[owner,rival].into_iter().enumerate().map(|(i,id)|Member{
+            id,role:if i==0{1}else{3},score:0,answer:None,breaks:0,misses:0,guard_used:false,applied_skills:0,
+            skills:Default::default(),combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),recovery:crate::supplies::Uses::with_bonus(0),
+        }).collect();
+        for (id,role) in [(owner,1),(rival,3)]{
+            self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
+            self.roles.insert(id,(owner,role));self.changed.push(id);
+        }
+        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,party:None,place,members,
+            invites:HashSet::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
+            remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
+            round:0,seed:0,kind:0,start:0,end:0,phase:0};
+        self.round(f,tick,rng);
+    }
+    fn finish_duel(&mut self,f:Fight,completed:bool){
+        use crate::duel::Outcome;
+        self.deadlines.remove(&(f.end,f.round));
+        let a=&f.members[0];let b=&f.members[1];
+        let outcomes=if completed{crate::duel::result(a.score,b.score,(crate::duel::ROUNDS as u8).saturating_sub(a.misses),(crate::duel::ROUNDS as u8).saturating_sub(b.misses))}else{[Outcome::Incomplete;2]};
+        for (i,m) in f.members.iter().enumerate(){
+            let other=&f.members[1-i];let record=&mut self.accounts.get_mut(&self.tokens[&m.id]).unwrap().duel;
+            record.finish(outcomes[i]);
+            self.roles.remove(&m.id);self.changed.push(m.id);
+            self.out.push((m.id,json!({"type":"duel_result","line":f.line,"opponent":other.id,"outcome":outcomes[i],"score":m.score,"opponent_score":other.score,"completed":completed,"record":record.row()})));
+        }
+    }
     fn party_state(&mut self,id:u32,request:Option<u32>,message:Option<&str>){
         if let Some(key)=self.tokens.get(&id){
             self.out.push((id,self.parties.view(key,request,message)));
@@ -637,6 +692,7 @@ impl Fishery {
     // Inspect and join use the same live admission rule. The line's mode and
     // party ID are fixed at cast. Party membership is checked again at joining.
     fn admission(&self,f:&Fight,id:u32,place:Place)->Result<u8,&'static str>{
+        if f.duel{return Err("A consensual duel is closed to other anglers.");}
         if self.roles.contains_key(&id){return Err("Leave your current line first.");}
         if !place.near(f.place){return Err("Move within 40 units on the same layer.");}
         let key=&self.tokens[&id];
@@ -671,16 +727,19 @@ impl Fishery {
             let g=&self.accounts[&self.tokens[&m.id]];
             let mut personal=msg.clone();
             if f.access!=Access::Public{personal["access"]=json!(f.access);personal["line"]=json!(f.line);}
+            if f.duel{personal["duel"]=json!(true);}
             if f.combat.is_some(){personal["combat"]=Self::combat_snapshot(f,m,g);}
             self.out.push((m.id,personal));
-            if g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0{self.out.push((m.id,Self::skill_snapshot(f.round,m,g)));}
+            if !f.duel&&(g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0){self.out.push((m.id,Self::skill_snapshot(f.round,m,g)));}
         }
     }
     fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
         self.next_round += 1;
         f.round = self.next_round;
-        let gear = self.accounts.get_mut(&self.tokens[&f.owner]).unwrap();
-        f.kind = gear.next_check(rng);
+        if f.duel{f.kind=crate::duel::CHECKS[(crate::duel::ROUNDS-f.remaining) as usize];}else{
+            let gear = self.accounts.get_mut(&self.tokens[&f.owner]).unwrap();
+            f.kind = gear.next_check(rng);
+        }
         f.seed = rng.below(match f.kind { 0 => 64, 2 => 729, 3 | 4 => 65536, _ => unreachable!("retired check kind") }) as u16;
         f.attack=f.combat.map_or(crate::combat::Attack::Steady,|p|p.attack(f.phase,f.combat_turn));
         f.combat_turn=f.combat_turn.saturating_add(1);
@@ -752,6 +811,31 @@ impl Fishery {
         match action {
             Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id); }
             Action::Chat{..}=>unreachable!("chat uses dedicated input"),
+            Action::DuelBoard{request}=>self.duel_board(id,Some(request),tick,None),
+            Action::DuelInvite{target,request}=>{
+                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.invite(tick){return self.duel_board(id,Some(request),tick,Some("Wait five seconds between duel requests."));}
+                if !self.duel_pair(id,place,target,target_place,tick){return self.duel_board(id,Some(request),tick,Some("Both licensed anglers must be idle, off cooldown, and stopped at nearby fishing waters."));}
+                match self.duels.invite(id,target,tick){
+                    Ok(_)=>{self.duel_board(target,None,tick,Some("A nearby angler challenges you."));self.duel_board(id,Some(request),tick,Some("Duel invitation sent."));}
+                    Err(reason)=>self.duel_board(id,Some(request),tick,Some(reason)),
+                }
+            }
+            Action::DuelAnswer{target,nonce,accept,request}=>{
+                let offer=match self.duels.answer(id,target,nonce,accept,tick){
+                    Ok(o)=>o,Err(reason)=>return self.duel_board(id,Some(request),tick,Some(reason)),
+                };
+                if !accept{
+                    self.duels.clear(id);self.duel_board(target,None,tick,Some("Duel invitation declined or cancelled."));
+                    return self.duel_board(id,Some(request),tick,Some("Duel invitation closed."));
+                }
+                if !self.duel_pair(id,place,target,target_place,tick){
+                    self.duels.clear(id);self.duel_board(target,None,tick,Some("Duel unavailable. Invite again when ready."));
+                    return self.duel_board(id,Some(request),tick,Some("Both anglers must still be eligible and nearby."));
+                }
+                self.duels.clear(id);
+                self.begin_duel(offer.from,offer.to,target_place.expect("verified challenger"),tick,rng);
+                self.duel_board(id,Some(request),tick,Some("Duel started."));self.duel_board(target,None,tick,Some("Duel started."));
+            }
             Action::PartyBoard{request}=>self.party_state(id,Some(request),None),
             Action::PartyCreate{request}=>{
                 let result=self.parties.create(&self.tokens[&id],id,tick);
@@ -826,14 +910,14 @@ impl Fishery {
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
-                let spirit_revision=g.spirit.revision;let chat=g.chat;
+                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
                     Preset::Fresh=>Gear::default(),
                     Preset::Bosses=>unreachable!(),
                 };
-                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;
+                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
                 self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
@@ -1285,7 +1369,7 @@ impl Fishery {
                 let f = Fight {
                     owner: id,
                     line:self.next_round+1,
-                    access,party,
+                    access,party,duel:false,
                     place,
                     members: vec![Member {
                         id,
@@ -1319,6 +1403,7 @@ impl Fishery {
                     end: 0,
                     phase: 0,
                 };
+                self.cancel_duel_offer(id);
                 self.roles.insert(id, (id, 1));
                 self.changed.push(id);
                 if requested.is_some(){self.inventory(id);}
@@ -1390,6 +1475,7 @@ impl Fishery {
                         combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),
                         recovery:crate::supplies::Uses::with_bonus(self.accounts[&self.tokens[&id]].skiff.effects(place.layer).recovery),
                 });
+                self.cancel_duel_offer(id);
                 self.roles.insert(id, (target, role));
                 self.changed.push(id);
                 if regional_boss.is_some(){self.inventory(id);}
@@ -1440,6 +1526,7 @@ impl Fishery {
             Action::UseSkill { round,skill } => {
                 let Some(&(owner,role))=self.roles.get(&id)else{return self.notice(id,"Technique: Cast a line first.");};
                 let f=self.fights.get_mut(&owner).unwrap();
+                if f.duel{return self.notice(id,"Duel: Techniques are disabled in precision duels.");}
                 if round!=f.round||tick>f.start.saturating_add(check_limit(f.kind) as u32){
                     return self.notice(id,"Technique: That fishing check has ended.");
                 }
@@ -1635,6 +1722,15 @@ impl Fishery {
     fn resolve(&mut self, owner: u32, tick: u32, rng: &mut SplitMix64) {
         let mut f = self.fights.remove(&owner).unwrap();
         self.deadlines.remove(&(f.end, f.round));
+        if f.duel{
+            for m in &mut f.members{
+                let q=m.answer.map_or(0,|a|a.1).min(150);
+                m.score+=u32::from(q);if q==0{m.misses+=1;}
+            }
+            f.remaining-=1;
+            if f.remaining==0{self.finish_duel(f,true);}else{self.round(f,tick,rng);}
+            return;
+        }
         let mut ranks: Vec<_> = (0..f.members.len()).collect();
         ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
         let regional_boss=crate::bosses::by_species(f.species);
@@ -1850,6 +1946,7 @@ impl Fishery {
         }
     }
     fn finish(&mut self, f: Fight, reason: &str) {
+        if f.duel{return self.finish_duel(f,false);}
         self.deadlines.remove(&(f.end, f.round));
         for m in f.members {
             self.roles.remove(&m.id);
@@ -1858,10 +1955,12 @@ impl Fishery {
         }
     }
     pub fn leave(&mut self, id: u32) {
+        self.cancel_duel_offer(id);
         let Some((owner, _)) = self.roles.remove(&id) else {
             return;
         };
         let mut f = self.fights.remove(&owner).unwrap();
+        if f.duel{return self.finish_duel(f,false);}
         if id == owner {
             self.finish(f, "The owner reeled in.");
             return;
