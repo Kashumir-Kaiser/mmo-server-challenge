@@ -49,6 +49,9 @@ struct UdpTuning {
     size_classes:bool,
     ring_capacity:usize,
     ring_cache:bool,
+    ring_wake_gate:bool,
+    ring_completion_burst:bool,
+    recycle_try:bool,
     direct_pack:bool,
     planned_pack:bool,
     queued_scatter:bool,
@@ -126,6 +129,9 @@ impl UdpTuning {
             batch_classify:flag("TIDE_TX_BATCH_CLASSIFY"),
             contiguous_send:flag("TIDE_TX_CONTIG_SEND"),
             ring_cache:flag("TIDE_TX_RING_CACHE"),
+            ring_wake_gate:flag("TIDE_TX_RING_WAKE_GATE"),
+            ring_completion_burst:flag("TIDE_TX_RING_COMPLETION_BURST"),
+            recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
             compact_pool:flag("TIDE_TX_SCATTER_POOL"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
@@ -893,44 +899,101 @@ static SENDERS:OnceLock<Vec<SendQueue>>=OnceLock::new();
 
 use crate::spsc::{self,Producer,Consumer,Progress,PushError};
 type SendBatch=Vec<Out>;
+// Every gate mutation is an acquire/release RMW. The producer
+// publishes its lane before notifying; an idle receiver arms and
+// rechecks every lane before sleeping. If notification precedes arm,
+// the arm acquires the RMW chain. If it follows arm, one notifier
+// disarms and unparks; the retained token covers the race with park.
+#[repr(align(64))]
+#[derive(Default)]
+struct RingWake {
+    thread:OnceLock<std::thread::Thread>,
+    armed:AtomicBool,
+}
+impl RingWake {
+    #[inline]
+    fn notify(&self,gated:bool){
+        if !gated||self.armed.swap(false,Ordering::AcqRel){
+            if let Some(t)=self.thread.get(){t.unpark();}
+        }
+    }
+    #[inline]
+    fn arm(&self){self.armed.swap(true,Ordering::AcqRel);}
+    #[inline]
+    fn disarm(&self){self.armed.swap(false,Ordering::AcqRel);}
+}
 struct RingSender {
     available:Mutex<Vec<Producer<SendBatch>>>,
     progress:Vec<Progress<SendBatch>>,
-    wake:Arc<OnceLock<std::thread::Thread>>,
+    wake:Arc<RingWake>,
 }
 static RING_SENDERS:OnceLock<Vec<RingSender>>=OnceLock::new();
 fn async_senders()->usize {
     RING_SENDERS.get().map(|v|v.len()).or_else(||SENDERS.get().map(|v|v.len())).unwrap_or(0)
 }
 
+// Recycling is optional caching, not delivery. A failed try_lock
+// discards only ownership of an already-processed allocation; the
+// closure and its captured values are dropped without holding the lock.
+fn recycle_with<T>(lock:&Mutex<T>,nonblocking:bool,f:impl FnOnce(&mut T))->bool{
+    if nonblocking{
+        match lock.try_lock(){
+            Ok(mut value)=>{f(&mut *value);true}
+            Err(_)=>false,
+        }
+    }else{
+        f(&mut *lock.lock().unwrap());true
+    }
+}
+
 fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta) {
     let sock=q[0].sock;
     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
     delta.sent(st,bytes,dropped);
+    let nonblocking=tuning().recycle_try;
     if let Some(pool)=recycle_pool(sock) {
-        pool.lock().unwrap().give(q);
+        recycle_with(pool,nonblocking,move|pool|pool.give(q));
     }else{
-        let mut r=RETURNED.lock().unwrap();
-        if r.len()<1<<16 {r.extend(q.drain(..).filter_map(|o|o.buf.recycle()));}
+        // Move capture is important: a busy pool drops the batch
+        // immediately rather than retaining another unbounded queue.
+        recycle_with(&RETURNED,nonblocking,move|r|{
+            if r.len()<1<<16 {r.extend(q.drain(..).filter_map(|o|o.buf.recycle()));}
+        });
     }
 }
 
-fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<OnceLock<std::thread::Thread>>,st:Arc<NetStats>) {
-    let _=wake.set(std::thread::current());
+fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetStats>) {
+    let _=wake.thread.set(std::thread::current());
     let mut delta=TrafficDelta::default();
+    let cfg=tuning();
     loop {
         let mut did_work=false;
         for lane in &mut lanes {
-            // Fair service of all producer lanes; a hot producer cannot
-            // monopolize the sender. No allocation or lock on pop.
-            for _ in 0..4 {
-                if !lane.consume(|q|complete_batch(q,&st,&mut delta)){break;}
-                did_work=true;
+            // Same bounded four-batch service, in the same lane order.
+            if cfg.ring_completion_burst{
+                did_work|=lane.consume_burst(4,|q|complete_batch(q,&st,&mut delta))!=0;
+            }else{
+                for _ in 0..4 {
+                    if !lane.consume(|q|complete_batch(q,&st,&mut delta)){break;}
+                    did_work=true;
+                }
             }
         }
         delta.publish(&st);
-        // unpark has a retained token, so no lost wake between scan/park.
-        if !did_work {std::thread::park();}
+        if !did_work {
+            if cfg.ring_wake_gate{
+                wake.arm();
+                // Must scan after arm, not before. No slot is consumed
+                // by this test; regular fair service resumes next loop.
+                if !lanes.iter().any(|lane|lane.has_work()){
+                    std::thread::park();
+                }
+                wake.disarm();
+            }else{
+                // Original unconditional notifications retain a token.
+                std::thread::park();
+            }
+        }
     }
 }
 fn drain_rings() {
@@ -940,7 +1003,7 @@ fn drain_rings() {
         // for completion (not just pop) before publishing that next tick.
         for s in senders {
             while s.progress.iter().any(|p|!p.drained()) {
-                if let Some(t)=s.wake.get(){t.unpark();}
+                s.wake.notify(tuning().ring_wake_gate);
                 std::thread::yield_now();
             }
         }
@@ -1058,7 +1121,7 @@ pub fn start(
                     let (tx,rx,p)=spsc::channel_mode(ring,tuning().ring_cache);
                     txs.push(tx);rxs.push(rx);progress.push(p);
                 }
-                let wake=Arc::new(OnceLock::new());
+                let wake=Arc::new(RingWake::default());
                 groups.push(RingSender{available:Mutex::new(txs),progress,wake:wake.clone()});
                 let st=stats.clone();
                 std::thread::Builder::new().name(format!("udp-ring-{i}")).spawn(move||{
@@ -2147,13 +2210,13 @@ impl Tx {
         loop {
             match lane.try_push(q) {
                 Ok(())=>{
-                    if let Some(t)=s.wake.get(){t.unpark();}
+                    s.wake.notify(tuning().ring_wake_gate);
                     return Ok(());
                 }
                 Err(PushError::Closed(batch))=>return Err(batch),
                 Err(PushError::Full(batch))=>{
                     q=batch;
-                    if let Some(t)=s.wake.get(){t.unpark();}
+                    s.wake.notify(tuning().ring_wake_gate);
                     if spins<32 {std::hint::spin_loop();spins+=1;}
                     else {std::thread::yield_now();}
                 }
@@ -3691,6 +3754,75 @@ mod packing_tests {
         pool.refill_compact(&mut local);
         assert_eq!(local.len(),BATCH);
         assert_eq!(pool.compact.len(),MAX_RECYCLED_PLANS-BATCH);
+    }
+
+    #[test]
+    fn nonblocking_recycle_skips_busy_cache_without_retaining_values(){
+        use std::sync::atomic::AtomicUsize;
+        struct DropMark<'a>(&'a AtomicUsize);
+        impl Drop for DropMark<'_>{
+            fn drop(&mut self){self.0.fetch_add(1,Ordering::Relaxed);}
+        }
+        let lock=Mutex::new(0usize);
+        let drops=AtomicUsize::new(0);
+        let guard=lock.lock().unwrap();
+        let marker=DropMark(&drops);
+        assert!(!recycle_with(&lock,true,move|value|{
+            *value+=1;drop(marker);
+        }));
+        assert_eq!(drops.load(Ordering::Relaxed),1);
+        assert_eq!(*guard,0);drop(guard);
+        for nonblocking in [false,true]{
+            assert!(recycle_with(&lock,nonblocking,|value|*value+=1));
+        }
+        assert_eq!(*lock.lock().unwrap(),2);
+    }
+
+    #[test]
+    fn ring_wake_gate_handles_publication_before_and_after_arm(){
+        // Deterministic race-order cases plus a two-thread handshake.
+        let wake=RingWake::default();
+        let (mut p,mut c,progress)=spsc::channel_mode(8,true);
+        assert!(p.try_push(1).is_ok());
+        wake.notify(true);wake.arm();
+        assert!(c.has_work());wake.disarm();
+        assert!(c.consume(|x|assert_eq!(x,1)));assert!(progress.drained());
+        wake.arm();assert!(!c.has_work());
+        assert!(p.try_push(2).is_ok());
+        wake.notify(true);
+        assert!(!wake.armed.load(Ordering::Acquire));
+        assert!(c.has_work());wake.disarm();
+        assert!(c.consume(|x|assert_eq!(x,2)));assert!(progress.drained());
+        let wake=Arc::new(RingWake::default());
+        let (mut p,mut c,progress)=spsc::channel_mode(8,true);
+        let (armed_rx_tx,armed_rx)=std::sync::mpsc::sync_channel(0);
+        let (done_tx,done_rx)=std::sync::mpsc::sync_channel(0);
+        let other=wake.clone();
+        let worker=std::thread::spawn(move||{
+            other.thread.set(std::thread::current()).unwrap();
+            for expected in 0..100usize{
+                other.arm();
+                assert!(!c.has_work());
+                armed_rx_tx.send(()).unwrap();
+                // A retained unpark token is sufficient even if the
+                // producer notifies before the actual park call.
+                let until=Instant::now()+Duration::from_secs(2);
+                while !c.has_work(){
+                    assert!(Instant::now()<until,"lost ring notification");
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                other.disarm();
+                assert!(c.consume(|x|assert_eq!(x,expected)));
+                done_tx.send(()).unwrap();
+            }
+        });
+        for x in 0..100usize{
+            armed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(p.try_push(x).is_ok());wake.notify(true);
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(progress.drained());
+        }
+        worker.join().unwrap();
     }
 
     #[test]

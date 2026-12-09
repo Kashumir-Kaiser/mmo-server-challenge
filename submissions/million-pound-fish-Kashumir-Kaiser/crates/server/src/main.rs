@@ -45,6 +45,9 @@
 //!   TIDE_TX_SIZE_CLASSES off (default) or on (capacity-aware local recycling)
 //!   TIDE_TX_RING 0 (default) or power-of-two 2..1024 slots per producer/sender
 //!   TIDE_TX_RING_CACHE off (default) or on (endpoint-local cursors, refresh at capacity boundaries)
+//!   TIDE_TX_RING_WAKE_GATE off (default) or on (arm/recheck before sleeping, conditional unpark)
+//!   TIDE_TX_RING_COMPLETION_BURST off (default) or on (one completion store per <=4 batches)
+//!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)
 //!   TIDE_TX_DIRECT_PACK off (default) or on (direct initialized frame writes)
 //!   TIDE_TX_PLANNED_PACK off (default) or on (preplanned quiet-reliable snapshots)
 //!   TIDE_REL_ACK_FAST off (default) or on (split-reliable frontier fast paths)

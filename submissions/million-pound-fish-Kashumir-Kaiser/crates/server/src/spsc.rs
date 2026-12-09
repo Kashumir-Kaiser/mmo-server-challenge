@@ -84,7 +84,15 @@ impl<T> Producer<T> {
     }
 }
 impl<T> Consumer<T> {
-    pub fn consume(&mut self,process:impl FnOnce(T))->bool {
+    // Fresh acquire for the arm-and-recheck sleep protocol. The
+    // cached frontier is deliberately not used for this predicate.
+    pub fn has_work(&self)->bool{
+        let s=&self.shared;
+        s.read.0.load(Ordering::Relaxed)!=s.written.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn take(&mut self)->Option<(T,usize)>{
         let s=&self.shared;
         let r=if self.cached{self.next}else{s.read.0.load(Ordering::Relaxed)};
         let w=if self.cached{
@@ -93,18 +101,37 @@ impl<T> Consumer<T> {
             }
             self.peer_written
         }else{s.written.0.load(Ordering::Acquire)};
-        if r==w{return false;}
+        if r==w{return None;}
         // SAFETY: acquired publication covers every slot before w;
         // consumer never advances past that frontier, and is unique.
         let item=unsafe {(*s.slots[r&s.mask].get()).assume_init_read()};
         let next=r.wrapping_add(1);
         if self.cached{self.next=next;}
         s.read.0.store(next,Ordering::Release);
+        Some((item,next))
+    }
+    pub fn consume(&mut self,process:impl FnOnce(T))->bool{
+        let Some((item,next))=self.take()else{return false;};
         // Mark completed only after send/recycle. A panic still leaves
         // the slot correctly consumed and Drop marks the receiver closed.
         process(item);
-        s.completed.0.store(next,Ordering::Release);
+        self.shared.completed.0.store(next,Ordering::Release);
         true
+    }
+    // A burst publishes one completion frontier after ALL callbacks
+    // return. The read frontier still advances per slot, so producer
+    // capacity and object ownership are unchanged. Progress may lag,
+    // but it can never claim an unfinished callback has completed.
+    pub fn consume_burst(&mut self,limit:usize,mut process:impl FnMut(T))->usize{
+        let mut count=0;
+        let mut frontier=0;
+        while count<limit{
+            let Some((item,next))=self.take()else{break;};
+            process(item);
+            frontier=next;count+=1;
+        }
+        if count!=0{self.shared.completed.0.store(frontier,Ordering::Release);}
+        count
     }
 }
 impl<T> Drop for Consumer<T> {
@@ -121,6 +148,40 @@ impl<T> Progress<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn burst_completion_preserves_fifo_and_never_publishes_early(){
+        for cached in [false,true]{
+            let (mut p,mut c,progress)=channel_mode(8,cached);
+            let start=usize::MAX-3;
+            p.shared.read.0.store(start,Ordering::Relaxed);
+            p.shared.written.0.store(start,Ordering::Relaxed);
+            p.shared.completed.0.store(start,Ordering::Relaxed);
+            p.next=start;p.peer_read=start;c.next=start;c.peer_written=start;
+            assert!(!c.has_work());assert_eq!(c.consume_burst(4,|_|panic!("empty")),0);
+            for round in 0..100usize{
+                for i in 0..8{assert!(p.try_push(round*8+i).is_ok());}
+                assert!(c.has_work());
+                assert_eq!(c.consume_burst(0,|_|panic!("zero limit")),0);
+                for base in [0,4]{
+                    let before=progress.shared.completed.0.load(Ordering::Acquire);
+                    let mut seen=0;
+                    assert_eq!(c.consume_burst(4,|item|{
+                        assert_eq!(item,round*8+base+seen);seen+=1;
+                        assert_eq!(progress.shared.completed.0.load(Ordering::Acquire),before);
+                        assert!(!progress.drained());
+                    }),4);
+                    assert_eq!(seen,4);
+                    assert_eq!(progress.shared.completed.0.load(Ordering::Acquire),before.wrapping_add(4));
+                }
+                assert!(!c.has_work());assert!(progress.drained());
+            }
+            assert!(p.try_push(999).is_ok());
+            assert_eq!(c.consume_burst(4,|x|assert_eq!(x,999)),1);
+            assert!(progress.drained());
+            drop(c);assert!(matches!(p.try_push(42),Err(PushError::Closed(42))));
+        }
+    }
+
     #[test]
     fn cached_cursors_preserve_wrap_full_empty_and_completion(){
         for cached in [false,true]{
