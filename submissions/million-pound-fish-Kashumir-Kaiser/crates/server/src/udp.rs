@@ -45,6 +45,7 @@ struct UdpTuning {
     split_reliable:bool,
     send_queue:usize,
     size_classes:bool,
+    ring_capacity:usize,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -57,6 +58,8 @@ impl UdpTuning {
         Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK"),
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
+            ring_capacity:std::env::var("TIDE_TX_RING").ok().map(|v|v.parse::<usize>()
+                .expect("TIDE_TX_RING integer")).unwrap_or(0),
             send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
                 .expect("TIDE_TX_QUEUE nonnegative integer")).unwrap_or(0)}
     }
@@ -198,6 +201,61 @@ impl SendQueue {
     }
 }
 static SENDERS:OnceLock<Vec<SendQueue>>=OnceLock::new();
+
+use crate::spsc::{self,Producer,Consumer,Progress,PushError};
+type SendBatch=Vec<Out>;
+struct RingSender {
+    available:Mutex<Vec<Producer<SendBatch>>>,
+    progress:Vec<Progress<SendBatch>>,
+    wake:Arc<OnceLock<std::thread::Thread>>,
+}
+static RING_SENDERS:OnceLock<Vec<RingSender>>=OnceLock::new();
+fn async_senders()->usize {
+    RING_SENDERS.get().map(|v|v.len()).or_else(||SENDERS.get().map(|v|v.len())).unwrap_or(0)
+}
+
+fn complete_batch(mut q:SendBatch,st:&NetStats) {
+    let sock=q[0].sock;
+    let (dropped,bytes)=send_batch(&sockets()[sock],&q);
+    st.bytes_out.fetch_add(bytes as u64,Ordering::Relaxed);
+    if dropped>0 {st.tx_drops.fetch_add(dropped as u64,Ordering::Relaxed);}
+    if let Some(pool)=recycle_pool(sock) {
+        pool.lock().unwrap().give(q);
+    }else{
+        let mut r=RETURNED.lock().unwrap();
+        if r.len()<1<<16 {r.extend(q.drain(..).filter_map(|o|o.buf.recycle()));}
+    }
+}
+
+fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<OnceLock<std::thread::Thread>>,st:Arc<NetStats>) {
+    let _=wake.set(std::thread::current());
+    loop {
+        let mut did_work=false;
+        for lane in &mut lanes {
+            // Fair service of all producer lanes; a hot producer cannot
+            // monopolize the sender. No allocation or lock on pop.
+            for _ in 0..4 {
+                if !lane.consume(|q|complete_batch(q,&st)){break;}
+                did_work=true;
+            }
+        }
+        // unpark has a retained token, so no lost wake between scan/park.
+        if !did_work {std::thread::park();}
+    }
+}
+fn drain_rings() {
+    if let Some(senders)=RING_SENDERS.get() {
+        // Fan-out is joined and all worker batches flushed first. A
+        // viewer may migrate between producers on the next tick, so wait
+        // for completion (not just pop) before publishing that next tick.
+        for s in senders {
+            while s.progress.iter().any(|p|!p.drained()) {
+                if let Some(t)=s.wake.get(){t.unpark();}
+                std::thread::yield_now();
+            }
+        }
+    }
+}
 /// Buffers coming back from sender threads, for the fan-out workers to reuse.
 static RETURNED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -257,34 +315,43 @@ pub fn start(
             let pools=(0..senders).map(|_|Mutex::new(RecyclePool::new(RECYCLE_BUDGET/senders))).collect();
             RECYCLE.set(pools).map_err(|_|std::io::Error::other("udp recycle pools already started"))?;
         }
-        let mut txs = Vec::new();
-        for i in 0..senders {
-            let (tx,rx)=SendQueue::channel(tuning().send_queue);
-            txs.push(tx);
-            let st = stats.clone();
-            std::thread::Builder::new()
-                .name(format!("udp-send-{i}"))
-                .spawn(move || {
+        let ring=tuning().ring_capacity;
+        if ring>0 {
+            assert!(ring.is_power_of_two()&&(2..=1024).contains(&ring),
+                "TIDE_TX_RING must be 0 or a power of two in 2..=1024");
+            // Global Rayon workers plus the simulation/calling thread.
+            let producers=rayon::current_num_threads()+1;
+            let mut groups=Vec::with_capacity(senders);
+            for i in 0..senders {
+                let mut txs=Vec::with_capacity(producers);
+                let mut rxs=Vec::with_capacity(producers);
+                let mut progress=Vec::with_capacity(producers);
+                for _ in 0..producers {
+                    let (tx,rx,p)=spsc::channel(ring);
+                    txs.push(tx);rxs.push(rx);progress.push(p);
+                }
+                let wake=Arc::new(OnceLock::new());
+                groups.push(RingSender{available:Mutex::new(txs),progress,wake:wake.clone()});
+                let st=stats.clone();
+                std::thread::Builder::new().name(format!("udp-ring-{i}")).spawn(move||{
                     crate::affinity::pin(crate::affinity::Role::Send,i);
-                    for mut q in rx {
-                        let sock = q[0].sock;
-                        let (dropped, bytes) = send_batch(&sockets()[sock], &q);
-                        st.bytes_out.fetch_add(bytes as u64, Ordering::Relaxed);
-                        if dropped > 0 {
-                            st.tx_drops.fetch_add(dropped as u64, Ordering::Relaxed);
-                        }
-                        if let Some(pool)=recycle_pool(sock) {
-                            pool.lock().unwrap().give(q);
-                        }else{
-                            let mut r=RETURNED.lock().unwrap();
-                            if r.len()<1<<16 {
-                                r.extend(q.drain(..).filter_map(|o|o.buf.recycle()));
-                            }
-                        }
-                    }
+                    ring_worker(rxs,wake,st);
                 })?;
+            }
+            RING_SENDERS.set(groups).map_err(|_|std::io::Error::other("udp rings already started"))?;
+        }else{
+            let mut txs=Vec::new();
+            for i in 0..senders {
+                let (tx,rx)=SendQueue::channel(tuning().send_queue);
+                txs.push(tx);
+                let st=stats.clone();
+                std::thread::Builder::new().name(format!("udp-send-{i}")).spawn(move||{
+                    crate::affinity::pin(crate::affinity::Role::Send,i);
+                    for q in rx {complete_batch(q,&st);}
+                })?;
+            }
+            let _=SENDERS.set(txs);
         }
-        let _ = SENDERS.set(txs);
     }
     let mut socks = Vec::new();
     for port in ports {
@@ -873,6 +940,7 @@ struct Tx {
     queues: Vec<Vec<Out>>,
     pool: Vec<Vec<u8>>,
     sizes: SizePool,
+    rings:Vec<Option<Producer<SendBatch>>>,
 }
 
 /// Clients per sendmmsg. Smaller batches keep the packed bytes in cache
@@ -883,7 +951,7 @@ const MAX_SEGS: usize = 40;
 
 impl Tx {
     fn refill(&mut self,sock:usize) {
-        if SENDERS.get().is_none(){return;}
+        if async_senders()==0{return;}
         if let Some(pool)=recycle_pool(sock) {
             if let Ok(mut pool)=pool.try_lock(){pool.refill(&mut self.pool);}
         }else{
@@ -920,11 +988,37 @@ impl Tx {
             self.flush_one(sock, stats);
         }
     }
+    fn enqueue_ring(&mut self,index:usize,s:&RingSender,mut q:SendBatch)->Result<(),SendBatch> {
+        if self.rings.len()<=index {self.rings.resize_with(index+1,||None);}
+        if self.rings[index].is_none() {
+            // One-time endpoint claim. A producer is never cloned and is
+            // retained in this worker's thread-local Tx.
+            self.rings[index]=s.available.lock().unwrap().pop();
+        }
+        let Some(lane)=self.rings[index].as_mut()else{return Err(q);};
+        let mut spins=0;
+        loop {
+            match lane.try_push(q) {
+                Ok(())=>{
+                    if let Some(t)=s.wake.get(){t.unpark();}
+                    return Ok(());
+                }
+                Err(PushError::Closed(batch))=>return Err(batch),
+                Err(PushError::Full(batch))=>{
+                    q=batch;
+                    if let Some(t)=s.wake.get(){t.unpark();}
+                    if spins<32 {std::hint::spin_loop();spins+=1;}
+                    else {std::thread::yield_now();}
+                }
+            }
+        }
+    }
     fn flush_one(&mut self, sock: usize, stats: &NetStats) {
         if self.queues[sock].is_empty() {
             return;
         }
-        if let Some(senders) = SENDERS.get() {
+        let count=async_senders();
+        if count>0 {
             let replacement=recycle_pool(sock)
                 .and_then(|pool|pool.try_lock().ok().and_then(|mut pool|pool.batch()))
                 .unwrap_or_else(||Vec::with_capacity(BATCH));
@@ -932,10 +1026,15 @@ impl Tx {
             // Never silently lose a batch if an asynchronous worker
             // exits. Account for failure and use the existing inline send
             // path rather than wedging all future traffic on this socket.
-            match senders[sock%senders.len()].send(q) {
+            let index=sock%count;
+            let result=if let Some(senders)=RING_SENDERS.get() {
+                self.enqueue_ring(index,&senders[index],q)
+            }else{
+                SENDERS.get().unwrap()[index].send(q).map_err(|e|e.0)
+            };
+            match result {
                 Ok(())=>return,
-                Err(e)=>{
-                    let mut q=e.0;
+                Err(mut q)=>{
                     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
                     stats.bytes_out.fetch_add(bytes as u64,Ordering::Relaxed);
                     if dropped>0 {stats.tx_drops.fetch_add(dropped as u64,Ordering::Relaxed);}
@@ -970,6 +1069,7 @@ impl Tx {
 pub fn flush_workers(stats: &NetStats) {
     TX.with(|tx| tx.borrow_mut().flush_all(stats));
     rayon::broadcast(|_| TX.with(|tx| tx.borrow_mut().flush_all(stats)));
+    drain_rings();
 }
 
 /// Returns (datagrams dropped, bytes sent). Datagrams the kernel won't take

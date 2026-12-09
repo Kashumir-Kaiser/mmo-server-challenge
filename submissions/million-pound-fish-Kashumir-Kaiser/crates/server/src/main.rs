@@ -20,6 +20,7 @@
 //!   TIDE_TX_SHARDED_POOL off (default) or on (async senders only)
 //!   TIDE_TX_QUEUE 0 (unbounded, default) or positive batches per sender
 //!   TIDE_TX_SIZE_CLASSES off (default) or on (capacity-aware local recycling)
+//!   TIDE_TX_RING 0 (default) or power-of-two 2..1024 slots per producer/sender
 //!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)
 //!   TIDE_WORKERS / TIDE_SENDERS defaults for --workers / --senders
 //!   HOTSPOT_SEED  u64 seed for the core hotspot path (required by the rules; default 1; FRENZY_SEED also accepted)
@@ -80,6 +81,7 @@ mod harbor;
 mod game;
 mod net;
 mod udp;
+mod spsc;
 mod view;
 mod affinity;
 mod kernels;
