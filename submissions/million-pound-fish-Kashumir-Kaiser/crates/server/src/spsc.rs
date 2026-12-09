@@ -119,6 +119,45 @@ impl<T> Consumer<T> {
         s.read.0.store(next,Ordering::Release);
         Some((item,next))
     }
+    // Move a bounded prefix before releasing the read cursor. The
+    // caller owns every moved slot and runs callbacks after release.
+    // A return count of zero performs no cursor stores.
+    #[inline]
+    fn take_owned_four(&mut self)->([Option<T>;4],usize,usize){
+        let shared=&self.shared;
+        let r=if self.cached{self.next}else{shared.read.0.load(Ordering::Relaxed)};
+        let w=shared.written.0.load(Ordering::Acquire);
+        let count=w.wrapping_sub(r).min(4);
+        debug_assert!(w.wrapping_sub(r)<=shared.mask+1);
+        let mut owners:[Option<T>;4]=std::array::from_fn(|_|None);
+        if count==0{return (owners,r,0);}
+        for (i,owner) in owners.iter_mut().take(count).enumerate(){
+            // SAFETY: the acquired written frontier covers this prefix.
+            // Only this consumer accesses it until the read release.
+            *owner=Some(unsafe{(*shared.slots[r.wrapping_add(i)&shared.mask].get()).assume_init_read()});
+        }
+        let next=r.wrapping_add(count);
+        if self.cached{self.next=next;self.peer_written=w;}
+        shared.read.0.store(next,Ordering::Release);
+        (owners,r,count)
+    }
+
+    // Forward queues still publish completion after their callbacks,
+    // either for every batch or for the whole bounded quantum.
+    pub(crate) fn consume_owned_four(&mut self,completion_burst:bool,mut process:impl FnMut(T))->usize{
+        let (owners,r,count)=self.take_owned_four();
+        for (i,item) in owners.into_iter().flatten().enumerate(){
+            process(item);
+            if !completion_burst{
+                self.shared.completed.0.store(r.wrapping_add(i+1),Ordering::Release);
+            }
+        }
+        if count!=0&&completion_burst{
+            self.shared.completed.0.store(r.wrapping_add(count),Ordering::Release);
+        }
+        count
+    }
+
     pub fn consume(&mut self,process:impl FnOnce(T))->bool{
         let Some((item,next))=self.take()else{return false;};
         // Mark completed only after send/recycle. A panic still leaves
@@ -156,29 +195,9 @@ impl<T> CacheConsumer<T>{
                 count
             }
             CacheSync::Burst=>{
-                // Transfer at most four initialized slots before
-                // invoking any user callback. After a single read
-                // release, producer may reuse those slots; all their
-                // original owners are now in this local array.
-                let inner=&mut self.inner;
-                let shared=&inner.shared;
-                let r=if inner.cached{inner.next}else{shared.read.0.load(Ordering::Relaxed)};
-                let w=shared.written.0.load(Ordering::Acquire);
-                let count=w.wrapping_sub(r).min(4);
-                if count==0{return 0;}
-                debug_assert!(w.wrapping_sub(r)<=shared.mask+1);
-                let mut owners:[Option<T>;4]=std::array::from_fn(|_|None);
-                for (i,owner) in owners.iter_mut().take(count).enumerate(){
-                    // SAFETY: acquire covers this published prefix;
-                    // only this consumer reads it, and producer cannot
-                    // reuse slots until read is released below.
-                    *owner=Some(unsafe{(*shared.slots[r.wrapping_add(i)&shared.mask].get()).assume_init_read()});
-                }
-                let next=r.wrapping_add(count);
-                if inner.cached{inner.next=next;inner.peer_written=w;}
-                shared.read.0.store(next,Ordering::Release);
-                // If process panics, the remaining local owners drop
-                // normally. Shared::drop never sees these slots again.
+                let (owners,_,count)=self.inner.take_owned_four();
+                // No completion observer on a cache channel. Remaining
+                // local owners unwind normally if a callback panics.
                 for item in owners.into_iter().flatten(){process(item);}
                 count
             }
@@ -211,6 +230,36 @@ impl<T> Progress<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forward_owned_burst_reclaims_slots_but_not_completion_early(){
+        for cached in [false,true]{
+            for completion_burst in [false,true]{
+                let (mut p,mut c,progress)=channel_mode(8,cached);
+                let start=usize::MAX-2;
+                p.shared.read.0.store(start,Ordering::Relaxed);
+                p.shared.written.0.store(start,Ordering::Relaxed);
+                p.shared.completed.0.store(start,Ordering::Relaxed);
+                p.next=start;p.peer_read=start;c.next=start;c.peer_written=start;
+                for seq in 0..8{assert!(p.try_push(seq).is_ok());}
+                let mut seen=0;
+                assert_eq!(c.consume_owned_four(completion_burst,|seq|{
+                    assert_eq!(seq,seen);
+                    assert_eq!(p.shared.read.0.load(Ordering::Acquire),start.wrapping_add(4));
+                    let expected=if completion_burst{start}else{start.wrapping_add(seen)};
+                    assert_eq!(p.shared.completed.0.load(Ordering::Acquire),expected);
+                    assert!(!progress.drained());
+                    assert!(p.try_push(8+seen).is_ok());
+                    seen+=1;
+                }),4);
+                assert_eq!(p.shared.completed.0.load(Ordering::Acquire),start.wrapping_add(4));
+                while c.consume_owned_four(completion_burst,|seq|{
+                    assert_eq!(seq,seen);assert!(!progress.drained());seen+=1;
+                })!=0{}
+                assert_eq!(seen,12);assert!(progress.drained());
+            }
+        }
+    }
+
     #[test]
     fn cache_sync_modes_preserve_fifo_wrap_and_reuse(){
         for cached in [false,true]{

@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tide::proto::{for_each_frame, parse_client, CMsg};
@@ -51,6 +51,8 @@ struct UdpTuning {
     ring_cache:bool,
     ring_wake_gate:bool,
     ring_completion_burst:bool,
+    ring_read_burst:bool,
+    ring_sparse:bool,
     ring_drain_once:bool,
     dirty_flush:bool,
     recycle_try:bool,
@@ -141,6 +143,8 @@ impl UdpTuning {
             ring_cache:flag("TIDE_TX_RING_CACHE"),
             ring_wake_gate:flag("TIDE_TX_RING_WAKE_GATE"),
             ring_completion_burst:flag("TIDE_TX_RING_COMPLETION_BURST"),
+            ring_read_burst:flag("TIDE_TX_RING_READ_BURST"),
+            ring_sparse:flag("TIDE_TX_RING_SPARSE"),
             ring_drain_once:flag("TIDE_TX_RING_DRAIN_ONCE"),
             dirty_flush:flag("TIDE_TX_DIRTY_FLUSH"),
             recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
@@ -934,8 +938,26 @@ type SendBatch=Vec<Out>;
 struct RingWake {
     thread:OnceLock<std::thread::Thread>,
     armed:AtomicBool,
+    sparse:bool,
+    ready:AtomicU64,
 }
 impl RingWake {
+    #[inline]
+    fn publish_lane(&self,lane:usize,gated:bool){
+        // Publication of the forward written cursor precedes this
+        // mark. The sender's exchange acquires the ready-bit RMW
+        // chain. Never clear an individual lane bit after servicing
+        // it: a concurrent producer may already have marked it.
+        if self.sparse{
+            debug_assert!(lane<64);
+            self.ready.fetch_or(1u64<<lane,Ordering::AcqRel);
+        }
+        self.notify(gated);
+    }
+    #[inline]
+    fn take_ready(&self)->u64{self.ready.swap(0,Ordering::AcqRel)}
+    #[inline]
+    fn has_ready(&self)->bool{self.ready.load(Ordering::Acquire)!=0}
     #[inline]
     fn notify(&self,gated:bool){
         if !gated||self.armed.swap(false,Ordering::AcqRel){
@@ -1044,32 +1066,50 @@ fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetS
     let mut delta=TrafficDelta::default();
     let cfg=tuning();
     let pools=RECYCLE_BY_LANE.get().and_then(|groups|groups.get(sender));
+    let mut carry=0u64;
     loop {
         let mut did_work=false;
-        for (index,lane) in lanes.iter_mut().enumerate() {
+        // Exchange only at round boundaries. Marks concurrent with a
+        // service quantum remain in the atomic ready mask for the next
+        // round. Full quanta are carried locally without an atomic RMW.
+        let mut ready=DirtySockets(if wake.sparse{
+            wake.take_ready()|std::mem::take(&mut carry)
+        }else{0});
+        let mut scan=0..lanes.len();
+        while let Some(index)=if wake.sparse{ready.next()}else{scan.next()}{
+            let lane=&mut lanes[index];
             let preferred=pools.and_then(|group|group.get(index));
             let mut returned=returns.as_mut().and_then(|group|group.get_mut(index));
-            // Same bounded four-batch service, in the same lane order.
-            if cfg.ring_completion_burst{
-                did_work|=lane.consume_burst(4,|q|complete_batch(q,&st,&mut delta,preferred,returned.as_deref_mut()))!=0;
+            // Same bounded four-batch service, in ascending lane order.
+            let mut process=|q|complete_batch(q,&st,&mut delta,preferred,returned.as_deref_mut());
+            let count=if cfg.ring_read_burst{
+                lane.consume_owned_four(cfg.ring_completion_burst,&mut process)
+            }else if cfg.ring_completion_burst{
+                lane.consume_burst(4,&mut process)
             }else{
-                for _ in 0..4 {
-                    if !lane.consume(|q|complete_batch(q,&st,&mut delta,preferred,returned.as_deref_mut())){break;}
-                    did_work=true;
-                }
+                let mut n=0;
+                while n<4&&lane.consume(&mut process){n+=1;}
+                n
+            };
+            did_work|=count!=0;
+            if wake.sparse&&count==4{
+                // May be a false positive if exactly four were ready.
+                // A short burst cannot strand a published item: every
+                // concurrent publication sets its own bit.
+                carry|=1u64<<index;
             }
         }
         delta.publish(&st);
         if !did_work {
             if cfg.ring_wake_gate{
                 wake.arm();
-                // Must scan after arm, not before. No slot is consumed
-                // by this test; regular fair service resumes next loop.
-                if !lanes.iter().any(|lane|lane.has_work()){
-                    std::thread::park();
-                }
+                // Arm first, then acquire-check the ready mask or all
+                // lanes. Publication before arm is covered by the RMW
+                // chain; publication after arm sends a retained token.
+                let pending=if wake.sparse{wake.has_ready()}else{lanes.iter().any(|lane|lane.has_work())};
+                if !pending{std::thread::park();}
                 wake.disarm();
-            }else{
+            }else if !wake.sparse||!wake.has_ready(){
                 // Original unconditional notifications retain a token.
                 std::thread::park();
             }
@@ -1519,7 +1559,7 @@ pub fn start(
                     }else{None};
                     txs.push(RingEndpoint{index:lane,outgoing:tx,returned});rxs.push(rx);progress.push(p);
                 }
-                let wake=Arc::new(RingWake::default());
+                let wake=Arc::new(RingWake{sparse:cfg.ring_sparse&&producers<=64,..RingWake::default()});
                 groups.push(RingSender{available:Mutex::new(txs),progress,wake:wake.clone()});
                 let st=stats.clone();
                 std::thread::Builder::new().name(format!("udp-ring-{i}")).spawn(move||{
@@ -2811,16 +2851,17 @@ impl Tx {
         self.claim_ring(index,s);
         let Some(endpoint)=self.rings[index].as_mut()else{return Err(q);};
         let mut spins=0;
+        let gated=tuning().ring_wake_gate;
         loop {
             match endpoint.outgoing.try_push(q) {
                 Ok(())=>{
-                    s.wake.notify(tuning().ring_wake_gate);
+                    s.wake.publish_lane(endpoint.index,gated);
                     return Ok(());
                 }
                 Err(PushError::Closed(batch))=>return Err(batch),
                 Err(PushError::Full(batch))=>{
                     q=batch;
-                    s.wake.notify(tuning().ring_wake_gate);
+                    s.wake.publish_lane(endpoint.index,gated);
                     if spins<32 {std::hint::spin_loop();spins+=1;}
                     else {std::thread::yield_now();}
                 }
@@ -4426,6 +4467,50 @@ mod packing_tests {
             assert!(recycle_with(&lock,nonblocking,|value|*value+=1));
         }
         assert_eq!(*lock.lock().unwrap(),2);
+    }
+
+    #[test]
+    fn sparse_ready_snapshot_keeps_new_marks_and_full_quantum_carry(){
+        let wake=RingWake{sparse:true,..RingWake::default()};
+        let mut pairs:Vec<_>=(0..8).map(|_|spsc::channel_mode(16,true)).collect();
+        for index in [6usize,2]{
+            for seq in 0..9{
+                assert!(pairs[index].0.try_push((index,seq)).is_ok());
+                wake.publish_lane(index,true);
+            }
+        }
+        let mut carry=0u64;
+        let mut seen=Vec::new();
+        for round in 0..6{
+            let ready=wake.take_ready()|std::mem::take(&mut carry);
+            if round==0{
+                assert_eq!(ready,(1<<2)|(1<<6));
+                // Publish after the exchange to both a selected lane
+                // and an initially absent lane. Neither bit may vanish.
+                assert!(pairs[2].0.try_push((2,9)).is_ok());
+                wake.publish_lane(2,true);
+                assert!(pairs[0].0.try_push((0,0)).is_ok());
+                wake.publish_lane(0,true);
+            }
+            for index in DirtySockets(ready){
+                let count=pairs[index].1.consume_owned_four(true,|x|seen.push(x));
+                if count==4{carry|=1u64<<index;}
+            }
+            if round==0{assert_eq!(wake.ready.load(Ordering::Acquire),(1<<2)|1);}
+        }
+        assert_eq!(seen.iter().filter(|x|x.0==2).map(|x|x.1).collect::<Vec<_>>(),(0..10).collect::<Vec<_>>());
+        assert_eq!(seen.iter().filter(|x|x.0==6).map(|x|x.1).collect::<Vec<_>>(),(0..9).collect::<Vec<_>>());
+        assert_eq!(seen.iter().filter(|x|x.0==0).count(),1);
+        assert!(pairs.iter().all(|(_,_,p)|p.drained()));
+        assert!(!wake.has_ready());assert_eq!(carry,0);
+        wake.arm();assert!(!wake.has_ready());
+        assert!(pairs[7].0.try_push((7,0)).is_ok());
+        wake.publish_lane(7,true);
+        assert!(!wake.armed.load(Ordering::Acquire));
+        assert!(wake.has_ready());
+        wake.disarm();
+        assert_eq!(wake.take_ready(),1<<7);
+        assert!(pairs[7].1.consume(|x|assert_eq!(x,(7,0))));
     }
 
     #[test]
