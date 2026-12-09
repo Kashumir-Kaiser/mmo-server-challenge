@@ -66,6 +66,20 @@
           "item": 2,
           "quantity": 3
         }
+      ],
+      "rivals": [
+        {
+          "name": "Mara Reed",
+          "title": "Harbor record keeper",
+          "weight": 180,
+          "reward": 2
+        },
+        {
+          "name": "Nico Salt",
+          "title": "Ternhaven net-mender",
+          "weight": 280,
+          "reward": 2
+        }
       ]
     },
     {
@@ -97,6 +111,20 @@
           "cost": 5,
           "item": 3,
           "quantity": 3
+        }
+      ],
+      "rivals": [
+        {
+          "name": "Han Luo",
+          "title": "Dragon Gate challenger",
+          "weight": 450,
+          "reward": 3
+        },
+        {
+          "name": "Rui Flint",
+          "title": "Ironworks tournament angler",
+          "weight": 850,
+          "reward": 3
         }
       ]
     },
@@ -130,6 +158,20 @@
           "item": 2,
           "quantity": 3
         }
+      ],
+      "rivals": [
+        {
+          "name": "Mei Lian",
+          "title": "Mirrorwater precision angler",
+          "weight": 420,
+          "reward": 3
+        },
+        {
+          "name": "Xu Lan",
+          "title": "Moon Dew champion",
+          "weight": 750,
+          "reward": 3
+        }
       ]
     },
     {
@@ -162,6 +204,20 @@
           "item": 5,
           "quantity": 3
         }
+      ],
+      "rivals": [
+        {
+          "name": "Jin Tao",
+          "title": "Jade Tide crew captain",
+          "weight": 400,
+          "reward": 3
+        },
+        {
+          "name": "Ning Bo",
+          "title": "Sailmaker's champion",
+          "weight": 800,
+          "reward": 3
+        }
       ]
     },
     {
@@ -193,6 +249,20 @@
           "cost": 5,
           "item": 3,
           "quantity": 3
+        }
+      ],
+      "rivals": [
+        {
+          "name": "Lei Fen",
+          "title": "Thunder Harbor competitor",
+          "weight": 500,
+          "reward": 3
+        },
+        {
+          "name": "Shen Gale",
+          "title": "Stormfang record holder",
+          "weight": 950,
+          "reward": 3
         }
       ]
     }
