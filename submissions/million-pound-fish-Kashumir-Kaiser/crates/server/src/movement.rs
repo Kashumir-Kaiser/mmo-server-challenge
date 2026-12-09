@@ -137,10 +137,123 @@ pub fn step_indexed(map:&TerrainMap,table:&AxisTable,cache:&mut u32,use_cache:bo
     (x,y)
 }
 
+// An eight-lane stack AoSoA tile. The world retains one authoritative
+// player row; this is ephemeral data, never a second position store.
+pub const MOVE_LANES:usize=8;
+#[derive(Default)]
+pub struct MoveTile {
+    pub x:[f32;MOVE_LANES],pub y:[f32;MOVE_LANES],
+    pub dx:[f32;MOVE_LANES],pub dy:[f32;MOVE_LANES],
+    pub layer:[u8;MOVE_LANES],
+    pub active:u8,
+}
+impl MoveTile {
+    pub fn set(&mut self,i:usize,x:f32,y:f32,dx:f32,dy:f32,layer:u8) {
+        self.x[i]=x;self.y[i]=y;self.dx[i]=dx;self.dy[i]=dy;self.layer[i]=layer;
+        self.active|=1<<i;
+    }
+}
+pub fn avx2_available()->bool {
+    #[cfg(target_arch="x86_64")]
+    {std::is_x86_feature_detected!("avx2")}
+    #[cfg(not(target_arch="x86_64"))]
+    {false}
+}
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx2")]
+unsafe fn proposals8(input:&MoveTile,tx:&mut[f32;MOVE_LANES],ty:&mut[f32;MOVE_LANES],
+                     cols:&mut[i32;MOVE_LANES],rows:&mut[i32;MOVE_LANES]) {
+    use std::arch::x86_64::*;
+    // SAFETY: every input/output array contains exactly eight lanes.
+    // Unaligned loads/stores do not require special stack alignment.
+    // Keep separate multiply/add (no FMA), and actual float division.
+    // MIN/MAX return the second operand on equality: putting the
+    // coordinate second preserves its signed zero like f32::clamp.
+    unsafe {
+        let zero=_mm256_setzero_ps();
+        let size=_mm256_set1_ps(SIZE);
+        let step=_mm256_set1_ps(STEP);
+        let cell_width=_mm256_set1_ps(CELL);
+        let last=_mm256_set1_epi32((GRID-1) as i32);
+        let vx=_mm256_loadu_ps(input.x.as_ptr());
+        let vy=_mm256_loadu_ps(input.y.as_ptr());
+        let dx=_mm256_loadu_ps(input.dx.as_ptr());
+        let dy=_mm256_loadu_ps(input.dy.as_ptr());
+        let x=_mm256_min_ps(size,_mm256_max_ps(zero,_mm256_add_ps(vx,_mm256_mul_ps(dx,step))));
+        let y=_mm256_min_ps(size,_mm256_max_ps(zero,_mm256_add_ps(vy,_mm256_mul_ps(dy,step))));
+        let cx=_mm256_min_epi32(last,_mm256_cvttps_epi32(_mm256_div_ps(x,cell_width)));
+        let cy=_mm256_min_epi32(last,_mm256_cvttps_epi32(_mm256_div_ps(y,cell_width)));
+        _mm256_storeu_ps(tx.as_mut_ptr(),x);
+        _mm256_storeu_ps(ty.as_mut_ptr(),y);
+        _mm256_storeu_si256(cols.as_mut_ptr().cast(),cx);
+        _mm256_storeu_si256(rows.as_mut_ptr().cast(),cy);
+    }
+}
+
+// SAFETY contract: caller has checked AVX2 availability on x86_64.
+// Active lanes contain finite, world-bounded coordinates and normalized
+// finite directions (the same authoritative inputs as scalar movement).
+// Inactive lanes are zero initialized and never alter player state.
+pub unsafe fn step_tile(map:&TerrainMap,input:&MoveTile)->[(f32,f32);MOVE_LANES] {
+    let mut out=[(0.,0.);MOVE_LANES];
+    #[cfg(target_arch="x86_64")]
+    {
+        let (mut tx,mut ty)=([0.;MOVE_LANES],[0.;MOVE_LANES]);
+        let (mut cols,mut rows)=([0;MOVE_LANES],[0;MOVE_LANES]);
+        unsafe {proposals8(input,&mut tx,&mut ty,&mut cols,&mut rows);}
+        let mut bits=input.active;
+        while bits!=0 {
+            let i=bits.trailing_zeros() as usize;bits&=bits-1;
+            let (x,y,dx,dy,layer)=(input.x[i],input.y[i],input.dx[i],input.dy[i],input.layer[i]);
+            let col=cols[i] as usize;let row=rows[i] as usize;
+            // Exact scalar terrain mask and original slide order; only
+            // the independent arithmetic and destination indices are SIMD.
+            out[i]=if map.allowed(row*GRID+col,layer) {(tx[i],ty[i])}
+                else if dx!=0.&&map.allowed(cell(y)*GRID+col,layer){(tx[i],y)}
+                else if dy!=0.&&map.allowed(row*GRID+cell(x),layer){(x,ty[i])}
+                else{(x,y)};
+        }
+    }
+    #[cfg(not(target_arch="x86_64"))]
+    for i in 0..MOVE_LANES {
+        if input.active&(1<<i)!=0 {
+            out[i]=step(map,input.x[i],input.y[i],input.dx[i],input.dy[i],input.layer[i]);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tide::{core::{step_terrain, unit_dir}, rng::SplitMix64};
+
+    #[test]
+    fn avx2_proposals_match_scalar_and_reference_bitwise() {
+        if !avx2_available(){return;}
+        let mut rng=SplitMix64(983);
+        let map=TerrainMap::from_cells((0..GRID*GRID).map(|_|rng.below(16) as u8).collect());
+        for trial in 0..12500 {
+            let mut tile=MoveTile::default();
+            for i in 0..MOVE_LANES {
+                let coord=|r:&mut SplitMix64| {
+                    let edge=r.below(401) as f32*25.;
+                    if trial%3==0&&edge>0. {f32::from_bits(edge.to_bits()-1)}
+                    else if trial%3==1 {edge}
+                    else {r.f64() as f32*SIZE}
+                };
+                let (x,y)=(coord(&mut rng),coord(&mut rng));
+                let (dx,dy)=unit_dir(rng.f64() as f32*2.-1.,rng.f64() as f32*2.-1.);
+                if i%3!=0||trial%2==0 {tile.set(i,x,y,dx,dy,rng.below(4) as u8);}
+            }
+            let actual=unsafe {step_tile(&map,&tile)};
+            for i in 0..MOVE_LANES {
+                if tile.active&(1<<i)==0 {continue;}
+                let expected=step_terrain(&map,tile.x[i],tile.y[i],tile.dx[i],tile.dy[i],tile.layer[i]);
+                assert_eq!((actual[i].0.to_bits(),actual[i].1.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
+            }
+        }
+    }
 
     #[test]
     fn table_thresholds_match_reference_at_every_boundary() {

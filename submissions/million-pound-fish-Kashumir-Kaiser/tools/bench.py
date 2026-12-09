@@ -65,6 +65,8 @@ PROFILES = {
     "sim-active": {"TIDE_SIM_ITER": "active"},
     "sim-adaptive": {"TIDE_SIM_ITER": "adaptive"},
     "sim-parallel": {"TIDE_SIM_ITER": "parallel"},
+    "sim-avx2": {"TIDE_SIM_ITER": "simd"},
+    "sim-avx2-parallel": {"TIDE_SIM_ITER": "simd-parallel"},
     "fanout-fine": {"TIDE_FANOUT": "fine"},
     "fanout-weighted": {"TIDE_FANOUT": "weighted"},
     "core-combined": {"TIDE_SIM_ITER": "adaptive", "TIDE_FANOUT": "weighted",

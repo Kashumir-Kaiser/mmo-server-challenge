@@ -90,18 +90,20 @@ impl Movers {
 }
 
 #[derive(Clone,Copy,Debug)]
-enum SimIteration { Scan, Active, Adaptive, Parallel }
+enum SimIteration { Scan, Active, Adaptive, Parallel, Simd, SimdParallel }
 impl Default for SimIteration {
     fn default()->Self {
         match std::env::var("TIDE_SIM_ITER").as_deref().unwrap_or("scan") {
             "scan"=>Self::Scan,"active"=>Self::Active,"adaptive"=>Self::Adaptive,
-            "parallel"=>Self::Parallel,
-            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive or parallel"),
+            "parallel"=>Self::Parallel,"simd"=>Self::Simd,"simd-parallel"=>Self::SimdParallel,
+            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive, parallel, simd or simd-parallel"),
         }
     }
 }
 impl SimIteration {
     fn indexed(self)->bool {matches!(self,Self::Active|Self::Adaptive)}
+    fn simd(self)->bool {matches!(self,Self::Simd|Self::SimdParallel)}
+    fn parallel(self)->bool {matches!(self,Self::Parallel|Self::SimdParallel)}
     fn use_index(self,active:usize,slots:usize)->bool {
         // A/B heuristic, not a measured crossover: indirect writes win
         // only if they skip enough of the contiguous player scan.
@@ -126,6 +128,45 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
         Movement::Table|Movement::Cached=>crate::movement::step_indexed(
             map,table,cache,movement.cached(),p.x,p.y,p.dir.0,p.dir.1,p.layer),
     };
+}
+
+// Only called with AVX2 available and the specialized scalar movement
+// contract selected. Gather moving rows into a stack tile, resolve terrain,
+// then scatter only those rows. Sparse tiles use the scalar path instead.
+fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::movement::AxisTable) {
+    use crate::movement::{MoveTile,Movement,MOVE_LANES,NO_CELL};
+    let mut unused=NO_CELL;
+    for chunk in players.chunks_mut(MOVE_LANES) {
+        let mut tile=MoveTile::default();
+        for (i,p) in chunk.iter_mut().enumerate() {
+            let Some(p)=p else{continue;};
+            if p.dir==(0.,0.){continue;}
+            #[cfg(feature="devtools")]
+            if crate::dev::enabled()&&p.dev_speed>1&&!p.ferry {
+                step_player(p,map,Movement::Specialized,table,&mut unused);
+                continue;
+            }
+            tile.set(i,p.x,p.y,p.dir.0,p.dir.1,p.layer);
+        }
+        if tile.active.count_ones()>=4 {
+            // SAFETY: dispatcher checks AVX2 once, all tile inputs are
+            // authoritative finite coordinates/directions; lanes are bounded.
+            let result=unsafe {crate::movement::step_tile(map,&tile)};
+            for (i,p) in chunk.iter_mut().enumerate() {
+                if tile.active&(1<<i)!=0 {
+                    let p=p.as_mut().unwrap();
+                    (p.x,p.y)=result[i];
+                }
+            }
+        }else{
+            for (i,p) in chunk.iter_mut().enumerate() {
+                if tile.active&(1<<i)!=0 {
+                    let p=p.as_mut().unwrap();
+                    step_player(p,map,Movement::Specialized,table,&mut unused);
+                }
+            }
+        }
+    }
 }
 
 // Alternative partitioning for the same authoritative viewer array.
@@ -172,6 +213,7 @@ pub struct World {
     axis_table:crate::movement::AxisTable,
     terrain_cache:Vec<u32>,
     sim_iteration: SimIteration,
+    simd_movement:bool,
     movers: Movers,
     fanout_mode: FanoutMode,
     fanout_prefix: Vec<u64>,
@@ -210,6 +252,8 @@ impl World {
         eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name());
         let movement=crate::movement::configured();
         let sim_iteration=SimIteration::default();
+        let simd_movement=sim_iteration.simd()&&matches!(movement,crate::movement::Movement::Specialized)&&crate::movement::avx2_available();
+        if sim_iteration.simd()&&!simd_movement {eprintln!("SIMD movement unavailable or non-specialized mode selected; using scalar traversal");}
         let fanout_mode=FanoutMode::default();
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
         eprintln!("movement={}",movement.name());
@@ -226,6 +270,7 @@ impl World {
             axis_table:crate::movement::AxisTable::new(),
             terrain_cache:Vec::new(),
             sim_iteration,
+            simd_movement,
             movers:Movers::default(),
             fanout_mode,
             fanout_prefix:Vec::new(),
@@ -464,7 +509,13 @@ impl World {
                 debug_assert_ne!(p.dir,(0.,0.));
                 step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
             }
-        }else if matches!(self.sim_iteration,SimIteration::Parallel) {
+        }else if self.simd_movement {
+            if self.sim_iteration.parallel() {
+                self.players.par_chunks_mut(256).for_each(|chunk|step_tiles(chunk,map,table));
+            }else{
+                step_tiles(&mut self.players,map,table);
+            }
+        }else if self.sim_iteration.parallel() {
             // All moves read only immutable terrain; no player can affect
             // another's step. The worker reply phase remains sequential.
             self.players.par_iter_mut().zip(self.terrain_cache.par_iter_mut()).with_min_len(256).for_each(|(p,cache)|{
