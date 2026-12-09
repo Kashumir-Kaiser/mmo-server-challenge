@@ -54,12 +54,14 @@ export function createTradeUI($,send,nameFor,selfId,reachable,onInvite=()=>{},cl
   coins.max=String(state.coins);mats.max=String(state.materials);
   const valid=validOffer(d)&&d.coins<=state.coins&&d.materials<=state.materials;
   $('trade-draft').textContent=(dirty?'Unpublished changes · ':'Published offer · ')+(draftFish?fishName(draftFish.item[0],draftFish.item[2])+' '+draftFish.item[0].toLocaleString()+' lb':'No fish selected');
-  coins.disabled=mats.disabled=choice.disabled=!!pending;
-  $('trade-publish').disabled=!allowed||!near||!valid||!dirty;
+  const locked=s.confirmed[i];
+  coins.disabled=mats.disabled=choice.disabled=!!pending||locked;
+  $('trade-publish').textContent=locked?'Reopen offer — clear confirmations':'Publish offer';
+  $('trade-publish').disabled=!allowed||!near||(!locked&&(!valid||!dirty));
   $('trade-confirm').disabled=!allowed||!near||dirty||!nonempty||s.confirmed[i];
   $('trade-confirm').textContent=s.confirmed[i]?'Confirmed — waiting':'Confirm exact exchange';
-  $('trade-load').disabled=!allowed;
-  $('trade-prev').disabled=!allowed||!creel||creel.page===0;$('trade-next').disabled=!allowed||!creel||creel.page+1>=creel.pages;
+  $('trade-load').disabled=!allowed||locked;
+  $('trade-prev').disabled=!allowed||locked||!creel||creel.page===0;$('trade-next').disabled=!allowed||locked||!creel||creel.page+1>=creel.pages;
   $('trade-page').textContent=creel?'Creel page '+(creel.page+1)+' / '+creel.pages:'Load creel to select a fish.';
   if(shownCreel!==creel){
    shownCreel=creel;
@@ -82,12 +84,15 @@ export function createTradeUI($,send,nameFor,selfId,reachable,onInvite=()=>{},cl
  function answer(accept){const s=live();return !!s&&!s.accepted&&side(s)===1&&action('trade_answer',{accept},accept);}
  function cancel(){return action('trade_cancel',{},false);}
  function publish(){
-  const s=live(),d=draft();if(!s?.accepted||!validOffer(d)||sameOffer(d,own(s))||d.coins>state.coins||d.materials>state.materials)return false;
+  const s=live();if(!s?.accepted)return false;
+  const locked=s.confirmed[side(s)],d=locked?own(s):draft();
+  if(!validOffer(d)||(!locked&&sameOffer(d,own(s)))||d.coins>state.coins||d.materials>state.materials)return false;
   return action('trade_offer',{coins:d.coins,materials:d.materials,fish:d.fish?.selection??null});
  }
  function confirm(){const s=live();return !!s?.accepted&&!s.confirmed[side(s)]&&!s.offers.every(empty)&&sameOffer(draft(),own(s))&&action('trade_confirm');}
- function load(page=0){return !!live()?.accepted&&uint(page)&&ask('trade_creel',{page});}
+ function load(page=0){const s=live();return !!s?.accepted&&!s.confirmed[side(s)]&&uint(page)&&ask('trade_creel',{page});}
  function pick(value){
+  const s=live();if(!s?.accepted||s.confirmed[side(s)]||pending)return false;
   if(value==='none'){draftFish=null;render();return true;}
   if(!creel||value===''||!/^\d+$/.test(value))return false;
   const index=Number(value),f=creel.items[index-creel.page*8];if(!item(f)||!transferable(f[2]))return false;
