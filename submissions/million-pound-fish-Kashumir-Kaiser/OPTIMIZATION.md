@@ -92,6 +92,11 @@ Integrated: Linux batched receive, allocation-free reliable parsing, fixed send 
 - Since Rayon can migrate a viewer between workers across ticks, the simulation drains all rings to **send completion** after flushing producer batches, before the next tick. This preserves cross-tick submission ordering (UDP itself may reorder packets). A full ring may block a producer; the completion barrier intentionally gives up cross-tick asynchronous pipelining. The ring can reduce channel allocation and shared producer contention, but the wake, scanning and barrier costs can outweigh it; compare against inline, unbounded and bounded FIFO backends. `TIDE_TX_QUEUE` is ignored for ring mode. Ring capacity is per lane, not per sender.
 - Profiles tx-ring-8/32/128 and tx-ring-pools, using a positive --senders count. Included source-only wraparound/full/closed regression. Native execution deferred.
 
+## V1 continuation: direct STATE frame construction
+
+- `TIDE_TX_DIRECT_PACK=on` (off default). Monomorphized packet-writing backend reserves each complete STATE frame once, copies the initialized 9-byte header and checked contiguous 13-byte record spans into reserved storage, and publishes the frame with one length update. The safe backend retains extend_from_slice. No speculative read, fast-math, wire compression or payload truncation. Unsafe blocks are confined to writes into the pre-reserved destination; source ranges retain their bounds checks and the length is published only after complete initialization.
+- The existing 400-case exact packer regression now compares both safe and direct output to the prior reference, including large GSO splits and mixed reliable prefixes. Profiles tx-direct-pack and tx-direct-pools. Native regression/benchmark execution deferred. Modern compilers can already optimize slice copies well; this backend may not improve throughput on the target CPU.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

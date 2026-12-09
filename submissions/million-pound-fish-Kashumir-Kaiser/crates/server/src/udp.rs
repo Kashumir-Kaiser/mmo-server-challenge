@@ -46,6 +46,7 @@ struct UdpTuning {
     send_queue:usize,
     size_classes:bool,
     ring_capacity:usize,
+    direct_pack:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -58,6 +59,7 @@ impl UdpTuning {
         Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK"),
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
+            direct_pack:flag("TIDE_TX_DIRECT_PACK"),
             ring_capacity:std::env::var("TIDE_TX_RING").ok().map(|v|v.parse::<usize>()
                 .expect("TIDE_TX_RING integer")).unwrap_or(0),
             send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
@@ -1331,9 +1333,15 @@ impl Packer {
     /// datagram buffer. The count of each frame is known before its copy.
     #[cfg(test)]
     fn state(&mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],tick:u32) {
-        self.state_counted(records,runs,tick,runs.iter().map(|r|r.len()).sum());
+        self.state_counted(records,runs,tick,runs.iter().map(|r|r.len()).sum(),false);
     }
-    fn state_counted(&mut self, records: &[[u8; 13]], runs: &[std::ops::Range<usize>], tick: u32, mut remaining:usize) {
+    fn state_counted(&mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],tick:u32,remaining:usize,direct:bool) {
+        if direct{self.state_impl::<true>(records,runs,tick,remaining);}
+        else{self.state_impl::<false>(records,runs,tick,remaining);}
+    }
+    // Monomorphize both paths: the backend selection is outside the
+    // frame/span loops, not a branch on every copied record.
+    fn state_impl<const DIRECT:bool>(&mut self, records:&[[u8;13]],runs:&[std::ops::Range<usize>],tick:u32,mut remaining:usize) {
         let mut spans = runs.iter().cloned().filter(|r| !r.is_empty());
         let mut next = spans.next();
         let mut header = [0u8; 9];
@@ -1345,18 +1353,39 @@ impl Packer {
             let count = remaining.min(capacity);
             header[..2].copy_from_slice(&(7 + 13 * count as u16).to_le_bytes());
             header[7..9].copy_from_slice(&(count as u16).to_le_bytes());
-            self.buf.reserve(9 + 13 * count);
-            self.buf.extend_from_slice(&header);
-            let mut left = count;
-            while left != 0 {
-                let run = next.as_mut().expect("visibility run count");
-                let n = left.min(run.len());
-                self.buf.extend_from_slice(records[run.start..run.start+n].as_flattened());
-                run.start += n;
-                left -= n;
-                if run.is_empty() { next = spans.next(); }
+            let frame_len=9+13*count;
+            self.buf.reserve(frame_len);
+            let at=self.buf.len();
+            let dst=self.buf.as_mut_ptr();
+            let mut written=9;
+            if DIRECT {
+                // SAFETY: reserve provides at least frame_len writable
+                // bytes past len. Header is distinct initialized storage.
+                unsafe {std::ptr::copy_nonoverlapping(header.as_ptr(),dst.add(at),9);}
+            }else{self.buf.extend_from_slice(&header);}
+            let mut left=count;
+            while left!=0 {
+                let run=next.as_mut().expect("visibility run count");
+                let n=left.min(run.len());
+                let bytes=records[run.start..run.start+n].as_flattened();
+                if DIRECT {
+                    // SAFETY: n <= left, so written+bytes.len() never
+                    // exceeds frame_len. Source is bounds-checked and
+                    // disjoint from this owned packet buffer. No operation
+                    // in the direct branch can reallocate the destination.
+                    unsafe {std::ptr::copy_nonoverlapping(bytes.as_ptr(),dst.add(at+written),bytes.len());}
+                    written+=bytes.len();
+                }else{self.buf.extend_from_slice(bytes);}
+                run.start+=n;left-=n;
+                if run.is_empty(){next=spans.next();}
             }
-            remaining -= count;
+            if DIRECT {
+                // All frame bytes are initialized; expose them exactly
+                // once. If a checked source slice panics, len is unchanged.
+                debug_assert_eq!(written,frame_len);
+                unsafe {self.buf.set_len(at+frame_len);}
+            }
+            remaining-=count;
         }
         debug_assert!(next.is_none());
     }
@@ -1446,11 +1475,11 @@ pub fn send_tick(
         // In the experimental path RX can progress during the large copy.
         let (buf,segs)=if options.early_unlock {
             drop(st);
-            pk.state_counted(records,runs,tick,state_count);
+            pk.state_counted(records,runs,tick,state_count,options.direct_pack);
             pk.unrel(unrel);
             pk.finish()
         }else{
-            pk.state_counted(records,runs,tick,state_count);
+            pk.state_counted(records,runs,tick,state_count,options.direct_pack);
             pk.unrel(unrel);
             let packed=pk.finish();
             drop(st);
@@ -1605,6 +1634,7 @@ mod packing_tests {
             let hdr = (1,2,tick,4);
             let mut reference = Packer::new(Vec::new(),hdr);
             let mut actual = Packer::new(Vec::new(),hdr);
+            let mut direct=Packer::new(Vec::new(),hdr);
             let mut expected_header = Vec::new();
             put_data_header(&mut expected_header,1,2,tick,4,0,0);
             assert_eq!(actual.buf,expected_header);
@@ -1615,6 +1645,7 @@ mod packing_tests {
                 body.extend((0..rng.below(200)).map(|_|rng.below(256) as u8));
                 end(&mut body,at);
                 actual.rel(seq,&body);
+                direct.rel(seq,&body);
                 reference.rel(seq,&body);
             }
             let mut runs = Vec::new();
@@ -1627,13 +1658,17 @@ mod packing_tests {
             }
             old_state(&mut reference,&records,&runs,tick);
             actual.state(&records,&runs,tick);
+            direct.state_counted(&records,&runs,tick,runs.iter().map(|r|r.len()).sum(),true);
             let mut tail=Vec::new();
             let at=begin(&mut tail,S_TICK_END);
             tail.u32(tick).u32(0).f32(0.).f32(0.).u8(0).u8(0);
             end(&mut tail,at);
             reference.unrel(&tail);
             actual.unrel(&tail);
-            assert_eq!(actual.finish(),reference.finish(),"trial {trial}");
+            direct.unrel(&tail);
+            let expected=reference.finish();
+            assert_eq!(actual.finish(),expected,"safe trial {trial}");
+            assert_eq!(direct.finish(),expected,"direct trial {trial}");
         }
     }
 
