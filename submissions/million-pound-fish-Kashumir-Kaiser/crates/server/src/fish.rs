@@ -367,6 +367,182 @@ fn prune_invites(reverse: &mut ReverseInvites, f: &mut Fight, tick: u32) {
     });
 }
 
+// Emit directly into a reliable extension frame. Preserve the existing
+// JSON schema, including absent optional fight fields versus explicit nulls.
+fn fish_frame(message: &impl serde::Serialize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(128);
+    let at = tide::proto::begin(&mut bytes, 0xb1);
+    serde_json::to_writer(&mut bytes, message).unwrap();
+    tide::proto::end(&mut bytes, at);
+    bytes
+}
+
+// Production holds only encoded bytes, not intermediate JSON object trees.
+// Existing gameplay tests retain their Value-based assertions; typed messages
+// are decoded from the identical production encoder before those assertions.
+#[derive(Default, Debug)]
+pub struct FishOut {
+    #[cfg(not(test))]
+    frames: Vec<(u32, Vec<u8>)>,
+    #[cfg(test)]
+    values: Vec<(u32, Value)>,
+}
+impl FishOut {
+    fn emit(&mut self, id: u32, message: impl serde::Serialize) {
+        let bytes = fish_frame(&message);
+        #[cfg(not(test))]
+        self.frames.push((id, bytes));
+        #[cfg(test)]
+        {
+            assert_eq!(bytes[2], 0xb1);
+            assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]) as usize, bytes.len()-2);
+            self.values.push((id, serde_json::from_slice(&bytes[3..]).unwrap()));
+        }
+    }
+    // Compatibility path for less frequent messages still built with json!.
+    fn push(&mut self, (id, message): (u32, Value)) {
+        #[cfg(not(test))]
+        self.emit(id, message);
+        #[cfg(test)]
+        self.values.push((id, message));
+    }
+    fn take_frames(&mut self) -> Vec<(u32, Vec<u8>)> {
+        #[cfg(not(test))]
+        { std::mem::take(&mut self.frames) }
+        #[cfg(test)]
+        { self.values.drain(..).map(|(id, value)| (id, fish_frame(&value))).collect() }
+    }
+}
+#[cfg(test)]
+impl std::ops::Deref for FishOut {
+    type Target = Vec<(u32, Value)>;
+    fn deref(&self) -> &Self::Target { &self.values }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for FishOut {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.values }
+}
+
+#[derive(serde::Serialize)]
+struct NoticeMessage<'a> {
+    #[serde(rename = "type")] tag: &'static str,
+    text: &'a str,
+}
+#[derive(serde::Serialize)]
+struct RecordMessage<T> {
+    #[serde(rename = "type")] tag: &'static str,
+    record: T,
+}
+#[derive(serde::Serialize)]
+struct QuestRows<'a> {
+    #[serde(rename = "type")] tag: &'static str,
+    rows: &'a [[u32;5]],
+}
+#[derive(serde::Serialize)]
+struct InventoryMessage<'a> {
+    #[serde(rename = "type")] tag: &'static str,
+    quest: FirstFish,
+    school_quests: &'a [[u32;5]],
+    training_unlocks: u16,
+    boss_permits: u8,
+    boss_cleared: u8,
+    boss_ready: [u32;4],
+    supply_orders: u32,
+    learned_skills: u32,
+    skill_slots: [u8;4],
+    species_seen: u32,
+    regional_parts: [u32;4],
+    blueprints: u8,
+    fittings: u8,
+    fitting: u8,
+    kit: (u16,[u8;crate::tackle::SLOT_COUNT],u32,u8),
+    refine: (u32,[u8;4]),
+    boat: bool,
+    deep: bool,
+    ferry_fare: u64,
+    ferry_order: u32,
+    ferry_ticket: Option<u8>,
+    cash: u64,
+    material: u32,
+    blank: u8,
+    line: u8,
+    count: usize,
+    fish: Option<&'a (u32,u32,u8)>,
+    finish: Option<u32>,
+}
+#[derive(serde::Serialize)]
+struct BagMessage<'a> {
+    #[serde(rename = "type")] tag: &'static str,
+    page: usize,
+    pages: usize,
+    items: &'a [(u32,u32,u8)],
+}
+#[derive(serde::Serialize)]
+struct SkillMessage {
+    #[serde(rename = "type")] tag: &'static str,
+    round: u64,
+    focus: u8,
+    ready: [u32;4],
+    armed: u8,
+    evolved: bool,
+    streak: u8,
+    ward: u8,
+    last_applied: u8,
+    damage: u8,
+    misses: u8,
+    damage_limit: u8,
+}
+#[derive(serde::Serialize)]
+struct CombatMessage {
+    stamina: u32,
+    stamina_max: u32,
+    intensity: u8,
+    attack: crate::combat::Attack,
+    line: crate::combat::Line,
+    damage: u8,
+    damage_limit: u8,
+    recovery: [u8;2],
+    recovery_limit: u8,
+}
+#[derive(serde::Serialize)]
+struct CombatState {
+    #[serde(rename = "type")] tag: &'static str,
+    round: u64,
+    #[serde(skip_serializing_if = "Option::is_none")] source: Option<&'static str>,
+    combat: CombatMessage,
+}
+#[derive(serde::Serialize)]
+struct FightMessage<'a> {
+    #[serde(rename = "type")] tag: &'static str,
+    owner: u32,
+    members: &'a [[u32;3]],
+    round: u64,
+    seed: u16,
+    kind: u8,
+    phase: u8,
+    start: u32,
+    end: u32,
+    remaining: u32,
+    weight: u32,
+    species: u8,
+    boss: u8,
+    #[serde(skip_serializing_if = "Option::is_none")] crew_plan: Option<&'a [[u32;2]]>,
+    #[serde(skip_serializing_if = "Option::is_none")] access: Option<Access>,
+    #[serde(skip_serializing_if = "Option::is_none")] line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] duel: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] ascended: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] contract_run: Option<(u8,u8,bool)>,
+    #[serde(skip_serializing_if = "Option::is_none")] mastery_run: Option<(u8,bool)>,
+    #[serde(skip_serializing_if = "Option::is_none")] combat: Option<CombatMessage>,
+}
+struct CrewPlan {
+    rows: [[u32;2];5],
+    len: usize,
+}
+impl CrewPlan {
+    fn as_slice(&self) -> &[[u32;2]] { &self.rows[..self.len] }
+}
+
 #[derive(Default)]
 pub struct Fishery {
     fights: HashMap<u32, Fight>,
@@ -375,7 +551,7 @@ pub struct Fishery {
     invited_by: ReverseInvites,
     pub roles: HashMap<u32, (u32, u8)>,
     pub changed: Vec<u32>,
-    pub out: Vec<(u32, Value)>,
+    pub out: FishOut,
     next_round: u64,
     // Last successfully landed sighting per species; retained across account reconnects.
     roamer_claimed:[Option<u32>;4],
@@ -947,15 +1123,27 @@ impl Fishery {
         }
     }
     fn notice(&mut self, id: u32, text: &str) {
-        self.out.push((id, json!({"type":"notice","text":text})))
+        self.out.emit(id, NoticeMessage { tag: "notice", text })
     }
     fn inventory(&mut self, id: u32) {
         let g = &self.accounts[&self.tokens[&id]];
         let quests=g.master_quests.snapshot(g.quest_gear());
-        // Keep the original inventory payload within the reliable datagram bound.
-        // Send the extension immediately before its matching inventory snapshot.
-        self.out.push((id,json!({"type":"tide_contracts","rows":&quests[crate::quest::BASE_COUNT..]})));
-        self.out.push((id,json!({"type":"inventory","quest":g.first_fish,"school_quests":&quests[..crate::quest::BASE_COUNT],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)})));
+        // Keep the two messages in the original order and within REL_MAX.
+        self.out.emit(id, QuestRows { tag: "tide_contracts", rows: &quests[crate::quest::BASE_COUNT..] });
+        self.out.emit(id, InventoryMessage {
+            tag: "inventory", quest: g.first_fish, school_quests: &quests[..crate::quest::BASE_COUNT],
+            training_unlocks: g.master_quests.unlocks(), boss_permits: g.master_quests.permits(),
+            boss_cleared: g.bosses.cleared(), boss_ready: g.bosses.ready(),
+            supply_orders: g.supply_orders, learned_skills: g.learned_skills(),
+            skill_slots: g.skill_loadout.slots(), species_seen: g.species_seen,
+            regional_parts: g.regional_parts, blueprints: g.blueprints,
+            fittings: g.fittings.owned(), fitting: g.fittings.equipped(),
+            kit: g.tackle.snapshot(g.progression.rank), refine: g.tackle.refinement_snapshot(),
+            boat: g.first_fish==FirstFish::Complete, deep: g.first_fish==FirstFish::Complete&&g.blank>0,
+            ferry_fare: crate::harbor::FERRY_FARE, ferry_order: g.ferry_order, ferry_ticket: g.ferry_ticket,
+            cash: g.cash, material: g.material, blank: g.blank, line: g.line,
+            count: g.bag.len(), fish: g.bag.last(), finish: g.craft.map(|v|v.1),
+        });
     }
     fn ecology(&mut self,id:u32){
         let g=&self.accounts[&self.tokens[&id]];
@@ -963,11 +1151,11 @@ impl Fishery {
     }
     fn skiff(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].skiff.snapshot();
-        self.out.push((id,json!({"type":"skiff","record":record})));
+        self.out.emit(id,RecordMessage{tag:"skiff",record:record});
     }
     fn relics(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
-        self.out.push((id,json!({"type":"relics","record":record})));
+        self.out.emit(id,RecordMessage{tag:"relics",record:record});
     }
     fn legendary_titles(&mut self,id:u32){
         let g=&self.accounts[&self.tokens[&id]];
@@ -1153,23 +1341,27 @@ impl Fishery {
     }
     fn spirit(&mut self,id:u32){
         let record=self.accounts[&self.tokens[&id]].spirit.snapshot();
-        self.out.push((id,json!({"type":"spirit","record":record})));
+        self.out.emit(id,RecordMessage{tag:"spirit",record:record});
     }
     fn supplies(&mut self,id:u32){
         let stock=self.accounts[&self.tokens[&id]].supplies.snapshot();
-        self.out.push((id,json!({"type":"supplies","record":stock})));
+        self.out.emit(id,RecordMessage{tag:"supplies",record:stock});
     }
     fn progression(&mut self, id: u32) {
         let p=&self.accounts[&self.tokens[&id]].progression;
-        self.out.push((id,json!({"type":"progression","record":p})));
+        self.out.emit(id, RecordMessage { tag: "progression", record: p });
     }
-    fn skill_snapshot(round:u64,m:&Member,g:&Gear)->Value{
-        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"evolved":m.skills.armed_evolved,"streak":m.skills.streak,"ward":m.skills.ward,"last_applied":m.skills.last_applied,"damage":m.breaks,"misses":m.misses,"damage_limit":g.line_limit()})
+    fn skill_snapshot(round:u64,m:&Member,g:&Gear)->SkillMessage {
+        SkillMessage { tag:"skill_state", round, focus:m.skills.focus, ready:m.skills.ready,
+            armed:m.skills.armed, evolved:m.skills.armed_evolved, streak:m.skills.streak,
+            ward:m.skills.ward, last_applied:m.skills.last_applied, damage:m.breaks,
+            misses:m.misses, damage_limit:g.line_limit() }
     }
-    fn combat_snapshot(f:&Fight,m:&Member,g:&Gear)->Value{
-        json!({"stamina":f.remaining,"stamina_max":f.phase_max.max(f.remaining),
-            "intensity":f.combat.map_or(0,|p|p.intensity),"attack":f.attack,"line":m.combat,
-            "damage":m.breaks,"damage_limit":g.line_limit(),"recovery":[m.recovery.total,u8::from(m.recovery.this_round)],"recovery_limit":m.recovery.limit()})
+    fn combat_snapshot(f:&Fight,m:&Member,g:&Gear)->CombatMessage {
+        CombatMessage { stamina:f.remaining, stamina_max:f.phase_max.max(f.remaining),
+            intensity:f.combat.map_or(0,|p|p.intensity), attack:f.attack, line:m.combat,
+            damage:m.breaks, damage_limit:g.line_limit(), recovery:[m.recovery.total,u8::from(m.recovery.this_round)],
+            recovery_limit:m.recovery.limit() }
     }
     // Inspect and join use the same live admission rule. The line's mode and
     // party ID are fixed at cast. Party membership is checked again at joining.
@@ -1199,30 +1391,39 @@ impl Fishery {
         }).unwrap_or_else(||json!({"type":"line_access","target":target,"request":request,"line":null,"mode":null,"role":0,"reason":"That line is gone or out of reach.","slots":0,"reserved":0}));
         self.out.push((id,result));
     }
-    fn crew_plan(f:&Fight)->Option<Vec<[u32;2]>>{
+    fn crew_plan(f:&Fight)->Option<CrewPlan>{
         if f.duel||!f.members.iter().any(|m|m.role==2)||!f.members.iter().any(|m|m.role!=3&&m.skills.armed!=0){return None;}
-        Some(f.members.iter().filter(|m|m.role!=3).map(|m|[m.id,u32::from(m.skills.armed)]).collect())
+        let mut plan=CrewPlan { rows:[[0;2];5], len:0 };
+        for m in f.members.iter().filter(|m|m.role!=3) {
+            plan.rows[plan.len]=[m.id,u32::from(m.skills.armed)];plan.len+=1;
+        }
+        Some(plan)
     }
     fn broadcast(&mut self, f: &Fight) {
-        let ranks: Vec<_> = f
-            .members
-            .iter()
-            .map(|m| [m.id, m.role as u32, m.score])
-            .collect();
-        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
+        let mut ranks = [[0u32;3];5];
+        for (row,m) in ranks.iter_mut().zip(&f.members) {
+            *row=[m.id,u32::from(m.role),m.score];
+        }
+        let members=&ranks[..f.members.len()];
+        let boss=crate::bosses::by_species(f.species).map_or(0,|b|b.id);
         let plan=Self::crew_plan(f);
+        let restricted=f.access!=Access::Public;
         for m in &f.members {
             let g=&self.accounts[&self.tokens[&m.id]];
-            let mut personal=msg.clone();
-            if m.role!=3{if let Some(plan)=&plan{personal["crew_plan"]=json!(plan);}}
-            if f.access!=Access::Public{personal["access"]=json!(f.access);personal["line"]=json!(f.line);}
-            if f.duel{personal["duel"]=json!(true);}
-            if f.ascended{personal["ascended"]=json!(true);}
-            if let Some(run)=&f.contract{personal["contract_run"]=json!([run.charter.contract,m.contract_phases,run.combo]);}
-            if m.id==f.owner{if let Some(phases)=f.mastery_phases{personal["mastery_run"]=json!([phases,f.members.len()==1&&f.departed.is_empty()&&m.misses==0]);}}
-            if f.combat.is_some(){personal["combat"]=Self::combat_snapshot(f,m,g);}
-            self.out.push((m.id,personal));
-            if !f.duel&&(g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0){self.out.push((m.id,Self::skill_snapshot(f.round,m,g)));}
+            self.out.emit(m.id, FightMessage {
+                tag:"fight",owner:f.owner,members,round:f.round,seed:f.seed,kind:f.kind,
+                phase:f.phase,start:f.start,end:f.end,remaining:f.remaining,weight:f.weight,
+                species:f.species,boss,
+                crew_plan:if m.role!=3 {plan.as_ref().map(CrewPlan::as_slice)} else {None},
+                access:restricted.then_some(f.access),line:restricted.then_some(f.line),
+                duel:f.duel.then_some(true),ascended:f.ascended.then_some(true),
+                contract_run:f.contract.as_ref().map(|run|(run.charter.contract,m.contract_phases,run.combo)),
+                mastery_run:if m.id==f.owner {f.mastery_phases.map(|phases|(phases,f.members.len()==1&&f.departed.is_empty()&&m.misses==0))} else {None},
+                combat:f.combat.is_some().then(||Self::combat_snapshot(f,m,g)),
+            });
+            if !f.duel&&(g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0){
+                self.out.emit(m.id,Self::skill_snapshot(f.round,m,g));
+            }
         }
     }
     fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
@@ -1624,8 +1825,12 @@ impl Fishery {
                 let bag = &self.accounts[&self.tokens[&id]].bag;
                 let pages = bag.len().div_ceil(8).max(1);
                 let page = page.min(pages - 1);
-                let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
-                self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
+                let mut items=[(0u32,0u32,0u8);8];
+                let mut len=0;
+                for &fish in bag.iter().rev().skip(page * 8).take(8) {
+                    items[len]=fish;len+=1;
+                }
+                self.out.emit(id,BagMessage{tag:"bag",page,pages,items:&items[..len]});
             }
             Action::VoyageBoard{request}|Action::VoyageClaim{request,..}=>{
                 let claim=matches!(&action,Action::VoyageClaim{..});
@@ -2323,7 +2528,7 @@ impl Fishery {
                 }
                 let m=f.members.iter().find(|m|m.id==id).unwrap();
                 let g=&self.accounts[&self.tokens[&id]];
-                self.out.push((id,json!({"type":"combat_state","round":round,"combat":Self::combat_snapshot(f,m,g)})));
+                self.out.emit(id,CombatState{tag:"combat_state",round,source:None,combat:Self::combat_snapshot(f,m,g)});
             }
             Action::UseSkill { round,skill } => {
                 let Some(&(owner,role))=self.roles.get(&id)else{return self.notice(id,"Technique: Cast a line first.");};
@@ -2342,10 +2547,10 @@ impl Fishery {
                 if let Err(reason)=m.skills.activate_with_mastery(&g.skill_loadout,learned,skill,role,tick,g.progression.technique_discount(skill),g.progression.technique_mastered(skill)){
                     return self.notice(id,&format!("Technique: {reason}"));
                 }
-                self.out.push((id,Self::skill_snapshot(f.round,m,g)));
+                self.out.emit(id,Self::skill_snapshot(f.round,m,g));
                 if role!=3{
                     if let Some(plan)=Self::crew_plan(f){
-                        let msg=json!({"type":"crew_plan","round":f.round,"plans":plan});
+                        let msg=json!({"type":"crew_plan","round":f.round,"plans":plan.as_slice()});
                         for ally in f.members.iter().filter(|m|m.role!=3){self.out.push((ally.id,msg.clone()));}
                     }
                 }
@@ -2427,8 +2632,8 @@ impl Fishery {
                     Err(reason)=>{self.supplies(id);return self.notice(id,&format!("Supplies: {reason}"));},
                     Ok(amount)=>{
                         let m=f.members.iter().find(|m|m.id==id).unwrap();
-                        self.out.push((id,json!({"type":"combat_state","round":round,"source":"supply","combat":Self::combat_snapshot(f,m,g)})));
-                        self.out.push((id,Self::skill_snapshot(round,m,g)));
+                        self.out.emit(id,CombatState{tag:"combat_state",round,source:Some("supply"),combat:Self::combat_snapshot(f,m,g)});
+                        self.out.emit(id,Self::skill_snapshot(round,m,g));
                         self.supplies(id);self.notice(id,&format!("Supplies: {} recovered {amount}.",crate::supplies::name(item).unwrap()));
                     }
                 }
@@ -2929,17 +3134,7 @@ impl Worker {
                         .collect();
                     changed.clear();
                     game.changed = changed;
-                    let frames = game
-                        .out
-                        .drain(..)
-                        .map(|(id, msg)| {
-                            let mut out = vec![];
-                            let at = tide::proto::begin(&mut out, 0xb1);
-                            serde_json::to_writer(&mut out, &msg).unwrap();
-                            tide::proto::end(&mut out, at);
-                            (id, out)
-                        })
-                        .collect();
+                    let frames = game.out.take_frames();
                     let deadline = game.deadlines.first_key_value().map(|(&(t, _), _)| t);
                     if results
                         .send(Reply {
@@ -2986,6 +3181,69 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_inventory_and_bag_match_v1_json_schema() {
+        let mut game=Fishery::default();let mut rng=SplitMix64(81);let at=dock();
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        for state in 0..2 {
+            if state==1 {
+                let g=game.accounts.get_mut(&key).unwrap();
+                g.first_fish=FirstFish::Complete;g.cash=u64::MAX;g.material=u32::MAX;
+                g.blank=4;g.line=4;g.ferry_ticket=Some(4);g.ferry_order=17;
+                g.craft=Some((true,u32::MAX));g.bag=(0..10u32).map(|i|(i+100,i+10,1)).collect();
+                g.master_quests.test_max_snapshot();
+            }
+            let g=&game.accounts[&key];
+            let quests=g.master_quests.snapshot(g.quest_gear());
+            let reference=json!({"type":"inventory","quest":g.first_fish,"school_quests":&quests[..crate::quest::BASE_COUNT],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)});
+            let extra=json!({"type":"tide_contracts","rows":&quests[crate::quest::BASE_COUNT..]});
+            game.out.clear();game.inventory(1);
+            assert_eq!(game.out[0],(1,extra));assert_eq!(game.out[1],(1,reference));
+            for requested in [0,1,usize::MAX] {
+                let bag=&game.accounts[&key].bag;
+                let pages=bag.len().div_ceil(8).max(1);let page=requested.min(pages-1);
+                let items:Vec<_>=bag.iter().rev().skip(page*8).take(8).collect();
+                let expected=json!({"type":"bag","page":page,"pages":pages,"items":items});
+                game.act(1,at,None,Action::Bag{page:requested},2,false,&mut rng);
+                assert_eq!(game.out.last().unwrap().1,expected);
+            }
+        }
+    }
+
+    #[test]
+    fn typed_fight_optional_fields_and_wire_types_match_reference() {
+        // Mixed scalar types in tuple arrays are deliberate: do not turn
+        // booleans into integers, or omitted optional fields into null.
+        let ranks=[[1,1,10],[2,2,20],[3,3,30]];
+        let plan=[[1,5],[2,6]];
+        for bits in 0..64u32 {
+            let restricted=bits&1!=0;let duel=bits&2!=0;let ascended=bits&4!=0;
+            let contract=bits&8!=0;let mastery=bits&16!=0;let crew=bits&32!=0;
+            let msg=FightMessage{
+                tag:"fight",owner:1,members:&ranks,round:u64::MAX,seed:u16::MAX,kind:3,phase:1,
+                start:10,end:230,remaining:7,weight:1000,species:18,boss:1,
+                crew_plan:crew.then_some(plan.as_slice()),
+                access:restricted.then_some(Access::Private),line:restricted.then_some(99),
+                duel:duel.then_some(true),ascended:ascended.then_some(true),
+                contract_run:contract.then_some((3,5,true)),mastery_run:mastery.then_some((2,false)),combat:None,
+            };
+            let mut expected=json!({"type":"fight","owner":1,"members":ranks,"round":u64::MAX,
+                "seed":u16::MAX,"kind":3,"phase":1,"start":10,"end":230,"remaining":7,"weight":1000,"species":18,"boss":1});
+            if restricted{expected["access"]=json!("private");expected["line"]=json!(99);}
+            if duel{expected["duel"]=json!(true);}
+            if ascended{expected["ascended"]=json!(true);}
+            if contract{expected["contract_run"]=json!([3,5,true]);}
+            if mastery{expected["mastery_run"]=json!([2,false]);}
+            if crew{expected["crew_plan"]=json!(plan);}
+            let bytes=fish_frame(&msg);
+            assert_eq!(bytes[2],0xb1);
+            assert_eq!(u16::from_le_bytes([bytes[0],bytes[1]]) as usize,bytes.len()-2);
+            assert_eq!(serde_json::from_slice::<Value>(&bytes[3..]).unwrap(),expected);
+            assert!(bytes.len()<=tide::udp::REL_MAX);
+        }
+    }
+
     #[test]
     fn cast_index_matches_scan_at_edges_and_after_removals() {
         let mut rng = SplitMix64(84);
