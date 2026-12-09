@@ -152,6 +152,23 @@ Integrated: Linux batched receive, allocation-free reliable parsing, fixed send 
 - `TIDE_REL_BODY=vec|inline|slab` (vec default). Inline holds up to 23 body bytes in the existing queue element instead of allocating a separate Vec. Slab additionally shares one Arc<[u8]> for whole-frame chunks of a valid reliable stream larger than REL_MAX and at most 64 KiB; each chunk holds its original byte range and sequence number. Larger streams keep per-chunk storage. No protocol, frame boundaries, ACK, resend or logical backlog limit changes. Cumulative ACK can retain the already-acknowledged prefix of one partially acknowledged slab until its last shared chunk is released. Slab mode uses a second frame-split pass and atomic reference counts; compare rather than assume faster. The enlarged Body enum may affect even the vec control layout, so compare against the parent commit for exact layout isolation.
 - `TIDE_RX_FLAT_REORDER=on`: replace the receive-owned BTreeMap with a descending sorted flat Vec, capped at the same 64 pending entries. Binary-search inserts preserve the first accepted duplicate; in-order release normally pops the end without moving the remaining elements. Retains vector allocation between reorder bursts; adversarial reorder patterns may cause more shifts. RX uses the selected inline body mode, never retains borrowed datagram storage. Added rel-inline, rel-slab, rx-flat-reorder, rel-combined profiles and source parity regressions. Native execution deferred.
 
+## V1 continuation: compiler and allocator comparison tools
+
+- `tools/build_matrix.py` builds separate generic/native, fat/thin/off LTO, 1/4/16-codegen-unit and opt-level 2/3 release variants with Cargo environment overrides. Existing `Cargo.toml`, lockfile and competition `build.sh` are unchanged. Named LLVM CPU may replace native. Records compiler/host, commit, tracked source status, settings, binary SHA-256 and size. Keeps copied binaries; deletes isolated intermediate directories unless requested. With `--run`, compares all successfully built variants using the same unmodified local bot, runtime profile, worker settings and seeds, reversing order on alternating seeds. Failed builds/holds are recorded, not silently treated as passes. Build outputs are not portable if CPU-specific.
+- `tools/pgo.py` now accepts CPU, LTO, codegen-unit and opt-level settings and a selected runtime profile, with matching control/training/evaluation worker and sender configuration. Training and evaluation seeds remain disjoint. `bench.py --baseline-profile` applies the same runtime settings to a control binary. Optional `--server-preload` and `--baseline-preload` allow installed allocator shared libraries (e.g. jemalloc or mimalloc, supplied by the cloud user) to be compared on the identical binary, recording library hash. Explicit server-only preload; inherited preload removed from both processes. No allocator dependency or competition defaults changed.
+
+Examples from the submission directory:
+
+```sh
+python3 tools/build_matrix.py --list
+python3 tools/build_matrix.py --variants generic-fat native-fat native-thin native-off
+python3 tools/build_matrix.py --run --count 2000 --secs 300 --workers 6 --senders 2 --profile udp-split-combined
+python3 tools/pgo.py --target-cpu native --lto thin --codegen-units 1 --runtime-profile udp-split-combined --workers 6 --senders 2
+python3 tools/bench.py --profiles default baseline --baseline-profile default --server target/release/tide-server --baseline-server target/release/tide-server --server-preload /absolute/path/to/installed/allocator.so
+```
+
+Use an identical unmodified referee/load generator. Local runs share host resources; confirm finalists with the actual competition environment. No builds, PGO training, allocator or performance tests run in this session.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

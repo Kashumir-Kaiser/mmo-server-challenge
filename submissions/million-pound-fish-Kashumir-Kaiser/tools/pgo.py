@@ -9,6 +9,8 @@ import shlex
 import subprocess
 import sys
 
+from bench import PROFILES
+
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
 BENCH = ENTRY / "tools/bench.py"
@@ -48,6 +50,11 @@ def main():
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--target-cpu", default="generic",
                    help="generic, native, or a supported LLVM target CPU")
+    p.add_argument("--lto", choices=["fat", "thin", "off"], default="fat")
+    p.add_argument("--codegen-units", type=positive, default=1)
+    p.add_argument("--opt-level", type=int, choices=[2,3], default=3)
+    p.add_argument("--runtime-profile", choices=[x for x in PROFILES if x != "baseline"],
+                   default="default")
     p.add_argument("--train-count", type=positive, default=500)
     p.add_argument("--train-secs", type=positive, default=60)
     p.add_argument("--train-seeds", nargs="+", type=positive, default=[42,617,2027])
@@ -60,6 +67,10 @@ def main():
     p.add_argument("--server-cpus")
     p.add_argument("--bot-cpus")
     p.add_argument("--workers", type=positive)
+    p.add_argument("--senders", type=int)
+    p.add_argument("--bot-threads", type=positive)
+    for role in ("fan","io","send","sim","fish"):
+        p.add_argument("--pin-"+role)
     p.add_argument("--out", type=Path, default=ENTRY / "results/pgo" /
                    dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     a = p.parse_args()
@@ -75,8 +86,8 @@ def main():
         p.error("training and evaluation seeds must be unique and disjoint")
     if any(seed >= 1 << 64 for seed in a.train_seeds + a.eval_seeds):
         p.error("seeds must fit u64")
-    if a.port > 65520:
-        p.error("port must leave room for 16 sockets")
+    if a.port > 65520 or (a.senders is not None and a.senders < 0):
+        p.error("invalid port or sender count")
     out = a.out.resolve()
     bot = a.bot.resolve()
     if not bot.is_file():
@@ -94,6 +105,12 @@ def main():
     env = os.environ.copy()
     env.pop("LLVM_PROFILE_FILE", None)
     env.pop("TIDE_PGO_TRAIN", None)
+    env.pop("LD_PRELOAD", None)
+    env.pop("CARGO_BUILD_RUSTFLAGS", None)
+    env.pop("CARGO_BUILD_TARGET", None)
+    env["CARGO_PROFILE_RELEASE_LTO"] = a.lto
+    env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = str(a.codegen_units)
+    env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = str(a.opt_level)
     flags = ["-C", f"target-cpu={a.target_cpu}"]
     (out / "build-config.json").write_text(json.dumps({
         "rustc": version, "llvm_profdata": output([str(profdata),"--version"]),
@@ -111,8 +128,12 @@ def main():
         common += ["--server-cpus",a.server_cpus]
     if a.bot_cpus:
         common += ["--bot-cpus",a.bot_cpus]
+    for field in ("senders","bot_threads","pin_fan","pin_io","pin_send","pin_sim","pin_fish"):
+        val = getattr(a,field)
+        if val is not None:
+            common += ["--"+field.replace("_","-"),str(val)]
     run(common + ["--server",str(instrumented),"--profile-dir",str(raw),
-                  "--profiles","default","--count",str(a.train_count),
+                  "--profiles",a.runtime_profile,"--count",str(a.train_count),
                   "--secs",str(a.train_secs),"--seeds",
                   *map(str,a.train_seeds),"--out",str(out/"training")],env)
     profiles = sorted(raw.glob("*.profraw"))
@@ -125,7 +146,8 @@ def main():
     print(f"Baseline: {base}\nPGO:      {optimized}\nProfile:  {merged}",flush=True)
     if not a.skip_eval:
         run(common + ["--server",str(optimized),"--baseline-server",str(base),
-                      "--profiles","default","baseline","--count",str(a.eval_count),
+                      "--profiles",a.runtime_profile,"baseline","--baseline-profile",a.runtime_profile,
+                      "--count",str(a.eval_count),
                       "--secs",str(a.eval_secs),"--seeds",*map(str,a.eval_seeds),
                       "--out",str(out/"evaluation")],env)
     return 0

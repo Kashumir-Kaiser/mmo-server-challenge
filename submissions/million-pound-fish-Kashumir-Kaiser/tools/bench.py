@@ -195,7 +195,17 @@ def run_case(args, profile, seed, out):
     # Never let the caller's previous A/B settings leak into a new trial.
     for k in DEFAULT:
         env.pop(k, None)
-    settings = {} if profile == "baseline" else {**DEFAULT, **PROFILES[profile]}
+    if profile == "baseline":
+        settings = ({} if args.baseline_profile is None else
+                    {**DEFAULT, **PROFILES[args.baseline_profile]})
+    else:
+        settings = {**DEFAULT, **PROFILES[profile]}
+    # Allocator experiments are server-only. Clear inherited preload
+    # so the unmodified load generator is not accidentally changed.
+    env.pop("LD_PRELOAD", None)
+    preload = args.baseline_preload if profile == "baseline" else args.server_preload
+    if preload is not None:
+        settings["LD_PRELOAD"] = str(preload)
     for role in ("FAN","IO","SEND","SIM","FISH"):
         name = "TIDE_PIN_" + role
         env.pop(name,None)
@@ -236,6 +246,7 @@ def run_case(args, profile, seed, out):
         "settings": settings, "server": scmd, "bot": bcmd,
         "server_sha256": digest(server), "bot_sha256": digest(args.bot),
         "terrain_sha256": digest(args.terrain),
+        "allocator_preload_sha256": digest(preload) if preload is not None else None,
     }, indent=2) + "\n")
     row = {"profile": profile, "seed": seed, "count": args.count,
            "seconds": args.secs, "warmup": args.warmup}
@@ -252,9 +263,11 @@ def run_case(args, profile, seed, out):
                     # Official-style ramp warmup is one minute per 1000 bots.
                     timeout = args.secs + (args.count // 1000 + 2) * 60 + 180
                     try:
+                        bot_env = os.environ.copy()
+                        bot_env.pop("LD_PRELOAD", None)
                         code = subprocess.run(bcmd, stdout=bot_log,
                                               stderr=subprocess.STDOUT,
-                                              timeout=timeout).returncode
+                                              env=bot_env, timeout=timeout).returncode
                     except subprocess.TimeoutExpired:
                         row["status"] = "timeout"
         finally:
@@ -325,6 +338,12 @@ def main():
         p.add_argument("--pin-"+role, help="server role-specific CPU list (Linux)")
     p.add_argument("--server", type=Path, default=ENTRY / "target/release/tide-server")
     p.add_argument("--baseline-server", type=Path)
+    p.add_argument("--baseline-profile", choices=[x for x in PROFILES if x != "baseline"],
+                   help="use identical selected runtime settings on an older/control binary")
+    p.add_argument("--server-preload", type=Path,
+                   help="optional locally installed allocator .so, server only")
+    p.add_argument("--baseline-preload", type=Path,
+                   help="optional locally installed allocator .so, baseline server only")
     p.add_argument("--profile-dir", type=Path,
                    help="LLVM raw profile directory; training binaries only")
     p.add_argument("--bot", type=Path, default=ROOT / "target/release/tide-bot")
@@ -346,7 +365,8 @@ def main():
         p.error("seed must fit u64")
     if "baseline" in args.profiles and args.baseline_server is None:
         p.error("baseline profile requires --baseline-server")
-    for name in ("server", "baseline_server", "bot", "terrain", "out"):
+    for name in ("server", "baseline_server", "bot", "terrain", "out",
+                 "server_preload", "baseline_preload"):
         path = getattr(args, name)
         if path is not None:
             path = path.resolve()
