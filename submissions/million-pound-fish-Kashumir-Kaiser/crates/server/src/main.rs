@@ -35,6 +35,7 @@ mod specialist;
 mod legendary;
 mod festival;
 mod starter_economy;
+mod party;
 mod equipment;
 mod tackle;
 mod supplies;
