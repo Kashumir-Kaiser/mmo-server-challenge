@@ -20,7 +20,7 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon",
-           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_GRID_PARALLEL": "0", "TIDE_WORD_FAST": "off"}
+           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_RX_IDLE_INDEX": "off", "TIDE_RX_BATCH_CLOCK": "off", "TIDE_RX_READY_ONLY": "off", "TIDE_GRID_PARALLEL": "0", "TIDE_WORD_FAST": "off"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -73,6 +73,11 @@ PROFILES = {
     "rel-slab": {"TIDE_REL_BODY": "slab"},
     "rx-flat-reorder": {"TIDE_RX_FLAT_REORDER": "on"},
     "rx-direct-index": {"TIDE_RX_INDEX": "direct"},
+    "rx-idle-index": {"TIDE_RX_IDLE_INDEX": "on"},
+    "rx-idle-direct": {"TIDE_RX_IDLE_INDEX": "on", "TIDE_RX_INDEX": "direct"},
+    "rx-batch-clock": {"TIDE_RX_BATCH_CLOCK": "on"},
+    "rx-ready-only": {"TIDE_RX_READY_ONLY": "on", "TIDE_UDP_IO": "4"},
+    "rx-indexed-ready": {"TIDE_RX_IDLE_INDEX": "on", "TIDE_RX_BATCH_CLOCK": "on", "TIDE_RX_READY_ONLY": "on", "TIDE_RX_INDEX": "direct", "TIDE_RX_LAZY_LIMITS": "on", "TIDE_UDP_IO": "4"},
     "udp-buf-4m": {"TIDE_UDP_RCVBUF": "4194304", "TIDE_UDP_SNDBUF": "4194304"},
     "udp-buf-16m": {"TIDE_UDP_RCVBUF": "16777216", "TIDE_UDP_SNDBUF": "16777216"},
     "udp-buf-64m": {"TIDE_UDP_RCVBUF": "67108864", "TIDE_UDP_SNDBUF": "67108864"},

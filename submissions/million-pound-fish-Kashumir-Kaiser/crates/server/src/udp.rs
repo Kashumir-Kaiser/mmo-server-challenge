@@ -18,7 +18,7 @@ use mio::net::UdpSocket as MioUdp;
 use mio::{Events, Interest, Poll, Token, Waker};
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
@@ -61,6 +61,9 @@ struct UdpTuning {
     rx_budget:usize,
     poll_ms:u64,
     gro:bool,
+    idle_index:bool,
+    batch_clock:bool,
+    ready_only:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -83,6 +86,9 @@ impl UdpTuning {
             rx_budget:integer("TIDE_RX_BUDGET",256,64,8192),
             poll_ms:integer("TIDE_RX_POLL_MS",20,1,20) as u64,
             gro:flag("TIDE_RX_GRO"),
+            idle_index:flag("TIDE_RX_IDLE_INDEX"),
+            batch_clock:flag("TIDE_RX_BATCH_CLOCK"),
+            ready_only:flag("TIDE_RX_READY_ONLY"),
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
@@ -342,6 +348,11 @@ impl ReliableMailbox {
     }
 }
 
+// Only requested disconnects cross ownership. Ordinary RX, ACK and
+// timeout updates never acquire this notification lock.
+type KillQueue=Arc<Mutex<Vec<(SocketAddr,u32)>>>;
+struct KillNotice {conn:u32,queue:KillQueue}
+
 pub struct Session {
     pub id: u32,
     pub addr: SocketAddr,
@@ -349,6 +360,16 @@ pub struct Session {
     pub kill: AtomicBool,
     st: Mutex<SessState>,
     mailbox:ReliableMailbox,
+    kill_notice:Option<KillNotice>,
+}
+impl Session {
+    pub(crate) fn request_kill(&self) {
+        if let Some(notice)=&self.kill_notice {
+            if !self.kill.swap(true,Ordering::AcqRel) {
+                notice.queue.lock().unwrap().push((self.addr,notice.conn));
+            }
+        }else{self.kill.store(true,Ordering::Relaxed);}
+    }
 }
 
 /// The server's sockets, one per port. Fan-out workers send on them too.
@@ -646,6 +667,7 @@ struct Local {
     conn: u32,
     nonce: u64,
     last_rx: Instant,
+    idle_check:Option<Instant>,
     msgs: u32,
     bytes: usize,
     rate_epoch:u64,
@@ -746,6 +768,12 @@ impl RxSessions {
     fn remove(&mut self,addr:&SocketAddr)->Option<Local> {
         match self {Self::Hash(m)=>m.remove(addr),Self::Direct(m)=>m.remove(addr)}
     }
+    fn get_mut(&mut self,addr:&SocketAddr)->Option<&mut Local> {
+        match self {
+            Self::Hash(m)=>m.get_mut(addr),
+            Self::Direct(m)=>{let i=*m.addresses.get(addr)?;m.rows.get_mut(i)}
+        }
+    }
     fn reset_limits(&mut self) {
         let reset=|l:&mut Local|{l.msgs=0;l.bytes=0;};
         match self {
@@ -762,6 +790,50 @@ impl RxSessions {
     }
 }
 
+// One scheduled check per live address, never one entry per datagram.
+// A packet only refreshes last_rx. When its old deadline becomes due,
+// either expire exactly as the scan would (strict > 5 seconds), or
+// reschedule from the latest activity. Early disconnect removes the
+// existing entry, so churn cannot grow stale heap entries.
+#[derive(Default)]
+struct IdleIndex {
+    deadlines:BTreeSet<(Instant,SocketAddr)>,
+    kills:KillQueue,
+    notices:Vec<(SocketAddr,u32)>,
+}
+impl IdleIndex {
+    fn schedule(&mut self,addr:SocketAddr,last_rx:Instant)->Instant {
+        let deadline=last_rx+IDLE_TIMEOUT;
+        assert!(self.deadlines.insert((deadline,addr)),"duplicate idle deadline");
+        deadline
+    }
+    fn remove(&mut self,addr:SocketAddr,check:Option<Instant>) {
+        if let Some(check)=check{self.deadlines.remove(&(check,addr));}
+    }
+    fn collect(&mut self,sessions:&mut RxSessions,now:Instant,out:&mut Vec<SocketAddr>) {
+        while let Some(&(at,addr))=self.deadlines.first() {
+            // The reference uses now-last_rx > IDLE_TIMEOUT, not >=.
+            if at>=now{break;}
+            self.deadlines.pop_first();
+            let Some(l)=sessions.get_mut(&addr)else{continue;};
+            debug_assert_eq!(l.idle_check,Some(at));
+            if now-l.last_rx>IDLE_TIMEOUT||l.s.kill.load(Ordering::Acquire) {
+                l.idle_check=None;out.push(addr);
+            }else{
+                l.idle_check=Some(self.schedule(addr,l.last_rx));
+            }
+        }
+        // Reuse both vectors and hold the lock only for swapping. A
+        // stale notice after close/reconnect must not kill the new peer.
+        std::mem::swap(&mut *self.kills.lock().unwrap(),&mut self.notices);
+        for (addr,conn) in self.notices.drain(..) {
+            if sessions.get(&addr).is_some_and(|l|l.conn==conn&&l.s.kill.load(Ordering::Acquire)){
+                out.push(addr);
+            }
+        }
+    }
+}
+
 struct IoThread {
     idx: usize,
     sock: MioUdp,
@@ -774,6 +846,7 @@ struct IoThread {
     rate_epoch:u64,
     lazy_limits:bool,
     traffic:TrafficDelta,
+    idle:Option<IdleIndex>,
 }
 
 impl IoThread {
@@ -796,6 +869,7 @@ impl IoThread {
             rate_epoch:0,
             lazy_limits:tuning().lazy_limits,
             traffic:TrafficDelta::default(),
+            idle:tuning().idle_index.then(IdleIndex::default),
         }
     }
 
@@ -832,12 +906,15 @@ impl IoThread {
                     Ok(n)=>{
                         budget=budget.saturating_sub(n);
                         let mut bytes=0u64;
+                        // Timestamp a received syscall batch, not the
+                        // poll interval. Only validated DATA uses this.
+                        let received_at=tuning().batch_clock.then(Instant::now);
                         for i in 0..n {
                             if let Some((packets,addr))=batch.packets(i) {
                                 budget=budget.saturating_sub(packets.len().saturating_sub(1));
                                 for d in packets {
                                     bytes+=d.len() as u64;
-                                    self.on_datagram(d,addr);
+                                    self.on_datagram(d,addr,received_at);
                                 }
                             }
                         }
@@ -855,7 +932,7 @@ impl IoThread {
                 Ok((n,addr))=>{
                     budget-=1;
                     self.traffic.received(&self.stats,n as u64);
-                    self.on_datagram(&rx.buf[..n],addr);
+                    self.on_datagram(&rx.buf[..n],addr,None);
                 }
                 Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
                 Err(_)=>return false,
@@ -864,7 +941,8 @@ impl IoThread {
         true
     }
     fn sweep(&mut self,now:Instant,dead:&mut Vec<SocketAddr>) {
-        self.sessions.dead(now,dead);
+        if let Some(index)=self.idle.as_mut(){index.collect(&mut self.sessions,now,dead);}
+        else{self.sessions.dead(now,dead);}
         for a in dead.drain(..) {self.close(a,true);}
     }
     fn publish(&mut self) {
@@ -894,6 +972,7 @@ impl IoThread {
 
     fn close(&mut self, addr: SocketAddr, say_bye: bool) {
         if let Some(l) = self.sessions.remove(&addr) {
+            if let Some(index)=self.idle.as_mut(){index.remove(addr,l.idle_check);}
             if say_bye {
                 let mut d = [0u8; 5];
                 d[0] = K_BYE;
@@ -906,7 +985,7 @@ impl IoThread {
         }
     }
 
-    fn on_datagram(&mut self, d: &[u8], addr: SocketAddr) {
+    fn on_datagram(&mut self, d: &[u8], addr: SocketAddr, received_at:Option<Instant>) {
         if d.is_empty() {
             return;
         }
@@ -947,14 +1026,18 @@ impl IoThread {
                         next_seq:1,rx:RxReliable::new(),..Default::default()
                     }),
                     mailbox:ReliableMailbox::new(),
+                    kill_notice:self.idle.as_ref().map(|index|KillNotice{conn,queue:index.kills.clone()}),
                 });
+                let last_rx=Instant::now();
+                let idle_check=self.idle.as_mut().map(|index|index.schedule(addr,last_rx));
                 self.sessions.insert(
                     addr,
                     Local {
                         s: s.clone(),
                         conn,
                         nonce,
-                        last_rx: Instant::now(),
+                        last_rx,
+                        idle_check,
                         msgs: 0,
                         bytes: 0,
                         rate_epoch:self.rate_epoch,
@@ -971,7 +1054,10 @@ impl IoThread {
             K_DATA => {
                 let Some(data) = parse_client_data(d) else { return };
                 let Some(l)=self.sessions.data(&addr,data.session)else{return;};
-                l.last_rx = Instant::now();
+                // A CONNECT and its first DATA can share a batch. Never
+                // move a new session's timestamp backwards.
+                let now=received_at.unwrap_or_else(Instant::now);
+                l.last_rx=l.last_rx.max(now);
                 if self.lazy_limits {l.rate_window(self.rate_epoch);}
                 l.bytes += d.len();
                 let conn = l.conn;
@@ -1034,6 +1120,7 @@ fn run_group(mut ports:Vec<IoThread>,mut poll:Poll,h:Arc<IoHandle>) {
     let mut last_sweep=Instant::now();
     let mut first=0usize;
     let mut pending=false;
+    let mut ready=vec![false;ports.len()];
     // Bounded round-robin service. Draining every socket also handles
     // edge-triggered readiness after a budget-limited receive. If any
     // port might still have packets, the next poll must not sleep.
@@ -1048,9 +1135,22 @@ fn run_group(mut ports:Vec<IoThread>,mut poll:Poll,h:Arc<IoHandle>) {
         }
         pending=false;
         let n=ports.len();
+        if cfg.ready_only {
+            for event in &events {
+                if let Some(flag)=ready.get_mut(event.token().0){*flag=true;}
+            }
+            // Periodic recovery probe retains the old all-port behavior
+            // after a non-WouldBlock socket error or a missed notification.
+            if last_sweep.elapsed()>=Duration::from_millis(50){ready.fill(true);}
+        }
         for i in 0..n {
-            let port=&mut ports[(first+i)%n];
-            pending|=port.receive(&mut rx,per_port_budget);
+            let idx=(first+i)%n;
+            if cfg.ready_only&&!ready[idx]{continue;}
+            let exhausted=ports[idx].receive(&mut rx,per_port_budget);
+            // Edge-triggered readiness is retained until receive drains
+            // or errors. A budget-limited port is never stranded asleep.
+            ready[idx]=exhausted;
+            pending|=exhausted;
         }
         first=(first+1)%n;
         let now=Instant::now();
@@ -1748,7 +1848,7 @@ pub fn send_tick(
         // the client stopped acking: drop it
         st.resend.wait=0;
         stats.slow_kicks.fetch_add(1, Ordering::Relaxed);
-        s.kill.store(true, Ordering::Relaxed);
+        s.request_kill();
         return 0;
     }
     let recv_next=if split{s.mailbox.recv_next.load(Ordering::Acquire)}else{st.rx.next};
@@ -2101,8 +2201,8 @@ mod packing_tests {
     fn direct_receive_index_checks_full_address_and_cookie_under_collisions_and_reuse() {
         fn local(addr:SocketAddr,id:u32,conn:u32)->Local {
             Local{s:Arc::new(Session{id,addr,sock:0,kill:AtomicBool::new(false),
-                st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new()}),
-                conn,nonce:0,last_rx:Instant::now(),msgs:1,bytes:11,rate_epoch:0,rx:None}
+                st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),kill_notice:None}),
+                conn,nonce:0,last_rx:Instant::now(),idle_check:None,msgs:1,bytes:11,rate_epoch:0,rx:None}
         }
         let mut control=RxSessions::new(false);
         let mut direct=RxSessions::new(true);
@@ -2139,6 +2239,66 @@ mod packing_tests {
         direct.insert(v6,local(v6,7,321));
         assert_eq!(direct.data(&v6,7).unwrap().conn,321);
         assert_ne!(direct.data(&addresses[0],7).unwrap().conn,321);
+    }
+
+    #[test]
+    fn idle_index_matches_scan_for_refresh_expiry_kill_and_reconnect() {
+        for direct in [false,true] {
+            let origin=Instant::now();
+            let mut sessions=RxSessions::new(direct);
+            let mut index=IdleIndex::default();
+            let mut dead=Vec::new();
+            let mut reference=Vec::new();
+            for i in 0..256u32 {
+                let addr=SocketAddr::from(([127,0,0,1],10000+i as u16));
+                let last_rx=origin+Duration::from_millis(i as u64);
+                let check=index.schedule(addr,last_rx);
+                sessions.insert(addr,Local{
+                    s:Arc::new(Session{id:i*2+1,addr,sock:0,kill:AtomicBool::new(false),
+                        st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),
+                        kill_notice:Some(KillNotice{conn:i,queue:index.kills.clone()})}),
+                    conn:i,nonce:0,last_rx,idle_check:Some(check),msgs:0,bytes:0,rate_epoch:0,rx:None,
+                });
+            }
+            // Remove one live session, queue a stale external request,
+            // then reconnect at the same address with a distinct conn.
+            let reused=SocketAddr::from(([127,0,0,1],10000));
+            let old=sessions.remove(&reused).unwrap();
+            index.remove(reused,old.idle_check);
+            old.s.request_kill();old.s.request_kill();
+            let check=index.schedule(reused,origin);
+            sessions.insert(reused,Local{
+                s:Arc::new(Session{id:999,addr:reused,sock:0,kill:AtomicBool::new(false),
+                    st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),
+                    kill_notice:Some(KillNotice{conn:999,queue:index.kills.clone()})}),
+                conn:999,nonce:0,last_rx:origin,idle_check:Some(check),msgs:0,bytes:0,rate_epoch:0,rx:None,
+            });
+            for step in 0..240u64 {
+                let now=origin+Duration::from_millis(step*50);
+                for i in 1..256u32 {
+                    let addr=SocketAddr::from(([127,0,0,1],10000+i as u16));
+                    if let Some(l)=sessions.get_mut(&addr) {
+                        if l.last_rx<=now && i%3==0 && step%5==0{l.last_rx=now;}
+                        if i%11==0&&step==20{l.s.request_kill();l.s.request_kill();}
+                    }
+                }
+                // The first few artificial sweeps precede some join
+                // timestamps. Instant subtraction saturates; the index
+                // must still never expire a future timestamp.
+                sessions.dead(now,&mut reference);
+                index.collect(&mut sessions,now,&mut dead);
+                dead.sort_unstable();dead.dedup();reference.sort_unstable();
+                assert_eq!(dead,reference,"direct={direct} step={step}");
+                for addr in dead.drain(..) {
+                    let l=sessions.remove(&addr).unwrap();index.remove(addr,l.idle_check);
+                }
+                reference.clear();
+                let count=match &sessions{RxSessions::Hash(m)=>m.len(),RxSessions::Direct(m)=>m.rows.len()};
+                assert_eq!(index.deadlines.len(),count);
+                if step==100{assert!(sessions.get(&reused).is_some(),"exact 5s boundary");}
+                if step==101{assert!(sessions.get(&reused).is_none());}
+            }
+        }
     }
 
     #[test]

@@ -61,7 +61,7 @@ impl Peer {
     pub fn kill(&self) {
         match self {
             Peer::Tcp(c) => c.kill.store(true, Ordering::Relaxed),
-            Peer::Udp(s) => s.kill.store(true, Ordering::Relaxed),
+            Peer::Udp(s) => s.request_kill(),
         }
     }
 }
