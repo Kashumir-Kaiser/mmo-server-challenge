@@ -34,9 +34,9 @@
           "coins": 20,
           "materials": 1,
           "deal": {
-            "item": 1,
+            "item": 4,
             "quantity": 2,
-            "coins": 20,
+            "coins": 56,
             "rank": 1
           }
         }
