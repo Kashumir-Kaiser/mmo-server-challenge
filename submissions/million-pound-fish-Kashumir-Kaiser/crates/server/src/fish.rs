@@ -743,7 +743,7 @@ impl Fishery {
         self.out.push((id,result));
     }
     fn crew_plan(f:&Fight)->Option<Vec<[u32;2]>>{
-        if f.duel||!f.members.iter().any(|m|m.role==2){return None;}
+        if f.duel||!f.members.iter().any(|m|m.role==2)||!f.members.iter().any(|m|m.role!=3&&m.skills.armed!=0){return None;}
         Some(f.members.iter().filter(|m|m.role!=3).map(|m|[m.id,u32::from(m.skills.armed)]).collect())
     }
     fn broadcast(&mut self, f: &Fight) {
