@@ -500,3 +500,6 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 
 /* Stage 8.9: explicit published offers and separate editable drafts. */
 .trade-offers,.trade-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:6px 0}.trade-offers article{padding:7px;border:1px solid #75958b;border-radius:4px;background:#24454b;overflow-wrap:anywhere}.trade-offers article p{font-size:.8rem;margin:4px 0}.trade-offers article small{color:#e8cb94}.trade-fields label{min-width:0;font-size:.8rem}.trade-fields input{box-sizing:border-box;display:block;width:100%;margin-top:3px;padding:7px;background:#152f35;color:#f6e8c4;border:1px solid #78958e;border-radius:4px;font:inherit}#trade-draft{font-size:.8rem;color:#e8cb94}#trade-feedback{overflow-wrap:anywhere}
+
+/* Voyage board: bounded progress and clear rollover times. */
+.voyage-card{margin:6px 0 10px}.voyage-card p{margin:4px 0;font-size:.83em}.voyage-card progress{width:100%;height:8px;accent-color:#d7b776;margin:5px 0}.voyage-card small{display:block;color:#d5d1b1}.voyage-card button{margin-top:6px}#voyage-feedback{font-size:.82em;color:#dfcca3}

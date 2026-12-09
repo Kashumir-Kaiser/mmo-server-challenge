@@ -118,6 +118,8 @@ pub enum Action {
     ExchangeAssociation { region:u8, pack:u8, revision:u32, request:u32 },
     DeliverVillage { offer:u8, window:u32, revision:u32, index:usize },
     AtlasRecords { region:u8, request:u32 },
+    VoyageBoard { request:u32 },
+    VoyageClaim { slot:u8, window:u32, request:u32 },
     ClaimCollection { collection:u8, request:u32, region:u8 },
     Sell { revision: u32, index: usize },
     Harvest { revision: u32, index: usize },
@@ -189,6 +191,7 @@ struct Gear {
     supplies:crate::supplies::Stock,
     spirit:crate::spirit::Stock,
     records:crate::records::Book,
+    voyages:crate::voyages::Book,
     village:crate::village::Book,
     association:crate::association::Book,
     tavern:crate::tavern::Book,
@@ -234,6 +237,7 @@ struct Member {
 struct Fight {
     owner: u32,
     line:u64,
+    cast_tick:u32,
     access:Access,
     duel:bool,
     tournament:Option<crate::tournament::Run>,
@@ -637,7 +641,7 @@ impl Fishery {
             self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
-        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,place,members,
+        let f=Fight{owner,line:self.next_round+1,cast_tick:tick,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,place,members,
             invites:HashMap::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
@@ -855,6 +859,10 @@ impl Fishery {
     fn village_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let book=&self.accounts[&self.tokens[&id]].village;let window=crate::village::window(tick);
         self.out.push((id,json!({"type":"village_board","region":region,"request":request,"window":window,"standing":book.standing(),"claimed":book.claimed(region,window)})));
+    }
+    fn voyage_board(&mut self,id:u32,request:u32,tick:u32){
+        let g=&self.accounts[&self.tokens[&id]];
+        self.out.push((id,json!({"type":"voyage_board","request":request,"tick":tick,"licensed":g.first_fish==FirstFish::Complete,"rows":g.voyages.rows(tick)})));
     }
     fn atlas_records(&mut self,id:u32,region:u8,request:u32){
         if region>=6{return;}
@@ -1250,6 +1258,21 @@ impl Fishery {
                 let page = page.min(pages - 1);
                 let items: Vec<_> = bag.iter().rev().skip(page * 8).take(8).collect();
                 self.out.push((id, json!({"type":"bag","page":page,"pages":pages,"items":items})));
+            }
+            Action::VoyageBoard{request}|Action::VoyageClaim{request,..}=>{
+                let claim=matches!(&action,Action::VoyageClaim{..});
+                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().voyages.allow(tick,claim){
+                    return self.notice(id,"Voyage: Wait a moment before requesting again.");
+                }
+                if let Action::VoyageClaim{slot,window,..}=action{
+                    let result=if !place.still||self.roles.contains_key(&id){Err("Stand still outside an encounter.")}else{
+                        let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                        g.voyages.claim(slot,window,tick,g.first_fish==FirstFish::Complete,&mut g.cash,&mut g.material)
+                    };
+                    if result.is_ok(){self.inventory(id);}
+                    self.voyage_board(id,request,tick);
+                    match result{Ok(())=>self.notice(id,"Voyage: Contract reward claimed."),Err(reason)=>self.notice(id,&format!("Voyage: {reason}"))}
+                }else{self.voyage_board(id,request,tick);}
             }
             Action::AtlasRecords{region,request}=>self.atlas_records(id,region,request),
             Action::ClaimCollection{collection,request,region}=>{
@@ -1730,6 +1753,7 @@ impl Fishery {
                 let f = Fight {
                     owner: id,
                     line:self.next_round+1,
+                    cast_tick:tick,
                     access,party,duel:false,
                     tournament:self.tournaments.start(&self.tokens[&id],fish.species,tick),
                     ranking:self.rankings.start(&self.tokens[&id],party.and_then(|_|self.parties.identity(&self.tokens[&id])),tick),
@@ -2353,6 +2377,7 @@ impl Fishery {
                 if ranked_crew{g.ranking_career.crew();}
                 let solo_crown=g.crown.credit_solo(credit,f.members.len()==1&&f.departed.is_empty());
                 g.records.credit(credit);
+                if g.first_fish==FirstFish::Complete{g.voyages.credit(credit,m.misses,f.cast_tick,tick);}
                 g.association.credit(credit);
                 g.association.credit_rival(credit,tick);
                 g.tavern.credit_favor(credit,u32::from(m.misses));
@@ -3815,6 +3840,36 @@ mod tests {
         game.act(2,shop,None,Action::VillageBoard{region:1,request:9},6002,false,&mut rng);
         let v=&game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="village_board").unwrap().1;
         assert_eq!(v["standing"],json!([0,1,0,0,0]));assert_eq!(v["window"],1);assert_eq!(v["claimed"],0);
+    }
+    #[test]
+    fn voyages_use_actual_settlement_and_account_windows(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(1007);let at=dock();
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();game.accounts.get_mut(&key).unwrap().first_fish=FirstFish::Complete;
+        game.act(1,at,None,Action::VoyageClaim{slot:0,window:0,request:1},1,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,0);
+        game.act(1,at,None,Action::Cast,2,false,&mut rng);game.leave(1);
+        assert_eq!(game.accounts[&key].voyages.rows(2),[(0,false);4]);
+        for i in 0..6{
+            let tick=40+i*30;game.act(1,at,None,Action::Cast,tick,false,&mut rng);
+            {let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));}
+            game.resolve(1,tick+20,&mut rng);
+        }
+        assert_eq!(game.accounts[&key].voyages.rows(220)[0],(6,false));
+        game.act(1,Place{still:false,..at},None,Action::VoyageClaim{slot:0,window:0,request:2},240,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,0);
+        game.act(1,at,None,Action::VoyageClaim{slot:0,window:0,request:3},260,false,&mut rng);
+        game.act(1,at,None,Action::VoyageClaim{slot:0,window:0,request:4},280,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,90);
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key.clone())},300,false,&mut rng);
+        game.act(2,at,None,Action::VoyageBoard{request:5},301,false,&mut rng);
+        let msg=&game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="voyage_board").unwrap().1;
+        assert_eq!(msg["rows"][0],json!([6,true]));
+        game.act(2,at,None,Action::Cast,35999,false,&mut rng);
+        {let f=game.fights.get_mut(&2).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));}
+        game.resolve(2,36020,&mut rng);
+        assert_eq!(game.accounts[&key].voyages.rows(36020)[0],(0,false));
+        assert_eq!(game.accounts[&key].cash,90);
     }
     #[test]
     fn atlas_records_follow_settlement_not_creel_and_rewards_are_one_time(){

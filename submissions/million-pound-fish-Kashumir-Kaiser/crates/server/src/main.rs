@@ -28,6 +28,7 @@ mod roamers;
 mod field;
 mod spirit;
 mod records;
+mod voyages;
 mod village;
 mod association;
 mod tavern;

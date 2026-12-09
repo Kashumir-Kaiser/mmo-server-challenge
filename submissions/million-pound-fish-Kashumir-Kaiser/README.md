@@ -392,6 +392,19 @@ Four optional advanced rematches reuse the original regional challenge waters, p
 
 All four use intensity 4 and their own signature attack cycles every other round. Their phase quality thresholds are 115/120/125; weaker hits remove at most one stamina. The third phase has extra miss damage and one extra pull for sufficiently precise hits. Normal Jade paired-hit bonuses remain. Successful owner victories pay a one-time account reward to the productive owner and qualifying surviving invited helpers with at least 5% contribution; intruders receive no ascended title or bonus. The fish retains its normal species ID, weight, sale value and material yield. Repeat victories pay normal loot only; no additional rank XP or repeatable ascended bonus. A compact four-bit title mask is delivered with the existing legendary title message on reconnect and first clear. Boss reset in developer mode also resets the ascended record. No new world instances or per-tick work. Initial budgets and rewards are provisional design choices.
 
+## Repeatable voyage contracts (Stage 10.1)
+
+Open the Angler's ledger (I), Voyages tab after earning the skiff license. A game-day is 36,000 ticks (30 minutes of server uptime at 20 Hz), and a game-week is seven days (252,000 ticks / 3.5 hours). These are not real calendar days. Every licensed account tracks four contracts automatically, with no acceptance or background timer:
+
+| Contract | Objective | Reward |
+| --- | --- | --- |
+| The Daily Haul | Personally land six qualifying fish | 90 coins, 2 materials |
+| Waters of the Day | Land three fish with zero missed checks in the rotating habitat (all six habitats cycle) | 140 coins, 3 materials |
+| Myriad Waters | Personally land twelve distinct exact species within the week | 350 coins, 8 materials |
+| Legendary bounty | Land the featured guardian, roaming giant or Leviathan; qualified surviving invited helpers also count | 260–650 coins, 6–12 materials |
+
+The weekly bounty cycles through species 18–21, 50–53, then 17. Personal goals require a productive owner victory; bounty helpers must meet the existing 5% contribution floor. Purchased fish, stolen catches, abandoned or snapped lines, duels, unlicensed accounts and encounters spanning a rollover cannot earn the corresponding window's credit. A daily rollover does not reset the weekly record. Counts saturate, exact species use a single 64-bit mask, and stale claim windows are rejected. Reward claims are once per slot and window, checked atomically for overflow. Unclaimed rewards expire at rollover. Board reads occur on opening, manual refresh, a visible payout or a visible rollover, never as a background poll. State survives reconnect only, consistent with all other account progress. No new per-tick simulation, RNG, inventory frame extension or core protocol change. Rewards and cycle lengths are initial design choices.
+
 ## Ocean Sovereign recognition (Stage 9.5)
 
 Fishing Immortal (Điếu Tiên, rank 8) remains the highest cultivation rank. An optional final distinction, Ocean Sovereign (Vạn Hải Điếu Tiên), recognizes the complete endgame journey rather than adding another stat tier. Open Fishing cultivation in the ledger to view the four authoritative requirements: hold Fishing Immortal with a skiff license, max all four school masteries (150 XP each), earn all four Ascended Guardian titles, and personally land a Million-Pound Leviathan on a strictly solo line. A second admitted angler permanently invalidates solo proof for that cast, even if they depart or snap. Invitations alone do not. Only successful settlement after the verified Final Cast can record the proof; assisted catches, crew victories, purchased fish, ordinary species, unfinished casts and developer inventory grants cannot substitute.
