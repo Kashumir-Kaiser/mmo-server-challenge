@@ -70,6 +70,19 @@ fn all_lanes(n:usize)->u16 {
     ((1u32<<n)-1) as u16
 }
 
+// The three non-due phases have the identical coordinate window.
+#[derive(Clone,Copy)]
+struct Window {
+    lo:usize,hi:usize,ly:u32,hy:u32,radius_sq:f32,
+}
+impl Window {
+    #[inline]
+    fn new(x:f32,y:f32,radius:f32)->Self {
+        Self {lo:cell(x-radius) as usize,hi:cell(x+radius) as usize,
+            ly:cell(y-radius),hy:cell(y+radius),radius_sq:radius*radius}
+    }
+}
+
 // Cap the dense allocation independently of lifetime connection count.
 // Higher stable IDs use the sparse fallback; IDs are never aliased to slots.
 const DENSE_IDS: u32 = 65_536;
@@ -551,16 +564,14 @@ impl View {
         let mut candidates = 0;
         let due = tick as usize % PHASES;
         let bounded=grid.cell_bounds.enabled();
-        let cx=cell(p.x) as usize;
-        let cy=cell(p.y) as usize;
+        let (cx,cy)=if bounded {(cell(p.x) as usize,cell(p.y) as usize)}else{(0,0)};
+        let near=Window::new(p.x,p.y,50.);
+        let far=Window::new(p.x,p.y,155.);
         for phase in 0..PHASES {
             let is_due = phase == due;
-            let radius: f32 = if is_due { 155. } else { 50. };
-            let radius_sq = radius * radius;
-            let lo = cell(p.x - radius) as usize;
-            let hi = cell(p.x + radius) as usize;
+            let Window{lo,hi,ly,hy,radius_sq}=if is_due {far}else{near};
             let known = &mut self.known[phase];
-            for y in cell(p.y - radius)..=cell(p.y + radius) {
+            for y in ly..=hy {
                 let row = phase * SIDE + y as usize;
                 let mut full=None;
                 let (a,b)=if bounded {
@@ -579,6 +590,7 @@ impl View {
                 } else {grid.range(row,lo,hi)};
                 candidates += b - a;
                 let mut spans=[(a,b,false),(b,b,false),(b,b,false)];
+                let mut span_count=1;
                 // In small rows the exact SIMD/scalar path is cheaper than
                 // a second prefix lookup. Do not split them.
                 if b-a>=LANES {
@@ -593,11 +605,12 @@ impl View {
                             let fb=fb.clamp(fa,b);
                             if fa<fb {
                                 spans=[(a,fa,false),(fa,fb,true),(fb,b,false)];
+                                span_count=3;
                             }
                         }
                     }
                 }
-                for (start,stop,accepted) in spans {
+                for &(start,stop,accepted) in &spans[..span_count] {
                 // Align full blocks only for the optional word backend.
                 let mut base = start;
                 while base < stop {

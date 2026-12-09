@@ -537,6 +537,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "visibility A/B microbenchmark; run release with --ignored --nocapture"]
+    fn benchmark_cell_bounds() {
+        // Compare the complete View::build path (membership, fresh info,
+        // departures and run construction), not only distance arithmetic.
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut rng=SplitMix64(734);
+        for id in 0..4096u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+        }
+        for spread in [200u32,1000,10000] {
+            for p in w.players.iter_mut().flatten() {
+                p.x=5000.-spread as f32/2.+rng.below(spread*100+1) as f32/100.;
+                p.y=5000.-spread as f32/2.+rng.below(spread*100+1) as f32/100.;
+            }
+            w.grid.rebuild(&w.players);
+            for enabled in [false,true,true,false] {
+                w.grid.force_cell_bounds(enabled);
+                let mut views:Vec<View>=(0..128).map(|_|View::default()).collect();
+                // Warm the visibility sets before timing steady state.
+                for tick in 0..8 {
+                    for (i,v) in views.iter_mut().enumerate() {
+                        v.events.clear();v.build(w.players[i].as_ref().unwrap(),&w.players,&w.grid,tick);
+                    }
+                }
+                let mut candidates=0usize;let mut emitted=0usize;
+                let start=Instant::now();
+                for tick in 8..72 {
+                    for (i,v) in views.iter_mut().enumerate() {
+                        v.events.clear();
+                        candidates+=v.build(w.players[i].as_ref().unwrap(),&w.players,&w.grid,tick);
+                        emitted+=v.runs.iter().map(|r|r.len()).sum::<usize>();
+                        std::hint::black_box((&v.events,&v.runs,&v.tail));
+                    }
+                }
+                eprintln!("cell_bounds={enabled} spread={spread} candidates={candidates} emitted={emitted} elapsed={:?}",start.elapsed());
+            }
+        }
+    }
+
+    #[test]
     fn cross_layer_visibility_and_churn() {
         let mut w = World::new(42, TerrainMap::open());
         for id in 1..=2 {
