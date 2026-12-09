@@ -467,6 +467,50 @@ fn prefetch_row<T>(rows:&[T],slot:usize) {
     let _=(rows,slot);
 }
 
+// A snapshot's output arrays are indexed by sorted position, so
+// disjoint mutable slices allow safe parallel publication without locks,
+// atomics, temporary per-worker copies, or unsafely initialized vectors.
+#[derive(Clone,Copy)]
+struct SnapshotParallel(usize);
+impl Default for SnapshotParallel {
+    fn default()->Self {
+        let n=std::env::var("TIDE_GRID_PARALLEL").ok().map(|s|s.parse::<usize>()
+            .expect("TIDE_GRID_PARALLEL integer")).unwrap_or(0);
+        assert!(matches!(n,0|1024|4096|8192),"TIDE_GRID_PARALLEL must be 0, 1024, 4096 or 8192");
+        Self(n)
+    }
+}
+#[derive(Clone,Copy)]
+enum SnapshotSource<'a> {
+    Full(&'a[Record]),Compact(&'a[CompactRecord]),Packed(&'a[u64]),
+}
+impl SnapshotSource<'_> {
+    #[inline]
+    fn len(self)->usize {
+        match self {Self::Full(r)=>r.len(),Self::Compact(r)=>r.len(),Self::Packed(r)=>r.len()}
+    }
+    #[inline]
+    fn record(self,i:usize,players:&[Option<Player>])->Record {
+        let r=match self {
+            Self::Full(r)=>return r[i],
+            Self::Compact(r)=>r[i],
+            Self::Packed(r)=>unpack_record(r[i]),
+        };
+        let p=players[r.slot].as_ref().expect("live snapshot row");
+        debug_assert_eq!(p.id,r.id);
+        Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()}
+    }
+}
+#[inline]
+fn encode_state_record(p:Record)->[u8;13] {
+    let mut wire=[0;13];
+    wire[..4].copy_from_slice(&p.id.to_le_bytes());
+    wire[4..8].copy_from_slice(&p.x.to_le_bytes());
+    wire[8..12].copy_from_slice(&p.y.to_le_bytes());
+    wire[12]=p.flags;
+    wire
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -479,6 +523,7 @@ pub struct Grid {
     incremental: IncrementalScratch,
     record_mode: GridRecord,
     gather_prefetch:GatherPrefetch,
+    snapshot_parallel:SnapshotParallel,
     info_cache: InfoCache,
     info: Vec<InfoFrame>,
     sort: GridSort,
@@ -510,6 +555,9 @@ impl Grid {
 
     pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
     pub(crate) fn prefetch_distance(&self)->usize {self.gather_prefetch.0}
+    pub(crate) fn parallel_threshold(&self)->usize{self.snapshot_parallel.0}
+    #[cfg(test)]
+    pub(crate) fn force_parallel(&mut self,n:usize){self.snapshot_parallel=SnapshotParallel(n);}
     #[cfg(test)]
     pub(crate) fn force_prefetch(&mut self,distance:usize){self.gather_prefetch=GatherPrefetch(distance);}
     pub(crate) fn storage_name(&self)->&'static str {WordLayout::configured().name()}
@@ -593,11 +641,7 @@ impl Grid {
         self.keys.push(p.key);
         self.xs.push(p.x);self.ys.push(p.y);
         self.ids.push(p.id);self.slots.push(p.slot);
-        let mut wire=[0;13];
-        wire[..4].copy_from_slice(&p.id.to_le_bytes());
-        wire[4..8].copy_from_slice(&p.x.to_le_bytes());
-        wire[8..12].copy_from_slice(&p.y.to_le_bytes());
-        wire[12]=p.flags;self.wire.push(wire);
+        self.wire.push(encode_state_record(p));
         if self.info_cache.enabled() {
             let info=&mut self.info[p.slot];
             if info.id!=p.id || info.len==0 {
@@ -624,6 +668,42 @@ impl Grid {
             let p=players[r.slot].as_ref().unwrap();
             debug_assert_eq!(r.id,p.id);
             self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()},cold);
+        }
+    }
+    fn publish_parallel(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>],packed:bool) {
+        let source=match self.record_mode {
+            GridRecord::Full=>SnapshotSource::Full(&self.records),
+            GridRecord::Packed if packed=>SnapshotSource::Packed(&self.packed),
+            _=>SnapshotSource::Compact(&self.compact),
+        };
+        let n=source.len();
+        // Reuse initialized storage across ticks. Only newly grown tails
+        // need initialization; every element is then overwritten.
+        self.keys.resize(n,0);self.xs.resize(n,0.);self.ys.resize(n,0.);
+        self.ids.resize(n,0);self.slots.resize(n,0);self.wire.resize(n,[0;13]);
+        // Zip all six parallel slices. Each Rayon item owns its exact
+        // output position, so completion order cannot change wire order.
+        let (keys,xs,ys,ids,slots,wire)=(&mut self.keys,&mut self.xs,&mut self.ys,
+                                       &mut self.ids,&mut self.slots,&mut self.wire);
+        (keys.as_mut_slice(),xs.as_mut_slice(),ys.as_mut_slice(),
+         ids.as_mut_slice(),slots.as_mut_slice(),wire.as_mut_slice())
+            .into_par_iter().with_min_len(512).enumerate()
+            .for_each(|(i,(key,x,y,id,slot,bytes))|{
+                let p=source.record(i,players);
+                *key=p.key;*x=p.x;*y=p.y;*id=p.id;*slot=p.slot;*bytes=encode_state_record(p);
+            });
+        if self.info_cache.enabled() {
+            // The INFO cache is indexed by original slot rather than by
+            // sort index. Process it separately using disjoint slots.
+            self.info.resize_with(players.len(),InfoFrame::default);
+            self.info.par_iter_mut().zip(players.par_iter()).zip(cold.par_iter())
+                .with_min_len(512).for_each(|((info,p),c)|{
+                    if let Some(p)=p {
+                        if info.id!=p.id||info.len==0 {
+                            info.refresh(p.id,&c.as_ref().expect("live cold row").name);
+                        }
+                    }
+                });
         }
     }
     pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
@@ -680,6 +760,14 @@ impl Grid {
             }
             GridRecord::Incremental=>self.incremental.rebuild(&mut self.compact,players),
         }
+        let n=match self.record_mode {
+            GridRecord::Full=>self.records.len(),
+            GridRecord::Packed if packed_active=>self.packed.len(),
+            _=>self.compact.len(),
+        };
+        if self.snapshot_parallel.0!=0&&n>=self.snapshot_parallel.0 {
+            self.publish_parallel(players,cold,packed_active);
+        }else{
         self.keys.clear();self.xs.clear();self.ys.clear();
         self.ids.clear();self.slots.clear();self.wire.clear();
         if self.info_cache.enabled() {
@@ -701,6 +789,7 @@ impl Grid {
                 else{self.gather_sorted::<false,true>(players,cold);}
             }
         }
+        } // sequential publication
         self.word_blocks.clear();
         self.word_runs.clear();
         if self.membership==MembershipMode::Word {

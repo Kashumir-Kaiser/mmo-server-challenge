@@ -6,6 +6,7 @@
 //!   TIDE_GRID_LOOKUP direct (default) or binary
 //!   TIDE_GRID_RECORD full (default), compact, incremental, or packed (experimental)
 //!   TIDE_GRID_PREFETCH 0 (default), 4, 8, 16 or 32 records ahead in indirect gather
+//!   TIDE_GRID_PARALLEL 0 (default), 1024, 4096 or 8192 minimum live rows for parallel publication
 //!   TIDE_INFO_CACHE off (default) or on
 //!   TIDE_MEMBERSHIP mask (default), lanes, word, or word-runs (experimental BMI2)
 //!   TIDE_MEM_STORAGE dense (default), indexed, or adaptive

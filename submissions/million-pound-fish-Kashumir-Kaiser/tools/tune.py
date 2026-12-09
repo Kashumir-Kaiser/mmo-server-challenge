@@ -43,6 +43,7 @@ GROUPS = {
                             ("incremental","comparison")]
     ],
     "prefetch": [{"TIDE_GRID_PREFETCH": str(n)} for n in (0,4,8,16,32)],
+    "grid-publish": [{"TIDE_GRID_PARALLEL": str(n)} for n in (0,1024,4096,8192)],
     "aoi": [
         {"TIDE_AOI": k, "TIDE_CELL_BOUNDS": bounds}
         for k,bounds in [("avx2","off"),("avx2","on"),("avx2-asm","off"),
