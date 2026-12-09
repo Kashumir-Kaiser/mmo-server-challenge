@@ -52,6 +52,11 @@ pub enum Action {
     CastRoamer { species:u8, window:u32 },
     CastAccess { mode:Access, boss:Option<u8>, species:Option<u8>, window:Option<u32> },
     Invite { target: u32 },
+    DeclineHelper { owner:u32, line:u64 },
+    SafetyBoard { request:u32 },
+    SafetySet { revision:u32, invites:bool, local_chat:bool, request:u32 },
+    SafetyIgnore { revision:u32,target:u32,request:u32,#[serde(skip_deserializing)] name:String },
+    SafetyUnignore { revision:u32,slot:u32,request:u32 },
     Chat { channel:crate::chat::Channel, party:Option<u32>, request:u32, text:String },
     DuelBoard { request:u32 },
     DuelInvite { target:u32, request:u32 },
@@ -143,7 +148,7 @@ pub fn command(bytes: &[u8]) -> Option<Action> {
 impl Action {
     pub fn target(&self) -> Option<u32> {
         match self {
-            Self::Invite { target } | Self::Join { target } | Self::PartyInvite { target,.. } | Self::DuelInvite { target,.. } | Self::DuelAnswer { target,.. } | Self::TradeInvite { target,.. } | Self::TradeAnswer { target,.. } | Self::TradeOffer { target,.. } | Self::TradeConfirm { target,.. } => Some(*target),
+            Self::Invite { target } | Self::Join { target } | Self::PartyInvite { target,.. } | Self::DuelInvite { target,.. } | Self::DuelAnswer { target,.. } | Self::TradeInvite { target,.. } | Self::TradeAnswer { target,.. } | Self::TradeOffer { target,.. } | Self::TradeConfirm { target,.. } | Self::SafetyIgnore { target,.. } => Some(*target),
             _ => None,
         }
     }
@@ -193,6 +198,7 @@ struct Gear {
     ranking_read:Option<u32>,
     contracts:crate::crew_contract::Book,
     trade_rate:crate::trade::Rate,
+    safety:crate::social_safety::Safety,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -233,7 +239,7 @@ struct Fight {
     party:Option<u32>,
     place: Place,
     members: Vec<Member>,
-    invites: HashSet<u32>,
+    invites: HashMap<u32,u32>,
     departed: HashSet<String>,
     weight: u32,
     value: u32,
@@ -534,6 +540,23 @@ impl Fishery {
     pub fn ferry(&self,id:u32)->bool{
         self.tokens.get(&id).and_then(|t|self.accounts.get(t)).is_some_and(|g|g.ferry_ticket.is_some())
     }
+    fn ignored_pair(&self,a:u32,b:u32)->bool{
+        let (Some(ka),Some(kb))=(self.tokens.get(&a),self.tokens.get(&b))else{return true;};
+        self.accounts[ka].safety.ignores(kb)||self.accounts[kb].safety.ignores(ka)
+    }
+    fn permits_invite(&self,from:u32,to:u32)->bool{
+        !self.ignored_pair(from,to)&&self.tokens.get(&to).is_some_and(|k|self.accounts[k].safety.invites)
+    }
+    fn can_invite(&self,from:u32,to:u32,tick:u32)->bool{
+        self.permits_invite(from,to)&&self.tokens.get(&to).is_some_and(|k|self.accounts[k].safety.can_receive(tick))
+    }
+    fn received_invite(&mut self,to:u32,tick:u32){
+        if let Some(k)=self.tokens.get(&to){self.accounts.get_mut(k).unwrap().safety.received(tick);}
+    }
+    fn safety_board(&mut self,id:u32,request:u32,message:Option<&str>){
+        let s=&self.accounts[&self.tokens[&id]].safety;
+        self.out.push((id,json!({"type":"safety_board","request":request,"revision":s.revision,"invites":s.invites,"local_chat":s.local_chat,"ignored":s.ignored,"message":message})));
+    }
     fn chat_reject(&mut self,id:u32,request:u32,reason:&str){
         self.out.push((id,json!({"type":"chat_result","request":request,"reason":reason})));
     }
@@ -561,10 +584,12 @@ impl Fishery {
         let event=json!({"type":"chat_message","serial":serial,"sender":sender,"name":name,"channel":channel,"party":party,"tick":tick,"text":clean,"request":null,"delivered":null});
         let mut delivered=0u8;
         for id in recipients{
-            if id==sender{continue;}
+            if id==sender||self.ignored_pair(sender,id){continue;}
             if !self.chat_budget.available(tick){break;}
             let Some(key)=self.tokens.get(&id)else{continue;};
-            if !self.accounts.get_mut(key).expect("chat recipient").chat.receive(tick){continue;}
+            let g=self.accounts.get_mut(key).expect("chat recipient");
+            if channel==Channel::Local&&!g.safety.local_chat{continue;}
+            if !g.chat.receive(tick){continue;}
             self.out.push((id,event.clone()));self.chat_budget.delivered();delivered+=1;
         }
         // Echo only after the bounded delivery attempt, never optimistically.
@@ -604,7 +629,7 @@ impl Fishery {
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
         let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,party:None,place,members,
-            invites:HashSet::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
+            invites:HashMap::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
         self.round(f,tick,rng);
@@ -849,15 +874,16 @@ impl Fishery {
     }
     // Inspect and join use the same live admission rule. The line's mode and
     // party ID are fixed at cast. Party membership is checked again at joining.
-    fn admission(&self,f:&Fight,id:u32,place:Place)->Result<u8,&'static str>{
+    fn admission(&self,f:&Fight,id:u32,place:Place,tick:u32)->Result<u8,&'static str>{
         if f.duel{return Err("A consensual duel is closed to other anglers.");}
         if self.roles.contains_key(&id){return Err("Leave your current line first.");}
         if !place.near(f.place){return Err("Move within 40 units on the same layer.");}
         let key=&self.tokens[&id];
         if f.departed.contains(key){return Err("You have already left this encounter.");}
         if f.departed.len()>=MAX_DEPARTED{return Err("This line has reached its replacement limit.");}
-        let invited=f.invites.contains(&id);
-        if f.members.len()>=5||(!invited&&f.members.len()+f.invites.len()>=5){return Err("That line has no unreserved slot.");}
+        let invited=f.invites.get(&id).is_some_and(|&end|tick<end)&&self.permits_invite(f.owner,id);
+        let reserved=f.invites.values().filter(|&&end|tick<end).count();
+        if f.members.len()>=5||(!invited&&f.members.len()+reserved>=5){return Err("That line has no unreserved slot.");}
         match f.access{
             Access::Public=>Ok(if invited{2}else{3}),
             Access::Competitive=>Ok(3),
@@ -867,10 +893,10 @@ impl Fishery {
             }
         }
     }
-    fn inspect_line(&mut self,id:u32,place:Place,target:u32,request:u32){
+    fn inspect_line(&mut self,id:u32,place:Place,target:u32,request:u32,tick:u32){
         let result=self.fights.get(&target).filter(|f|place.near(f.place)).map(|f|{
-            let (role,reason)=match self.admission(f,id,place){Ok(role)=>(role,"Ready to join."),Err(reason)=>(0,reason)};
-            json!({"type":"line_access","target":target,"request":request,"line":f.line,"mode":f.access,"role":role,"reason":reason,"slots":f.members.len(),"reserved":f.invites.len()})
+            let (role,reason)=match self.admission(f,id,place,tick){Ok(role)=>(role,"Ready to join."),Err(reason)=>(0,reason)};
+            json!({"type":"line_access","target":target,"request":request,"line":f.line,"mode":f.access,"role":role,"reason":reason,"slots":f.members.len(),"reserved":f.invites.values().filter(|&&end|tick<end).count()})
         }).unwrap_or_else(||json!({"type":"line_access","target":target,"request":request,"line":null,"mode":null,"role":0,"reason":"That line is gone or out of reach.","slots":0,"reserved":0}));
         self.out.push((id,result));
     }
@@ -976,12 +1002,28 @@ impl Fishery {
         match action {
             Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id); }
             Action::Chat{..}=>unreachable!("chat uses dedicated input"),
+            Action::SafetyBoard{request}|Action::SafetySet{request,..}|Action::SafetyIgnore{request,..}|Action::SafetyUnignore{request,..}=>{
+                let key=&self.tokens[&id];
+                if !self.accounts.get_mut(key).unwrap().safety.allow(tick){return self.notice(id,"Safety: Wait one second before another request.");}
+                let result=match action{
+                    Action::SafetyBoard{..}=>Ok("Social preferences synchronized."),
+                    Action::SafetySet{revision,invites,local_chat,..}=>self.accounts.get_mut(key).unwrap().safety.set(revision,invites,local_chat).map(|_|"Social preferences saved."),
+                    Action::SafetyIgnore{revision,target,name,..}=>{
+                        if target==id||!target_place.is_some_and(|p|p.near(place)){Err("Choose a nearby angler on the same layer.")}
+                        else if let Some(other)=self.tokens.get(&target).cloned(){self.accounts.get_mut(key).unwrap().safety.ignore(revision,&other,&name).map(|_|"Angler ignored.")}
+                        else{Err("Angler unavailable.")}
+                    }
+                    Action::SafetyUnignore{revision,slot,..}=>self.accounts.get_mut(key).unwrap().safety.unignore(revision,slot).map(|_|"Ignore entry removed."),
+                    _=>unreachable!(),
+                };
+                self.safety_board(id,request,Some(match result{Ok(s)|Err(s)=>s}));
+            }
             Action::DuelBoard{request}=>self.duel_board(id,Some(request),tick,None),
             Action::DuelInvite{target,request}=>{
                 if !self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.invite(tick){return self.duel_board(id,Some(request),tick,Some("Wait five seconds between duel requests."));}
-                if !self.duel_pair(id,place,target,target_place,tick){return self.duel_board(id,Some(request),tick,Some("Both licensed anglers must be idle, off cooldown, and stopped at nearby fishing waters."));}
+                if !self.can_invite(id,target,tick)||!self.duel_pair(id,place,target,target_place,tick){return self.duel_board(id,Some(request),tick,Some("Both anglers must accept invitations, be eligible and nearby."));}
                 match self.duels.invite(id,target,tick){
-                    Ok(_)=>{self.duel_board(target,None,tick,Some("A nearby angler challenges you."));self.duel_board(id,Some(request),tick,Some("Duel invitation sent."));}
+                    Ok(_)=>{self.received_invite(target,tick);self.duel_board(target,None,tick,Some("A nearby angler challenges you."));self.duel_board(id,Some(request),tick,Some("Duel invitation sent."));}
                     Err(reason)=>self.duel_board(id,Some(request),tick,Some(reason)),
                 }
             }
@@ -993,7 +1035,7 @@ impl Fishery {
                     self.duels.clear(id);self.duel_board(target,None,tick,Some("Duel invitation declined or cancelled."));
                     return self.duel_board(id,Some(request),tick,Some("Duel invitation closed."));
                 }
-                if !self.duel_pair(id,place,target,target_place,tick){
+                if !self.permits_invite(target,id)||!self.duel_pair(id,place,target,target_place,tick){
                     self.duels.clear(id);self.duel_board(target,None,tick,Some("Duel unavailable. Invite again when ready."));
                     return self.duel_board(id,Some(request),tick,Some("Both anglers must still be eligible and nearby."));
                 }
@@ -1007,14 +1049,19 @@ impl Fishery {
                 self.party_result(id,request,result,"Party formed.");
             }
             Action::PartyInvite{party,revision,target,request}=>{
-                let result=if target==id||!target_place.is_some_and(|p|p.near(place)){
+                let result=if target==id||!self.can_invite(id,target,tick)||!target_place.is_some_and(|p|p.near(place)){
                     Err("Invite an angler within 40 world units on the same layer.")
                 }else if let Some(key)=self.tokens.get(&target){
                     self.parties.invite(&self.tokens[&id],party,revision,key,target,id,tick)
                 }else{Err("That angler has not connected to the fishing server.")};
+                if result.is_ok(){self.received_invite(target,tick);}
                 self.party_result(id,request,result,"Party invitation sent.");
             }
             Action::PartyAnswer{party,nonce,accept,request}=>{
+                if accept&&self.parties.inviter(&self.tokens[&id],party,nonce).is_some_and(|from|!self.permits_invite(from,id)){
+                    let result=self.parties.answer(&self.tokens[&id],id,party,nonce,false,tick);
+                    return self.party_result(id,request,result,"Invitation no longer permitted.");
+                }
                 let result=self.parties.answer(&self.tokens[&id],id,party,nonce,accept,tick);
                 self.party_result(id,request,result,if accept{"Joined the party."}else{"Invitation declined."});
             }
@@ -1076,14 +1123,14 @@ impl Fishery {
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
-                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);let trade_rate=g.trade_rate;
+                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);let trade_rate=g.trade_rate;let safety=std::mem::take(&mut g.safety);
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
                     Preset::Fresh=>Gear::default(),
                     Preset::Bosses=>unreachable!(),
                 };
-                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;g.contracts=contracts;g.trade_rate=trade_rate;
+                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;g.contracts=contracts;g.trade_rate=trade_rate;g.safety=safety;
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
                 self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
@@ -1327,9 +1374,9 @@ impl Fishery {
                     }
                     Action::TradeInvite{target,..}=>{
                         let result=if !self.accounts.get_mut(&self.tokens[&id]).unwrap().trade_rate.invite(tick){Err("Wait five seconds between invitations.")}
-                        else if !self.trade_pair(id,place,target,target_place){Err("Both licensed anglers must stand nearby on land, outside fishing and ferry travel.")}
+                        else if !self.can_invite(id,target,tick)||!self.trade_pair(id,place,target,target_place){Err("Both anglers must accept invitations, be licensed and stand nearby on land.")}
                         else{self.expire_trade(target,tick);self.trades.invite(id,target,tick).map(|_|"Trade invitation sent.")};
-                        if result.is_ok(){self.trade_state(target,None,tick,Some("A nearby angler wants to trade."));}
+                        if result.is_ok(){self.received_invite(target,tick);self.trade_state(target,None,tick,Some("A nearby angler wants to trade."));}
                         self.trade_state(id,Some(request),tick,Some(match result{Ok(s)|Err(s)=>s}));
                     }
                     Action::TradeCancel{target,trade,..}=>{
@@ -1338,7 +1385,7 @@ impl Fishery {
                         self.trade_state(id,Some(request),tick,Some(result.err().unwrap_or("Trade cancelled. Nothing transferred.")));
                     }
                     Action::TradeAnswer{target,trade,revision,accept,..}=>{
-                        let result=if accept&&!self.trade_pair(id,place,target,target_place){Err("Both anglers must still be nearby and stationary on land.")}
+                        let result=if accept&&(!self.permits_invite(target,id)||!self.trade_pair(id,place,target,target_place)){Err("Both anglers must still be nearby and stationary on land.")}
                         else{self.trades.answer(id,target,trade,revision,accept,tick).map(|_|if accept{"Trade opened. Review both offers."}else{"Trade declined."})};
                         if let Ok(s)=result{self.trade_state(target,None,tick,Some(s));}
                         self.trade_state(id,Some(request),tick,Some(match result{Ok(s)|Err(s)=>s}));
@@ -1677,7 +1724,7 @@ impl Fishery {
                         combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),
                         recovery:crate::supplies::Uses::with_bonus(self.accounts[&self.tokens[&id]].skiff.effects(place.layer).recovery),
                     }],
-                    invites: HashSet::new(),
+                    invites: HashMap::new(),
                     departed: HashSet::new(),
                     weight:fish.weight,
                     value:fish.value,
@@ -1706,24 +1753,31 @@ impl Fishery {
                 self.round(f, tick, rng);
             }
             Action::Invite { target } => {
+                if !self.can_invite(id,target,tick){return self.notice(id,"Encounter: Helper invitation unavailable.");}
                 let Some(f) = self.fights.get_mut(&id) else {
                     return;
                 };
                 if f.access==Access::Competitive{return self.notice(id,"Encounter: Competitive lines do not allow helpers.");}
+                f.invites.retain(|_,end|tick<*end);
                 if target==id||self.roles.contains_key(&target)
                     || self.tokens.get(&target).is_some_and(|key|f.departed.contains(key))
                     || !target_place.is_some_and(|p| p.near(f.place)&&p.near(place))
                     || f.departed.len()>=MAX_DEPARTED
                     || f.members.len() + f.invites.len() >= 5
-                    || f.invites.contains(&target)
+                    || f.invites.contains_key(&target)
                 {
                     return self.notice(id, "No nearby open slot.");
                 }
-                f.invites.insert(target);
-                self.out.push((target, json!({"type":"invite","owner":id,"line":f.line,"mode":f.access})));
+                let expires=tick.saturating_add(crate::social_safety::HELPER_TICKS);
+                f.invites.insert(target,expires);
+                self.out.push((target, json!({"type":"invite","owner":id,"line":f.line,"mode":f.access,"expires":expires})));
+                self.received_invite(target,tick);
                 self.notice(id, "A helper slot is reserved.");
             }
-            Action::InspectLine{target,request}=>self.inspect_line(id,place,target,request),
+            Action::DeclineHelper{owner,line}=>{
+                if let Some(f)=self.fights.get_mut(&owner){if f.line==line{f.invites.remove(&id);}}
+            }
+            Action::InspectLine{target,request}=>self.inspect_line(id,place,target,request,tick),
             Action::Join { target } | Action::JoinAccess { target,.. } => {
                 if self.roles.contains_key(&id) || !place.still {
                     return self.notice(id, "Stand still to join a fight.");
@@ -1731,7 +1785,8 @@ impl Fishery {
                 let Some(mut f) = self.fights.remove(&target) else {
                     return self.notice(id, "That line is gone.");
                 };
-                let admission=self.admission(&f,id,place).and_then(|role|match action{
+                f.invites.retain(|_,end|tick<*end);
+                let admission=self.admission(&f,id,place,tick).and_then(|role|match action{
                     Action::JoinAccess{line,role:expected,..} if line==f.line&&expected==role=>Ok(role),
                     Action::JoinAccess{..}=>Err("Line or access changed. Inspect the encounter again."),
                     Action::Join{..} if f.access==Access::Public=>Ok(role),
@@ -3543,7 +3598,7 @@ mod tests {
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["request"]==8&&v["line"]==Value::Null));
         game.act(1,at,Some(at),Action::Invite{target:2},4,false,&mut rng);
         game.act(2,Place{still:false,..at},None,Action::JoinAccess{target:1,line,role:2},5,false,&mut rng);
-        assert!(game.fights[&1].invites.contains(&2));assert_eq!(game.role(2),0);
+        assert!(game.fights[&1].invites.contains_key(&2));assert_eq!(game.role(2),0);
         game.act(2,at,None,Action::JoinAccess{target:1,line,role:2},6,false,&mut rng);assert_eq!(game.role(2),2);
     }
     #[test]
