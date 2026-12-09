@@ -44,6 +44,7 @@
 //!   TIDE_FISH_CREW_SCRATCH vec (default) or stack (bounded participant snapshots)
 //!   TIDE_FISH_INVITES hash (default) or inline (reservation and reverse-owner storage)
 //!   TIDE_ACCOUNT_KEYS text (default) or raw (exact canonical 128-bit tokens)
+//!   TIDE_PROGRESS_ROWS dense (default) or sparse (bitmap-ranked atlas and quest rows)
 //!   TIDE_RANK_BOARD sort (default) or top (borrowed exact top ten)
 //!   TIDE_FISH_TABLES off (default) or on (exact catalog-derived lookup tables)
 //!   TIDE_REL_BODY vec (default), inline, or slab (inline plus shared chunks)
@@ -85,6 +86,7 @@ mod roamers;
 mod field;
 mod spirit;
 mod records;
+mod progress_store;
 mod career;
 mod prestige;
 mod mastery_collections;

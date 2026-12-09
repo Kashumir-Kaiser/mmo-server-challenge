@@ -91,6 +91,7 @@ GROUPS = {
     "fish-crew-scratch": [{"TIDE_FISH_CREW_SCRATCH": k} for k in ("vec","stack")],
     "fish-invites": [{"TIDE_FISH_INVITES": k} for k in ("hash","inline")],
     "account-keys": [{"TIDE_ACCOUNT_KEYS": k} for k in ("text","raw")],
+    "progress-rows": [{"TIDE_PROGRESS_ROWS": k} for k in ("dense","sparse")],
     "packing": [
         {"TIDE_TX_DIRECT_PACK": direct,"TIDE_TX_SIZE_CLASSES": pool,"TIDE_TX_SCATTER": scatter}
         for direct,pool,scatter in [("off","off","off"),("on","off","off"),

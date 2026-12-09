@@ -3,6 +3,7 @@
 //! replayed accept/claim messages harmless, including repeatable commissions.
 use serde::Deserialize;
 use std::sync::OnceLock;
+use crate::progress_store::ProgressRows;
 
 // Preserve the established inventory frame; the four tide contracts use a separate frame.
 pub const BASE_COUNT:usize=44;
@@ -143,29 +144,26 @@ struct Progress{state:State,counts:[u8;2],cycle:u32,available_at:u32}
 #[derive(Clone,Copy,Debug)]
 pub struct GearView{pub license:bool,pub blank:u8,pub line:u8,pub species_seen:u32,pub fittings:u8,pub boss_cleared:u8}
 
-// The unstarted record is immutable and shared across all untouched
-// accounts. A book owns its full array only once a legitimate mutation
-// needs it. Reads and no-active-quest catch events never allocate.
-const EMPTY_PROGRESS:Progress=Progress{
+// Untouched quest rows are shared immutable defaults. Neither
+// snapshot reads nor rejected actions allocate progression rows.
+static EMPTY_PROGRESS:Progress=Progress{
     state:State::Unstarted,counts:[0;2],cycle:0,available_at:0,
 };
-static EMPTY_BOOK:[Progress;COUNT]=[EMPTY_PROGRESS;COUNT];
-
 #[derive(Default)]
 pub struct Book{
-    progress:Option<Box<[Progress;COUNT]>>,
+    progress:ProgressRows<Progress,COUNT>,
     active:u64,
     unlocks:u16,
     permits:u8,
 }
 impl Book {
     #[inline]
-    fn progress(&self)->&[Progress;COUNT] {
-        self.progress.as_deref().unwrap_or(&EMPTY_BOOK)
+    fn progress_at(&self,i:usize)->&Progress {
+        self.progress.get(i).unwrap_or(&EMPTY_PROGRESS)
     }
     #[inline]
-    fn progress_mut(&mut self)->&mut [Progress;COUNT] {
-        self.progress.get_or_insert_with(||Box::new(EMPTY_BOOK))
+    fn progress_mut(&mut self,i:usize)->&mut Progress {
+        self.progress.entry(i)
     }
 }
 #[derive(Clone,Copy)]
@@ -192,14 +190,14 @@ pub struct Reward{pub coins:u64,pub materials:u32,pub parts:u32}
 impl Book{
     fn eligible(&self,q:&Quest,g:GearView)->bool{
         g.license&&g.blank>=q.min_blank&&g.line>=q.min_line
-            &&q.prerequisites.iter().all(|&id|self.progress()[id as usize-1].state==State::Complete)
+            &&q.prerequisites.iter().all(|&id|self.progress_at(id as usize-1).state==State::Complete)
     }
     // Wire: [state, objective 1, objective 2, claim generation, cooldown tick].
     // State 0 locked, 1 available, 2 active, 3 ready, 4 complete.
     // A completed repeatable quest becomes available at its cooldown tick.
     pub fn snapshot(&self,g:GearView)->[[u32;5];COUNT]{
         std::array::from_fn(|i|{
-            let p=self.progress()[i];
+            let p=*self.progress_at(i);
             let s=match p.state{
                 State::Unstarted=>if self.eligible(&catalog()[i],g){1}else{0},
                 State::Active=>2,State::Ready=>3,State::Complete=>4,
@@ -213,36 +211,36 @@ impl Book{
     pub(crate) fn dev_complete(&mut self){
         *self=Self::default();
         for (i,q) in catalog().iter().enumerate(){
-            self.progress_mut()[i]=Progress{state:State::Complete,counts:[q.objectives[0].goal,q.objectives.get(1).map_or(0,|o|o.goal)],cycle:1,available_at:0};
+            *self.progress_mut(i)=Progress{state:State::Complete,counts:[q.objectives[0].goal,q.objectives.get(1).map_or(0,|o|o.goal)],cycle:1,available_at:0};
             if let Some(id)=q.unlock{self.unlocks|=1u16<<(id-1);}
             if q.permit{self.permits|=1u8<<(q.master-1);}
         }
     }
-    pub fn completed(&self,id:u8)->bool{id.checked_sub(1).and_then(|i|self.progress().get(i as usize)).is_some_and(|p|p.state==State::Complete)}
+    pub fn completed(&self,id:u8)->bool{id.checked_sub(1).and_then(|i|self.progress.get(i as usize)).is_some_and(|p|p.state==State::Complete)}
     #[cfg(test)]
     pub(crate) fn test_max_snapshot(&mut self){
         for (i,q) in catalog().iter().enumerate(){
-            self.progress_mut()[i]=Progress{state:State::Complete,counts:[q.objectives[0].goal,q.objectives.get(1).map_or(0,|o|o.goal)],cycle:if q.repeat_ticks>0{u32::MAX}else{1},available_at:if q.repeat_ticks>0{u32::MAX}else{0}};
+            *self.progress_mut(i)=Progress{state:State::Complete,counts:[q.objectives[0].goal,q.objectives.get(1).map_or(0,|o|o.goal)],cycle:if q.repeat_ticks>0{u32::MAX}else{1},available_at:if q.repeat_ticks>0{u32::MAX}else{0}};
         }
         self.unlocks=u16::MAX;self.permits=15;
     }
     #[cfg(test)]
-    pub(crate) fn test_complete(&mut self,id:u8){self.progress_mut()[(id-1) as usize].state=State::Complete;}
+    pub(crate) fn test_complete(&mut self,id:u8){self.progress_mut((id-1) as usize).state=State::Complete;}
     #[cfg(test)]
     pub(crate) fn test_grant_permit(&mut self,id:u8){assert!((1..=4).contains(&id));self.permits|=1u8<<(id-1);}
     // Only the original twelve technique-granting quests participate.
     pub fn completed_mask(&self)->u16{
-        self.progress()[..crate::skills::BASE_COUNT].iter().enumerate().fold(0,|mask,(i,p)|if p.state==State::Complete{mask|(1u16<<i)}else{mask})
+        (0..crate::skills::BASE_COUNT).fold(0,|mask,i|if self.progress_at(i).state==State::Complete{mask|(1u16<<i)}else{mask})
     }
     pub fn interact(&mut self,q:&Quest,cycle:u32,turn_in:bool,tick:u32,g:GearView)->Result<Option<Reward>,&'static str>{
         let i=(q.id-1) as usize;
-        let p=self.progress()[i];
+        let p=*self.progress_at(i);
         if p.cycle!=cycle{return Err("Quest state changed. Reopen the quest to synchronize.");}
         if !self.eligible(q,g){return Err("Complete the prerequisite training and equipment requirements first.");}
         if turn_in{
             if p.state!=State::Ready{return Err("Finish every objective before reporting.");}
             let next=p.cycle.checked_add(1).ok_or("Commission limit reached.")?;
-            let record=&mut self.progress_mut()[i];
+            let record=self.progress_mut(i);
             record.state=State::Complete;
             record.cycle=next;
             record.available_at=if q.repeat_ticks>0{tick.saturating_add(q.repeat_ticks)}else{0};
@@ -259,7 +257,7 @@ impl Book{
             State::Active=>return Err("Finish your active objectives first."),
             State::Ready=>return Err("Report your success to claim the reward."),
         }
-        self.progress_mut()[i]=Progress{state:State::Active,cycle:p.cycle,..Progress::default()};
+        *self.progress_mut(i)=Progress{state:State::Active,cycle:p.cycle,..Progress::default()};
         self.active|=1u64<<i;
         // Already-upgraded equipment is credited immediately, not purchased twice.
         self.credit(Event::Equipment(g));
@@ -274,7 +272,8 @@ impl Book{
             pending&=pending-1;
             let q=&defs[i];
             let island=definition(q.master).expect("quest master").island;
-            let p=&mut self.progress.as_deref_mut().expect("active quest storage")[i];
+            debug_assert!(self.progress.get(i).is_some());
+            let p=self.progress_mut(i);
             for (slot,o) in q.objectives.iter().enumerate(){
                 if p.counts[slot]>=o.goal{continue;}
                 let amount=match (o.kind,event){
@@ -309,18 +308,18 @@ mod tests{
     fn untouched_books_share_defaults_and_only_valid_mutation_allocates() {
         let mut a=Book::default();let b=Book::default();
         let gear=GearView{license:false,blank:0,line:0,species_seen:0,fittings:0,boss_cleared:0};
-        assert!(a.progress.is_none()&&b.progress.is_none());
-        assert!(std::ptr::eq(a.progress(),b.progress()));
+        assert!(!a.progress.allocated()&&!b.progress.allocated());
+        assert!(std::ptr::eq(a.progress_at(0),b.progress_at(0)));
         assert_eq!(a.snapshot(gear),b.snapshot(gear));
         a.credit(Event::Equipment(gear));
         assert!(a.interact(&catalog()[0],0,false,0,gear).is_err());
-        assert!(a.progress.is_none());
+        assert!(!a.progress.allocated());
         a.test_complete(1);
-        assert!(a.progress.is_some());assert!(a.completed(1));
-        assert!(!b.completed(1)&&b.progress.is_none());
+        assert!(a.progress.allocated());assert!(a.completed(1));
+        assert!(!b.completed(1)&&!b.progress.allocated());
         assert_eq!(b.completed_mask(),0);
         assert!(std::mem::size_of::<Book>()<std::mem::size_of::<[Progress;COUNT]>());
-        a=Book::default();assert!(a.progress.is_none());
+        a=Book::default();assert!(!a.progress.allocated());
     }
 
     fn gear()->GearView{GearView{license:true,blank:1,line:1,species_seen:0,fittings:0,boss_cleared:0}}
@@ -328,6 +327,39 @@ mod tests{
     fn catch(b:&mut Book,island:u8,c:CatchEvent){b.credit(Event::Catch{island,catch:c});}
     fn accept(b:&mut Book,id:u8,cycle:u32,tick:u32,g:GearView){assert_eq!(b.interact(quest(id).unwrap(),cycle,false,tick,g),Ok(None));}
     fn claim(b:&mut Book,id:u8,cycle:u32,tick:u32,g:GearView)->Reward{b.interact(quest(id).unwrap(),cycle,true,tick,g).unwrap().unwrap()}
+    #[test]
+    fn sparse_quest_book_matches_dense_through_training_repeat_and_replays(){
+        let mut a=Book{progress:ProgressRows::new(true),..Default::default()};
+        let mut b=Book{progress:ProgressRows::new(false),..Default::default()};
+        let g=gear();
+        assert_eq!(a.snapshot(g),b.snapshot(g));
+        for id in [1u8,5,9,13,13]{
+            let q=quest(id).unwrap();
+            let cycle=a.snapshot(g)[id as usize-1][3];
+            let tick=if cycle==0{100}else{a.snapshot(g)[id as usize-1][4]};
+            assert_eq!(a.interact(q,cycle,false,tick,g),b.interact(q,cycle,false,tick,g));
+            for _ in 0..8{
+                let event=Event::Catch{island:1,catch:caught()};
+                a.credit(event);b.credit(event);
+                assert_eq!(a.snapshot(g),b.snapshot(g));
+            }
+            assert_eq!(a.interact(q,cycle,true,tick,g),b.interact(q,cycle,true,tick,g));
+            assert_eq!(a.interact(q,cycle,true,tick,g),b.interact(q,cycle,true,tick,g));
+            assert_eq!(a.snapshot(g),b.snapshot(g));
+            assert_eq!(a.completed_mask(),b.completed_mask());
+            assert_eq!((a.unlocks(),a.permits()),(b.unlocks(),b.permits()));
+        }
+        assert!(a.progress.stored().len()<=4);
+        // Grow in non-sequential order, across the promotion threshold.
+        for i in (0..COUNT).rev(){
+            let p=Progress{state:State::Complete,counts:[i as u8,1],cycle:u32::MAX,available_at:u32::MAX};
+            *a.progress_mut(i)=p;*b.progress_mut(i)=p;
+            assert_eq!(a.snapshot(g),b.snapshot(g));
+        }
+        assert_eq!(a.progress.stored().len(),COUNT);
+        assert_eq!(a.completed_mask(),b.completed_mask());
+    }
+
     #[test]
     fn catalog_and_master_geometry(){
         assert_eq!(catalog().len(),COUNT);
@@ -349,7 +381,7 @@ mod tests{
     #[test]
     fn tide_family_counts_for_old_catch_harvest_and_discovery_quests(){
         let mut b=Book::default();let g=gear();
-        for id in [1usize,5]{b.progress_mut()[id-1].state=State::Complete;}
+        for id in [1usize,5]{b.progress_mut(id-1).state=State::Complete;}
         accept(&mut b,9,0,0,g);
         catch(&mut b,1,CatchEvent{species:26,..caught()});
         catch(&mut b,1,CatchEvent{species:23,breaks:1,..caught()});
@@ -397,7 +429,7 @@ mod tests{
     fn advanced_school_chapters_and_optional_badges(){
         let mut b=Book::default();let g=gear();
         // Directly seed prior completed chapters for this focused test.
-        for id in [1usize,5,9]{b.progress_mut()[id-1].state=State::Complete;}
+        for id in [1usize,5,9]{b.progress_mut(id-1).state=State::Complete;}
         assert_eq!(b.completed_mask(),(1<<0)|(1<<4)|(1<<8));
         assert!(b.interact(quest(21).unwrap(),0,false,0,g).is_err());
         accept(&mut b,17,0,1,g);
@@ -430,7 +462,7 @@ mod tests{
         b.credit(Event::Equipment(forged));assert_eq!(b.snapshot(forged)[32][0],3);
         assert_eq!(claim(&mut b,33,0,9,forged).parts,3);
         // ID 36 must use the high activity bit without truncating the mask.
-        b.progress_mut()[11].state=State::Complete;
+        b.progress_mut(11).state=State::Complete;
         accept(&mut b,36,0,10,forged);
         b.credit(Event::Equipment(GearView{fittings:8,..forged}));
         assert_eq!(b.snapshot(forged)[35][0],3);
@@ -440,7 +472,7 @@ mod tests{
     fn guest_quest_givers_and_secret_completion(){
         let mut b=Book::default();let g=gear();
         for q in &catalog()[36..]{assert_eq!(giver(q).id,q.master+4);assert_eq!(giver(q).island,q.master);}
-        for id in [2usize,22,38]{b.progress_mut()[id-1].state=State::Complete;}
+        for id in [2usize,22,38]{b.progress_mut(id-1).state=State::Complete;}
         let partial=GearView{boss_cleared:3,..g};
         accept(&mut b,42,0,0,partial);assert_eq!(b.snapshot(partial)[41][1],2);
         b.credit(Event::Equipment(partial));assert_eq!(b.snapshot(partial)[41][1],2);
