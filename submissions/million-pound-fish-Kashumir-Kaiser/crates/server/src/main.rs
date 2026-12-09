@@ -41,6 +41,7 @@ mod duel;
 mod tournament;
 mod ranking;
 mod crew;
+mod crew_contract;
 mod equipment;
 mod tackle;
 mod supplies;
