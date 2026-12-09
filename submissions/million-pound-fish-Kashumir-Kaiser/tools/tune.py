@@ -43,6 +43,7 @@ GROUPS = {
     "tx-recycle-try": [{"TIDE_TX_RECYCLE_TRY": k,"TIDE_TX_SHARDED_POOL": "on","senders": 2} for k in ("off","on")],
     "tx-recycle-stage": [{"TIDE_TX_RECYCLE_STAGE": s,"TIDE_TX_RECYCLE_TRY": t,"TIDE_TX_SHARDED_POOL": "on","senders": 2} for s in ("off","on") for t in ("off","on")],
     "tx-batch-cache": [{"TIDE_TX_BATCH_CACHE": str(n),"TIDE_TX_SHARDED_POOL": "on","senders": 2} for n in (0,4,8,16)],
+    "tx-recycle-affine": [{"TIDE_TX_RING": "32","TIDE_TX_SHARDED_POOL": "on","TIDE_TX_RECYCLE_AFFINE": a,"TIDE_TX_SIZE_CLASSES": c,"TIDE_TX_SHARED_CLASSES": c,"senders": 2} for a in ("off","on") for c in ("off","on")],
     "tx-shared-classes": [{"TIDE_TX_SIZE_CLASSES": "on","TIDE_TX_SHARDED_POOL": "on","TIDE_TX_SHARED_CLASSES": k,"TIDE_TX_CLASS_REFILL": str(n),"senders": 2} for k,n in [("off",8),("on",1),("on",4),("on",8),("on",16),("on",32)]],
     "tx-lazy-queue": [{"TIDE_TX_LAZY_QUEUE": k,"TIDE_TX_SHARDED_POOL": "on","senders": 2} for k in ("off","on")],
     "tx-dirty-flush": [{"TIDE_TX_DIRTY_FLUSH": k} for k in ("off","on")],
@@ -170,6 +171,8 @@ def normalize(cfg):
         s["TIDE_RX_BATCH_CLOCK"] = "off"
     if s["TIDE_TX_RING"] != "0":
         s["TIDE_TX_QUEUE"] = "0"
+    if s["TIDE_TX_RING"] == "0" or s["TIDE_TX_SHARDED_POOL"] == "off":
+        s["TIDE_TX_RECYCLE_AFFINE"] = "off"
     if s["TIDE_GRID_RECORD"] != "incremental":
         s["TIDE_GRID_INCREMENTAL"] = "reference"
     if s["TIDE_GRID_INCREMENTAL"] != "reuse" or s["TIDE_GRID_LOOKUP"] != "persistent":

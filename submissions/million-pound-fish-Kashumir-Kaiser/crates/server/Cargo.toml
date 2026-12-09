@@ -11,6 +11,7 @@ udp-mailbox-isolated = []
 udp-queue-soa = []
 udp-lazy-reorder = []
 udp-native-address = []
+udp-class-bitmap = []
 
 [dependencies]
 tide = { path = "../common" }

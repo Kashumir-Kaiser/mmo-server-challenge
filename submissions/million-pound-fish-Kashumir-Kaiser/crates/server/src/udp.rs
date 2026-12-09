@@ -56,6 +56,7 @@ struct UdpTuning {
     recycle_try:bool,
     recycle_stage:bool,
     shared_classes:bool,
+    recycle_affine:bool,
     class_refill:usize,
     batch_cache:usize,
     lazy_queue:bool,
@@ -143,6 +144,7 @@ impl UdpTuning {
             recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
             recycle_stage:flag("TIDE_TX_RECYCLE_STAGE"),
             shared_classes:flag("TIDE_TX_SHARED_CLASSES"),
+            recycle_affine:flag("TIDE_TX_RECYCLE_AFFINE"),
             class_refill:integer("TIDE_TX_CLASS_REFILL",8,1,BATCH),
             batch_cache:integer("TIDE_TX_BATCH_CACHE",0,0,16),
             lazy_queue:flag("TIDE_TX_LAZY_QUEUE"),
@@ -937,7 +939,7 @@ impl RingWake {
     fn disarm(&self){self.armed.swap(false,Ordering::AcqRel);}
 }
 struct RingSender {
-    available:Mutex<Vec<Producer<SendBatch>>>,
+    available:Mutex<Vec<(usize,Producer<SendBatch>)>>,
     progress:Vec<Progress<SendBatch>>,
     wake:Arc<RingWake>,
 }
@@ -960,13 +962,13 @@ fn recycle_with<T>(lock:&Mutex<T>,nonblocking:bool,f:impl FnOnce(&mut T))->bool{
     }
 }
 
-fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta) {
+fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta,preferred:Option<&Mutex<RecyclePool>>) {
     let sock=q[0].sock;
     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
     delta.sent(st,bytes,dropped);
     let cfg=tuning();
     let nonblocking=cfg.recycle_try;
-    if let Some(pool)=recycle_pool(sock) {
+    if let Some(pool)=preferred.or_else(||recycle_pool(sock)) {
         if cfg.recycle_stage&&q.len()<=BATCH{
             // Extract shared ownership, release snapshots, and reset
             // compact plans before acquiring the common pool lock.
@@ -986,19 +988,21 @@ fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta) {
     }
 }
 
-fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetStats>) {
+fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetStats>,sender:usize) {
     let _=wake.thread.set(std::thread::current());
     let mut delta=TrafficDelta::default();
     let cfg=tuning();
+    let pools=RECYCLE_BY_LANE.get().and_then(|groups|groups.get(sender));
     loop {
         let mut did_work=false;
-        for lane in &mut lanes {
+        for (index,lane) in lanes.iter_mut().enumerate() {
+            let preferred=pools.and_then(|group|group.get(index));
             // Same bounded four-batch service, in the same lane order.
             if cfg.ring_completion_burst{
-                did_work|=lane.consume_burst(4,|q|complete_batch(q,&st,&mut delta))!=0;
+                did_work|=lane.consume_burst(4,|q|complete_batch(q,&st,&mut delta,preferred))!=0;
             }else{
                 for _ in 0..4 {
-                    if !lane.consume(|q|complete_batch(q,&st,&mut delta)){break;}
+                    if !lane.consume(|q|complete_batch(q,&st,&mut delta,preferred)){break;}
                     did_work=true;
                 }
             }
@@ -1113,6 +1117,24 @@ impl PreparedRecycle {
 struct SharedClasses {
     bins:[Vec<Vec<u8>>;CLASS_COUNT],
     count:usize,
+    #[cfg(feature="udp-class-bitmap")]
+    occupied:u16,
+}
+impl SharedClasses {
+    #[inline]
+    fn push(&mut self,i:usize,buf:Vec<u8>){
+        self.bins[i].push(buf);self.count+=1;
+        #[cfg(feature="udp-class-bitmap")]
+        {self.occupied|=1u16<<i;}
+    }
+    #[inline]
+    fn pop(&mut self,i:usize)->Option<Vec<u8>>{
+        let buf=self.bins[i].pop()?;
+        self.count-=1;
+        #[cfg(feature="udp-class-bitmap")]
+        if self.bins[i].is_empty(){self.occupied&=!(1u16<<i);}
+        Some(buf)
+    }
 }
 struct RecyclePool {
     buffers:Vec<Vec<u8>>,
@@ -1147,8 +1169,7 @@ impl RecyclePool {
         self.bytes+=cap;
         if let Some(classes)=self.classes.as_mut(){
             let i=SizePool::capacity_class(cap).expect("admitted shared class");
-            classes.bins[i].push(buf);
-            classes.count+=1;
+            classes.push(i,buf);
         }else{self.buffers.push(buf);}
     }
     fn give(&mut self,mut batch:Vec<Out>) {
@@ -1206,10 +1227,14 @@ impl RecyclePool {
         // directly. If used here, drain a bounded number of buffers.
         if let Some(classes)=self.classes.as_mut(){
             let mut left=BATCH;
-            for bin in &mut classes.bins{
+            #[cfg(feature="udp-class-bitmap")]
+            let indices=ClassBits(classes.occupied);
+            #[cfg(not(feature="udp-class-bitmap"))]
+            let indices=0..CLASS_COUNT;
+            for i in indices{
                 while left!=0{
-                    let Some(buf)=bin.pop()else{break;};
-                    self.bytes-=buf.capacity();classes.count-=1;
+                    let Some(buf)=classes.pop(i)else{break;};
+                    self.bytes-=buf.capacity();
                     local.push(buf);left-=1;
                 }
                 if left==0{break;}
@@ -1226,20 +1251,28 @@ impl RecyclePool {
     // Caller reserved the local descriptor slots before taking this
     // lock. Transfer only the requested two eligible classes, and
     // never remove an allocation that the local budget cannot admit.
+    #[cfg(test)]
     fn refill_sizes(&mut self,local:&mut SizePool,need:usize,limit:usize)->usize{
         let Some(i)=SizePool::request_class(need)else{return 0;};
+        self.refill_sizes_class(local,i,limit)
+    }
+    fn refill_sizes_class(&mut self,local:&mut SizePool,i:usize,limit:usize)->usize{
         let Some(classes)=self.classes.as_mut()else{return 0;};
         let mut moved=0;
-        for j in i..=(i+1).min(CLASS_COUNT-1){
+        #[cfg(feature="udp-class-bitmap")]
+        let indices=ClassBits(classes.occupied&(3u16<<i));
+        #[cfg(not(feature="udp-class-bitmap"))]
+        let indices=i..=(i+1).min(CLASS_COUNT-1);
+        for j in indices{
             while moved<limit&&local.bins[j].len()<CLASS_LIMIT{
                 let Some(buf)=classes.bins[j].last()else{break;};
                 let cap=buf.capacity();
                 if cap>LOCAL_CLASS_BUDGET.saturating_sub(local.bytes){break;}
                 debug_assert_eq!(SizePool::capacity_class(cap),Some(j));
                 debug_assert!(local.bins[j].len()<local.bins[j].capacity());
-                let buf=classes.bins[j].pop().unwrap();
-                self.bytes-=cap;classes.count-=1;
-                local.bytes+=cap;local.bins[j].push(buf);
+                let buf=classes.pop(j).unwrap();
+                self.bytes-=cap;
+                local.push_class(j,buf,cap);
                 moved+=1;
             }
             if moved==limit{break;}
@@ -1260,6 +1293,7 @@ impl RecyclePool {
     fn batch(&mut self)->Option<Vec<Out>> {self.batches.pop()}
 }
 static RECYCLE:OnceLock<Vec<Mutex<RecyclePool>>>=OnceLock::new();
+static RECYCLE_BY_LANE:OnceLock<Vec<Vec<Mutex<RecyclePool>>>>=OnceLock::new();
 fn recycle_pool(sock:usize)->Option<&'static Mutex<RecyclePool>> {
     let pools=RECYCLE.get()?;
     pools.get(sock%pools.len())
@@ -1278,6 +1312,8 @@ pub fn start(
         std::mem::size_of::<ReliableMailbox>(),std::mem::size_of::<RelQueue>(),
         if cfg!(feature="udp-queue-soa"){8}else{std::mem::size_of::<RelOut>()},
         std::mem::size_of::<Body>());
+    eprintln!("udp recycle layout class_bitmap={} local_class_bytes={} shared_class_bytes={}",
+        cfg!(feature="udp-class-bitmap"),std::mem::size_of::<SizePool>(),std::mem::size_of::<SharedClasses>());
     eprintln!("udp send layout native_address={} address_bytes={} out_bytes={}",
         cfg!(all(target_os="linux",feature="udp-native-address")),std::mem::size_of::<SendAddress>(),std::mem::size_of::<Out>());
     eprintln!("udp receive layout lazy_reorder={} local_bytes={} rx_reliable_bytes={} reorder_slot_bytes={} rel_scan_avx2={}",
@@ -1286,32 +1322,43 @@ pub fn start(
     assert!(!tuning().gro||cfg!(target_os="linux")&&std::env::var("TIDE_RX_BATCH").as_deref()!=Ok("0"),
             "TIDE_RX_GRO=on requires Linux batched receive");
     if senders > 0 {
-        if tuning().sharded_pool {
-            let classified=tuning().shared_classes&&tuning().size_classes;
+        let cfg=tuning();
+        let ring=cfg.ring_capacity;
+        let affine=cfg.recycle_affine&&cfg.sharded_pool&&ring!=0;
+        if cfg.sharded_pool&&!affine {
+            let classified=cfg.shared_classes&&cfg.size_classes;
             let pools=(0..senders).map(|_|Mutex::new(RecyclePool::with_classes(RECYCLE_BUDGET/senders,classified))).collect();
             RECYCLE.set(pools).map_err(|_|std::io::Error::other("udp recycle pools already started"))?;
         }
-        let ring=tuning().ring_capacity;
         if ring>0 {
             assert!(ring.is_power_of_two()&&(2..=1024).contains(&ring),
                 "TIDE_TX_RING must be 0 or a power of two in 2..=1024");
             // Global Rayon workers plus the simulation/calling thread.
             let producers=rayon::current_num_threads()+1;
+            if affine{
+                let count=senders.checked_mul(producers).expect("recycle lane count");
+                let limit=RECYCLE_BUDGET/count;
+                let classified=cfg.shared_classes&&cfg.size_classes;
+                let pools=(0..senders).map(|_|(0..producers).map(|_|
+                    Mutex::new(RecyclePool::with_classes(limit,classified))).collect()).collect();
+                RECYCLE_BY_LANE.set(pools).map_err(|_|std::io::Error::other("udp lane recycle pools already started"))?;
+                eprintln!("udp recycle affinity lanes={} bytes_per_lane={}",count,limit);
+            }
             let mut groups=Vec::with_capacity(senders);
             for i in 0..senders {
                 let mut txs=Vec::with_capacity(producers);
                 let mut rxs=Vec::with_capacity(producers);
                 let mut progress=Vec::with_capacity(producers);
-                for _ in 0..producers {
-                    let (tx,rx,p)=spsc::channel_mode(ring,tuning().ring_cache);
-                    txs.push(tx);rxs.push(rx);progress.push(p);
+                for lane in 0..producers {
+                    let (tx,rx,p)=spsc::channel_mode(ring,cfg.ring_cache);
+                    txs.push((lane,tx));rxs.push(rx);progress.push(p);
                 }
                 let wake=Arc::new(RingWake::default());
                 groups.push(RingSender{available:Mutex::new(txs),progress,wake:wake.clone()});
                 let st=stats.clone();
                 std::thread::Builder::new().name(format!("udp-ring-{i}")).spawn(move||{
                     crate::affinity::pin(crate::affinity::Role::Send,i);
-                    ring_worker(rxs,wake,st);
+                    ring_worker(rxs,wake,st,i);
                 })?;
             }
             RING_SENDERS.set(groups).map_err(|_|std::io::Error::other("udp rings already started"))?;
@@ -1325,11 +1372,11 @@ pub fn start(
                     crate::affinity::pin(crate::affinity::Role::Send,i);
                     let mut delta=TrafficDelta::default();
                     while let Ok(q)=rx.recv() {
-                        complete_batch(q,&st,&mut delta);
+                        complete_batch(q,&st,&mut delta,None);
                         if tuning().batch_stats {
                             // Drain only already queued work, never wait for
                             // extra batches just to amortize diagnostics.
-                            for q in rx.try_iter().take(7) {complete_batch(q,&st,&mut delta);}
+                            for q in rx.try_iter().take(7) {complete_batch(q,&st,&mut delta,None);}
                         }
                         delta.publish(&st);
                     }
@@ -2283,10 +2330,26 @@ const CLASS_COUNT:usize=(CLASS_MAX_LOG-CLASS_MIN_LOG+1) as usize;
 const LOCAL_CLASS_BUDGET:usize=8<<20;
 const CLASS_LIMIT:usize=32;
 
+#[cfg(feature="udp-class-bitmap")]
+struct ClassBits(u16);
+#[cfg(feature="udp-class-bitmap")]
+impl Iterator for ClassBits{
+    type Item=usize;
+    #[inline]
+    fn next(&mut self)->Option<usize>{
+        if self.0==0{return None;}
+        let i=self.0.trailing_zeros() as usize;
+        self.0&=self.0-1;
+        Some(i)
+    }
+}
+
 #[derive(Default)]
 struct SizePool {
     bins:[Vec<Vec<u8>>;CLASS_COUNT],
     bytes:usize,
+    #[cfg(feature="udp-class-bitmap")]
+    occupied:u16,
 }
 impl SizePool {
     fn capacity_class(cap:usize)->Option<usize> {
@@ -2301,21 +2364,43 @@ impl SizePool {
     fn request_class(need:usize)->Option<usize>{
         Self::capacity_class(Self::rounded(need))
     }
+    #[inline]
+    fn push_class(&mut self,i:usize,buf:Vec<u8>,cap:usize){
+        debug_assert_eq!(buf.capacity(),cap);
+        self.bytes+=cap;self.bins[i].push(buf);
+        #[cfg(feature="udp-class-bitmap")]
+        {self.occupied|=1u16<<i;}
+    }
     // Reserve descriptor capacity outside the shared mutex. No packet
     // allocations are made here; bins still obey the existing limits.
+    #[cfg(test)]
     fn prepare_refill(&mut self,need:usize,limit:usize)->bool{
         let Some(i)=Self::request_class(need)else{return false;};
+        self.prepare_refill_class(i,limit);true
+    }
+    fn prepare_refill_class(&mut self,i:usize,limit:usize){
         for j in i..=(i+1).min(CLASS_COUNT-1){
             let free=CLASS_LIMIT-self.bins[j].len();
             self.bins[j].reserve(limit.min(free));
         }
-        true
     }
+    #[cfg(test)]
     fn take(&mut self,need:usize)->Option<Vec<u8>> {
         let i=Self::request_class(need)?;
-        for j in i..=(i+1).min(CLASS_COUNT-1) {
+        self.take_class(i)
+    }
+    #[inline]
+    fn take_class(&mut self,i:usize)->Option<Vec<u8>>{
+        #[cfg(feature="udp-class-bitmap")]
+        let indices=ClassBits(self.occupied&(3u16<<i));
+        #[cfg(not(feature="udp-class-bitmap"))]
+        let indices=i..=(i+1).min(CLASS_COUNT-1);
+        for j in indices {
             if let Some(mut buf)=self.bins[j].pop() {
-                self.bytes-=buf.capacity();buf.clear();return Some(buf);
+                self.bytes-=buf.capacity();
+                #[cfg(feature="udp-class-bitmap")]
+                if self.bins[j].is_empty(){self.occupied&=!(1u16<<j);}
+                buf.clear();return Some(buf);
             }
         }
         None
@@ -2324,7 +2409,7 @@ impl SizePool {
         let cap=buf.capacity();
         let Some(i)=Self::capacity_class(cap)else{return;};
         if self.bins[i].len()<CLASS_LIMIT && cap<=LOCAL_CLASS_BUDGET.saturating_sub(self.bytes) {
-            self.bytes+=cap;self.bins[i].push(buf);
+            self.push_class(i,buf,cap);
         }
     }
 }
@@ -2366,7 +2451,7 @@ struct Tx {
     sizes: SizePool,
     #[cfg(target_os="linux")]
     compact:Vec<Box<scatter::CompactPlan>>,
-    rings:Vec<Option<Producer<SendBatch>>>,
+    rings:Vec<Option<(usize,Producer<SendBatch>)>>,
     traffic:TrafficDelta,
 }
 
@@ -2377,9 +2462,30 @@ const BATCH: usize = 32;
 const MAX_SEGS: usize = 40;
 
 impl Tx {
+    fn claim_ring(&mut self,index:usize,s:&RingSender){
+        if self.rings.len()<=index{self.rings.resize_with(index+1,||None);}
+        if self.rings[index].is_none(){
+            // Identity and producer endpoint are claimed together.
+            // The unique consumer at this lane index returns allocations
+            // to the same pool throughout this endpoint's lifetime.
+            self.rings[index]=s.available.lock().unwrap().pop();
+        }
+    }
+
+    fn pool_for(&mut self,sock:usize)->Option<&'static Mutex<RecyclePool>>{
+        if let Some(pools)=RECYCLE_BY_LANE.get(){
+            let senders=RING_SENDERS.get()?;
+            let index=sock%senders.len();
+            self.claim_ring(index,&senders[index]);
+            let lane=self.rings[index].as_ref()?.0;
+            return pools.get(index)?.get(lane);
+        }
+        recycle_pool(sock)
+    }
+
     fn refill(&mut self,sock:usize) {
         if async_senders()==0{return;}
-        if let Some(pool)=recycle_pool(sock) {
+        if let Some(pool)=self.pool_for(sock) {
             if let Ok(mut pool)=pool.try_lock(){pool.refill(&mut self.pool);}
         }else{
             let mut r=RETURNED.lock().unwrap();
@@ -2391,11 +2497,17 @@ impl Tx {
     fn buf(&mut self,sock:usize,need:usize)->Vec<u8> {
         let cfg=tuning();
         if cfg.size_classes {
-            if let Some(buf)=self.sizes.take(need){return buf;}
-            if let Some(pool)=recycle_pool(sock).filter(|_|cfg.shared_classes){
-                if self.sizes.prepare_refill(need,cfg.class_refill){
+            // Derive the request key once for lookup, reservation,
+            // direct refill, and the retry. Allocation still uses the
+            // exact same rounded capacity on a miss.
+            let rounded=SizePool::rounded(need);
+            let class=SizePool::capacity_class(rounded);
+            if let Some(buf)=class.and_then(|i|self.sizes.take_class(i)){return buf;}
+            if let Some(pool)=self.pool_for(sock).filter(|_|cfg.shared_classes){
+                if let Some(i)=class{
+                    self.sizes.prepare_refill_class(i,cfg.class_refill);
                     if let Ok(mut pool)=pool.try_lock(){
-                        pool.refill_sizes(&mut self.sizes,need,cfg.class_refill);
+                        pool.refill_sizes_class(&mut self.sizes,i,cfg.class_refill);
                     }
                 }
             }else{
@@ -2404,8 +2516,8 @@ impl Tx {
                 // outside the shared lock, into the local cache.
                 for buf in self.pool.drain(..){self.sizes.give(buf);}
             }
-            return self.sizes.take(need)
-                .unwrap_or_else(||Vec::with_capacity(SizePool::rounded(need)));
+            return class.and_then(|i|self.sizes.take_class(i))
+                .unwrap_or_else(||Vec::with_capacity(rounded));
         }
         if self.pool.is_empty(){self.refill(sock);}
         let mut b=self.pool.pop().unwrap_or_else(||Vec::with_capacity(4*DGRAM_MAX));
@@ -2419,7 +2531,7 @@ impl Tx {
     fn compact_plan(&mut self,sock:usize)->Box<scatter::CompactPlan>{
         if tuning().compact_pool {
             if self.compact.is_empty(){
-                if let Some(pool)=recycle_pool(sock){
+                if let Some(pool)=self.pool_for(sock){
                     if let Ok(mut pool)=pool.try_lock(){pool.refill_compact(&mut self.compact);}
                 }
             }
@@ -2430,7 +2542,7 @@ impl Tx {
     fn replacement_batch(&mut self,sock:usize)->Vec<Out>{
         let limit=tuning().batch_cache;
         if limit==0{
-            return recycle_pool(sock)
+            return self.pool_for(sock)
                 .and_then(|pool|pool.try_lock().ok().and_then(|mut pool|pool.batch()))
                 .unwrap_or_else(||Vec::with_capacity(BATCH));
         }
@@ -2438,7 +2550,7 @@ impl Tx {
         // Allocate the tiny producer-local descriptor cache before the
         // lock. Empty vectors are usable on any socket/sender shard.
         self.empty_batches.reserve(limit);
-        if let Some(pool)=recycle_pool(sock){
+        if let Some(pool)=self.pool_for(sock){
             if let Ok(mut pool)=pool.try_lock(){
                 pool.refill_batches(&mut self.empty_batches,limit);
             }
@@ -2461,13 +2573,8 @@ impl Tx {
         }
     }
     fn enqueue_ring(&mut self,index:usize,s:&RingSender,mut q:SendBatch)->Result<(),SendBatch> {
-        if self.rings.len()<=index {self.rings.resize_with(index+1,||None);}
-        if self.rings[index].is_none() {
-            // One-time endpoint claim. A producer is never cloned and is
-            // retained in this worker's thread-local Tx.
-            self.rings[index]=s.available.lock().unwrap().pop();
-        }
-        let Some(lane)=self.rings[index].as_mut()else{return Err(q);};
+        self.claim_ring(index,s);
+        let Some((_,lane))=self.rings[index].as_mut()else{return Err(q);};
         let mut spins=0;
         loop {
             match lane.try_push(q) {
@@ -4180,6 +4287,81 @@ mod packing_tests {
         let prepared=PreparedRecycle::new(q,false);
         assert_eq!(prepared.buffer_count,1);
         assert_eq!(prepared.buffers[0].as_ref().unwrap().as_ptr(),ptr);
+    }
+
+    #[test]
+    fn class_lookup_and_occupancy_match_reference_during_churn(){
+        let mut local=SizePool::default();
+        let mut reference:[Vec<usize>;CLASS_COUNT]=std::array::from_fn(|_|Vec::new());
+        let mut bytes=0usize;
+        let mut rng=tide::rng::SplitMix64(702);
+        for step in 0..12000{
+            let i=rng.below(CLASS_COUNT as u32) as usize;
+            let cap=1usize<<(CLASS_MIN_LOG as usize+i);
+            if step%3!=0{
+                let buf=Vec::with_capacity(cap);
+                let actual=buf.capacity();
+                local.give(buf);
+                if reference[i].len()<CLASS_LIMIT&&actual<=LOCAL_CLASS_BUDGET-bytes{
+                    reference[i].push(actual);bytes+=actual;
+                }
+            }else{
+                let expected=(i..=(i+1).min(CLASS_COUNT-1)).find_map(|j|reference[j].pop());
+                let actual=local.take_class(i).map(|buf|buf.capacity());
+                assert_eq!(actual,expected);
+                if let Some(cap)=expected{bytes-=cap;}
+            }
+            assert_eq!(local.bytes,bytes);
+            #[cfg(feature="udp-class-bitmap")]
+            assert_eq!(local.occupied,reference.iter().enumerate().filter(|(_,bin)|!bin.is_empty())
+                .fold(0u16,|mask,(j,_)|mask|(1u16<<j)));
+        }
+        let mut shared=SharedClasses::default();
+        for i in (0..CLASS_COUNT).step_by(2){
+            shared.push(i,Vec::with_capacity(1usize<<(CLASS_MIN_LOG as usize+i)));
+        }
+        #[cfg(feature="udp-class-bitmap")]
+        assert_eq!(ClassBits(shared.occupied).collect::<Vec<_>>(),(0..CLASS_COUNT).step_by(2).collect::<Vec<_>>());
+        for i in 0..CLASS_COUNT{
+            assert_eq!(shared.pop(i).is_some(),i%2==0);
+        }
+        assert_eq!(shared.count,0);
+        #[cfg(feature="udp-class-bitmap")]
+        assert_eq!(shared.occupied,0);
+    }
+
+    #[test]
+    fn lane_recycle_identity_survives_reverse_endpoint_claims(){
+        let lanes=5;
+        let mut available=Vec::new();
+        let mut consumers=Vec::new();
+        let mut pools=Vec::new();
+        for lane in 0..lanes{
+            let (p,c,_)=spsc::channel_mode(8,true);
+            available.push((lane,p));consumers.push(c);
+            pools.push(Mutex::new(RecyclePool::with_classes(RECYCLE_BUDGET/lanes,true)));
+        }
+        let mut owners=Vec::new();
+        for expected in (0..lanes).rev(){
+            let (lane,mut p)=available.pop().unwrap();
+            assert_eq!(lane,expected);
+            let mut q=Vec::<Out>::with_capacity(BATCH);
+            let addr="127.0.0.1:7000".parse().unwrap();
+            q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(2048)),segs:1});
+            let ptr=q.as_ptr();
+            assert!(p.try_push(q).is_ok());
+            owners.push((lane,ptr,p));
+        }
+        for (lane,c) in consumers.iter_mut().enumerate(){
+            assert!(c.consume(|q|pools[lane].lock().unwrap().give(q)));
+        }
+        for (lane,ptr,_p) in owners{
+            let mut pool=pools[lane].lock().unwrap();
+            assert_eq!(pool.batch().unwrap().as_ptr(),ptr);
+            assert_eq!(pool.bytes,2048);
+            assert!(pool.batch().is_none());
+        }
+        assert!(pools.iter().map(|p|p.lock().unwrap().limit).sum::<usize>()<=RECYCLE_BUDGET);
     }
 
     #[test]

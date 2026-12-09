@@ -4,7 +4,8 @@
 //!   udp-mailbox-isolated (64-byte writer-local frontier alignment),
 //!   udp-queue-soa (separate reliable metadata and payload rings),
 //!   udp-lazy-reorder (allocate reorder container only after first sequence gap),
-//!   udp-native-address (pre-encode immutable Linux destination socket addresses).
+//!   udp-native-address (pre-encode immutable Linux destination socket addresses),
+//!   udp-class-bitmap (exact local/shared size-class occupancy bitmaps).
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
 //!   TIDE_AOI_BATCH 0 (default), 32 or 64 contiguous candidate lanes
@@ -52,6 +53,7 @@
 //!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)
 //!   TIDE_TX_RECYCLE_STAGE off (default) or on (extract recycle ownership before sharded pool lock)
 //!   TIDE_TX_SHARED_CLASSES off (default) or on (classified shared cache with sharded + size classes)
+//!   TIDE_TX_RECYCLE_AFFINE off (default) or on (per producer/sender lane recycle pools with sharded SPSC)
 //!   TIDE_TX_CLASS_REFILL 1..32 (default 8), max direct classified buffers per refill
 //!   TIDE_TX_BATCH_CACHE 0 (default) or 1..16 empty batches per producer refill
 //!   TIDE_TX_LAZY_QUEUE off (default) or on (defer async replacement until next packet)
