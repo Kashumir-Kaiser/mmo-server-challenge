@@ -42,6 +42,11 @@ pub struct Producer<T> {
 pub struct Consumer<T> {
     shared:Arc<Shared<T>>,cached:bool,next:usize,peer_written:usize,
 }
+// Reverse allocation caches expose no progress handle. Completion
+// stores are useful only to the forward delivery barrier.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum CacheSync{Tracked,Untracked,Burst}
+pub(crate) struct CacheConsumer<T>{inner:Consumer<T>}
 // A progress handle has no slot access.
 pub struct Progress<T> { shared:Arc<Shared<T>> }
 pub enum PushError<T> { Full(T), Closed(T) }
@@ -60,6 +65,10 @@ pub fn channel_mode<T:Send>(capacity:usize,cached:bool)->(Producer<T>,Consumer<T
     (Producer{shared:shared.clone(),cached,next:0,peer_read:0},
      Consumer{shared:shared.clone(),cached,next:0,peer_written:0},
      Progress{shared})
+}
+pub(crate) fn cache_channel<T:Send>(capacity:usize,cached:bool)->(Producer<T>,CacheConsumer<T>){
+    let (producer,consumer,_)=channel_mode(capacity,cached);
+    (producer,CacheConsumer{inner:consumer})
 }
 impl<T> Producer<T> {
     pub fn try_push(&mut self,item:T)->Result<(),PushError<T>> {
@@ -134,6 +143,49 @@ impl<T> Consumer<T> {
         count
     }
 }
+impl<T> CacheConsumer<T>{
+    pub(crate) fn consume_four(&mut self,mode:CacheSync,mut process:impl FnMut(T))->usize{
+        match mode{
+            CacheSync::Tracked=>self.inner.consume_burst(4,process),
+            CacheSync::Untracked=>{
+                let mut count=0;
+                while count<4{
+                    let Some((item,_))=self.inner.take()else{break;};
+                    process(item);count+=1;
+                }
+                count
+            }
+            CacheSync::Burst=>{
+                // Transfer at most four initialized slots before
+                // invoking any user callback. After a single read
+                // release, producer may reuse those slots; all their
+                // original owners are now in this local array.
+                let inner=&mut self.inner;
+                let shared=&inner.shared;
+                let r=if inner.cached{inner.next}else{shared.read.0.load(Ordering::Relaxed)};
+                let w=shared.written.0.load(Ordering::Acquire);
+                let count=w.wrapping_sub(r).min(4);
+                if count==0{return 0;}
+                debug_assert!(w.wrapping_sub(r)<=shared.mask+1);
+                let mut owners:[Option<T>;4]=std::array::from_fn(|_|None);
+                for (i,owner) in owners.iter_mut().take(count).enumerate(){
+                    // SAFETY: acquire covers this published prefix;
+                    // only this consumer reads it, and producer cannot
+                    // reuse slots until read is released below.
+                    *owner=Some(unsafe{(*shared.slots[r.wrapping_add(i)&shared.mask].get()).assume_init_read()});
+                }
+                let next=r.wrapping_add(count);
+                if inner.cached{inner.next=next;inner.peer_written=w;}
+                shared.read.0.store(next,Ordering::Release);
+                // If process panics, the remaining local owners drop
+                // normally. Shared::drop never sees these slots again.
+                for item in owners.into_iter().flatten(){process(item);}
+                count
+            }
+        }
+    }
+}
+
 impl<T> Drop for Consumer<T> {
     fn drop(&mut self){self.shared.closed.store(true,Ordering::Release);}
 }
@@ -159,6 +211,58 @@ impl<T> Progress<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_sync_modes_preserve_fifo_wrap_and_reuse(){
+        for cached in [false,true]{
+            for mode in [CacheSync::Tracked,CacheSync::Untracked,CacheSync::Burst]{
+                let (mut p,mut c)=cache_channel(8,cached);
+                let start=usize::MAX-3;
+                p.shared.read.0.store(start,Ordering::Relaxed);
+                p.shared.written.0.store(start,Ordering::Relaxed);
+                p.shared.completed.0.store(start,Ordering::Relaxed);
+                p.next=start;p.peer_read=start;c.inner.next=start;c.inner.peer_written=start;
+                for round in 0..128usize{
+                    let n=round%8+1;
+                    for j in 0..n{assert!(p.try_push(round*8+j).is_ok());}
+                    let mut seen=0;
+                    while c.consume_four(mode,|item|{assert_eq!(item,round*8+seen);seen+=1;})!=0{}
+                    assert_eq!(seen,n);
+                    assert_eq!(p.shared.read.0.load(Ordering::Acquire),p.shared.written.0.load(Ordering::Acquire));
+                    let completed=p.shared.completed.0.load(Ordering::Acquire);
+                    if mode==CacheSync::Tracked{
+                        assert_eq!(completed,p.shared.written.0.load(Ordering::Acquire));
+                    }else{assert_eq!(completed,start);}
+                }
+                drop(c);assert!(matches!(p.try_push(0),Err(PushError::Closed(0))));
+            }
+        }
+    }
+
+    #[test]
+    fn cache_burst_transfers_owners_before_callback_and_unwinds_once(){
+        use std::sync::atomic::AtomicUsize;
+        struct Mark(Arc<AtomicUsize>);
+        impl Drop for Mark{
+            fn drop(&mut self){self.0.fetch_add(1,Ordering::Relaxed);}
+        }
+        let (mut p,mut c)=cache_channel(8,true);
+        let drops=Arc::new(AtomicUsize::new(0));
+        for _ in 0..8{assert!(p.try_push(Mark(drops.clone())).is_ok());}
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            c.consume_four(CacheSync::Burst,|item|{
+                assert_eq!(p.shared.read.0.load(Ordering::Acquire),4);
+                // All four reclaimed slots are already reusable.
+                assert!(p.try_push(Mark(drops.clone())).is_ok());
+                drop(item);
+                panic!("callback failure");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(drops.load(Ordering::Relaxed),4);
+        drop(c);drop(p);
+        assert_eq!(drops.load(Ordering::Relaxed),9);
+    }
+
     #[test]
     fn fixed_drain_target_matches_reference_when_publication_is_frozen(){
         for cached in [false,true]{

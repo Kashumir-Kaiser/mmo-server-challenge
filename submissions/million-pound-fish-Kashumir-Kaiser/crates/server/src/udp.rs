@@ -58,6 +58,7 @@ struct UdpTuning {
     shared_classes:bool,
     recycle_affine:bool,
     recycle_reverse:usize,
+    reverse_sync:spsc::CacheSync,
     class_refill:usize,
     batch_cache:usize,
     lazy_queue:bool,
@@ -147,6 +148,12 @@ impl UdpTuning {
             shared_classes:flag("TIDE_TX_SHARED_CLASSES"),
             recycle_affine:flag("TIDE_TX_RECYCLE_AFFINE"),
             recycle_reverse:integer("TIDE_TX_RECYCLE_REVERSE",0,0,32),
+            reverse_sync:match std::env::var("TIDE_TX_REVERSE_SYNC").as_deref().unwrap_or("tracked"){
+                "tracked"=>spsc::CacheSync::Tracked,
+                "untracked"=>spsc::CacheSync::Untracked,
+                "burst"=>spsc::CacheSync::Burst,
+                v=>panic!("unknown TIDE_TX_REVERSE_SYNC={v}; use tracked, untracked or burst"),
+            },
             class_refill:integer("TIDE_TX_CLASS_REFILL",8,1,BATCH),
             batch_cache:integer("TIDE_TX_BATCH_CACHE",0,0,16),
             lazy_queue:flag("TIDE_TX_LAZY_QUEUE"),
@@ -945,7 +952,7 @@ impl RingWake {
 struct RingEndpoint {
     index:usize,
     outgoing:Producer<SendBatch>,
-    returned:Option<Consumer<PreparedRecycle>>,
+    returned:Option<spsc::CacheConsumer<ReturnRecord>>,
 }
 struct RingSender {
     available:Mutex<Vec<RingEndpoint>>,
@@ -973,15 +980,26 @@ fn recycle_with<T>(lock:&Mutex<T>,nonblocking:bool,f:impl FnOnce(&mut T))->bool{
 
 // Return traffic is allocation caching only. Never wait for space
 // or notify a sleeping world worker: on Full/Closed, drop the record.
+#[cfg(not(feature="udp-reverse-compact"))]
+type ReturnRecord=PreparedRecycle;
+#[cfg(feature="udp-reverse-compact")]
+type ReturnRecord=CompactReturn;
+
 struct ReverseSender {
-    tx:Producer<PreparedRecycle>,
+    tx:Producer<ReturnRecord>,
     budget:usize,
 }
 impl ReverseSender {
     fn offer(&mut self,q:SendBatch,compact_pool:bool,classified:bool)->bool{
         if q.len()>BATCH{return false;}
-        let mut record=PreparedRecycle::new(q,compact_pool);
-        if !record.limit_retained(self.budget,classified){return false;}
+        #[cfg(not(feature="udp-reverse-compact"))]
+        let record={
+            let mut record=PreparedRecycle::new(q,compact_pool);
+            if !record.limit_retained(self.budget,classified){return false;}
+            record
+        };
+        #[cfg(feature="udp-reverse-compact")]
+        let Some(record)=CompactReturn::new(q,self.budget,compact_pool,classified)else{return false;};
         self.tx.try_push(record).is_ok()
     }
 }
@@ -1181,6 +1199,60 @@ impl PreparedRecycle {
         #[cfg(target_os="linux")]
         let total=total+self.compact.iter().flatten().count()*std::mem::size_of::<scatter::CompactPlan>();
         total
+    }
+}
+
+// Compact reverse records reuse the already allocated Out vector.
+// Its elements are no longer packets: only owned reusable buffers or
+// reset plan boxes survive. No Arc snapshot owner crosses this ring.
+#[cfg(any(feature="udp-reverse-compact",test))]
+struct CompactReturn {
+    batch:Vec<Out>,
+}
+#[cfg(any(feature="udp-reverse-compact",test))]
+impl CompactReturn {
+    fn new(mut batch:Vec<Out>,budget:usize,compact_pool:bool,classified:bool)->Option<Self>{
+        if batch.len()>BATCH||batch.capacity()>2*BATCH{return None;}
+        let batch_cost=batch.capacity().saturating_mul(std::mem::size_of::<Out>());
+        if batch_cost==0||batch_cost>budget{return None;}
+        let mut remaining=budget-batch_cost;
+        #[cfg(not(target_os="linux"))]
+        let _=compact_pool;
+        // Stable compaction within the existing allocation. The
+        // record admits owners in original message order (cache policy
+        // only); oversized batches are discarded rather than copied.
+        batch.retain_mut(|out|{
+            let buf=std::mem::replace(&mut out.buf,PacketBuf::Own(Vec::new()));
+            #[cfg(target_os="linux")]
+            let buf=match buf{
+                PacketBuf::ScatterCompact(mut plan) if compact_pool=>{
+                    let cost=std::mem::size_of::<scatter::CompactPlan>();
+                    if cost>remaining{return false;}
+                    remaining-=cost;plan.reset();
+                    out.buf=PacketBuf::ScatterCompact(plan);
+                    return true;
+                }
+                other=>other,
+            };
+            let Some(mut buf)=buf.recycle()else{return false;};
+            let cap=buf.capacity();
+            if cap==0||cap>remaining||classified&&SizePool::capacity_class(cap).is_none(){return false;}
+            remaining-=cap;
+            buf.clear();
+            out.buf=PacketBuf::Own(buf);
+            true
+        });
+        Some(Self{batch})
+    }
+    #[cfg(test)]
+    fn retained_capacity(&self)->usize{
+        self.batch.capacity()*std::mem::size_of::<Out>()+
+            self.batch.iter().map(|out|match &out.buf{
+                PacketBuf::Own(v)=>v.capacity(),
+                #[cfg(target_os="linux")]
+                PacketBuf::ScatterCompact(_)=>std::mem::size_of::<scatter::CompactPlan>(),
+                _=>unreachable!("non-recyclable return owner"),
+            }).sum::<usize>()
     }
 }
 
@@ -1417,8 +1489,8 @@ pub fn start(
                 let slots=senders.checked_mul(producers).and_then(|n|n.checked_mul(depth))
                     .expect("reverse recycle slot count");
                 let limit=RECYCLE_BUDGET/slots;
-                eprintln!("udp reverse recycle slots={} retained_bytes_per_slot={} record_bytes={}",
-                    slots,limit,std::mem::size_of::<PreparedRecycle>());
+                eprintln!("udp reverse recycle slots={} retained_bytes_per_slot={} record_bytes={} compact={} sync={:?}",
+                    slots,limit,std::mem::size_of::<ReturnRecord>(),cfg!(feature="udp-reverse-compact"),cfg.reverse_sync);
                 limit
             }else{0};
             if affine{
@@ -1441,7 +1513,7 @@ pub fn start(
                     let returned=if let Some(returns)=returns.as_mut(){
                         // Separate bounded queue in the opposite direction;
                         // only the sender owns its producer endpoint.
-                        let (back,front,_)=spsc::channel_mode(cfg.recycle_reverse,cfg.ring_cache);
+                        let (back,front)=spsc::cache_channel(cfg.recycle_reverse,cfg.ring_cache);
                         returns.push(ReverseSender{tx:back,budget:return_budget});
                         Some(front)
                     }else{None};
@@ -2588,7 +2660,7 @@ impl Tx {
         let index=sock%senders.len();
         self.claim_ring(index,&senders[index]);
         if let Some(mut rx)=self.rings[index].as_mut().and_then(|endpoint|endpoint.returned.take()){
-            rx.consume_burst(4,|record|self.accept_return(record,cfg.size_classes,cfg.batch_cache.max(1)));
+            rx.consume_four(cfg.reverse_sync,|record|self.accept_reverse(record,cfg.size_classes,cfg.batch_cache.max(1)));
             self.rings[index].as_mut().unwrap().returned=Some(rx);
         }
         // Even if no endpoint was available, use local allocation
@@ -2596,6 +2668,32 @@ impl Tx {
         true
     }
 
+    fn accept_reverse(&mut self,record:ReturnRecord,classified:bool,batches:usize){
+        #[cfg(not(feature="udp-reverse-compact"))]
+        self.accept_return(record,classified,batches);
+        #[cfg(feature="udp-reverse-compact")]
+        self.accept_compact_return(record,classified,batches);
+    }
+
+    #[cfg(any(feature="udp-reverse-compact",test))]
+    fn accept_compact_return(&mut self,mut record:CompactReturn,classified:bool,batches:usize){
+        for out in record.batch.drain(..){
+            match out.buf{
+                PacketBuf::Own(buf)=>{
+                    if classified{self.sizes.give(buf);}
+                    else if self.pool.len()<256{self.pool.push(buf);}
+                }
+                #[cfg(target_os="linux")]
+                PacketBuf::ScatterCompact(plan)=>{
+                    if self.compact.len()<BATCH{self.compact.push(plan);}
+                }
+                _=>unreachable!("non-recyclable return owner"),
+            }
+        }
+        if self.empty_batches.len()<batches{self.empty_batches.push(record.batch);}
+    }
+
+    #[cfg(any(not(feature="udp-reverse-compact"),test))]
     fn accept_return(&mut self,record:PreparedRecycle,classified:bool,batches:usize){
         for buf in record.buffers.into_iter().take(record.buffer_count).flatten(){
             if classified{self.sizes.give(buf);}
@@ -4467,6 +4565,7 @@ mod packing_tests {
         assert_eq!(shared.occupied,0);
     }
 
+    #[cfg(not(feature="udp-reverse-compact"))]
     #[test]
     fn reverse_recycling_bounds_capacity_and_returns_original_owners(){
         let addr="127.0.0.1:7000".parse().unwrap();
@@ -4512,6 +4611,62 @@ mod packing_tests {
         let mut record=PreparedRecycle::new(batch(addr),false);
         assert!(!record.limit_retained(0,true));
         assert_eq!(record.retained_capacity(),0);
+    }
+
+    #[test]
+    fn compact_reverse_record_reuses_batch_and_bounds_every_owner(){
+        let addr="127.0.0.1:7000".parse().unwrap();
+        let mut q=Vec::with_capacity(BATCH);
+        let shared=Arc::new(vec![7u8;2048]);
+        let shared_ptr=shared.as_ptr();
+        for start in [0,1024]{
+            q.push(Out{sock:0,addr:test_send_address(addr),
+                buf:PacketBuf::Shared{bytes:shared.clone(),range:start..start+1024},segs:1});
+        }
+        drop(shared);
+        for cap in [4096,8192,524289]{
+            q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(cap)),segs:1});
+        }
+        let ptr=q.as_ptr();
+        let batch_cost=q.capacity()*std::mem::size_of::<Out>();
+        let record=CompactReturn::new(q,batch_cost+6144,false,true).unwrap();
+        assert_eq!(record.batch.as_ptr(),ptr);
+        assert_eq!(record.batch.len(),2);
+        assert_eq!(record.retained_capacity(),batch_cost+6144);
+        assert!(matches!(&record.batch[0].buf,PacketBuf::Own(v) if v.is_empty()&&v.as_ptr()==shared_ptr));
+        let mut local=Tx::default();
+        local.accept_compact_return(record,true,1);
+        assert_eq!(local.empty_batches[0].as_ptr(),ptr);
+        assert!(local.empty_batches[0].is_empty());
+        assert_eq!(local.sizes.bytes,6144);
+        assert!(local.sizes.bins.iter().flatten().any(|v|v.as_ptr()==shared_ptr));
+        assert!(CompactReturn::new(Vec::with_capacity(BATCH),0,false,true).is_none());
+        assert!(CompactReturn::new(Vec::with_capacity(2*BATCH+1),usize::MAX,false,true).is_none());
+    }
+
+    #[test]
+    fn selected_reverse_record_round_trip_and_full_close(){
+        let addr="127.0.0.1:7000".parse().unwrap();
+        for mode in [spsc::CacheSync::Tracked,spsc::CacheSync::Untracked,spsc::CacheSync::Burst]{
+            let (back,mut front)=spsc::cache_channel(2,true);
+            let mut returned=ReverseSender{tx:back,budget:1<<20};
+            let make=||{
+                let mut q=Vec::with_capacity(BATCH);
+                q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(2048)),segs:1});
+                q
+            };
+            let first=make();let ptr=first.as_ptr();
+            assert!(returned.offer(first,false,true));
+            assert!(returned.offer(make(),false,true));
+            assert!(!returned.offer(make(),false,true));
+            let mut local=Tx::default();
+            assert_eq!(front.consume_four(mode,|r|local.accept_reverse(r,true,2)),2);
+            assert_eq!(local.sizes.bytes,4096);
+            assert_eq!(local.empty_batches[0].as_ptr(),ptr);
+            assert_eq!(front.consume_four(mode,|_|panic!("empty return lane")),0);
+            drop(front);
+            assert!(!returned.offer(make(),false,true));
+        }
     }
 
     #[test]

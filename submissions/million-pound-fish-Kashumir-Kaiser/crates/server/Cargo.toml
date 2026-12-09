@@ -12,6 +12,7 @@ udp-queue-soa = []
 udp-lazy-reorder = []
 udp-native-address = []
 udp-class-bitmap = []
+udp-reverse-compact = []
 
 [dependencies]
 tide = { path = "../common" }
