@@ -44,6 +44,7 @@ struct UdpTuning {
     sharded_pool:bool,
     split_reliable:bool,
     send_queue:usize,
+    size_classes:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -55,6 +56,7 @@ impl UdpTuning {
         }
         Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK"),
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
+            size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
                 .expect("TIDE_TX_QUEUE nonnegative integer")).unwrap_or(0)}
     }
@@ -825,10 +827,52 @@ struct Out {
     segs: usize,
 }
 
+// Classify actual allocation capacity, not current payload length. A
+// buffer goes into the largest power-of-two class it can fully satisfy.
+// A lookup probes its requested class and at most one larger class.
+const CLASS_MIN_LOG:u32=11;
+const CLASS_MAX_LOG:u32=19;
+const CLASS_COUNT:usize=(CLASS_MAX_LOG-CLASS_MIN_LOG+1) as usize;
+const LOCAL_CLASS_BUDGET:usize=8<<20;
+const CLASS_LIMIT:usize=32;
+
+#[derive(Default)]
+struct SizePool {
+    bins:[Vec<Vec<u8>>;CLASS_COUNT],
+    bytes:usize,
+}
+impl SizePool {
+    fn capacity_class(cap:usize)->Option<usize> {
+        if cap<(1<<CLASS_MIN_LOG)||cap>(1<<CLASS_MAX_LOG){return None;}
+        Some((cap.ilog2()-CLASS_MIN_LOG) as usize)
+    }
+    fn rounded(need:usize)->usize {
+        let need=need.max(1<<CLASS_MIN_LOG);
+        if need>1<<CLASS_MAX_LOG {need}else{need.next_power_of_two()}
+    }
+    fn take(&mut self,need:usize)->Option<Vec<u8>> {
+        let i=Self::capacity_class(Self::rounded(need))?;
+        for j in i..=(i+1).min(CLASS_COUNT-1) {
+            if let Some(mut buf)=self.bins[j].pop() {
+                self.bytes-=buf.capacity();buf.clear();return Some(buf);
+            }
+        }
+        None
+    }
+    fn give(&mut self,buf:Vec<u8>) {
+        let cap=buf.capacity();
+        let Some(i)=Self::capacity_class(cap)else{return;};
+        if self.bins[i].len()<CLASS_LIMIT && cap<=LOCAL_CLASS_BUDGET.saturating_sub(self.bytes) {
+            self.bytes+=cap;self.bins[i].push(buf);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Tx {
     queues: Vec<Vec<Out>>,
     pool: Vec<Vec<u8>>,
+    sizes: SizePool,
 }
 
 /// Clients per sendmmsg. Smaller batches keep the packed bytes in cache
@@ -838,23 +882,34 @@ const BATCH: usize = 32;
 const MAX_SEGS: usize = 40;
 
 impl Tx {
-    fn buf(&mut self,sock:usize) -> Vec<u8> {
-        if self.pool.is_empty() && SENDERS.get().is_some() {
-            if let Some(pool)=recycle_pool(sock) {
-                if let Ok(mut pool)=pool.try_lock() {pool.refill(&mut self.pool);}
-            }else{
-                let mut r=RETURNED.lock().unwrap();
-                let n=r.len().min(BATCH);
-                let at=r.len()-n;
-                self.pool.extend(r.drain(at..));
-            }
+    fn refill(&mut self,sock:usize) {
+        if SENDERS.get().is_none(){return;}
+        if let Some(pool)=recycle_pool(sock) {
+            if let Ok(mut pool)=pool.try_lock(){pool.refill(&mut self.pool);}
+        }else{
+            let mut r=RETURNED.lock().unwrap();
+            let n=r.len().min(BATCH);
+            let at=r.len()-n;
+            self.pool.extend(r.drain(at..));
         }
-        let mut b = self
-            .pool
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(4 * DGRAM_MAX));
-        b.clear();
-        b
+    }
+    fn buf(&mut self,sock:usize,need:usize)->Vec<u8> {
+        if tuning().size_classes {
+            if let Some(buf)=self.sizes.take(need){return buf;}
+            self.refill(sock);
+            // Drain the existing returned-buffer scratch into the bounded
+            // class pool without losing the scratch vector's allocation.
+            for buf in self.pool.drain(..){self.sizes.give(buf);}
+            return self.sizes.take(need)
+                .unwrap_or_else(||Vec::with_capacity(SizePool::rounded(need)));
+        }
+        if self.pool.is_empty(){self.refill(sock);}
+        let mut b=self.pool.pop().unwrap_or_else(||Vec::with_capacity(4*DGRAM_MAX));
+        b.clear();b
+    }
+    fn recycle(&mut self,buf:Vec<u8>) {
+        if tuning().size_classes{self.sizes.give(buf);}
+        else if self.pool.len()<256{self.pool.push(buf);}
     }
     fn push(&mut self, sock: usize, out: Out, stats: &NetStats) {
         if self.queues.len() <= sock {
@@ -885,9 +940,7 @@ impl Tx {
                     stats.bytes_out.fetch_add(bytes as u64,Ordering::Relaxed);
                     if dropped>0 {stats.tx_drops.fetch_add(dropped as u64,Ordering::Relaxed);}
                     for o in q.drain(..) {
-                        if self.pool.len()<256 {
-                            if let Some(buf)=o.buf.recycle(){self.pool.push(buf);}
-                        }
+                        if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
                     }
                     return;
                 }
@@ -900,9 +953,7 @@ impl Tx {
             stats.tx_drops.fetch_add(dropped as u64, Ordering::Relaxed);
         }
         for o in q.drain(..) {
-            if self.pool.len() < 256 {
-                if let Some(buf) = o.buf.recycle() { self.pool.push(buf); }
-            }
+            if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
         }
         self.queues[sock] = q;
     }
@@ -1178,8 +1229,11 @@ impl Packer {
     }
     /// Emit exact-size STATE headers and copy spans directly to the final
     /// datagram buffer. The count of each frame is known before its copy.
-    fn state(&mut self, records: &[[u8; 13]], runs: &[std::ops::Range<usize>], tick: u32) {
-        let mut remaining: usize = runs.iter().map(|r| r.len()).sum();
+    #[cfg(test)]
+    fn state(&mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],tick:u32) {
+        self.state_counted(records,runs,tick,runs.iter().map(|r|r.len()).sum());
+    }
+    fn state_counted(&mut self, records: &[[u8; 13]], runs: &[std::ops::Range<usize>], tick: u32, mut remaining:usize) {
         let mut spans = runs.iter().cloned().filter(|r| !r.is_empty());
         let mut next = spans.next();
         let mut header = [0u8; 9];
@@ -1232,7 +1286,11 @@ pub fn send_tick(
     tick: u32,
     stats: &NetStats,
 ) -> u64 {
-    let split=tuning().split_reliable;
+    let options=tuning();
+    let split=options.split_reliable;
+    // The count is needed for exact STATE header packing anyway. Compute
+    // it before acquiring the session lock and reuse it for sizing.
+    let state_count:usize=runs.iter().map(|r|r.len()).sum();
     let mut st=s.st.lock().unwrap();
     if split {st.acknowledge(s.mailbox.peer_ack.load(Ordering::Acquire));}
     let add = |st: &mut SessState, body: Body| {
@@ -1260,7 +1318,16 @@ pub fn send_tick(
     let hdr=(s.id,recv_next,tick,st.next_seq);
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
-        let mut pk = Packer::new(tx.buf(s.sock), hdr);
+        // A full empty datagram fits this many STATE records. Reserve
+        // full-segment capacity plus a bounded allowance for reliable
+        // data; this is a sizing hint, never a packet/visibility limit.
+        const STATE_PER_DGRAM:usize=(DGRAM_MAX-DATA_HDR-9)/13;
+        let need=if options.size_classes {
+            state_count.div_ceil(STATE_PER_DGRAM).saturating_mul(DGRAM_MAX)
+                .saturating_add(DATA_HDR+9+unrel.len())
+                .saturating_add(st.out_bytes.min(4*DGRAM_MAX))
+        }else{0};
+        let mut pk=Packer::new(tx.buf(s.sock,need),hdr);
         for m in st.out.iter_mut() {
             if m.sent_tick != NEVER && tick.wrapping_sub(m.sent_tick) < RESEND_TICKS {
                 continue;
@@ -1277,13 +1344,13 @@ pub fn send_tick(
         // All reliable bytes and sequence/ack state are now copied into
         // the owned packer. STATE and tail use immutable tick data only.
         // In the experimental path RX can progress during the large copy.
-        let (buf,segs)=if tuning().early_unlock {
+        let (buf,segs)=if options.early_unlock {
             drop(st);
-            pk.state(records,runs,tick);
+            pk.state_counted(records,runs,tick,state_count);
             pk.unrel(unrel);
             pk.finish()
         }else{
-            pk.state(records,runs,tick);
+            pk.state_counted(records,runs,tick,state_count);
             pk.unrel(unrel);
             let packed=pk.finish();
             drop(st);
@@ -1318,7 +1385,7 @@ pub fn send_tick(
             // If all chunks were sent inline before the loop finished,
             // the producer may be the last owner rather than the sender.
             if let Some(buf) = Arc::into_inner(bytes) {
-                if tx.pool.len() < 256 { tx.pool.push(buf); }
+                tx.recycle(buf);
             }
         }
         total
