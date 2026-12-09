@@ -228,9 +228,10 @@ impl World {
             CMsg::Game(bytes) => {
                 let id = p.id;
                 let place = p.place();
-                let Some(action) = crate::fish::command(&bytes) else {
+                let Some(mut action) = crate::fish::command(&bytes) else {
                     return;
                 };
+                if let crate::fish::Action::RankingEnroll{name,..}=&mut action{*name=p.name.clone();}
                 if let crate::fish::Action::Chat{channel,party,request,text}=action{
                     // Per-connection and per-tick admission before any
                     // spatial query or worker allocation. Floods are dropped.
