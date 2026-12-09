@@ -22,6 +22,7 @@
 //!   TIDE_GRID_LIVE off (default) or on (cached sorted live-slot gathering)
 //!   TIDE_GRID_INCREMENTAL reference (default), lazy, or reuse (incremental record mode)
 //!   TIDE_GRID_DIRTY_ROWS off (default) or on (incremental reuse + persistent lookup)
+//!   TIDE_WORD_RUN_LAYOUT flat (default) or rows (row-relative word-run metadata)
 //!   TIDE_SHARED_AOI 0 (default) or 2..64 bit-identical viewers per shared geometry plan
 //!   TIDE_GROUP_AOI 0 (default) or 2..64 viewers with the same query-window/band key
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux

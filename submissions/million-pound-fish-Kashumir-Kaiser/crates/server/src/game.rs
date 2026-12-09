@@ -624,7 +624,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} aoi_batch={} incremental={} dirty_rows={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -1147,6 +1147,7 @@ mod tests {
                     grids[i].force_incremental(mode);
                     grids[i].force_lookup(lookup);
                     grids[i].force_dirty_rows(i==3);
+                    grids[i].force_word_run_layout(i==3);
                     grids[i].force_info_cache(true);
                     grids[i].force_parallel(if i>=2{1}else{0});
                     supported&=grids[i].force_membership(membership);
@@ -1192,6 +1193,10 @@ mod tests {
                 assert_eq!(grids[2].structural_reuses(),5);
                 assert_eq!(grids[3].structural_reuses(),5);
                 assert_eq!(grids[3].dirty_publications(),if lookup=="persistent"{4}else{0});
+                if membership=="word-runs"{
+                    if lookup=="persistent"{assert!(grids[3].word_rows_rebuilt()<5*1600);}
+                    else{assert_eq!(grids[3].word_rows_rebuilt(),5*1600);}
+                }else{assert_eq!(grids[3].word_rows_rebuilt(),0);}
             }
         }
     }

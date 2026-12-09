@@ -70,6 +70,7 @@ GROUPS = {
     "cell-bounds": [{"TIDE_CELL_BOUNDS": k} for k in ("off","on","subcell")],
     "mem-storage": [{"TIDE_MEM_STORAGE": k} for k in ("dense","indexed","adaptive","window")],
     "word-fast": [{"TIDE_MEMBERSHIP": "word-runs","TIDE_WORD_FAST": k} for k in ("off","on")],
+    "word-run-layout": [{"TIDE_MEMBERSHIP": "word-runs","TIDE_GRID_RECORD": "incremental","TIDE_GRID_LIVE": "on","TIDE_GRID_INCREMENTAL": "reuse","TIDE_GRID_LOOKUP": "persistent","TIDE_GRID_DIRTY_ROWS": "on","TIDE_WORD_RUN_LAYOUT": k} for k in ("flat","rows")],
     "movement": [
         {"TIDE_MOVEMENT": k, "TIDE_SIM_ITER": it}
         for k,it in [("specialized","scan"),("specialized","active"),
@@ -147,6 +148,8 @@ def normalize(cfg):
         s["TIDE_GRID_DIRTY_ROWS"] = "off"
     if s["TIDE_GRID_RECORD"] == "incremental":
         s["TIDE_GRID_SORT"] = "comparison"
+    if s["TIDE_MEMBERSHIP"] != "word-runs":
+        s["TIDE_WORD_RUN_LAYOUT"] = "flat"
     if s["TIDE_MEMBERSHIP"] not in ("word","word-runs"):
         s["TIDE_WORD_FAST"] = "off"
     if s["TIDE_GRID_RECORD"] == "full":

@@ -1134,6 +1134,64 @@ impl WordRun {
     }
 }
 
+// WordRun's same-cell recurrence cannot cross a phase-row boundary.
+// Its fallback distance can depend on the next row, but every caller
+// clips block width to the current row's candidate span. Replacing
+// the cross-row suffix with a sentinel changes only widths that would
+// extend beyond that span, and the clipped result is identical.
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum WordRunLayout{Flat,Rows}
+impl Default for WordRunLayout{
+    fn default()->Self{
+        match std::env::var("TIDE_WORD_RUN_LAYOUT").as_deref().unwrap_or("flat"){
+            "flat"=>Self::Flat,"rows"=>Self::Rows,
+            v=>panic!("unknown TIDE_WORD_RUN_LAYOUT={v}; use flat or rows"),
+        }
+    }
+}
+impl WordRunLayout{
+    fn name(self)->&'static str{match self{Self::Flat=>"flat",Self::Rows=>"rows"}}
+}
+#[derive(Default)]
+struct RowWordRuns{
+    rows:Vec<Vec<WordRun>>,
+}
+impl RowWordRuns{
+    fn rebuild_row(out:&mut Vec<WordRun>,ids:&[u32],keys:&[u32]){
+        WordRun::rebuild(out,ids,keys);
+        // Historical occupancy can migrate across many rows. Retain
+        // small allocations for reuse, but trim large vacant tails.
+        let n=out.len();
+        if out.capacity()>n.saturating_mul(4).saturating_add(64){
+            if n==0{*out=Vec::new();}
+            else{out.shrink_to(n.max(64));}
+        }
+    }
+    fn rebuild(&mut self,ids:&[u32],keys:&[u32],prefixes:&[usize],
+               changes:Option<&RowChanges>)->usize{
+        debug_assert_eq!(ids.len(),keys.len());
+        debug_assert_eq!(prefixes.len(),GRID_ROWS+1);
+        let can_reuse=self.rows.len()==GRID_ROWS;
+        self.rows.resize_with(GRID_ROWS,Vec::new);
+        if let Some(changes)=changes.filter(|_|can_reuse){
+            let mut rebuilt=0;
+            for row in changes.rows(){
+                let span=prefixes[row]..prefixes[row+1];
+                Self::rebuild_row(&mut self.rows[row],&ids[span.clone()],&keys[span]);
+                rebuilt+=1;
+            }
+            return rebuilt;
+        }
+        for (row,out) in self.rows.iter_mut().enumerate(){
+            let span=prefixes[row]..prefixes[row+1];
+            Self::rebuild_row(out,&ids[span.clone()],&keys[span]);
+        }
+        GRID_ROWS
+    }
+    #[inline]
+    fn at(&self,row:usize,offset:usize)->WordRun{self.rows[row][offset]}
+}
+
 #[derive(Clone,Copy)]
 struct GatherPrefetch(usize);
 impl Default for GatherPrefetch {
@@ -1532,6 +1590,10 @@ pub struct Grid {
     grouped:GroupGeometry,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
+    word_run_layout:WordRunLayout,
+    row_word_runs:RowWordRuns,
+    #[cfg(test)]
+    word_rows_rebuilt:usize,
     keys: Vec<u32>,
     xs: Vec<f32>,
     ys: Vec<f32>,
@@ -1571,6 +1633,11 @@ impl Grid {
     pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
     pub(crate) fn incremental_name(&self)->&'static str{self.incremental_mode.name()}
     pub(crate) fn dirty_rows_name(&self)->&'static str{if self.dirty_rows.0.is_some(){"on"}else{"off"}}
+    pub(crate) fn word_run_layout_name(&self)->&'static str{self.word_run_layout.name()}
+    #[cfg(test)]
+    pub(crate) fn force_word_run_layout(&mut self,rows:bool){self.word_run_layout=if rows{WordRunLayout::Rows}else{WordRunLayout::Flat};self.structural_ready=false;}
+    #[cfg(test)]
+    pub(crate) fn word_rows_rebuilt(&self)->usize{self.word_rows_rebuilt}
     #[cfg(test)]
     pub(crate) fn force_dirty_rows(&mut self,on:bool){self.dirty_rows=DirtyRows(if on{Some(Box::default())}else{None});self.structural_ready=false;}
     #[cfg(test)]
@@ -1934,13 +2001,6 @@ impl Grid {
             }
         }
         } // sequential publication
-        self.word_blocks.clear();
-        self.word_runs.clear();
-        if self.membership==MembershipMode::Word {
-            self.word_blocks.extend(self.ids.chunks(LANES).map(WordBlock::from_ids));
-        } else if self.membership==MembershipMode::WordRuns {
-            WordRun::rebuild(&mut self.word_runs,&self.ids,&self.keys);
-        }
         if dirty_update{
             let changes=self.dirty_rows.0.as_deref().expect("dirty row journal");
             changes.apply(&mut self.rows,self.keys.len());
@@ -1961,6 +2021,22 @@ impl Grid {
                 GridLookup::Bitmap=>self.bitmap.rebuild(&self.keys,&self.rows),
                 GridLookup::Persistent=>{self.persistent.rebuild(&self.keys,&self.rows);}
                 GridLookup::Binary=>{},
+            }
+        }
+        self.word_blocks.clear();
+        self.word_runs.clear();
+        if self.membership==MembershipMode::Word {
+            self.word_blocks.extend(self.ids.chunks(LANES).map(WordBlock::from_ids));
+        }else if self.membership==MembershipMode::WordRuns{
+            if self.word_run_layout==WordRunLayout::Rows{
+                let changes=if dirty_update{self.dirty_rows.0.as_deref()}else{None};
+                let rebuilt=self.row_word_runs.rebuild(&self.ids,&self.keys,&self.rows,changes);
+                #[cfg(test)]
+                {self.word_rows_rebuilt+=rebuilt;}
+                #[cfg(not(test))]
+                let _=rebuilt;
+            }else{
+                WordRun::rebuild(&mut self.word_runs,&self.ids,&self.keys);
             }
         }
         self.structural_ready=matches!(self.record_mode,GridRecord::Incremental);
@@ -2483,6 +2559,13 @@ impl Grid {
         }else{self.kernel.masks(&self.xs[block.base..end],&self.ys[block.base..end],px,py,radius_sq)};
     }
     #[inline]
+    fn word_run(&self,base:usize)->WordRun{
+        if self.word_run_layout==WordRunLayout::Rows{
+            let row=self.keys[base] as usize/SIDE;
+            self.row_word_runs.at(row,base-self.rows[row])
+        }else{self.word_runs[base]}
+    }
+    #[inline]
     fn walk_blocks(&self,start:usize,stop:usize,phase:usize,mut visit:impl FnMut(GeometryBlock)){
         let mut base=start;
         while base<stop {
@@ -2490,7 +2573,7 @@ impl Grid {
             let width=if self.membership==MembershipMode::Word{
                 LANES-base%LANES
             }else if self.membership==MembershipMode::WordRuns{
-                let group=self.word_runs[base];
+                let group=self.word_run(base);
                 use_group=group.len as usize>=WORD_RUN_MIN&&group.len as usize<=stop-base;
                 if use_group{group.len as usize}else{group.fallback as usize}
             }else{LANES};
@@ -2613,7 +2696,7 @@ impl View {
             // mode is constructible only after detecting BMI2.
             #[cfg(target_arch = "x86_64")]
             let (visible,mut fresh) = if use_group {
-                unsafe {word_dispatch(grid.word_fast.0,grid.word_runs[base].block(),end_at-base,self_id,phase,
+                unsafe {word_dispatch(grid.word_fast.0,grid.word_run(base).block(),end_at-base,self_id,phase,
                     outer,entry,is_due,known,&mut self.due_next)}
             } else if grid.membership == MembershipMode::Word &&
                 base % LANES == 0 && end_at - base == LANES &&
@@ -3189,6 +3272,71 @@ mod tests {
                         (b.key,b.slot,b.id,b.x.to_bits(),b.y.to_bits(),b.flags));
                 }
                 assert_eq!(records.len(),expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn row_local_word_runs_match_flat_clipped_spans_after_dirty_updates(){
+        let mut rng=tide::rng::SplitMix64(714);
+        let mut data=Vec::<(u32,u32)>::new();
+        let mut local=RowWordRuns::default();
+        let mut changes=RowChanges::default();
+        let mut flat=Vec::new();
+        for tick in 0..160 {
+            changes.clear();
+            if tick==0{
+                // Dense ascending runs, isolated/sparse IDs, row edges,
+                // gaps and equal-column groups, including phase changes.
+                for row in [0usize,1,2,399,400,401,800,1199,1599]{
+                    let phase=(row/SIDE) as u32;
+                    for i in 0..128u32{
+                        let id=if i%23==0{DENSE_IDS+i*4+phase}else{i*4+phase};
+                        let key=(row*SIDE) as u32+if i<64{0}else if i<112{17}else{399};
+                        data.push((key,id));
+                    }
+                }
+            }else{
+                for _ in 0..1+rng.below(12){
+                    if data.is_empty(){break;}
+                    let i=rng.below(data.len() as u32) as usize;
+                    let (key,id)=data.swap_remove(i);changes.mark(key,-1);
+                    if rng.below(4)!=0{
+                        let row=key as usize/SIDE;
+                        let dest=(row/SIDE)*SIDE+(row%SIDE+1+rng.below(3) as usize)%SIDE;
+                        let next=(dest*SIDE) as u32+rng.below(SIDE as u32);
+                        data.push((next,id));changes.mark(next,1);
+                    }
+                }
+                let row=rng.below(GRID_ROWS as u32) as usize;
+                let key=(row*SIDE) as u32+rng.below(SIDE as u32);
+                let id=DENSE_IDS+10000+tick*4+(row/SIDE) as u32;
+                data.push((key,id));changes.mark(key,1);
+            }
+            data.sort_unstable();
+            let keys:Vec<_>=data.iter().map(|r|r.0).collect();
+            let ids:Vec<_>=data.iter().map(|r|r.1).collect();
+            let prefixes:Vec<_>=(0..=GRID_ROWS).map(|row|keys.partition_point(|&k|k<(row*SIDE) as u32)).collect();
+            WordRun::rebuild(&mut flat,&ids,&keys);
+            let rebuilt=local.rebuild(&ids,&keys,&prefixes,(tick!=0).then_some(&changes));
+            assert_eq!(rebuilt,if tick==0{GRID_ROWS}else{changes.rows().count()});
+            for (row,pair) in prefixes.windows(2).enumerate(){
+                let (a,b)=(pair[0],pair[1]);
+                assert_eq!(local.rows[row].len(),b-a);
+                for base in a..b {
+                    let old=flat[base];let new=local.at(row,base-a);
+                    assert_eq!((old.word,old.bits,old.len),(new.word,new.bits,new.len));
+                    // Every possible clipped width (at most LANES)
+                    // covers every candidate span including splits.
+                    for remaining in 1..=(b-base).min(LANES){
+                        let block=|r:WordRun|{
+                            let grouped=r.len as usize>=WORD_RUN_MIN&&r.len as usize<=remaining;
+                            let width=if grouped{r.len as usize}else{r.fallback as usize};
+                            (grouped,width.min(remaining))
+                        };
+                        assert_eq!(block(old),block(new),"tick={tick} row={row} base={base}");
+                    }
+                }
             }
         }
     }
