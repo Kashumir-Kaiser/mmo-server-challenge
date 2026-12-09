@@ -288,6 +288,154 @@ where F:Fn(usize,&mut View)->(u64,usize)+Sync {
     order.into_par_iter().with_min_len(8).map(|(_,slot,v)|process(slot,v)).reduce(||(0,0),add_totals)
 }
 
+// Simulation-owned full identity directories. The UDP cookie is never
+// used as an authoritative slot index. All representations are exact.
+#[derive(Clone,Copy,Debug)]
+enum WorldIndexMode { Hash, Paged, Flat }
+impl WorldIndexMode {
+    fn configured()->Self {
+        match std::env::var("TIDE_WORLD_INDEX").as_deref().unwrap_or("hash") {
+            "hash"=>Self::Hash,"paged"=>Self::Paged,"flat"=>Self::Flat,
+            value=>panic!("unknown TIDE_WORLD_INDEX={value}; use hash, paged or flat"),
+        }
+    }
+}
+const SLOT_ABSENT:u32=u32::MAX;
+const PAGE_SHIFT:u32=8;
+const PAGE_SIZE:usize=1<<PAGE_SHIFT;
+const PAGE_DIRECTORY:usize=1024;
+const FLAT_SLOTS:usize=65536;
+struct SlotPage {
+    tag:u32,
+    used:u16,
+    slots:[u32;PAGE_SIZE],
+}
+impl SlotPage {
+    fn new(tag:u32)->Self {Self{tag,used:0,slots:[SLOT_ABSENT;PAGE_SIZE]}}
+}
+struct PagedSlots {
+    pages:Box<[Option<Box<SlotPage>>]>,
+    overflow:HashMap<u32,usize>,
+    len:usize,
+}
+impl PagedSlots {
+    fn new()->Self {
+        Self{pages:(0..PAGE_DIRECTORY).map(|_|None).collect::<Vec<_>>().into_boxed_slice(),
+            overflow:HashMap::new(),len:0}
+    }
+    #[inline]
+    fn address(key:u32)->(u32,usize,usize) {
+        let tag=key>>PAGE_SHIFT;
+        (tag,tag as usize&(PAGE_DIRECTORY-1),key as usize&(PAGE_SIZE-1))
+    }
+    #[inline]
+    fn get(&self,key:u32)->Option<usize> {
+        let (tag,index,slot)=Self::address(key);
+        if let Some(page)=&self.pages[index] {
+            if page.tag==tag {
+                let value=page.slots[slot];
+                if value!=SLOT_ABSENT{return Some(value as usize);}
+            }
+        }
+        self.overflow.get(&key).copied()
+    }
+    fn insert(&mut self,key:u32,value:usize)->Option<usize> {
+        // A previously overflowing key may now have an available page.
+        // Remove the old representation before choosing the new one.
+        let old=self.remove(key);
+        let (tag,index,slot)=Self::address(key);
+        if value<SLOT_ABSENT as usize &&
+            self.pages[index].as_ref().map_or(true,|page|page.tag==tag) {
+            let page=self.pages[index].get_or_insert_with(||Box::new(SlotPage::new(tag)));
+            debug_assert_eq!(page.slots[slot],SLOT_ABSENT);
+            page.slots[slot]=value as u32;page.used+=1;
+        }else{self.overflow.insert(key,value);}
+        self.len+=1;old
+    }
+    fn remove(&mut self,key:u32)->Option<usize> {
+        let (tag,index,slot)=Self::address(key);
+        if let Some(page)=&mut self.pages[index] {
+            if page.tag==tag&&page.slots[slot]!=SLOT_ABSENT {
+                let old=std::mem::replace(&mut page.slots[slot],SLOT_ABSENT);
+                page.used-=1;
+                if page.used==0{self.pages[index]=None;}
+                self.len-=1;return Some(old as usize);
+            }
+        }
+        let old=self.overflow.remove(&key);
+        if old.is_some(){self.len-=1;}
+        old
+    }
+}
+// Full key tag in the high half; slot+1 in the low half. Zero is empty,
+// even for identity zero. Collisions never overwrite an existing key.
+struct FlatSlots {
+    entries:Box<[u64]>,
+    overflow:HashMap<u32,usize>,
+    len:usize,
+}
+impl FlatSlots {
+    fn new()->Self {
+        Self{entries:vec![0;FLAT_SLOTS].into_boxed_slice(),overflow:HashMap::new(),len:0}
+    }
+    #[inline]
+    fn index(key:u32)->usize {key as usize&(FLAT_SLOTS-1)}
+    #[inline]
+    fn get(&self,key:u32)->Option<usize> {
+        let entry=self.entries[Self::index(key)];
+        let low=entry as u32;
+        if low!=0&&(entry>>32) as u32==key{Some((low-1) as usize)}
+        else{self.overflow.get(&key).copied()}
+    }
+    fn insert(&mut self,key:u32,value:usize)->Option<usize> {
+        let old=self.remove(key);
+        let index=Self::index(key);
+        if value<SLOT_ABSENT as usize&&self.entries[index]==0 {
+            self.entries[index]=(u64::from(key)<<32)|(value as u64+1);
+        }else{self.overflow.insert(key,value);}
+        self.len+=1;old
+    }
+    fn remove(&mut self,key:u32)->Option<usize> {
+        let index=Self::index(key);
+        let entry=self.entries[index];
+        let low=entry as u32;
+        if low!=0&&(entry>>32) as u32==key {
+            self.entries[index]=0;self.len-=1;Some((low-1) as usize)
+        }else{
+            let old=self.overflow.remove(&key);
+            if old.is_some(){self.len-=1;}
+            old
+        }
+    }
+}
+enum SlotIndex {
+    Hash(HashMap<u32,usize>),
+    Paged(PagedSlots),
+    Flat(FlatSlots),
+}
+impl SlotIndex {
+    fn new(mode:WorldIndexMode)->Self {
+        match mode {
+            WorldIndexMode::Hash=>Self::Hash(HashMap::new()),
+            WorldIndexMode::Paged=>Self::Paged(PagedSlots::new()),
+            WorldIndexMode::Flat=>Self::Flat(FlatSlots::new()),
+        }
+    }
+    #[inline]
+    fn get(&self,key:&u32)->Option<usize> {
+        match self{Self::Hash(m)=>m.get(key).copied(),Self::Paged(m)=>m.get(*key),Self::Flat(m)=>m.get(*key)}
+    }
+    fn insert(&mut self,key:u32,value:usize)->Option<usize> {
+        match self{Self::Hash(m)=>m.insert(key,value),Self::Paged(m)=>m.insert(key,value),Self::Flat(m)=>m.insert(key,value)}
+    }
+    fn remove(&mut self,key:&u32)->Option<usize> {
+        match self{Self::Hash(m)=>m.remove(key),Self::Paged(m)=>m.remove(*key),Self::Flat(m)=>m.remove(*key)}
+    }
+    fn len(&self)->usize {
+        match self{Self::Hash(m)=>m.len(),Self::Paged(m)=>m.len,Self::Flat(m)=>m.len}
+    }
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
@@ -311,8 +459,8 @@ pub struct World {
     free: Vec<usize>,
     next_id: u32,
     pending: HashMap<u32, (Peer, u32)>,
-    conn: HashMap<u32, usize>,
-    ids: HashMap<u32, usize>,
+    conn: SlotIndex,
+    ids: SlotIndex,
     broadcast: Vec<u8>,
 }
 fn hotspot(out: &mut Vec<u8>, tick: u32, path: &HotspotPath) {
@@ -345,6 +493,8 @@ impl World {
             &&crate::movement::avx2_available()&&(!sim_iteration.persistent()||persistent_allowed);
         if sim_iteration.simd()&&!simd_movement {eprintln!("SIMD movement unavailable, incompatible movement mode, or persistent dev overrides; using scalar traversal");}
         let fanout_mode=FanoutMode::default();
+        let world_index=WorldIndexMode::configured();
+        eprintln!("world identity index={world_index:?}");
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
         eprintln!("movement={}",movement.name());
         Self {
@@ -380,8 +530,8 @@ impl World {
             free: vec![],
             next_id: 1,
             pending: HashMap::new(),
-            conn: HashMap::new(),
-            ids: HashMap::new(),
+            conn: SlotIndex::new(world_index),
+            ids: SlotIndex::new(world_index),
             broadcast: vec![],
         }
     }
@@ -452,7 +602,7 @@ impl World {
                 }
             }
             NetEv::Msg { conn, msg } => {
-                if let Some(&slot) = self.conn.get(&conn) {
+                if let Some(slot) = self.conn.get(&conn) {
                     self.handle(slot, msg)
                 } else if let Some((peer, _)) = self.pending.remove(&conn) {
                     if let CMsg::Hello { name } = msg {
@@ -572,12 +722,12 @@ impl World {
                     p.armed = true
                 }
                 if let crate::fish::Action::SafetyIgnore{target,name,..}=&mut action{
-                    *name=self.ids.get(target).and_then(|&s|self.cold[s].as_ref()).map(|c|c.name.clone()).unwrap_or_default();
+                    *name=self.ids.get(target).and_then(|s|self.cold[s].as_ref()).map(|c|c.name.clone()).unwrap_or_default();
                 }
                 let target = action
                     .target()
                     .and_then(|id| self.ids.get(&id))
-                    .and_then(|&s| self.players[s].as_ref())
+                    .and_then(|s| self.players[s].as_ref())
                     .map(Player::place);
                 let shoal =
                     (place.x - self.big.x as f32).hypot(place.y - self.big.y as f32) <= 200.;
@@ -640,12 +790,12 @@ impl World {
         }
         while let Some(reply) = self.fish.reply() {
             for (id,frame) in &reply.frames {
-                if let Some(&slot)=self.ids.get(id) {
+                if let Some(slot)=self.ids.get(id) {
                     self.views[slot].events.extend_from_slice(frame);
                 }
             }
             for &(id,role,boat,deep,ferry) in &reply.players {
-                if let Some(&slot) = self.ids.get(&id) {
+                if let Some(slot) = self.ids.get(&id) {
                     let p = self.players[slot].as_mut().unwrap();
                     p.role = role;
                     p.boat = boat;
@@ -803,6 +953,58 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
 mod tests {
     use super::*;
     use crate::net::ConnShared;
+    #[test]
+    fn world_indexes_match_hash_under_collisions_replacement_and_churn() {
+        for mode in [WorldIndexMode::Paged,WorldIndexMode::Flat] {
+            let mut reference=HashMap::new();
+            let mut index=SlotIndex::new(mode);
+            let mut rng=SplitMix64(623);
+            let keys=[0,1,255,256,65535,65536,262144,262145,u32::MAX-1,u32::MAX];
+            for step in 0..20000 {
+                let key=if step%3==0{keys[rng.below(keys.len() as u32) as usize]}
+                    else{rng.below(1024)+rng.below(16)*262144};
+                let value=if step%19==0{usize::MAX}else if step%17==0{u32::MAX as usize}
+                    else{rng.below(20000) as usize};
+                match step%5 {
+                    0|1|2=>assert_eq!(index.insert(key,value),reference.insert(key,value)),
+                    3=>assert_eq!(index.remove(&key),reference.remove(&key)),
+                    _=>assert_eq!(index.get(&key),reference.get(&key).copied()),
+                }
+                assert_eq!(index.len(),reference.len());
+                for &k in &keys {assert_eq!(index.get(&k),reference.get(&k).copied());}
+            }
+            for (&key,&value) in &reference {assert_eq!(index.get(&key),Some(value));}
+            for (key,value) in reference {assert_eq!(index.remove(&key),Some(value));}
+            assert_eq!(index.len(),0);
+            match index {
+                SlotIndex::Paged(m)=>{assert!(m.pages.iter().all(Option::is_none));assert!(m.overflow.is_empty());}
+                SlotIndex::Flat(m)=>{assert!(m.entries.iter().all(|&e|e==0));assert!(m.overflow.is_empty());}
+                _=>unreachable!(),
+            }
+        }
+    }
+    #[test]
+    fn world_index_reconnect_does_not_alias_old_connection_or_player() {
+        for mode in [WorldIndexMode::Hash,WorldIndexMode::Paged,WorldIndexMode::Flat] {
+            let mut w=World::new(42,TerrainMap::open());
+            w.conn=SlotIndex::new(mode);w.ids=SlotIndex::new(mode);
+            let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+            w.join(1,peer.clone(),"Old".into());
+            let slot=w.conn.get(&1).unwrap();
+            let old_id=w.players[slot].as_ref().unwrap().id;
+            w.event(NetEv::Close{conn:1});
+            w.join(262145,peer.clone(),"New".into());
+            assert_eq!(w.conn.get(&262145),Some(slot));
+            assert_eq!(w.conn.get(&1),None);
+            assert_eq!(w.ids.get(&old_id),None);
+            let new_id=w.players[slot].as_ref().unwrap().id;
+            assert_eq!(w.ids.get(&new_id),Some(slot));
+            w.event(NetEv::Msg{conn:1,msg:CMsg::Move{seq:99,dx:0.,dy:0.}});
+            assert_eq!(w.players[slot].as_ref().unwrap().seq,0);
+            assert_eq!(w.ids.len(),1);
+        }
+    }
+
     #[test]
     fn chat_grid_checks_actual_layer_range_and_stale_slots_and_caps_crowds(){
         let mut w=World::new(42,TerrainMap::open());

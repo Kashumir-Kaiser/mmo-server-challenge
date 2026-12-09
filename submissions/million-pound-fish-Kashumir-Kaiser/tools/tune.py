@@ -33,6 +33,7 @@ GROUPS = {
         for n,width in [("16","16"),("8","16"),("4","16"),("4","32"),("2","32")]
     ],
     "rx-index": [{"TIDE_RX_INDEX": k} for k in ("hash","direct")],
+    "world-index": [{"TIDE_WORLD_INDEX": k} for k in ("hash","paged","flat")],
     "rx-idle": [{"TIDE_RX_IDLE_INDEX": k} for k in ("off","on")],
     "rx-clock": [{"TIDE_RX_BATCH_CLOCK": k} for k in ("off","on")],
     "rx-ready": [{"TIDE_UDP_IO": "4","TIDE_RX_READY_ONLY": k} for k in ("off","on")],
