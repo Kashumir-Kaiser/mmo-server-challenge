@@ -16,6 +16,12 @@ import time
 
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
+# Physical account layouts require distinct binaries, not runtime flags.
+# These are build recipes; compare using --baseline-server/--server.
+BUILD_VARIANTS = {
+    "accounts-inline": {"target_dir": "target/ab-inline", "cargo_args": ["build", "--release", "-p", "tide-server"], "binary": "target/ab-inline/release/tide-server"},
+    "accounts-compact": {"target_dir": "target/ab-compact", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "compact-accounts"], "binary": "target/ab-compact/release/tide-server"},
+}
 DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_GRID_SORT": "comparison", "TIDE_GRID_SORT_MIN": "4096",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_MEM_DEPARTURES": "reference", "TIDE_CELL_BOUNDS": "off",
@@ -473,7 +479,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--list-profiles", action="store_true",
-                   help="print the complete defaults and named profile overrides as JSON; no binaries needed")
+                   help="print defaults, named profile overrides and build variants as JSON; no binaries needed")
     p.add_argument("--profiles", nargs="+", choices=PROFILES,
                    default=["default", "reference"])
     p.add_argument("--seeds", nargs="+", type=positive, default=[42])
@@ -513,7 +519,7 @@ def main():
                    dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     args = p.parse_args()
     if args.list_profiles:
-        print(json.dumps({"defaults": DEFAULT, "profiles": PROFILES}, indent=2, sort_keys=True))
+        print(json.dumps({"defaults": DEFAULT, "profiles": PROFILES, "build_variants": BUILD_VARIANTS}, indent=2, sort_keys=True))
         return 0
     if args.self_test:
         self_test()

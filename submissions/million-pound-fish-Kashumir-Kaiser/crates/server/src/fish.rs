@@ -6,6 +6,7 @@ use std::{
     io::Read,
 };
 use tide::rng::SplitMix64;
+use crate::cold_account::{Cold,with_materialized};
 
 #[derive(Clone, Copy)]
 pub struct Place {
@@ -207,21 +208,21 @@ struct Gear {
     records:crate::records::Book,
     career:crate::career::Book,
     prestige:crate::prestige::Book,
-    guild_account:crate::guild::Account,
+    guild_account:Cold<crate::guild::Account>,
     voyages:crate::voyages::Book,
     village:crate::village::Book,
     association:crate::association::Book,
-    tavern:crate::tavern::Book,
+    tavern:Cold<crate::tavern::Book>,
     legendary:crate::legendary::Book,
     festivals:crate::festival::Book,
-    starter:crate::starter_economy::Book,
-    chat:crate::chat::Rate,
-    duel:crate::duel::Record,
+    starter:Cold<crate::starter_economy::Book>,
+    chat:Cold<crate::chat::Rate>,
+    duel:Cold<crate::duel::Record>,
     ranking_career:crate::ranking::Career,
     ranking_read:Option<u32>,
-    contracts:crate::crew_contract::Book,
-    trade_rate:crate::trade::Rate,
-    safety:crate::social_safety::Safety,
+    contracts:Cold<crate::crew_contract::Book>,
+    trade_rate:Cold<crate::trade::Rate>,
+    safety:Cold<crate::social_safety::Safety>,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -1361,7 +1362,7 @@ impl Gear {
         g.records=crate::records::Book::dev_everything(&g.bag);
         g.village=crate::village::Book::dev_everything();
         g.association=crate::association::Book::dev_everything();
-        g.tavern=crate::tavern::Book::dev_everything();
+        g.tavern=crate::tavern::Book::dev_everything().into();
         g.dev_supplies();
         g
     }
@@ -1668,8 +1669,8 @@ impl Fishery {
     fn allowed_target(&self,from:u32,to:u32)->Option<&crate::social_safety::Safety>{
         let a=self.tokens.entry(&from)?;
         let b=self.tokens.entry(&to)?;
-        let sa=&self.accounts.rows[a.slot].safety;
-        let sb=&self.accounts.rows[b.slot].safety;
+        let sa:&crate::social_safety::Safety=&self.accounts.rows[a.slot].safety;
+        let sb:&crate::social_safety::Safety=&self.accounts.rows[b.slot].safety;
         if sa.ignores(&b.token)||sb.ignores(&a.token){None}else{Some(sb)}
     }
     fn ignored_pair(&self,a:u32,b:u32)->bool{self.allowed_target(a,b).is_none()}
@@ -2452,7 +2453,7 @@ impl Fishery {
                     self.inventory(id);self.legendary_titles(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
-                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);let trade_rate=g.trade_rate;let safety=std::mem::take(&mut g.safety);let guild_account=std::mem::take(&mut g.guild_account);
+                let spirit_revision=g.spirit.revision;let chat=std::mem::take(&mut g.chat);let duel=std::mem::take(&mut g.duel);let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);let trade_rate=std::mem::take(&mut g.trade_rate);let safety=std::mem::take(&mut g.safety);let guild_account=std::mem::take(&mut g.guild_account);
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Ascended=>Gear::dev_ascended(),
@@ -3765,7 +3766,9 @@ impl Fishery {
                 if g.first_fish==FirstFish::Complete{g.voyages.credit(credit,m.misses,f.cast_tick,tick);}
                 g.association.credit(credit);
                 g.association.credit_rival(credit,tick);
-                g.tavern.credit_favor(credit,u32::from(m.misses));
+                // No active favor in an untouched tavern book: do not
+                // allocate an optional record for every fishing catch.
+                with_materialized(&mut g.tavern,|book|book.credit_favor(credit,u32::from(m.misses)));
                 g.legendary.credit(credit,m.applied_skills);
                 let proof=f.mastery_phases.map(|phases|crate::legendary::MasteryProof{
                     solo:f.members.len()==1&&f.departed.is_empty(),phases,misses:m.misses,skills:m.applied_skills,
@@ -3906,6 +3909,7 @@ impl Worker {
             .spawn(move || {
                 crate::affinity::pin(crate::affinity::Role::Fish,0);
                 crate::species::warm_tables();
+                eprintln!("fishery account_layout={} gear_bytes={}",crate::cold_account::layout(),std::mem::size_of::<Gear>());
                 let mut game = Fishery::default();
                 #[cfg(feature="devtools")]
                 {game.dev_mode=crate::dev::enabled();}
@@ -4309,6 +4313,69 @@ mod tests {
         assert!(map.pages.iter().all(Option::is_none)&&map.overflow.is_empty());
         b.insert(256,"replacement".into(),999);
         assert_eq!(b.slot(&256),999);assert_eq!(b[&256],"replacement");
+    }
+
+    #[cfg(feature="compact-accounts")]
+    #[test]
+    fn compact_account_cold_records_are_lazy_isolated_and_persistent(){
+        let mut game=Fishery::default();
+        let mut rng=SplitMix64(1741);
+        let at=dock();
+        for id in 1..=2{game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);}
+        let token=game.tokens[&1].clone();let other=game.tokens[&2].clone();
+        let slot=game.tokens.slot(&1);
+        for key in [&token,&other]{
+            let g=&game.accounts[key];
+            assert!(!g.safety.is_materialized());
+            assert!(!g.tavern.is_materialized());
+            assert!(!g.starter.is_materialized());
+            assert!(!g.contracts.is_materialized());
+            assert!(!g.guild_account.is_materialized());
+            assert!(!g.chat.is_materialized());
+            assert!(!g.trade_rate.is_materialized());
+            assert!(!g.duel.is_materialized());
+            assert_eq!(g.tavern.favor_row(0),[0,7,0,0]);
+            assert_eq!(g.starter.row(0,0),[0,0,0]);
+            assert_eq!(g.contracts.masks(),[0,0]);
+            assert!(g.safety.invites&&g.safety.local_chat);
+        }
+        assert!(game.can_invite(1,2,0));
+        {
+            let g=&mut game.accounts.rows[slot];
+            let mut called=false;
+            with_materialized(&mut g.tavern,|_|called=true);
+            assert!(!called&&!g.tavern.is_materialized());
+            g.safety.set(0,false,false).unwrap();
+            g.starter.complete(0,true,0);
+            assert!(g.contracts.allow(10));assert!(!g.contracts.allow(11));
+            assert!(g.guild_account.allow(10,false));assert!(!g.guild_account.allow(11,false));
+            assert!(g.trade_rate.allow(10));assert!(!g.trade_rate.allow(11));
+            assert!(g.chat.send(10));assert!(!g.chat.send(11));
+            g.duel.begin(10);
+            g.tavern.complete_meal(0,0);
+            assert!(g.tavern.served(0,0));
+            with_materialized(&mut g.tavern,|_|called=true);
+            assert!(called);
+        }
+        // Force Gear Vec growth, then reconnect to the same account slot.
+        for i in 0..1024{game.accounts.insert(format!("cold-fixture-{i}"),Gear::default());}
+        game.disconnect(1);
+        game.act(3,at,None,Action::Resume{token:Some(token.clone())},12,false,&mut rng);
+        assert_eq!(game.tokens.slot(&3),slot);
+        let g=&game.accounts[&token];
+        assert!(!g.safety.invites&&!g.safety.local_chat);
+        assert_eq!(g.safety.revision,1);
+        assert_eq!(g.starter.row(0,0)[0],1);
+        assert!(g.tavern.served(0,12));
+        assert!(!g.duel.ready(12));
+        assert!(g.contracts.is_materialized()&&g.guild_account.is_materialized());
+        assert!(g.trade_rate.is_materialized()&&g.chat.is_materialized());
+        let other=&game.accounts[&other];
+        assert!(!other.safety.is_materialized()&&!other.tavern.is_materialized());
+        assert!(other.safety.invites&&other.safety.local_chat);
+        assert!(!other.starter.is_materialized()&&!other.contracts.is_materialized());
+        assert!(!other.guild_account.is_materialized()&&!other.duel.is_materialized());
+        assert!(!other.chat.is_materialized()&&!other.trade_rate.is_materialized());
     }
 
     #[test]

@@ -6,6 +6,7 @@ edition.workspace = true
 [features]
 default = []
 devtools = []
+compact-accounts = []
 
 [dependencies]
 tide = { path = "../common" }

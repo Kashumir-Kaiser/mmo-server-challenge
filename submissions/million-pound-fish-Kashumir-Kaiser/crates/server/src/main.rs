@@ -1,5 +1,6 @@
 //! Million-Pound Fish challenge server.
 //!
+//! Build alternative: --features compact-accounts (lazy optional account records).
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
 //!   TIDE_AOI_BATCH 0 (default), 32 or 64 contiguous candidate lanes
@@ -99,6 +100,7 @@ mod field;
 mod spirit;
 mod records;
 mod progress_store;
+mod cold_account;
 mod career;
 mod prestige;
 mod mastery_collections;
