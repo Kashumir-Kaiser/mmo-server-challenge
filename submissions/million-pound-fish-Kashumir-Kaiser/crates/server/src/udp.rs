@@ -54,6 +54,7 @@ struct UdpTuning {
     snapshot_move:bool,
     iov_reuse:bool,
     shared_gso:bool,
+    batch_classify:bool,
     compact_scatter:bool,
     compact_pool:bool,
     ack_fast:bool,
@@ -120,6 +121,7 @@ impl UdpTuning {
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
+            batch_classify:flag("TIDE_TX_BATCH_CLASSIFY"),
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
             compact_pool:flag("TIDE_TX_SCATTER_POOL"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
@@ -769,9 +771,63 @@ impl ReliableMailbox {
 type KillQueue=Arc<Mutex<Vec<(SocketAddr,u32)>>>;
 struct KillNotice {conn:u32,queue:KillQueue}
 
+// The native-address build stores typed Linux sockaddr values by
+// value, not raw pointers. They are created once at session admission;
+// queued packets own their destination even after a disconnect.
+#[cfg(all(target_os="linux",feature="udp-native-address"))]
+#[derive(Clone,Copy)]
+enum NativeAddress {
+    V4(libc::sockaddr_in),
+    V6(libc::sockaddr_in6),
+}
+#[cfg(all(target_os="linux",feature="udp-native-address"))]
+impl NativeAddress {
+    fn new(addr:SocketAddr)->Self{
+        match addr {
+            SocketAddr::V4(v)=>Self::V4(libc::sockaddr_in{
+                sin_family:libc::AF_INET as libc::sa_family_t,
+                sin_port:v.port().to_be(),
+                sin_addr:libc::in_addr{s_addr:u32::from_ne_bytes(v.ip().octets())},
+                sin_zero:[0;8],
+            }),
+            SocketAddr::V6(v)=>Self::V6(libc::sockaddr_in6{
+                sin6_family:libc::AF_INET6 as libc::sa_family_t,
+                sin6_port:v.port().to_be(),
+                sin6_flowinfo:v.flowinfo().to_be(),
+                sin6_addr:libc::in6_addr{s6_addr:v.ip().octets()},
+                sin6_scope_id:v.scope_id(),
+            }),
+        }
+    }
+    #[inline]
+    fn raw(&self)->(*mut libc::c_void,libc::socklen_t){
+        // Linux sendmsg/sendmmsg read the destination bytes. The
+        // descriptor ABI takes a mutable pointer, but no user address
+        // storage is written. The typed value lives through the call.
+        match self{
+            Self::V4(v)=>(std::ptr::from_ref(v).cast_mut().cast(),std::mem::size_of::<libc::sockaddr_in>() as _),
+            Self::V6(v)=>(std::ptr::from_ref(v).cast_mut().cast(),std::mem::size_of::<libc::sockaddr_in6>() as _),
+        }
+    }
+}
+#[cfg(all(target_os="linux",feature="udp-native-address"))]
+type SendAddress=NativeAddress;
+#[cfg(not(all(target_os="linux",feature="udp-native-address")))]
+type SendAddress=SocketAddr;
+
+#[cfg(test)]
+fn test_send_address(addr:SocketAddr)->SendAddress{
+    #[cfg(all(target_os="linux",feature="udp-native-address"))]
+    {NativeAddress::new(addr)}
+    #[cfg(not(all(target_os="linux",feature="udp-native-address")))]
+    {addr}
+}
+
 pub struct Session {
     pub id: u32,
     pub addr: SocketAddr,
+    #[cfg(all(target_os="linux",feature="udp-native-address"))]
+    native_addr:NativeAddress,
     pub sock: usize,
     pub kill: AtomicBool,
     st: Mutex<SessState>,
@@ -779,6 +835,13 @@ pub struct Session {
     kill_notice:Option<KillNotice>,
 }
 impl Session {
+    #[inline]
+    fn send_address(&self)->SendAddress{
+        #[cfg(all(target_os="linux",feature="udp-native-address"))]
+        {self.native_addr}
+        #[cfg(not(all(target_os="linux",feature="udp-native-address")))]
+        {self.addr}
+    }
     pub(crate) fn request_kill(&self) {
         if let Some(notice)=&self.kill_notice {
             if !self.kill.swap(true,Ordering::AcqRel) {
@@ -964,6 +1027,8 @@ pub fn start(
         std::mem::size_of::<ReliableMailbox>(),std::mem::size_of::<RelQueue>(),
         if cfg!(feature="udp-queue-soa"){8}else{std::mem::size_of::<RelOut>()},
         std::mem::size_of::<Body>());
+    eprintln!("udp send layout native_address={} address_bytes={} out_bytes={}",
+        cfg!(all(target_os="linux",feature="udp-native-address")),std::mem::size_of::<SendAddress>(),std::mem::size_of::<Out>());
     eprintln!("udp receive layout lazy_reorder={} local_bytes={} rx_reliable_bytes={} reorder_slot_bytes={} rel_scan_avx2={}",
         cfg!(feature="udp-lazy-reorder"),std::mem::size_of::<Local>(),
         std::mem::size_of::<RxReliable>(),std::mem::size_of::<ReorderSlot>(),tuning().rel_scan_avx2);
@@ -1606,6 +1671,8 @@ impl IoThread {
                 let s = Arc::new(Session {
                     id,
                     addr,
+                    #[cfg(all(target_os="linux",feature="udp-native-address"))]
+                    native_addr:NativeAddress::new(addr),
                     sock: self.idx,
                     kill: AtomicBool::new(false),
                     st: Mutex::new(SessState {
@@ -1949,7 +2016,7 @@ impl PacketBuf {
 
 struct Out {
     sock: usize,
-    addr: SocketAddr,
+    addr: SendAddress,
     buf: PacketBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     segs: usize,
@@ -2190,26 +2257,47 @@ struct ScatterScratch {
 impl ScatterScratch {
     fn clear(&mut self){self.fragments.clear();self.headers.clear();}
 }
+// Count both scatter forms in a single traversal. Reference mode
+// retains the earlier independent probes and exact reservation sizes.
+#[cfg(target_os="linux")]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct BatchKinds{scatter:usize,compact:usize}
+#[cfg(target_os="linux")]
+impl BatchKinds{
+    #[inline]
+    fn count(q:&[Out])->Self{
+        let mut result=Self::default();
+        for o in q {
+            match &o.buf{
+                PacketBuf::Scatter(_)=>result.scatter+=1,
+                PacketBuf::ScatterCompact(_)=>{result.scatter+=1;result.compact+=1;}
+                _=>{}
+            }
+        }
+        result
+    }
+}
 #[cfg(target_os = "linux")]
 fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let cfg=tuning();
-    if cfg.iov_reuse&&q.iter().any(|o|o.buf.is_scatter()){
+    let kinds=cfg.batch_classify.then(||BatchKinds::count(q));
+    if cfg.iov_reuse&&kinds.map_or_else(||q.iter().any(|o|o.buf.is_scatter()),|k|k.scatter!=0){
         return SCATTER_IOVS.with(|scratch|{
             if let Ok(mut scratch)=scratch.try_borrow_mut(){
                 scratch.clear();
-                let result=send_chunk_with(sock,q,&mut scratch,cfg.shared_gso);
+                let result=send_chunk_with(sock,q,&mut scratch,cfg.shared_gso,kinds);
                 // Retain only capacity, not pointers to dropped plans.
                 scratch.clear();result
             }else{
                 // Defensive reentrant fallback: no overlapping borrows.
-                send_chunk_with(sock,q,&mut ScatterScratch::default(),cfg.shared_gso)
+                send_chunk_with(sock,q,&mut ScatterScratch::default(),cfg.shared_gso,kinds)
             }
         });
     }
-    send_chunk_with(sock,q,&mut ScatterScratch::default(),cfg.shared_gso)
+    send_chunk_with(sock,q,&mut ScatterScratch::default(),cfg.shared_gso,kinds)
 }
 #[cfg(target_os="linux")]
-fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_gso:bool)->(usize,usize) {
+fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_gso:bool,kinds:Option<BatchKinds>)->(usize,usize) {
     use std::{mem::{size_of, MaybeUninit}, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -2218,6 +2306,7 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
     // Fixed-size stack descriptors. Only the entries actually submitted
     // to sendmmsg are initialized, and their backing arrays never move
     // between creating the pointers and returning from the syscall.
+    #[cfg(not(feature="udp-native-address"))]
     let mut addrs = [const { MaybeUninit::<libc::sockaddr_storage>::uninit() }; BATCH];
     let mut iovs = [const { MaybeUninit::<libc::iovec>::uninit() }; BATCH];
     let mut cmsgs = [const { MaybeUninit::<[u64; 4]>::uninit() }; BATCH];
@@ -2228,7 +2317,7 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
     // The normal contiguous batch keeps its original stack iovecs. For
     // queued scatter, build all fragment descriptors before taking any
     // pointers into the scratch vector, so no later push can move them.
-    let scatter_count=q.iter().filter(|o|o.buf.is_scatter()).count();
+    let scatter_count=kinds.map_or_else(||q.iter().filter(|o|o.buf.is_scatter()).count(),|k|k.scatter);
     let ScatterScratch{fragments,headers}=scratch;
     debug_assert!(fragments.is_empty()&&headers.is_empty());
     fragments.reserve(scatter_count*scatter::MAX_IOVS);
@@ -2236,7 +2325,7 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
     // refers to them. Reserve at most BATCH plans. No growth or mutation
     // of headers occurs during descriptor construction or the syscall.
     if scatter_count!=0 {
-        let count=q.iter().filter(|o|matches!(&o.buf,PacketBuf::ScatterCompact(_))).count();
+        let count=kinds.map_or_else(||q.iter().filter(|o|matches!(&o.buf,PacketBuf::ScatterCompact(_))).count(),|k|k.compact);
         headers.reserve(count);
         for o in q {
             if let PacketBuf::ScatterCompact(plan)=&o.buf{headers.push(plan.headers());}
@@ -2264,6 +2353,10 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
     for (i, o) in q.iter().enumerate() {
         // sockaddr_storage is aligned/sized for both Internet address
         // families; msg_namelen limits the kernel read to the written type.
+        #[cfg(feature="udp-native-address")]
+        let (addr,addr_len)=o.addr.raw();
+        #[cfg(not(feature="udp-native-address"))]
+        let (addr,addr_len)={
         let addr = addrs[i].as_mut_ptr();
         let addr_len = match o.addr {
             SocketAddr::V4(v4) => {
@@ -2288,6 +2381,8 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
                 size_of::<libc::sockaddr_in6>()
             }
         };
+        (addr.cast::<libc::c_void>(),addr_len as libc::socklen_t)
+        };
         let (first,len)=fragment_ranges[i];
         let (iov,iov_len)=if len!=0 {
             // Initialized, immovable descriptor range. The underlying
@@ -2300,8 +2395,8 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
             }) as *mut libc::iovec,1)
         };
         let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
-        h.msg_name = addr.cast();
-        h.msg_namelen = addr_len as libc::socklen_t;
+        h.msg_name = addr;
+        h.msg_namelen = addr_len;
         h.msg_iov = iov;
         h.msg_iovlen = iov_len as _;
         if o.segs > 1 {
@@ -2357,7 +2452,7 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
                             buf:PacketBuf::Own(bytes),segs:q[done].segs};
                         // Contiguous retry cannot require any scatter
                         // descriptors and cannot reborrow the TLS vector.
-                        let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso);
+                        let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()));
                         if d==0{bytes+=b;done+=1;continue;}
                     }
                 }
@@ -2381,16 +2476,24 @@ mod send_batch_tests {
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let addr = rx.local_addr().unwrap();
         let q: Vec<_> = (0..BATCH + 3).map(|i| Out {
-            sock: 0, addr, buf: PacketBuf::Own(vec![i as u8; 8 + i]), segs: 1,
+            sock: 0, addr:test_send_address(addr), buf: PacketBuf::Own(vec![i as u8; 8 + i]), segs: 1,
         }).collect();
         assert_eq!(send_batch(&tx, &[]), (0, 0));
         let expected_bytes = q.iter().map(|o| o.buf.bytes().len()).sum();
-        assert_eq!(send_batch(&tx, &q), (0, expected_bytes));
-        let mut buf = [0; 128];
-        for o in &q {
-            let (n, source) = rx.recv_from(&mut buf).unwrap();
-            assert_eq!(source, tx.local_addr().unwrap());
-            assert_eq!(&buf[..n], o.buf.bytes());
+        for classify in [false,true]{
+            if classify{
+                for chunk in q.chunks(BATCH){
+                    let kinds=BatchKinds::count(chunk);
+                    assert_eq!(kinds,BatchKinds::default());
+                    assert_eq!(send_chunk_with(&tx,chunk,&mut ScatterScratch::default(),true,Some(kinds)),
+                        (0,chunk.iter().map(|o|o.buf.bytes().len()).sum()));
+                }
+            }else{assert_eq!(send_batch(&tx,&q),(0,expected_bytes));}
+            let mut buf=[0;128];
+            for o in &q{
+                let (n,source)=rx.recv_from(&mut buf).unwrap();
+                assert_eq!(source,tx.local_addr().unwrap());assert_eq!(&buf[..n],o.buf.bytes());
+            }
         }
     }
 
@@ -2406,9 +2509,9 @@ mod send_batch_tests {
             let payloads=[vec![11;DGRAM_MAX+33],vec![22;17],vec![33;2*DGRAM_MAX+9],vec![44;DGRAM_MAX]];
             let q:Vec<_>=payloads.into_iter().map(|bytes|{
                 let segs=bytes.len().div_ceil(DGRAM_MAX);
-                Out{sock:0,addr,buf:PacketBuf::Own(bytes),segs}
+                Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(bytes),segs}
             }).collect();
-            let (drops,bytes)=send_chunk_with(&tx,&q,&mut ScatterScratch::default(),shared);
+            let (drops,bytes)=send_chunk_with(&tx,&q,&mut ScatterScratch::default(),shared,shared.then(||BatchKinds::count(&q)));
             if drops!=0{return None;}
             assert_eq!(bytes,q.iter().map(|o|o.buf.bytes().len()).sum::<usize>());
             let expected:Vec<_>=q.iter().flat_map(|o|o.buf.bytes().chunks(DGRAM_MAX)).map(|b|b.to_vec()).collect();
@@ -2421,6 +2524,40 @@ mod send_batch_tests {
             Some(result)
         }
         if let Some(reference)=attempt(false){assert_eq!(attempt(true),Some(reference));}
+    }
+
+    #[cfg(feature="udp-native-address")]
+    #[test]
+    fn native_destination_encodes_all_fields_and_is_owned(){
+        use std::net::{Ipv4Addr,Ipv6Addr,SocketAddrV4,SocketAddrV6};
+        for addr in [
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192,0,2,17),0x1234)),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST,0xabcd,0x10203040,29)),
+            SocketAddr::V6(SocketAddrV6::new("::ffff:192.0.2.17".parse().unwrap(),65535,3,7)),
+        ]{
+            let native=NativeAddress::new(addr);
+            let copy=native;
+            let (ptr,len)=copy.raw();
+            match addr{
+                SocketAddr::V4(v)=>{
+                    assert_eq!(len as usize,std::mem::size_of::<libc::sockaddr_in>());
+                    let a=unsafe{&*ptr.cast::<libc::sockaddr_in>()};
+                    assert_eq!(a.sin_family,libc::AF_INET as libc::sa_family_t);
+                    assert_eq!(u16::from_be(a.sin_port),v.port());
+                    assert_eq!(a.sin_addr.s_addr.to_ne_bytes(),v.ip().octets());
+                    assert_eq!(a.sin_zero,[0;8]);
+                }
+                SocketAddr::V6(v)=>{
+                    assert_eq!(len as usize,std::mem::size_of::<libc::sockaddr_in6>());
+                    let a=unsafe{&*ptr.cast::<libc::sockaddr_in6>()};
+                    assert_eq!(a.sin6_family,libc::AF_INET6 as libc::sa_family_t);
+                    assert_eq!(u16::from_be(a.sin6_port),v.port());
+                    assert_eq!(u32::from_be(a.sin6_flowinfo),v.flowinfo());
+                    assert_eq!(a.sin6_scope_id,v.scope_id());
+                    assert_eq!(a.sin6_addr.s6_addr,v.ip().octets());
+                }
+            }
+        }
     }
 
     #[test]
@@ -2834,14 +2971,14 @@ pub fn send_tick(
                         let plan=scatter::Plan::from_layout(hdr,layout);
                         PacketBuf::Scatter(Box::new(scatter::OwnedPlan::new(plan,snapshot,runs,unrel)))
                     };
-                    tx.push(s.sock,Out{sock:s.sock,addr:s.addr,buf,segs:layout.segs},stats);
+                    tx.push(s.sock,Out{sock:s.sock,addr:s.send_address(),buf,segs:layout.segs},stats);
                 });
                 return layout.total as u64;
             }
             let plan=scatter::Plan::from_layout(hdr,layout);
             // Borrow grid records only during synchronous sendmsg. Due
             // reliable prefixes and ineligible snapshots still use Packer.
-            if let Some(n)=plan.send(&sockets()[s.sock],s.addr,records,runs,unrel) {
+            if let Some(n)=plan.send(&sockets()[s.sock],s.send_address(),records,runs,unrel) {
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
                 return plan.total as u64;
             }
@@ -2853,7 +2990,7 @@ pub fn send_tick(
                 let total=buf.len() as u64;
                 // Plan::new admits at most MAX_SEGS.
                 debug_assert!(segs<=MAX_SEGS);
-                tx.push(s.sock,Out{sock:s.sock,addr:s.addr,buf:PacketBuf::Own(buf),segs},stats);
+                tx.push(s.sock,Out{sock:s.sock,addr:s.send_address(),buf:PacketBuf::Own(buf),segs},stats);
                 total
             });
         }
@@ -2898,7 +3035,7 @@ pub fn send_tick(
                 s.sock,
                 Out {
                     sock: s.sock,
-                    addr: s.addr,
+                    addr: s.send_address(),
                     buf: PacketBuf::Own(buf),
                     segs,
                 },
@@ -2913,7 +3050,7 @@ pub fn send_tick(
                 let end = (start + stride).min(bytes.len());
                 let segs = (end - start).div_ceil(DGRAM_MAX);
                 tx.push(s.sock, Out {
-                    sock: s.sock, addr: s.addr,
+                    sock: s.sock, addr: s.send_address(),
                     buf: PacketBuf::Shared { bytes: bytes.clone(), range: start..end },
                     segs,
                 }, stats);
@@ -3529,7 +3666,7 @@ mod packing_tests {
         let addr="127.0.0.1:7000".parse().unwrap();
         let mut batch=Vec::with_capacity(BATCH);
         for size in [1024,2048,4096] {
-            batch.push(Out{sock:0,addr,buf:PacketBuf::Own(Vec::with_capacity(size)),segs:1});
+            batch.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(size)),segs:1});
         }
         let ptr=batch.as_ptr();
         pool.give(batch);
@@ -3603,7 +3740,7 @@ mod packing_tests {
     #[test]
     fn direct_receive_index_checks_full_address_and_cookie_under_collisions_and_reuse() {
         fn local(addr:SocketAddr,id:u32,conn:u32)->Local {
-            Local{s:Arc::new(Session{id,addr,sock:0,kill:AtomicBool::new(false),
+            Local{s:Arc::new(Session{id,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
                 st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),kill_notice:None}),
                 conn,nonce:0,last_rx:Instant::now(),idle_check:None,msgs:1,bytes:11,rate_epoch:0,rx:None}
         }
@@ -3707,7 +3844,7 @@ mod packing_tests {
                 let last_rx=origin+Duration::from_millis(i as u64);
                 let check=index.schedule(addr,last_rx);
                 sessions.insert(addr,Local{
-                    s:Arc::new(Session{id:i*2+1,addr,sock:0,kill:AtomicBool::new(false),
+                    s:Arc::new(Session{id:i*2+1,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
                         st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),
                         kill_notice:Some(KillNotice{conn:i,queue:index.kills.clone()})}),
                     conn:i,nonce:0,last_rx,idle_check:Some(check),msgs:0,bytes:0,rate_epoch:0,rx:None,
@@ -3721,7 +3858,7 @@ mod packing_tests {
             old.s.request_kill();old.s.request_kill();
             let check=index.schedule(reused,origin);
             sessions.insert(reused,Local{
-                s:Arc::new(Session{id:999,addr:reused,sock:0,kill:AtomicBool::new(false),
+                s:Arc::new(Session{id:999,addr:reused,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(reused),sock:0,kill:AtomicBool::new(false),
                     st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),
                     kill_notice:Some(KillNotice{conn:999,queue:index.kills.clone()})}),
                 conn:999,nonce:0,last_rx:origin,idle_check:Some(check),msgs:0,bytes:0,rate_epoch:0,rx:None,

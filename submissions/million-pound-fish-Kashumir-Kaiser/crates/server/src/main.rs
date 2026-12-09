@@ -3,7 +3,8 @@
 //! Build alternatives: --features compact-accounts (lazy optional account records),
 //!   udp-mailbox-isolated (64-byte writer-local frontier alignment),
 //!   udp-queue-soa (separate reliable metadata and payload rings),
-//!   udp-lazy-reorder (allocate reorder container only after first sequence gap).
+//!   udp-lazy-reorder (allocate reorder container only after first sequence gap),
+//!   udp-native-address (pre-encode immutable Linux destination socket addresses).
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
 //!   TIDE_AOI_BATCH 0 (default), 32 or 64 contiguous candidate lanes
@@ -55,6 +56,7 @@
 //!   TIDE_TX_SNAPSHOT_MOVE off (default) or on (transfer grid wire allocation)
 //!   TIDE_TX_IOV_REUSE off (default) or on (sender-local fragment descriptor scratch)
 //!   TIDE_TX_SHARED_GSO off (default) or on (one read-only UDP_SEGMENT control per sendmmsg)
+//!   TIDE_TX_BATCH_CLASSIFY off (default) or on (single pass scatter batch classification)
 //!   TIDE_TX_SCATTER_COMPACT off (default) or on (deferred segment headers, narrow checked ranges)
 //!   TIDE_TX_SCATTER_POOL off (default) or on (reuse compact boxes with sharded TX pools)
 //!   TIDE_NET_STATS_BATCH off (default) or on (owner-local traffic diagnostics)

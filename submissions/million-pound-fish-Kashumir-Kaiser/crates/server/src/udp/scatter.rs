@@ -102,7 +102,7 @@ impl Plan {
         debug_assert!(run.is_none());
     }
 
-    pub(super) fn send(&self,sock:&UdpSocket,addr:SocketAddr,records:&[[u8;RECORD]],
+    pub(super) fn send(&self,sock:&UdpSocket,addr:SendAddress,records:&[[u8;RECORD]],
                         runs:&[Range<usize>],tail:&[u8])->Option<usize> {
         let mut iovs=[const {libc::iovec{iov_base:ptr::null_mut(),iov_len:0}};MAX_IOVS];
         let mut n=0usize;
@@ -112,7 +112,12 @@ impl Plan {
             n+=1;total+=bytes.len();
         });
         debug_assert_eq!(total,self.total);
+        #[cfg(feature="udp-native-address")]
+        let (address_ptr,addrlen)=addr.raw();
+        #[cfg(not(feature="udp-native-address"))]
         let mut address:libc::sockaddr_storage=unsafe{std::mem::zeroed()};
+        #[cfg(not(feature="udp-native-address"))]
+        let (address_ptr,addrlen)={
         let address_ptr=&mut address as *mut libc::sockaddr_storage;
         let addrlen=match addr {
             SocketAddr::V4(v)=>{
@@ -131,9 +136,11 @@ impl Plan {
                 size_of::<libc::sockaddr_in6>()
             }
         };
+        (address_ptr.cast::<libc::c_void>(),addrlen as libc::socklen_t)
+        };
         let mut control=[0u64;4];
         let mut msg:libc::msghdr=unsafe{std::mem::zeroed()};
-        msg.msg_name=address_ptr.cast();msg.msg_namelen=addrlen as _;
+        msg.msg_name=address_ptr;msg.msg_namelen=addrlen;
         msg.msg_iov=iovs.as_mut_ptr();msg.msg_iovlen=n as _;
         // This path always has multiple segments. Preserve Linux GSO's
         // existing 1400-byte segment size and <=40-segment limit.

@@ -10,6 +10,7 @@ compact-accounts = []
 udp-mailbox-isolated = []
 udp-queue-soa = []
 udp-lazy-reorder = []
+udp-native-address = []
 
 [dependencies]
 tide = { path = "../common" }
