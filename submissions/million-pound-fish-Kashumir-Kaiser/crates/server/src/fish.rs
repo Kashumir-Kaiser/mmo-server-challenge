@@ -2845,6 +2845,44 @@ mod tests {
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="association_board"&&v["request"]==7&&v["rows"][1]==json!([1,2,0,0,0,1])));
     }
     #[test]
+    fn tournament_market_and_cast_qualification_survive_reconnect(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(441);
+        let shop=Place{x:9712.5,y:7637.5,layer:0,still:true};let at=dock();
+        assert!(shop.shop());assert!(at.dock());
+        for id in 1..=3{
+            game.act(id,shop,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
+            g.first_fish=FirstFish::Complete;g.association.join(0,true,3).unwrap();
+            game.act(id,shop,None,Action::TournamentEntry{region:0,window:0,claim:false,request:1},1,false,&mut rng);
+        }
+        let key=game.tokens[&1].clone();assert_eq!(game.tournaments.board(&key,0,1).entrants,3);
+        game.act(1,at,None,Action::Cast,5999,false,&mut rng);
+        assert!(game.fights[&1].tournament.is_none());game.leave(1);
+        for id in 1..=3{
+            for n in 0..3{
+                let t=6100+id*1000+n*100;
+                game.act(id,at,None,Action::Cast,t,false,&mut rng);
+                // Use a deterministic qualifying fish fixture while retaining
+                // the actual cast-time tournament ticket and live verifier.
+                let f=game.fights.get_mut(&id).unwrap();assert!(f.tournament.is_some());
+                f.species=1;f.weight=200-id*10;f.remaining=1;f.combat=None;f.kind=0;f.seed=2;
+                let round=f.round;let start=f.start;
+                game.act(id,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
+                assert_eq!(game.role(id),0);
+            }
+        }
+        assert_eq!(game.tournaments.board(&key,0,10000).personal.unwrap().rank,1);
+        game.act(1,at,None,Action::Cast,11000,false,&mut rng);assert!(game.fights[&1].tournament.is_some());
+        game.act(2,at,None,Action::Join{target:1},11001,false,&mut rng);
+        assert!(game.fights[&1].tournament.is_none());game.leave(1);
+        game.disconnect(1);game.act(9,shop,None,Action::Resume{token:Some(key.clone())},24000,false,&mut rng);
+        assert_eq!(game.tournaments.board(&key,0,24000).personal.unwrap().catches,3);
+        let before=(game.accounts[&key].cash,game.accounts[&key].material);
+        for request in 2..4{game.act(9,shop,None,Action::TournamentEntry{region:0,window:0,claim:true,request},24001,false,&mut rng);}
+        assert_eq!((game.accounts[&key].cash,game.accounts[&key].material),(before.0+120,before.1+4));
+        assert!(game.tournaments.board(&key,0,24002).personal.unwrap().claimed);
+    }
+    #[test]
     fn festival_reward_and_merchant_pack_are_region_and_revision_safe(){
         let mut game=Fishery::default();let mut rng=SplitMix64(434);
         let i=&crate::harbor::islands()[0];let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
