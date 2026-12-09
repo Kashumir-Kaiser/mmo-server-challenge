@@ -742,6 +742,10 @@ impl Fishery {
         }).unwrap_or_else(||json!({"type":"line_access","target":target,"request":request,"line":null,"mode":null,"role":0,"reason":"That line is gone or out of reach.","slots":0,"reserved":0}));
         self.out.push((id,result));
     }
+    fn crew_plan(f:&Fight)->Option<Vec<[u32;2]>>{
+        if f.duel||!f.members.iter().any(|m|m.role==2){return None;}
+        Some(f.members.iter().filter(|m|m.role!=3).map(|m|[m.id,u32::from(m.skills.armed)]).collect())
+    }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
             .members
@@ -749,9 +753,11 @@ impl Fishery {
             .map(|m| [m.id, m.role as u32, m.score])
             .collect();
         let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
+        let plan=Self::crew_plan(f);
         for m in &f.members {
             let g=&self.accounts[&self.tokens[&m.id]];
             let mut personal=msg.clone();
+            if m.role!=3{if let Some(plan)=&plan{personal["crew_plan"]=json!(plan);}}
             if f.access!=Access::Public{personal["access"]=json!(f.access);personal["line"]=json!(f.line);}
             if f.duel{personal["duel"]=json!(true);}
             if f.combat.is_some(){personal["combat"]=Self::combat_snapshot(f,m,g);}
@@ -1610,6 +1616,12 @@ impl Fishery {
                     return self.notice(id,&format!("Technique: {reason}"));
                 }
                 self.out.push((id,Self::skill_snapshot(f.round,m,g)));
+                if role!=3{
+                    if let Some(plan)=Self::crew_plan(f){
+                        let msg=json!({"type":"crew_plan","round":f.round,"plans":plan});
+                        for ally in f.members.iter().filter(|m|m.role!=3){self.out.push((ally.id,msg.clone()));}
+                    }
+                }
             }
             Action::BuySkiffItem { item,revision } => {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
@@ -1801,6 +1813,17 @@ impl Fishery {
             return;
         }
         if let Some(run)=&mut f.tournament{run.check(f.members[0].answer.map_or(0,|a|a.1));}
+        let combo=if f.members.len()>1&&f.members[0].skills.armed!=0&&f.members.iter().any(|m|m.role==2&&m.skills.armed!=0){
+            let participants=f.members.iter().map(|m|crate::crew::Participant{id:m.id,role:m.role,skill:m.skills.armed,
+                quality:m.answer.map_or(0,|a|a.1),tactic:m.combat.tactic,tension:m.combat.tension,endurance:m.combat.endurance,endurance_max:m.combat.endurance_max}).collect::<Vec<_>>();
+            crate::crew::choose(f.combat.is_some(),&participants)
+        }else{None};
+        if let Some(c)=combo{
+            let msg=json!({"type":"crew_result","round":f.round,"combo":c.id,"owner":c.owner,"helper":c.helper});
+            for m in f.members.iter_mut().filter(|m|m.role!=3){
+                c.recover(m.id,&mut m.combat);self.out.push((m.id,msg.clone()));
+            }
+        }
         let mut ranks: Vec<_> = (0..f.members.len()).collect();
         ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
         let regional_boss=crate::bosses::by_species(f.species);
@@ -1829,9 +1852,9 @@ impl Fishery {
                 let score=[100, 70, 50, 35, 25][rank] * q as u32 / 100;
                 let (score,pulls)=crate::equipment::success(g.fittings.equipped(),m.role,q,score,crate::balance::rod_pulls(g.blank,q));
                 let (score,pulls)=g.tackle.success(q,f.combat.is_some()&&m.combat.opening,score,pulls);
-                let bonus=effect.score_pct+g.progression.control_pct()+g.progression.stance_score_pct(m.role,q,paired_hit)+if m.role!=3{crew_pct}else{0};
+                let bonus=effect.score_pct+g.progression.control_pct()+g.progression.stance_score_pct(m.role,q,paired_hit)+combo.map_or(0,|c|c.score(m.id))+if m.role!=3{crew_pct}else{0};
                 let score=score+score*bonus/100;
-                let raw=pulls+effect.pulls+g.progression.strength_pulls(q)+g.progression.stance_pulls(q);
+                let raw=pulls+effect.pulls+g.progression.strength_pulls(q)+g.progression.stance_pulls(q)+combo.map_or(0,|c|c.pulls(m.id));
                 let effective=phase.map_or(raw,|p|p.effective_pulls(q,raw));
                 if effect.repair>0||effect.relief>0||effect.renew>0{
                     // Credit only actual recovery of pre-existing damage or resources.
@@ -2895,6 +2918,41 @@ mod tests {
         game.disconnect(1);game.act(2,shop,None,Action::Resume{token:Some(key)},12115,false,&mut rng);
         game.act(2,shop,None,Action::AssociationBoard{region:1,request:7},12116,false,&mut rng);
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="association_board"&&v["request"]==7&&v["rows"][1]==json!([1,2,0,0,0,1])));
+    }
+    #[test]
+    fn crew_combos_require_armed_verified_allies_and_report_only_to_the_crew(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(443);let at=dock();
+        for id in 1..=4{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
+            g.first_fish=FirstFish::Complete;
+            let skill=if id==2||id==3{3}else{1};
+            g.master_quests.test_complete(skill);let learned=g.learned_skills();g.skill_loadout.equip(0,skill,learned).unwrap();
+        }
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        for id in [2,3]{
+            game.act(1,at,Some(at),Action::Invite{target:id},2,false,&mut rng);
+            game.act(id,at,None,Action::Join{target:1},3,false,&mut rng);
+        }
+        game.act(4,at,None,Action::Join{target:1},4,false,&mut rng);
+        {let f=game.fights.get_mut(&1).unwrap();f.remaining=100;f.phase_max=100;f.species=1;f.combat=None;f.kind=0;f.seed=2;}
+        let (round,start)=(game.fights[&1].round,game.fights[&1].start);
+        game.out.clear();
+        for(id,skill)in [(1,1),(2,3),(3,3),(4,1)]{
+            game.act(id,at,None,Action::UseSkill{round,skill},start-1,false,&mut rng);
+        }
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="crew_plan"&&v["plans"]==json!([[1,1],[2,3],[3,3]])));
+        assert!(!game.out.iter().any(|(id,v)|*id==4&&v["type"]=="crew_plan"));
+        for id in 1..=4{game.act(id,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);}
+        let f=&game.fights[&1];assert!(f.round>round);assert_eq!(f.remaining,95);
+        let results=game.out.iter().filter(|(_,v)|v["type"]=="crew_result").collect::<Vec<_>>();
+        assert_eq!(results.len(),3);assert!(results.iter().all(|(id,v)|*id!=4&&v["combo"]==3&&v["helper"]==2));
+        assert!(f.members.iter().all(|m|m.skills.armed==0));
+        let round=f.round;let start=f.start;
+        {let f=game.fights.get_mut(&1).unwrap();f.kind=0;f.seed=2;}
+        game.out.clear();
+        for id in 1..=4{game.act(id,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);}
+        assert!(!game.out.iter().any(|(_,v)|v["type"]=="crew_result"));
     }
     #[test]
     fn ranking_actions_solo_credit_and_crew_identity_are_authoritative(){
