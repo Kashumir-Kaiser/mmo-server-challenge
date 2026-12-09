@@ -22,18 +22,25 @@ pub struct RxBatch {
     msgs: Vec<libc::mmsghdr>,
     control:Vec<Control>,
     single_msg:bool,
+    reuse_descriptors:bool,
 }
 
 impl RxBatch {
     pub fn new(gro:bool) -> Self {
         let n=std::env::var("TIDE_RX_WIDTH").ok().map(|v|v.parse::<usize>()
             .expect("TIDE_RX_WIDTH integer")).unwrap_or(BATCH);
-        Self::with_width(n,gro)
+        let reuse=match std::env::var("TIDE_RX_DESC_REUSE").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,v=>panic!("unknown TIDE_RX_DESC_REUSE={v}; use off or on"),
+        };
+        Self::with_mode(n,gro,reuse)
     }
 
-    fn with_width(n:usize,gro:bool)->Self {
+    #[cfg(test)]
+    fn with_width(n:usize,gro:bool)->Self {Self::with_mode(n,gro,false)}
+
+    fn with_mode(n:usize,gro:bool,reuse_descriptors:bool)->Self {
         assert!((1..=MAX_BATCH).contains(&n),"TIDE_RX_WIDTH must be 1..=64");
-        Self {
+        let mut batch=Self {
             bytes: vec![0; n * SLOT],
             // These C descriptor types consist solely of scalars and pointers.
             addrs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
@@ -41,6 +48,63 @@ impl RxBatch {
             msgs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
             control:if gro{vec![[0;8];n]}else{Vec::new()},
             single_msg:false,
+            reuse_descriptors,
+        };
+        if reuse_descriptors{
+            // These input-only sizes are identical for the lifetime
+            // of every slot. All pointer fields are refreshed below.
+            for i in 0..n{
+                batch.iovs[i].iov_len=SLOT;
+                batch.msgs[i].msg_hdr.msg_iovlen=1;
+            }
+        }
+        batch
+    }
+
+    fn prepare(&mut self){
+        if self.reuse_descriptors{
+            // Re-arm the in/out lengths and outputs even after EAGAIN
+            // or EINTR. Keep the fixed iovec sizes and avoid zeroing and
+            // copying a complete C descriptor for each syscall.
+            // Reborrow all backing pointers each time; never depend on
+            // a raw pointer remaining valid across packet inspection.
+            let bytes=self.bytes.as_mut_ptr();
+            let addrs=self.addrs.as_mut_ptr();
+            let iovs=self.iovs.as_mut_ptr();
+            let control=self.control.as_mut_ptr();
+            let gro=!self.control.is_empty();
+            for (i,m) in self.msgs.iter_mut().enumerate(){
+                // SAFETY: i < slot count; backing allocations have fixed
+                // lengths and each pointer is unique to its slot.
+                unsafe{
+                    (*iovs.add(i)).iov_base=bytes.add(i*SLOT).cast();
+                    m.msg_hdr.msg_name=addrs.add(i).cast();
+                    m.msg_hdr.msg_iov=iovs.add(i);
+                    m.msg_hdr.msg_control=if gro{control.add(i).cast()}else{std::ptr::null_mut()};
+                }
+                m.msg_hdr.msg_namelen=std::mem::size_of::<libc::sockaddr_storage>() as _;
+                m.msg_hdr.msg_controllen=if gro{CONTROL_BYTES as _}else{0};
+                m.msg_hdr.msg_flags=0;
+                m.msg_len=0;
+            }
+        }else{
+            let n=self.msgs.len();
+            for i in 0..n{
+                self.iovs[i]=libc::iovec{
+                    iov_base:self.bytes[i*SLOT..(i+1)*SLOT].as_mut_ptr().cast(),
+                    iov_len:SLOT,
+                };
+                let mut hdr:libc::msghdr=unsafe{std::mem::zeroed()};
+                hdr.msg_name=(&mut self.addrs[i] as *mut libc::sockaddr_storage).cast();
+                hdr.msg_namelen=std::mem::size_of::<libc::sockaddr_storage>() as _;
+                hdr.msg_iov=&mut self.iovs[i];
+                hdr.msg_iovlen=1;
+                if let Some(control)=self.control.get_mut(i){
+                    hdr.msg_control=control.as_mut_ptr().cast();
+                    hdr.msg_controllen=CONTROL_BYTES as _;
+                }
+                self.msgs[i]=libc::mmsghdr{msg_hdr:hdr,msg_len:0};
+            }
         }
     }
 
@@ -48,22 +112,7 @@ impl RxBatch {
         // All backing allocations stay fixed for the duration of the syscall.
         // Each entry references a separate, non-overlapping writable buffer.
         let n=self.msgs.len();
-        for i in 0..n {
-            self.iovs[i] = libc::iovec {
-                iov_base: self.bytes[i * SLOT..(i + 1) * SLOT].as_mut_ptr().cast(),
-                iov_len: SLOT,
-            };
-            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-            hdr.msg_name = (&mut self.addrs[i] as *mut libc::sockaddr_storage).cast();
-            hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
-            hdr.msg_iov = &mut self.iovs[i];
-            hdr.msg_iovlen = 1;
-            if let Some(control)=self.control.get_mut(i) {
-                hdr.msg_control=control.as_mut_ptr().cast();
-                hdr.msg_controllen=CONTROL_BYTES as _;
-            }
-            self.msgs[i] = libc::mmsghdr { msg_hdr: hdr, msg_len: 0 };
-        }
+        self.prepare();
         // SAFETY: descriptors and referenced storage remain live, unique and
         // writable until the synchronous syscall completes; no timeout pointer.
         if !self.single_msg {
@@ -223,7 +272,35 @@ mod tests {
     }
 
     #[test]
+    fn reused_descriptors_rearm_kernel_outputs_for_every_slot(){
+        for gro in [false,true]{
+            let mut b=RxBatch::with_mode(8,gro,true);
+            b.prepare();
+            for m in &mut b.msgs{
+                // Simulate outputs from an earlier syscall (including
+                // an error that did not report how many slots changed).
+                m.msg_hdr.msg_namelen=16;
+                m.msg_hdr.msg_controllen=3;
+                m.msg_hdr.msg_flags=libc::MSG_TRUNC;
+                m.msg_len=99;
+            }
+            b.prepare();
+            for (i,m) in b.msgs.iter().enumerate(){
+                assert_eq!(m.msg_hdr.msg_namelen as usize,std::mem::size_of::<libc::sockaddr_storage>());
+                assert_eq!(m.msg_hdr.msg_controllen as usize,if gro{CONTROL_BYTES}else{0});
+                assert_eq!(m.msg_hdr.msg_flags,0);assert_eq!(m.msg_len,0);
+                assert_eq!(m.msg_hdr.msg_iovlen,1);assert_eq!(b.iovs[i].iov_len,SLOT);
+                assert_eq!(m.msg_hdr.msg_iov as *const _,&b.iovs[i] as *const _);
+                assert_eq!(m.msg_hdr.msg_name as *const libc::sockaddr_storage,&b.addrs[i] as *const _);
+                assert_eq!(b.iovs[i].iov_base as *const u8,b.bytes[i*SLOT..].as_ptr());
+                assert_eq!(m.msg_hdr.msg_control.is_null(),!gro);
+            }
+        }
+    }
+
+    #[test]
     fn loopback_preserves_packet_boundaries_and_addresses() {
+        for reuse in [false,true]{
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_nonblocking(true).unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -232,7 +309,7 @@ mod tests {
             vec![i as u8; match i { 0 => 0, 1 => 1400, 2 => 5000, _ => i * 9 }]
         ).collect();
         for p in &payloads { assert_eq!(tx.send_to(p, rx.local_addr().unwrap()).unwrap(), p.len()); }
-        let mut batch = RxBatch::with_width(BATCH,false);
+        let mut batch = if reuse{RxBatch::with_mode(BATCH,false,true)}else{RxBatch::with_width(BATCH,false)};
         let mut at = 0;
         let until = Instant::now() + Duration::from_secs(2);
         while at < payloads.len() {
@@ -252,5 +329,6 @@ mod tests {
             }
         }
         assert_eq!(batch.receive(&rx).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
     }
 }

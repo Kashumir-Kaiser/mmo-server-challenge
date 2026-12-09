@@ -32,7 +32,8 @@ GROUPS = {
         {"TIDE_UDP_IO": n, "TIDE_RX_WIDTH": width}
         for n,width in [("16","16"),("8","16"),("4","16"),("4","32"),("2","32")]
     ],
-    "rx-index": [{"TIDE_RX_INDEX": k} for k in ("hash","direct")],
+    "rx-index": [{"TIDE_RX_INDEX": k} for k in ("hash","direct","tagged","tagged4")],
+    "rx-descriptors": [{"TIDE_RX_DESC_REUSE": k} for k in ("off","on")],
     "world-index": [{"TIDE_WORLD_INDEX": k} for k in ("hash","paged","flat")],
     "grid-live": [{"TIDE_GRID_LIVE": k} for k in ("off","on")],
     "grid-incremental": [{"TIDE_GRID_RECORD": "incremental","TIDE_GRID_LIVE": "on","TIDE_GRID_INCREMENTAL": k} for k in ("reference","lazy","reuse")],

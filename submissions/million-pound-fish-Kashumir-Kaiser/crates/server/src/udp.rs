@@ -61,7 +61,7 @@ struct UdpTuning {
     resend_hint:bool,
     rel_body:BodyMode,
     flat_reorder:bool,
-    rx_index:bool,
+    rx_index:RxIndexMode,
     recv_buf:usize,
     send_buf:usize,
     busy_poll:u32,
@@ -131,9 +131,7 @@ impl UdpTuning {
             resend_hint:flag("TIDE_TX_RESEND_HINT"),
             rel_body:BodyMode::configured(),
             flat_reorder:flag("TIDE_RX_FLAT_REORDER"),
-            rx_index:match std::env::var("TIDE_RX_INDEX").as_deref().unwrap_or("hash") {
-                "hash"=>false,"direct"=>true,v=>panic!("unknown TIDE_RX_INDEX={v}; use hash or direct"),
-            },
+            rx_index:RxIndexMode::configured(),
             ring_capacity:std::env::var("TIDE_TX_RING").ok().map(|v|v.parse::<usize>()
                 .expect("TIDE_TX_RING integer")).unwrap_or(0),
             send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
@@ -1128,58 +1126,178 @@ impl Local {
     }
 }
 
-// Session IDs are server-generated cookies, not dense connection IDs.
-// Cache a bounded number of row indices keyed by the cookie. A cache
-// hit is accepted ONLY if the actual row's complete peer address and
-// full session ID match. The address map is still authoritative.
+// Session cookies are random, not dense connection IDs. The address
+// map is authoritative for misses, connect, close and IPv6. Tagged hits
+// compare the complete IPv4 identity without chasing the shared Arc.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RxIndexMode { Hash, Direct, Tagged, Tagged4 }
+impl RxIndexMode {
+    fn configured()->Self {
+        match std::env::var("TIDE_RX_INDEX").as_deref().unwrap_or("hash") {
+            "hash"=>Self::Hash,"direct"=>Self::Direct,
+            "tagged"=>Self::Tagged,"tagged4"=>Self::Tagged4,
+            v=>panic!("unknown TIDE_RX_INDEX={v}; use hash, direct, tagged or tagged4"),
+        }
+    }
+}
 const RX_INDEX_SLOTS:usize=4096;
 const NO_RX_ROW:usize=usize::MAX;
+const EMPTY_RX_TAG:u32=u32::MAX;
+
+#[derive(Clone,Copy)]
+#[repr(C)]
+struct RxTag {addr:u64,id:u32,row:u32}
+impl RxTag {
+    const EMPTY:Self=Self{addr:0,id:0,row:EMPTY_RX_TAG};
+    #[inline]
+    fn key(addr:&SocketAddr)->Option<u64>{
+        match addr{
+            SocketAddr::V4(a)=>Some((u64::from(u32::from(*a.ip()))<<16)|u64::from(a.port())),
+            SocketAddr::V6(_)=>None,
+        }
+    }
+    #[inline]
+    fn matches(&self,key:u64,id:u32)->bool{
+        self.row!=EMPTY_RX_TAG&&self.addr==key&&self.id==id
+    }
+}
+struct TaggedCache {
+    tags:Box<[RxTag]>,
+    // Same 4096 tags in both modes. Four-way sets have one tiny local
+    // replacement cursor; single-way mode does not allocate cursors.
+    next:Box<[u8]>,
+    ways:usize,
+}
+impl TaggedCache {
+    fn new(ways:usize)->Self{
+        assert!(ways==1||ways==4);
+        Self{tags:vec![RxTag::EMPTY;RX_INDEX_SLOTS].into_boxed_slice(),
+             next:vec![0;if ways==4{RX_INDEX_SLOTS/ways}else{0}].into_boxed_slice(),ways}
+    }
+    #[inline]
+    fn set(&self,id:u32)->usize{
+        ((id>>1) as usize)&(RX_INDEX_SLOTS/self.ways-1)
+    }
+    #[inline]
+    fn hit(&self,addr:&SocketAddr,id:u32)->Option<usize>{
+        let key=RxTag::key(addr)?;
+        let at=self.set(id)*self.ways;
+        self.tags[at..at+self.ways].iter().find(|t|t.matches(key,id)).map(|t|t.row as usize)
+    }
+    fn remember(&mut self,addr:&SocketAddr,id:u32,row:usize){
+        let Some(key)=RxTag::key(addr)else{return;};
+        let Ok(row)=u32::try_from(row)else{return;};
+        if row==EMPTY_RX_TAG{return;}
+        let set=self.set(id);
+        let at=set*self.ways;
+        let tags=&mut self.tags[at..at+self.ways];
+        let slot=if let Some(i)=tags.iter().position(|t|t.matches(key,id)){
+            // Update the unique tag on dense swap-remove relocation.
+            i
+        }else if let Some(i)=tags.iter().position(|t|t.row==EMPTY_RX_TAG){
+            i
+        }else if self.ways==1{0}
+        else{
+            let i=self.next[set] as usize;
+            self.next[set]=((i+1)&(self.ways-1)) as u8;
+            i
+        };
+        tags[slot]=RxTag{addr:key,id,row};
+    }
+    fn invalidate(&mut self,addr:&SocketAddr,id:u32,row:usize){
+        let Some(key)=RxTag::key(addr)else{return;};
+        let at=self.set(id)*self.ways;
+        for t in &mut self.tags[at..at+self.ways] {
+            if t.matches(key,id)&&t.row as usize==row{*t=RxTag::EMPTY;}
+        }
+    }
+}
+enum DirectCache {
+    Legacy(Box<[usize]>),
+    Tagged(TaggedCache),
+}
+impl DirectCache {
+    fn new(mode:RxIndexMode)->Self{
+        match mode{
+            RxIndexMode::Direct=>Self::Legacy(vec![NO_RX_ROW;RX_INDEX_SLOTS].into_boxed_slice()),
+            RxIndexMode::Tagged=>Self::Tagged(TaggedCache::new(1)),
+            RxIndexMode::Tagged4=>Self::Tagged(TaggedCache::new(4)),
+            RxIndexMode::Hash=>unreachable!("hash mode has no direct cache"),
+        }
+    }
+    #[inline]
+    fn bucket(id:u32)->usize{((id>>1) as usize)&(RX_INDEX_SLOTS-1)}
+    #[inline]
+    fn hit(&self,rows:&[Local],addr:&SocketAddr,id:u32)->Option<usize>{
+        match self {
+            Self::Legacy(cache)=>{
+                let hint=cache[Self::bucket(id)];
+                rows.get(hint).filter(|l|l.s.id==id&&l.s.addr==*addr).map(|_|hint)
+            }
+            Self::Tagged(cache)=>{
+                let hint=cache.hit(addr,id)?;
+                // RX exclusively owns both structures. Every mutation
+                // invalidates the removed tag and rewrites a moved tag;
+                // misses publish tags only after authoritative checks.
+                debug_assert!(rows.get(hint).is_some_and(|l|l.s.id==id&&l.s.addr==*addr));
+                Some(hint)
+            }
+        }
+    }
+    fn remember(&mut self,addr:&SocketAddr,id:u32,row:usize){
+        match self{
+            Self::Legacy(cache)=>cache[Self::bucket(id)]=row,
+            Self::Tagged(cache)=>cache.remember(addr,id,row),
+        }
+    }
+    fn invalidate(&mut self,addr:&SocketAddr,id:u32,row:usize){
+        match self {
+            Self::Legacy(cache)=>{
+                let at=Self::bucket(id);
+                if cache[at]==row{cache[at]=NO_RX_ROW;}
+            }
+            Self::Tagged(cache)=>cache.invalidate(addr,id,row),
+        }
+    }
+}
 struct DirectSessions {
     rows:Vec<Local>,
     addresses:HashMap<SocketAddr,usize>,
-    cache:Box<[usize]>,
+    cache:DirectCache,
 }
 impl DirectSessions {
-    fn new()->Self {
-        Self{rows:Vec::new(),addresses:HashMap::new(),cache:vec![NO_RX_ROW;RX_INDEX_SLOTS].into_boxed_slice()}
-    }
-    #[inline]
-    fn bucket(id:u32)->usize {
-        // Cookie construction forces bit zero to one. Use the other bits.
-        ((id>>1) as usize)&(RX_INDEX_SLOTS-1)
+    fn new(mode:RxIndexMode)->Self {
+        Self{rows:Vec::new(),addresses:HashMap::new(),cache:DirectCache::new(mode)}
     }
     #[inline]
     fn data(&mut self,addr:&SocketAddr,id:u32)->Option<&mut Local> {
-        let bucket=Self::bucket(id);
-        let hint=self.cache[bucket];
-        let index=if self.rows.get(hint).is_some_and(|l|l.s.id==id&&l.s.addr==*addr) {
-            hint
+        let index=if let Some(i)=self.cache.hit(&self.rows,addr,id){
+            i
         }else{
             let i=*self.addresses.get(addr)?;
-            // Invalid IDs neither mutate session state nor replace a
-            // cached valid row. Even stale swap-remove hints are safe.
+            // Invalid IDs never mutate the cache or session.
             if self.rows[i].s.id!=id{return None;}
-            self.cache[bucket]=i;
+            self.cache.remember(addr,id,i);
             i
         };
-        Some(&mut self.rows[index])
+        self.rows.get_mut(index)
     }
     fn insert(&mut self,addr:SocketAddr,l:Local) {
         debug_assert_eq!(addr,l.s.addr);
         assert!(!self.addresses.contains_key(&addr),"duplicate UDP address");
         let i=self.rows.len();
-        self.cache[Self::bucket(l.s.id)]=i;
+        let id=l.s.id;
         self.addresses.insert(addr,i);
         self.rows.push(l);
+        self.cache.remember(&addr,id,i);
     }
     fn remove(&mut self,addr:&SocketAddr)->Option<Local> {
         let i=self.addresses.remove(addr)?;
         let l=self.rows.swap_remove(i);
-        let bucket=Self::bucket(l.s.id);
-        if self.cache[bucket]==i{self.cache[bucket]=NO_RX_ROW;}
+        self.cache.invalidate(addr,l.s.id,i);
         if let Some(moved)=self.rows.get(i) {
             *self.addresses.get_mut(&moved.s.addr).expect("live UDP row")=i;
-            self.cache[Self::bucket(moved.s.id)]=i;
+            self.cache.remember(&moved.s.addr,moved.s.id,i);
         }
         Some(l)
     }
@@ -1189,8 +1307,8 @@ enum RxSessions {
     Direct(DirectSessions),
 }
 impl RxSessions {
-    fn new(direct:bool)->Self {
-        if direct{Self::Direct(DirectSessions::new())}else{Self::Hash(HashMap::new())}
+    fn new(mode:RxIndexMode)->Self {
+        if mode==RxIndexMode::Hash{Self::Hash(HashMap::new())}else{Self::Direct(DirectSessions::new(mode))}
     }
     fn get(&self,addr:&SocketAddr)->Option<&Local> {
         match self {
@@ -3377,8 +3495,9 @@ mod packing_tests {
                 st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),kill_notice:None}),
                 conn,nonce:0,last_rx:Instant::now(),idle_check:None,msgs:1,bytes:11,rate_epoch:0,rx:None}
         }
-        let mut control=RxSessions::new(false);
-        let mut direct=RxSessions::new(true);
+        for mode in [RxIndexMode::Direct,RxIndexMode::Tagged,RxIndexMode::Tagged4] {
+        let mut control=RxSessions::new(RxIndexMode::Hash);
+        let mut direct=RxSessions::new(mode);
         let addresses:Vec<SocketAddr>=(10000..10100).map(|port|SocketAddr::from(([127,0,0,1],port))).collect();
         let id=|i:usize|1+((i as u32)<<13); // deliberately one cache bucket
         for (i,&a) in addresses.iter().enumerate(){
@@ -3412,11 +3531,60 @@ mod packing_tests {
         direct.insert(v6,local(v6,7,321));
         assert_eq!(direct.data(&v6,7).unwrap().conn,321);
         assert_ne!(direct.data(&addresses[0],7).unwrap().conn,321);
+        // Same cookie and port on distinct addresses, IPv4-mapped IPv6,
+        // and IPv6 scope/flow differences must remain distinct.
+        let extra=[
+            SocketAddr::from(([127,0,0,2],10000)),
+            SocketAddr::from(([192,0,2,10],10000)),
+            "[::ffff:127.0.0.1]:10000".parse().unwrap(),
+            SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(),10000,1,2)),
+            SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(),10000,1,3)),
+            SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(),10000,2,2)),
+        ];
+        control.insert(v6,local(v6,7,321));
+        for (i,&addr) in extra.iter().enumerate(){
+            direct.insert(addr,local(addr,7,2000+i as u32));
+            control.insert(addr,local(addr,7,2000+i as u32));
+        }
+        let mut keys=addresses.clone();keys.extend(extra);keys.push(v6);
+        let mut rng=tide::rng::SplitMix64(703);
+        for i in 0..10000u32{
+            let addr=keys[rng.below(keys.len() as u32) as usize];
+            if i%7==0{
+                assert_eq!(direct.remove(&addr).map(|l|l.conn),control.remove(&addr).map(|l|l.conn));
+                direct.insert(addr,local(addr,7,i+3000));
+                control.insert(addr,local(addr,7,i+3000));
+            }
+            let cookie=if i%5==0{9}else{7};
+            assert_eq!(direct.data(&addr,cookie).map(|l|l.conn),control.data(&addr,cookie).map(|l|l.conn),
+                "mode={mode:?} step={i}");
+        }
+        }
+    }
+
+    #[test]
+    fn four_way_tags_retain_colliding_identities_and_update_exact_row(){
+        assert_eq!(std::mem::size_of::<RxTag>(),16);
+        let mut c=TaggedCache::new(4);
+        let addresses:Vec<_>=(0..5).map(|i|SocketAddr::from(([127,0,0,1],1000+i))).collect();
+        for (i,a) in addresses[..4].iter().enumerate(){c.remember(a,7,i);}
+        for (i,a) in addresses[..4].iter().enumerate(){assert_eq!(c.hit(a,7),Some(i));}
+        assert_eq!(c.hit(&addresses[0],9),None);
+        c.remember(&addresses[2],7,99);
+        assert_eq!(c.hit(&addresses[2],7),Some(99));
+        c.invalidate(&addresses[2],7,99);
+        assert_eq!(c.hit(&addresses[2],7),None);
+        c.remember(&addresses[4],7,12);
+        assert_eq!(c.hit(&addresses[4],7),Some(12));
+        assert_eq!(c.hit(&addresses[0],7),Some(0));
+        c.remember(&addresses[2],7,14);
+        assert_eq!(c.hit(&addresses[2],7),Some(14));
+        assert_eq!(c.tags.iter().filter(|t|t.row!=EMPTY_RX_TAG).count(),4);
     }
 
     #[test]
     fn idle_index_matches_scan_for_refresh_expiry_kill_and_reconnect() {
-        for direct in [false,true] {
+        for direct in [RxIndexMode::Hash,RxIndexMode::Direct,RxIndexMode::Tagged,RxIndexMode::Tagged4] {
             let origin=Instant::now();
             let mut sessions=RxSessions::new(direct);
             let mut index=IdleIndex::default();
@@ -3461,7 +3629,7 @@ mod packing_tests {
                 sessions.dead(now,&mut reference);
                 index.collect(&mut sessions,now,&mut dead);
                 dead.sort_unstable();dead.dedup();reference.sort_unstable();
-                assert_eq!(dead,reference,"direct={direct} step={step}");
+                assert_eq!(dead,reference,"direct={direct:?} step={step}");
                 for addr in dead.drain(..) {
                     let l=sessions.remove(&addr).unwrap();index.remove(addr,l.idle_check);
                 }
