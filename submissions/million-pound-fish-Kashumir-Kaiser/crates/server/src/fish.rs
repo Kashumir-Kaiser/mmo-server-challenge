@@ -634,23 +634,103 @@ struct SessionKey {
     token: String,
     slot: usize,
 }
-#[derive(Default)]
-struct Sessions(HashMap<u32, SessionKey>);
-impl Sessions {
-    fn get(&self, id: &u32) -> Option<&String> { self.0.get(id).map(|s| &s.token) }
-    #[inline]
-    fn get_slot(&self, id: &u32) -> Option<usize> { self.0.get(id).map(|s| s.slot) }
-    #[inline]
-    fn slot(&self, id: &u32) -> usize { self.0[id].slot }
-    fn contains_key(&self, id: &u32) -> bool { self.0.contains_key(id) }
-    fn insert(&mut self, id: u32, token: String, slot: usize) {
-        assert!(self.0.insert(id, SessionKey {token,slot}).is_none(), "duplicate session");
+// Player IDs are monotonic, but disconnected accounts may leave holes.
+// A two-level direct directory allocates only live 256-ID pages. IDs
+// outside the bounded directory use the ordinary hash map, not a cap.
+const SESSION_PAGE_SHIFT:u32=8;
+const SESSION_PAGE_SIZE:usize=1<<SESSION_PAGE_SHIFT;
+const SESSION_DIRECT_LIMIT:u32=1<<20;
+struct SessionPage {
+    entries:Box<[Option<SessionKey>]>,
+    live:usize,
+}
+impl SessionPage {
+    fn new()->Self {
+        Self{entries:(0..SESSION_PAGE_SIZE).map(|_|None).collect::<Vec<_>>().into_boxed_slice(),live:0}
     }
-    fn remove(&mut self, id: &u32) -> Option<SessionKey> { self.0.remove(id) }
+}
+#[derive(Default)]
+struct PagedSessions {
+    pages:Vec<Option<Box<SessionPage>>>,
+    overflow:HashMap<u32,SessionKey>,
+}
+impl PagedSessions {
+    #[inline]
+    fn address(id:u32)->(usize,usize) {
+        ((id>>SESSION_PAGE_SHIFT) as usize,id as usize&(SESSION_PAGE_SIZE-1))
+    }
+    #[inline]
+    fn get(&self,id:u32)->Option<&SessionKey> {
+        if id>=SESSION_DIRECT_LIMIT{return self.overflow.get(&id);}
+        let (page,offset)=Self::address(id);
+        self.pages.get(page)?.as_ref()?.entries[offset].as_ref()
+    }
+    fn insert(&mut self,id:u32,key:SessionKey) {
+        if id>=SESSION_DIRECT_LIMIT {
+            assert!(self.overflow.insert(id,key).is_none(),"duplicate session");
+            return;
+        }
+        let (page,offset)=Self::address(id);
+        if page>=self.pages.len(){self.pages.resize_with(page+1,||None);}
+        let p=self.pages[page].get_or_insert_with(||Box::new(SessionPage::new()));
+        assert!(p.entries[offset].is_none(),"duplicate session");
+        p.entries[offset]=Some(key);p.live+=1;
+    }
+    fn remove(&mut self,id:u32)->Option<SessionKey> {
+        if id>=SESSION_DIRECT_LIMIT{return self.overflow.remove(&id);}
+        let (page,offset)=Self::address(id);
+        let entry=self.pages.get_mut(page)?;
+        let p=entry.as_mut()?;
+        let key=p.entries[offset].take()?;
+        p.live-=1;
+        if p.live==0{*entry=None;}
+        Some(key)
+    }
+}
+enum Sessions {
+    Hash(HashMap<u32,SessionKey>),
+    Paged(PagedSessions),
+}
+impl Default for Sessions {
+    fn default()->Self {
+        match std::env::var("TIDE_FISH_SESSIONS").as_deref().unwrap_or("hash") {
+            "hash"=>Self::Hash(HashMap::new()),
+            "paged"=>Self::Paged(PagedSessions::default()),
+            value=>panic!("unknown TIDE_FISH_SESSIONS={value}; use hash or paged"),
+        }
+    }
+}
+impl Sessions {
+    #[inline]
+    fn entry(&self,id:&u32)->Option<&SessionKey> {
+        match self {
+            Self::Hash(map)=>map.get(id),
+            Self::Paged(map)=>map.get(*id),
+        }
+    }
+    fn get(&self,id:&u32)->Option<&String>{self.entry(id).map(|s|&s.token)}
+    #[inline]
+    fn get_slot(&self,id:&u32)->Option<usize>{self.entry(id).map(|s|s.slot)}
+    #[inline]
+    fn slot(&self,id:&u32)->usize{self.get_slot(id).expect("account session")}
+    fn contains_key(&self,id:&u32)->bool{self.entry(id).is_some()}
+    fn insert(&mut self,id:u32,token:String,slot:usize) {
+        let key=SessionKey{token,slot};
+        match self {
+            Self::Hash(map)=>assert!(map.insert(id,key).is_none(),"duplicate session"),
+            Self::Paged(map)=>map.insert(id,key),
+        }
+    }
+    fn remove(&mut self,id:&u32)->Option<SessionKey> {
+        match self {
+            Self::Hash(map)=>map.remove(id),
+            Self::Paged(map)=>map.remove(*id),
+        }
+    }
 }
 impl std::ops::Index<&u32> for Sessions {
-    type Output = String;
-    fn index(&self, id: &u32) -> &String { &self.0[id].token }
+    type Output=String;
+    fn index(&self,id:&u32)->&String{self.get(id).expect("account session")}
 }
 
 #[derive(Default)]
@@ -3417,6 +3497,28 @@ mod tests {
         for id in [1,99] {
             assert_eq!(game.player_flags(id),(id,game.role(id),game.boat(id),game.deep(id),game.ferry(id)));
         }
+    }
+
+    #[test]
+    fn paged_sessions_match_hash_and_release_empty_pages() {
+        let mut a=Sessions::Hash(HashMap::new());
+        let mut b=Sessions::Paged(PagedSessions::default());
+        let ids=[0,1,255,256,257,511,512,65535,SESSION_DIRECT_LIMIT-1,
+                 SESSION_DIRECT_LIMIT,SESSION_DIRECT_LIMIT+1,u32::MAX];
+        for (i,&id) in ids.iter().enumerate() {
+            for s in [&mut a,&mut b] {s.insert(id,format!("test-{i}"),i);}
+            assert_eq!(a.get_slot(&id),b.get_slot(&id));
+            assert_eq!(a.get(&id),b.get(&id));
+        }
+        for id in ids.into_iter().rev() {
+            let x=a.remove(&id).unwrap();let y=b.remove(&id).unwrap();
+            assert_eq!((x.slot,x.token),(y.slot,y.token));
+            assert!(!b.contains_key(&id));assert!(b.remove(&id).is_none());
+        }
+        let Sessions::Paged(map)=&b else{unreachable!()};
+        assert!(map.pages.iter().all(Option::is_none)&&map.overflow.is_empty());
+        b.insert(256,"replacement".into(),999);
+        assert_eq!(b.slot(&256),999);assert_eq!(b[&256],"replacement");
     }
 
     #[test]
