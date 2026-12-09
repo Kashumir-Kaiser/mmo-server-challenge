@@ -33,6 +33,10 @@
 //!   TIDE_REL_BODY vec (default), inline, or slab (inline plus shared chunks)
 //!   TIDE_RX_FLAT_REORDER off (default) or on (bounded descending flat buffer)
 //!   TIDE_RX_INDEX hash (default) or direct (validated cookie-index cache)
+//!   TIDE_UDP_RCVBUF / TIDE_UDP_SNDBUF requested bytes (64 KiB..128 MiB, default 32 MiB)
+//!   TIDE_UDP_BUSY_POLL Linux SO_BUSY_POLL microseconds (0..100, default 0)
+//!   TIDE_RX_BUDGET grouped receiver datagrams per port/pass (64..8192, default 256)
+//!   TIDE_RX_POLL_MS idle poll timeout (1..20 ms, default 20)
 //!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)
 //!   TIDE_WORKERS / TIDE_SENDERS defaults for --workers / --senders
 //!   HOTSPOT_SEED  u64 seed for the core hotspot path (required by the rules; default 1; FRENZY_SEED also accepted)

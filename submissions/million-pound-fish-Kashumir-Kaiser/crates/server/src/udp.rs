@@ -55,6 +55,11 @@ struct UdpTuning {
     rel_body:BodyMode,
     flat_reorder:bool,
     rx_index:bool,
+    recv_buf:usize,
+    send_buf:usize,
+    busy_poll:u32,
+    rx_budget:usize,
+    poll_ms:u64,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -64,7 +69,18 @@ impl UdpTuning {
                 value=>panic!("unknown {name}={value}; use off or on"),
             }
         }
+        fn integer(name:&str,default:usize,min:usize,max:usize)->usize {
+            let n=std::env::var(name).ok().map(|v|v.parse::<usize>()
+                .unwrap_or_else(|_|panic!("{name} must be an integer"))).unwrap_or(default);
+            assert!((min..=max).contains(&n),"{name} must be in {min}..={max}");
+            n
+        }
         Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK"),
+            recv_buf:integer("TIDE_UDP_RCVBUF",SOCK_BUF,64<<10,128<<20),
+            send_buf:integer("TIDE_UDP_SNDBUF",SOCK_BUF,64<<10,128<<20),
+            busy_poll:integer("TIDE_UDP_BUSY_POLL",0,0,100) as u32,
+            rx_budget:integer("TIDE_RX_BUDGET",256,64,8192),
+            poll_ms:integer("TIDE_RX_POLL_MS",20,1,20) as u64,
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
@@ -534,7 +550,7 @@ pub fn start(
     for port in ports {
         let s = UdpSocket::bind(format!("{bind}:{port}"))?;
         s.set_nonblocking(true)?;
-        set_buffers(&s);
+        set_buffers(&s,port);
         socks.push(s);
     }
     let clones: Vec<UdpSocket> = socks
@@ -579,41 +595,38 @@ pub fn start(
     Ok(handles)
 }
 
-fn set_buffers(s: &UdpSocket) {
+fn set_buffers(s:&UdpSocket,port:u16) {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        let v = SOCK_BUF as libc::c_int;
-        let sz = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        unsafe {
-            libc::setsockopt(
-                s.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &v as *const _ as *const _,
-                sz,
-            );
-            libc::setsockopt(
-                s.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &v as *const _ as *const _,
-                sz,
-            );
-            // Don't-fragment: our datagrams are small enough, and the kernel then
-            // skips the hashed IP-id generation it does for every datagram
-            #[cfg(target_os = "linux")]
-            {
-                let df: libc::c_int = libc::IP_PMTUDISC_DO;
-                libc::setsockopt(
-                    s.as_raw_fd(),
-                    libc::IPPROTO_IP,
-                    libc::IP_MTU_DISCOVER,
-                    &df as *const _ as *const _,
-                    sz,
-                );
+        let fd=s.as_raw_fd();
+        let cfg=tuning();
+        // Linux reports the doubled, kernel-capped socket buffer. Log
+        // actual values: requested bytes alone do not establish capacity.
+        let set=|level:libc::c_int,opt:libc::c_int,value:libc::c_int,label:&str| {
+            let len=std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc=unsafe{libc::setsockopt(fd,level,opt,(&value as *const libc::c_int).cast(),len)};
+            if rc!=0 {eprintln!("udp port={port} {label} requested={value}: {}",std::io::Error::last_os_error());}
+        };
+        let get=|opt:libc::c_int|->Option<libc::c_int> {
+            let mut value:libc::c_int=0;
+            let mut len=std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc=unsafe{libc::getsockopt(fd,libc::SOL_SOCKET,opt,(&mut value as *mut libc::c_int).cast(),&mut len)};
+            (rc==0).then_some(value)
+        };
+        set(libc::SOL_SOCKET,libc::SO_SNDBUF,cfg.send_buf as libc::c_int,"SO_SNDBUF");
+        set(libc::SOL_SOCKET,libc::SO_RCVBUF,cfg.recv_buf as libc::c_int,"SO_RCVBUF");
+        #[cfg(target_os="linux")]
+        {
+            // Same don't-fragment setting as the original backend.
+            set(libc::IPPROTO_IP,libc::IP_MTU_DISCOVER,libc::IP_PMTUDISC_DO,"IP_MTU_DISCOVER");
+            if cfg.busy_poll>0 {
+                set(libc::SOL_SOCKET,libc::SO_BUSY_POLL,cfg.busy_poll as libc::c_int,"SO_BUSY_POLL");
+                eprintln!("udp port={port} busy_poll_us={:?}",get(libc::SO_BUSY_POLL));
             }
         }
+        eprintln!("udp port={port} sndbuf_requested={} sndbuf_actual={:?} rcvbuf_requested={} rcvbuf_actual={:?}",
+            cfg.send_buf,get(libc::SO_SNDBUF),cfg.recv_buf,get(libc::SO_RCVBUF));
     }
 }
 
@@ -853,8 +866,9 @@ impl IoThread {
         let mut rx=ReceiveScratch::new();
         let mut last_sweep=Instant::now();
         let mut dead=Vec::new();
+        let wait=Duration::from_millis(tuning().poll_ms);
         loop {
-            let _=poll.poll(&mut events,Some(Duration::from_millis(20)));
+            let _=poll.poll(&mut events,Some(wait));
             if self.h.take_flush(){self.reset_limits();}
             // Keep the original one-port drain-until-WouldBlock behavior.
             self.receive(&mut rx,usize::MAX);
@@ -1011,9 +1025,11 @@ fn run_group(mut ports:Vec<IoThread>,mut poll:Poll,h:Arc<IoHandle>) {
     // Bounded round-robin service. Draining every socket also handles
     // edge-triggered readiness after a budget-limited receive. If any
     // port might still have packets, the next poll must not sleep.
-    const PER_PORT_BUDGET:usize=256;
+    let cfg=tuning();
+    let per_port_budget=cfg.rx_budget;
+    let wait=Duration::from_millis(cfg.poll_ms);
     loop {
-        let timeout=if pending {Duration::ZERO}else{Duration::from_millis(20)};
+        let timeout=if pending {Duration::ZERO}else{wait};
         let _=poll.poll(&mut events,Some(timeout));
         if h.take_flush() {
             for port in &mut ports {port.reset_limits();}
@@ -1022,7 +1038,7 @@ fn run_group(mut ports:Vec<IoThread>,mut poll:Poll,h:Arc<IoHandle>) {
         let n=ports.len();
         for i in 0..n {
             let port=&mut ports[(first+i)%n];
-            pending|=port.receive(&mut rx,PER_PORT_BUDGET);
+            pending|=port.receive(&mut rx,per_port_budget);
         }
         first=(first+1)%n;
         let now=Instant::now();

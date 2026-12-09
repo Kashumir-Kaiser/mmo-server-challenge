@@ -33,6 +33,8 @@ GROUPS = {
         for n,width in [("16","16"),("8","16"),("4","16"),("4","32"),("2","32")]
     ],
     "rx-index": [{"TIDE_RX_INDEX": k} for k in ("hash","direct")],
+    "socket-buffers": [{"TIDE_UDP_RCVBUF": str(m<<20),"TIDE_UDP_SNDBUF": str(m<<20)} for m in (4,16,32,64)],
+    "rx-schedule": [{"TIDE_RX_BUDGET": str(b),"TIDE_RX_POLL_MS": str(ms)} for b,ms in ((64,20),(256,20),(1024,20),(256,5))],
     "grid": [
         {"TIDE_GRID_RECORD": record, "TIDE_GRID_SORT": sort}
         for record,sort in [("full","comparison"),("compact","radix"),
