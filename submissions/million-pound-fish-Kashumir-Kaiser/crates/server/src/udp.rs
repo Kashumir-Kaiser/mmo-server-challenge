@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tide::proto::{for_each_frame, parse_client, CMsg};
 use tide::udp::*;
+#[cfg(target_os="linux")]
+mod scatter;
 
 /// Resend an unacked reliable message after this many ticks (clients ack
 /// every 100 ms, so this only fires for real losses).
@@ -47,6 +49,7 @@ struct UdpTuning {
     size_classes:bool,
     ring_capacity:usize,
     direct_pack:bool,
+    scatter:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -60,6 +63,7 @@ impl UdpTuning {
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
+            scatter:flag("TIDE_TX_SCATTER"),
             ring_capacity:std::env::var("TIDE_TX_RING").ok().map(|v|v.parse::<usize>()
                 .expect("TIDE_TX_RING integer")).unwrap_or(0),
             send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
@@ -1445,6 +1449,34 @@ pub fn send_tick(
     }
     let recv_next=if split{s.mailbox.recv_next.load(Ordering::Acquire)}else{st.rx.next};
     let hdr=(s.id,recv_next,tick,st.next_seq);
+    #[cfg(target_os="linux")]
+    if options.scatter&&async_senders()==0&&st.out.iter().all(|m|
+        m.sent_tick!=NEVER&&tick.wrapping_sub(m.sent_tick)<RESEND_TICKS) {
+        if let Some(plan)=scatter::Plan::new(hdr,state_count,runs,unrel) {
+            if split{s.mailbox.published_next.store(st.next_seq,Ordering::Release);}
+            drop(st);
+            // Borrow grid records only during sendmsg. The normal owned
+            // queue remains the fallback for syscall errors, and is the
+            // only path for asynchronous senders or a reliable prefix.
+            if let Some(n)=plan.send(&sockets()[s.sock],s.addr,records,runs,unrel) {
+                stats.bytes_out.fetch_add(n as u64,Ordering::Relaxed);
+                return plan.total as u64;
+            }
+            return TX.with(|tx|{
+                let tx=&mut *tx.borrow_mut();
+                let need=if options.size_classes{plan.total}else{0};
+                let mut pk=Packer::new(tx.buf(s.sock,need),hdr);
+                pk.state_counted(records,runs,tick,state_count,options.direct_pack);
+                pk.unrel(unrel);
+                let (buf,segs)=pk.finish();
+                let total=buf.len() as u64;
+                // Plan::new admits at most MAX_SEGS.
+                debug_assert!(segs<=MAX_SEGS);
+                tx.push(s.sock,Out{sock:s.sock,addr:s.addr,buf:PacketBuf::Own(buf),segs},stats);
+                total
+            });
+        }
+    }
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
         // A full empty datagram fits this many STATE records. Reserve

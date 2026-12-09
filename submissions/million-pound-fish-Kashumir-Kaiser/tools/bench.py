@@ -20,7 +20,7 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon",
-           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off"}
+           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_SCATTER": "off"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -49,6 +49,8 @@ PROFILES = {
     "tx-ring-pools": {"TIDE_TX_RING": "32", "TIDE_TX_SHARDED_POOL": "on", "TIDE_TX_SIZE_CLASSES": "on"},
     "tx-direct-pack": {"TIDE_TX_DIRECT_PACK": "on"},
     "tx-direct-pools": {"TIDE_TX_DIRECT_PACK": "on", "TIDE_TX_SIZE_CLASSES": "on"},
+    "tx-scatter": {"TIDE_TX_SCATTER": "on"},
+    "tx-scatter-direct": {"TIDE_TX_SCATTER": "on", "TIDE_TX_DIRECT_PACK": "on"},
     "udp-pools": {"TIDE_TX_SIZE_CLASSES": "on", "TIDE_TX_SHARDED_POOL": "on"},
     "udp-split-combined": {"TIDE_UDP_SPLIT_RELIABLE": "on", "TIDE_TX_EARLY_UNLOCK": "on",
                           "TIDE_TX_SIZE_CLASSES": "on", "TIDE_TX_SHARDED_POOL": "on", "TIDE_TX_QUEUE": "32",

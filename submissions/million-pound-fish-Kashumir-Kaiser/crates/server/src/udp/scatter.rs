@@ -1,0 +1,173 @@
+//! Inline scatter/gather for dense, steady-state snapshots. Borrow the
+//! immutable grid for one synchronous sendmsg; never queue borrowed data
+//! beyond the tick. Exact same segment packing as Packer with no reliable
+//! prefix. Fragmented, oversized and reliable snapshots use Packer.
+use super::*;
+use std::{mem::size_of,os::fd::AsRawFd,ops::Range,ptr};
+
+const RECORD:usize=13;
+const STATE_HEADER:usize=9;
+const FIT:usize=(DGRAM_MAX-DATA_HDR-STATE_HEADER)/RECORD;
+const MIN_RECORDS:usize=256;
+const MAX_RUNS:usize=32;
+// Each segment has one header, at most one ordinary record span plus
+// extra splits across run boundaries, and optional padding. Tail once.
+const MAX_IOVS:usize=3*MAX_SEGS+MAX_RUNS+2;
+static ZEROES:[u8;DGRAM_MAX]=[0;DGRAM_MAX];
+
+pub(super) struct Plan {
+    headers:[[u8;DATA_HDR+STATE_HEADER];MAX_SEGS],
+    counts:[usize;MAX_SEGS],
+    segs:usize,
+    pub(super) total:usize,
+}
+impl Plan {
+    pub(super) fn new(hdr:(u32,u32,u32,u32),count:usize,
+                      runs:&[Range<usize>],tail:&[u8])->Option<Self> {
+        if count<MIN_RECORDS||count>MAX_SEGS*FIT||runs.len()>MAX_RUNS{return None;}
+        // The production tail is one TICK_END frame. Do not reinterpret
+        // other extension payloads or split a malformed frame here.
+        if tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR||
+            tail[2]!=tide::proto::S_TICK_END||
+            2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return None;}
+        let state_segs=count.div_ceil(FIT);
+        let last_count=count-(state_segs-1)*FIT;
+        let last_len=DATA_HDR+STATE_HEADER+RECORD*last_count;
+        let tail_separate=tail.len()>DGRAM_MAX-last_len;
+        let segs=state_segs+usize::from(tail_separate);
+        if segs>MAX_SEGS{return None;}
+        let final_len=if tail_separate{DATA_HDR+tail.len()}else{last_len+tail.len()};
+        let mut plan=Self{headers:[[0;DATA_HDR+STATE_HEADER];MAX_SEGS],
+            counts:[0;MAX_SEGS],segs,total:(segs-1)*DGRAM_MAX+final_len};
+        let (session,ack,tick,rel_next)=hdr;
+        let mut remaining=count;
+        for (i,h) in plan.headers[..segs].iter_mut().enumerate() {
+            h[0]=K_DATA;h[1..5].copy_from_slice(&session.to_le_bytes());
+            h[5..9].copy_from_slice(&ack.to_le_bytes());
+            h[9..13].copy_from_slice(&tick.to_le_bytes());
+            h[13..17].copy_from_slice(&rel_next.to_le_bytes());
+            h[17]=i as u8;h[NSEG_AT]=segs as u8;
+            let n=remaining.min(FIT);plan.counts[i]=n;remaining-=n;
+            if n>0 {
+                h[DATA_HDR..DATA_HDR+2].copy_from_slice(&((7+RECORD*n) as u16).to_le_bytes());
+                h[DATA_HDR+2]=tide::proto::S_STATE;
+                h[DATA_HDR+3..DATA_HDR+7].copy_from_slice(&tick.to_le_bytes());
+                h[DATA_HDR+7..DATA_HDR+9].copy_from_slice(&(n as u16).to_le_bytes());
+            }
+        }
+        debug_assert_eq!(remaining,0);
+        Some(plan)
+    }
+
+    fn parts<'a>(&'a self,records:&'a [[u8;RECORD]],runs:&'a [Range<usize>],
+                 tail:&'a [u8],mut emit:impl FnMut(&'a [u8])) {
+        let mut spans=runs.iter().cloned().filter(|r|!r.is_empty());
+        let mut run=spans.next();
+        for i in 0..self.segs {
+            let mut left=self.counts[i];
+            let head_len=DATA_HDR+if left>0{STATE_HEADER}else{0};
+            let body_len=RECORD*left;
+            emit(&self.headers[i][..head_len]);
+            while left>0 {
+                let span=run.as_mut().expect("scatter visibility count");
+                let n=left.min(span.len());
+                emit(records[span.start..span.start+n].as_flattened());
+                span.start+=n;left-=n;
+                if span.is_empty(){run=spans.next();}
+            }
+            if i+1==self.segs {
+                emit(tail);
+            }else{
+                let pad=DGRAM_MAX-head_len-body_len;
+                if pad>0{emit(&ZEROES[..pad]);}
+            }
+        }
+        debug_assert!(run.is_none());
+    }
+
+    pub(super) fn send(&self,sock:&UdpSocket,addr:SocketAddr,records:&[[u8;RECORD]],
+                        runs:&[Range<usize>],tail:&[u8])->Option<usize> {
+        let mut iovs=[const {libc::iovec{iov_base:ptr::null_mut(),iov_len:0}};MAX_IOVS];
+        let mut n=0usize;
+        let mut total=0usize;
+        self.parts(records,runs,tail,|bytes|{
+            iovs[n]=libc::iovec{iov_base:bytes.as_ptr() as *mut _,iov_len:bytes.len()};
+            n+=1;total+=bytes.len();
+        });
+        debug_assert_eq!(total,self.total);
+        let mut address:libc::sockaddr_storage=unsafe{std::mem::zeroed()};
+        let address_ptr=&mut address as *mut libc::sockaddr_storage;
+        let addrlen=match addr {
+            SocketAddr::V4(v)=>{
+                unsafe {address_ptr.cast::<libc::sockaddr_in>().write(libc::sockaddr_in {
+                    sin_family:libc::AF_INET as libc::sa_family_t,sin_port:v.port().to_be(),
+                    sin_addr:libc::in_addr{s_addr:u32::from_ne_bytes(v.ip().octets())},sin_zero:[0;8]
+                });}
+                size_of::<libc::sockaddr_in>()
+            }
+            SocketAddr::V6(v)=>{
+                unsafe {address_ptr.cast::<libc::sockaddr_in6>().write(libc::sockaddr_in6 {
+                    sin6_family:libc::AF_INET6 as libc::sa_family_t,sin6_port:v.port().to_be(),
+                    sin6_flowinfo:v.flowinfo().to_be(),sin6_addr:libc::in6_addr{s6_addr:v.ip().octets()},
+                    sin6_scope_id:v.scope_id()
+                });}
+                size_of::<libc::sockaddr_in6>()
+            }
+        };
+        let mut control=[0u64;4];
+        let mut msg:libc::msghdr=unsafe{std::mem::zeroed()};
+        msg.msg_name=address_ptr.cast();msg.msg_namelen=addrlen as _;
+        msg.msg_iov=iovs.as_mut_ptr();msg.msg_iovlen=n as _;
+        // This path always has multiple segments. Preserve Linux GSO's
+        // existing 1400-byte segment size and <=40-segment limit.
+        unsafe {
+            let space=libc::CMSG_SPACE(2) as usize;
+            assert!(space<=size_of::<[u64;4]>());
+            msg.msg_control=control.as_mut_ptr().cast();msg.msg_controllen=space as _;
+            let c=libc::CMSG_FIRSTHDR(&msg);
+            assert!(!c.is_null());
+            (*c).cmsg_level=17;(*c).cmsg_type=103;
+            (*c).cmsg_len=libc::CMSG_LEN(2) as _;
+            ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,DGRAM_MAX as u16);
+        }
+        // SAFETY: all iovecs point to initialized live borrowed data,
+        // stack headers or static padding. None are mutated during this
+        // synchronous syscall. UDP sendmsg is atomic; an error leaves the
+        // whole message unsent, so the caller can use the owned fallback.
+        loop {
+            let sent=unsafe{libc::sendmsg(sock.as_raw_fd(),&msg,0)};
+            if sent>=0 {
+                debug_assert_eq!(sent as usize,self.total);
+                return Some(sent as usize);
+            }
+            if std::io::Error::last_os_error().kind()!=ErrorKind::Interrupted{return None;}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tide::proto::S_TICK_END;
+    #[test]
+    fn scatter_parts_match_owned_gso_packing() {
+        let records:Vec<_>=(0..MAX_SEGS*FIT+64).map(|i|[i as u8;RECORD]).collect();
+        let mut tail=vec![19,0,S_TICK_END];
+        tail.extend_from_slice(&10u32.to_le_bytes());tail.extend_from_slice(&7u32.to_le_bytes());
+        tail.extend_from_slice(&1f32.to_le_bytes());tail.extend_from_slice(&2f32.to_le_bytes());
+        tail.extend_from_slice(&[0,0]);
+        for n in [256,3*FIT-1,3*FIT,3*FIT+1,15*FIT,MAX_SEGS*FIT-5,MAX_SEGS*FIT] {
+            for gap in [0,1,16] {
+                let runs=[0..n/3,n/3+gap..n+gap];
+                let hdr=(1,2,10,3);
+                let Some(plan)=Plan::new(hdr,n,&runs,&tail) else{continue;};
+                let mut actual=Vec::new();
+                plan.parts(&records,&runs,&tail,|bytes|actual.extend_from_slice(bytes));
+                let mut pk=Packer::new(Vec::new(),hdr);
+                pk.state_counted(&records,&runs,10,n,false);pk.unrel(&tail);
+                let (expected,segs)=pk.finish();
+                assert_eq!(actual,expected);assert_eq!(plan.segs,segs);assert_eq!(plan.total,actual.len());
+            }
+        }
+    }
+}
