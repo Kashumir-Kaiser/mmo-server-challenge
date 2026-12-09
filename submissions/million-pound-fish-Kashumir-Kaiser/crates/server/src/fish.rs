@@ -61,6 +61,7 @@ pub enum Action {
     SpecialistWork { site:u8, service:crate::specialist::Service, target:u8, revision:u32, request:u32 },
     BuyChart { inn:u8, request:u32 },
     BuyInnMeal { inn:u8, window:u32, revision:u32, request:u32 },
+    InnFavor { inn:u8, stage:u8, revision:u32, action:crate::tavern::FavorAction, request:u32 },
     JoinAssociation { region:u8, request:u32 },
     ClaimAssociation { region:u8, kind:u8, window:u32, request:u32 },
     RivalChallenge { region:u8, window:u32, claim:bool, request:u32 },
@@ -492,7 +493,7 @@ impl Fishery {
     }
     fn tavern_board(&mut self,id:u32,d:&crate::tavern::Inn,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"tavern_board","inn":d.id,"request":request,"window":crate::tavern::window(tick),"standing":g.village.standing()[d.region as usize],"charts":g.tavern.charts(),"grounds":g.secret_grounds,"served":g.tavern.served(d.region,tick)})));
+        self.out.push((id,json!({"type":"tavern_board","inn":d.id,"request":request,"window":crate::tavern::window(tick),"standing":g.village.standing()[d.region as usize],"charts":g.tavern.charts(),"grounds":g.secret_grounds,"served":g.tavern.served(d.region,tick),"favor":g.tavern.favor_row(d.id)})));
     }
     fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
@@ -826,15 +827,17 @@ impl Fishery {
                 if !crate::tavern::near(d,place.x,place.y,place.layer){return self.notice(id,"Inn: Move closer to the innkeeper.");}
                 self.tavern_board(id,d,request,tick);
             }
-            Action::BuyChart{inn,request}|Action::BuyInnMeal{inn,request,..}=>{
+            Action::BuyChart{inn,request}|Action::BuyInnMeal{inn,request,..}|Action::InnFavor{inn,request,..}=>{
                 let Some(d)=crate::tavern::inn(inn)else{return self.notice(id,"Inn: Unknown tavern.");};
                 if !place.still||self.roles.contains_key(&id)||!crate::tavern::near(d,place.x,place.y,place.layer){return self.notice(id,"Inn: Stand still near the innkeeper outside fishing.");}
                 let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 let license=g.first_fish==FirstFish::Complete;
                 let meal=matches!(&action,Action::BuyInnMeal{..});
+                let chart=matches!(&action,Action::BuyChart{..});
                 let result=(||->Result<&'static str,&'static str>{
                     match action{
                         Action::BuyChart{..}=>{g.tavern.buy_chart(d.region,license,g.village.standing()[d.region as usize],g.secret_grounds,&mut g.cash)?;Ok("Survey purchased. Select the charted ground in your atlas.")}
+                        Action::InnFavor{stage,revision,action,..}=>g.tavern.favor(d.id,stage,revision,action,license,g.village.standing()[d.region as usize],&mut g.cash,&mut g.material),
                         Action::BuyInnMeal{window,revision,..}=>{
                             let m=g.tavern.prepare_meal(d.region,window,tick,license,g.progression.rank,g.cash)?;
                             g.supplies.association_pack(m.item,m.quantity,revision,g.progression.rank)?;
@@ -843,7 +846,7 @@ impl Fishery {
                         _=>unreachable!()
                     }
                 })();
-                if result.is_ok(){self.inventory(id);if !meal{self.tavern_intel(id);}}
+                if result.is_ok(){self.inventory(id);if chart{self.tavern_intel(id);}}
                 if meal{self.supplies(id);}
                 self.tavern_board(id,d,request,tick);
                 match result{Ok(message)=>self.notice(id,&format!("Inn: {message}")),Err(reason)=>self.notice(id,&format!("Inn: {reason}"))}
@@ -1568,6 +1571,7 @@ impl Fishery {
                 g.records.credit(credit);
                 g.association.credit(credit);
                 g.association.credit_rival(credit,tick);
+                g.tavern.credit_favor(credit,u32::from(m.misses));
                 let xp=g.progression.credit(credit);
                 let learned=g.learned_skills();
                 let mastered_before=g.progression.mastered_mask(m.applied_skills);
@@ -2339,6 +2343,32 @@ mod tests {
         assert_eq!(game.accounts[&key].cash,674);
         game.act(1,ship,None,Action::SpecialistWork{site:4,service:Service::InstallSkiff,target:1,revision:1,request:12},110,false,&mut rng);
         assert_eq!(game.accounts[&key].skiff.snapshot(),(1,1,0,2));
+    }
+    #[test]
+    fn inn_favor_uses_real_payout_progress_and_survives_reconnect(){
+        use crate::tavern::FavorAction;
+        let mut game=Fishery::default();let mut rng=SplitMix64(432);
+        let d=crate::tavern::inn(3).unwrap();let(x,y)=crate::tavern::position(d);let at=Place{x,y,layer:d.layer,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
+        let accept=||Action::InnFavor{inn:3,stage:0,revision:0,action:FavorAction::Accept,request:1};
+        game.act(1,Place{x:x+100.,..at},None,accept(),1,false,&mut rng);
+        assert_eq!(game.accounts[&key].tavern.favor_row(3),[0,7,0,0]);
+        game.act(1,at,None,accept(),2,false,&mut rng);
+        let i=&crate::harbor::islands()[0];let sea=Place{x:(i.cx as f32+i.edge as f32+9.5)*25.,y:(i.cy as f32+0.5)*25.,layer:1,still:true};
+        for j in 0..2{
+            let t=10+j*30;game.act(1,sea,None,Action::Cast,t,false,&mut rng);
+            {let f=game.fights.get_mut(&1).unwrap();f.species=5;f.weight=300;f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+            game.resolve(1,t+20,&mut rng);
+        }
+        assert_eq!(game.accounts[&key].tavern.favor_row(3),[0,3,2,1]);
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key.clone())},80,false,&mut rng);
+        game.act(2,at,None,Action::TavernBoard{inn:3,request:2},81,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="tavern_board"&&v["favor"]==json!([0,3,2,1])));
+        let claim=||Action::InnFavor{inn:3,stage:0,revision:1,action:FavorAction::Claim,request:3};
+        let before=(game.accounts[&key].cash,game.accounts[&key].material);
+        game.act(2,at,None,claim(),82,false,&mut rng);game.act(2,at,None,claim(),83,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material),(before.0+35,before.1+1));assert_eq!(g.tavern.favor_row(3),[1,7,0,2]);
     }
     #[test]
     fn inn_chart_is_not_discovery_and_meals_are_revision_safe(){
