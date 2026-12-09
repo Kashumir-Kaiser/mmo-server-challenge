@@ -16,7 +16,7 @@ import time
 
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
-DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison", "TIDE_GRID_SORT_MIN": "4096",
+DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_GRID_SORT": "comparison", "TIDE_GRID_SORT_MIN": "4096",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon", "TIDE_FAN_TILE": "64", "TIDE_WORLD_INDEX": "hash", "TIDE_GRID_LIVE": "off", "TIDE_SHARED_AOI": "0", "TIDE_GROUP_AOI": "0",
@@ -28,6 +28,12 @@ PROFILES = {
     "avx2-asm": {"TIDE_AOI": "avx2-asm"},
     "avx2-asm-bounds": {"TIDE_AOI": "avx2-asm", "TIDE_CELL_BOUNDS": "on"},
     "avx512": {"TIDE_AOI": "avx512"},
+    "aoi-batch-32": {"TIDE_AOI_BATCH": "32"},
+    "aoi-batch-64": {"TIDE_AOI_BATCH": "64"},
+    "aoi-batch-asm": {"TIDE_AOI": "avx2-asm", "TIDE_AOI_BATCH": "64"},
+    "aoi-batch-avx512": {"TIDE_AOI": "avx512", "TIDE_AOI_BATCH": "64"},
+    "aoi-batch-runs": {"TIDE_AOI_BATCH": "64", "TIDE_MEMBERSHIP": "word-runs", "TIDE_CELL_BOUNDS": "subcell"},
+    "aoi-batch-shared": {"TIDE_AOI_BATCH": "64", "TIDE_SHARED_AOI": "4", "TIDE_GROUP_AOI": "4", "TIDE_FANOUT": "affine-balanced"},
     "radix": {"TIDE_GRID_SORT": "radix"},
     "radix-fused": {"TIDE_GRID_SORT": "radix-fused"},
     "grid-hierarchical": {"TIDE_GRID_SORT": "hierarchical"},

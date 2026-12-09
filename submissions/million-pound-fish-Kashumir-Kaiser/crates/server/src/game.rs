@@ -624,7 +624,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} aoi_batch={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.aoi_batch_size());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -1231,6 +1231,46 @@ mod tests {
         assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),vec![2]);
         assert!(w.grid.chat_near(&w.players,1,5000.,5000.,0).is_empty());
     }
+    #[test]
+    fn wide_aoi_matches_view_events_and_runs_in_all_membership_modes(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut rng=SplitMix64(517);
+        for id in 0..768u32{
+            w.join(id,peer.clone(),format!("Test{id}"));
+        }
+        for mode in ["lanes","mask","grouped","word","word-runs"]{
+            if !w.grid.force_membership(mode){continue;}
+            for bounds in 0..3 {
+                match bounds{0=>w.grid.force_cell_bounds(false),1=>w.grid.force_cell_bounds(true),_=>w.grid.force_subcell_bounds()}
+                w.grid.force_shared(0);w.grid.force_group_aoi(0);
+                let mut views:Vec<View>=(0..3).map(|_|View::default()).collect();
+                for tick in 0..16u32{
+                    for (i,p) in w.players.iter_mut().enumerate(){
+                        let p=p.as_mut().unwrap();
+                        p.x=if i<600{5000.+(i%13) as f32/8.}else{5000.+rng.below(33001) as f32/100.-165.};
+                        p.y=if i<600{5000.+(i%17) as f32/8.}else{5000.+rng.below(33001) as f32/100.-165.};
+                    }
+                    let p=w.players[0].as_mut().unwrap();
+                    p.x=5000.+(tick%4) as f32*25.;p.y=5000.+(tick%3) as f32*25.;
+                    w.grid.rebuild(&w.players,&w.cold);
+                    let mut counts=[0;3];
+                    for (i,batch) in [0,32,64].into_iter().enumerate(){
+                        w.grid.force_aoi_batch(batch);
+                        views[i].events.clear();
+                        counts[i]=views[i].build(w.players[0].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    }
+                    assert_eq!(counts,[counts[0];3]);
+                    for i in 1..3{
+                        assert_eq!(views[0].events,views[i].events,"mode={mode} bounds={bounds} tick={tick}");
+                        assert_eq!(views[0].runs,views[i].runs);
+                        assert_eq!(views[0].tail,views[i].tail);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn grouped_geometry_preserves_noncoincident_viewers_and_hysteresis() {
         let mut w=World::new(42,TerrainMap::open());

@@ -1211,6 +1211,51 @@ impl Default for GroupThreshold {
     }
 }
 
+// 0 preserves the existing per-membership-block dispatch. Wider spans
+// classify 32/64 positions at once without changing the membership walk.
+#[derive(Clone,Copy)]
+struct AoiBatch(usize);
+impl Default for AoiBatch {
+    fn default()->Self{
+        let n=std::env::var("TIDE_AOI_BATCH").ok().map(|s|s.parse::<usize>()
+            .expect("TIDE_AOI_BATCH integer")).unwrap_or(0);
+        assert!(matches!(n,0|32|64),"TIDE_AOI_BATCH must be 0, 32 or 64");
+        Self(n)
+    }
+}
+// Unconsumed low bits correspond exactly to the next subject in the
+// original span. A variable-width membership block can straddle a
+// kernel batch boundary; consume its old tail plus the new prefix.
+struct MaskCursor {
+    outer:u64,entry:u64,available:usize,loaded:usize,
+}
+impl MaskCursor {
+    fn new(start:usize)->Self{Self{outer:0,entry:0,available:0,loaded:start}}
+    #[inline]
+    fn take(&mut self,len:usize,stop:usize,batch:usize,
+            mut load:impl FnMut(usize,usize)->(u64,u64))->(u16,u16){
+        debug_assert!((1..=LANES).contains(&len));
+        if self.available<len {
+            let old=self.available;
+            let end=(self.loaded+batch).min(stop);
+            debug_assert!(end-self.loaded>=len-old);
+            let (a,b)=load(self.loaded,end);
+            let need=len-old;
+            let bits=all_lanes(need) as u64;
+            let outer=(self.outer|((a&bits)<<old)) as u16;
+            let entry=(self.entry|((b&bits)<<old)) as u16;
+            self.outer=a>>need;self.entry=b>>need;
+            self.available=end-self.loaded-need;self.loaded=end;
+            (outer,entry)
+        }else{
+            let bits=all_lanes(len) as u64;
+            let outer=(self.outer&bits) as u16;let entry=(self.entry&bits) as u16;
+            self.outer>>=len;self.entry>>=len;self.available-=len;
+            (outer,entry)
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -1233,6 +1278,7 @@ pub struct Grid {
     bitmap: BitmapLookup,
     persistent:PersistentLookup,
     kernel: Dispatch,
+    aoi_batch:AoiBatch,
     membership: MembershipMode,
     word_fast:WordFast,
     cell_bounds: CellBounds,
@@ -1267,6 +1313,9 @@ impl Grid {
         }, self.membership.name())
     }
 
+    pub(crate) fn aoi_batch_size(&self)->usize{self.aoi_batch.0}
+    #[cfg(test)]
+    pub(crate) fn force_aoi_batch(&mut self,n:usize){self.aoi_batch=AoiBatch(n);self.shared.tick=None;self.grouped.tick=None;}
     pub(crate) fn shared_threshold(&self)->usize {self.shared_threshold.0}
     pub(crate) fn group_threshold(&self)->usize {self.group_threshold.0}
     #[cfg(test)]
@@ -2061,18 +2110,67 @@ impl Grid {
     // The original path still classifies masks at the real coordinates.
     #[inline]
     fn scan_geometry(&self,px:f32,py:f32,tick:u32,mut visit:impl FnMut(GeometryBlock))->usize {
-        self.scan_blocks(px,py,tick,|mut block,accepted,radius_sq|{
-            let end=block.base+block.len as usize;
-            (block.outer,block.entry)=if accepted {
-                let bits=all_lanes(block.len as usize);(bits,bits)
+        let batch=self.aoi_batch.0;
+        if batch==0{
+            return self.scan_blocks(px,py,tick,|mut block,accepted,radius_sq|{
+                self.classify_block(&mut block,accepted,px,py,radius_sq);
+                if block.outer!=0{visit(block);}
+            });
+        }
+        self.scan_spans(px,py,tick,|start,stop,accepted,phase,radius_sq|{
+            // Keep original fast handling for whole-cell acceptances and
+            // short rows. Never load an already accepted or excluded span.
+            if accepted||stop-start<=LANES{
+                self.walk_blocks(start,stop,phase,|mut block|{
+                    self.classify_block(&mut block,accepted,px,py,radius_sq);
+                    if block.outer!=0{visit(block);}
+                });
             }else{
-                self.kernel.masks(&self.xs[block.base..end],&self.ys[block.base..end],px,py,radius_sq)
-            };
-            if block.outer!=0{visit(block);}
+                let mut cursor=MaskCursor::new(start);
+                self.walk_blocks(start,stop,phase,|mut block|{
+                    debug_assert_eq!(cursor.loaded-cursor.available,block.base);
+                    (block.outer,block.entry)=cursor.take(block.len as usize,stop,batch,|a,b|{
+                        self.kernel.masks_wide(&self.xs[a..b],&self.ys[a..b],px,py,radius_sq)
+                    });
+                    if block.outer!=0{visit(block);}
+                });
+                debug_assert_eq!(cursor.loaded,stop);
+                debug_assert_eq!(cursor.available,0);
+            }
         })
     }
     #[inline]
-    fn scan_blocks(&self,px:f32,py:f32,tick:u32,mut visit:impl FnMut(GeometryBlock,bool,f32))->usize {
+    fn classify_block(&self,block:&mut GeometryBlock,accepted:bool,px:f32,py:f32,radius_sq:f32){
+        let end=block.base+block.len as usize;
+        (block.outer,block.entry)=if accepted{
+            let bits=all_lanes(block.len as usize);(bits,bits)
+        }else{self.kernel.masks(&self.xs[block.base..end],&self.ys[block.base..end],px,py,radius_sq)};
+    }
+    #[inline]
+    fn walk_blocks(&self,start:usize,stop:usize,phase:usize,mut visit:impl FnMut(GeometryBlock)){
+        let mut base=start;
+        while base<stop {
+            let mut use_group=false;
+            let width=if self.membership==MembershipMode::Word{
+                LANES-base%LANES
+            }else if self.membership==MembershipMode::WordRuns{
+                let group=self.word_runs[base];
+                use_group=group.len as usize>=WORD_RUN_MIN&&group.len as usize<=stop-base;
+                if use_group{group.len as usize}else{group.fallback as usize}
+            }else{LANES};
+            let end_at=(base+width).min(stop);
+            visit(GeometryBlock{base,len:(end_at-base) as u8,phase:phase as u8,outer:0,entry:0,use_group});
+            base=end_at;
+        }
+    }
+    #[inline]
+    fn scan_blocks(&self,px:f32,py:f32,tick:u32,mut visit:impl FnMut(GeometryBlock,bool,f32))->usize{
+        self.scan_spans(px,py,tick,|start,stop,accepted,phase,radius_sq|{
+            self.walk_blocks(start,stop,phase,|block|visit(block,accepted,radius_sq));
+        })
+    }
+    #[inline]
+    fn scan_spans(&self,px:f32,py:f32,tick:u32,mut visit:impl FnMut(usize,usize,bool,usize,f32))->usize {
         let mut candidates = 0;
         let due = tick as usize % PHASES;
         let bounded=self.cell_bounds.enabled();
@@ -2136,22 +2234,7 @@ impl Grid {
                     }
                 }
                 for &(start,stop,accepted) in &spans[..span_count] {
-                // Align full blocks only for the optional word backend.
-                let mut base = start;
-                while base < stop {
-                    let mut use_group=false;
-                    let width=if self.membership==MembershipMode::Word {
-                        LANES-base%LANES
-                    } else if self.membership==MembershipMode::WordRuns {
-                        let group=self.word_runs[base];
-                        use_group=group.len as usize>=WORD_RUN_MIN && group.len as usize<=stop-base;
-                        if use_group {group.len as usize}else{group.fallback as usize}
-                    } else {LANES};
-                    let end_at=(base+width).min(stop);
-                    visit(GeometryBlock{base,len:(end_at-base) as u8,phase:phase as u8,
-                        outer:0,entry:0,use_group},accepted,radius_sq);
-                    base = end_at;
-                }
+                    if start<stop{visit(start,stop,accepted,phase,radius_sq);}
                 }
             }
         }
@@ -2286,6 +2369,44 @@ mod tests {
                 let mut cache=InfoFrame::default();cache.refresh(id,name);
                 let mut actual=Vec::new();cache.append(&mut actual);
                 assert_eq!(actual,expected);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_mask_cursor_preserves_variable_membership_block_boundaries(){
+        let mut rng=tide::rng::SplitMix64(491);
+        for batch in [32,64]{
+            for start in [0usize,1,7,15,17,63]{
+                for len in 1..300usize{
+                    let stop=start+len;
+                    let mut cursor=MaskCursor::new(start);
+                    let mut base=start;
+                    let mut loads=0;
+                    while base<stop{
+                        let n=(1+rng.below(16) as usize).min(stop-base);
+                        let masks=cursor.take(n,stop,batch,|a,b|{
+                            assert!(a>=start&&b<=stop&&b-a<=batch);
+                            loads+=1;
+                            let mut out=(0u64,0u64);
+                            for i in a..b{
+                                if i%3!=0{out.0|=1u64<<(i-a);}
+                                if i%3!=0&&i%5!=0{out.1|=1u64<<(i-a);}
+                            }
+                            out
+                        });
+                        let mut expected=(0u16,0u16);
+                        for i in base..base+n{
+                            if i%3!=0{expected.0|=1u16<<(i-base);}
+                            if i%3!=0&&i%5!=0{expected.1|=1u16<<(i-base);}
+                        }
+                        assert_eq!(masks,expected);
+                        base+=n;
+                    }
+                    assert_eq!(cursor.available,0);
+                    assert_eq!(cursor.loaded,stop);
+                    assert_eq!(loads,len.div_ceil(batch));
+                }
             }
         }
     }

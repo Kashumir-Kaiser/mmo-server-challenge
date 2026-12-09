@@ -2,6 +2,7 @@
 //!
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
+//!   TIDE_AOI_BATCH 0 (default), 32 or 64 contiguous candidate lanes
 //!   TIDE_GRID_SORT comparison (default), radix, radix-fused, hierarchical, radix-parallel, or hierarchical-parallel
 //!   TIDE_GRID_LOOKUP direct (default), binary, bitmap, or persistent (row-relative reuse)
 //!   TIDE_GRID_RECORD full (default), compact, incremental, or packed (experimental)

@@ -1,5 +1,6 @@
 //! Visibility range classification: scalar reference and dispatched x86 SIMD.
 pub const LANES: usize = 16;
+pub const WIDE_LANES:usize=64;
 pub const ENTRY_SQ: f32 = 150.0 * 150.0;
 
 // Bit i denotes lane i; unused tail bits are always zero. Coordinates are
@@ -106,6 +107,34 @@ impl Dispatch {
         self.0.masks(xs, ys, px, py, radius_sq)
     }
 
+    // Wider contiguous ranges share feature dispatch and broadcasts.
+    // The mask ABI is independent of the membership block boundaries.
+    #[inline]
+    pub fn masks_wide(self,xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32)->(u64,u64) {
+        assert_eq!(xs.len(),ys.len());
+        assert!(xs.len()<=WIDE_LANES);
+        let n=xs.len();
+        #[cfg(target_arch="x86_64")]
+        {
+            if self.0==Kernel::Avx512&&n>=8 {
+                // SAFETY: Dispatch checked AVX512F and AVX2. The native
+                // loop loads only complete or explicitly masked vectors.
+                return unsafe{x86::wide512(xs,ys,px,py,r2)};
+            }
+            if self.0!=Kernel::Scalar&&n>=8 {
+                // SAFETY: runtime AVX2 feature check and slice bounds.
+                return unsafe{x86::wide256(xs,ys,px,py,r2,self.0==Kernel::Avx2Asm)};
+            }
+        }
+        let mut masks=(0u64,0u64);
+        for (i,(x,y)) in xs.chunks(LANES).zip(ys.chunks(LANES)).enumerate(){
+            let (a,b)=candidate_masks(x,y,px,py,r2);
+            masks.0|=(a as u64)<<(i*LANES);
+            masks.1|=(b as u64)<<(i*LANES);
+        }
+        masks
+    }
+
     pub fn name(self) -> &'static str {
         match self.0 { Kernel::Scalar => "scalar", Kernel::Avx2 => "avx2", Kernel::Avx2Asm=>"avx2-asm", Kernel::Avx512 => "avx512" }
     }
@@ -120,7 +149,7 @@ impl Default for Dispatch {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::ENTRY_SQ;
+    use super::{ENTRY_SQ,candidate_masks};
     use std::arch::x86_64::*;
 
     // The near radius is a subset of the entry radius. In this case the
@@ -179,19 +208,28 @@ mod x86 {
     #[target_feature(enable="avx2")]
     pub unsafe fn mask256_asm(xs:*const f32,ys:*const f32,n:usize,
                               px:f32,py:f32,r2:f32)->(u16,u16) {
-        use std::arch::asm;
         debug_assert!(n==8||n==16);
         let px=_mm256_set1_ps(px);
         let py=_mm256_set1_ps(py);
         let r=_mm256_set1_ps(r2);
         let e=_mm256_set1_ps(ENTRY_SQ);
+        if r2<=ENTRY_SQ {asm_vectors::<true>(xs,ys,n,px,py,r,e)}
+        else{asm_vectors::<false>(xs,ys,n,px,py,r,e)}
+    }
+
+    #[inline]
+    #[target_feature(enable="avx2")]
+    unsafe fn asm_vectors<const ONE:bool>(xs:*const f32,ys:*const f32,n:usize,
+        px:__m256,py:__m256,r:__m256,e:__m256)->(u16,u16) {
+        use std::arch::asm;
+        debug_assert!(n==8||n==16);
         let (a,b): (u32,u32);
         if n==16 {
             let (c,d):(u32,u32);
             // SAFETY: n==16, so both full vectors at byte offsets 0
             // and 32 are in bounds. Outputs are registers, and input
             // vectors cannot alias the early-clobber scratch registers.
-            if r2<=ENTRY_SQ {
+            if ONE {
                 asm!(
                     "vmovups {x0}, [{xs}]",
                     "vmovups {y0}, [{ys}]",
@@ -253,7 +291,7 @@ mod x86 {
         }
         // Eight-lane path. Scalar dispatch handles all incomplete tails.
         // For the near radius the second comparison is omitted entirely.
-        if r2<=ENTRY_SQ {
+        if ONE {
             asm!(
                 "vmovups {x}, [{xs}]",
                 "vmovups {y}, [{ys}]",
@@ -289,6 +327,83 @@ mod x86 {
         (a as u16,(b&a) as u16)
     }
 
+    // Same arithmetic as mask8/mask256, but coordinate and radius
+    // broadcasts are loop invariants rather than per-membership-block.
+    #[target_feature(enable="avx2")]
+    pub unsafe fn wide256(xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32,assembly:bool)->(u64,u64) {
+        if r2<=ENTRY_SQ {
+            if assembly{wide256_inner::<true,true>(xs,ys,px,py,r2)}
+            else{wide256_inner::<true,false>(xs,ys,px,py,r2)}
+        }else if assembly{wide256_inner::<false,true>(xs,ys,px,py,r2)}
+        else{wide256_inner::<false,false>(xs,ys,px,py,r2)}
+    }
+    #[inline]
+    #[target_feature(enable="avx2")]
+    unsafe fn wide256_inner<const ONE:bool,const ASM:bool>(
+        xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32
+    )->(u64,u64) {
+        let vx=_mm256_set1_ps(px);let vy=_mm256_set1_ps(py);
+        let r=_mm256_set1_ps(r2);let e=_mm256_set1_ps(ENTRY_SQ);
+        let mut outer=0u64;let mut entry=0u64;let mut i=0;
+        while xs.len()-i>=16 {
+            let (a,b)=if ASM {
+                asm_vectors::<ONE>(xs.as_ptr().add(i),ys.as_ptr().add(i),16,vx,vy,r,e)
+            }else{
+                let (a,b)=mask8::<ONE>(xs.as_ptr().add(i),ys.as_ptr().add(i),vx,vy,r,e);
+                let (c,d)=mask8::<ONE>(xs.as_ptr().add(i+8),ys.as_ptr().add(i+8),vx,vy,r,e);
+                (a|(c<<8),b|(d<<8))
+            };
+            outer|=(a as u64)<<i;entry|=(b as u64)<<i;i+=16;
+        }
+        if xs.len()-i>=8 {
+            let (a,b)=if ASM {asm_vectors::<ONE>(xs.as_ptr().add(i),ys.as_ptr().add(i),8,vx,vy,r,e)}
+                else{mask8::<ONE>(xs.as_ptr().add(i),ys.as_ptr().add(i),vx,vy,r,e)};
+            outer|=(a as u64)<<i;entry|=(b as u64)<<i;i+=8;
+        }
+        // No shift by 64 and no load beyond the actual readable slice.
+        if i<xs.len(){
+            let (a,b)=candidate_masks(&xs[i..],&ys[i..],px,py,r2);
+            outer|=(a as u64)<<i;entry|=(b as u64)<<i;
+        }
+        (outer,entry)
+    }
+
+    #[target_feature(enable="avx512f")]
+    pub unsafe fn wide512(xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32)->(u64,u64) {
+        if r2<=ENTRY_SQ{wide512_inner::<true>(xs,ys,px,py,r2)}
+        else{wide512_inner::<false>(xs,ys,px,py,r2)}
+    }
+    #[inline]
+    #[target_feature(enable="avx512f")]
+    unsafe fn wide512_inner<const ONE:bool>(xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32)->(u64,u64) {
+        let vx=_mm512_set1_ps(px);let vy=_mm512_set1_ps(py);
+        let r=_mm512_set1_ps(r2);let e=_mm512_set1_ps(ENTRY_SQ);
+        let mut masks=(0u64,0u64);
+        let mut i=0;
+        while xs.len()-i>=16 {
+            let dx=_mm512_sub_ps(_mm512_loadu_ps(xs.as_ptr().add(i)),vx);
+            let dy=_mm512_sub_ps(_mm512_loadu_ps(ys.as_ptr().add(i)),vy);
+            let d=_mm512_add_ps(_mm512_mul_ps(dx,dx),_mm512_mul_ps(dy,dy));
+            let a=_mm512_cmp_ps_mask::<_CMP_LE_OQ>(d,r);
+            let b=if ONE{a}else{_mm512_cmp_ps_mask::<_CMP_LE_OQ>(d,e)&a};
+            masks.0|=(a as u64)<<i;masks.1|=(b as u64)<<i;i+=16;
+        }
+        let tail=xs.len()-i;
+        if tail>=8 {
+            let valid=u16::MAX>>(16-tail);
+            let dx=_mm512_sub_ps(_mm512_maskz_loadu_ps(valid,xs.as_ptr().add(i)),vx);
+            let dy=_mm512_sub_ps(_mm512_maskz_loadu_ps(valid,ys.as_ptr().add(i)),vy);
+            let d=_mm512_add_ps(_mm512_mul_ps(dx,dx),_mm512_mul_ps(dy,dy));
+            let a=_mm512_cmp_ps_mask::<_CMP_LE_OQ>(d,r)&valid;
+            let b=if ONE{a}else{_mm512_cmp_ps_mask::<_CMP_LE_OQ>(d,e)&a};
+            masks.0|=(a as u64)<<i;masks.1|=(b as u64)<<i;
+        }else if tail!=0{
+            let (a,b)=candidate_masks(&xs[i..],&ys[i..],px,py,r2);
+            masks.0|=(a as u64)<<i;masks.1|=(b as u64)<<i;
+        }
+        masks
+    }
+
     #[target_feature(enable = "avx512f")]
     pub unsafe fn mask512(
         xs: *const f32, ys: *const f32, n: usize, px: f32, py: f32, r2: f32,
@@ -316,6 +431,33 @@ mod x86 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_masks_match_independent_blocks_at_all_lengths_and_thresholds(){
+        let mut rng=tide::rng::SplitMix64(982);
+        for name in ["scalar","avx2","avx2-asm","avx512"]{
+            let Ok(k)=Dispatch::select(name)else{continue;};
+            for n in 0..=WIDE_LANES{
+                for case in 0..96 {
+                    let px=if case%3==0{0.}else if case%3==1{5000.}else{10000.};
+                    let py=px;
+                    let xs:Box<[f32]>=(0..n).map(|i|{
+                        let d=match i%8{0=>50.,1=>150.,2=>155.,3=>-155.,_=>rng.below(401) as f32-200.};
+                        (px+d+(rng.below(9) as f32-4.)/1024.).clamp(0.,10000.)
+                    }).collect::<Vec<_>>().into_boxed_slice();
+                    let ys:Box<[f32]>=(0..n).map(|i|if i%8<4{py}else{(py+rng.below(401) as f32-200.).clamp(0.,10000.)}).collect::<Vec<_>>().into_boxed_slice();
+                    for r2 in [0.,2500.,ENTRY_SQ,f32::from_bits(ENTRY_SQ.to_bits()+1),24025.]{
+                        let mut expected=(0u64,0u64);
+                        for (i,(x,y)) in xs.chunks(LANES).zip(ys.chunks(LANES)).enumerate(){
+                            let (a,b)=candidate_masks(x,y,px,py,r2);
+                            expected.0|=(a as u64)<<(i*LANES);expected.1|=(b as u64)<<(i*LANES);
+                        }
+                        assert_eq!(k.masks_wide(&xs,&ys,px,py,r2),expected,"{name} n={n} case={case} r2={r2}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn dispatch_boundaries_in_full_and_partial_vectors() {
         let xs = [0., 49.999, 50., 50.001, 149.999, 150., 150.001, 155.,
