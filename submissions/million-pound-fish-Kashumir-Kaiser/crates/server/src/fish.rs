@@ -2863,8 +2863,8 @@ mod tests {
         g.act(3,at,None,Action::JoinAccess{target:1,line,role:3},104,false,&mut rng);assert_eq!(g.role(3),0);
         g.act(1,at,Some(at),Action::Invite{target:3},105,false,&mut rng);assert!(g.fights[&1].invites.is_empty());
         let mut kinds=vec![];
-        // First check enters via the actual live verifier; later rounds inject
-        // already verified answer tuples to isolate deterministic settlement.
+        // Use real live check submissions throughout, with deterministic seeds
+        // and the same published solutions used by the cross-language vectors.
         {let f=g.fights.get_mut(&1).unwrap();f.seed=2;kinds.push(f.kind);}
         let round=g.fights[&1].round;let start=g.fights[&1].start;
         g.act(1,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
@@ -2872,16 +2872,26 @@ mod tests {
         assert_eq!(g.fights[&1].members[0].answer,Some((10,150)));
         g.act(2,at,None,Action::Check{round,log:vec![[11,0]]},start+11,false,&mut rng);
         assert_eq!(g.fights[&1].members[0].score,150);assert_eq!(g.fights[&1].members[1].score,132);
-        for _ in 0..3{
-            let end={let f=g.fights.get_mut(&1).unwrap();kinds.push(f.kind);f.members[0].answer=Some((10,150));f.members[1].answer=Some((12,130));f.end};
-            g.resolve(1,end,&mut rng);
+        let vectors:Vec<(u8,u16,Vec<[u16;2]>,u32,u16)>=serde_json::from_str(include_str!("../../../tools/check-vectors.json")).unwrap();
+        for (kind,a,b) in [
+            (2,vec![[26,0],[27,0],[28,0]],vec![[30,0],[31,0],[32,0]]),
+            (3,vectors.iter().find(|v|v.0==3&&v.1==0&&v.4==145).unwrap().2.clone(),vectors.iter().find(|v|v.0==3&&v.1==0&&v.4==132).unwrap().2.clone()),
+            (4,vectors.iter().find(|v|v.0==4&&v.1==0&&v.4==150).unwrap().2.clone(),vectors.iter().find(|v|v.0==4&&v.1==0&&v.4==102).unwrap().2.clone()),
+        ]{
+            let (round,start)={let f=g.fights.get_mut(&1).unwrap();assert_eq!(f.kind,kind);kinds.push(f.kind);f.seed=0;(f.round,f.start)};
+            let mut submissions=[(1,a),(2,b)];submissions.sort_by_key(|(_,log)|log.last().unwrap()[0]);
+            for (id,log) in submissions{
+                let elapsed=u32::from(log.last().unwrap()[0]);
+                assert!(verify_live(kind,0,&log,elapsed).is_some());
+                g.act(id,at,None,Action::Check{round,log},start+elapsed,false,&mut rng);
+            }
         }
         assert_eq!(kinds,vec![0,2,3,4]);assert!(g.fights.is_empty());assert_eq!((g.role(1),g.role(2)),(0,0));
         for id in [1,2]{let a=&g.accounts[&g.tokens[&id]];assert!(a.bag.is_empty());assert_eq!((a.cash,a.material,a.progression.xp,a.progression.catches),(0,0,0,0));}
         assert_eq!(g.accounts[&g.tokens[&1]].duel.row(),[1,0,0,0,1303]);
         assert_eq!(g.accounts[&g.tokens[&2]].duel.row(),[0,1,0,0,1303]);
         assert!(!g.out.iter().any(|(_,v)|v["type"]=="payout"));
-        assert!(g.out.iter().any(|(id,v)|*id==1&&v["type"]=="duel_result"&&v["score"]==600&&v["outcome"]=="win"));
+        assert!(g.out.iter().any(|(id,v)|*id==1&&v["type"]=="duel_result"&&v["score"]==581&&v["opponent_score"]==500&&v["outcome"]=="win"));
         let key=g.tokens[&1].clone();g.disconnect(1);g.act(9,at,None,Action::Resume{token:Some(key.clone())},1300,false,&mut rng);
         g.act(9,at,None,Action::DuelBoard{request:3},1300,false,&mut rng);
         assert!(g.out.iter().any(|(id,v)|*id==9&&v["type"]=="duel_board"&&v["record"]==json!([1,0,0,0,1303])));
