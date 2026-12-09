@@ -63,6 +63,7 @@ pub enum Action {
     BuyInnMeal { inn:u8, window:u32, revision:u32, request:u32 },
     JoinAssociation { region:u8, request:u32 },
     ClaimAssociation { region:u8, kind:u8, window:u32, request:u32 },
+    RivalChallenge { region:u8, window:u32, claim:bool, request:u32 },
     ExchangeAssociation { region:u8, pack:u8, revision:u32, request:u32 },
     DeliverVillage { offer:u8, window:u32, revision:u32, index:usize },
     AtlasRecords { region:u8, request:u32 },
@@ -495,7 +496,7 @@ impl Fishery {
     }
     fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing()})));
+        self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing(),"rival":g.association.rival_row(region,tick)})));
     }
     fn village_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let book=&self.accounts[&self.tokens[&id]].village;let window=crate::village::window(tick);
@@ -852,7 +853,7 @@ impl Fishery {
                 if actual!=Some(region){return self.notice(id,"Association: Visit the chapter's market.");}
                 self.association_board(id,region,request,tick);
             }
-            Action::JoinAssociation{region,request}|Action::ClaimAssociation{region,request,..}|Action::ExchangeAssociation{region,request,..}=>{
+            Action::JoinAssociation{region,request}|Action::ClaimAssociation{region,request,..}|Action::ExchangeAssociation{region,request,..}|Action::RivalChallenge{region,request,..}=>{
                 if !place.shop()||!place.still||self.roles.contains_key(&id){return self.notice(id,"Association: Stand still at the chapter market outside fishing.");}
                 let actual=crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0);
                 if region!=actual||region>=5{return self.notice(id,"Association: Visit the correct chapter market.");}
@@ -863,6 +864,10 @@ impl Fishery {
                     match action{
                         Action::JoinAssociation{..}=>{g.association.join(region,true,g.village.standing()[region as usize])?;Ok("Chapter membership confirmed.")}
                         Action::ClaimAssociation{kind,window,..}=>{g.association.claim(region,kind,window,tick)?;Ok("Contribution marks earned.")}
+                        Action::RivalChallenge{window,claim,..}=>{
+                            if claim{g.association.claim_rival(region,window,tick)?;Ok("Rival record defeated. Contribution marks earned.")}
+                            else{g.association.accept_rival(region,window,tick)?;Ok("Rival challenge accepted. Land a heavier qualifying local fish before the window ends.")}
+                        }
                         Action::ExchangeAssociation{pack,revision,..}=>{
                             let p=crate::association::pack(region,pack).ok_or("Unknown pack.")?;
                             g.association.can_exchange(region,p)?;
@@ -1562,6 +1567,7 @@ impl Fishery {
                 };
                 g.records.credit(credit);
                 g.association.credit(credit);
+                g.association.credit_rival(credit,tick);
                 let xp=g.progression.credit(credit);
                 let learned=g.learned_skills();
                 let mastered_before=g.progression.mastered_mask(m.applied_skills);
