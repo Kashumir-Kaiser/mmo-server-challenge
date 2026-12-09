@@ -18,7 +18,7 @@ ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
 DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
-           "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask"}
+           "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_CELL_BOUNDS": "off"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -30,6 +30,7 @@ PROFILES = {
     "movement-reference": {"TIDE_MOVEMENT": "reference"},
     "membership-lanes": {"TIDE_MEMBERSHIP": "lanes"},
     "membership-word": {"TIDE_MEMBERSHIP": "word"},
+    "cell-bounds": {"TIDE_CELL_BOUNDS": "on"},
     "reference": {"TIDE_AOI": "scalar", "TIDE_GRID_LOOKUP": "binary",
                   "TIDE_MOVEMENT": "reference", "TIDE_RX_BATCH": "0", "TIDE_MEMBERSHIP": "lanes"},
     "baseline": {},  # optional older binary, not the reference profile

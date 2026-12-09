@@ -5,6 +5,7 @@
 //!   TIDE_GRID_SORT comparison (default) or radix (experimental)
 //!   TIDE_GRID_LOOKUP direct (default) or binary
 //!   TIDE_MEMBERSHIP mask (default), lanes, or word (experimental BMI2)
+//!   TIDE_CELL_BOUNDS off (default) or on (experimental conservative row bands)
 //!   TIDE_MOVEMENT specialized (default) or reference
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
 //!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)

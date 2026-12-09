@@ -6,6 +6,70 @@ use tide::proto::*;
 
 const SIDE: usize = 400;
 const PHASES: usize = 4;
+// Conservative cell-pair bounds. Authoritative coordinates are finite
+// f32 in [0,10000]. The rounded x/25 cell calculation differs from exact
+// division by much less than one world unit, including cell 399 at 10000.
+// Thus a coordinate in cell c lies in [25*c-1,25*(c+1)+1].
+// The extremal differences below are exact small integers. IEEE-754
+// subtraction, nonnegative squaring and addition are monotone on these
+// intervals, so both bounds also enclose the actual f32 kernel result.
+// No sqrt, division or per-subject coordinates are needed for a full band.
+const BAND_DELTA: usize = 8;
+#[derive(Clone, Copy)]
+struct RowBand { outer: i8, full: i8 }
+const fn axis_bounds(delta: i32) -> (i32,i32) {
+    let lo=(delta-1)*25-2;
+    (if lo>0 {lo}else{0},(delta+1)*25+2)
+}
+const fn build_bands(outer_sq:i32,entry_sq:i32)->[RowBand;BAND_DELTA+1] {
+    let mut bands=[RowBand{outer:-1,full:-1};BAND_DELTA+1];
+    let mut dy=0;
+    while dy<=BAND_DELTA {
+        let (ylo,yhi)=axis_bounds(dy as i32);
+        let mut dx=0;
+        while dx<=BAND_DELTA {
+            let (xlo,xhi)=axis_bounds(dx as i32);
+            if xlo*xlo+ylo*ylo<=outer_sq {bands[dy].outer=dx as i8;}
+            if xhi*xhi+yhi*yhi<=entry_sq {bands[dy].full=dx as i8;}
+            dx+=1;
+        }
+        dy+=1;
+    }
+    bands
+}
+const NEAR_BANDS:[RowBand;BAND_DELTA+1]=build_bands(2500,2500);
+const FAR_BANDS:[RowBand;BAND_DELTA+1]=build_bands(24025,22500);
+
+#[derive(Clone,Copy,Debug)]
+enum CellBounds { Off, On }
+impl Default for CellBounds {
+    fn default()->Self {
+        match std::env::var("TIDE_CELL_BOUNDS").as_deref().unwrap_or("off") {
+            "off"=>Self::Off,
+            "on"=>Self::On,
+            value=>panic!("unknown TIDE_CELL_BOUNDS={value}; use off or on"),
+        }
+    }
+}
+impl CellBounds {
+    fn enabled(self)->bool { matches!(self,Self::On) }
+}
+
+// Preserve row order. The exact path is one span. In dense rows, split
+// into at most three spans (boundary/full/boundary). Empty spans are
+// skipped, and membership/hysteresis still runs for every accepted ID.
+#[inline]
+fn full_columns(cx:usize, delta:i8)->Option<(usize,usize)> {
+    if delta<0 {return None;}
+    let d=delta as usize;
+    Some((cx.saturating_sub(d),(cx+d).min(SIDE-1)))
+}
+#[inline]
+fn all_lanes(n:usize)->u16 {
+    debug_assert!((1..=LANES).contains(&n));
+    ((1u32<<n)-1) as u16
+}
+
 // Cap the dense allocation independently of lifetime connection count.
 // Higher stable IDs use the sparse fallback; IDs are never aliased to slots.
 const DENSE_IDS: u32 = 65_536;
@@ -193,6 +257,7 @@ pub struct Grid {
     cells: CellLookup,
     kernel: Dispatch,
     membership: MembershipMode,
+    cell_bounds: CellBounds,
     word_blocks: Vec<WordBlock>,
     keys: Vec<u32>,
     xs: Vec<f32>,
@@ -213,6 +278,13 @@ impl Grid {
         }, self.membership.name())
     }
 
+    pub(crate) fn cell_bounds_name(&self)->&'static str {
+        if self.cell_bounds.enabled() {"on"} else {"off"}
+    }
+    #[cfg(test)]
+    pub(crate) fn force_cell_bounds(&mut self,on:bool) {
+        self.cell_bounds=if on {CellBounds::On}else{CellBounds::Off};
+    }
     #[cfg(test)]
     pub(crate) fn force_membership(&mut self, name: &str) -> bool {
         if let Some(mode) = MembershipMode::select(name) {
@@ -478,6 +550,9 @@ impl View {
         self.left.clear();
         let mut candidates = 0;
         let due = tick as usize % PHASES;
+        let bounded=grid.cell_bounds.enabled();
+        let cx=cell(p.x) as usize;
+        let cy=cell(p.y) as usize;
         for phase in 0..PHASES {
             let is_due = phase == due;
             let radius: f32 = if is_due { 155. } else { 50. };
@@ -487,20 +562,58 @@ impl View {
             let known = &mut self.known[phase];
             for y in cell(p.y - radius)..=cell(p.y + radius) {
                 let row = phase * SIDE + y as usize;
-                let (a, b) = grid.range(row, lo, hi);
+                let mut full=None;
+                let (a,b)=if bounded {
+                    let dy=(y as usize).abs_diff(cy);
+                    // The maximum legal 155-unit coordinate window crosses
+                    // at most eight cell boundaries. Fall back defensively
+                    // if an unexpected wider window is ever introduced.
+                    if dy<=BAND_DELTA {
+                        let band=if is_due {FAR_BANDS[dy]} else {NEAR_BANDS[dy]};
+                        let Some((left,right))=full_columns(cx,band.outer) else {continue;};
+                        let (lo,hi)=(lo.max(left),hi.min(right));
+                        if lo>hi {continue;}
+                        full=full_columns(cx,band.full);
+                        grid.range(row,lo,hi)
+                    } else {grid.range(row,lo,hi)}
+                } else {grid.range(row,lo,hi)};
                 candidates += b - a;
+                let mut spans=[(a,b,false),(b,b,false),(b,b,false)];
+                // In small rows the exact SIMD/scalar path is cheaper than
+                // a second prefix lookup. Do not split them.
+                if b-a>=LANES {
+                    if let Some((left,right))=full {
+                        let first=grid.keys[a] as usize%SIDE;
+                        let last=grid.keys[b-1] as usize%SIDE;
+                        if first>=left && last<=right {
+                            spans[0].2=true;
+                        } else if first<=right && last>=left {
+                            let (fa,fb)=grid.range(row,left,right);
+                            let fa=fa.clamp(a,b);
+                            let fb=fb.clamp(fa,b);
+                            if fa<fb {
+                                spans=[(a,fa,false),(fa,fb,true),(fb,b,false)];
+                            }
+                        }
+                    }
+                }
+                for (start,stop,accepted) in spans {
                 // Align full blocks only for the optional word backend.
-                // The scalar/mask paths keep the original chunk boundaries.
-                let mut base = a;
-                while base < b {
+                let mut base = start;
+                while base < stop {
                     let width = if grid.membership == MembershipMode::Word {
                         LANES - base % LANES
                     } else { LANES };
-                    let end_at = (base + width).min(b);
-                    let (outer, entry) = grid.kernel.masks(
-                        &grid.xs[base..end_at], &grid.ys[base..end_at],
-                        p.x, p.y, radius_sq,
-                    );
+                    let end_at = (base + width).min(stop);
+                    let (outer, entry) = if accepted {
+                        let bits=all_lanes(end_at-base);
+                        (bits,bits)
+                    } else {
+                        grid.kernel.masks(
+                            &grid.xs[base..end_at], &grid.ys[base..end_at],
+                            p.x, p.y, radius_sq,
+                        )
+                    };
                     if outer != 0 {
                         if grid.membership == MembershipMode::Lanes {
                             // Original per-lane construction, retained for A/B.
@@ -555,6 +668,7 @@ impl View {
                     }
                     base = end_at;
                 }
+                }
             }
         }
         self.known[due].departures(&self.due_next, due, &mut self.left);
@@ -588,6 +702,42 @@ mod tests {
             Record { key: (phase * 400 + y) * 400 + x, slot, id: slot as u32 + 1,
                 x: x as f32 * 25., y: y as f32 * 25., flags: phase as u8 }
         }).collect()
+    }
+
+    #[test]
+    fn cell_bounds_match_float_kernel_at_cell_edges() {
+        use crate::kernels::candidate_masks;
+        // Sample immediately below/on/above each cell boundary. Include
+        // exact world edges, adjacent f32 values, and fractional positions.
+        let mut samples=Vec::new();
+        for c in 0..SIDE {
+            let edge=(c*25) as f32;
+            if edge>0. {samples.push(f32::from_bits(edge.to_bits()-1));}
+            samples.extend([edge,f32::from_bits(edge.to_bits()+1),edge+0.125,edge+12.5,edge+24.875]);
+        }
+        samples.push(10000.);
+        for &x in &samples {
+            let c=cell(x) as i32;
+            assert!(x>= (25*c-1) as f32 && x<= (25*(c+1)+1) as f32);
+        }
+        let mut rng=tide::rng::SplitMix64(387);
+        for i in 0..200_000 {
+            let px=samples[rng.below(samples.len() as u32) as usize];
+            let py=samples[rng.below(samples.len() as u32) as usize];
+            let cx=cell(px) as i32;let cy=cell(py) as i32;
+            let sx=(cx+rng.below(17) as i32-8).clamp(0,399);
+            let sy=(cy+rng.below(17) as i32-8).clamp(0,399);
+            let x=(sx as f32*25.+rng.below(25601) as f32/1024.).min(10000.);
+            let y=(sy as f32*25.+rng.below(25601) as f32/1024.).min(10000.);
+            let dx=(cell(x) as i32-cx).unsigned_abs() as usize;
+            let dy=(cell(y) as i32-cy).unsigned_abs() as usize;
+            if dx>BAND_DELTA || dy>BAND_DELTA {continue;}
+            let (table,radius)=if i%2==0 {(&NEAR_BANDS,2500.)}else{(&FAR_BANDS,24025.)};
+            let (outer,entry)=candidate_masks(&[x],&[y],px,py,radius);
+            let band=table[dy];
+            if dx as i8>band.outer {assert_eq!(outer,0);}
+            if dx as i8<=band.full {assert_eq!((outer,entry),(1,1));}
+        }
     }
 
     #[test]

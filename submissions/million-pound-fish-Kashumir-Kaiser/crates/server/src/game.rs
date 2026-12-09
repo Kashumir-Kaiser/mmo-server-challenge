@@ -87,7 +87,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership}");
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={}",grid.cell_bounds_name());
         let specialized_movement = crate::movement::configured();
         eprintln!("movement={}", if specialized_movement { "specialized" } else { "reference" });
         Self {
@@ -494,6 +494,48 @@ mod tests {
         assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),vec![2]);
         assert!(w.grid.chat_near(&w.players,1,5000.,5000.,0).is_empty());
     }
+    #[test]
+    fn cell_bands_preserve_visibility_events_and_hysteresis() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut rng=SplitMix64(432);
+        for id in 0..1024u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+            let p=w.players[id as usize].as_mut().unwrap();
+            p.x=4800.+rng.below(40001) as f32/100.;
+            p.y=4800.+rng.below(40001) as f32/100.;
+            p.layer=(id%4) as u8;
+        }
+        for mode in ["lanes","mask","word"] {
+            if !w.grid.force_membership(mode) {continue;}
+            let mut exact=View::default();let mut bounded=View::default();
+            let mut rejected=0usize;
+            for tick in 0..32u32 {
+                let p=w.players[0].as_mut().unwrap();
+                p.x=5000.+(tick%4) as f32*6.;p.y=5000.+(tick%5) as f32*4.;
+                // A dense center exercises full spans; changing subjects
+                // exercises departure/entry and stable subject phases.
+                for (i,p) in w.players.iter_mut().enumerate().skip(1) {
+                    let p=p.as_mut().unwrap();
+                    if i<256 {p.x=4990.+(i%20) as f32;p.y=4990.+(i/20) as f32;}
+                    else if i%7==0 {p.x=4800.+rng.below(40001) as f32/100.;}
+                }
+                w.grid.rebuild(&w.players);
+                exact.events.clear();bounded.events.clear();
+                let viewer=w.players[0].as_ref().unwrap();
+                w.grid.force_cell_bounds(false);
+                let a=exact.build(viewer,&w.players,&w.grid,tick);
+                w.grid.force_cell_bounds(true);
+                let b=bounded.build(viewer,&w.players,&w.grid,tick);
+                assert!(b<=a);rejected+=a-b;
+                assert_eq!(exact.runs,bounded.runs,"mode={mode} tick={tick}");
+                assert_eq!(exact.events,bounded.events,"mode={mode} tick={tick}");
+                assert_eq!(exact.tail,bounded.tail);
+            }
+            assert!(rejected>0,"expected some whole-cell rejections");
+        }
+    }
+
     #[test]
     fn cross_layer_visibility_and_churn() {
         let mut w = World::new(42, TerrainMap::open());

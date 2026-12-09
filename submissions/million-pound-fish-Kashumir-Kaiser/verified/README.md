@@ -14,3 +14,8 @@ own native SIMD dispatch; it does not link this header or require Lean.
 The Lean proofs do not establish f32 equivalence, correctness of the C
 emitter/compiler, or correctness of the complete server. C tests compare
 supported SIMD kernels to scalar results; Rust conformance remains required.
+
+The rectangle acceptance/rejection lemmas establish the squared-distance
+inequalities given valid nonnegative component bounds. They do not prove the
+Rust f32 cell assignment or IEEE-754 monotonicity assumptions; the native
+boundary and end-to-end visibility differential tests cover those separately.

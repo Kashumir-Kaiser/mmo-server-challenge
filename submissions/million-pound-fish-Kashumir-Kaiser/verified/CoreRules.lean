@@ -71,6 +71,24 @@ theorem state_frame_fits (room : Nat) (h : stateHeader ≤ room) :
 
 theorem empty_datagram_capacity : stateCapacity (dgramMax - dataHeader) = 105 := by decide
 
+/-! Conservative rectangle bounds: the caller establishes the component
+bounds for its distance arithmetic. This theorem does not model IEEE-754. -/
+theorem rectangle_accept (dx dy maxX maxY r : Nat)
+    (hx : dx ≤ maxX) (hy : dy ≤ maxY)
+    (h : maxX * maxX + maxY * maxY ≤ r) :
+    dx * dx + dy * dy ≤ r := by
+  have hxx : dx * dx ≤ maxX * maxX := Nat.mul_le_mul hx hx
+  have hyy : dy * dy ≤ maxY * maxY := Nat.mul_le_mul hy hy
+  omega
+
+theorem rectangle_reject (dx dy minX minY r : Nat)
+    (hx : minX ≤ dx) (hy : minY ≤ dy)
+    (h : r < minX * minX + minY * minY) :
+    r < dx * dx + dy * dy := by
+  have hxx : minX * minX ≤ dx * dx := Nat.mul_le_mul hx hx
+  have hyy : minY * minY ≤ dy * dy := Nat.mul_le_mul hy hy
+  omega
+
 -- The emitter is intentionally small and readable. Its C operations are
 -- regression-tested, not proved to refine Lean or the native compiler.
 def cDefine (key : String) (n : Nat) : String :=
