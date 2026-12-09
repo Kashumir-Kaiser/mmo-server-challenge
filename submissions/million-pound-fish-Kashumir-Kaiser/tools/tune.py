@@ -54,6 +54,7 @@ GROUPS = {
         for k,storage in [("mask","dense"),("word","dense"),("word-runs","dense"),
                           ("mask","indexed"),("mask","adaptive"),("word-runs","adaptive")]
     ],
+    "word-fast": [{"TIDE_MEMBERSHIP": "word-runs","TIDE_WORD_FAST": k} for k in ("off","on")],
     "movement": [
         {"TIDE_MOVEMENT": k, "TIDE_SIM_ITER": it}
         for k,it in [("specialized","scan"),("specialized","active"),
@@ -106,6 +107,8 @@ def normalize(cfg):
         s["TIDE_TX_QUEUE"] = "0"
     if s["TIDE_GRID_RECORD"] == "incremental":
         s["TIDE_GRID_SORT"] = "comparison"
+    if s["TIDE_MEMBERSHIP"] not in ("word","word-runs"):
+        s["TIDE_WORD_FAST"] = "off"
     if s["TIDE_GRID_RECORD"] == "full":
         s["TIDE_GRID_PREFETCH"] = "0"
     if s["TIDE_SIM_ITER"] in ("simd","simd-parallel","persistent","persistent-parallel") and s["TIDE_MOVEMENT"] != "specialized":

@@ -9,6 +9,7 @@
 //!   TIDE_GRID_PARALLEL 0 (default), 1024, 4096 or 8192 minimum live rows for parallel publication
 //!   TIDE_INFO_CACHE off (default) or on
 //!   TIDE_MEMBERSHIP mask (default), lanes, word, or word-runs (experimental BMI2)
+//!   TIDE_WORD_FAST off (default) or on (shortcut redundant BMI2 bit mappings)
 //!   TIDE_MEM_STORAGE dense (default), indexed, or adaptive
 //!   TIDE_CELL_BOUNDS off (default) or on (experimental conservative row bands)
 //!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region

@@ -20,7 +20,7 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon",
-           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_GRID_PARALLEL": "0"}
+           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_GRID_PARALLEL": "0", "TIDE_WORD_FAST": "off"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -110,6 +110,9 @@ PROFILES = {
     "membership-lanes": {"TIDE_MEMBERSHIP": "lanes"},
     "membership-word": {"TIDE_MEMBERSHIP": "word"},
     "membership-word-runs": {"TIDE_MEMBERSHIP": "word-runs"},
+    "membership-word-fast": {"TIDE_MEMBERSHIP": "word", "TIDE_WORD_FAST": "on"},
+    "membership-runs-fast": {"TIDE_MEMBERSHIP": "word-runs", "TIDE_WORD_FAST": "on"},
+    "membership-runs-fast-bounds": {"TIDE_MEMBERSHIP": "word-runs", "TIDE_WORD_FAST": "on", "TIDE_CELL_BOUNDS": "on", "TIDE_GRID_RECORD": "packed"},
     "mem-indexed": {"TIDE_MEM_STORAGE": "indexed"},
     "mem-adaptive": {"TIDE_MEM_STORAGE": "adaptive"},
     "mem-adaptive-word": {"TIDE_MEM_STORAGE": "adaptive", "TIDE_MEMBERSHIP": "word-runs"},

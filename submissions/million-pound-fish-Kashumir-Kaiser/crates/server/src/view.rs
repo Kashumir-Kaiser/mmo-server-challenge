@@ -471,6 +471,15 @@ fn prefetch_row<T>(rows:&[T],slot:usize) {
 // disjoint mutable slices allow safe parallel publication without locks,
 // atomics, temporary per-worker copies, or unsafely initialized vectors.
 #[derive(Clone,Copy)]
+struct WordFast(bool);
+impl Default for WordFast {
+    fn default()->Self {
+        Self(match std::env::var("TIDE_WORD_FAST").as_deref().unwrap_or("off") {
+            "off"=>false,"on"=>true,v=>panic!("unknown TIDE_WORD_FAST={v}; use off or on"),
+        })
+    }
+}
+#[derive(Clone,Copy)]
 struct SnapshotParallel(usize);
 impl Default for SnapshotParallel {
     fn default()->Self {
@@ -531,6 +540,7 @@ pub struct Grid {
     cells: CellLookup,
     kernel: Dispatch,
     membership: MembershipMode,
+    word_fast:WordFast,
     cell_bounds: CellBounds,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
@@ -1029,6 +1039,60 @@ unsafe fn word_membership(
     (_pext_u64(visible,block.bits) as u16,_pext_u64(fresh,block.bits) as u16)
 }
 
+// For a validated ordered block B, deposit(full,B)=B and
+// extract(deposit(mask,B),B)=mask. If outer is a subset of entry,
+// candidates intersect (old | entry) is exactly candidates, after
+// self removal. Use these identities rather than issuing redundant
+// BMI2 operations in steady-state dense and fully accepted bands.
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="bmi2")]
+unsafe fn word_membership_fast(
+    block:WordBlock,n:usize,self_id:u32,phase:usize,outer:u16,entry:u16,
+    due:bool,known:&mut Membership,next:&mut Membership,
+)->(u16,u16) {
+    use std::arch::x86_64::{_pdep_u64,_pext_u64};
+    let full=all_lanes(n);
+    debug_assert_eq!(block.bits.count_ones(),n as u32);
+    debug_assert_eq!((outer|entry)&!full,0);
+    if outer==0{return (0,0);}
+    let mut candidates=if outer==full{block.bits}else{_pdep_u64(outer as u64,block.bits)};
+    let original=candidates;
+    if self_id<DENSE_IDS&&self_id as usize%PHASES==phase {
+        let (word,bit)=Membership::dense_location(self_id);
+        if word==block.word{candidates&=!bit;}
+    }
+    if candidates==0{return (0,0);}
+    let (visible,fresh)=if due {
+        let old=known.word(block.word);
+        let visible=if outer&!entry==0 {
+            candidates
+        }else if entry==0 {
+            candidates&old
+        }else{
+            candidates&(old|_pdep_u64(entry as u64,block.bits))
+        };
+        next.insert_word(block.word,visible);
+        (visible,visible&!old)
+    }else{
+        (candidates,known.insert_word(block.word,candidates))
+    };
+    let lanes=if visible==0{0}else if visible==original{outer}
+        else if visible==block.bits{full}
+        else{_pext_u64(visible,block.bits) as u16};
+    let new=if fresh==0{0}else if fresh==visible{lanes}
+        else{_pext_u64(fresh,block.bits) as u16};
+    (lanes,new)
+}
+
+#[cfg(target_arch="x86_64")]
+#[inline]
+unsafe fn word_dispatch(fast:bool,block:WordBlock,n:usize,self_id:u32,phase:usize,
+                        outer:u16,entry:u16,due:bool,known:&mut Membership,next:&mut Membership)->(u16,u16) {
+    // SAFETY: the caller checked BMI2 and validated the block metadata.
+    if fast{unsafe{word_membership_fast(block,n,self_id,phase,outer,entry,due,known,next)}}
+    else{unsafe{word_membership(block,self_id,phase,outer,entry,due,known,next)}}
+}
+
 #[derive(Default)]
 pub struct View {
     pub(crate) work_hint:u64,
@@ -1149,14 +1213,14 @@ impl View {
                             // mode is constructible only after detecting BMI2.
                             #[cfg(target_arch = "x86_64")]
                             let (visible,mut fresh) = if use_group {
-                                unsafe {word_membership(grid.word_runs[base].block(),p.id,phase,
+                                unsafe {word_dispatch(grid.word_fast.0,grid.word_runs[base].block(),end_at-base,p.id,phase,
                                     outer,entry,is_due,known,&mut self.due_next)}
                             } else if grid.membership == MembershipMode::Word &&
                                 base % LANES == 0 && end_at - base == LANES &&
                                 grid.word_blocks[base / LANES].bits != 0
                             {
-                                unsafe { word_membership(grid.word_blocks[base / LANES],p.id,phase,
-                                    outer,entry,is_due,known,&mut self.due_next) }
+                                unsafe {word_dispatch(grid.word_fast.0,grid.word_blocks[base/LANES],end_at-base,p.id,phase,
+                                    outer,entry,is_due,known,&mut self.due_next)}
                             } else {
                                 lane_membership(&grid.ids[base..end_at],p.id,outer,entry,
                                     is_due,known,&mut self.due_next)
@@ -1317,6 +1381,43 @@ mod tests {
         assert_eq!(WordBlock::from_ids(&invalid).bits,0);
         invalid.sort_unstable(); invalid[15] = DENSE_IDS;
         assert_eq!(WordBlock::from_ids(&invalid).bits,0);
+    }
+
+    #[cfg(target_arch="x86_64")]
+    #[test]
+    fn fast_word_matches_original_for_dense_partial_and_self_masks() {
+        if MembershipMode::select("word").is_none(){return;}
+        let mut rng=tide::rng::SplitMix64(964);
+        for n in 8..=LANES {
+            let full=all_lanes(n);
+            for trial in 0..2048 {
+                let phase=trial%PHASES;
+                let word=rng.below(256) as usize;
+                let mut slots=HashSet::new();
+                while slots.len()<n{slots.insert(rng.below(64));}
+                let mut ids:Vec<_>=slots.into_iter().map(|s|(word*256+s as usize*4+phase) as u32).collect();
+                ids.sort_unstable();
+                let bits=ids.iter().fold(0u64,|bits,&id|bits|Membership::dense_location(id).1);
+                let block=WordBlock{word,bits};
+                let mut a=Membership::new(WordLayout::Dense);
+                let mut b=Membership::new(WordLayout::Dense);
+                let mut an=Membership::new(WordLayout::Dense);
+                let mut bn=Membership::new(WordLayout::Dense);
+                for &id in &ids {
+                    if trial%4==0||trial%4>1&&rng.below(2)==0 {a.insert(id);b.insert(id);}
+                }
+                let self_id=if trial%3==0{DENSE_IDS+1}else{ids[rng.below(n as u32) as usize]};
+                let outer=match trial%4{0=>full,1=>0,_=>full&rng.below(65536) as u16};
+                let due=trial%2==0;
+                let entry=if !due||trial%3==0{outer}else if trial%3==1{0}
+                    else{outer&rng.below(65536) as u16};
+                let expected=unsafe{word_membership(block,self_id,phase,outer,entry,due,&mut a,&mut an)};
+                let actual=unsafe{word_membership_fast(block,n,self_id,phase,outer,entry,due,&mut b,&mut bn)};
+                assert_eq!(actual,expected);
+                assert_eq!(a.word(word),b.word(word));
+                assert_eq!(an.word(word),bn.word(word));
+            }
+        }
     }
 
     #[test]
