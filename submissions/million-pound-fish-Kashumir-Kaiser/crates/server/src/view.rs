@@ -2,6 +2,7 @@
 use crate::{game::{Player,PlayerCold}, kernels::{Dispatch, LANES}};
 use rayon::prelude::*;
 use std::collections::{HashMap,HashSet};
+use std::sync::Arc;
 use tide::proto::*;
 
 const SIDE: usize = 400;
@@ -1256,6 +1257,65 @@ impl MaskCursor {
     }
 }
 
+// The simulation owns a mutable Vec until publishing a tick. In move
+// mode queued senders hold the same immutable allocation, not a copy.
+// Grid readers continue to see the published wire rows. Before the next
+// rebuild, only exclusive allocations are recovered for writing.
+const RETIRED_WIRE_LIMIT:usize=4;
+#[derive(Default)]
+pub(crate) struct WireRows {
+    rows:Vec<[u8;13]>,
+    published:Option<Arc<Vec<[u8;13]>>>,
+    retired:Vec<Arc<Vec<[u8;13]>>>,
+}
+impl std::ops::Deref for WireRows {
+    type Target=Vec<[u8;13]>;
+    #[inline]
+    fn deref(&self)->&Self::Target{
+        self.published.as_deref().unwrap_or(&self.rows)
+    }
+}
+impl WireRows {
+    pub(crate) fn publish(&mut self)->Arc<Vec<[u8;13]>> {
+        if let Some(rows)=&self.published{return Arc::clone(rows);}
+        let rows=Arc::new(std::mem::take(&mut self.rows));
+        self.published=Some(Arc::clone(&rows));
+        rows
+    }
+    fn recover(&mut self,rows:Vec<[u8;13]>) {
+        if rows.capacity()>self.rows.capacity(){self.rows=rows;}
+    }
+    fn begin_rebuild(&mut self) {
+        // No retirement work on the original Vec-only path.
+        if self.published.is_none()&&self.retired.is_empty(){return;}
+        let mut i=0;
+        while i<self.retired.len() {
+            let previous=self.retired.swap_remove(i);
+            match Arc::try_unwrap(previous){
+                Ok(rows)=>self.recover(rows),
+                Err(previous)=>{
+                    // Reinsert at the same index; examine each original
+                    // entry exactly once even when none are available.
+                    self.retired.push(previous);
+                    let last=self.retired.len()-1;
+                    self.retired.swap(i,last);i+=1;
+                }
+            }
+        }
+        if let Some(previous)=self.published.take() {
+            match Arc::try_unwrap(previous){
+                Ok(rows)=>self.recover(rows),
+                Err(previous)=>{
+                    // Dropping an extra retained reference never drops
+                    // queued data. Other owners keep it live. Bound the
+                    // number of snapshots retained solely for recycling.
+                    if self.retired.len()<RETIRED_WIRE_LIMIT{self.retired.push(previous);}
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -1293,7 +1353,7 @@ pub struct Grid {
     ys: Vec<f32>,
     ids: Vec<u32>,
     slots: Vec<usize>,
-    pub wire: Vec<[u8; 13]>,
+    pub(crate) wire: WireRows,
     rows: Vec<usize>,
 }
 impl Grid {
@@ -1429,7 +1489,7 @@ impl Grid {
         self.keys.push(p.key);
         self.xs.push(p.x);self.ys.push(p.y);
         self.ids.push(p.id);self.slots.push(p.slot);
-        self.wire.push(encode_state_record(p));
+        self.wire.rows.push(encode_state_record(p));
         if self.info_cache.enabled() {
             let info=&mut self.info[p.slot];
             if info.id!=p.id || info.len==0 {
@@ -1468,11 +1528,11 @@ impl Grid {
         // Reuse initialized storage across ticks. Only newly grown tails
         // need initialization; every element is then overwritten.
         self.keys.resize(n,0);self.xs.resize(n,0.);self.ys.resize(n,0.);
-        self.ids.resize(n,0);self.slots.resize(n,0);self.wire.resize(n,[0;13]);
+        self.ids.resize(n,0);self.slots.resize(n,0);self.wire.rows.resize(n,[0;13]);
         // Zip all six parallel slices. Each Rayon item owns its exact
         // output position, so completion order cannot change wire order.
         let (keys,xs,ys,ids,slots,wire)=(&mut self.keys,&mut self.xs,&mut self.ys,
-                                       &mut self.ids,&mut self.slots,&mut self.wire);
+                                       &mut self.ids,&mut self.slots,&mut self.wire.rows);
         (keys.as_mut_slice(),xs.as_mut_slice(),ys.as_mut_slice(),
          ids.as_mut_slice(),slots.as_mut_slice(),wire.as_mut_slice())
             .into_par_iter().with_min_len(512).enumerate()
@@ -1582,11 +1642,12 @@ impl Grid {
             GridRecord::Packed if packed_active=>self.packed.len(),
             _=>self.compact.len(),
         };
+        self.wire.begin_rebuild();
         if self.snapshot_parallel.0!=0&&n>=self.snapshot_parallel.0 {
             self.publish_parallel(players,cold,packed_active);
         }else{
         self.keys.clear();self.xs.clear();self.ys.clear();
-        self.ids.clear();self.slots.clear();self.wire.clear();
+        self.ids.clear();self.slots.clear();self.wire.rows.clear();
         if self.info_cache.enabled() {
             self.info.resize_with(players.len(),InfoFrame::default);
         }
@@ -2371,6 +2432,54 @@ mod tests {
                 assert_eq!(actual,expected);
             }
         }
+    }
+
+    #[test]
+    fn wire_publication_moves_the_allocation_and_reclaims_only_exclusive_rows(){
+        let mut wire=WireRows::default();
+        wire.rows=(0..1024).map(|i|[i as u8;13]).collect();
+        let ptr=wire.rows.as_ptr();
+        let old=wire.publish();
+        assert_eq!(old.as_ptr(),ptr);
+        assert_eq!(wire.as_ptr(),ptr);
+        assert_eq!(wire.len(),1024);
+        assert_eq!(wire.publish().as_ptr(),ptr);
+        wire.begin_rebuild();
+        assert_eq!(wire.retired.len(),1);
+        assert!(wire.rows.is_empty());
+        wire.rows.resize(512,[0xff;13]);
+        assert_eq!(old[17],[17;13]);
+        let current=wire.publish();
+        assert_ne!(current.as_ptr(),old.as_ptr());
+        drop(old);
+        wire.begin_rebuild();
+        assert_eq!(wire.rows.as_ptr(),ptr);
+        assert_eq!(current[17],[0xff;13]);
+        drop(current);
+        wire.rows.clear();
+        wire.begin_rebuild();
+        assert!(wire.retired.is_empty());
+        assert!(wire.rows.capacity()>=1024);
+    }
+
+    #[test]
+    fn wire_retirement_bounds_recycling_without_touching_outstanding_ticks(){
+        let mut wire=WireRows::default();
+        let mut outstanding=Vec::new();
+        for i in 0..32u8{
+            wire.begin_rebuild();
+            wire.rows.clear();wire.rows.resize(300+i as usize,[i;13]);
+            outstanding.push(wire.publish());
+            assert!(wire.retired.len()<=RETIRED_WIRE_LIMIT);
+            for (j,snapshot) in outstanding.iter().enumerate(){
+                assert_eq!(snapshot.len(),300+j);
+                assert!(snapshot.iter().all(|r|*r==[j as u8;13]));
+            }
+        }
+        drop(outstanding);
+        wire.begin_rebuild();
+        assert!(wire.retired.is_empty()&&wire.published.is_none());
+        assert!(wire.rows.capacity()>=300);
     }
 
     #[test]

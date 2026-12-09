@@ -38,6 +38,8 @@
 //!   TIDE_REL_ACK_FAST off (default) or on (split-reliable frontier fast paths)
 //!   TIDE_TX_SCATTER off (default) or on (Linux inline dense snapshots)
 //!   TIDE_TX_QUEUED_SCATTER off (default) or on (Linux async shared tick snapshots)
+//!   TIDE_TX_SNAPSHOT_MOVE off (default) or on (transfer grid wire allocation)
+//!   TIDE_TX_IOV_REUSE off (default) or on (sender-local fragment descriptor scratch)
 //!   TIDE_NET_STATS_BATCH off (default) or on (owner-local traffic diagnostics)
 //!   TIDE_TX_RESEND_HINT off (default) or on (skip quiet reliable prefixes)
 //!   TIDE_FISH_RECYCLE off (default) or on (reuse fishery reply storage)

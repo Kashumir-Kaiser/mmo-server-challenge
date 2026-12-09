@@ -51,6 +51,8 @@ struct UdpTuning {
     direct_pack:bool,
     planned_pack:bool,
     queued_scatter:bool,
+    snapshot_move:bool,
+    iov_reuse:bool,
     ack_fast:bool,
     scatter:bool,
     batch_stats:bool,
@@ -97,6 +99,8 @@ impl UdpTuning {
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
             planned_pack:flag("TIDE_TX_PLANNED_PACK"),
             queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
+            snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
+            iov_reuse:flag("TIDE_TX_IOV_REUSE"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
@@ -1538,8 +1542,31 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     (dropped, bytes)
 }
 
+// Sender-local descriptor capacity; entries themselves are rebuilt from
+// owned plans every syscall. Raw addresses never cross thread boundaries.
+#[cfg(target_os="linux")]
+thread_local! {
+    static SCATTER_IOVS:RefCell<Vec<libc::iovec>>=const{RefCell::new(Vec::new())};
+}
 #[cfg(target_os = "linux")]
 fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
+    if tuning().iov_reuse&&q.iter().any(|o|matches!(&o.buf,PacketBuf::Scatter(_))){
+        return SCATTER_IOVS.with(|scratch|{
+            if let Ok(mut scratch)=scratch.try_borrow_mut(){
+                scratch.clear();
+                let result=send_chunk_with(sock,q,&mut scratch);
+                // Retain only capacity, not pointers to dropped plans.
+                scratch.clear();result
+            }else{
+                // Defensive reentrant fallback: no overlapping borrows.
+                send_chunk_with(sock,q,&mut Vec::new())
+            }
+        });
+    }
+    send_chunk_with(sock,q,&mut Vec::new())
+}
+#[cfg(target_os="linux")]
+fn send_chunk_with(sock:&UdpSocket,q:&[Out],fragments:&mut Vec<libc::iovec>)->(usize,usize) {
     use std::{mem::{size_of, MaybeUninit}, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -1556,7 +1583,8 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     // queued scatter, build all fragment descriptors before taking any
     // pointers into the scratch vector, so no later push can move them.
     let scatter_count=q.iter().filter(|o|matches!(&o.buf,PacketBuf::Scatter(_))).count();
-    let mut fragments=Vec::<libc::iovec>::with_capacity(scatter_count*scatter::MAX_IOVS);
+    debug_assert!(fragments.is_empty());
+    fragments.reserve(scatter_count*scatter::MAX_IOVS);
     let mut fragment_ranges=[(0usize,0usize);BATCH];
     if scatter_count!=0 {
         for (i,o) in q.iter().enumerate() {
@@ -1654,7 +1682,9 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
                     if let PacketBuf::Scatter(plan)=&q[done].buf {
                         let owned=Out{sock:q[done].sock,addr:q[done].addr,
                             buf:PacketBuf::Own(plan.materialize()),segs:q[done].segs};
-                        let (d,b)=send_chunk(sock,std::slice::from_ref(&owned));
+                        // Contiguous retry cannot require any scatter
+                        // descriptors and cannot reborrow the TLS vector.
+                        let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut Vec::new());
                         if d==0{bytes+=b;done+=1;continue;}
                     }
                 }
@@ -1973,10 +2003,10 @@ impl Packer {
 // It is shared by eligible queued views and survives the next rebuild
 // even when channel-based senders have not yet finished this tick.
 // Do not allocate it in the default/inline/portable configurations.
-pub(crate) fn prepare_queued_snapshot(records:&[[u8;13]])->Option<Arc<Vec<[u8;13]>>> {
+pub(crate) fn prepare_queued_snapshot(records:&mut crate::view::WireRows)->Option<Arc<Vec<[u8;13]>>> {
     #[cfg(target_os="linux")]
     if tuning().queued_scatter&&async_senders()>0&&records.len()>=scatter::MIN_RECORDS {
-        return Some(Arc::new(records.to_vec()));
+        return Some(if tuning().snapshot_move{records.publish()}else{Arc::new(records.to_vec())});
     }
     let _=records;
     None

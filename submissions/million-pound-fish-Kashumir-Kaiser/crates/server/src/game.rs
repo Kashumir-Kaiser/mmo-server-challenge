@@ -960,8 +960,8 @@ impl World {
         let broadcast = &self.broadcast;
         let players = &self.players;
         let cold=&self.cold;
+        let queued_snapshot=crate::udp::prepare_queued_snapshot(&mut self.grid.wire);
         let grid = &self.grid;
-        let queued_snapshot=crate::udp::prepare_queued_snapshot(&grid.wire);
         let tick = self.tick;
         let mode=self.fanout_mode;
         let process=|i:usize,v:&mut View|->(u64,usize) {
@@ -1159,7 +1159,7 @@ mod tests {
             for (a,b) in scan.iter_mut().zip(&mut indexed) {
                 a.rebuild(&w.players,&w.cold);
                 b.rebuild_live(&w.players,&w.cold,slots);
-                assert_eq!(a.wire,b.wire);
+                assert_eq!(a.wire.as_slice(),b.wire.as_slice());
             }
         }
     }
@@ -1520,15 +1520,15 @@ mod tests {
             }
             for grid in [&mut baseline,&mut compact,&mut incremental,&mut packed,&mut par_full,&mut par_packed,&mut par_inc,&mut hierarchical,&mut persistent_inc] {
                 grid.rebuild(&w.players,&w.cold);
-                let mut actual=grid.wire.clone();actual.sort_unstable();
+                let mut actual=grid.wire.to_vec();actual.sort_unstable();
                 if expected.is_empty(){expected=actual;}else{assert_eq!(actual,expected);}
             }
             // Same sorting backend must preserve byte-for-byte record
             // order, not just the multiset, after parallel publication.
-            assert_eq!(par_packed.wire,packed.wire);
-            assert_eq!(par_inc.wire,incremental.wire);
-            assert_eq!(persistent_inc.wire,incremental.wire);
-            assert_eq!(par_full.wire,baseline.wire);
+            assert_eq!(par_packed.wire.as_slice(),packed.wire.as_slice());
+            assert_eq!(par_inc.wire.as_slice(),incremental.wire.as_slice());
+            assert_eq!(persistent_inc.wire.as_slice(),incremental.wire.as_slice());
+            assert_eq!(par_full.wire.as_slice(),baseline.wire.as_slice());
         }
     }
 
