@@ -34,6 +34,15 @@ impl Place {
     }
 }
 
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Deserialize,serde::Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum Access{
+    #[default] Public,
+    Competitive,
+    Private,
+}
+const MAX_DEPARTED:usize=16;
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Action {
@@ -41,6 +50,7 @@ pub enum Action {
     Cast,
     CastBoss { boss:u8 },
     CastRoamer { species:u8, window:u32 },
+    CastAccess { mode:Access, boss:Option<u8>, species:Option<u8>, window:Option<u32> },
     Invite { target: u32 },
     PartyBoard { request:u32 },
     PartyCreate { request:u32 },
@@ -48,6 +58,8 @@ pub enum Action {
     PartyAnswer { party:u32, nonce:u32, accept:bool, request:u32 },
     PartyManage { party:u32, revision:u32, operation:crate::party::Manage, seat:Option<u32>, request:u32 },
     Join { target: u32 },
+    InspectLine { target:u32, request:u32 },
+    JoinAccess { target:u32, line:u64, role:u8 },
     Leave,
     Check { round: u64, log: Vec<[u16; 2]> },
     Travel { destination: u8, order: u32 },
@@ -186,10 +198,13 @@ struct Member {
 }
 struct Fight {
     owner: u32,
+    line:u64,
+    access:Access,
+    party:Option<u32>,
     place: Place,
     members: Vec<Member>,
     invites: HashSet<u32>,
-    departed: HashSet<u32>,
+    departed: HashSet<String>,
     weight: u32,
     value: u32,
     species:u8,
@@ -579,13 +594,39 @@ impl Fishery {
             "intensity":f.combat.map_or(0,|p|p.intensity),"attack":f.attack,"line":m.combat,
             "damage":m.breaks,"damage_limit":g.line_limit(),"recovery":[m.recovery.total,u8::from(m.recovery.this_round)],"recovery_limit":m.recovery.limit()})
     }
+    // Inspect and join use the same live admission rule. The line's mode and
+    // party ID are fixed at cast. Party membership is checked again at joining.
+    fn admission(&self,f:&Fight,id:u32,place:Place)->Result<u8,&'static str>{
+        if self.roles.contains_key(&id){return Err("Leave your current line first.");}
+        if !place.near(f.place){return Err("Move within 40 units on the same layer.");}
+        let key=&self.tokens[&id];
+        if f.departed.contains(key){return Err("You have already left this encounter.");}
+        if f.departed.len()>=MAX_DEPARTED{return Err("This line has reached its replacement limit.");}
+        let invited=f.invites.contains(&id);
+        if f.members.len()>=5||(!invited&&f.members.len()+f.invites.len()>=5){return Err("That line has no unreserved slot.");}
+        match f.access{
+            Access::Public=>Ok(if invited{2}else{3}),
+            Access::Competitive=>Ok(3),
+            Access::Private=>{
+                let allied=f.party.is_some_and(|p|self.parties.contains(p,&self.tokens[&f.owner])&&self.parties.contains(p,key));
+                if invited||allied{Ok(2)}else{Err("Private line. An owner invitation or membership in the original party is required.")}
+            }
+        }
+    }
+    fn inspect_line(&mut self,id:u32,place:Place,target:u32,request:u32){
+        let result=self.fights.get(&target).filter(|f|place.near(f.place)).map(|f|{
+            let (role,reason)=match self.admission(f,id,place){Ok(role)=>(role,"Ready to join."),Err(reason)=>(0,reason)};
+            json!({"type":"line_access","target":target,"request":request,"line":f.line,"mode":f.access,"role":role,"reason":reason,"slots":f.members.len(),"reserved":f.invites.len()})
+        }).unwrap_or_else(||json!({"type":"line_access","target":target,"request":request,"line":null,"mode":null,"role":0,"reason":"That line is gone or out of reach.","slots":0,"reserved":0}));
+        self.out.push((id,result));
+    }
     fn broadcast(&mut self, f: &Fight) {
         let ranks: Vec<_> = f
             .members
             .iter()
             .map(|m| [m.id, m.role as u32, m.score])
             .collect();
-        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
+        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"access":f.access,"line":f.line,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
         for m in &f.members {
             let g=&self.accounts[&self.tokens[&m.id]];
             let mut personal=msg.clone();
@@ -1116,9 +1157,20 @@ impl Fishery {
                 self.inventory(id);
                 self.notice(id,if cancel{"Ferry: Ticket discarded."}else{"Ferry: Arrived at your destination."});
             }
-            cast @ (Action::Cast | Action::CastBoss{..} | Action::CastRoamer{..}) => {
-                let requested=match &cast{Action::CastBoss{boss}=>Some(*boss),_=>None};
-                let hunt=match &cast{Action::CastRoamer{species,window}=>Some((*species,*window)),_=>None};
+            cast @ (Action::Cast | Action::CastBoss{..} | Action::CastRoamer{..} | Action::CastAccess{..}) => {
+                let (access,requested,hunt)=match cast{
+                    Action::Cast=>(Access::Public,None,None),
+                    Action::CastBoss{boss}=>(Access::Public,Some(boss),None),
+                    Action::CastRoamer{species,window}=>(Access::Public,None,Some((species,window))),
+                    Action::CastAccess{mode,boss,species,window}=>match (boss,species,window){
+                        (None,None,None)=>(mode,None,None),
+                        (Some(b),None,None)=>(mode,Some(b),None),
+                        (None,Some(s),Some(w))=>(mode,None,Some((s,w))),
+                        _=>return self.notice(id,"Encounter: Choose exactly one valid cast target."),
+                    },
+                    _=>unreachable!(),
+                };
+                let party=if access==Access::Private{self.parties.id(&self.tokens[&id])}else{None};
                 let mut roamer_window=None;
                 if self.roles.contains_key(&id)
                     || !place.still
@@ -1188,6 +1240,8 @@ impl Fishery {
                 };
                 let f = Fight {
                     owner: id,
+                    line:self.next_round+1,
+                    access,party,
                     place,
                     members: vec![Member {
                         id,
@@ -1232,31 +1286,38 @@ impl Fishery {
                 let Some(f) = self.fights.get_mut(&id) else {
                     return;
                 };
-                if self.roles.contains_key(&target)
-                    || f.departed.contains(&target)
-                    || !target_place.is_some_and(|p| p.near(place))
+                if f.access==Access::Competitive{return self.notice(id,"Encounter: Competitive lines do not allow helpers.");}
+                if target==id||self.roles.contains_key(&target)
+                    || self.tokens.get(&target).is_some_and(|key|f.departed.contains(key))
+                    || !target_place.is_some_and(|p| p.near(f.place)&&p.near(place))
+                    || f.departed.len()>=MAX_DEPARTED
                     || f.members.len() + f.invites.len() >= 5
+                    || f.invites.contains(&target)
                 {
                     return self.notice(id, "No nearby open slot.");
                 }
                 f.invites.insert(target);
-                self.out.push((target, json!({"type":"invite","owner":id})));
+                self.out.push((target, json!({"type":"invite","owner":id,"line":f.line,"mode":f.access})));
                 self.notice(id, "A helper slot is reserved.");
             }
-            Action::Join { target } => {
+            Action::InspectLine{target,request}=>self.inspect_line(id,place,target,request),
+            Action::Join { target } | Action::JoinAccess { target,.. } => {
                 if self.roles.contains_key(&id) || !place.still {
                     return self.notice(id, "Stand still to join a fight.");
                 }
                 let Some(mut f) = self.fights.remove(&target) else {
                     return self.notice(id, "That line is gone.");
                 };
-                if !place.near(f.place)
-                    || f.departed.contains(&id)
-                    || (!f.invites.contains(&id) && f.members.len() + f.invites.len() >= 5)
-                {
-                    self.fights.insert(target, f);
-                    return self.notice(id, "That spot is full or out of reach.");
-                }
+                let admission=self.admission(&f,id,place).and_then(|role|match action{
+                    Action::JoinAccess{line,role:expected,..} if line==f.line&&expected==role=>Ok(role),
+                    Action::JoinAccess{..}=>Err("Line or access changed. Inspect the encounter again."),
+                    Action::Join{..} if f.access==Access::Public=>Ok(role),
+                    _=>Err("Inspect and confirm this restricted line before joining."),
+                });
+                let role=match admission{Ok(role)=>role,Err(reason)=>{
+                    self.fights.insert(target,f);
+                    return self.notice(id,&format!("Encounter: {reason}"));
+                }};
                 let regional_boss=crate::bosses::by_species(f.species);
                 if let Some(b)=regional_boss{
                     let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
@@ -1269,7 +1330,7 @@ impl Fishery {
                 if let Some(h)=crate::roamers::by_species(f.species){
                     if let Err(reason)=self.accounts[&self.tokens[&id]].can_hunt(h){self.fights.insert(target,f);return self.notice(id,&format!("Giant hunt: {reason}"));}
                 }
-                let role = if f.invites.remove(&id) { 2 } else { 3 };
+                f.invites.remove(&id);
                 f.remaining += 1;
                 f.phase_max=f.phase_max.saturating_add(1);
                 f.members.push(Member {
@@ -1622,7 +1683,7 @@ impl Fishery {
         let departed = &mut f.departed;
         f.members.retain(|m| {
             if m.breaks < self.accounts[&self.tokens[&m.id]].line_limit() { return true; }
-            departed.insert(m.id);
+            departed.insert(self.tokens[&m.id].clone());
             self.roles.remove(&m.id);
             self.changed.push(m.id);
             self.out.push((m.id, json!({"type":"ended","text":if boss {"The boss snapped your line."} else {"Your line snapped."}})));
@@ -1761,7 +1822,7 @@ impl Fishery {
             self.finish(f, "The owner reeled in.");
             return;
         }
-        f.departed.insert(id);
+        f.departed.insert(self.tokens[&id].clone());
         f.members.retain(|m| m.id != id);
         self.changed.push(id);
         self.out
@@ -2637,6 +2698,61 @@ mod tests {
         assert_eq!(game.accounts[&key].festivals.row(1,13200)[0],2);
         game.act(2,shop,None,claim(),13201,false,&mut rng);game.act(2,shop,None,claim(),13202,false,&mut rng);
         let g=&game.accounts[&key];assert_eq!((g.cash,g.material),(520,2));assert_eq!(g.festivals.row(1,13202),[3,2000,1,1]);
+    }
+    #[test]
+    fn access_modes_preserve_roles_and_check_live_party_and_line_identity(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(437);let at=dock();
+        for id in 1..=5{game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);}
+        game.act(1,at,None,Action::PartyCreate{request:1},1,false,&mut rng);
+        game.act(1,at,Some(at),Action::PartyInvite{party:1,revision:1,target:2,request:2},2,false,&mut rng);
+        game.act(2,at,None,Action::PartyAnswer{party:1,nonce:1,accept:true,request:3},3,false,&mut rng);
+        let cast=|mode|Action::CastAccess{mode,boss:None,species:None,window:None};
+        game.act(1,at,None,cast(Access::Private),4,false,&mut rng);
+        let line=game.fights[&1].line;
+        assert_eq!(game.fights[&1].party,Some(1));
+        game.act(3,at,None,Action::InspectLine{target:1,request:4},5,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==3&&v["type"]=="line_access"&&v["mode"]=="private"&&v["role"]==0));
+        let join=|line,role|Action::JoinAccess{target:1,line,role};
+        game.act(3,at,None,join(line,2),6,false,&mut rng);assert_eq!(game.role(3),0);
+        game.act(2,at,None,Action::Join{target:1},7,false,&mut rng);assert_eq!(game.role(2),0);
+        game.act(2,at,None,join(line+1,2),8,false,&mut rng);assert_eq!(game.role(2),0);
+        game.act(2,at,None,join(line,3),9,false,&mut rng);assert_eq!(game.role(2),0);
+        game.act(2,at,None,Action::InspectLine{target:1,request:5},10,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="line_access"&&v["role"]==2));
+        game.act(2,at,None,join(line,2),11,false,&mut rng);assert_eq!(game.role(2),2);
+        game.act(1,at,Some(at),Action::Invite{target:3},12,false,&mut rng);
+        game.act(3,at,None,join(line,2),13,false,&mut rng);assert_eq!(game.role(3),2);
+        let key=game.tokens[&2].clone();game.disconnect(2);
+        game.act(9,at,None,Action::Resume{token:Some(key)},14,false,&mut rng);
+        game.act(9,at,None,join(line,2),15,false,&mut rng);assert_eq!(game.role(9),0);
+        game.act(1,at,None,Action::PartyManage{party:1,revision:2,operation:crate::party::Manage::Disband,seat:None,request:6},16,false,&mut rng);
+        assert_eq!(game.role(3),2);game.act(4,at,None,join(line,2),17,false,&mut rng);assert_eq!(game.role(4),0);
+        game.leave(1);
+        game.act(1,at,None,cast(Access::Competitive),18,false,&mut rng);let second=game.fights[&1].line;
+        assert_ne!(line,second);
+        game.act(1,at,Some(at),Action::Invite{target:4},19,false,&mut rng);assert!(game.fights[&1].invites.is_empty());
+        game.act(4,at,None,join(line,3),20,false,&mut rng);assert_eq!(game.role(4),0);
+        game.act(4,at,None,join(second,2),21,false,&mut rng);assert_eq!(game.role(4),0);
+        game.act(4,at,None,join(second,3),22,false,&mut rng);assert_eq!(game.role(4),3);
+        game.leave(1);game.act(1,at,None,Action::Cast,23,false,&mut rng);
+        assert_eq!(game.fights[&1].access,Access::Public);
+        game.act(5,at,None,Action::Join{target:1},24,false,&mut rng);assert_eq!(game.role(5),3);
+    }
+    #[test]
+    fn access_cast_rejects_mixed_targets_before_mutation_and_inspection_is_local(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(438);let at=dock();
+        game.act(1,at,None,Action::CastAccess{mode:Access::Private,boss:Some(1),species:Some(50),window:Some(0)},0,false,&mut rng);
+        assert!(game.fights.is_empty());
+        game.act(1,at,None,Action::CastAccess{mode:Access::Private,boss:None,species:Some(50),window:None},1,false,&mut rng);
+        assert!(game.fights.is_empty());
+        game.act(1,at,None,Action::CastAccess{mode:Access::Private,boss:None,species:None,window:None},2,false,&mut rng);
+        let line=game.fights[&1].line;
+        game.act(2,Place{x:at.x+41.,..at},None,Action::InspectLine{target:1,request:8},3,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["request"]==8&&v["line"]==Value::Null));
+        game.act(1,at,Some(at),Action::Invite{target:2},4,false,&mut rng);
+        game.act(2,Place{still:false,..at},None,Action::JoinAccess{target:1,line,role:2},5,false,&mut rng);
+        assert!(game.fights[&1].invites.contains(&2));assert_eq!(game.role(2),0);
+        game.act(2,at,None,Action::JoinAccess{target:1,line,role:2},6,false,&mut rng);assert_eq!(game.role(2),2);
     }
     #[test]
     fn party_actions_check_proximity_and_restore_stable_members_on_resume(){
