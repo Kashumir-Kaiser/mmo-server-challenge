@@ -62,6 +62,12 @@ pub enum Action {
     DuelBoard { request:u32 },
     DuelInvite { target:u32, request:u32 },
     DuelAnswer { target:u32, nonce:u32, accept:bool, request:u32 },
+    GuildBoard { request:u32 },
+    GuildCreate { name:String, request:u32 },
+    GuildInvite { guild:u32, revision:u32, target:u32, request:u32 },
+    GuildAnswer { guild:u32, nonce:u32, accept:bool, request:u32 },
+    GuildManage { guild:u32, revision:u32, operation:crate::party::Manage, seat:Option<u32>, request:u32 },
+    GuildClaim { guild:u32, revision:u32, tier:u8, request:u32 },
     PartyBoard { request:u32 },
     PartyCreate { request:u32 },
     PartyInvite { party:u32, revision:u32, target:u32, request:u32 },
@@ -156,7 +162,7 @@ pub fn command(bytes: &[u8]) -> Option<Action> {
 impl Action {
     pub fn target(&self) -> Option<u32> {
         match self {
-            Self::Invite { target } | Self::Join { target } | Self::PartyInvite { target,.. } | Self::DuelInvite { target,.. } | Self::DuelAnswer { target,.. } | Self::TradeInvite { target,.. } | Self::TradeAnswer { target,.. } | Self::TradeOffer { target,.. } | Self::TradeConfirm { target,.. } | Self::SafetyIgnore { target,.. } => Some(*target),
+            Self::Invite { target } | Self::Join { target } | Self::PartyInvite { target,.. } | Self::GuildInvite { target,.. } | Self::DuelInvite { target,.. } | Self::DuelAnswer { target,.. } | Self::TradeInvite { target,.. } | Self::TradeAnswer { target,.. } | Self::TradeOffer { target,.. } | Self::TradeConfirm { target,.. } | Self::SafetyIgnore { target,.. } => Some(*target),
             _ => None,
         }
     }
@@ -197,6 +203,7 @@ struct Gear {
     spirit:crate::spirit::Stock,
     records:crate::records::Book,
     career:crate::career::Book,
+    guild_account:crate::guild::Account,
     voyages:crate::voyages::Book,
     village:crate::village::Book,
     association:crate::association::Book,
@@ -253,6 +260,7 @@ struct Fight {
     mastery_phases:Option<u8>,
     ascended:bool,
     party:Option<u32>,
+    guild:Option<(u32,u32)>,
     place: Place,
     members: Vec<Member>,
     invites: HashMap<u32,u32>,
@@ -286,6 +294,7 @@ pub struct Fishery {
     deadlines: BTreeMap<(u32, u64), u32>,
     accounts: HashMap<String, Gear>,
     parties:crate::party::Book,
+    guilds:crate::guild::Book,
     chat_budget:crate::chat::Budget,
     duels:crate::duel::Book,
     tournaments:crate::tournament::Book,
@@ -647,7 +656,7 @@ impl Fishery {
             self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
-        let f=Fight{owner,line:self.next_round+1,cast_tick:tick,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,place,members,
+        let f=Fight{owner,line:self.next_round+1,cast_tick:tick,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,guild:None,place,members,
             invites:HashMap::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
@@ -663,6 +672,22 @@ impl Fishery {
             record.finish(outcomes[i]);
             self.roles.remove(&m.id);self.changed.push(m.id);
             self.out.push((m.id,json!({"type":"duel_result","line":f.line,"opponent":other.id,"outcome":outcomes[i],"score":m.score,"opponent_score":other.score,"completed":completed,"record":record.row()})));
+        }
+    }
+    fn guild_state(&mut self,id:u32,request:Option<u32>,message:Option<&str>){
+        if let Some(key)=self.tokens.get(&id){
+            let g=&self.accounts[key];
+            self.out.push((id,self.guilds.view(key,&g.guild_account,g.first_fish==FirstFish::Complete,request,message)));
+        }
+    }
+    fn guild_updates(&mut self,mut recipients:Vec<u32>,except:Option<u32>){
+        recipients.sort_unstable();recipients.dedup();
+        for id in recipients{if Some(id)!=except{self.guild_state(id,None,None);}}
+    }
+    fn guild_result(&mut self,id:u32,request:u32,result:Result<Vec<u32>,&'static str>,message:&'static str){
+        match result{
+            Ok(recipients)=>{self.guild_updates(recipients,Some(id));self.guild_state(id,Some(request),Some(message));}
+            Err(reason)=>self.guild_state(id,Some(request),Some(reason)),
         }
     }
     fn party_state(&mut self,id:u32,request:Option<u32>,message:Option<&str>){
@@ -1022,6 +1047,8 @@ impl Fishery {
             // get their first party snapshot on demand when opening the social UI.
             let affected=self.parties.connect(&self.tokens[&id],id);
             self.party_updates(affected,None);
+            let affected=self.guilds.connect(&self.tokens[&id],id);
+            self.guild_updates(affected,None);
             #[cfg(feature="devtools")]
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
@@ -1072,6 +1099,55 @@ impl Fishery {
                 self.duels.clear(id);
                 self.begin_duel(offer.from,offer.to,target_place.expect("verified challenger"),tick,rng);
                 self.duel_board(id,Some(request),tick,Some("Duel started."));self.duel_board(target,None,tick,Some("Duel started."));
+            }
+            Action::GuildBoard{request}|Action::GuildCreate{request,..}|Action::GuildInvite{request,..}|Action::GuildAnswer{request,..}|Action::GuildManage{request,..}|Action::GuildClaim{request,..}=>{
+                let write=!matches!(&action,Action::GuildBoard{..});
+                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().guild_account.allow(tick,write){
+                    return self.guild_state(id,Some(request),Some("Wait one second before another guild request."));
+                }
+                if !write{return self.guild_state(id,Some(request),None);}
+                if !place.still||self.roles.contains_key(&id){return self.guild_state(id,Some(request),Some("Stand still outside fishing to manage your guild."));}
+                let licensed=self.boat(id);
+                // Decline or leave is allowed even after a developer license reset.
+                if !licensed&&!matches!(&action,Action::GuildAnswer{accept:false,..}|Action::GuildManage{operation:crate::party::Manage::Leave,..}){
+                    return self.guild_state(id,Some(request),Some("Earn the skiff license first."));
+                }
+                match action{
+                    Action::GuildCreate{name,..}=>{
+                        let result=self.guilds.create(&self.tokens[&id],id,name,tick);
+                        self.guild_result(id,request,result,"Guild founded.");
+                    }
+                    Action::GuildInvite{guild,revision,target,..}=>{
+                        let result=if target==id||!self.can_invite(id,target,tick)||!target_place.is_some_and(|p|p.near(place))||!self.boat(target){
+                            Err("Invite a licensed angler within 40 world units on the same layer.")
+                        }else if let Some(key)=self.tokens.get(&target){
+                            self.guilds.invite(&self.tokens[&id],guild,revision,key,target,id,tick)
+                        }else{Err("That angler is unavailable.")};
+                        if result.is_ok(){self.received_invite(target,tick);}
+                        self.guild_result(id,request,result,"Guild invitation sent.");
+                    }
+                    Action::GuildAnswer{guild,nonce,accept,..}=>{
+                        if accept&&self.guilds.inviter(&self.tokens[&id],guild,nonce).is_some_and(|from|!self.permits_invite(from,id)){
+                            let result=self.guilds.answer(&self.tokens[&id],id,guild,nonce,false,tick);
+                            return self.guild_result(id,request,result,"Invitation no longer permitted.");
+                        }
+                        let result=self.guilds.answer(&self.tokens[&id],id,guild,nonce,accept,tick);
+                        self.guild_result(id,request,result,if accept{"Joined the guild."}else{"Invitation declined."});
+                    }
+                    Action::GuildManage{guild,revision,operation,seat,..}=>{
+                        let result=self.guilds.manage(&self.tokens[&id],guild,revision,operation,seat);
+                        self.guild_result(id,request,result,match operation{
+                            crate::party::Manage::Leave=>"Left the guild.",crate::party::Manage::Kick=>"Member removed.",crate::party::Manage::Transfer=>"Leadership transferred.",crate::party::Manage::Disband=>"Guild disbanded.",
+                        });
+                    }
+                    Action::GuildClaim{guild,revision,tier,..}=>{
+                        let key=&self.tokens[&id];let g=self.accounts.get_mut(key).unwrap();
+                        let result=self.guilds.claim(key,guild,revision,tier,licensed,&mut g.guild_account,&mut g.cash,&mut g.material);
+                        if result.is_ok(){self.inventory(id);}
+                        self.guild_state(id,Some(request),Some(match result{Ok(())=>"Guild milestone reward claimed.",Err(reason)=>reason}));
+                    }
+                    _=>unreachable!(),
+                }
             }
             Action::PartyBoard{request}=>self.party_state(id,Some(request),None),
             Action::PartyCreate{request}=>{
@@ -1154,14 +1230,14 @@ impl Fishery {
                     self.inventory(id);self.legendary_titles(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
-                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);let trade_rate=g.trade_rate;let safety=std::mem::take(&mut g.safety);
+                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);let trade_rate=g.trade_rate;let safety=std::mem::take(&mut g.safety);let guild_account=std::mem::take(&mut g.guild_account);
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
                     Preset::Fresh=>Gear::default(),
                     Preset::Bosses=>unreachable!(),
                 };
-                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;g.contracts=contracts;g.trade_rate=trade_rate;g.safety=safety;
+                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;g.contracts=contracts;g.trade_rate=trade_rate;g.safety=safety;g.guild_account=guild_account;
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
                 self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
@@ -1801,6 +1877,7 @@ impl Fishery {
                     line:self.next_round+1,
                     cast_tick:tick,
                     access,party,duel:false,
+                    guild:self.guilds.identity(&self.tokens[&id]),
                     tournament:self.tournaments.start(&self.tokens[&id],fish.species,tick),
                     ranking:self.rankings.start(&self.tokens[&id],party.and_then(|_|self.parties.identity(&self.tokens[&id])),tick),
                     contract:if party.is_some(){self.contract_start(&self.tokens[&id],fish.species)}else{None},
@@ -2347,6 +2424,16 @@ impl Fishery {
                 .id;
             let total = f.members.iter().map(|m| m.score as u64).sum::<u64>().max(1);
             let region=f.region;
+            // A guild expedition is a real shared catch, not a passive guild bonus.
+            if let Some(ticket)=f.guild{
+                if winner==owner&&f.departed.is_empty()&&f.members.len()>=2{
+                    let participants=f.members.iter().map(|m|{
+                        let key=&self.tokens[&m.id];
+                        crate::guild::Participant{key,role:m.role,score:m.score,licensed:self.accounts[key].first_fish==FirstFish::Complete}
+                    }).collect::<Vec<_>>();
+                    self.guilds.credit(ticket,f.species,f.weight,true,false,&participants);
+                }
+            }
             let contract=self.contract_qualified(&f,winner);
             let solo=f.members.len()==1&&f.departed.is_empty();
             let qualified_crew=boss&&winner==owner&&f.members[0].score>10&&f.members.iter().skip(1).any(|m|m.role==2&&m.score>0&&u64::from(m.score)*20>=total);
@@ -2495,6 +2582,8 @@ impl Fishery {
             self.online.remove(&t);
             let affected=self.parties.disconnect(&t);
             self.party_updates(affected,None);
+            let affected=self.guilds.disconnect(&t);
+            self.guild_updates(affected,None);
         }
         for f in self.fights.values_mut() {
             f.invites.remove(&id);
@@ -3919,6 +4008,33 @@ mod tests {
         game.resolve(2,36020,&mut rng);
         assert_eq!(game.accounts[&key].voyages.rows(36020)[0],(0,false));
         assert_eq!(game.accounts[&key].cash,90);
+    }
+    #[test]
+    fn guild_expeditions_are_separate_from_parties_and_credit_only_shared_settlement(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(1061);let at=dock();
+        for id in 1..=2{game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);let k=game.tokens[&id].clone();game.accounts.get_mut(&k).unwrap().first_fish=FirstFish::Complete;}
+        let key=game.tokens[&1].clone();
+        game.act(1,at,None,Action::GuildCreate{name:"Tide Crew".into(),request:1},1,false,&mut rng);
+        game.act(1,at,Some(at),Action::GuildInvite{guild:1,revision:1,target:2,request:2},21,false,&mut rng);
+        game.act(2,at,None,Action::GuildAnswer{guild:1,nonce:1,accept:true,request:3},22,false,&mut rng);
+        assert_eq!(game.guilds.identity(&key),Some((1,2)));assert!(game.parties.identity(&key).is_none());
+        for (tick,helper,departed) in [(40,false,false),(80,true,true),(120,true,false)]{
+            game.act(1,at,None,Action::Cast,tick,false,&mut rng);
+            if helper{
+                game.act(1,at,Some(at),Action::Invite{target:2},tick+1,false,&mut rng);
+                game.act(2,at,None,Action::Join{target:1},tick+2,false,&mut rng);
+                assert_eq!(game.role(2),2);
+                if departed{game.leave(2);}
+            }
+            {let f=game.fights.get_mut(&1).unwrap();f.species=1;f.weight=200;f.remaining=1;
+             for m in &mut f.members{m.answer=Some((10,150));}}
+            game.resolve(1,tick+20,&mut rng);
+        }
+        game.act(1,at,None,Action::GuildBoard{request:4},160,false,&mut rng);
+        let msg=&game.out.iter().rev().find(|(id,v)|*id==1&&v["type"]=="guild_state").unwrap().1;
+        assert_eq!(msg["progress"],json!([5,1,0,5]));
+        game.disconnect(1);game.act(3,at,None,Action::Resume{token:Some(key.clone())},180,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==3&&v["type"]=="guild_state"&&v["guild"]==1&&v["progress"]==json!([5,1,0,5])));
     }
     #[test]
     fn career_titles_claim_once_and_restore_with_the_account(){

@@ -30,9 +30,15 @@ pub struct Book{
     next_party:u32,
     next_invite:u32,
     serial:u64,
+    capacity:usize,
 }
 type Change=Result<Vec<u32>,&'static str>;
 impl Book{
+    // Parties keep the original cap; guilds use the same audited membership primitives.
+    pub(crate) fn with_capacity(capacity:usize)->Self{assert!((CAP..=8).contains(&capacity));Self{capacity,..Self::default()}}
+    fn capacity(&self)->usize{if self.capacity==0{CAP}else{self.capacity}}
+    pub(crate) fn seat(&self,key:&str)->Option<u32>{Some(self.parties.get(&self.id(key)?)?.member(key)?.seat)}
+    pub(crate) fn seats(&self,id:u32)->Option<Vec<u32>>{Some(self.parties.get(&id)?.members.iter().map(|m|m.seat).collect())}
     pub fn id(&self,key:&str)->Option<u32>{self.membership.get(key).copied()}
     pub fn identity(&self,key:&str)->Option<(u32,u32)>{
         let id=self.id(key)?;Some((id,self.parties.get(&id)?.revision))
@@ -122,7 +128,7 @@ impl Book{
     pub fn invite(&mut self,key:&str,id:u32,revision:u32,target:&str,target_connection:u32,from:u32,tick:u32)->Change{
         let p=self.checked(key,id,revision,true)?;
         if key==target||self.membership.contains_key(target){return Err("That angler already belongs to a party.");}
-        if p.members.len()>=CAP{return Err("Party is full.");}
+        if p.members.len()>=self.capacity(){return Err("Party is full.");}
         if p.pending.as_ref().is_some_and(|i|tick<i.expires){return Err("Wait for the current invitation to be answered.");}
         if tick<p.next_invite_at{return Err("Wait five seconds between invitations.");}
         if let Some(other)=self.incoming.get(target).copied(){
@@ -151,7 +157,7 @@ impl Book{
         if self.incoming.get(key).copied()!=Some(id){return Err("No matching party invitation.");}
         let p=self.parties.get(&id).ok_or("Party no longer exists.")?;
         let i=p.pending.as_ref().filter(|i|i.key==key&&i.target==connection&&i.nonce==nonce).ok_or("Invitation changed.")?;
-        if accept&&(tick>=i.expires||self.membership.contains_key(key)||p.members.len()>=CAP){return Err("Invitation expired or party unavailable.");}
+        if accept&&(tick>=i.expires||self.membership.contains_key(key)||p.members.len()>=self.capacity()){return Err("Invitation expired or party unavailable.");}
         let mut notify=vec![connection];
         if !accept{self.clear(id,&mut notify);self.changed();return Ok(notify);}
         let next=p.revision.checked_add(1).ok_or("Party revision limit reached.")?;

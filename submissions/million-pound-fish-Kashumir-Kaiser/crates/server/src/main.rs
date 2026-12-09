@@ -39,6 +39,7 @@ mod legendary;
 mod festival;
 mod starter_economy;
 mod party;
+mod guild;
 mod chat;
 mod duel;
 mod tournament;
