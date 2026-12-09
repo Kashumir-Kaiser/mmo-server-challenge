@@ -1551,6 +1551,16 @@ impl WireRows {
     }
 }
 
+struct StateCount(bool);
+impl Default for StateCount {
+    fn default()->Self {
+        match std::env::var("TIDE_STATE_COUNT").as_deref().unwrap_or("runs") {
+            "runs"=>Self(false),"mask"=>Self(true),
+            v=>panic!("unknown TIDE_STATE_COUNT={v}; use runs or mask"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -1581,6 +1591,7 @@ pub struct Grid {
     persistent:PersistentLookup,
     kernel: Dispatch,
     aoi_batch:AoiBatch,
+    state_count:StateCount,
     membership: MembershipMode,
     word_fast:WordFast,
     cell_bounds: CellBounds,
@@ -1620,6 +1631,9 @@ impl Grid {
     }
 
     pub(crate) fn aoi_batch_size(&self)->usize{self.aoi_batch.0}
+    pub(crate) fn counts_state(&self)->bool{self.state_count.0}
+    #[cfg(test)]
+    pub(crate) fn force_state_count(&mut self,on:bool){self.state_count=StateCount(on);}
     #[cfg(test)]
     pub(crate) fn force_aoi_batch(&mut self,n:usize){self.aoi_batch=AoiBatch(n);self.shared.tick=None;self.grouped.tick=None;}
     pub(crate) fn shared_threshold(&self)->usize {self.shared_threshold.0}
@@ -2616,6 +2630,7 @@ pub struct View {
     left: Vec<u32>,
     pub events: Vec<u8>,
     pub runs: Vec<std::ops::Range<usize>>,
+    pub(crate) state_count:usize,
     pub tail: Vec<u8>,
 }
 impl Grid {
@@ -2847,7 +2862,7 @@ impl Grid {
 
 impl View {
     #[inline]
-    fn apply_geometry(&mut self,self_id:u32,cold:&[Option<PlayerCold>],grid:&Grid,
+    fn apply_geometry<const COUNT:bool>(&mut self,self_id:u32,cold:&[Option<PlayerCold>],grid:&Grid,
                       tick:u32,block:GeometryBlock) {
         let GeometryBlock{base,len,phase,outer,entry,use_group}=block;
         let phase=phase as usize;
@@ -2874,6 +2889,7 @@ impl View {
                     grid.append_info(cold,i,&mut self.events);
                 }
                 append_run(&mut self.runs,i,i+1);
+                if COUNT{self.state_count+=1;}
             }
         } else {
             // All word blocks were checked at grid rebuild. Word
@@ -2904,6 +2920,7 @@ impl View {
                 grid.append_info(cold,i,&mut self.events);
             }
             append_mask(&mut self.runs,base,visible);
+            if COUNT{self.state_count+=visible.count_ones() as usize;}
         }
     }
     pub(crate) fn build(
@@ -2913,22 +2930,28 @@ impl View {
         grid: &Grid,
         tick: u32,
     ) -> usize {
+        if grid.counts_state(){self.build_mode::<true>(p,cold,grid,tick)}
+        else{self.build_mode::<false>(p,cold,grid,tick)}
+    }
+    fn build_mode<const COUNT:bool>(&mut self,p:&Player,cold:&[Option<PlayerCold>],
+                                    grid:&Grid,tick:u32)->usize {
         self.runs.clear();
+        self.state_count=0;
         self.tail.clear();
         self.due_next.clear();
         self.left.clear();
         let due=tick as usize%PHASES;
         let candidates=if let Some((candidates,blocks))=grid.shared_geometry(p.x,p.y,tick) {
-            for &block in blocks {self.apply_geometry(p.id,cold,grid,tick,block);}
+            for &block in blocks {self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);}
             candidates
         }else if let Some((candidates,blocks))=grid.grouped_geometry(p.x,p.y,tick) {
             for &block in blocks {
                 let block=block.resolve(grid,p.x,p.y,tick);
-                if block.outer!=0{self.apply_geometry(p.id,cold,grid,tick,block);}
+                if block.outer!=0{self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);}
             }
             candidates
         }else{
-            grid.scan_geometry(p.x,p.y,tick,|block|self.apply_geometry(p.id,cold,grid,tick,block))
+            grid.scan_geometry(p.x,p.y,tick,|block|self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block))
         };
         self.known[due].departures(&self.due_next, due, &mut self.left);
         std::mem::swap(&mut self.known[due], &mut self.due_next);
@@ -2941,6 +2964,7 @@ impl View {
         let at = begin(&mut self.tail, S_TICK_END);
         self.tail.u32(tick).u32(p.seq).f32(p.x).f32(p.y).u8(p.flags()).u8(p.layer);
         end(&mut self.tail, at);
+        debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
         candidates
     }
 }

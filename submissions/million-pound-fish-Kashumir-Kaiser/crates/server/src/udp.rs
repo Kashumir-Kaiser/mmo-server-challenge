@@ -77,6 +77,7 @@ struct UdpTuning {
     ack_owner:bool,
     ack_clear:bool,
     single_pack:bool,
+    event_move:EventMove,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -118,6 +119,7 @@ impl UdpTuning {
             ack_owner:flag("TIDE_REL_ACK_OWNER"),
             ack_clear:flag("TIDE_REL_ACK_CLEAR"),
             single_pack:flag("TIDE_TX_SINGLE_PACK"),
+            event_move:EventMove::configured(),
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
             resend_hint:flag("TIDE_TX_RESEND_HINT"),
@@ -186,11 +188,22 @@ impl BodyMode {
         }
     }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum EventMove { Off, Single, Shared }
+impl EventMove {
+    fn configured()->Self {
+        match std::env::var("TIDE_REL_EVENT_MOVE").as_deref().unwrap_or("off") {
+            "off"=>Self::Off,"single"=>Self::Single,"shared"=>Self::Shared,
+            v=>panic!("unknown TIDE_REL_EVENT_MOVE={v}; use off, single or shared"),
+        }
+    }
+}
 enum Body {
     Own(Vec<u8>),
     Shared(Arc<Vec<u8>>),
     Inline {len:u8,data:[u8;INLINE_BODY]},
     Slice {data:Arc<[u8]>,start:u32,end:u32},
+    VecSlice {data:Arc<Vec<u8>>,start:u32,end:u32},
 }
 impl Body {
     #[inline]
@@ -208,6 +221,7 @@ impl Body {
             Self::Shared(a)=>a,
             Self::Inline{len,data}=>&data[..*len as usize],
             Self::Slice{data,start,end}=>&data[*start as usize..*end as usize],
+            Self::VecSlice{data,start,end}=>&data[*start as usize..*end as usize],
         }
     }
 }
@@ -236,6 +250,39 @@ fn body_chunks(buf:&[u8],mode:BodyMode,mut emit:impl FnMut(Body)) {
         }
     }
     split_frames(buf,|c|emit(Body::copy(c,mode)));
+}
+
+// Transfer only fully framed, bounded allocations. The shared form
+// owns the original Vec allocation, not a copy into Arc<[u8]>.
+// Retaining a large capacity for a tiny payload would be counterproductive.
+fn event_chunks(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,mut emit:impl FnMut(Body)) {
+    if transfer!=EventMove::Off&&buf.len()>=128&&buf.len()<=MAX_REL_SLAB
+        &&buf.capacity()<=2*buf.len() {
+        let (mut used,mut chunks,mut noninline)=(0usize,0usize,0usize);
+        split_frames(buf,|c|{
+            used+=c.len();chunks+=1;
+            if mode==BodyMode::Vector||c.len()>INLINE_BODY{noninline+=1;}
+        });
+        if used==buf.len()&&chunks==1 {
+            emit(Body::Own(std::mem::take(buf)));
+            return;
+        }
+        if used==buf.len()&&chunks>1&&noninline>1&&transfer==EventMove::Shared {
+            let data=Arc::new(std::mem::take(buf));
+            let mut start=0usize;
+            split_frames(&data,|c|{
+                let end=start+c.len();
+                if mode!=BodyMode::Vector&&c.len()<=INLINE_BODY {
+                    emit(Body::copy(c,mode));
+                }else{
+                    emit(Body::VecSlice{data:data.clone(),start:start as u32,end:end as u32});
+                }
+                start=end;
+            });
+            return;
+        }
+    }
+    body_chunks(buf,mode,emit);
 }
 
 struct RelOut {
@@ -2225,12 +2272,13 @@ pub(crate) fn prepare_queued_snapshot(records:&mut crate::view::WireRows)->Optio
 /// Returns the bytes queued.
 pub fn send_tick(
     s: &Session,
-    events: &[u8],
+    events: &mut Vec<u8>,
     bcast: &[Arc<Vec<u8>>],
     rel: &[u8],
     unrel: &[u8],
     records: &[[u8; 13]],
     runs: &[std::ops::Range<usize>],
+    state_count_hint:Option<usize>,
     queued_snapshot:Option<&Arc<Vec<[u8;13]>>>,
     tick: u32,
     stats: &NetStats,
@@ -2239,7 +2287,7 @@ pub fn send_tick(
     let split=options.split_reliable;
     // The count is needed for exact STATE header packing anyway. Compute
     // it before acquiring the session lock and reuse it for sizing.
-    let state_count:usize=runs.iter().map(|r|r.len()).sum();
+    let state_count=state_count_hint.unwrap_or_else(||runs.iter().map(|r|r.len()).sum());
     let mut st=s.st.lock().unwrap();
     if split&&(!options.ack_owner||!st.out.is_empty()) {
         st.acknowledge_mode(s.mailbox.peer_ack.load(Ordering::Acquire),options.ack_clear);
@@ -2258,7 +2306,7 @@ pub fn send_tick(
             sent_tick: NEVER,
         });
     };
-    body_chunks(events,options.rel_body,|body|add(&mut st,body));
+    event_chunks(events,options.rel_body,options.event_move,|body|add(&mut st,body));
     for b in bcast {
         add(&mut st, Body::Shared(b.clone()));
     }
@@ -2634,6 +2682,51 @@ mod packing_tests {
             mailbox.acknowledge_mode(1,true,owner);
             assert_eq!(mailbox.peer_ack.load(Ordering::Acquire),u32::MAX);
         }
+    }
+
+    #[test]
+    fn owned_event_chunks_match_reference_and_preserve_allocation(){
+        use tide::proto::{begin,end,S_INFO};
+        fn frames(n:usize,len:usize)->Vec<u8>{
+            let mut out=Vec::with_capacity(n*(len+3));
+            for i in 0..n{
+                let at=begin(&mut out,S_INFO);
+                out.resize(out.len()+len,i as u8);
+                end(&mut out,at);
+            }
+            out
+        }
+        for mode in [BodyMode::Vector,BodyMode::Inline,BodyMode::Slab] {
+            for transfer in [EventMove::Off,EventMove::Single,EventMove::Shared] {
+                for (n,len) in [(0,0),(1,10),(1,128),(2,97),(4,700),(100,13),(1,1400),(100,800)] {
+                    for tail in [false,true] {
+                        let mut buf=frames(n,len);
+                        if tail{buf.push(255);}
+                        let mut expected=Vec::new();body_chunks(&buf,mode,|b|expected.push(b.bytes().to_vec()));
+                        let ptr=buf.as_ptr();
+                        let mut actual=Vec::new();event_chunks(&mut buf,mode,transfer,|b|actual.push(b));
+                        assert_eq!(expected,actual.iter().map(|b|b.bytes().to_vec()).collect::<Vec<_>>());
+                        if tail||transfer==EventMove::Off{assert!(!buf.is_empty()||n==0);}
+                        if !tail&&transfer!=EventMove::Off&&n==1&&len==128{
+                            assert!(buf.is_empty());
+                            assert_eq!(actual[0].bytes().as_ptr(),ptr);
+                            assert!(matches!(&actual[0],Body::Own(_)));
+                        }
+                        if !tail&&transfer==EventMove::Shared&&n==4&&len==700{
+                            assert!(buf.is_empty());
+                            assert_eq!(actual[0].bytes().as_ptr(),ptr);
+                            assert!(actual.iter().all(|b|matches!(b,Body::VecSlice{..})));
+                        }
+                    }
+                }
+            }
+        }
+        let mut oversized=frames(1,128);
+        oversized.reserve(65536);
+        let mut result=Vec::new();
+        event_chunks(&mut oversized,BodyMode::Vector,EventMove::Shared,|b|result.push(b));
+        assert!(!oversized.is_empty());
+        assert_eq!(result[0].bytes(),oversized.as_slice());
     }
 
     #[test]

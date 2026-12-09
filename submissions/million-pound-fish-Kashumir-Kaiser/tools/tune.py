@@ -89,6 +89,8 @@ GROUPS = {
     "shared-aoi": [{"TIDE_SHARED_AOI": str(n)} for n in (0,2,4,8)],
     "group-aoi": [{"TIDE_GROUP_AOI": str(n)} for n in (0,2,4,8)],
     "aoi-batch": [{"TIDE_AOI_BATCH": str(n)} for n in (0,32,64)],
+    "state-count": [{"TIDE_STATE_COUNT": k} for k in ("runs","mask")],
+    "event-move": [{"TIDE_REL_EVENT_MOVE": k} for k in ("off","single","shared")],
     "cache": [{"TIDE_INFO_CACHE": k} for k in ("off","on")],
     "fish": [{"TIDE_FISH_RECYCLE": k,"TIDE_FISH_SESSIONS": s}
              for k in ("off","on") for s in ("hash","paged")],

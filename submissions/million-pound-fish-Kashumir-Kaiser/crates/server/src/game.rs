@@ -971,12 +971,13 @@ impl World {
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
-                        &v.events,
+                        &mut v.events,
                         &chunks,
                         &[],
                         &v.tail,
                         &grid.wire,
                         &v.runs,
+                        grid.counts_state().then_some(v.state_count),
                         queued_snapshot.as_ref(),
                         tick,
                         stats,
@@ -1333,7 +1334,11 @@ mod tests {
                     for (i,batch) in [0,32,64].into_iter().enumerate(){
                         w.grid.force_aoi_batch(batch);
                         views[i].events.clear();
+                        w.grid.force_state_count(i!=0);
                         counts[i]=views[i].build(w.players[0].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                        if i!=0 {
+                            assert_eq!(views[i].state_count,views[i].runs.iter().map(|r|r.len()).sum::<usize>());
+                        }
                     }
                     assert_eq!(counts,[counts[0];3]);
                     for i in 1..3{

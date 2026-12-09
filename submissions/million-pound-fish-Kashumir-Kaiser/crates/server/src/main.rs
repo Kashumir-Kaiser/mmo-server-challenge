@@ -4,6 +4,7 @@
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
 //!   TIDE_AOI_BATCH 0 (default), 32 or 64 contiguous candidate lanes
+//!   TIDE_STATE_COUNT runs (default) or mask (accumulate exact visible count during AOI)
 //!   TIDE_GRID_SORT comparison (default), radix, radix-fused, hierarchical, radix-parallel, or hierarchical-parallel
 //!   TIDE_GRID_LOOKUP direct (default), binary, bitmap, or persistent (row-relative reuse)
 //!   TIDE_GRID_RECORD full (default), compact, incremental, or packed (experimental)
@@ -64,6 +65,7 @@
 //!   TIDE_RANK_BOARD sort (default) or top (borrowed exact top ten)
 //!   TIDE_FISH_TABLES off (default) or on (exact catalog-derived lookup tables)
 //!   TIDE_REL_BODY vec (default), inline, or slab (inline plus shared chunks)
+//!   TIDE_REL_EVENT_MOVE off (default), single, or shared (transfer fully framed event buffers)
 //!   TIDE_RX_FLAT_REORDER off (default) or on (bounded descending flat buffer)
 //!   TIDE_RX_INDEX hash (default) or direct (validated cookie-index cache)
 //!   TIDE_RX_IDLE_INDEX off (default) or on (lazy exact timeout deadlines)
