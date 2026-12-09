@@ -20,7 +20,7 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_GRID_SORT": "compari
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon", "TIDE_FAN_TILE": "64", "TIDE_WORLD_INDEX": "hash", "TIDE_GRID_LIVE": "off", "TIDE_SHARED_AOI": "0", "TIDE_GROUP_AOI": "0",
-           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_PLANNED_PACK": "off", "TIDE_REL_ACK_FAST": "off", "TIDE_TX_SCATTER": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_FISH_DEADLINES": "tree", "TIDE_FISH_MEMBERS": "vec", "TIDE_FISH_DEPARTED": "tokens", "TIDE_FISH_CREW_SCRATCH": "vec", "TIDE_FISH_INVITES": "hash", "TIDE_ACCOUNT_KEYS": "text", "TIDE_PROGRESS_ROWS": "dense", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_RX_IDLE_INDEX": "off", "TIDE_RX_BATCH_CLOCK": "off", "TIDE_RX_READY_ONLY": "off", "TIDE_GRID_PARALLEL": "0", "TIDE_WORD_FAST": "off"}
+           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_PLANNED_PACK": "off", "TIDE_REL_ACK_FAST": "off", "TIDE_TX_SCATTER": "off", "TIDE_TX_QUEUED_SCATTER": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_FISH_DEADLINES": "tree", "TIDE_FISH_MEMBERS": "vec", "TIDE_FISH_DEPARTED": "tokens", "TIDE_FISH_CREW_SCRATCH": "vec", "TIDE_FISH_INVITES": "hash", "TIDE_ACCOUNT_KEYS": "text", "TIDE_PROGRESS_ROWS": "dense", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_RX_IDLE_INDEX": "off", "TIDE_RX_BATCH_CLOCK": "off", "TIDE_RX_READY_ONLY": "off", "TIDE_GRID_PARALLEL": "0", "TIDE_WORD_FAST": "off"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -81,6 +81,9 @@ PROFILES = {
     "rel-ack-planned": {"TIDE_REL_ACK_FAST": "on", "TIDE_UDP_SPLIT_RELIABLE": "on", "TIDE_TX_PLANNED_PACK": "on", "TIDE_TX_RESEND_HINT": "on"},
     "tx-direct-pools": {"TIDE_TX_DIRECT_PACK": "on", "TIDE_TX_SIZE_CLASSES": "on"},
     "tx-scatter": {"TIDE_TX_SCATTER": "on"},
+    "tx-queued-scatter": {"TIDE_TX_QUEUED_SCATTER": "on"},
+    "tx-queued-scatter-rings": {"TIDE_TX_QUEUED_SCATTER": "on", "TIDE_TX_RING": "32", "TIDE_TX_SHARDED_POOL": "on"},
+    "tx-queued-scatter-combined": {"TIDE_TX_QUEUED_SCATTER": "on", "TIDE_TX_PLANNED_PACK": "on", "TIDE_UDP_SPLIT_RELIABLE": "on", "TIDE_REL_ACK_FAST": "on", "TIDE_TX_RESEND_HINT": "on", "TIDE_TX_RING": "32", "TIDE_TX_SHARDED_POOL": "on"},
     "net-stats-batch": {"TIDE_NET_STATS_BATCH": "on"},
     "tx-resend-hint": {"TIDE_TX_RESEND_HINT": "on"},
     "fish-recycle": {"TIDE_FISH_RECYCLE": "on"},
@@ -441,6 +444,8 @@ def self_test():
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
+    p.add_argument("--list-profiles", action="store_true",
+                   help="print the complete defaults and named profile overrides as JSON; no binaries needed")
     p.add_argument("--profiles", nargs="+", choices=PROFILES,
                    default=["default", "reference"])
     p.add_argument("--seeds", nargs="+", type=positive, default=[42])
@@ -479,6 +484,9 @@ def main():
                    default=ENTRY / "results/optimization" /
                    dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     args = p.parse_args()
+    if args.list_profiles:
+        print(json.dumps({"defaults": DEFAULT, "profiles": PROFILES}, indent=2, sort_keys=True))
+        return 0
     if args.self_test:
         self_test()
         return 0

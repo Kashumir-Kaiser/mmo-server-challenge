@@ -961,6 +961,7 @@ impl World {
         let players = &self.players;
         let cold=&self.cold;
         let grid = &self.grid;
+        let queued_snapshot=crate::udp::prepare_queued_snapshot(&grid.wire);
         let tick = self.tick;
         let mode=self.fanout_mode;
         let process=|i:usize,v:&mut View|->(u64,usize) {
@@ -976,6 +977,7 @@ impl World {
                         &v.tail,
                         &grid.wire,
                         &v.runs,
+                        queued_snapshot.as_ref(),
                         tick,
                         stats,
                     ),

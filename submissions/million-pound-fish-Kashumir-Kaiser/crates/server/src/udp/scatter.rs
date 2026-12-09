@@ -8,11 +8,12 @@ use std::{mem::size_of,os::fd::AsRawFd,ops::Range,ptr};
 const RECORD:usize=13;
 const STATE_HEADER:usize=9;
 const FIT:usize=(DGRAM_MAX-DATA_HDR-STATE_HEADER)/RECORD;
-const MIN_RECORDS:usize=256;
+pub(super) const MIN_RECORDS:usize=256;
 const MAX_RUNS:usize=32;
 // Each segment has one header, at most one ordinary record span plus
 // extra splits across run boundaries, and optional padding. Tail once.
-const MAX_IOVS:usize=3*MAX_SEGS+MAX_RUNS+2;
+pub(super) const MAX_IOVS:usize=3*MAX_SEGS+MAX_RUNS+2;
+pub(super) const QUEUED_TAIL:usize=64;
 static ZEROES:[u8;DGRAM_MAX]=[0;DGRAM_MAX];
 
 pub(super) struct Plan {
@@ -145,10 +146,76 @@ impl Plan {
     }
 }
 
+// Queue only ownership, offsets and initialized headers; never queue
+// raw pointers. The sender constructs iovecs after taking the batch,
+// and keeps the Arc-backed immutable tick snapshot live through sendmmsg.
+// The bounded run/normal tail arrays require no separate allocations.
+pub(super) struct OwnedPlan {
+    plan:Plan,
+    records:Arc<Vec<[u8;RECORD]>>,
+    runs:[Range<usize>;MAX_RUNS],
+    run_count:usize,
+    tail:[u8;QUEUED_TAIL],
+    tail_len:usize,
+}
+impl OwnedPlan {
+    pub(super) fn new(plan:Plan,records:&Arc<Vec<[u8;RECORD]>>,
+                      runs:&[Range<usize>],tail:&[u8])->Self {
+        assert!(runs.len()<=MAX_RUNS&&tail.len()<=QUEUED_TAIL);
+        let mut owned_runs=std::array::from_fn(|_|0..0);
+        owned_runs[..runs.len()].clone_from_slice(runs);
+        let mut owned_tail=[0;QUEUED_TAIL];
+        owned_tail[..tail.len()].copy_from_slice(tail);
+        Self{plan,records:Arc::clone(records),runs:owned_runs,
+            run_count:runs.len(),tail:owned_tail,tail_len:tail.len()}
+    }
+    pub(super) fn segs(&self)->usize{self.plan.segs}
+    pub(super) fn total(&self)->usize{self.plan.total}
+    pub(super) fn parts<'a>(&'a self,emit:impl FnMut(&'a[u8])){
+        self.plan.parts(&self.records,&self.runs[..self.run_count],&self.tail[..self.tail_len],emit);
+    }
+    pub(super) fn materialize(&self)->Vec<u8>{
+        let mut buf=Vec::with_capacity(self.total());
+        self.parts(|part|buf.extend_from_slice(part));
+        debug_assert_eq!(buf.len(),self.total());
+        buf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tide::proto::S_TICK_END;
+    #[test]
+    fn owned_scatter_keeps_snapshot_alive_and_matches_contiguous_packer(){
+        let n=MAX_SEGS*FIT-17;
+        let mut current:Vec<[u8;RECORD]>=(0..n+16).map(|i|
+            std::array::from_fn(|j|((i*17+j*31)%251) as u8)).collect();
+        let snapshot=Arc::new(current.clone());
+        let hdr=(11,22,33,44);
+        let mut tail=vec![19,0,S_TICK_END];
+        tail.extend_from_slice(&33u32.to_le_bytes());
+        tail.extend_from_slice(&7u32.to_le_bytes());
+        tail.extend_from_slice(&1f32.to_le_bytes());
+        tail.extend_from_slice(&2f32.to_le_bytes());
+        tail.extend_from_slice(&[0,0]);
+        let runs=[0..n/3,n/3+3..n/2,n/2..n+3];
+        let count=runs.iter().map(|r|r.len()).sum();
+        let plan=Plan::new(hdr,count,&runs,&tail).unwrap();
+        let queued=OwnedPlan::new(plan,&snapshot,&runs,&tail);
+        let mut pk=Packer::new(Vec::new(),hdr);
+        pk.state_counted(&current,&runs,hdr.2,count,false);pk.unrel(&tail);
+        let (expected,segs)=pk.finish();
+        assert_eq!(Arc::strong_count(&snapshot),2);
+        drop(snapshot);
+        current.fill([0xff;RECORD]);
+        tail.fill(0);
+        let mut parts=0;
+        queued.parts(|_|parts+=1);
+        assert!(parts<=MAX_IOVS);
+        assert_eq!(queued.segs(),segs);
+        assert_eq!(queued.materialize(),expected);
+    }
     #[test]
     fn scatter_parts_match_owned_gso_packing() {
         let records:Vec<_>=(0..MAX_SEGS*FIT+64).map(|i|[i as u8;RECORD]).collect();

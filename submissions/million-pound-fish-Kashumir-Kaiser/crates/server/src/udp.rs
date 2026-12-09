@@ -50,6 +50,7 @@ struct UdpTuning {
     ring_capacity:usize,
     direct_pack:bool,
     planned_pack:bool,
+    queued_scatter:bool,
     ack_fast:bool,
     scatter:bool,
     batch_stats:bool,
@@ -95,6 +96,7 @@ impl UdpTuning {
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
             planned_pack:flag("TIDE_TX_PLANNED_PACK"),
+            queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
@@ -1298,6 +1300,8 @@ thread_local! {
 enum PacketBuf {
     Own(Vec<u8>),
     Shared { bytes: Arc<Vec<u8>>, range: std::ops::Range<usize> },
+    #[cfg(target_os="linux")]
+    Scatter(Box<scatter::OwnedPlan>),
 }
 impl PacketBuf {
     #[inline]
@@ -1305,6 +1309,8 @@ impl PacketBuf {
         match self {
             Self::Own(v) => v,
             Self::Shared { bytes,range } => &bytes[range.clone()],
+            #[cfg(target_os="linux")]
+            Self::Scatter(_)=>unreachable!("scatter is not contiguous"),
         }
     }
     fn recycle(self) -> Option<Vec<u8>> {
@@ -1313,6 +1319,8 @@ impl PacketBuf {
             // Exactly one owner can recover the original allocation, even
             // if chunks are completed concurrently by different workers.
             Self::Shared { bytes,.. } => Arc::into_inner(bytes),
+            #[cfg(target_os="linux")]
+            Self::Scatter(_)=>None,
         }
     }
 }
@@ -1544,6 +1552,25 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let mut iovs = [const { MaybeUninit::<libc::iovec>::uninit() }; BATCH];
     let mut cmsgs = [const { MaybeUninit::<[u64; 4]>::uninit() }; BATCH];
     let mut msgs = [const { MaybeUninit::<libc::mmsghdr>::uninit() }; BATCH];
+    // The normal contiguous batch keeps its original stack iovecs. For
+    // queued scatter, build all fragment descriptors before taking any
+    // pointers into the scratch vector, so no later push can move them.
+    let scatter_count=q.iter().filter(|o|matches!(&o.buf,PacketBuf::Scatter(_))).count();
+    let mut fragments=Vec::<libc::iovec>::with_capacity(scatter_count*scatter::MAX_IOVS);
+    let mut fragment_ranges=[(0usize,0usize);BATCH];
+    if scatter_count!=0 {
+        for (i,o) in q.iter().enumerate() {
+            if let PacketBuf::Scatter(plan)=&o.buf {
+                let start=fragments.len();
+                plan.parts(|part|fragments.push(libc::iovec{
+                    iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
+                }));
+                let len=fragments.len()-start;
+                assert!(len>0&&len<=scatter::MAX_IOVS);
+                fragment_ranges[i]=(start,len);
+            }
+        }
+    }
     for (i, o) in q.iter().enumerate() {
         // sockaddr_storage is aligned/sized for both Internet address
         // families; msg_namelen limits the kernel read to the written type.
@@ -1571,15 +1598,22 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
                 size_of::<libc::sockaddr_in6>()
             }
         };
-        let iov = iovs[i].write(libc::iovec {
-            iov_base: o.buf.bytes().as_ptr() as *mut _,
-            iov_len: o.buf.bytes().len(),
-        });
+        let (first,len)=fragment_ranges[i];
+        let (iov,iov_len)=if len!=0 {
+            // Initialized, immovable descriptor range. The underlying
+            // records, header and tail are owned by q for this syscall.
+            (fragments[first..first+len].as_mut_ptr(),len)
+        }else{
+            let bytes=o.buf.bytes();
+            (iovs[i].write(libc::iovec{
+                iov_base:bytes.as_ptr() as *mut _,iov_len:bytes.len(),
+            }) as *mut libc::iovec,1)
+        };
         let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
         h.msg_name = addr.cast();
         h.msg_namelen = addr_len as libc::socklen_t;
         h.msg_iov = iov;
-        h.msg_iovlen = 1;
+        h.msg_iovlen = iov_len as _;
         if o.segs > 1 {
             // Linux ancillary headers require alignment; u64 backing words
             // supply it on our Linux targets. The initialized storage is
@@ -1609,8 +1643,21 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
                 (q.len() - done) as u32, 0)
         };
         if r <= 0 {
-            if r < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                continue;
+            if r<0 {
+                let err=std::io::Error::last_os_error();
+                if err.kind()==ErrorKind::Interrupted{continue;}
+                // sendmmsg with zero progress cannot have sent the
+                // failing message. On a layout-specific kernel rejection,
+                // retry only that scatter message as contiguous bytes.
+                // EAGAIN and other errors keep the original drop policy.
+                if matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
+                    if let PacketBuf::Scatter(plan)=&q[done].buf {
+                        let owned=Out{sock:q[done].sock,addr:q[done].addr,
+                            buf:PacketBuf::Own(plan.materialize()),segs:q[done].segs};
+                        let (d,b)=send_chunk(sock,std::slice::from_ref(&owned));
+                        if d==0{bytes+=b;done+=1;continue;}
+                    }
+                }
             }
             break;
         }
@@ -1922,6 +1969,19 @@ impl Packer {
     }
 }
 
+// One immutable copy of the authoritative encoded wire rows per tick.
+// It is shared by eligible queued views and survives the next rebuild
+// even when channel-based senders have not yet finished this tick.
+// Do not allocate it in the default/inline/portable configurations.
+pub(crate) fn prepare_queued_snapshot(records:&[[u8;13]])->Option<Arc<Vec<[u8;13]>>> {
+    #[cfg(target_os="linux")]
+    if tuning().queued_scatter&&async_senders()>0&&records.len()>=scatter::MIN_RECORDS {
+        return Some(Arc::new(records.to_vec()));
+    }
+    let _=records;
+    None
+}
+
 /// Queue one tick's output for a client and send it: reliable messages
 /// (`events`, the shared broadcast chunks, `rel`) are added to the client's
 /// resend queue, then everything due goes out with the unreliable snapshot.
@@ -1934,6 +1994,7 @@ pub fn send_tick(
     unrel: &[u8],
     records: &[[u8; 13]],
     runs: &[std::ops::Range<usize>],
+    queued_snapshot:Option<&Arc<Vec<[u8;13]>>>,
     tick: u32,
     stats: &NetStats,
 ) -> u64 {
@@ -1972,8 +2033,11 @@ pub fn send_tick(
     }
     let recv_next=if split{s.mailbox.recv_next.load(Ordering::Acquire)}else{st.rx.next};
     let hdr=(s.id,recv_next,tick,st.next_seq);
+    #[cfg(not(target_os="linux"))]
+    let _=queued_snapshot;
     #[cfg(target_os="linux")]
-    if options.scatter&&async_senders()==0&&st.out.iter().skip(skip).all(|m|
+    if (options.scatter&&async_senders()==0||
+        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&st.out.iter().skip(skip).all(|m|
         m.sent_tick!=NEVER&&tick.wrapping_sub(m.sent_tick)<RESEND_TICKS) {
         if let Some(plan)=scatter::Plan::new(hdr,state_count,runs,unrel) {
             if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
@@ -1984,9 +2048,16 @@ pub fn send_tick(
                 st.resend.record(tick,wait);
             }
             drop(st);
-            // Borrow grid records only during sendmsg. The normal owned
-            // queue remains the fallback for syscall errors, and is the
-            // only path for asynchronous senders or a reliable prefix.
+            if let Some(snapshot)=queued_snapshot {
+                let plan=Box::new(scatter::OwnedPlan::new(plan,snapshot,runs,unrel));
+                let total=plan.total() as u64;
+                let segs=plan.segs();
+                TX.with(|tx|tx.borrow_mut().push(s.sock,Out{sock:s.sock,addr:s.addr,
+                    buf:PacketBuf::Scatter(plan),segs},stats));
+                return total;
+            }
+            // Borrow grid records only during synchronous sendmsg. Due
+            // reliable prefixes and ineligible snapshots still use Packer.
             if let Some(n)=plan.send(&sockets()[s.sock],s.addr,records,runs,unrel) {
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
                 return plan.total as u64;
