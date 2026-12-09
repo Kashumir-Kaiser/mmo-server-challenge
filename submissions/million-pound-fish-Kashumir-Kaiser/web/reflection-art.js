@@ -28,9 +28,24 @@ export function withWaterClip(g,view,draw){
  g.save();
  try{
   g.beginPath();
-  for(const c of view.chunks)for(let i=0;i<c.runs.length;i+=4)
-   g.rect(c.x+c.runs[i],c.y+c.runs[i+1],c.runs[i+2],c.runs[i+3]);
-  g.clip();draw();
+  if(view.usePath&&typeof Path2D==='function'){
+   // Path2D is immutable by convention after construction. Both
+   // reflection passes share the identical screen-space rectangles.
+   // No cached path survives a changed viewport or terrain window.
+   let path=view.clipPath;
+   if(!path){
+    path=new Path2D();
+    for(const c of view.chunks)for(let i=0;i<c.runs.length;i+=4)
+     path.rect(c.x+c.runs[i],c.y+c.runs[i+1],c.runs[i+2],c.runs[i+3]);
+    view.clipPath=path;
+   }
+   g.clip(path);
+  }else{
+   for(const c of view.chunks)for(let i=0;i<c.runs.length;i+=4)
+    g.rect(c.x+c.runs[i],c.y+c.runs[i+1],c.runs[i+2],c.runs[i+3]);
+   g.clip();
+  }
+  draw();
  }finally{g.restore();}
  return true;
 }

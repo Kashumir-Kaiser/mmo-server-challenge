@@ -20,7 +20,7 @@ import {createDomesticPlan,domesticItems,paintDomesticAnimal,paintDomesticFixtur
 import {createWildlifePlan,visibleWildlife,paintWildlife} from './wildlife-art.js';
 import {paintQuayDetail} from './quay-art.js';
 import {createGullPlan,visibleCoastalGulls,createGullArt,paintGullSplash} from './gull-art.js';
-import {createSceneryIndex,visibleScenery} from './scenery-index.js';
+import {createSceneryIndex,visibleScenery,createSceneryQuery,createChunkWindow} from './scenery-index.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory,paintWildGround} from './vegetation-art.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame} from './ambient-art.js';
 import {createShadowPlan,paintShadowChunk} from './shadow-art.js';
@@ -43,7 +43,11 @@ export const CAST_MS = 760;
 const hash = (x,y) => (Math.imul(x+17, 374761393) ^ Math.imul(y+31, 668265263)) >>> 0;
 const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w,height:h});
 
-export function createWorldArt(ctx, mask, village) {
+export function createWorldArt(ctx, mask, village, renderMode='reference') {
+  // Display-only experiments, isolated from the simulation and protocol.
+  const cacheScenery=renderMode==='scenery'||renderMode==='cached';
+  const cacheChunks=renderMode==='chunks'||renderMode==='cached';
+  const cachePaths=renderMode==='paths'||renderMode==='cached';
   let W = 384, H = 256;
   const masterArt=createMasterArt(),speciesArt=createSpeciesArt(),schoolArt=createSchoolArt();
   const atlas = canvas(512,1280), a = atlas.getContext('2d');
@@ -546,6 +550,9 @@ export function createWorldArt(ctx, mask, village) {
     }
     return items;
   })());
+  const sceneryQuery=cacheScenery?createSceneryQuery(scenery):null;
+  const chunkWindow=cacheChunks?createChunkWindow(chunk):null;
+  let reflectionCache=null;
   function drawMarketStall(g,x,y,v){
     const r=(u,w,a,b,c)=>{g.fillStyle=c;g.fillRect(x+u,y+w,a,b);},colors=['#b46754','#5a9292','#c0a15f'],c=colors[v%3];
     r(3,8,2,22,'#76573c');r(25,8,2,22,'#76573c');r(1,5,29,6,'#6c5442');r(2,2,27,7,c);
@@ -675,24 +682,37 @@ export function createWorldArt(ctx, mask, village) {
     light.sun.alpha*=1-.82*light.weather.cloud;
     lightNow=now;visibleLamps.length=0;visibleGulls.length=0;seenAmbient.clear();
     const sceneItems=[];seenScenery.clear();seenDomestic.clear();seenWildlife.clear();
-    const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;}
+    const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;chunkWindow?.reset();sceneryQuery?.reset();reflectionCache=null;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
     ctx.imageSmoothingEnabled=false;ctx.fillStyle='#102d37';ctx.fillRect(0,0,W,H);
     // Keep every visible chunk resident until its animated pass completes.
     const x0=Math.max(0,Math.floor(-ox/size)),x1=Math.min(49,Math.floor((W-1-ox)/size));
     const y0=Math.max(0,Math.floor(-oy/size)),y1=Math.min(49,Math.floor((H-1-oy)/size));
-    for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)ctx.drawImage(chunk(cx,cy),cx*size+ox,cy*size+oy);
+    const window=chunkWindow?.get(x0,x1,y0,y1);
+    const frameChunk=window?window.at:(cx,cy)=>chunks.get(cy*64+cx);
+    for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)ctx.drawImage(window?window.at(cx,cy):chunk(cx,cy),cx*size+ox,cy*size+oy);
+    if(!deep)sceneryQuery?.begin(ox,oy,W,H,x0,x1,y0,y1);
     reflectionView=null;
     if(!deep){
-      const visible=[];
-      for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++){
-        const c=chunks.get(cy*64+cx);if(c.reflectionRuns.length)visible.push({cx,cy,x:cx*size+ox,y:cy*size+oy,runs:c.reflectionRuns,glints:c.glints});
+      // A cached chunk window cannot be evicted between identical
+      // frames. Reflection geometry is static; lighting and motion
+      // still use the current clock and current draw budgets.
+      if(window&&reflectionCache&&reflectionCache.window===window&&
+          reflectionCache.ox===ox&&reflectionCache.oy===oy&&reflectionCache.W===W&&reflectionCache.H===H){
+        reflectionView=reflectionCache.view;
+      }else{
+        const visible=[];
+        for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++){
+          const c=frameChunk(cx,cy);if(c.reflectionRuns.length)visible.push({cx,cy,x:cx*size+ox,y:cy*size+oy,runs:c.reflectionRuns,glints:c.glints});
+        }
+        if(visible.length)reflectionView={chunks:visible,ox,oy,W,H,usePath:cachePaths};
+        reflectionCache=window?{window,ox,oy,W,H,view:reflectionView}:null;
       }
-      if(visible.length){reflectionView={chunks:visible,ox,oy,W,H};drawStaticReflections(now);}
+      if(reflectionView)drawStaticReflections(now);
     }
     // Project over ground before any characters or scenery; static shadow
     // rasters share the existing chunk lifetime and do not need canvases.
-    if(!deep&&light.sun.alpha>.002)for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)paintShadowChunk(ctx,chunks.get(cy*64+cx),shadowPlan,cx,cy,ox,oy,light.sun);
+    if(!deep&&light.sun.alpha>.002)for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++)paintShadowChunk(ctx,frameChunk(cx,cy),shadowPlan,cx,cy,ox,oy,light.sun);
     skyView=deep?null:{now,x,y,ox,oy,W,H,clock};
     if(skyView)schoolArt.ocean.sky(ctx,now,x,y,ox,oy,W,H,light.night,true,light.weather);
     const seaPhase=Math.floor(now/220);let rainImpacts=0;
@@ -724,7 +744,7 @@ export function createWorldArt(ctx, mask, village) {
     // No tile mask calls or terrain generation during the animated overlay pass.
     // Only cached candidates from visible chunks, with screen culling.
     for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++){
-      const c=chunks.get(cy*64+cx),bx=cx*size+ox,by=cy*size+oy;
+      const c=frameChunk(cx,cy),bx=cx*size+ox,by=cy*size+oy;
       if(deep)for(const anchor of c.deep)deepArt.animate(ctx,anchor,bx,by,now,W,H);
       else {
         for(const anchor of c.ambient)coastArt.surface(ctx,anchor,bx,by,now,light,W,H);
@@ -751,7 +771,7 @@ export function createWorldArt(ctx, mask, village) {
             if(animal)paintDomesticAnimal(ctx,a,p,x,y);else paintDomesticFixture(ctx,a,x,y,now,light);
           }});
         }
-        for(const v of visibleScenery(scenery,cx,cy,seenScenery,ox,oy,W,H)){
+        for(const v of sceneryQuery?sceneryQuery.at(cx,cy):visibleScenery(scenery,cx,cy,seenScenery,ox,oy,W,H)){
           const {item,x:px,y:py,foot}=v,plant=item.plant;
           if(item.kind==='lamp'&&light.lamp>0)visibleLamps.push({x:px,y:py,seed:item.seed});
           if(!v.body)continue;

@@ -22,6 +22,13 @@ BUILD_VARIANTS = {
     "accounts-inline": {"target_dir": "target/ab-inline", "cargo_args": ["build", "--release", "-p", "tide-server"], "binary": "target/ab-inline/release/tide-server"},
     "accounts-compact": {"target_dir": "target/ab-compact", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "compact-accounts"], "binary": "target/ab-compact/release/tide-server"},
 }
+BROWSER_VARIANTS = {
+    "render-reference": {"query": "?render=reference", "description": "original renderer"},
+    "render-scenery": {"query": "?render=scenery", "description": "exact viewport and padded scenery cache"},
+    "render-chunks": {"query": "?render=chunks", "description": "visible chunk window and reflection geometry reuse"},
+    "render-paths": {"query": "?render=paths", "description": "shared Path2D water clip"},
+    "render-cached": {"query": "?render=cached", "description": "all three render caches"},
+}
 DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_GRID_SORT": "comparison", "TIDE_GRID_SORT_MIN": "4096",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_MEM_DEPARTURES": "reference", "TIDE_CELL_BOUNDS": "off",
@@ -479,7 +486,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--list-profiles", action="store_true",
-                   help="print defaults, named profile overrides and build variants as JSON; no binaries needed")
+                   help="print defaults, named profile overrides, build and browser variants as JSON; no binaries needed")
     p.add_argument("--profiles", nargs="+", choices=PROFILES,
                    default=["default", "reference"])
     p.add_argument("--seeds", nargs="+", type=positive, default=[42])
@@ -519,7 +526,7 @@ def main():
                    dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     args = p.parse_args()
     if args.list_profiles:
-        print(json.dumps({"defaults": DEFAULT, "profiles": PROFILES, "build_variants": BUILD_VARIANTS}, indent=2, sort_keys=True))
+        print(json.dumps({"defaults": DEFAULT, "profiles": PROFILES, "build_variants": BUILD_VARIANTS, "browser_variants": BROWSER_VARIANTS}, indent=2, sort_keys=True))
         return 0
     if args.self_test:
         self_test()

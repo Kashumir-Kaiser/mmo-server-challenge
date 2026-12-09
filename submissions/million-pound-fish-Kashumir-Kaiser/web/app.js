@@ -846,7 +846,11 @@ setInterval(() => {
   if (!nearby.length)
     $("neighbors").textContent = "No other anglers in sight.";
 }, 250);
-const art = createWorldArt(ctx, mask, village);
+// Local browser A/B mode; never sent to the server. Unknown values
+// preserve the original renderer.
+const requestedRender=new URLSearchParams(location.search).get('render');
+const renderMode=['scenery','chunks','paths','cached'].includes(requestedRender)?requestedRender:'reference';
+const art = createWorldArt(ctx, mask, village, renderMode);
 const pack=fieldPack($,art);pack.reset();
 const nameFor=id=>id===me?"You":peers.get(id)?.name||"Angler "+id;
 const crewUI=createCrewUI($,nameFor);
