@@ -2,7 +2,8 @@
 //!
 //! Build alternatives: --features compact-accounts (lazy optional account records),
 //!   udp-mailbox-isolated (64-byte writer-local frontier alignment),
-//!   udp-queue-soa (separate reliable metadata and payload rings).
+//!   udp-queue-soa (separate reliable metadata and payload rings),
+//!   udp-lazy-reorder (allocate reorder container only after first sequence gap).
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
 //!   TIDE_AOI_BATCH 0 (default), 32 or 64 contiguous candidate lanes
@@ -46,6 +47,7 @@
 //!   TIDE_REL_ACK_FAST off (default) or on (split-reliable frontier fast paths)
 //!   TIDE_REL_ACK_OWNER off (default) or on (single-writer release store, skip empty TX ACK read)
 //!   TIDE_REL_ACK_CLEAR off (default) or on (whole covered contiguous reliable queue)
+//!   TIDE_REL_SCAN scalar (default), auto (AVX2 if SoA and supported), or avx2 (requires both)
 //!   TIDE_TX_SINGLE_PACK off (default) or on (exact quiet single-datagram layout)
 //!   TIDE_TX_SCATTER off (default) or on (Linux inline dense snapshots)
 //!   TIDE_TX_QUEUED_SCATTER off (default) or on (Linux async shared tick snapshots)

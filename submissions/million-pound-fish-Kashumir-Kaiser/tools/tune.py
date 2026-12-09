@@ -115,6 +115,8 @@ GROUPS = {
     "ack-fast": [{"TIDE_REL_ACK_FAST": k,"TIDE_UDP_SPLIT_RELIABLE": "on"} for k in ("off","on")],
     "ack-owner": [{"TIDE_REL_ACK_OWNER": k,"TIDE_REL_ACK_FAST": f,"TIDE_UDP_SPLIT_RELIABLE": "on"} for k in ("off","on") for f in ("off","on")],
     "ack-clear": [{"TIDE_REL_ACK_CLEAR": k} for k in ("off","on")],
+    # Auto is safe on all builds; select udp-queue-soa for actual SIMD.
+    "rel-scan": [{"TIDE_REL_SCAN": k} for k in ("scalar","auto")],
     "quiet-pack": [{"TIDE_TX_SINGLE_PACK": s,"TIDE_TX_PLANNED_PACK": p} for s in ("off","on") for p in ("off","on")],
     "queues": [
         {"TIDE_TX_QUEUE": q,"TIDE_TX_RING": ring,"TIDE_TX_SHARDED_POOL": pool}

@@ -78,6 +78,7 @@ struct UdpTuning {
     ack_clear:bool,
     single_pack:bool,
     event_move:EventMove,
+    rel_scan_avx2:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -120,6 +121,11 @@ impl UdpTuning {
             ack_clear:flag("TIDE_REL_ACK_CLEAR"),
             single_pack:flag("TIDE_TX_SINGLE_PACK"),
             event_move:EventMove::configured(),
+            rel_scan_avx2:match std::env::var("TIDE_REL_SCAN").as_deref().unwrap_or("scalar"){
+                "scalar"=>false,"auto"=>rel_avx2_available(),
+                "avx2"=>{assert!(rel_avx2_available(),"TIDE_REL_SCAN=avx2 requires udp-queue-soa and AVX2");true}
+                v=>panic!("unknown TIDE_REL_SCAN={v}; use scalar, auto or avx2"),
+            },
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
             resend_hint:flag("TIDE_TX_RESEND_HINT"),
@@ -299,6 +305,85 @@ struct RelOut {
 #[repr(C)]
 struct RelMeta {seq:u32,sent_tick:u32}
 
+fn rel_avx2_available()->bool {
+    #[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
+    {std::is_x86_feature_detected!("avx2")}
+    #[cfg(not(all(feature="udp-queue-soa",target_arch="x86_64")))]
+    {false}
+}
+
+// Four repr(C) metadata rows occupy eight u32 lanes. Odd lanes hold
+// timestamps; even lanes are ignored. Compare unsigned wrapping ages
+// by flipping the sign bit before the signed AVX2 comparison.
+#[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
+#[inline]
+#[target_feature(enable="avx2")]
+unsafe fn rel_masks4(rows:&[RelMeta],tick:u32,track:bool)->(u32,u32){
+    use std::arch::x86_64::*;
+    assert!(rows.len()>=4);
+    let values=unsafe{_mm256_loadu_si256(rows.as_ptr().cast::<__m256i>())};
+    let age=_mm256_sub_epi32(_mm256_set1_epi32(tick as i32),values);
+    let sign=_mm256_set1_epi32(i32::MIN);
+    let threshold=_mm256_set1_epi32((RESEND_TICKS^0x8000_0000) as i32);
+    let young=_mm256_cmpgt_epi32(threshold,_mm256_xor_si256(age,sign));
+    let never=_mm256_cmpeq_epi32(values,_mm256_set1_epi32(NEVER as i32));
+    let quiet=_mm256_andnot_si256(never,young);
+    let bits=(_mm256_movemask_ps(_mm256_castsi256_ps(quiet)) as u32>>1)&0x55;
+    let mask=(bits&1)|((bits>>1)&2)|((bits>>2)&4)|((bits>>3)&8);
+    let max_age=if track&&mask!=0 {
+        // All non-quiet and sequence lanes contribute zero. The
+        // largest quiet age gives the smallest remaining resend wait.
+        let odd=_mm256_setr_epi32(0,-1,0,-1,0,-1,0,-1);
+        let q=_mm256_and_si256(age,_mm256_and_si256(quiet,odd));
+        let halves=_mm_max_epu32(_mm256_castsi256_si128(q),_mm256_extracti128_si256::<1>(q));
+        let folded=_mm_max_epu32(halves,_mm_shuffle_epi32::<0x4e>(halves));
+        _mm_extract_epi32::<1>(folded) as u32
+    }else{0};
+    (mask,max_age)
+}
+
+#[inline]
+fn rel_quiet(sent:u32,tick:u32)->bool {
+    sent!=NEVER&&tick.wrapping_sub(sent)<RESEND_TICKS
+}
+
+#[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
+#[target_feature(enable="avx2")]
+unsafe fn rel_quiet_slice(rows:&[RelMeta],tick:u32)->bool{
+    let mut blocks=rows.chunks_exact(4);
+    for block in &mut blocks {
+        if unsafe{rel_masks4(block,tick,false)}.0!=15{return false;}
+    }
+    blocks.remainder().iter().all(|m|rel_quiet(m.sent_tick,tick))
+}
+
+#[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
+#[target_feature(enable="avx2")]
+unsafe fn rel_emit_slice(rows:&mut[RelMeta],offset:usize,bodies:&VecDeque<Body>,
+                        tick:u32,track:bool,next_wait:&mut u32,
+                        emit:&mut impl FnMut(u32,&[u8])){
+    let mut blocks=rows.chunks_exact_mut(4);
+    let mut at=offset;
+    for block in &mut blocks{
+        let (quiet,max_age)=unsafe{rel_masks4(block,tick,track)};
+        if track&&quiet!=0{*next_wait=(*next_wait).min(RESEND_TICKS-max_age);}
+        let mut due=(!quiet)&15;
+        while due!=0 {
+            let lane=due.trailing_zeros() as usize;
+            due&=due-1;
+            let m=&mut block[lane];
+            emit(m.seq,bodies[at+lane].bytes());m.sent_tick=tick;
+        }
+        at+=4;
+    }
+    for (i,m) in blocks.into_remainder().iter_mut().enumerate(){
+        let age=tick.wrapping_sub(m.sent_tick);
+        if rel_quiet(m.sent_tick,tick) {
+            if track{*next_wait=(*next_wait).min(RESEND_TICKS-age);}
+        }else{emit(m.seq,bodies[at+i].bytes());m.sent_tick=tick;}
+    }
+}
+
 #[derive(Default)]
 struct RelQueue {
     #[cfg(not(feature="udp-queue-soa"))]
@@ -362,16 +447,41 @@ impl RelQueue {
         {self.meta.clear();self.bodies.clear();}
     }
     #[inline]
-    fn all_quiet(&self,skip:usize,tick:u32)->bool{
-        let quiet=|sent:u32|sent!=NEVER&&tick.wrapping_sub(sent)<RESEND_TICKS;
+    fn all_quiet(&self,skip:usize,tick:u32,vector:bool)->bool{
+        #[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
+        if vector {
+            let (a,b)=self.meta.as_slices();
+            let a=&a[skip.min(a.len())..];
+            // Compute the second slice's skip from the full first slice.
+            let first=self.meta.as_slices().0.len();
+            let b=&b[skip.saturating_sub(first).min(b.len())..];
+            // Startup detection (or the explicit test guard) is required.
+            return unsafe{rel_quiet_slice(a,tick)&&rel_quiet_slice(b,tick)};
+        }
+        let _=vector;
         #[cfg(not(feature="udp-queue-soa"))]
-        {self.entries.iter().skip(skip).all(|m|quiet(m.sent_tick))}
+        {self.entries.iter().skip(skip).all(|m|rel_quiet(m.sent_tick,tick))}
         #[cfg(feature="udp-queue-soa")]
-        {self.meta.iter().skip(skip).all(|m|quiet(m.sent_tick))}
+        {self.meta.iter().skip(skip).all(|m|rel_quiet(m.sent_tick,tick))}
     }
     #[inline]
     fn emit_due(&mut self,skip:usize,tick:u32,track:bool,next_wait:&mut u32,
-                mut emit:impl FnMut(u32,&[u8])){
+                vector:bool,mut emit:impl FnMut(u32,&[u8])){
+        #[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
+        if vector {
+            let (a,b)=self.meta.as_mut_slices();
+            let first=a.len();
+            let sa=skip.min(first);
+            let sb=skip.saturating_sub(first).min(b.len());
+            // Logical deque offsets remain valid even when either ring
+            // wraps at a different physical index.
+            unsafe{
+                rel_emit_slice(&mut a[sa..],sa,&self.bodies,tick,track,next_wait,&mut emit);
+                rel_emit_slice(&mut b[sb..],first+sb,&self.bodies,tick,track,next_wait,&mut emit);
+            }
+            return;
+        }
+        let _=vector;
         #[cfg(not(feature="udp-queue-soa"))]
         for m in self.entries.iter_mut().skip(skip){
             let age=tick.wrapping_sub(m.sent_tick);
@@ -452,17 +562,64 @@ impl Reorder {
     }
 }
 
+// In the lazy physical layout the common never-reordered session
+// retains only a null pointer and a mode bit. Allocate the original
+// container on the first actual gap and reuse it thereafter.
+struct ReorderSlot {
+    #[cfg(not(feature="udp-lazy-reorder"))]
+    state:Reorder,
+    #[cfg(feature="udp-lazy-reorder")]
+    state:Option<Box<Reorder>>,
+    #[cfg(feature="udp-lazy-reorder")]
+    flat:bool,
+}
+impl Default for ReorderSlot {
+    fn default()->Self{Self::new(false)}
+}
+impl ReorderSlot {
+    fn new(flat:bool)->Self{
+        #[cfg(not(feature="udp-lazy-reorder"))]
+        {Self{state:Reorder::new(flat)}}
+        #[cfg(feature="udp-lazy-reorder")]
+        {Self{state:None,flat}}
+    }
+    #[inline]
+    fn insert(&mut self,seq:u32,bytes:&[u8],mode:BodyMode){
+        #[cfg(not(feature="udp-lazy-reorder"))]
+        self.state.insert(seq,bytes,mode);
+        #[cfg(feature="udp-lazy-reorder")]
+        {
+            let flat=self.flat;
+            self.state.get_or_insert_with(||Box::new(Reorder::new(flat))).insert(seq,bytes,mode);
+        }
+    }
+    #[inline]
+    fn lowest(&self)->Option<u32>{
+        #[cfg(not(feature="udp-lazy-reorder"))]
+        {self.state.lowest()}
+        #[cfg(feature="udp-lazy-reorder")]
+        {self.state.as_deref().and_then(Reorder::lowest)}
+    }
+    #[inline]
+    fn remove(&mut self,seq:u32)->Option<Body>{
+        #[cfg(not(feature="udp-lazy-reorder"))]
+        {self.state.remove(seq)}
+        #[cfg(feature="udp-lazy-reorder")]
+        {self.state.as_deref_mut()?.remove(seq)}
+    }
+}
+
 // Shared parser/ordering algorithm used by both ownership backends.
 #[derive(Default)]
 struct RxReliable {
     next:u32,
-    ooo:Reorder,
+    ooo:ReorderSlot,
     // Exact minimum of accepted out-of-order keys in hint mode. Updated
     // only on reorder mutations, not on the common in-order arrival.
     next_pending:Option<u32>,
 }
 impl RxReliable {
-    fn new()->Self {Self{next:1,ooo:Reorder::new(tuning().flat_reorder),next_pending:None}}
+    fn new()->Self {Self{next:1,ooo:ReorderSlot::new(tuning().flat_reorder),next_pending:None}}
     fn receive(&mut self,rel:ReliableIter<'_>,conn:u32,inbox:&mut Vec<NetEv>,count:&mut u32)->bool {
         let cfg=tuning();
         self.receive_mode(rel,conn,inbox,count,cfg.fast_frame,cfg.reorder_hint,cfg.rel_body)
@@ -803,6 +960,9 @@ pub fn start(
         std::mem::size_of::<ReliableMailbox>(),std::mem::size_of::<RelQueue>(),
         if cfg!(feature="udp-queue-soa"){8}else{std::mem::size_of::<RelOut>()},
         std::mem::size_of::<Body>());
+    eprintln!("udp receive layout lazy_reorder={} local_bytes={} rx_reliable_bytes={} reorder_slot_bytes={} rel_scan_avx2={}",
+        cfg!(feature="udp-lazy-reorder"),std::mem::size_of::<Local>(),
+        std::mem::size_of::<RxReliable>(),std::mem::size_of::<ReorderSlot>(),tuning().rel_scan_avx2);
     assert!(!tuning().gro||cfg!(target_os="linux")&&std::env::var("TIDE_RX_BATCH").as_deref()!=Ok("0"),
             "TIDE_RX_GRO=on requires Linux batched receive");
     if senders > 0 {
@@ -2447,7 +2607,7 @@ pub fn send_tick(
     let _=queued_snapshot;
     #[cfg(target_os="linux")]
     if (options.scatter&&async_senders()==0||
-        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&st.out.all_quiet(skip,tick) {
+        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&st.out.all_quiet(skip,tick,options.rel_scan_avx2) {
         if let Some(layout)=scatter::Layout::new(state_count,runs,unrel) {
             if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
             if options.resend_hint {
@@ -2507,7 +2667,7 @@ pub fn send_tick(
         // VecDeque's exact-size iterator skips the acknowledged/quiet
         // prefix without traversing it. Preserve original sequence order
         // for every message due now, including the newly appended suffix.
-        st.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,|seq,bytes|pk.rel(seq,bytes));
+        st.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,options.rel_scan_avx2,|seq,bytes|pk.rel(seq,bytes));
         if options.resend_hint{st.resend.record(tick,next_wait);}
         if split {
             // Publish only after assigning the prefix and copying every
@@ -2583,8 +2743,8 @@ mod client_data_tests {
         // frames per DATA. Force gaps, a full reorder buffer, duplicates,
         // malformed bodies and finally release all accepted messages.
         for flat in [false,true] {
-            let mut a=RxReliable{next:1,ooo:Reorder::new(flat),next_pending:None};
-            let mut b=RxReliable{next:1,ooo:Reorder::new(flat),next_pending:None};
+            let mut a=RxReliable{next:1,ooo:ReorderSlot::new(flat),next_pending:None};
+            let mut b=RxReliable{next:1,ooo:ReorderSlot::new(flat),next_pending:None};
             let mut ia=Vec::new();let mut ib=Vec::new();
             let(mut ca,mut cb)=(0,0);
             let mut seqs=vec![1,3,3,7,5,2,4,6,7];
@@ -2843,6 +3003,59 @@ mod packing_tests {
         assert_eq!(result[0].bytes(),oversized.as_slice());
     }
 
+    #[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
+    #[test]
+    fn avx2_reliable_masks_match_unsigned_wrapping_reference(){
+        if !rel_avx2_available(){return;}
+        let mut rng=tide::rng::SplitMix64(917);
+        for tick in [0,1,4,5,99,0x8000_0000,u32::MAX-4,u32::MAX]{
+            let ages=[0,1,2,3,4,5,6,u32::MAX,0x8000_0000,0x7fff_ffff];
+            for i in 0..2000 {
+                let rows:[RelMeta;4]=std::array::from_fn(|lane|{
+                    let sent=if i%11==lane{NEVER}else{
+                        tick.wrapping_sub(ages[rng.below(ages.len() as u32) as usize])
+                    };
+                    RelMeta{seq:rng.below(u32::MAX),sent_tick:sent}
+                });
+                let mut mask=0;let mut max_age=0;
+                for (lane,m) in rows.iter().enumerate(){
+                    if rel_quiet(m.sent_tick,tick){
+                        mask|=1<<lane;max_age=max_age.max(tick.wrapping_sub(m.sent_tick));
+                    }
+                }
+                assert_eq!(unsafe{rel_masks4(&rows,tick,true)},(mask,max_age));
+                assert_eq!(unsafe{rel_masks4(&rows,tick,false)},(mask,0));
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_reorder_slot_retains_exact_tree_and_flat_semantics(){
+        for flat in [false,true] {
+            let mut slot=ReorderSlot::new(flat);
+            let mut control=Reorder::new(flat);
+            #[cfg(feature="udp-lazy-reorder")]
+            assert!(slot.state.is_none());
+            for seq in 0..10{assert!(slot.remove(seq).is_none());assert!(slot.lowest().is_none());}
+            #[cfg(feature="udp-lazy-reorder")]
+            assert!(slot.state.is_none());
+            for i in 0..200u32{
+                let seq=(i*47)%113+1;
+                let body=i.to_le_bytes();
+                slot.insert(seq,&body,BodyMode::Inline);
+                control.insert(seq,&body,BodyMode::Inline);
+                assert_eq!(slot.lowest(),control.lowest());
+            }
+            #[cfg(feature="udp-lazy-reorder")]
+            assert!(slot.state.is_some());
+            for seq in 0..120 {
+                assert_eq!(slot.remove(seq).map(|b|b.bytes().to_vec()),control.remove(seq).map(|b|b.bytes().to_vec()));
+                assert_eq!(slot.lowest(),control.lowest());
+            }
+            assert!(slot.lowest().is_none());
+        }
+    }
+
     #[test]
     fn reliable_layout_keeps_writer_frontiers_separate_when_enabled(){
         let m=ReliableMailbox::new();
@@ -2881,7 +3094,8 @@ mod packing_tests {
             assert_eq!(q.back_seq(),control.back().map(|m|m.0));
             let skip=(rng.below(16) as usize).min(q.len());
             let quiet=control.iter().skip(skip).all(|m|m.1!=NEVER&&tick.wrapping_sub(m.1)<RESEND_TICKS);
-            assert_eq!(q.all_quiet(skip,tick),quiet);
+            assert_eq!(q.all_quiet(skip,tick,false),quiet);
+            if rel_avx2_available(){assert_eq!(q.all_quiet(skip,tick,true),quiet);}
             let track=i%2==0;
             let (mut expected_wait,mut actual_wait)=(RESEND_TICKS,RESEND_TICKS);
             let mut expected=Vec::new();let mut actual=Vec::new();
@@ -2891,7 +3105,7 @@ mod packing_tests {
                     if track{expected_wait=expected_wait.min(RESEND_TICKS-age);}
                 }else{expected.push((*s,body.clone()));*sent=tick;}
             }
-            q.emit_due(skip,tick,track,&mut actual_wait,|s,b|actual.push((s,b.to_vec())));
+            q.emit_due(skip,tick,track,&mut actual_wait,rel_avx2_available()&&i%3!=0,|s,b|actual.push((s,b.to_vec())));
             assert_eq!(actual,expected);assert_eq!(actual_wait,expected_wait);
             assert_eq!(q.iter().map(|(s,t,b)|(s,t,b.bytes().to_vec())).collect::<Vec<_>>(),
                 control.iter().cloned().collect::<Vec<_>>());

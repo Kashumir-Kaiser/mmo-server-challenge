@@ -9,6 +9,7 @@ devtools = []
 compact-accounts = []
 udp-mailbox-isolated = []
 udp-queue-soa = []
+udp-lazy-reorder = []
 
 [dependencies]
 tide = { path = "../common" }
