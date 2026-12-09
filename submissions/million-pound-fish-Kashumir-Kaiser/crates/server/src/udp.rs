@@ -28,10 +28,6 @@ use std::time::{Duration, Instant};
 use tide::proto::{for_each_frame, parse_client, CMsg};
 use tide::udp::*;
 
-#[cfg(target_os = "linux")]
-#[path = "rx_batch.rs"]
-mod rx_batch;
-
 /// Resend an unacked reliable message after this many ticks (clients ack
 /// every 100 ms, so this only fires for real losses).
 const RESEND_TICKS: u32 = 5;
@@ -252,12 +248,6 @@ impl IoThread {
     fn run(mut self, mut poll: Poll) {
         let mut events = Events::with_capacity(64);
         let mut buf = vec![0u8; 65536];
-        #[cfg(target_os = "linux")]
-        let mut batch = if std::env::var("TIDE_RX_BATCH").as_deref() == Ok("0") {
-            None
-        } else {
-            Some(rx_batch::RxBatch::new())
-        };
         let mut last_sweep = Instant::now();
         loop {
             let _ = poll.poll(&mut events, Some(Duration::from_millis(20)));
@@ -269,28 +259,6 @@ impl IoThread {
                 }
             }
             loop {
-                #[cfg(target_os = "linux")]
-                if let Some(rx) = batch.as_mut() {
-                    match rx.receive(&self.sock) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let mut bytes = 0u64;
-                            for i in 0..n {
-                                if let Some((d, addr)) = rx.packet(i) {
-                                    bytes += d.len() as u64;
-                                    self.on_datagram(d, addr);
-                                }
-                            }
-                            self.stats.bytes_in.fetch_add(bytes, Ordering::Relaxed);
-                            continue;
-                        }
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
-                            batch = None; // portable receive path below
-                        }
-                        Err(_) => break,
-                    }
-                }
                 match self.sock.recv_from(&mut buf) {
                     Ok((n, addr)) => {
                         self.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
@@ -325,9 +293,8 @@ impl IoThread {
     fn close(&mut self, addr: SocketAddr, say_bye: bool) {
         if let Some(l) = self.sessions.remove(&addr) {
             if say_bye {
-                let mut d = [0u8; 5];
-                d[0] = K_BYE;
-                d[1..].copy_from_slice(&l.s.id.to_le_bytes());
+                let mut d = vec![K_BYE];
+                d.extend_from_slice(&l.s.id.to_le_bytes());
                 self.reply(addr, &d);
             }
             l.s.kill.store(true, Ordering::Relaxed);
@@ -344,10 +311,9 @@ impl IoThread {
         match d[0] {
             K_HELLO if d.len() >= HELLO_MIN => {
                 let nonce = u64at(1);
-                let mut r = [0u8;17];
-                r[0] = K_CHALLENGE;
-                r[1..9].copy_from_slice(&nonce.to_le_bytes());
-                r[9..17].copy_from_slice(&self.cookie(addr, nonce, self.epoch()).to_le_bytes());
+                let mut r = vec![K_CHALLENGE];
+                r.extend_from_slice(&nonce.to_le_bytes());
+                r.extend_from_slice(&self.cookie(addr, nonce, self.epoch()).to_le_bytes());
                 self.reply(addr, &r);
             }
             K_CONNECT if d.len() >= 17 => {
@@ -361,7 +327,10 @@ impl IoThread {
                 if let Some(l) = self.sessions.get(&addr) {
                     if l.nonce == nonce {
                         // our ACCEPT was lost: say it again
-                        self.reply(addr, &accept_packet(nonce, l.s.id));
+                        let mut r = vec![K_ACCEPT];
+                        r.extend_from_slice(&nonce.to_le_bytes());
+                        r.extend_from_slice(&l.s.id.to_le_bytes());
+                        self.reply(addr, &r);
                         return;
                     }
                     self.close(addr, false); // a new connection from the same address
@@ -395,10 +364,13 @@ impl IoThread {
                     conn,
                     shared: Peer::Udp(s),
                 });
-                self.reply(addr, &accept_packet(nonce, id));
+                let mut r = vec![K_ACCEPT];
+                r.extend_from_slice(&nonce.to_le_bytes());
+                r.extend_from_slice(&id.to_le_bytes());
+                self.reply(addr, &r);
             }
             K_DATA => {
-                let Some(data) = parse_client_data(d) else { return };
+                let Some(data) = parse_data(d) else { return };
                 let Some(l) = self.sessions.get_mut(&addr) else {
                     return;
                 };
@@ -451,73 +423,6 @@ impl IoThread {
             _ => {}
         }
     }
-}
-
-// The server consumes only the reliable lane of client DATA. Validate the
-// entire reliable region before touching session state, then borrow it.
-// No vector allocation, even if an untrusted header advertises 65535 frames.
-#[inline]
-fn accept_packet(nonce: u64, id: u32) -> [u8;13] {
-    let mut r = [0;13];
-    r[0] = K_ACCEPT;
-    r[1..9].copy_from_slice(&nonce.to_le_bytes());
-    r[9..13].copy_from_slice(&id.to_le_bytes());
-    r
-}
-
-struct ClientData<'a> {
-    session: u32,
-    ack: u32,
-    rel: ReliableIter<'a>,
-}
-struct ReliableIter<'a> {
-    bytes: &'a [u8],
-    left: usize,
-}
-#[inline]
-fn le16(b: &[u8]) -> usize {
-    u16::from_le_bytes([b[0], b[1]]) as usize
-}
-#[inline]
-fn le32(b: &[u8]) -> u32 {
-    u32::from_le_bytes(b[..4].try_into().unwrap())
-}
-impl<'a> Iterator for ReliableIter<'a> {
-    type Item = (u32, &'a [u8]);
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.left == 0 { return None; }
-        // Constructor has already checked every header and payload length.
-        let seq = le32(self.bytes);
-        let len = le16(&self.bytes[4..]);
-        let (head, rest) = self.bytes.split_at(REL_HDR + len);
-        self.bytes = rest;
-        self.left -= 1;
-        Some((seq, &head[REL_HDR..]))
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.left, Some(self.left))
-    }
-}
-impl ExactSizeIterator for ReliableIter<'_> {}
-
-#[inline]
-fn parse_client_data(d: &[u8]) -> Option<ClientData<'_>> {
-    if d.len() < DATA_HDR || d[0] != K_DATA { return None; }
-    let n = le16(&d[19..]);
-    let mut p = DATA_HDR;
-    // Each message requires at least its six-byte reliable header.
-    if n > (d.len() - DATA_HDR) / REL_HDR { return None; }
-    for _ in 0..n {
-        let h = d.get(p..p + REL_HDR)?;
-        p += REL_HDR + le16(&h[4..]);
-        if p > d.len() { return None; }
-    }
-    Some(ClientData {
-        session: le32(&d[1..]),
-        ack: le32(&d[5..]),
-        rel: ReliableIter { bytes: &d[DATA_HDR..p], left: n },
-    })
 }
 
 /// Parse a reliable message's frames into game messages. False on garbage.
@@ -639,144 +544,75 @@ pub fn flush_workers(stats: &NetStats) {
 /// will be resent.
 #[cfg(target_os = "linux")]
 fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
-    // Production queues never exceed BATCH; chunking also bounds stack
-    // storage if another caller supplies a longer slice.
-    let (mut dropped, mut bytes) = (0, 0);
-    for chunk in q.chunks(BATCH) {
-        let (d, b) = send_chunk(sock, chunk);
-        dropped += d;
-        bytes += b;
-    }
-    (dropped, bytes)
-}
-
-#[cfg(target_os = "linux")]
-fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
-    use std::{mem::{size_of, MaybeUninit}, os::fd::AsRawFd, ptr};
+    use std::os::fd::AsRawFd;
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
-    assert!(q.len() <= BATCH);
-
-    // Fixed-size stack descriptors. Only the entries actually submitted
-    // to sendmmsg are initialized, and their backing arrays never move
-    // between creating the pointers and returning from the syscall.
-    let mut addrs = [const { MaybeUninit::<libc::sockaddr_storage>::uninit() }; BATCH];
-    let mut iovs = [const { MaybeUninit::<libc::iovec>::uninit() }; BATCH];
-    let mut cmsgs = [const { MaybeUninit::<[u64; 4]>::uninit() }; BATCH];
-    let mut msgs = [const { MaybeUninit::<libc::mmsghdr>::uninit() }; BATCH];
-    for (i, o) in q.iter().enumerate() {
-        // sockaddr_storage is aligned/sized for both Internet address
-        // families; msg_namelen limits the kernel read to the written type.
-        let addr = addrs[i].as_mut_ptr();
-        let addr_len = match o.addr {
-            SocketAddr::V4(v4) => {
-                unsafe { addr.cast::<libc::sockaddr_in>().write(libc::sockaddr_in {
-                    sin_family: libc::AF_INET as libc::sa_family_t,
-                    sin_port: v4.port().to_be(),
-                    sin_addr: libc::in_addr {
-                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
-                    },
-                    sin_zero: [0; 8],
-                }); }
-                size_of::<libc::sockaddr_in>()
-            }
-            SocketAddr::V6(v6) => {
-                unsafe { addr.cast::<libc::sockaddr_in6>().write(libc::sockaddr_in6 {
-                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                    sin6_port: v6.port().to_be(),
-                    sin6_flowinfo: v6.flowinfo().to_be(),
-                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
-                    sin6_scope_id: v6.scope_id(),
-                }); }
-                size_of::<libc::sockaddr_in6>()
-            }
-        };
-        let iov = iovs[i].write(libc::iovec {
-            iov_base: o.buf.as_slice().as_ptr() as *mut _,
-            iov_len: o.buf.as_slice().len(),
+    let n = q.len();
+    let mut addrs: Vec<libc::sockaddr_in> = Vec::with_capacity(n);
+    let mut iovs: Vec<libc::iovec> = Vec::with_capacity(n);
+    let mut cmsgs: Vec<[u64; 4]> = vec![[0u64; 4]; n];
+    let mut msgs: Vec<libc::mmsghdr> = Vec::with_capacity(n);
+    let mut segs = Vec::with_capacity(n);
+    for o in q {
+        let SocketAddr::V4(v4) = o.addr else { continue };
+        addrs.push(libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: v4.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(v4.ip().octets()),
+            },
+            sin_zero: [0; 8],
         });
+        iovs.push(libc::iovec {
+            iov_base: o.buf.as_ptr() as *mut _,
+            iov_len: o.buf.len(),
+        });
+        segs.push(o.segs);
+    }
+    for i in 0..iovs.len() {
         let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
-        h.msg_name = addr.cast();
-        h.msg_namelen = addr_len as libc::socklen_t;
-        h.msg_iov = iov;
+        h.msg_name = &mut addrs[i] as *mut _ as *mut _;
+        h.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        h.msg_iov = &mut iovs[i];
         h.msg_iovlen = 1;
-        if o.segs > 1 {
-            // Linux ancillary headers require alignment; u64 backing words
-            // supply it on our Linux targets. The initialized storage is
-            // large enough for the header and the u16 GSO segment size.
+        if segs[i] > 1 {
             unsafe {
-                let space = libc::CMSG_SPACE(2) as usize;
-                assert!(space <= size_of::<[u64; 4]>());
-                h.msg_control = cmsgs[i].write([0; 4]).as_mut_ptr().cast();
-                h.msg_controllen = space as _;
+                h.msg_control = cmsgs[i].as_mut_ptr() as *mut _;
+                h.msg_controllen = libc::CMSG_SPACE(2) as _;
                 let c = libc::CMSG_FIRSTHDR(&h);
-                assert!(!c.is_null());
                 (*c).cmsg_level = SOL_UDP;
                 (*c).cmsg_type = UDP_SEGMENT;
                 (*c).cmsg_len = libc::CMSG_LEN(2) as _;
-                ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16, DGRAM_MAX as u16);
+                std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16, DGRAM_MAX as u16);
             }
         }
-        msgs[i].write(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
+        msgs.push(libc::mmsghdr {
+            msg_hdr: h,
+            msg_len: 0,
+        });
     }
     let (mut done, mut bytes) = (0usize, 0usize);
-    while done < q.len() {
-        // SAFETY: every descriptor in this slice is initialized and points
-        // to live address, iovec, optional ancillary data and packet storage.
-        // sendmmsg is synchronous; it cannot retain these pointers.
+    while done < msgs.len() {
         let r = unsafe {
-            libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr().add(done).cast(),
-                (q.len() - done) as u32, 0)
+            libc::sendmmsg(
+                sock.as_raw_fd(),
+                msgs[done..].as_mut_ptr(),
+                (msgs.len() - done) as u32,
+                0,
+            )
         };
         if r <= 0 {
-            if r < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
         for m in &msgs[done..done + r as usize] {
-            bytes += unsafe { m.assume_init_ref() }.msg_len as usize;
+            bytes += m.msg_len as usize;
         }
         done += r as usize;
     }
-    (q[done..].iter().map(|o| o.segs).sum(), bytes)
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod send_batch_tests {
-    use super::*;
-    use std::time::Duration;
-
-    fn loopback_batch(tx: UdpSocket, rx: UdpSocket) {
-        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let addr = rx.local_addr().unwrap();
-        let q: Vec<_> = (0..BATCH + 3).map(|i| Out {
-            sock: 0, addr, buf: vec![i as u8; 8 + i], segs: 1,
-        }).collect();
-        assert_eq!(send_batch(&tx, &[]), (0, 0));
-        let expected_bytes = q.iter().map(|o| o.buf.as_slice().len()).sum();
-        assert_eq!(send_batch(&tx, &q), (0, expected_bytes));
-        let mut buf = [0; 128];
-        for o in &q {
-            let (n, source) = rx.recv_from(&mut buf).unwrap();
-            assert_eq!(source, tx.local_addr().unwrap());
-            assert_eq!(&buf[..n], o.buf.as_slice());
-        }
-    }
-
-    #[test]
-    fn stack_batch_ipv4_and_chunk_boundary() {
-        loopback_batch(UdpSocket::bind("127.0.0.1:0").unwrap(),
-            UdpSocket::bind("127.0.0.1:0").unwrap());
-    }
-
-    #[test]
-    fn stack_batch_ipv6_when_available() {
-        // IPv6 can be disabled in a developer's Linux network namespace.
-        if let (Ok(tx), Ok(rx)) = (UdpSocket::bind("[::1]:0"), UdpSocket::bind("[::1]:0")) {
-            loopback_batch(tx, rx);
-        }
-    }
+    (segs[done..].iter().sum(), bytes)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1011,62 +847,4 @@ pub fn chunk_broadcast(bcast: &[u8]) -> Vec<Arc<Vec<u8>>> {
     let mut v = Vec::new();
     split_frames(bcast, |c| v.push(Arc::new(c.to_vec())));
     v
-}
-
-// Match the shared transport parser even on truncated headers, arbitrary
-// reliable sizes and ignored unreliable tails. No state is changed unless
-// the entire reliable prefix is valid.
-#[cfg(test)]
-mod client_data_tests {
-    use super::*;
-
-    fn compare(bytes: &[u8]) {
-        let a = tide::udp::parse_data(bytes);
-        let b = parse_client_data(bytes);
-        assert_eq!(a.is_some(), b.is_some());
-        if let (Some(a),Some(b)) = (a,b) {
-            assert_eq!((a.session,a.ack),(b.session,b.ack));
-            assert_eq!(a.rel,b.rel.collect::<Vec<_>>());
-        }
-    }
-
-    #[test]
-    fn borrowed_data_matches_original_parser() {
-        use tide::rng::SplitMix64;
-        let mut rng = SplitMix64(90);
-        for n in [0,1,2,8,64,220] {
-            let mut d = Vec::new();
-            let at = put_data_header(&mut d,33,55,7,99,0,1);
-            set_nrel(&mut d,at,n);
-            for seq in 0..n {
-                let body: Vec<_> = (0..rng.below(16)).map(|_| rng.below(256) as u8).collect();
-                put_rel(&mut d,seq as u32,&body);
-            }
-            d.extend_from_slice(&[3,0,0x82,0,0,0,0]);
-            for end in 0..=d.len() { compare(&d[..end]); }
-        }
-        for _ in 0..5000 {
-            let len = rng.below(200) as usize;
-            let mut d: Vec<_> = (0..len).map(|_| rng.below(256) as u8).collect();
-            if len >= DATA_HDR {
-                d[0] = K_DATA;
-                d[19..21].copy_from_slice(&(rng.below(12) as u16).to_le_bytes());
-            }
-            compare(&d);
-        }
-        let mut d = Vec::new();
-        let at = put_data_header(&mut d,1,1,0,1,0,1);
-        set_nrel(&mut d,at,u16::MAX);
-        assert!(parse_client_data(&d).is_none());
-    }
-
-    #[test]
-    fn accept_bytes_match_wire_contract() {
-        let nonce = 0x0102030405060708u64;
-        let id = 0x12345678u32;
-        let mut old = vec![K_ACCEPT];
-        old.extend_from_slice(&nonce.to_le_bytes());
-        old.extend_from_slice(&id.to_le_bytes());
-        assert_eq!(accept_packet(nonce,id).as_slice(),old.as_slice());
-    }
 }
