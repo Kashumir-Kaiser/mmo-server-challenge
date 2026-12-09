@@ -442,7 +442,7 @@ function game(m) {
   if(m.type==='tavern_board')tavernUI.receive(m);
   if(m.type==='specialist_result')specialistUI.receive(m);
   if(m.type==='legendary_board')legendaryUI.receive(m);
-  if(m.type==='legendary_titles')legendaryUI.titles(m.titles,m.ascended??0);
+  if(m.type==='legendary_titles')legendaryUI.titles(m.titles,m.ascended??0,m.crown??0);
   if(m.type==='tavern_intel'&&tavernUI.intel(m.charts))mapAt=-Infinity;
   if (m.type === 'progression') {progressionUI.receive(m.record);skillUI.receiveProgression(m.record);if(panel==='skills')skillUI.renderTree();}
   if(m.type==='supplies'){suppliesUI.receive(m.record);spiritUI.receiveSupplies(m.record);associationUI.supplies(m.record);festivalUI.supplies(m.record);starterUI.supplies(m.record);tavernUI.supplies(m.record);specialistUI.supplies(m.record);}
@@ -1352,7 +1352,7 @@ function scene(now) {
   if(panel==="shop"){harborUI.commission(inventory,tick);villageUI.tick(tick);associationUI.tick(tick);festivalUI.tick(tick);tournamentUI.tick(tick);starterUI.tick(tick);}
   if(panel==="inn-chat")tavernUI.tick(tick);
   if(panel==="specialist-chat")specialistUI.tick(tick);
-  if(panel==="master-chat")legendaryUI.tick();
+  legendaryUI.tick();
   if(devPending&&now-devPending.at>8000){devPending=null;$("dev-feedback").textContent="No confirmation. Check your account before retrying.";if(devMode)renderDev();}
   if(ferryRide||inventory?.ferry_ticket!=null)renderFerryControls();
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();

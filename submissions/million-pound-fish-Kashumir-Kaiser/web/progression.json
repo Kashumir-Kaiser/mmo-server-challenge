@@ -240,5 +240,18 @@
     "jade_score_pct": 5,
     "storm_score_pct": 5,
     "storm_quality": 120
+  },
+  "crown": {
+    "title": "Ocean Sovereign · Vạn Hải Điếu Tiên",
+    "coins": 4000,
+    "materials": 60,
+    "parts": 12,
+    "rank": 8,
+    "requirements": [
+      "Reach Fishing Immortal",
+      "Max all four school masteries",
+      "Defeat all four Ascended Guardians",
+      "Personally land Leviathan on an entirely solo line"
+    ]
   }
 }

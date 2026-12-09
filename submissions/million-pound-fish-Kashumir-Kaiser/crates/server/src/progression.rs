@@ -34,6 +34,8 @@ struct MasteryRules {
     storm_quality:u16,
 }
 #[derive(Deserialize)]
+struct CrownRules{rank:u8,coins:u64,materials:u32,parts:u32}
+#[derive(Deserialize)]
 struct Catalog {
     ranks: [Rank; 9],
     species_xp: Vec<u32>,
@@ -43,6 +45,7 @@ struct Catalog {
     minimum_share_pct: u32,
     attributes: AttributeRules,
     mastery: MasteryRules,
+    crown:CrownRules,
 }
 fn catalog() -> &'static Catalog {
     static DATA: OnceLock<Catalog> = OnceLock::new();
@@ -60,6 +63,8 @@ fn catalog() -> &'static Catalog {
         assert!(a.strength_step>0 && a.endurance_step>0 && a.focus_regen_step>0 && a.strength_quality<=150);
         assert!(u32::from(a.cap)*a.control_pct<=100 && u32::from(a.cap)*a.luck_pct<=20);
         assert!(u16::from(a.cap)*u16::from(a.focus_start)<=40);
+        assert_eq!(c.crown.rank,c.ranks.last().unwrap().id);
+        assert!(c.crown.coins>0&&c.crown.coins<=4000&&c.crown.materials>0&&c.crown.materials<=60&&c.crown.parts>0&&c.crown.parts<=12);
         let m=&c.mastery;
         for thresholds in [&m.school_thresholds,&m.technique_thresholds]{
             assert_eq!(thresholds[0],0);
@@ -117,10 +122,39 @@ pub fn reward(e: Credit) -> u32 {
     // training XP, but only a winner or an invited successful crew gets records.
     (base * (20 + 60 * share_pct / 100) / 100).max(1)
 }
+// Account-bound proof of a truly solo Leviathan clear, plus an atomic one-time award.
+#[derive(Default,Debug)]
+pub struct Crown{solo:bool,claimed:bool}
+impl Crown{
+    pub const READY:u8=15;
+    pub fn mask(&self,p:&Record,ascended:u8,license:bool)->u8{
+        u8::from(license&&p.rank>=catalog().crown.rank)
+            |(u8::from(p.all_schools_mastered())<<1)
+            |(u8::from(ascended&15==15)<<2)
+            |(u8::from(self.solo)<<3)
+            |(u8::from(self.claimed)<<4)
+    }
+    // Only call after the owner's actual final gate and line-survival settlement.
+    pub fn credit_solo(&mut self,e:Credit,solo:bool)->bool{
+        if self.solo||!solo||e.species!=crate::species::LEVIATHAN||e.weight!=1_000_000||e.role!=1||!e.won||!e.owner_won||reward(e)==0{return false;}
+        self.solo=true;true
+    }
+    pub fn claim(&mut self,p:&Record,ascended:u8,license:bool,cash:&mut u64,materials:&mut u32,parts:&mut [u32;4])->Result<(),&'static str>{
+        if self.claimed{return Err("The Ocean Sovereign reward has already been claimed.");}
+        if self.mask(p,ascended,license)!=Self::READY{return Err("Complete all four Ocean Sovereign requirements first.");}
+        let c=&catalog().crown;
+        let next_cash=cash.checked_add(c.coins).ok_or("Coin balance is full.")?;
+        let next_materials=materials.checked_add(c.materials).ok_or("Material stock is full.")?;
+        let mut next_parts=*parts;
+        for part in &mut next_parts{*part=part.checked_add(c.parts).ok_or("Regional part stock is full.")?;}
+        *cash=next_cash;*materials=next_materials;*parts=next_parts;self.claimed=true;Ok(())
+    }
+}
 fn mastery_tier(xp:u16, thresholds:&[u16;5])->usize {
     thresholds.iter().rposition(|&v|v<=xp).unwrap_or(0)
 }
 impl Record {
+    pub fn all_schools_mastered(&self)->bool{let cap=catalog().mastery.school_thresholds[4];self.school_xp.iter().all(|&xp|xp>=cap)}
     pub fn school_tier(&self,school:u8)->usize {
         school.checked_sub(1).and_then(|i|self.school_xp.get(i as usize))
             .map_or(0,|&xp|mastery_tier(xp,&catalog().mastery.school_thresholds))
@@ -333,6 +367,26 @@ mod tests {
         assert_eq!(reward(Credit{role:2,won:false,score:50,total:100,..e}),4);
         assert!(reward(Credit{species:17,weight:1_000_000,..e})>reward(Credit{species:18,weight:10_000,..e}));
         assert_eq!(reward(Credit{weight:u32::MAX,..e}),20);
+    }
+    #[test]
+    fn crown_requires_personal_solo_proof_all_schools_rank_and_ascended_titles(){
+        let mut c=Crown::default();let mut p=Record::default();let e=Credit{species:crate::species::LEVIATHAN,weight:1_000_000,role:1,score:150,total:150,won:true,owner_won:true,discovery:false};
+        assert_eq!(c.mask(&p,0,false),0);
+        for bad in [Credit{role:2,..e},Credit{role:3,..e},Credit{won:false,..e},Credit{owner_won:false,..e},Credit{score:10,..e},Credit{species:18,..e},Credit{weight:999_999,..e}]{assert!(!c.credit_solo(bad,true));}
+        assert!(!c.credit_solo(e,false));assert!(c.credit_solo(e,true));assert!(!c.credit_solo(e,true));
+        assert_eq!(c.mask(&p,0,true),8);
+        p.rank=8;p.school_xp=[150;4];
+        let(mut cash,mut mats,mut parts)=(0,0,[0;4]);
+        assert_eq!(c.mask(&p,15,true),15);assert_eq!(c.mask(&p,7,true),11);assert_eq!(c.mask(&p,15,false),14);
+        p.school_xp[0]=149;assert!(c.claim(&p,15,true,&mut cash,&mut mats,&mut parts).is_err());p.school_xp[0]=150;
+        p.rank=7;assert!(c.claim(&p,15,true,&mut cash,&mut mats,&mut parts).is_err());p.rank=8;
+        assert!(c.claim(&p,7,true,&mut cash,&mut mats,&mut parts).is_err());
+        let mut full=[0,0,0,u32::MAX];assert!(c.claim(&p,15,true,&mut cash,&mut mats,&mut full).is_err());
+        assert_eq!((cash,mats,full,c.mask(&p,15,true)),(0,0,[0,0,0,u32::MAX],15));
+        c.claim(&p,15,true,&mut cash,&mut mats,&mut parts).unwrap();
+        assert_eq!((cash,mats,parts,c.mask(&p,15,true)),(4000,60,[12;4],31));
+        assert!(c.claim(&p,15,true,&mut cash,&mut mats,&mut parts).is_err());
+        assert_eq!((cash,mats,parts),(4000,60,[12;4]));
     }
     #[test]
     fn ranks_require_both_conditions_and_cannot_skip() {

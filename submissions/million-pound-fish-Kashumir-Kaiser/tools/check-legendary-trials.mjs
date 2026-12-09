@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {TRIALS,trialFor,validTitles,earnedTitles,validTrialBoard,trialView,createLegendaryUI} from '../web/legendary-ui.js';
+import {TRIALS,trialFor,validTitles,earnedTitles,validTrialBoard,trialView,createLegendaryUI,crownView,CROWN} from '../web/legendary-ui.js';
 import species from '../web/species.json' with {type:'json'};
 import skills from '../web/skills.json' with {type:'json'};
 import quests from '../web/quests.json' with {type:'json'};
@@ -39,4 +39,11 @@ assert.deepEqual(actions.at(-1),{op:'legendary_trial',guest:5,request:10,state:8
 assert(ui.titles(17));assert(ui.receive(board(5,10,9)));assert(!ui.interact());assert($('legendary-titles').textContent.includes(TRIALS[0].expedition_title));
 assert(ui.refresh());now=8001;ui.tick();assert($('legendary-feedback').textContent.includes('No confirmation'));assert(!ui.interact());
 ui.close();assert(!ui.receive(board(5,11,9)));assert($('legendary-card').hidden);ui.reset();assert.equal($('legendary-titles').textContent,'None yet');
-console.log('Four hidden trials, ordered feats, title ledger and request isolation passed.');
+assert.equal(CROWN.requirements.length,4);
+for(let mask=0;mask<=31;mask++){const v=crownView(mask);assert.equal(v.ready,mask===15);assert.equal(v.claimed,!!(mask&16));assert.equal(v.count,[1,2,4,8].filter(bit=>mask&bit).length);}
+assert.equal(crownView(32),null);assert.equal(crownView(-1),null);
+assert(ui.titles(255,15,7));assert(!ui.claimCrown());assert($('crown-claim').disabled);
+assert(ui.titles(255,15,15));assert.equal($('crown-status').textContent,'4 / 4 feats complete');assert(ui.claimCrown());assert(!ui.claimCrown());
+assert.deepEqual(actions.at(-1),{op:'crown_claim'});assert(ui.titles(255,15,31));assert(!ui.claimCrown());assert.equal($('crown-title').textContent,CROWN.title);
+assert($('crown-claim').disabled);assert(!ui.titles(255,15,32));ui.reset();assert.equal($('crown-status').textContent,'0 / 4 feats complete');
+console.log('Four hidden trials, ordered feats, title ledger, crown gates, once-only claim controls and request isolation passed.');

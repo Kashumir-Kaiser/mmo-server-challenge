@@ -78,6 +78,7 @@ pub enum Action {
     MasterQuest { quest:u8, cycle:u32, turn_in:bool },
     LegendaryBoard { guest:u8, request:u32 },
     LegendaryTrial { guest:u8, state:u8, claim:bool, request:u32 },
+    CrownClaim,
     BuySupplies { order:u32 },
     Bag { page: usize },
     Breakthrough { rank: u8 },
@@ -176,6 +177,7 @@ struct Gear {
     // Changes on every catch, trade and dev reset; stale positional requests cannot spend another fish.
     bag_revision: u32,
     progression: crate::progression::Record,
+    crown:crate::progression::Crown,
     species_seen:u32,
     ecology_seen:u32,
     field_seen:u8,
@@ -693,7 +695,7 @@ impl Fishery {
     }
     fn legendary_titles(&mut self,id:u32){
         let g=&self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended()})));
+        self.out.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended(),"crown":g.crown.mask(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete)})));
     }
     fn legendary_board(&mut self,id:u32,t:&crate::legendary::Trial,request:u32){
         let g=&self.accounts[&self.tokens[&id]];
@@ -1116,6 +1118,7 @@ impl Fishery {
                     return self.notice(id,&format!("Rank: {reason}"));
                 }
                 self.progression(id);self.inventory(id);
+                if rank==8{self.legendary_titles(id);}
                 self.notice(id,"Rank: Breakthrough achieved!");
             }
             #[cfg(feature="devtools")]
@@ -1202,6 +1205,16 @@ impl Fishery {
                     }
                 }
                 self.inventory(id);
+            }
+            Action::CrownClaim=>{
+                if !place.still||self.roles.contains_key(&id){
+                    self.legendary_titles(id);return self.notice(id,"Crown: Stand still outside a fishing encounter.");
+                }
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let result=g.crown.claim(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete,&mut g.cash,&mut g.material,&mut g.regional_parts);
+                if result.is_ok(){self.inventory(id);}
+                self.legendary_titles(id);
+                match result{Ok(())=>self.notice(id,"Crown: Ocean Sovereign recognized. Your title and rewards are recorded."),Err(reason)=>self.notice(id,&format!("Crown: {reason}"))}
             }
             Action::LegendaryBoard{guest,request}|Action::LegendaryTrial{guest,request,..}=>{
                 let Some(t)=crate::legendary::definition(guest)else{return self.notice(id,"Legendary trial: Unknown guest.");};
@@ -2330,6 +2343,7 @@ impl Fishery {
                     }
                 }
                 let before=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
+                let schools_before=g.progression.school_xp;
                 let credit=crate::progression::Credit{
                     species:f.species,weight:f.weight,role:m.role,score:m.score,total,
                     won:m.id==winner,owner_won:winner==owner,discovery,
@@ -2337,6 +2351,7 @@ impl Fishery {
                 if let Some(contract)=contract{if g.contracts.earn(contract){self.out.push((m.id,json!({"type":"contract_earned","contract":contract,"line":f.line})));}}
                 if ranked_solo&&m.id==owner{g.ranking_career.solo(f.weight);}
                 if ranked_crew{g.ranking_career.crew();}
+                let solo_crown=g.crown.credit_solo(credit,f.members.len()==1&&f.departed.is_empty());
                 g.records.credit(credit);
                 g.association.credit(credit);
                 g.association.credit_rival(credit,tick);
@@ -2354,13 +2369,14 @@ impl Fishery {
                 let learned=g.learned_skills();
                 let mastered_before=g.progression.mastered_mask(m.applied_skills);
                 let mastery_changed=g.progression.credit_mastery(credit,m.applied_skills,learned);
+                let school_crown_changed=mastery_changed&&schools_before!=g.progression.school_xp&&g.progression.all_schools_mastered();
                 let perfected=if mastery_changed{g.progression.mastered_mask(m.applied_skills)&!mastered_before}else{0};
                 let changed=mastery_changed||before!=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
                 self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"ascended_clear":ascended_clear,"xp":xp,"perfected":perfected,"guardian_core":guardian_core,"abyssal_essence":abyssal_essence,"new_schematics":new_schematics})));
                 if changed { self.progression(m.id); }
                 self.inventory(m.id);
                 if guardian_core!=0||abyssal_essence{self.relics(m.id);}
-                if ascended_clear{self.legendary_titles(m.id);}
+                if ascended_clear||solo_crown||school_crown_changed{self.legendary_titles(m.id);}
                 if discovery&&f.species>crate::species::BASE_COUNT as u8{self.ecology(m.id);}
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
@@ -4635,6 +4651,41 @@ mod tests {
         game.resolve(1,60,&mut rng);
         assert!(!game.fights.contains_key(&1));assert_eq!(game.accounts[&key].bag.last(),Some(&(1_000_000,10_000,17)));
         assert_eq!(game.accounts[&key].tackle.relic_snapshot().1,1);
+    }
+    #[test]
+    fn crown_solo_proof_uses_settlement_and_claim_survives_reconnect(){
+        use crate::combat::Attack;
+        let mut game=Fishery::default();let mut rng=SplitMix64(906);
+        let at=Place{x:1050.,y:1050.,layer:2,still:true};
+        for id in 1..=2{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let k=game.tokens[&id].clone();let g=game.accounts.get_mut(&k).unwrap();
+            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+        }
+        let key=game.tokens[&1].clone();
+        {
+            let g=game.accounts.get_mut(&key).unwrap();g.progression.rank=8;g.progression.school_xp=[150;4];
+            for id in 1..=4{let b=crate::bosses::definition(id).unwrap();g.bosses.clear(b);assert!(g.bosses.award_ascended(b,&mut g.cash,&mut g.regional_parts[(id-1) as usize]));}
+            assert_eq!(g.crown.mask(&g.progression,g.bosses.ascended(),true),7);
+        }
+        game.act(1,at,None,Action::CrownClaim,1,false,&mut rng);
+        assert_eq!(game.accounts[&key].crown.mask(&game.accounts[&key].progression,15,true),7);
+        for (tick,joined) in [(2,true),(50,false)]{
+            game.act(1,at,None,Action::Cast,tick,false,&mut rng);
+            if joined{game.act(2,at,None,Action::Join{target:1},tick+1,false,&mut rng);assert_ne!(game.role(2),0);game.leave(2);}
+            game.act(1,at,None,Action::CrownClaim,tick+2,false,&mut rng);
+            {let f=game.fights.get_mut(&1).unwrap();f.phase=4;f.remaining=1;f.attack=Attack::FinalCast;f.members[0].answer=Some((10,150));}
+            game.resolve(1,tick+20,&mut rng);
+            let g=&game.accounts[&key];assert_eq!(g.crown.mask(&g.progression,g.bosses.ascended(),true),if joined{7}else{15});
+        }
+        let before={let g=&game.accounts[&key];(g.cash,g.material,g.regional_parts)};
+        game.act(1,at,None,Action::CrownClaim,80,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!(g.crown.mask(&g.progression,15,true),31);
+        assert_eq!((g.cash,g.material,g.regional_parts),(before.0+4000,before.1+60,before.2.map(|p|p+12)));
+        game.act(1,at,None,Action::CrownClaim,81,false,&mut rng);
+        game.disconnect(1);game.act(3,at,None,Action::Resume{token:Some(key.clone())},90,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==3&&v["type"]=="legendary_titles"&&v["crown"]==31));
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material),(before.0+4000,before.1+60));
     }
     #[test]
     fn giant_harvests_have_bounded_material_yields() {

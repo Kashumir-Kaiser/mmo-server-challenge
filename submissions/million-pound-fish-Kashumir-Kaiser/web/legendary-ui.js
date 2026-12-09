@@ -5,11 +5,14 @@ import skills from './skills.json' with {type:'json'};
 import {roamerBySpecies,roamerRequirement} from './roamer-ui.js';
 import {ATTACKS} from './combat-ui.js';
 import bosses from './bosses.json' with {type:'json'};
+import progression from './progression.json' with {type:'json'};
 export const TRIALS=trials;
 const U32=0xffffffff;
 const integer=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
 export const trialFor=guest=>TRIALS.find(t=>t.guest===guest)??null;
 export const validTitles=mask=>integer(mask,255);
+export const CROWN=progression.crown;
+export const crownView=mask=>integer(mask,31)?{claimed:!!(mask&16),ready:mask===15,count:CROWN.requirements.filter((_,i)=>mask&(1<<i)).length}:null;
 export const earnedTitles=mask=>validTitles(mask)?TRIALS.flatMap(t=>[...(mask&(1<<(t.region-1))?[t.title]:[]),...(mask&(1<<(t.region+3))?[t.expedition_title]:[])]):[];
 export function validTrialBoard(b){
  return !!b&&!!trialFor(b.guest)&&integer(b.request,U32)&&integer(b.state,9);
@@ -35,11 +38,17 @@ export function trialView(t,board){
   reward:t.title+' · '+t.coins+' coins · '+t.materials+' materials · '+t.parts+' regional parts'};
 }
 export function createLegendaryUI($,send,clock=()=>performance.now()){
- let active=null,board=null,request=0,pending=null,mask=0,ascendedMask=0,stamp='';
+ let active=null,board=null,request=0,pending=null,mask=0,ascendedMask=0,crownMask=0,crownPending=null,stamp='';
  function render(){
   $('legendary-card').hidden=!active;
   $('legendary-titles').textContent=earnedTitles(mask).join(' · ')||'None yet';
   $('ascended-titles').textContent=bosses.filter(b=>ascendedMask&(1<<(b.id-1))).map(b=>b.ascended.title).join(' · ')||'None yet';
+  const crown=crownView(crownMask);
+  $('crown-title').textContent=crown.claimed?CROWN.title:'Ocean Sovereign trial';
+  $('crown-status').textContent=crown.claimed?'Recognized · title earned':crown.count+' / '+CROWN.requirements.length+' feats complete';
+  CROWN.requirements.forEach((req,i)=>{$('crown-feat-'+i).textContent=(crownMask&(1<<i)?'✓ ':'○ ')+req;});
+  $('crown-reward').textContent=CROWN.coins.toLocaleString()+' coins · '+CROWN.materials+' materials · '+CROWN.parts+' parts from each region · exclusive title';
+  $('crown-claim').disabled=!crown.ready||crownPending!==null;$('crown-claim').textContent=crown.claimed?'Recognition claimed':crownPending!==null?'Claiming…':'Claim recognition';
   if(!active)return;
   const v=trialView(active,board),key=JSON.stringify([active.guest,v,!!pending]);
   if(key===stamp)return;stamp=key;
@@ -66,10 +75,12 @@ export function createLegendaryUI($,send,clock=()=>performance.now()){
   if(!active||!pending||!validTrialBoard(m)||m.guest!==active.guest||m.request!==pending.request)return false;
   board=m;pending=null;$('legendary-feedback').textContent='Guest records updated.';render();return true;
  }
- function titles(m,ascended=0){
-  if(!validTitles(m)||!integer(ascended,15))return false;mask=m;ascendedMask=ascended;render();return true;
+ function titles(m,ascended=0,crown=0){
+  if(!validTitles(m)||!integer(ascended,15)||!crownView(crown))return false;mask=m;ascendedMask=ascended;crownMask=crown;crownPending=null;render();return true;
  }
+ function claimCrown(){if(!crownView(crownMask).ready||crownPending!==null)return false;crownPending=clock();$('crown-feedback').textContent='Requesting recognition…';render();send('crown_claim',{});return true;}
  function notice(msg){
+  if(msg.startsWith('Crown:')){crownPending=null;$('crown-feedback').textContent=msg.slice(7).trim();render();return;}
   if(!active||!msg.startsWith('Legendary trial:'))return;
   $('legendary-feedback').textContent=msg.slice(16).trim();
   // Never invalidate a newer request on an unbound notice. Location rejection
@@ -78,10 +89,11 @@ export function createLegendaryUI($,send,clock=()=>performance.now()){
  function close(){active=null;board=null;pending=null;stamp='';render();}
  function open(guest){close();active=trialFor(guest);if(active)refresh();else render();}
  function tick(){
+  if(crownPending!==null&&clock()-crownPending>=8000){crownPending=null;$('crown-feedback').textContent='No confirmation. Retry safely or reconnect.';render();}
   if(active&&pending&&clock()-pending.at>=8000){
    pending=null;board=null;$('legendary-feedback').textContent='No confirmation. Refresh before retrying.';render();
   }
  }
- $('legendary-action').onclick=interact;$('legendary-refresh').onclick=refresh;
- return {open,close,refresh,interact,receive,titles,titleMask:()=>mask,notice,tick,reset(){mask=0;ascendedMask=0;close();}};
+ $('legendary-action').onclick=interact;$('legendary-refresh').onclick=refresh;$('crown-claim').onclick=claimCrown;
+ return {open,close,refresh,interact,receive,titles,titleMask:()=>mask,claimCrown,notice,tick,reset(){mask=0;ascendedMask=0;crownMask=0;crownPending=null;$('crown-feedback').textContent='';close();}};
 }
