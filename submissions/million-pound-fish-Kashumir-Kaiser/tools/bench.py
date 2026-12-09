@@ -31,6 +31,8 @@ PROFILES = {
     "movement-reference": {"TIDE_MOVEMENT": "reference"},
     "membership-lanes": {"TIDE_MEMBERSHIP": "lanes"},
     "membership-word": {"TIDE_MEMBERSHIP": "word"},
+    "membership-word-runs": {"TIDE_MEMBERSHIP": "word-runs"},
+    "word-runs-incremental": {"TIDE_MEMBERSHIP": "word-runs", "TIDE_GRID_RECORD": "incremental"},
     "cell-bounds": {"TIDE_CELL_BOUNDS": "on"},
     "grid-compact": {"TIDE_GRID_RECORD": "compact"},
     "grid-compact-radix": {"TIDE_GRID_RECORD": "compact", "TIDE_GRID_SORT": "radix"},

@@ -40,6 +40,11 @@ Integrated: Linux batched receive, allocation-free reliable parsing, fixed send 
 - `TIDE_INFO_CACHE=on` (off default) encodes immutable S_INFO once per identity into fixed 24-byte frame storage in a separate cold array; refreshes when a slot is reused. No protocol modifications. Chat queries use the published sorted key/slot/ID arrays instead of retaining a dependence on full sort records.
 - Benchmark profiles: grid-compact, grid-compact-radix, grid-incremental, info-cache, grid-combined. Added source regressions for cache bytes and rebuild/slot churn. Native testing deferred to cloud A/B as requested.
 
+## V1 continuation: variable-width BMI2 membership
+
+- `TIDE_MEMBERSHIP=word-runs`: precompute variable-width, same-cell, same-phase, ascending identity groups within one dense membership word. Use PDEP/PEXT for 8–16 lanes even when not globally aligned; other spans keep exact lane membership. Store suffix metadata once per snapshot; no per-view group construction. The fallback width stops before the next eligible group, preserving original scan order. Self exclusion, entry/exit hysteresis and stable IDs are unchanged. The existing mask, lanes and aligned word modes remain selectable.
+- Added benchmark profiles membership-word-runs and word-runs-incremental. This path can reduce bitset updates and improve bulk mask handling at dense hotspots, but metadata traffic, shorter SIMD chunks and CPU-specific BMI2 latency may offset the gains. Leave the default mask mode until cloud comparisons.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

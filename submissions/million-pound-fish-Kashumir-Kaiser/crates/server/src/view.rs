@@ -316,28 +316,31 @@ fn binary_range(keys: &[u32], rows: &[usize], row: usize, lo: usize, hi: usize) 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MembershipMode { Lanes, Mask, Word }
+enum MembershipMode { Lanes, Mask, Word, WordRuns }
 impl MembershipMode {
     fn select(name: &str) -> Option<Self> {
         match name {
             "lanes" => Some(Self::Lanes),
             "mask" => Some(Self::Mask),
-            "word" => {
+            "word" | "word-runs" => {
                 #[cfg(target_arch = "x86_64")]
-                if std::is_x86_feature_detected!("bmi2") { return Some(Self::Word); }
+                if std::is_x86_feature_detected!("bmi2") {
+                    return Some(if name=="word" {Self::Word}else{Self::WordRuns});
+                }
                 None
             }
             _ => None,
         }
     }
     fn name(self) -> &'static str {
-        match self { Self::Lanes => "lanes", Self::Mask => "mask", Self::Word => "word" }
+        match self { Self::Lanes=>"lanes",Self::Mask=>"mask",Self::Word=>"word",Self::WordRuns=>"word-runs" }
     }
+    fn ordered(self)->bool {matches!(self,Self::Word|Self::WordRuns)}
 }
 impl Default for MembershipMode {
     fn default() -> Self {
         let name = std::env::var("TIDE_MEMBERSHIP").unwrap_or_else(|_| "mask".into());
-        Self::select(&name).unwrap_or_else(|| panic!("unsupported TIDE_MEMBERSHIP={name}; use lanes, mask or word (BMI2)"))
+        Self::select(&name).unwrap_or_else(|| panic!("unsupported TIDE_MEMBERSHIP={name}; use lanes, mask, word or word-runs (BMI2)"))
     }
 }
 
@@ -369,6 +372,42 @@ impl WordBlock {
     }
 }
 
+// Per-start suffix metadata for ordered, same-cell, same-word runs.
+// Unlike aligned WordBlock, a run can begin at any sorted index and have
+// 8..16 lanes. The fallback distance skips up to one SIMD block without
+// crossing the start of a profitable run. Build once per tick, not viewer.
+const WORD_RUN_MIN:usize=8;
+#[derive(Clone,Copy,Default)]
+#[repr(C)]
+struct WordRun {
+    bits:u64,
+    word:u16,
+    len:u8,
+    fallback:u8,
+}
+impl WordRun {
+    fn block(self)->WordBlock {WordBlock{word:self.word as usize,bits:self.bits}}
+    fn rebuild(out:&mut Vec<Self>,ids:&[u32],keys:&[u32]) {
+        out.resize(ids.len(),Self::default());
+        let mut next=Self::default();
+        for i in (0..ids.len()).rev() {
+            let id=ids[i];
+            let mut r=Self{fallback:if next.len as usize>=WORD_RUN_MIN {1}
+                else {(next.fallback+1).min(LANES as u8)},..Self::default()};
+            if id<DENSE_IDS {
+                let (word,bit)=Membership::dense_location(id);
+                r.word=word as u16;r.bits=bit;r.len=1;
+                if i+1<ids.len() && keys[i]==keys[i+1] && id<ids[i+1]
+                    && id%PHASES as u32==ids[i+1]%PHASES as u32
+                    && r.word==next.word && next.len>0 && next.len<LANES as u8 {
+                    r.bits|=next.bits;r.len+=next.len;
+                }
+            }
+            out[i]=r;next=r;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -387,6 +426,7 @@ pub struct Grid {
     membership: MembershipMode,
     cell_bounds: CellBounds,
     word_blocks: Vec<WordBlock>,
+    word_runs: Vec<WordRun>,
     keys: Vec<u32>,
     xs: Vec<f32>,
     ys: Vec<f32>,
@@ -508,7 +548,7 @@ impl Grid {
                     self.records.push(Record{key:r.key,slot,id:r.id,x:p.x,y:p.y,flags:p.flags()});
                 }
                 match self.sort {
-                    GridSort::Comparison if self.membership==MembershipMode::Word=>
+                    GridSort::Comparison if self.membership.ordered()=>
                         self.records.par_sort_unstable_by_key(|p|(p.key,p.id)),
                     GridSort::Comparison=>self.records.par_sort_unstable_by_key(|p|p.key),
                     GridSort::Radix=>radix_sort(&mut self.records,&mut self.radix_scratch),
@@ -520,7 +560,7 @@ impl Grid {
                     self.compact.push(CompactRecord::new(slot,p));
                 }
                 match self.sort {
-                    GridSort::Comparison if self.membership==MembershipMode::Word=>
+                    GridSort::Comparison if self.membership.ordered()=>
                         self.compact.par_sort_unstable_by_key(|p|p.order()),
                     GridSort::Comparison=>self.compact.par_sort_unstable_by_key(|p|p.key),
                     GridSort::Radix=>radix_sort_by_key(&mut self.compact,&mut self.compact_scratch,|p|p.key),
@@ -548,8 +588,11 @@ impl Grid {
             }
         }
         self.word_blocks.clear();
-        if self.membership == MembershipMode::Word {
+        self.word_runs.clear();
+        if self.membership==MembershipMode::Word {
             self.word_blocks.extend(self.ids.chunks(LANES).map(WordBlock::from_ids));
+        } else if self.membership==MembershipMode::WordRuns {
+            WordRun::rebuild(&mut self.word_runs,&self.ids,&self.keys);
         }
         self.rows.clear();
         let mut at = 0;
@@ -786,10 +829,15 @@ impl View {
                 // Align full blocks only for the optional word backend.
                 let mut base = start;
                 while base < stop {
-                    let width = if grid.membership == MembershipMode::Word {
-                        LANES - base % LANES
-                    } else { LANES };
-                    let end_at = (base + width).min(stop);
+                    let mut use_group=false;
+                    let width=if grid.membership==MembershipMode::Word {
+                        LANES-base%LANES
+                    } else if grid.membership==MembershipMode::WordRuns {
+                        let group=grid.word_runs[base];
+                        use_group=group.len as usize>=WORD_RUN_MIN && group.len as usize<=stop-base;
+                        if use_group {group.len as usize}else{group.fallback as usize}
+                    } else {LANES};
+                    let end_at=(base+width).min(stop);
                     let (outer, entry) = if accepted {
                         let bits=all_lanes(end_at-base);
                         (bits,bits)
@@ -825,7 +873,10 @@ impl View {
                             // All word blocks were checked at grid rebuild. Word
                             // mode is constructible only after detecting BMI2.
                             #[cfg(target_arch = "x86_64")]
-                            let (visible,mut fresh) = if grid.membership == MembershipMode::Word &&
+                            let (visible,mut fresh) = if use_group {
+                                unsafe {word_membership(grid.word_runs[base].block(),p.id,phase,
+                                    outer,entry,is_due,known,&mut self.due_next)}
+                            } else if grid.membership == MembershipMode::Word &&
                                 base % LANES == 0 && end_at - base == LANES &&
                                 grid.word_blocks[base / LANES].bits != 0
                             {
@@ -991,6 +1042,28 @@ mod tests {
         assert_eq!(WordBlock::from_ids(&invalid).bits,0);
         invalid.sort_unstable(); invalid[15] = DENSE_IDS;
         assert_eq!(WordBlock::from_ids(&invalid).bits,0);
+    }
+
+    #[test]
+    fn word_run_metadata_respects_cells_words_and_identity_order() {
+        let ids:Vec<u32>=(0..40).map(|i|i*4+1).chain([DENSE_IDS+1,5,9,13]).collect();
+        let keys:Vec<u32>=(0..ids.len()).map(|i|if i<20 {400}else{401}).collect();
+        let mut runs=Vec::new();WordRun::rebuild(&mut runs,&ids,&keys);
+        for (i,r) in runs.iter().enumerate() {
+            assert!((1..=16).contains(&r.fallback));
+            if r.len>0 {
+                let end=i+r.len as usize;
+                assert!(end<=ids.len());
+                let mut bits=0;
+                for j in i..end {
+                    let (word,bit)=Membership::dense_location(ids[j]);
+                    assert_eq!(word,r.word as usize);assert_eq!(keys[j],keys[i]);
+                    if j>i {assert!(ids[j]>ids[j-1]);}
+                    bits|=bit;
+                }
+                assert_eq!(bits,r.bits);
+            }
+        }
     }
 
     #[test]
