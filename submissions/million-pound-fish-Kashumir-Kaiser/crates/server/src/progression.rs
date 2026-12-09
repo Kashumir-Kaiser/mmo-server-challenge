@@ -389,6 +389,38 @@ mod tests {
         assert_eq!((cash,mats,parts),(4000,60,[12;4]));
     }
     #[test]
+    fn every_rank_requires_exact_xp_and_weight_without_spending_xp() {
+        for use_crew_record in [false, true] {
+            let mut p = Record::default();
+            assert_eq!(p.points(), 0);
+            for next in &catalog().ranks[1..] {
+                let prior = p.rank;
+                p.xp = next.xp - 1;
+                p.best = if use_crew_record { 0 } else { next.weight };
+                p.crew_best = if use_crew_record { next.weight } else { 0 };
+                assert!(p.breakthrough(next.id).is_err(), "rank {} XP boundary", next.id);
+                assert_eq!(p.rank, prior);
+                p.xp = next.xp;
+                if use_crew_record { p.crew_best -= 1; } else { p.best -= 1; }
+                assert!(p.breakthrough(next.id).is_err(), "rank {} weight boundary", next.id);
+                assert_eq!(p.rank, prior);
+                if use_crew_record { p.crew_best += 1; } else { p.best += 1; }
+                assert!(p.breakthrough(next.id + 1).is_err(), "rank skip");
+                p.breakthrough(next.id).unwrap();
+                assert_eq!(p.rank, next.id);
+                assert_eq!(p.xp, next.xp);
+                assert_eq!(p.best.max(p.crew_best), next.weight);
+                assert_eq!(p.points(), u16::from(next.id) * u16::from(catalog().attributes.points_per_rank));
+                assert!(p.breakthrough(next.id).is_err(), "duplicate rank");
+                assert_eq!(p.rank, next.id);
+            }
+            assert!(p.breakthrough(9).is_err());
+            assert!(p.breakthrough(u8::MAX).is_err());
+            assert_eq!(p.rank, 8);
+            assert_eq!(p.points(), 24);
+        }
+    }
+    #[test]
     fn ranks_require_both_conditions_and_cannot_skip() {
         let mut p=Record::default();
         assert!(p.breakthrough(1).is_err());
