@@ -54,6 +54,8 @@ struct UdpTuning {
     ring_read_burst:bool,
     ring_sparse:bool,
     ring_coalesce:bool,
+    ring_fused_wake:bool,
+    ring_group_send:bool,
     ring_publish:usize,
     ring_retry_notify:usize,
     ring_drain_once:bool,
@@ -149,6 +151,8 @@ impl UdpTuning {
             ring_read_burst:flag("TIDE_TX_RING_READ_BURST"),
             ring_sparse:flag("TIDE_TX_RING_SPARSE"),
             ring_coalesce:flag("TIDE_TX_RING_COALESCE"),
+            ring_fused_wake:flag("TIDE_TX_RING_FUSED_WAKE"),
+            ring_group_send:flag("TIDE_TX_RING_GROUP_SEND"),
             ring_publish:integer("TIDE_TX_RING_PUBLISH",1,1,4),
             ring_retry_notify:integer("TIDE_TX_RING_RETRY_NOTIFY",1,1,1024),
             ring_drain_once:flag("TIDE_TX_RING_DRAIN_ONCE"),
@@ -946,11 +950,28 @@ struct RingWake {
     armed:AtomicBool,
     sparse:bool,
     coalesce:bool,
+    fused:bool,
     ready:AtomicU64,
 }
 impl RingWake {
+    const ARM:u64=1u64<<63;
+    const LANES:u64=Self::ARM-1;
+    #[inline]
+    fn unpark(&self){
+        if let Some(t)=self.thread.get(){t.unpark();}
+    }
     #[inline]
     fn publish_lane(&self,lane:usize,gated:bool){
+        if self.fused{
+            debug_assert!(self.sparse&&gated&&lane<63);
+            // One RMW both publishes readiness and samples sleep state.
+            // If the receiver armed first, the first mark in its empty
+            // epoch supplies a retained token. If the mark came first,
+            // the receiver's arm RMW acquires it and sees pending work.
+            let before=self.ready.fetch_or(1u64<<lane,Ordering::AcqRel);
+            if before&Self::ARM!=0&&before&Self::LANES==0{self.unpark();}
+            return;
+        }
         // Publication of the forward written cursor precedes this
         // mark. The sender's exchange acquires the ready-bit RMW
         // chain. Never clear an individual lane bit after servicing
@@ -967,19 +988,36 @@ impl RingWake {
         self.notify(gated);
     }
     #[inline]
-    fn take_ready(&self)->u64{self.ready.swap(0,Ordering::AcqRel)}
+    fn take_ready(&self)->u64{
+        if self.fused{self.ready.fetch_and(Self::ARM,Ordering::AcqRel)&Self::LANES}
+        else{self.ready.swap(0,Ordering::AcqRel)}
+    }
     #[inline]
-    fn has_ready(&self)->bool{self.ready.load(Ordering::Acquire)!=0}
+    fn has_ready(&self)->bool{
+        let mask=self.ready.load(Ordering::Acquire);
+        if self.fused{mask&Self::LANES!=0}else{mask!=0}
+    }
     #[inline]
     fn notify(&self,gated:bool){
-        if !gated||self.armed.swap(false,Ordering::AcqRel){
-            if let Some(t)=self.thread.get(){t.unpark();}
+        if self.fused{
+            // Explicit drain/retry notification can claim the arm
+            // independently. Clearing it never clears a lane mark.
+            let before=self.ready.fetch_and(Self::LANES,Ordering::AcqRel);
+            if before&Self::ARM!=0{self.unpark();}
+        }else if !gated||self.armed.swap(false,Ordering::AcqRel){
+            self.unpark();
         }
     }
     #[inline]
-    fn arm(&self){self.armed.swap(true,Ordering::AcqRel);}
+    fn arm(&self){
+        if self.fused{self.ready.fetch_or(Self::ARM,Ordering::AcqRel);}
+        else{self.armed.swap(true,Ordering::AcqRel);}
+    }
     #[inline]
-    fn disarm(&self){self.armed.swap(false,Ordering::AcqRel);}
+    fn disarm(&self){
+        if self.fused{self.ready.fetch_and(Self::LANES,Ordering::AcqRel);}
+        else{self.armed.swap(false,Ordering::AcqRel);}
+    }
 }
 // The optional reverse receiver is claimed together with its unique
 // forward producer. Lane identity cannot be mismatched by claim order.
@@ -1041,11 +1079,16 @@ impl ReverseSender {
     }
 }
 
-fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta,
+fn complete_batch(q:SendBatch,st:&NetStats,delta:&mut TrafficDelta,
                   preferred:Option<&Mutex<RecyclePool>>,returned:Option<&mut ReverseSender>) {
     let sock=q[0].sock;
     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
     delta.sent(st,bytes,dropped);
+    recycle_completed(q,preferred,returned);
+}
+
+fn recycle_completed(mut q:SendBatch,preferred:Option<&Mutex<RecyclePool>>,returned:Option<&mut ReverseSender>){
+    let sock=q[0].sock;
     let cfg=tuning();
     if let Some(returned)=returned{
         // Every syscall and accounting operation is already complete.
@@ -1075,6 +1118,67 @@ fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta,
     }
 }
 
+// Only adjacent same-socket complete batches, with a total <=BATCH.
+// Do not move entries or join scatter plans. Every original vector
+// remains the owner of its data and is recycled independently.
+#[cfg(target_os="linux")]
+fn contiguous_group_end(owners:&[Option<SendBatch>;4],start:usize,count:usize)->usize{
+    let first=owners[start].as_ref().expect("owned batch");
+    debug_assert!(!first.is_empty());
+    let mut end=start+1;
+    let mut len=first.len();
+    while end<count&&len<BATCH{
+        let next=owners[end].as_ref().expect("owned batch");
+        if next.is_empty()||next[0].sock!=first[0].sock||next.len()>BATCH-len{break;}
+        len+=next.len();end+=1;
+    }
+    if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()){
+        return start+1;
+    }
+    end
+}
+
+#[cfg(target_os="linux")]
+fn send_contiguous_group(sock:&UdpSocket,owners:&[Option<SendBatch>],shared_gso:bool)->(usize,usize){
+    let first=&owners[0].as_ref().expect("owned batch")[0];
+    let mut refs=[first;BATCH];
+    let mut len=0;
+    let mut boundaries=0u32;
+    for batch in owners.iter().flatten(){
+        debug_assert!(!batch.is_empty());
+        for out in batch{
+            debug_assert!(out.sock==first.sock&&!out.buf.is_scatter());
+            refs[len]=out;len+=1;
+        }
+        // Bit i marks the original batch ending with descriptor i.
+        boundaries|=1u32<<(len-1);
+    }
+    send_chunk_mode::<false,_>(sock,&refs[..len],&mut ScatterScratch::default(),shared_gso,None,boundaries)
+}
+
+fn complete_owned_group(mut owners:[Option<SendBatch>;4],count:usize,st:&NetStats,
+                        delta:&mut TrafficDelta,preferred:Option<&Mutex<RecyclePool>>,
+                        mut returned:Option<&mut ReverseSender>){
+    let mut start=0;
+    while start<count{
+        #[cfg(target_os="linux")]
+        {
+            let end=contiguous_group_end(&owners,start,count);
+            if end>start+1{
+                let sock=owners[start].as_ref().unwrap()[0].sock;
+                let (dropped,bytes)=send_contiguous_group(&sockets()[sock],&owners[start..end],tuning().shared_gso);
+                delta.sent(st,bytes,dropped);
+                for slot in &mut owners[start..end]{
+                    recycle_completed(slot.take().unwrap(),preferred,returned.as_deref_mut());
+                }
+                start=end;continue;
+            }
+        }
+        complete_batch(owners[start].take().unwrap(),st,delta,preferred,returned.as_deref_mut());
+        start+=1;
+    }
+}
+
 fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetStats>,
                sender:usize,mut returns:Option<Vec<ReverseSender>>) {
     let _=wake.thread.set(std::thread::current());
@@ -1096,15 +1200,20 @@ fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetS
             let preferred=pools.and_then(|group|group.get(index));
             let mut returned=returns.as_mut().and_then(|group|group.get_mut(index));
             // Same bounded four-batch service, in ascending lane order.
-            let mut process=|q|complete_batch(q,&st,&mut delta,preferred,returned.as_deref_mut());
-            let count=if cfg.ring_read_burst{
-                lane.consume_owned_four(cfg.ring_completion_burst,&mut process)
-            }else if cfg.ring_completion_burst{
-                lane.consume_burst(4,&mut process)
+            let count=if cfg.ring_group_send&&cfg.ring_read_burst&&cfg.ring_completion_burst&&cfg!(target_os="linux"){
+                lane.consume_owned_group(|owners,n|
+                    complete_owned_group(owners,n,&st,&mut delta,preferred,returned.as_deref_mut()))
             }else{
-                let mut n=0;
-                while n<4&&lane.consume(&mut process){n+=1;}
-                n
+                let mut process=|q|complete_batch(q,&st,&mut delta,preferred,returned.as_deref_mut());
+                if cfg.ring_read_burst{
+                    lane.consume_owned_four(cfg.ring_completion_burst,&mut process)
+                }else if cfg.ring_completion_burst{
+                    lane.consume_burst(4,&mut process)
+                }else{
+                    let mut n=0;
+                    while n<4&&lane.consume(&mut process){n+=1;}
+                    n
+                }
             };
             did_work|=count!=0;
             if wake.sparse&&count==4{
@@ -1575,7 +1684,9 @@ pub fn start(
                     txs.push(RingEndpoint{index:lane,outgoing:tx,returned,pending:VecDeque::new()});rxs.push(rx);progress.push(p);
                 }
                 let wake=Arc::new(RingWake{sparse:cfg.ring_sparse&&producers<=64,
-                    coalesce:cfg.ring_coalesce,..RingWake::default()});
+                    coalesce:cfg.ring_coalesce,
+                    fused:cfg.ring_fused_wake&&cfg.ring_sparse&&cfg.ring_wake_gate&&producers<=63,
+                    ..RingWake::default()});
                 groups.push(RingSender{available:Mutex::new(txs),progress,wake:wake.clone()});
                 let st=stats.clone();
                 std::thread::Builder::new().name(format!("udp-ring-{i}")).spawn(move||{
@@ -2543,6 +2654,12 @@ struct Out {
     segs: usize,
 }
 
+#[cfg(target_os="linux")]
+impl AsRef<Out> for Out{
+    #[inline]
+    fn as_ref(&self)->&Out{self}
+}
+
 // Classify actual allocation capacity, not current payload length. A
 // buffer goes into the largest power-of-two class it can fully satisfy.
 // A lookup probes its requested class and at most one larger class.
@@ -3126,18 +3243,18 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
 #[cfg(target_os="linux")]
 fn send_contiguous_chunk(sock:&UdpSocket,q:&[Out],shared_gso:bool)->(usize,usize){
     debug_assert!(q.iter().all(|o|!o.buf.is_scatter()));
-    send_chunk_mode::<false>(sock,q,&mut ScatterScratch::default(),shared_gso,None)
+    send_chunk_mode::<false,_>(sock,q,&mut ScatterScratch::default(),shared_gso,None,0)
 }
 #[cfg(target_os="linux")]
 fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_gso:bool,kinds:Option<BatchKinds>)->(usize,usize) {
-    send_chunk_mode::<true>(sock,q,scratch,shared_gso,kinds)
+    send_chunk_mode::<true,_>(sock,q,scratch,shared_gso,kinds,0)
 }
 // Compile the same descriptor construction, kernel accounting and
 // retry loop twice. MIXED=false has no scatter scratch preparation,
 // header/range traversal, fragment branch or scatter-error retry.
 #[cfg(target_os="linux")]
-fn send_chunk_mode<const MIXED:bool>(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,
-                                    shared_gso:bool,kinds:Option<BatchKinds>)->(usize,usize) {
+fn send_chunk_mode<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
+                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u32)->(usize,usize) {
     use std::{mem::{size_of, MaybeUninit}, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -3158,7 +3275,7 @@ fn send_chunk_mode<const MIXED:bool>(sock:&UdpSocket,q:&[Out],scratch:&mut Scatt
     // queued scatter, build all fragment descriptors before taking any
     // pointers into the scratch vector, so no later push can move them.
     let scatter_count=if MIXED{
-        kinds.map_or_else(||q.iter().filter(|o|o.buf.is_scatter()).count(),|k|k.scatter)
+        kinds.map_or_else(||q.iter().filter(|o|o.as_ref().buf.is_scatter()).count(),|k|k.scatter)
     }else{0};
     let ScatterScratch{fragments,headers}=scratch;
     if MIXED{
@@ -3169,16 +3286,16 @@ fn send_chunk_mode<const MIXED:bool>(sock:&UdpSocket,q:&[Out],scratch:&mut Scatt
     // refers to them. Reserve at most BATCH plans. No growth or mutation
     // of headers occurs during descriptor construction or the syscall.
     if MIXED&&scatter_count!=0 {
-        let count=kinds.map_or_else(||q.iter().filter(|o|matches!(&o.buf,PacketBuf::ScatterCompact(_))).count(),|k|k.compact);
+        let count=kinds.map_or_else(||q.iter().filter(|o|matches!(&o.as_ref().buf,PacketBuf::ScatterCompact(_))).count(),|k|k.compact);
         headers.reserve(count);
-        for o in q {
+        for o in q.iter().map(|o|o.as_ref()) {
             if let PacketBuf::ScatterCompact(plan)=&o.buf{headers.push(plan.headers());}
         }
     }
     let mut header_iter=headers.iter();
     let mut fragment_ranges=[(0usize,0usize);BATCH];
     if MIXED&&scatter_count!=0 {
-        for (i,o) in q.iter().enumerate() {
+        for (i,o) in q.iter().map(|o|o.as_ref()).enumerate() {
             let start=fragments.len();
             let emit=|part:&[u8]|fragments.push(libc::iovec{
                 iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
@@ -3194,7 +3311,7 @@ fn send_chunk_mode<const MIXED:bool>(sock:&UdpSocket,q:&[Out],scratch:&mut Scatt
         }
         debug_assert!(header_iter.next().is_none());
     }
-    for (i, o) in q.iter().enumerate() {
+    for (i, o) in q.iter().map(|o|o.as_ref()).enumerate() {
         // sockaddr_storage is aligned/sized for both Internet address
         // families; msg_namelen limits the kernel read to the written type.
         #[cfg(feature="udp-native-address")]
@@ -3273,7 +3390,7 @@ fn send_chunk_mode<const MIXED:bool>(sock:&UdpSocket,q:&[Out],scratch:&mut Scatt
         }
         msgs[i].write(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
     }
-    let (mut done, mut bytes) = (0usize, 0usize);
+    let (mut done, mut bytes, mut dropped) = (0usize, 0usize, 0usize);
     while done < q.len() {
         // SAFETY: every descriptor in this slice is initialized and points
         // to live address, iovec, optional ancillary data and packet storage.
@@ -3291,15 +3408,25 @@ fn send_chunk_mode<const MIXED:bool>(sock:&UdpSocket,q:&[Out],scratch:&mut Scatt
                 // retry only that scatter message as contiguous bytes.
                 // EAGAIN and other errors keep the original drop policy.
                 if MIXED&&matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
-                    if let Some(bytes)=q[done].buf.materialize_scatter() {
-                        let owned=Out{sock:q[done].sock,addr:q[done].addr,
-                            buf:PacketBuf::Own(bytes),segs:q[done].segs};
+                    let row=q[done].as_ref();
+                    if let Some(bytes)=row.buf.materialize_scatter() {
+                        let owned=Out{sock:row.sock,addr:row.addr,
+                            buf:PacketBuf::Own(bytes),segs:row.segs};
                         // Contiguous retry cannot require any scatter
                         // descriptors and cannot reborrow the TLS vector.
                         let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()));
                         if d==0{bytes+=b;done+=1;continue;}
                     }
                 }
+            }
+            if boundaries!=0{
+                // Preserve the old per-batch failure scope. A failed
+                // message drops only the remainder of its ORIGINAL
+                // batch. Later original batches still get an attempt.
+                let end=done+(boundaries>>done).trailing_zeros() as usize+1;
+                debug_assert!(end<=q.len());
+                dropped+=q[done..end].iter().map(|o|o.as_ref().segs).sum::<usize>();
+                done=end;continue;
             }
             break;
         }
@@ -3308,7 +3435,7 @@ fn send_chunk_mode<const MIXED:bool>(sock:&UdpSocket,q:&[Out],scratch:&mut Scatt
         }
         done += r as usize;
     }
-    (q[done..].iter().map(|o| o.segs).sum(), bytes)
+    (dropped+q[done..].iter().map(|o| o.as_ref().segs).sum::<usize>(), bytes)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -3341,6 +3468,42 @@ mod send_batch_tests {
                 assert_eq!(source,tx.local_addr().unwrap());assert_eq!(&buf[..n],o.buf.bytes());
             }
         }
+    }
+
+    #[test]
+    fn grouped_contiguous_send_preserves_fifo_and_original_failure_scope(){
+        let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr=rx.local_addr().unwrap();
+        let make=|tag:u8,len:usize,sock:usize|Out{
+            sock,addr:test_send_address(addr),buf:PacketBuf::Own(vec![tag;len]),segs:1,
+        };
+        // Datagram > maximum UDP payload fails. The rest of that
+        // original batch is dropped, but the next batch is attempted.
+        let owners=[Some(vec![make(1,8,0),make(2,65536,0),make(3,8,0)]),
+            Some(vec![make(4,8,0),make(5,8,0)]),None,None];
+        assert_eq!(contiguous_group_end(&owners,0,2),2);
+        assert_eq!(send_contiguous_group(&tx,&owners[..2],false),(2,24));
+        let mut buf=[0u8;32];
+        for tag in [1u8,4,5]{
+            let (n,source)=rx.recv_from(&mut buf).unwrap();
+            assert_eq!(source,tx.local_addr().unwrap());
+            assert_eq!(&buf[..n],&[tag;8]);
+        }
+        // Compare successful groups against independent original sends.
+        let owners=[Some(vec![make(6,8,0),make(7,8,0)]),
+            Some(vec![make(8,8,0)]),Some(vec![make(9,8,1)]),None];
+        assert_eq!(contiguous_group_end(&owners,0,3),2);
+        assert_eq!(contiguous_group_end(&owners,2,3),3);
+        assert_eq!(send_contiguous_group(&tx,&owners[..2],true),(0,24));
+        for tag in [6u8,7,8]{
+            let (n,_)=rx.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n],&[tag;8]);
+        }
+        let owners=[Some((0..BATCH).map(|_|make(1,8,0)).collect()),
+            Some(vec![make(2,8,0)]),None,None];
+        assert_eq!(contiguous_group_end(&owners,0,2),1);
     }
 
     #[test]
@@ -4562,6 +4725,48 @@ mod packing_tests {
             assert!(recycle_with(&lock,nonblocking,|value|*value+=1));
         }
         assert_eq!(*lock.lock().unwrap(),2);
+    }
+
+    #[test]
+    fn fused_ready_arm_preserves_marks_and_barrier_wakes(){
+        let wake=RingWake{sparse:true,fused:true,..RingWake::default()};
+        wake.publish_lane(1,true);wake.arm();
+        assert!(wake.has_ready());
+        assert_eq!(wake.take_ready(),1<<1);
+        assert_eq!(wake.ready.load(Ordering::Acquire),RingWake::ARM);
+        wake.disarm();assert!(!wake.has_ready());
+        wake.arm();wake.publish_lane(62,true);wake.publish_lane(3,true);
+        assert!(wake.has_ready());
+        wake.notify(true); // explicit tick-barrier wake clears arm only
+        assert_eq!(wake.ready.load(Ordering::Acquire),(1u64<<62)|(1<<3));
+        wake.disarm();
+        assert_eq!(wake.take_ready(),(1u64<<62)|(1<<3));
+        let wake=Arc::new(RingWake{sparse:true,fused:true,..RingWake::default()});
+        let worker=wake.clone();
+        let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(0);
+        let (done_tx,done_rx)=std::sync::mpsc::sync_channel(0);
+        let thread=std::thread::spawn(move||{
+            worker.thread.set(std::thread::current()).unwrap();
+            for lane in 0..63{
+                worker.arm();
+                assert!(!worker.has_ready());
+                ready_tx.send(()).unwrap();
+                let deadline=Instant::now()+Duration::from_secs(2);
+                while !worker.has_ready(){
+                    assert!(Instant::now()<deadline,"fused ready wake timeout");
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                worker.disarm();
+                assert_eq!(worker.take_ready(),1u64<<lane);
+                done_tx.send(()).unwrap();
+            }
+        });
+        for lane in 0..63{
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            wake.publish_lane(lane,true);
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        thread.join().unwrap();
     }
 
     #[test]

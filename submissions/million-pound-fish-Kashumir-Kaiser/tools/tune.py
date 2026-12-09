@@ -42,6 +42,8 @@ GROUPS = {
     "tx-ring-wake-burst": [{"TIDE_TX_RING": "32","TIDE_TX_RING_WAKE_GATE": w,"TIDE_TX_RING_COMPLETION_BURST": c,"senders": 2} for w in ("off","on") for c in ("off","on")],
     "tx-ring-sparse": [{"TIDE_TX_RING": "32","TIDE_TX_RING_SPARSE": s,"TIDE_TX_RING_WAKE_GATE": w,"senders": 2} for s in ("off","on") for w in ("off","on")],
     "tx-ring-coalesce": [{"TIDE_TX_RING": "32","TIDE_TX_RING_SPARSE": "on","TIDE_TX_RING_COALESCE": c,"TIDE_TX_RING_WAKE_GATE": w,"senders": 2} for c in ("off","on") for w in ("off","on")],
+    "tx-ring-fused-wake": [{"TIDE_TX_RING": "32","TIDE_TX_RING_SPARSE": "on","TIDE_TX_RING_WAKE_GATE": "on","TIDE_TX_RING_COALESCE": c,"TIDE_TX_RING_FUSED_WAKE": f,"senders": 2} for c,f in [("off","off"),("on","off"),("off","on")]],
+    "tx-ring-group-send": [{"TIDE_TX_RING": "32","TIDE_TX_RING_READ_BURST": "on","TIDE_TX_RING_COMPLETION_BURST": "on","TIDE_TX_RING_GROUP_SEND": g,"TIDE_TX_SHARED_GSO": s,"senders": 2} for g in ("off","on") for s in ("off","on")],
     "tx-ring-publish": [{"TIDE_TX_RING": "32","TIDE_TX_RING_PUBLISH": str(n),"TIDE_TX_RING_CACHE": "on","senders": 2} for n in (1,2,3,4)],
     "tx-ring-retry": [{"TIDE_TX_RING": "32","TIDE_TX_RING_RETRY_NOTIFY": str(n),"senders": 2} for n in (1,8,32,64)],
     "tx-ring-read-burst": [{"TIDE_TX_RING": "32","TIDE_TX_RING_READ_BURST": r,"TIDE_TX_RING_COMPLETION_BURST": c,"TIDE_TX_RING_CACHE": "on","senders": 2} for r in ("off","on") for c in ("off","on")],
@@ -185,6 +187,12 @@ def normalize(cfg):
         s["TIDE_TX_RING_RETRY_NOTIFY"] = "1"
     if s["TIDE_TX_RING_SPARSE"] == "off":
         s["TIDE_TX_RING_COALESCE"] = "off"
+    if s["TIDE_TX_RING_SPARSE"] == "off" or s["TIDE_TX_RING_WAKE_GATE"] == "off":
+        s["TIDE_TX_RING_FUSED_WAKE"] = "off"
+    if s["TIDE_TX_RING_FUSED_WAKE"] == "on":
+        s["TIDE_TX_RING_COALESCE"] = "off"
+    if s["TIDE_TX_RING_READ_BURST"] == "off" or s["TIDE_TX_RING_COMPLETION_BURST"] == "off":
+        s["TIDE_TX_RING_GROUP_SEND"] = "off"
     if s["TIDE_TX_RING"] == "0" or s["TIDE_TX_SHARDED_POOL"] == "off":
         s["TIDE_TX_RECYCLE_AFFINE"] = "off"
         s["TIDE_TX_RECYCLE_REVERSE"] = "0"

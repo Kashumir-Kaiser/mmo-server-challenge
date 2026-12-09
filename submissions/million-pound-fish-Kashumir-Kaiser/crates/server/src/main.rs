@@ -52,6 +52,8 @@
 //!   TIDE_TX_RING_READ_BURST off (default) or on (move <=4 forward owners before one read release)
 //!   TIDE_TX_RING_SPARSE off (default) or on (ready bitmap for <=64 producer lanes)
 //!   TIDE_TX_RING_COALESCE off (default) or on (one wake notification per nonempty ready epoch)
+//!   TIDE_TX_RING_FUSED_WAKE off (default) or on (sparse+gated, <=63 lanes, fused arm and ready bits)
+//!   TIDE_TX_RING_GROUP_SEND off (default) or on (Linux, both consumer bursts, adjacent same-socket contiguous groups)
 //!   TIDE_TX_RING_PUBLISH 1 (default) or 2..4 (stage and publish bounded batch prefixes)
 //!   TIDE_TX_RING_RETRY_NOTIFY 1..1024 (default 1), notify every N full-ring retries
 //!   TIDE_TX_RING_DRAIN_ONCE off (default) or on (fixed published targets after joined fan-out)

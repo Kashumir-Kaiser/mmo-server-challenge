@@ -175,6 +175,18 @@ impl<T> Consumer<T> {
 
     // Forward queues still publish completion after their callbacks,
     // either for every batch or for the whole bounded quantum.
+    // Only the grouped sender consumes this whole ownership array.
+    // Completion remains private and is published only after the
+    // callback has sent/accounted/recycled every member of the prefix.
+    pub(crate) fn consume_owned_group(&mut self,process:impl FnOnce([Option<T>;4],usize))->usize{
+        let (owners,r,count)=self.take_owned_four();
+        if count!=0{
+            process(owners,count);
+            self.shared.completed.0.store(r.wrapping_add(count),Ordering::Release);
+        }
+        count
+    }
+
     pub(crate) fn consume_owned_four(&mut self,completion_burst:bool,mut process:impl FnMut(T))->usize{
         let (owners,r,count)=self.take_owned_four();
         for (i,item) in owners.into_iter().flatten().enumerate(){
@@ -261,6 +273,28 @@ impl<T> Progress<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grouped_forward_completion_waits_for_entire_callback(){
+        for cached in [false,true]{
+            let (mut p,mut c,progress)=channel_mode(4,cached);
+            for x in 0..4{assert!(p.try_push(x).is_ok());}
+            assert_eq!(c.consume_owned_group(|owners,n|{
+                assert_eq!(n,4);
+                assert_eq!(owners,[Some(0),Some(1),Some(2),Some(3)]);
+                assert!(!progress.drained());
+                assert!(p.try_push(4).is_ok());
+                assert!(!progress.drained());
+            }),4);
+            assert!(!progress.drained());
+            assert_eq!(c.consume_owned_group(|owners,n|{
+                assert_eq!(n,1);assert_eq!(owners,[Some(4),None,None,None]);
+                assert!(!progress.drained());
+            }),1);
+            assert!(progress.drained());
+            assert_eq!(c.consume_owned_group(|_,_|panic!("empty group")),0);
+        }
+    }
+
     #[test]
     fn staged_prefix_publication_preserves_partial_fifo_wrap_and_close(){
         use std::collections::VecDeque;
