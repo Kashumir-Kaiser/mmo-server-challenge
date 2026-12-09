@@ -624,7 +624,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -1231,6 +1231,60 @@ mod tests {
         assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),vec![2]);
         assert!(w.grid.chat_near(&w.players,1,5000.,5000.,0).is_empty());
     }
+    #[test]
+    fn grouped_geometry_preserves_noncoincident_viewers_and_hysteresis() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for id in 0..160u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+            let p=w.players[id as usize].as_mut().unwrap();
+            p.x=5002.+(id%7) as f32*25.;p.y=5002.+(id%3) as f32*25.;
+        }
+        for mode in ["lanes","mask","grouped","word","word-runs"] {
+            if !w.grid.force_membership(mode){continue;}
+            for bounds in 0..3 {
+                match bounds{0=>w.grid.force_cell_bounds(false),1=>w.grid.force_cell_bounds(true),_=>w.grid.force_subcell_bounds()}
+                w.grid.force_shared(0);
+                let mut exact:Vec<_>=(0..12).map(|_|View::default()).collect();
+                let mut cached:Vec<_>=(0..12).map(|_|View::default()).collect();
+                for tick in 0..12u32 {
+                    for (i,p) in w.players.iter_mut().enumerate() {
+                        let p=p.as_mut().unwrap();
+                        if i<12 {
+                            // Twelve different real positions in one
+                            // query-window class; change class over time.
+                            p.x=5002.+(tick%3) as f32*25.+i as f32/32.;
+                            p.y=5002.+(tick%2) as f32*25.+i as f32/64.;
+                        }else {
+                            // Subjects cross 50/150/155 boundaries while
+                            // each viewer's old known set can differ.
+                            let d=match i%4{0=>50.,1=>150.,2=>155.,_=>25.};
+                            p.x=5002.+(tick%3) as f32*25.+d+(i%11) as f32/8.-tick as f32/16.;
+                            p.y=5002.+(tick%2) as f32*25.+(i%5) as f32/4.;
+                        }
+                    }
+                    w.grid.force_group_aoi(0);
+                    w.grid.rebuild(&w.players,&w.cold);
+                    let mut counts=[0usize;12];
+                    for i in 0..12 {
+                        exact[i].events.clear();
+                        counts[i]=exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    }
+                    w.grid.force_group_aoi(2);w.grid.prepare_shared(tick);
+                    assert!(w.grid.group_plan_count()>0);
+                    for i in 0..12 {
+                        cached[i].events.clear();
+                        let got=cached[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                        assert_eq!(got,counts[i]);
+                        assert_eq!(cached[i].events,exact[i].events,"mode={mode} bounds={bounds} tick={tick} viewer={i}");
+                        assert_eq!(cached[i].runs,exact[i].runs);
+                        assert_eq!(cached[i].tail,exact[i].tail);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn shared_exact_geometry_preserves_individual_membership_and_self_exclusion() {
         let mut w=World::new(42,TerrainMap::open());

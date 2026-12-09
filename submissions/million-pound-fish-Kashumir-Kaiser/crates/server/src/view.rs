@@ -1074,6 +1074,143 @@ fn position_key(x:f32,y:f32)->u64 {
     ((x.to_bits() as u64)<<32)|y.to_bits() as u64
 }
 
+// Different positions can have the same exact rectangular query
+// windows and the same conservative band class. That is sufficient
+// for sharing the ordered candidate-block plan, NOT the final masks.
+// Each axis packs four 9-bit window endpoints, a 9-bit base-cell anchor
+// and (for Subcell) a 3-bit subcell. No hash collisions are trusted.
+#[derive(Clone,Copy,PartialEq,Eq,Hash)]
+struct GroupKey(u64,u64);
+#[inline]
+fn group_axis(v:f32,bounds:CellBounds)->u64 {
+    let mut key=u64::from(cell(v-50.)) |
+        (u64::from(cell(v+50.))<<9) |
+        (u64::from(cell(v-155.))<<18) |
+        (u64::from(cell(v+155.))<<27);
+    match bounds {
+        CellBounds::Off=>{},
+        CellBounds::On=>key|=u64::from(cell(v))<<36,
+        CellBounds::Subcell=>{
+            let (c,s)=subcell(v);
+            key|=(c as u64)<<36|(s as u64)<<45;
+        }
+    }
+    key
+}
+#[inline]
+fn group_key(x:f32,y:f32,bounds:CellBounds)->GroupKey {
+    GroupKey(group_axis(x,bounds),group_axis(y,bounds))
+}
+#[derive(Clone,Copy)]
+struct ViewerExtent {
+    min_x:f32,max_x:f32,min_y:f32,max_y:f32,
+    count:usize,
+}
+impl ViewerExtent {
+    fn new(x:f32,y:f32)->Self {Self{min_x:x,max_x:x,min_y:y,max_y:y,count:1}}
+    fn add(&mut self,x:f32,y:f32) {
+        self.min_x=self.min_x.min(x);self.max_x=self.max_x.max(x);
+        self.min_y=self.min_y.min(y);self.max_y=self.max_y.max(y);
+        self.count+=1;
+    }
+    #[inline]
+    fn contains(self,x:f32,y:f32)->bool {
+        x>=self.min_x&&x<=self.max_x&&y>=self.min_y&&y<=self.max_y
+    }
+    // For each axis, correctly rounded subject-minus-viewer subtraction
+    // is monotone in the viewer coordinate. The absolute extrema occur
+    // at the endpoints (or zero for the minimum when inside the interval).
+    // Nonnegative squaring and addition are also monotone in IEEE f32.
+    // These bounds therefore enclose the actual, non-FMA distance kernel,
+    // including cases exactly on the visibility/hysteresis thresholds.
+    #[inline]
+    fn axis(subject:f32,lo:f32,hi:f32)->(f32,f32) {
+        let a=(subject-lo).abs();let b=(subject-hi).abs();
+        let near=if subject<lo{a}else if subject>hi{b}else{0.};
+        (near,a.max(b))
+    }
+    #[inline]
+    fn distance(self,x:f32,y:f32)->(f32,f32) {
+        let (xl,xh)=Self::axis(x,self.min_x,self.max_x);
+        let (yl,yh)=Self::axis(y,self.min_y,self.max_y);
+        (xl*xl+yl*yl,xh*xh+yh*yh)
+    }
+}
+#[derive(Clone,Copy)]
+struct GroupBlock {
+    fixed:GeometryBlock,
+    uncertain:u16,
+}
+impl GroupBlock {
+    fn classify(mut block:GeometryBlock,accepted:bool,extent:ViewerExtent,
+                xs:&[f32],ys:&[f32],radius_sq:f32)->Self {
+        let mut uncertain=0;
+        if accepted {
+            let bits=all_lanes(block.len as usize);
+            block.outer=bits;block.entry=bits;
+        }else{
+            let entry_sq=radius_sq.min(crate::kernels::ENTRY_SQ);
+            let base=block.base;
+            for lane in 0..block.len as usize {
+                let (lo,hi)=extent.distance(xs[base+lane],ys[base+lane]);
+                let bit=1u16<<lane;
+                if hi<=entry_sq {block.outer|=bit;block.entry|=bit;}
+                else if lo>radius_sq { /* definitively outside */ }
+                else if hi<=radius_sq&&lo>entry_sq {block.outer|=bit;}
+                else {uncertain|=bit;}
+            }
+        }
+        Self{fixed:block,uncertain}
+    }
+    #[inline]
+    fn resolve(self,grid:&Grid,px:f32,py:f32,tick:u32)->GeometryBlock {
+        let mut b=self.fixed;
+        if self.uncertain==0{return b;}
+        let r2=if b.phase as usize==tick as usize%PHASES{24025.}else{2500.};
+        if self.uncertain.count_ones()<=4 {
+            // Sparse uncertainty avoids a full vector load/compare. The
+            // exact operations are identical to candidate_masks.
+            let mut bits=self.uncertain;
+            while bits!=0 {
+                let lane=bits.trailing_zeros() as usize;
+                let bit=1u16<<lane;bits&=bits-1;
+                let i=b.base+lane;
+                let dx=grid.xs[i]-px;let dy=grid.ys[i]-py;
+                let d=dx*dx+dy*dy;
+                if d<=r2 {
+                    b.outer|=bit;
+                    if d<=crate::kernels::ENTRY_SQ {b.entry|=bit;}
+                }
+            }
+        }else{
+            // For dense uncertainty, use the unchanged dispatched SIMD
+            // kernel on the complete original block.
+            let end=b.base+b.len as usize;
+            (b.outer,b.entry)=grid.kernel.masks(&grid.xs[b.base..end],&grid.ys[b.base..end],px,py,r2);
+        }
+        b
+    }
+}
+#[derive(Clone,Copy)]
+struct GroupPlan {range:GeometryPlan,extent:ViewerExtent}
+#[derive(Default)]
+struct GroupGeometry {
+    tick:Option<u32>,
+    extents:HashMap<GroupKey,ViewerExtent>,
+    plans:HashMap<GroupKey,GroupPlan>,
+    blocks:Vec<GroupBlock>,
+}
+#[derive(Clone,Copy)]
+struct GroupThreshold(usize);
+impl Default for GroupThreshold {
+    fn default()->Self {
+        let n=std::env::var("TIDE_GROUP_AOI").ok().map(|v|v.parse::<usize>()
+            .expect("TIDE_GROUP_AOI integer")).unwrap_or(0);
+        assert!(n==0||(2..=64).contains(&n),"TIDE_GROUP_AOI must be 0 or 2..=64");
+        Self(n)
+    }
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -1101,6 +1238,8 @@ pub struct Grid {
     cell_bounds: CellBounds,
     shared_threshold:SharedThreshold,
     shared:SharedGeometry,
+    group_threshold:GroupThreshold,
+    grouped:GroupGeometry,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
     keys: Vec<u32>,
@@ -1129,15 +1268,20 @@ impl Grid {
     }
 
     pub(crate) fn shared_threshold(&self)->usize {self.shared_threshold.0}
+    pub(crate) fn group_threshold(&self)->usize {self.group_threshold.0}
     #[cfg(test)]
-    pub(crate) fn force_shared(&mut self,n:usize){self.shared_threshold=SharedThreshold(n);self.shared.tick=None;}
+    pub(crate) fn force_group_aoi(&mut self,n:usize){self.group_threshold=GroupThreshold(n);self.grouped.tick=None;}
+    #[cfg(test)]
+    pub(crate) fn group_plan_count(&self)->usize {self.grouped.plans.len()}
+    #[cfg(test)]
+    pub(crate) fn force_shared(&mut self,n:usize){self.shared_threshold=SharedThreshold(n);self.shared.tick=None;self.grouped.tick=None;}
     pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
     pub(crate) fn prefetch_distance(&self)->usize {self.gather_prefetch.0}
     pub(crate) fn parallel_threshold(&self)->usize{self.snapshot_parallel.0}
     #[cfg(test)]
-    pub(crate) fn force_hierarchical(&mut self){self.sort=GridSort::Hierarchical;self.shared.tick=None;}
+    pub(crate) fn force_hierarchical(&mut self){self.sort=GridSort::Hierarchical;self.shared.tick=None;self.grouped.tick=None;}
     #[cfg(test)]
-    pub(crate) fn force_persistent_lookup(&mut self){self.lookup=GridLookup::Persistent;self.persistent=PersistentLookup::default();self.shared.tick=None;}
+    pub(crate) fn force_persistent_lookup(&mut self){self.lookup=GridLookup::Persistent;self.persistent=PersistentLookup::default();self.shared.tick=None;self.grouped.tick=None;}
     #[cfg(test)]
     pub(crate) fn force_parallel(&mut self,n:usize){self.snapshot_parallel=SnapshotParallel(n);}
     #[cfg(test)]
@@ -1176,15 +1320,15 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_cell_bounds(&mut self,on:bool) {
         self.cell_bounds=if on {CellBounds::On}else{CellBounds::Off};
-        self.shared.tick=None;
+        self.shared.tick=None;self.grouped.tick=None;
     }
     #[cfg(test)]
-    pub(crate) fn force_subcell_bounds(&mut self){self.cell_bounds=CellBounds::Subcell;self.shared.tick=None;}
+    pub(crate) fn force_subcell_bounds(&mut self){self.cell_bounds=CellBounds::Subcell;self.shared.tick=None;self.grouped.tick=None;}
     #[cfg(test)]
     pub(crate) fn force_membership(&mut self, name: &str) -> bool {
         if let Some(mode) = MembershipMode::select(name) {
             self.membership = mode;
-            self.shared.tick=None;
+            self.shared.tick=None;self.grouped.tick=None;
             true
         } else { false }
     }
@@ -1314,7 +1458,7 @@ impl Grid {
     fn rebuild_rows<'a>(&mut self,players:&'a[Option<Player>],cold:&[Option<PlayerCold>],
                        live:impl Iterator<Item=(usize,&'a Player)>+Clone) {
         debug_assert_eq!(players.len(),cold.len());
-        self.shared.tick=None;
+        self.shared.tick=None;self.grouped.tick=None;
         if matches!(self.lookup,GridLookup::Persistent){self.persistent.capture(&mut self.keys,&mut self.rows);}
         let mut packed_active=false;
         if matches!(self.record_mode,GridRecord::Packed) {
@@ -1831,6 +1975,10 @@ pub struct View {
 }
 impl Grid {
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
+        self.prepare_exact(tick);
+        self.prepare_grouped(tick);
+    }
+    fn prepare_exact(&mut self,tick:u32) {
         let threshold=self.shared_threshold.0;
         if threshold==0{return;}
         let mut cache=std::mem::take(&mut self.shared);
@@ -1862,10 +2010,69 @@ impl Grid {
         let plan=self.shared.plans.get(&position_key(x,y))?;
         Some((plan.candidates,&self.shared.blocks[plan.start..plan.end]))
     }
-    // One geometry iterator is shared by cached and uncached viewers.
-    // It yields only nonempty masks, in original phase/row/block order.
+    fn prepare_grouped(&mut self,tick:u32) {
+        let threshold=self.group_threshold.0;
+        if threshold==0{return;}
+        let mut cache=std::mem::take(&mut self.grouped);
+        cache.tick=None;cache.extents.clear();cache.plans.clear();cache.blocks.clear();
+        for (&x,&y) in self.xs.iter().zip(&self.ys) {
+            // Exact shared geometry has priority, so avoid precomputing
+            // group plans for viewers that already have exact masks.
+            if self.shared_geometry(x,y,tick).is_some(){continue;}
+            let key=group_key(x,y,self.cell_bounds);
+            cache.extents.entry(key).and_modify(|e|e.add(x,y))
+                .or_insert_with(||ViewerExtent::new(x,y));
+        }
+        // Deterministic cache selection in immutable snapshot order.
+        for (&x,&y) in self.xs.iter().zip(&self.ys) {
+            let key=group_key(x,y,self.cell_bounds);
+            let Some(extent)=cache.extents.remove(&key)else{continue;};
+            if extent.count<threshold{continue;}
+            if cache.plans.len()>=MAX_SHARED_PLANS||cache.blocks.len()>=MAX_SHARED_BLOCKS{break;}
+            let start=cache.blocks.len();
+            let mut overflow=false;
+            // The x and y axes of the plan key are independent. Using
+            // both minimum coordinates gives the identical query windows
+            // and band anchor even when their extrema came from different
+            // viewers. All masks are bounded over the complete extent.
+            debug_assert!(group_key(extent.min_x,extent.min_y,self.cell_bounds)==key);
+            let candidates=self.scan_blocks(extent.min_x,extent.min_y,tick,|block,accepted,radius_sq|{
+                let block=GroupBlock::classify(block,accepted,extent,&self.xs,&self.ys,radius_sq);
+                if block.fixed.outer==0&&block.uncertain==0{return;}
+                if cache.blocks.len()<MAX_SHARED_BLOCKS {cache.blocks.push(block);}
+                else{overflow=true;}
+            });
+            if overflow{cache.blocks.truncate(start);break;}
+            cache.plans.insert(key,GroupPlan{range:GeometryPlan{start,end:cache.blocks.len(),candidates},extent});
+        }
+        cache.extents.clear();
+        cache.tick=Some(tick);self.grouped=cache;
+    }
+    #[inline]
+    fn grouped_geometry(&self,x:f32,y:f32,tick:u32)->Option<(usize,&[GroupBlock])> {
+        if self.group_threshold.0==0||self.grouped.tick!=Some(tick){return None;}
+        let plan=self.grouped.plans.get(&group_key(x,y,self.cell_bounds))?;
+        // The exact rectangle check is necessary even for a viewer with
+        // the same query key that was not present when the cache was built.
+        if !plan.extent.contains(x,y){return None;}
+        Some((plan.range.candidates,&self.grouped.blocks[plan.range.start..plan.range.end]))
+    }
+    // Exact and grouped paths consume the identical ordered block plan.
+    // The original path still classifies masks at the real coordinates.
     #[inline]
     fn scan_geometry(&self,px:f32,py:f32,tick:u32,mut visit:impl FnMut(GeometryBlock))->usize {
+        self.scan_blocks(px,py,tick,|mut block,accepted,radius_sq|{
+            let end=block.base+block.len as usize;
+            (block.outer,block.entry)=if accepted {
+                let bits=all_lanes(block.len as usize);(bits,bits)
+            }else{
+                self.kernel.masks(&self.xs[block.base..end],&self.ys[block.base..end],px,py,radius_sq)
+            };
+            if block.outer!=0{visit(block);}
+        })
+    }
+    #[inline]
+    fn scan_blocks(&self,px:f32,py:f32,tick:u32,mut visit:impl FnMut(GeometryBlock,bool,f32))->usize {
         let mut candidates = 0;
         let due = tick as usize % PHASES;
         let bounded=self.cell_bounds.enabled();
@@ -1941,18 +2148,8 @@ impl Grid {
                         if use_group {group.len as usize}else{group.fallback as usize}
                     } else {LANES};
                     let end_at=(base+width).min(stop);
-                    let (outer, entry) = if accepted {
-                        let bits=all_lanes(end_at-base);
-                        (bits,bits)
-                    } else {
-                        self.kernel.masks(
-                            &self.xs[base..end_at], &self.ys[base..end_at],
-                            px, py, radius_sq,
-                        )
-                    };
-                    if outer!=0 {
-                        visit(GeometryBlock{base,len:(end_at-base) as u8,phase:phase as u8,outer,entry,use_group});
-                    }
+                    visit(GeometryBlock{base,len:(end_at-base) as u8,phase:phase as u8,
+                        outer:0,entry:0,use_group},accepted,radius_sq);
                     base = end_at;
                 }
                 }
@@ -2038,6 +2235,12 @@ impl View {
         let candidates=if let Some((candidates,blocks))=grid.shared_geometry(p.x,p.y,tick) {
             for &block in blocks {self.apply_geometry(p.id,cold,grid,tick,block);}
             candidates
+        }else if let Some((candidates,blocks))=grid.grouped_geometry(p.x,p.y,tick) {
+            for &block in blocks {
+                let block=block.resolve(grid,p.x,p.y,tick);
+                if block.outer!=0{self.apply_geometry(p.id,cold,grid,tick,block);}
+            }
+            candidates
         }else{
             grid.scan_geometry(p.x,p.y,tick,|block|self.apply_geometry(p.id,cold,grid,tick,block))
         };
@@ -2084,6 +2287,34 @@ mod tests {
                 let mut actual=Vec::new();cache.append(&mut actual);
                 assert_eq!(actual,expected);
             }
+        }
+    }
+
+    #[test]
+    fn grouped_bounds_match_exact_masks_at_radius_edges() {
+        let mut grid=Grid::default();
+        let mut rng=tide::rng::SplitMix64(617);
+        for i in 0..12000u32 {
+            let x=if i%3==0{0.}else if i%3==1{9996.}else{5001.};
+            let y=if i%2==0{5001.}else{9996.};
+            let mut extent=ViewerExtent::new(x,y);
+            extent.add((x+4.).min(10000.),(y+4.).min(10000.));
+            let px=x+(rng.below(4001) as f32)/1000.;
+            let py=y+(rng.below(4001) as f32)/1000.;
+            let len=1+rng.below(16) as usize;
+            grid.xs.clear();grid.ys.clear();
+            let radius=if i%2==0{50.}else{155.};
+            for lane in 0..len {
+                let dx=if lane%3==0{radius}else if lane%3==1{150.}else{rng.below(321) as f32-160.};
+                grid.xs.push((px+dx+(rng.below(17) as f32-8.)/1024.).clamp(0.,10000.));
+                grid.ys.push((py+(rng.below(12001) as f32-6000.)/1000.).clamp(0.,10000.));
+            }
+            let phase=if i%2==0{1}else{0};
+            let b=GeometryBlock{base:0,len:len as u8,phase,outer:0,entry:0,use_group:false};
+            let cached=GroupBlock::classify(b,false,extent,&grid.xs,&grid.ys,radius*radius);
+            let got=cached.resolve(&grid,px,py,0);
+            let exact=crate::kernels::candidate_masks(&grid.xs,&grid.ys,px,py,radius*radius);
+            assert_eq!((got.outer,got.entry),exact,"case={i}");
         }
     }
 

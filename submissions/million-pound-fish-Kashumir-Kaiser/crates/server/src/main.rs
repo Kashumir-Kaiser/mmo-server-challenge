@@ -20,6 +20,7 @@
 //!   TIDE_WORLD_INDEX hash (default), paged, or flat (exact tagged slot directories)
 //!   TIDE_GRID_LIVE off (default) or on (cached sorted live-slot gathering)
 //!   TIDE_SHARED_AOI 0 (default) or 2..64 bit-identical viewers per shared geometry plan
+//!   TIDE_GROUP_AOI 0 (default) or 2..64 viewers with the same query-window/band key
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
 //!   TIDE_RX_WIDTH 1..64 (default 16), Linux recvmmsg slots
 //!   TIDE_RX_GRO off (default) or on (Linux UDP_GRO, requires batched receive)

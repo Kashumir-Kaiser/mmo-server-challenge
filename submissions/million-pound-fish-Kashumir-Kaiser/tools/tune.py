@@ -79,6 +79,7 @@ GROUPS = {
     "fanout": [{"TIDE_FANOUT": k} for k in ("rayon","fine","weighted","spatial","affine","affine-balanced")],
     "fanout-affine": [{"TIDE_FANOUT": k,"TIDE_FAN_TILE": str(n)} for k in ("affine","affine-balanced") for n in (32,64,128,256)],
     "shared-aoi": [{"TIDE_SHARED_AOI": str(n)} for n in (0,2,4,8)],
+    "group-aoi": [{"TIDE_GROUP_AOI": str(n)} for n in (0,2,4,8)],
     "cache": [{"TIDE_INFO_CACHE": k} for k in ("off","on")],
     "fish": [{"TIDE_FISH_RECYCLE": k,"TIDE_FISH_SESSIONS": s}
              for k in ("off","on") for s in ("hash","paged")],
