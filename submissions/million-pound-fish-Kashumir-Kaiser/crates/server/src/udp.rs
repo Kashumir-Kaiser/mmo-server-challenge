@@ -54,6 +54,7 @@ struct UdpTuning {
     resend_hint:bool,
     rel_body:BodyMode,
     flat_reorder:bool,
+    rx_index:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -72,6 +73,9 @@ impl UdpTuning {
             resend_hint:flag("TIDE_TX_RESEND_HINT"),
             rel_body:BodyMode::configured(),
             flat_reorder:flag("TIDE_RX_FLAT_REORDER"),
+            rx_index:match std::env::var("TIDE_RX_INDEX").as_deref().unwrap_or("hash") {
+                "hash"=>false,"direct"=>true,v=>panic!("unknown TIDE_RX_INDEX={v}; use hash or direct"),
+            },
             ring_capacity:std::env::var("TIDE_TX_RING").ok().map(|v|v.parse::<usize>()
                 .expect("TIDE_TX_RING integer")).unwrap_or(0),
             send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
@@ -634,13 +638,115 @@ impl Local {
     }
 }
 
+// Session IDs are server-generated cookies, not dense connection IDs.
+// Cache a bounded number of row indices keyed by the cookie. A cache
+// hit is accepted ONLY if the actual row's complete peer address and
+// full session ID match. The address map is still authoritative.
+const RX_INDEX_SLOTS:usize=4096;
+const NO_RX_ROW:usize=usize::MAX;
+struct DirectSessions {
+    rows:Vec<Local>,
+    addresses:HashMap<SocketAddr,usize>,
+    cache:Box<[usize]>,
+}
+impl DirectSessions {
+    fn new()->Self {
+        Self{rows:Vec::new(),addresses:HashMap::new(),cache:vec![NO_RX_ROW;RX_INDEX_SLOTS].into_boxed_slice()}
+    }
+    #[inline]
+    fn bucket(id:u32)->usize {
+        // Cookie construction forces bit zero to one. Use the other bits.
+        ((id>>1) as usize)&(RX_INDEX_SLOTS-1)
+    }
+    #[inline]
+    fn data(&mut self,addr:&SocketAddr,id:u32)->Option<&mut Local> {
+        let bucket=Self::bucket(id);
+        let hint=self.cache[bucket];
+        let index=if self.rows.get(hint).is_some_and(|l|l.s.id==id&&l.s.addr==*addr) {
+            hint
+        }else{
+            let i=*self.addresses.get(addr)?;
+            // Invalid IDs neither mutate session state nor replace a
+            // cached valid row. Even stale swap-remove hints are safe.
+            if self.rows[i].s.id!=id{return None;}
+            self.cache[bucket]=i;
+            i
+        };
+        Some(&mut self.rows[index])
+    }
+    fn insert(&mut self,addr:SocketAddr,l:Local) {
+        debug_assert_eq!(addr,l.s.addr);
+        assert!(!self.addresses.contains_key(&addr),"duplicate UDP address");
+        let i=self.rows.len();
+        self.cache[Self::bucket(l.s.id)]=i;
+        self.addresses.insert(addr,i);
+        self.rows.push(l);
+    }
+    fn remove(&mut self,addr:&SocketAddr)->Option<Local> {
+        let i=self.addresses.remove(addr)?;
+        let l=self.rows.swap_remove(i);
+        let bucket=Self::bucket(l.s.id);
+        if self.cache[bucket]==i{self.cache[bucket]=NO_RX_ROW;}
+        if let Some(moved)=self.rows.get(i) {
+            *self.addresses.get_mut(&moved.s.addr).expect("live UDP row")=i;
+            self.cache[Self::bucket(moved.s.id)]=i;
+        }
+        Some(l)
+    }
+}
+enum RxSessions {
+    Hash(HashMap<SocketAddr,Local>),
+    Direct(DirectSessions),
+}
+impl RxSessions {
+    fn new(direct:bool)->Self {
+        if direct{Self::Direct(DirectSessions::new())}else{Self::Hash(HashMap::new())}
+    }
+    fn get(&self,addr:&SocketAddr)->Option<&Local> {
+        match self {
+            Self::Hash(m)=>m.get(addr),
+            Self::Direct(m)=>m.addresses.get(addr).map(|&i|&m.rows[i]),
+        }
+    }
+    #[inline]
+    fn data(&mut self,addr:&SocketAddr,id:u32)->Option<&mut Local> {
+        match self {
+            Self::Hash(m)=>m.get_mut(addr).filter(|l|l.s.id==id),
+            Self::Direct(m)=>m.data(addr,id),
+        }
+    }
+    fn insert(&mut self,addr:SocketAddr,l:Local) {
+        match self {
+            Self::Hash(m)=>{assert!(m.insert(addr,l).is_none(),"duplicate UDP address");}
+            Self::Direct(m)=>m.insert(addr,l),
+        }
+    }
+    fn remove(&mut self,addr:&SocketAddr)->Option<Local> {
+        match self {Self::Hash(m)=>m.remove(addr),Self::Direct(m)=>m.remove(addr)}
+    }
+    fn reset_limits(&mut self) {
+        let reset=|l:&mut Local|{l.msgs=0;l.bytes=0;};
+        match self {
+            Self::Hash(m)=>m.values_mut().for_each(reset),
+            Self::Direct(m)=>m.rows.iter_mut().for_each(reset),
+        }
+    }
+    fn dead(&self,now:Instant,out:&mut Vec<SocketAddr>) {
+        let expired=|l:&Local|l.s.kill.load(Ordering::Relaxed)||now-l.last_rx>IDLE_TIMEOUT;
+        match self {
+            Self::Hash(m)=>out.extend(m.iter().filter(|(_,l)|expired(l)).map(|(a,_)|*a)),
+            Self::Direct(m)=>out.extend(m.rows.iter().filter(|l|expired(l)).map(|l|l.s.addr)),
+        }
+    }
+}
+
 struct IoThread {
     idx: usize,
     sock: MioUdp,
     h: Arc<IoHandle>,
     stats: Arc<NetStats>,
     secret: RandomState,
-    sessions: HashMap<SocketAddr, Local>,
+    sessions:RxSessions,
     inbox: Vec<NetEv>,
     t0: Instant,
     rate_epoch:u64,
@@ -662,7 +768,7 @@ impl IoThread {
             h,
             stats,
             secret,
-            sessions: HashMap::new(),
+            sessions:RxSessions::new(tuning().rx_index),
             inbox: Vec::new(),
             t0: Instant::now(),
             rate_epoch:0,
@@ -689,7 +795,7 @@ impl IoThread {
         if self.lazy_limits {
             self.rate_epoch=self.rate_epoch.wrapping_add(1);
         }else{
-            for l in self.sessions.values_mut() {l.msgs=0;l.bytes=0;}
+            self.sessions.reset_limits();
         }
     }
 
@@ -733,9 +839,7 @@ impl IoThread {
         true
     }
     fn sweep(&mut self,now:Instant,dead:&mut Vec<SocketAddr>) {
-        dead.extend(self.sessions.iter().filter(|(_,l)|
-            l.s.kill.load(Ordering::Relaxed)||now-l.last_rx>IDLE_TIMEOUT
-        ).map(|(a,_)|*a));
+        self.sessions.dead(now,dead);
         for a in dead.drain(..) {self.close(a,true);}
     }
     fn publish(&mut self) {
@@ -840,12 +944,7 @@ impl IoThread {
             }
             K_DATA => {
                 let Some(data) = parse_client_data(d) else { return };
-                let Some(l) = self.sessions.get_mut(&addr) else {
-                    return;
-                };
-                if data.session != l.s.id {
-                    return;
-                }
+                let Some(l)=self.sessions.data(&addr,data.session)else{return;};
                 l.last_rx = Instant::now();
                 if self.lazy_limits {l.rate_window(self.rate_epoch);}
                 l.bytes += d.len();
@@ -1968,6 +2067,50 @@ mod packing_tests {
         for seq in 1..=64 {
             assert_eq!(tree.remove(seq).unwrap().bytes(),flat.remove(seq).unwrap().bytes());
         }
+    }
+
+    #[test]
+    fn direct_receive_index_checks_full_address_and_cookie_under_collisions_and_reuse() {
+        fn local(addr:SocketAddr,id:u32,conn:u32)->Local {
+            Local{s:Arc::new(Session{id,addr,sock:0,kill:AtomicBool::new(false),
+                st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new()}),
+                conn,nonce:0,last_rx:Instant::now(),msgs:1,bytes:11,rate_epoch:0,rx:None}
+        }
+        let mut control=RxSessions::new(false);
+        let mut direct=RxSessions::new(true);
+        let addresses:Vec<SocketAddr>=(10000..10100).map(|port|SocketAddr::from(([127,0,0,1],port))).collect();
+        let id=|i:usize|1+((i as u32)<<13); // deliberately one cache bucket
+        for (i,&a) in addresses.iter().enumerate(){
+            control.insert(a,local(a,id(i),i as u32));direct.insert(a,local(a,id(i),i as u32));
+        }
+        for i in (0..addresses.len()).step_by(3){
+            let a=addresses[i];
+            assert_eq!(direct.remove(&a).unwrap().conn,control.remove(&a).unwrap().conn);
+        }
+        for (i,a) in addresses.iter().enumerate(){
+            for cookie in [id(i),id((i+1)%100),0,u32::MAX] {
+                assert_eq!(direct.data(a,cookie).map(|l|l.conn),control.data(a,cookie).map(|l|l.conn));
+            }
+            if i%3==0 {
+                control.insert(*a,local(*a,7,900+i as u32));
+                direct.insert(*a,local(*a,7,900+i as u32));
+            }
+        }
+        control.reset_limits();direct.reset_limits();
+        for (i,a) in addresses.iter().enumerate(){
+            let cookie=if i%3==0{7}else{id(i)};
+            for map in [&mut control,&mut direct] {
+                let l=map.data(a,cookie).unwrap();assert_eq!((l.msgs,l.bytes),(0,0));
+                if i%2==0{l.s.kill.store(true,Ordering::Relaxed);}
+            }
+        }
+        let (mut a,mut b)=(Vec::new(),Vec::new());
+        let now=Instant::now();control.dead(now,&mut a);direct.dead(now,&mut b);
+        a.sort_unstable();b.sort_unstable();assert_eq!(a,b);
+        let v6:SocketAddr="[::1]:10000".parse().unwrap();
+        direct.insert(v6,local(v6,7,321));
+        assert_eq!(direct.data(&v6,7).unwrap().conn,321);
+        assert_ne!(direct.data(&addresses[0],7).unwrap().conn,321);
     }
 
     #[test]

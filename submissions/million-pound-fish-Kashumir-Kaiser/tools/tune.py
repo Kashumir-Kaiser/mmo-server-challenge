@@ -32,6 +32,7 @@ GROUPS = {
         {"TIDE_UDP_IO": n, "TIDE_RX_WIDTH": width}
         for n,width in [("16","16"),("8","16"),("4","16"),("4","32"),("2","32")]
     ],
+    "rx-index": [{"TIDE_RX_INDEX": k} for k in ("hash","direct")],
     "grid": [
         {"TIDE_GRID_RECORD": record, "TIDE_GRID_SORT": sort}
         for record,sort in [("full","comparison"),("compact","radix"),
