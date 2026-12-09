@@ -34,6 +34,7 @@ import {createRankingUI} from "./ranking-ui.js";
 import {createCrewUI} from "./crew-ui.js";
 import {createContractUI} from "./contract-ui.js";
 import {createTradeUI} from "./trade-ui.js";
+import {createSafetyUI,validHelper} from "./safety-ui.js";
 import {createTavernUI,innNear} from "./tavern-ui.js";
 import {createSpecialistUI,specialistNear} from "./specialist-ui.js";
 import { castAvailability, castNotice, createCastRequest } from "./cast-state.js";
@@ -73,7 +74,7 @@ let sock,
   log = [],
   sent = false,
   lastMove = "",
-  invite = 0;
+  invite = null;
 const peers = new Map(),
   keys = new Set();
 const [mapText,village]=await Promise.all([
@@ -129,7 +130,7 @@ function showPanel(id){
   if(panel==='inn-chat'&&id!=='inn-chat')tavernUI.close();
   if(panel==='specialist-chat'&&id!=='specialist-chat')specialistUI.close();
   if(panel==='master-chat'&&id!=='master-chat')legendaryUI.close();
-  if(panel==='social'&&id!=='social'){partyUI.close();encounterUI.close();chatUI.close();duelUI.close();rankingUI.close();contractUI.close();tradeUI.close();}
+  if(panel==='social'&&id!=='social'){partyUI.close();encounterUI.close();chatUI.close();duelUI.close();rankingUI.close();contractUI.close();tradeUI.close();safetyUI.close();}
   panel=id;
   $("panel").hidden=!id;
   for(const name of ["inventory","shop","social","chart","head-chat","skills","ferry","master-chat","dev-panel","inn-chat","specialist-chat"])$(name).hidden=name!==id;
@@ -138,7 +139,7 @@ function showPanel(id){
   $("panel").dataset.panel=id;
   if(id==="skills"){$("skill-timer-note").hidden=!fight;skillUI.renderTree();crewUI.guide();}
   if(id==="ferry")renderFerry();
-  if(id==="social"){partyUI.open(tick);encounterUI.open(fight);chatUI.open();duelUI.open(tick);rankingUI.open(tick);contractUI.open();tradeUI.open(tick);}
+  if(id==="social"){partyUI.open(tick);encounterUI.open(fight);chatUI.open();duelUI.open(tick);rankingUI.open(tick);contractUI.open();tradeUI.open(tick);safetyUI.open();}
   if(id==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0,local=starterVillageAt(x,y,layer);equipmentUI.render(inventory,region);tackleUI.render(inventory,region);spiritUI.render(inventory,region);villageUI.open(region,inventory,tick,local);associationUI.open(region,inventory,tick);festivalUI.open(region,inventory,tick);tournamentUI.open(region,tick);starterUI.open(local,inventory,tick);marketUI.open();}
   if(id==="master-chat"){renderMaster();legendaryUI.open(activeMaster?.id);}
   if(id==="inn-chat"){const inn=innNear(x,y,layer);if(!inn){showPanel(null);return;}art.npcPortrait($("inn-portrait"),2,0);tavernUI.open(inn,inventory,tick);}
@@ -279,9 +280,9 @@ function connect() {
     buffer = new Uint8Array();
     finish();
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();crewUI.reset();
-    invite = 0;
+    invite = null;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();recordsUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();villageUI.reset();associationUI.reset();festivalUI.reset();tournamentUI.reset();starterUI.reset();tavernUI.reset();specialistUI.reset();legendaryUI.reset();partyUI.reset();encounterUI.reset();chatUI.reset();duelUI.reset();rankingUI.reset();contractUI.reset();tradeUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();recordsUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();villageUI.reset();associationUI.reset();festivalUI.reset();tournamentUI.reset();starterUI.reset();tavernUI.reset();specialistUI.reset();legendaryUI.reset();partyUI.reset();encounterUI.reset();chatUI.reset();duelUI.reset();rankingUI.reset();contractUI.reset();tradeUI.reset();safetyUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
@@ -425,6 +426,7 @@ function game(m) {
   if(m.type==='contract_board')contractUI.receive(m);
   if(m.type==='trade_state'){if(tradeUI.receive(m,tick)&&m.message==='Trade completed. Both offers transferred.')note(m.message);}
   if(m.type==='trade_creel')tradeUI.receiveCreel(m);
+  if(m.type==='safety_board')safetyUI.receive(m);
   if(m.type==='contract_changed')contractUI.changed(m);
   if(m.type==='contract_earned')contractUI.reward(m);
   if(m.type==='starter_board')starterUI.receive(m);
@@ -509,7 +511,7 @@ function game(m) {
       devPending=null;$("dev-feedback").textContent=m.text.slice(5);renderDev();
       if(jumped&&panel==="dev-panel"){showPanel(null);footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.transition=null;mapAt=-Infinity;}
     }
-    marketUI.notice(m.text);villageUI.notice(m.text);associationUI.notice(m.text);festivalUI.notice(m.text);tournamentUI.notice(m.text);rankingUI.notice(m.text);contractUI.notice(m.text);tradeUI.notice(m.text);starterUI.notice(m.text);tavernUI.notice(m.text);legendaryUI.notice(m.text);if(m.text.startsWith('Village: Order delivered.')){associationUI.refresh();festivalUI.refresh();}progressionUI.notice(m.text);combatUI.notice(m.text);
+    marketUI.notice(m.text);villageUI.notice(m.text);associationUI.notice(m.text);festivalUI.notice(m.text);tournamentUI.notice(m.text);rankingUI.notice(m.text);contractUI.notice(m.text);tradeUI.notice(m.text);safetyUI.notice(m.text);starterUI.notice(m.text);tavernUI.notice(m.text);legendaryUI.notice(m.text);if(m.text.startsWith('Village: Order delivered.')){associationUI.refresh();festivalUI.refresh();}progressionUI.notice(m.text);combatUI.notice(m.text);
     castRequest.reject(m.text);encounterUI.notice(m.text);
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
@@ -528,13 +530,16 @@ function game(m) {
     }
     note(m.text);
   }
-  if (m.type === "invite") {
-    invite = m.owner;
+  if (m.type === "invite" && validHelper(m,tick)) {
+    // Only one visible helper invitation; release a replaced reservation.
+    if(invite&&(invite.owner!==m.owner||invite.line!==m.line))act("decline_helper",{owner:invite.owner,line:invite.line});
+    invite = m;
     note("Helper invitation received. Press P to answer.");
-    const b = document.createElement("button");
-    b.textContent = "Accept helper invitation";
-    b.onclick = () => encounterUI.acceptInvite(m);
-    const card=document.createElement("div");card.className="invitation-card";const text=document.createElement("span");text.textContent=nameFor(m.owner)+" invited you to help.";card.append(text,b);$("invite").replaceChildren(card);
+    const b = document.createElement("button"),decline=document.createElement("button");
+    b.textContent = "Accept helper invitation";decline.textContent="Decline";
+    b.onclick = () => {if(invite===m&&validHelper(m,tick)&&encounterUI.acceptInvite(m)){invite=null;$("invite").replaceChildren();}};
+    decline.onclick=()=>{if(invite===m){act("decline_helper",{owner:m.owner,line:m.line});invite=null;$("invite").replaceChildren();}};
+    const card=document.createElement("div");card.className="invitation-card";const text=document.createElement("span");text.textContent=nameFor(m.owner)+" invited you to help (30 seconds).";card.append(text,b,decline);$("invite").replaceChildren(card);
   }
   if (m.type === "fight") {
     const now=performance.now();
@@ -719,7 +724,7 @@ const direction = (k) =>
 for (const event of ["keydown", "keyup"])
   window.addEventListener(event, (e) => {
     if(!me)return;
-    if(e.target.id==='chat-input'){
+    if(['chat-input','trade-coins','trade-materials'].includes(e.target.id)){
       // Text entry must never trigger movement, casting, skills or panel hotkeys.
       if(e.key==='Escape'&&event==='keydown'&&!e.repeat){e.preventDefault();showPanel(null);return;}
       if(e.key!=='Tab'||event!=='keydown')return;
@@ -789,14 +794,15 @@ for (const b of $("dpad").children) {
 }
 let neighborhood = "";
 setInterval(() => {
+  if(invite&&!validHelper(invite,tick)){invite=null;$("invite").replaceChildren();}
   if(panel!=="social"){neighborhood="";return;}
-  partyUI.tick(tick);encounterUI.tick();chatUI.tick();duelUI.tick(tick);rankingUI.tick(tick);contractUI.tick();tradeUI.tick(tick);
+  partyUI.tick(tick);encounterUI.tick();chatUI.tick();duelUI.tick(tick);rankingUI.tick(tick);contractUI.tick();tradeUI.tick(tick);safetyUI.tick();
   const nearby = [...peers]
     .filter(([, p]) => Number.isFinite(p.x))
     .sort((a, b) => a[0] - b[0]);
   const signature =
     JSON.stringify(nearby.map(([id, p]) => [id, p.flags, p.name, p.flags%4===layer && Math.hypot(p.x-x,p.y-y)<=40])) +
-    fight?.owner+fightMode(fight)+partyUI.signature()+duelUI.signature()+tradeUI.signature();
+    fight?.owner+fightMode(fight)+partyUI.signature()+duelUI.signature()+tradeUI.signature()+safetyUI.signature();
   if (neighborhood === signature) return;
   neighborhood = signature;
   $("neighbors").replaceChildren();
@@ -820,6 +826,9 @@ setInterval(() => {
       const b=document.createElement("button");b.type="button";b.textContent="Invite to party";
       b.onclick=()=>{const current=peers.get(id);if(current&&nearbyInfo(current,x,y,layer,fight,me).inRange)partyUI.invite(id);};
       row.append(b);
+    }
+    if(info.inRange&&safetyUI.canIgnore(id)){
+      const b=document.createElement("button");b.type="button";b.textContent="Ignore";b.onclick=()=>safetyUI.ignore(id);row.append(b);
     }
     if(info.inRange&&info.role==='Angler'&&tradeUI.canInvite(id)){
       const b=document.createElement("button");b.type="button";b.textContent="Trade";b.onclick=()=>tradeUI.invite(id);row.append(b);
@@ -856,6 +865,7 @@ const festivalUI=createFestivalUI($,act);
 const tournamentUI=createTournamentUI($,act);
 const rankingUI=createRankingUI($,act);
 const contractUI=createContractUI($,act);
+const safetyUI=createSafetyUI($,act,id=>{const p=peers.get(id);return !!p&&nearbyInfo(p,x,y,layer,fight,me).inRange;});
 const tradeUI=createTradeUI($,act,nameFor,()=>me,id=>{const p=peers.get(id);if(!p||fight||(layer!==0&&layer!==3))return false;const info=nearbyInfo(p,x,y,layer,fight,me);return info.inRange&&info.role==='Angler';},id=>note(nameFor(id)+" wants to trade. Press P to review."));
 const starterUI=createStarterUI($,act,args=>marketUI.starterDeliver(args),()=>marketUI.refresh());
 const tavernUI=createTavernUI($,act);
