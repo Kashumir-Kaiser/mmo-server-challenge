@@ -37,6 +37,7 @@ mod festival;
 mod starter_economy;
 mod party;
 mod chat;
+mod duel;
 mod equipment;
 mod tackle;
 mod supplies;
