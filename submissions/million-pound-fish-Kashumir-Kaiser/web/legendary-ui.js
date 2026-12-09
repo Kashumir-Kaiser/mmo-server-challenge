@@ -1,0 +1,74 @@
+// Legendary guest trials are independent of the established school quest rows.
+import trials from './legendary-trials.json' with {type:'json'};
+import species from './species.json' with {type:'json'};
+import skills from './skills.json' with {type:'json'};
+export const TRIALS=trials;
+const U32=0xffffffff;
+const integer=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
+export const trialFor=guest=>TRIALS.find(t=>t.guest===guest)??null;
+export const validTitles=mask=>integer(mask,15);
+export const earnedTitles=mask=>validTitles(mask)?TRIALS.filter(t=>mask&(1<<(t.region-1))).map(t=>t.title):[];
+export function validTrialBoard(b){
+ return !!b&&!!trialFor(b.guest)&&integer(b.request,U32)&&integer(b.state,5);
+}
+export function trialView(t,board){
+ if(!t||!board)return {ready:false,title:'Reading the guest’s records…',status:'Synchronizing',visible:false};
+ const state=board.state;
+ if(state===0)return {ready:false,title:'An untold story',status:'Undiscovered',visible:false,story:t.clue};
+ const fish=species.find(s=>s.id===t.secret),boss=species.find(s=>s.id===t.boss),skill=skills.find(s=>s.id===t.skill);
+ return {visible:true,ready:state===1||state===4,claim:state===4,title:t.name,status:['','Available','Hidden-ground trial','Guardian trial','Ready to report','Inheritance claimed'][state],
+  story:state===5?t.complete:t.brief,
+  objective1:'Land a '+fish.name+' of at least '+t.weight.toLocaleString()+' lb. '+(state>=3?'Complete.':state===2?'In progress.':'Not started.'),
+  objective2:'Personally defeat '+boss.name+' with '+skill.name+' successfully applied during that encounter. '+(state>=4?'Complete.':state===3?'In progress.':'Locked until first feat.'),
+  reward:t.title+' · '+t.coins+' coins · '+t.materials+' materials · '+t.parts+' regional parts'};
+}
+export function createLegendaryUI($,send,clock=()=>performance.now()){
+ let active=null,board=null,request=0,pending=null,mask=0,stamp='';
+ function render(){
+  $('legendary-card').hidden=!active;
+  $('legendary-titles').textContent=earnedTitles(mask).join(' · ')||'None yet';
+  if(!active)return;
+  const v=trialView(active,board),key=JSON.stringify([active.guest,v,!!pending]);
+  if(key===stamp)return;stamp=key;
+  $('legendary-name').textContent=v.title;$('legendary-status').textContent=v.status;
+  $('legendary-story').textContent=v.story??'';
+  $('legendary-objective-1').textContent=v.objective1??'';$('legendary-objective-2').textContent=v.objective2??'';
+  $('legendary-reward').textContent=v.reward??'';
+  $('legendary-action').hidden=!v.visible||!v.ready;
+  $('legendary-action').disabled=!!pending||!v.ready;
+  $('legendary-action').textContent=v.claim?'Claim inheritance':'Accept secret trial';
+  $('legendary-refresh').disabled=!!pending;
+ }
+ function ask(op,args={}){
+  if(!active||pending)return false;
+  request=(request+1)>>>0;pending={request,at:clock()};
+  $('legendary-feedback').textContent='Requesting guest records…';render();
+  send(op,{guest:active.guest,request,...args});return true;
+ }
+ function refresh(){return ask('legendary_board');}
+ function interact(){
+  const v=trialView(active,board);return v.ready&&ask('legendary_trial',{state:board.state,claim:v.claim});
+ }
+ function receive(m){
+  if(!active||!pending||!validTrialBoard(m)||m.guest!==active.guest||m.request!==pending.request)return false;
+  board=m;pending=null;$('legendary-feedback').textContent='Guest records updated.';render();return true;
+ }
+ function titles(m){
+  if(!validTitles(m))return false;mask=m;render();return true;
+ }
+ function notice(msg){
+  if(!active||!msg.startsWith('Legendary trial:'))return;
+  $('legendary-feedback').textContent=msg.slice(16).trim();
+  // Never invalidate a newer request on an unbound notice. Location rejection
+  // is handled by timeout or the normal dialogue proximity closure.
+ }
+ function close(){active=null;board=null;pending=null;stamp='';render();}
+ function open(guest){close();active=trialFor(guest);if(active)refresh();else render();}
+ function tick(){
+  if(active&&pending&&clock()-pending.at>=8000){
+   pending=null;board=null;$('legendary-feedback').textContent='No confirmation. Refresh before retrying.';render();
+  }
+ }
+ $('legendary-action').onclick=interact;$('legendary-refresh').onclick=refresh;
+ return {open,close,refresh,interact,receive,titles,notice,tick,reset(){mask=0;close();}};
+}
