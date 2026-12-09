@@ -81,6 +81,10 @@ pub enum Action {
     VillageBoard { region:u8, request:u32 },
     StarterBoard { village:u8, request:u32 },
     StarterDelivery { village:u8, window:u32, introduction:bool, revision:u32, supply_revision:Option<u32>, index:usize },
+    ContractBoard { request:u32 },
+    ContractPublish { party:u32, revision:u32, previous:u32, contract:u8, request:u32 },
+    ContractSign { party:u32, revision:u32, nonce:u32, accept:bool, request:u32 },
+    ContractClaim { contract:u8, request:u32 },
     RankingBoard { category:crate::ranking::Category, request:u32 },
     RankingEnroll { season:u32, category:crate::ranking::Category, request:u32, #[serde(skip_deserializing)] name:String },
     TournamentBoard { region:u8, request:u32 },
@@ -180,6 +184,7 @@ struct Gear {
     duel:crate::duel::Record,
     ranking_career:crate::ranking::Career,
     ranking_read:Option<u32>,
+    contracts:crate::crew_contract::Book,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -204,6 +209,7 @@ struct Member {
     guard_used:bool,
     // One credit per actually applied technique in each completed catch.
     applied_skills:u32,
+    contract_phases:u8,
     skills:crate::skills::Encounter,
     combat:crate::combat::Line,
     recovery:crate::supplies::Uses,
@@ -215,6 +221,7 @@ struct Fight {
     duel:bool,
     tournament:Option<crate::tournament::Run>,
     ranking:Option<crate::ranking::Ticket>,
+    contract:Option<crate::crew_contract::Run>,
     party:Option<u32>,
     place: Place,
     members: Vec<Member>,
@@ -253,6 +260,7 @@ pub struct Fishery {
     duels:crate::duel::Book,
     tournaments:crate::tournament::Book,
     rankings:crate::ranking::Book,
+    next_charter:u32,
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
@@ -578,14 +586,14 @@ impl Fishery {
     }
     fn begin_duel(&mut self,owner:u32,rival:u32,place:Place,tick:u32,rng:&mut SplitMix64){
         let members=[owner,rival].into_iter().enumerate().map(|(i,id)|Member{
-            id,role:if i==0{1}else{3},score:0,answer:None,breaks:0,misses:0,guard_used:false,applied_skills:0,
+            id,role:if i==0{1}else{3},score:0,answer:None,breaks:0,misses:0,guard_used:false,applied_skills:0,contract_phases:0,
             skills:Default::default(),combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),recovery:crate::supplies::Uses::with_bonus(0),
         }).collect();
         for (id,role) in [(owner,1),(rival,3)]{
             self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
-        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,ranking:None,party:None,place,members,
+        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,party:None,place,members,
             invites:HashSet::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
@@ -660,6 +668,77 @@ impl Fishery {
     fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing(),"rival":g.association.rival_row(region,tick)})));
+    }
+    fn live_charter(&self,key:&str)->Option<crate::crew_contract::Charter>{
+        let identity=self.parties.identity(key)?;
+        let (leader,_)=self.parties.charter_roster(key)?;
+        self.accounts.get(leader)?.contracts.charter.filter(|c|c.current(Some(identity)))
+    }
+    fn contract_start(&self,key:&str,species:u8)->Option<crate::crew_contract::Run>{
+        let signed=self.accounts[key].contracts.signed?;
+        if crate::crew_contract::definition(signed.contract)?.species!=species||self.live_charter(key)!=Some(signed){return None;}
+        let (_,roster)=self.parties.charter_roster(key)?;
+        let enrolled=roster.into_iter().filter(|k|self.accounts.get(*k).is_some_and(|g|g.first_fish==FirstFish::Complete&&g.contracts.signed==Some(signed))).map(str::to_owned).collect();
+        crate::crew_contract::Run::start(signed,key,species,enrolled)
+    }
+    fn contract_board(&mut self,id:u32,request:u32,message:Option<&str>){
+        let key=&self.tokens[&id];let g=&self.accounts[key];
+        let (party,revision)=self.parties.identity(key).unwrap_or((0,0));
+        let offer=self.live_charter(key);
+        let roster=self.parties.charter_roster(key);
+        let (leader,members,signed)=roster.map_or((false,0,0),|(leader,roster)|{
+            let signed=offer.map_or(0,|c|roster.iter().filter(|k|self.accounts.get(**k).is_some_and(|a|a.contracts.signed==Some(c))).count());
+            (leader==key.as_str(),roster.len(),signed)
+        });
+        self.out.push((id,json!({"type":"contract_board","request":request,"party":party,"revision":revision,"leader":leader,"members":members,
+            "licensed":g.first_fish==FirstFish::Complete,"offer":offer,"signed":offer.is_some()&&g.contracts.signed==offer,"signers":signed,"masks":g.contracts.masks(),"message":message})));
+    }
+    fn contract_publish(&mut self,id:u32,party:u32,revision:u32,previous:u32,contract:u8)->Result<&'static str,&'static str>{
+        let key=&self.tokens[&id];
+        if self.parties.identity(key)!=Some((party,revision)){return Err("Party changed. Refresh the charter.");}
+        let (leader,roster)=self.parties.charter_roster(key).ok_or("Create a party first.")?;
+        if leader!=key.as_str(){return Err("Only the party leader can publish a charter.");}
+        if self.live_charter(key).map_or(0,|c|c.nonce)!=previous{return Err("Charter changed. Refresh before publishing.");}
+        if contract==0{
+            if previous==0{return Err("No charter to close.");}
+            let b=&mut self.accounts.get_mut(key).unwrap().contracts;b.charter=None;b.signed=None;
+            return Ok("Charter closed. Earned rewards remain available.");
+        }
+        if roster.len()<2||self.accounts[key].first_fish!=FirstFish::Complete{return Err("A licensed leader and at least two party members are required.");}
+        if crate::crew_contract::definition(contract).is_none(){return Err("Unknown contract.");}
+        let nonce=self.next_charter.checked_add(1).ok_or("Charter ID limit reached.")?;
+        self.next_charter=nonce;
+        let charter=crate::crew_contract::Charter{party,revision,nonce,contract};
+        let b=&mut self.accounts.get_mut(key).unwrap().contracts;b.charter=Some(charter);b.signed=Some(charter);
+        Ok("Charter published and signed by the leader.")
+    }
+    fn contract_sign(&mut self,id:u32,party:u32,revision:u32,nonce:u32,accept:bool)->Result<&'static str,&'static str>{
+        let key=&self.tokens[&id];let c=self.live_charter(key).filter(|c|c.identity()==(party,revision)&&c.nonce==nonce).ok_or("Charter changed. Refresh before signing.")?;
+        let g=self.accounts.get_mut(key).unwrap();
+        if accept&&g.first_fish!=FirstFish::Complete{return Err("Earn the skiff license before signing.");}
+        if !accept&&g.contracts.signed!=Some(c){return Err("You have not signed this charter.");}
+        g.contracts.signed=if accept{Some(c)}else{None};
+        Ok(if accept{"Charter signed. Join a qualifying private line."}else{"Signature withdrawn."})
+    }
+    fn contract_changed(&mut self,id:u32){
+        let key=&self.tokens[&id];
+        if let Some((party,revision))=self.parties.identity(key){
+            if let Some(ids)=self.parties.online_members(party,key){
+                for other in ids.into_iter().filter(|&other|other!=id){
+                    self.out.push((other,json!({"type":"contract_changed","party":party,"revision":revision})));
+                }
+            }
+        }
+    }
+    fn contract_qualified(&self,f:&Fight,winner:u32)->Option<u8>{
+        let run=f.contract.as_ref()?;
+        let key=&self.tokens[&f.owner];
+        let members=f.members.iter().map(|m|{
+            let k=&self.tokens[&m.id];
+            crate::crew_contract::Participant{key:k.as_str(),role:m.role,score:m.score,phases:m.contract_phases,
+                signed:self.accounts[k].contracts.signed==Some(run.charter)&&self.parties.identity(k)==Some(run.charter.identity())}
+        }).collect::<Vec<_>>();
+        if run.qualifies(self.live_charter(key),f.species,winner==f.owner,!f.departed.is_empty(),&members){Some(run.charter.contract)}else{None}
     }
     fn ranking_board(&mut self,id:u32,category:crate::ranking::Category,request:u32,tick:u32,message:Option<&str>){
         let key=&self.tokens[&id];let g=&self.accounts[key];
@@ -942,14 +1021,14 @@ impl Fishery {
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
-                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;
+                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
                     Preset::Fresh=>Gear::default(),
                     Preset::Bosses=>unreachable!(),
                 };
-                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;
+                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;g.contracts=contracts;
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
                 self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
@@ -1178,6 +1257,24 @@ impl Fishery {
                 if exchange{self.supplies(id);}
                 self.association_board(id,region,request,tick);
                 match result{Ok(message)=>self.notice(id,&format!("Association: {message}")),Err(reason)=>self.notice(id,&format!("Association: {reason}"))}
+            }
+            Action::ContractBoard{request}|Action::ContractPublish{request,..}|Action::ContractSign{request,..}|Action::ContractClaim{request,..}=>{
+                let key=&self.tokens[&id];
+                if !self.accounts.get_mut(key).unwrap().contracts.allow(tick){return self.notice(id,"Contract: Wait one second before requesting the board.");}
+                if matches!(&action,Action::ContractBoard{..}){return self.contract_board(id,request,None);}
+                if !place.still||self.roles.contains_key(&id){return self.contract_board(id,request,Some("Stand still outside a fishing encounter."));}
+                let claim=matches!(&action,Action::ContractClaim{..});
+                let result=match action{
+                    Action::ContractPublish{party,revision,previous,contract,..}=>self.contract_publish(id,party,revision,previous,contract),
+                    Action::ContractSign{party,revision,nonce,accept,..}=>self.contract_sign(id,party,revision,nonce,accept),
+                    Action::ContractClaim{contract,..}=>{
+                        let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                        g.contracts.claim(contract,&mut g.cash,&mut g.material).map(|_|"Personal contract reward claimed.")
+                    }
+                    _=>unreachable!()
+                };
+                if result.is_ok(){if claim{self.inventory(id);}else{self.contract_changed(id);}}
+                self.contract_board(id,request,Some(match result{Ok(s)|Err(s)=>s}));
             }
             Action::RankingBoard{category,request}|Action::RankingEnroll{category,request,..}=>{
                 let key=&self.tokens[&id];let g=self.accounts.get_mut(key).unwrap();
@@ -1442,6 +1539,7 @@ impl Fishery {
                     access,party,duel:false,
                     tournament:self.tournaments.start(&self.tokens[&id],fish.species,tick),
                     ranking:self.rankings.start(&self.tokens[&id],party.and_then(|_|self.parties.identity(&self.tokens[&id])),tick),
+                    contract:if party.is_some(){self.contract_start(&self.tokens[&id],fish.species)}else{None},
                     place,
                     members: vec![Member {
                         id,
@@ -1452,6 +1550,7 @@ impl Fishery {
                         misses:0,
                         guard_used:false,
                         applied_skills:0,
+                        contract_phases:0,
                         skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(place.layer),..Default::default()},
                         combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),
                         recovery:crate::supplies::Uses::with_bonus(self.accounts[&self.tokens[&id]].skiff.effects(place.layer).recovery),
@@ -1534,6 +1633,7 @@ impl Fishery {
                 f.invites.remove(&id);
                 // Any admitted second participant disqualifies this cast, even if they later leave.
                 f.tournament=None;
+                if f.contract.as_ref().is_some_and(|r|!r.includes(&self.tokens[&id])){f.contract=None;}
                 if let Some(t)=&mut f.ranking{t.solo=false;}
                 f.remaining += 1;
                 f.phase_max=f.phase_max.saturating_add(1);
@@ -1546,6 +1646,7 @@ impl Fishery {
                         misses:0,
                         guard_used:false,
                         applied_skills:0,
+                        contract_phases:0,
                         skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(place.layer),..Default::default()},
                         combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),
                         recovery:crate::supplies::Uses::with_bonus(self.accounts[&self.tokens[&id]].skiff.effects(place.layer).recovery),
@@ -1819,6 +1920,7 @@ impl Fishery {
             crate::crew::choose(f.combat.is_some(),&participants)
         }else{None};
         if let Some(c)=combo{
+            if let Some(run)=&mut f.contract{run.combo=true;}
             let msg=json!({"type":"crew_result","round":f.round,"combo":c.id,"owner":c.owner,"helper":c.helper});
             for m in f.members.iter_mut().filter(|m|m.role!=3){
                 c.recover(m.id,&mut m.combat);self.out.push((m.id,msg.clone()));
@@ -1885,6 +1987,7 @@ impl Fishery {
                     if !m.combat.productive()&&(effect.score_pct>0||effect.pulls>0||crate::skills::is_crew_score(armed)){effect.applied=false;}
                     (result.pulls,score*result.score_pct/100)
                 }else{(effective,score)};
+                if f.contract.is_some()&&q>=crate::crew_contract::QUALITY&&score>0&&effective>0{m.contract_phases|=1u8<<f.phase;}
                 m.score=m.score.saturating_add(score);
                 f.remaining=f.remaining.saturating_sub(effective);
             } else {
@@ -1959,6 +2062,7 @@ impl Fishery {
                 .id;
             let total = f.members.iter().map(|m| m.score as u64).sum::<u64>().max(1);
             let region=f.region;
+            let contract=self.contract_qualified(&f,winner);
             let mut ranked_solo=false;let mut ranked_crew=false;
             if let Some(ticket)=f.ranking{
                 if winner==owner&&f.members[0].score>10&&f.departed.is_empty(){
@@ -2024,6 +2128,7 @@ impl Fishery {
                     species:f.species,weight:f.weight,role:m.role,score:m.score,total,
                     won:m.id==winner,owner_won:winner==owner,discovery,
                 };
+                if let Some(contract)=contract{if g.contracts.earn(contract){self.out.push((m.id,json!({"type":"contract_earned","contract":contract,"line":f.line})));}}
                 if ranked_solo&&m.id==owner{g.ranking_career.solo(f.weight);}
                 if ranked_crew{g.ranking_career.crew();}
                 g.records.credit(credit);
