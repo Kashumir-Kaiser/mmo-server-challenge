@@ -32,6 +32,7 @@ mod village;
 mod association;
 mod tavern;
 mod specialist;
+mod legendary;
 mod equipment;
 mod tackle;
 mod supplies;
