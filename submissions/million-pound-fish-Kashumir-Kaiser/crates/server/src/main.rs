@@ -12,6 +12,9 @@
 //!   TIDE_SIM_ITER scan (default), active, adaptive, or parallel
 //!   TIDE_FANOUT rayon (default), fine, or weighted
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
+//!   TIDE_RX_WIDTH 1..64 (default 16), Linux recvmmsg slots
+//!   TIDE_RX_LAZY_LIMITS off (default) or on
+//!   TIDE_TX_EARLY_UNLOCK off (default) or on
 //!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)
 //!   TIDE_WORKERS / TIDE_SENDERS defaults for --workers / --senders
 //!   HOTSPOT_SEED  u64 seed for the core hotspot path (required by the rules; default 1; FRENZY_SEED also accepted)

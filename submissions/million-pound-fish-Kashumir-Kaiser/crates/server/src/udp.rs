@@ -36,6 +36,27 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const NEVER: u32 = u32::MAX;
 const SOCK_BUF: usize = 32 << 20;
 
+// Resolve configuration once, outside the packet and per-viewer loops.
+#[derive(Clone,Copy,Debug)]
+struct UdpTuning {
+    lazy_limits:bool,
+    early_unlock:bool,
+}
+impl UdpTuning {
+    fn read()->Self {
+        fn flag(name:&str)->bool {
+            match std::env::var(name).as_deref().unwrap_or("off") {
+                "off"=>false,"on"=>true,
+                value=>panic!("unknown {name}={value}; use off or on"),
+            }
+        }
+        Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK")}
+    }
+}
+static TUNING:OnceLock<UdpTuning>=OnceLock::new();
+#[inline]
+fn tuning()->UdpTuning {*TUNING.get_or_init(UdpTuning::read)}
+
 enum Body {
     Own(Vec<u8>),
     Shared(Arc<Vec<u8>>),
@@ -94,6 +115,7 @@ pub fn start(
     senders: usize,
     stats: Arc<NetStats>,
 ) -> std::io::Result<Vec<Arc<IoHandle>>> {
+    eprintln!("udp tuning {:?}",tuning());
     if senders > 0 {
         let mut txs = Vec::new();
         for i in 0..senders {
@@ -202,6 +224,15 @@ struct Local {
     last_rx: Instant,
     msgs: u32,
     bytes: usize,
+    rate_epoch:u64,
+}
+impl Local {
+    #[inline]
+    fn rate_window(&mut self,epoch:u64) {
+        if self.rate_epoch!=epoch {
+            self.rate_epoch=epoch;self.msgs=0;self.bytes=0;
+        }
+    }
 }
 
 struct IoThread {
@@ -213,6 +244,8 @@ struct IoThread {
     sessions: HashMap<SocketAddr, Local>,
     inbox: Vec<NetEv>,
     t0: Instant,
+    rate_epoch:u64,
+    lazy_limits:bool,
 }
 
 impl IoThread {
@@ -232,6 +265,8 @@ impl IoThread {
             sessions: HashMap::new(),
             inbox: Vec::new(),
             t0: Instant::now(),
+            rate_epoch:0,
+            lazy_limits:tuning().lazy_limits,
         }
     }
 
@@ -259,13 +294,18 @@ impl IoThread {
             Some(crate::rx_batch::RxBatch::new())
         };
         let mut last_sweep = Instant::now();
+        let mut dead=Vec::new();
         loop {
             let _ = poll.poll(&mut events, Some(Duration::from_millis(20)));
             if self.h.take_flush() {
-                // a new tick: new rate-limit window
-                for l in self.sessions.values_mut() {
-                    l.msgs = 0;
-                    l.bytes = 0;
+                // Preserve the existing take_flush window semantics.
+                // A quiet session never needs a counter reset in lazy mode.
+                if self.lazy_limits {
+                    self.rate_epoch=self.rate_epoch.wrapping_add(1);
+                } else {
+                    for l in self.sessions.values_mut() {
+                        l.msgs=0;l.bytes=0;
+                    }
                 }
             }
             loop {
@@ -304,15 +344,10 @@ impl IoThread {
             let now = Instant::now();
             if now - last_sweep >= Duration::from_millis(50) {
                 last_sweep = now;
-                let dead: Vec<SocketAddr> = self
-                    .sessions
-                    .iter()
-                    .filter(|(_, l)| {
-                        l.s.kill.load(Ordering::Relaxed) || now - l.last_rx > IDLE_TIMEOUT
-                    })
-                    .map(|(a, _)| *a)
-                    .collect();
-                for a in dead {
+                dead.extend(self.sessions.iter().filter(|(_,l)|
+                    l.s.kill.load(Ordering::Relaxed)||now-l.last_rx>IDLE_TIMEOUT
+                ).map(|(a,_)|*a));
+                for a in dead.drain(..) {
                     self.close(a, true);
                 }
             }
@@ -388,6 +423,7 @@ impl IoThread {
                         last_rx: Instant::now(),
                         msgs: 0,
                         bytes: 0,
+                        rate_epoch:self.rate_epoch,
                     },
                 );
                 self.stats.accepted.fetch_add(1, Ordering::Relaxed);
@@ -406,6 +442,7 @@ impl IoThread {
                     return;
                 }
                 l.last_rx = Instant::now();
+                if self.lazy_limits {l.rate_window(self.rate_epoch);}
                 l.bytes += d.len();
                 let conn = l.conn;
                 let mut ok = l.bytes <= MAX_BYTES_PER_TICK;
@@ -1002,12 +1039,21 @@ pub fn send_tick(
             pk.rel(m.seq, m.body.bytes());
             m.sent_tick = tick;
         }
-        pk.state(records,runs,tick);
-        pk.unrel(unrel);
-        let (buf, segs) = pk.finish();
-        // The entire packet is owned. RX may now process acknowledgements
-        // during queueing/sendmmsg; no references to st survive this point.
-        drop(st);
+        // All reliable bytes and sequence/ack state are now copied into
+        // the owned packer. STATE and tail use immutable tick data only.
+        // In the experimental path RX can progress during the large copy.
+        let (buf,segs)=if tuning().early_unlock {
+            drop(st);
+            pk.state(records,runs,tick);
+            pk.unrel(unrel);
+            pk.finish()
+        }else{
+            pk.state(records,runs,tick);
+            pk.unrel(unrel);
+            let packed=pk.finish();
+            drop(st);
+            packed
+        };
         let total = buf.len() as u64;
         if segs <= MAX_SEGS {
             tx.push(

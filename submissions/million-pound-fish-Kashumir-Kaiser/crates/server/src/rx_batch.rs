@@ -7,6 +7,7 @@ use std::{
 };
 
 const BATCH: usize = 16;
+const MAX_BATCH: usize = 64;
 // Match the old 64 KiB recv_from buffer, including malformed/oversized input.
 const SLOT: usize = 65536;
 
@@ -19,19 +20,27 @@ pub struct RxBatch {
 
 impl RxBatch {
     pub fn new() -> Self {
+        let n=std::env::var("TIDE_RX_WIDTH").ok().map(|v|v.parse::<usize>()
+            .expect("TIDE_RX_WIDTH integer")).unwrap_or(BATCH);
+        Self::with_width(n)
+    }
+
+    fn with_width(n:usize)->Self {
+        assert!((1..=MAX_BATCH).contains(&n),"TIDE_RX_WIDTH must be 1..=64");
         Self {
-            bytes: vec![0; BATCH * SLOT],
+            bytes: vec![0; n * SLOT],
             // These C descriptor types consist solely of scalars and pointers.
-            addrs: (0..BATCH).map(|_| unsafe { std::mem::zeroed() }).collect(),
-            iovs: (0..BATCH).map(|_| unsafe { std::mem::zeroed() }).collect(),
-            msgs: (0..BATCH).map(|_| unsafe { std::mem::zeroed() }).collect(),
+            addrs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
+            iovs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
+            msgs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
         }
     }
 
     pub fn receive(&mut self, sock: &impl AsRawFd) -> io::Result<usize> {
         // All backing allocations stay fixed for the duration of the syscall.
         // Each entry references a separate, non-overlapping writable buffer.
-        for i in 0..BATCH {
+        let n=self.msgs.len();
+        for i in 0..n {
             self.iovs[i] = libc::iovec {
                 iov_base: self.bytes[i * SLOT..(i + 1) * SLOT].as_mut_ptr().cast(),
                 iov_len: SLOT,
@@ -46,7 +55,7 @@ impl RxBatch {
         // SAFETY: descriptors and referenced storage remain live, unique and
         // writable until the synchronous syscall completes; no timeout pointer.
         let n = unsafe {
-            libc::recvmmsg(sock.as_raw_fd(), self.msgs.as_mut_ptr(), BATCH as _,
+            libc::recvmmsg(sock.as_raw_fd(), self.msgs.as_mut_ptr(), n as _,
                 libc::MSG_DONTWAIT, std::ptr::null_mut())
         };
         if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
@@ -103,7 +112,7 @@ mod tests {
             vec![i as u8; match i { 0 => 0, 1 => 1400, 2 => 5000, _ => i * 9 }]
         ).collect();
         for p in &payloads { assert_eq!(tx.send_to(p, rx.local_addr().unwrap()).unwrap(), p.len()); }
-        let mut batch = RxBatch::new();
+        let mut batch = RxBatch::with_width(BATCH);
         let mut at = 0;
         let until = Instant::now() + Duration::from_secs(2);
         while at < payloads.len() {

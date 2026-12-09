@@ -55,6 +55,12 @@ Integrated: Linux batched receive, allocation-free reliable parsing, fixed send 
 - `TIDE_FANOUT=rayon|fine|weighted` (rayon default). Fine requests Rayon splits of at most 32 viewers. Weighted estimates work from each previous tick's actual candidate count and sent/queued byte count, using a reusable prefix array and recursive cost-midpoint splits. The target task weight is total estimated work divided by four times the worker count. New players receive a minimum weight; vacant slots cost one. The disjoint mutable viewer slices are split safely with Rayon join, preserving every viewer, all update rates, the single authoritative world and thread-local UDP flushing.
 - Added fanout-fine, fanout-weighted and core-combined profiles. Previous-tick load is only a scheduling heuristic: sudden hotspot movement and connection churn may defeat it, and finer tasks/prefix construction can cost more than they save. No changes to event ordering inside a viewer or transport reliability. Native validation deferred.
 
+## V1 continuation: UDP rate windows and session lock scope
+
+- `TIDE_RX_LAZY_LIMITS=on` replaces the per-flush full connection counter reset with an IO-thread epoch, applied to each session on its next valid DATA datagram. The flush observation, rate thresholds, malformed input handling and counters are preserved. The old eager reset remains default. Reuse the idle-sweep address scratch vector.
+- `TIDE_TX_EARLY_UNLOCK=on` releases the session mutex as soon as the reliable prefix has been copied and resend ticks updated; immutable STATE and TICK_END packing and final segment header patching happen outside it. The ack/sequence header is the same snapshot captured under the lock. Existing later release is default.
+- `TIDE_RX_WIDTH=1..64` selects the actual Linux receive batch width (default 16), retaining the full 64 KiB buffer per slot, original datagram boundaries and recv_from fallback. Wider batches trade syscall frequency for descriptor setup, receive working set and scheduling delay. Bench profiles rx-width-8/32/64, rx-lazy-limits and tx-early-unlock. Native performance selection deferred to the cloud.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.
