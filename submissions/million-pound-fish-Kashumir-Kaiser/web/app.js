@@ -25,6 +25,7 @@ import {createVillageUI} from "./village-services-ui.js";
 import {createStarterUI,STARTER_ECONOMIES} from "./starter-economy-ui.js";
 import {createAssociationUI} from "./association-ui.js";
 import {createPartyUI} from "./party-ui.js";
+import {createEncounterUI,castCommand,fightMode,MODES} from "./encounter-ui.js";
 import {createFestivalUI} from "./festival-ui.js";
 import {createTavernUI,innNear} from "./tavern-ui.js";
 import {createSpecialistUI,specialistNear} from "./specialist-ui.js";
@@ -121,7 +122,7 @@ function showPanel(id){
   if(panel==='inn-chat'&&id!=='inn-chat')tavernUI.close();
   if(panel==='specialist-chat'&&id!=='specialist-chat')specialistUI.close();
   if(panel==='master-chat'&&id!=='master-chat')legendaryUI.close();
-  if(panel==='social'&&id!=='social')partyUI.close();
+  if(panel==='social'&&id!=='social'){partyUI.close();encounterUI.close();}
   panel=id;
   $("panel").hidden=!id;
   for(const name of ["inventory","shop","social","chart","head-chat","skills","ferry","master-chat","dev-panel","inn-chat","specialist-chat"])$(name).hidden=name!==id;
@@ -130,7 +131,7 @@ function showPanel(id){
   $("panel").dataset.panel=id;
   if(id==="skills"){$("skill-timer-note").hidden=!fight;skillUI.renderTree();}
   if(id==="ferry")renderFerry();
-  if(id==="social")partyUI.open(tick);
+  if(id==="social"){partyUI.open(tick);encounterUI.open(fight);}
   if(id==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0,local=starterVillageAt(x,y,layer);equipmentUI.render(inventory,region);tackleUI.render(inventory,region);spiritUI.render(inventory,region);villageUI.open(region,inventory,tick,local);associationUI.open(region,inventory,tick);festivalUI.open(region,inventory,tick);starterUI.open(local,inventory,tick);marketUI.open();}
   if(id==="master-chat"){renderMaster();legendaryUI.open(activeMaster?.id);}
   if(id==="inn-chat"){const inn=innNear(x,y,layer);if(!inn){showPanel(null);return;}art.npcPortrait($("inn-portrait"),2,0);tavernUI.open(inn,inventory,tick);}
@@ -273,7 +274,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();
     invite = 0;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();recordsUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();villageUI.reset();associationUI.reset();festivalUI.reset();starterUI.reset();tavernUI.reset();specialistUI.reset();legendaryUI.reset();partyUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();recordsUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();villageUI.reset();associationUI.reset();festivalUI.reset();starterUI.reset();tavernUI.reset();specialistUI.reset();legendaryUI.reset();partyUI.reset();encounterUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
@@ -363,6 +364,7 @@ function read(op, v) {
 }
 function finish() {
   fight = null;
+  encounterUI.fight(null);
   castRequest.clear();visualFight=null;
   fishingUI.finish();combatUI.reset();suppliesUI.begin(null);skillUI.setFishing(false);advancedChecks.reset();
   if(panel==="skills"||panel==="social")showPanel(null);
@@ -413,6 +415,7 @@ function game(m) {
   if(m.type==='festival_board')festivalUI.receive(m);
   if(m.type==='starter_board')starterUI.receive(m);
   if(m.type==='party_state')partyUI.receive(m,tick);
+  if(m.type==='line_access')encounterUI.receive(m);
   if(m.type==='tavern_board')tavernUI.receive(m);
   if(m.type==='specialist_result')specialistUI.receive(m);
   if(m.type==='legendary_board')legendaryUI.receive(m);
@@ -486,7 +489,7 @@ function game(m) {
       if(jumped&&panel==="dev-panel"){showPanel(null);footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.transition=null;mapAt=-Infinity;}
     }
     marketUI.notice(m.text);villageUI.notice(m.text);associationUI.notice(m.text);festivalUI.notice(m.text);starterUI.notice(m.text);tavernUI.notice(m.text);legendaryUI.notice(m.text);if(m.text.startsWith('Village: Order delivered.')){associationUI.refresh();festivalUI.refresh();}progressionUI.notice(m.text);combatUI.notice(m.text);
-    castRequest.reject(m.text);
+    castRequest.reject(m.text);encounterUI.notice(m.text);
     questUI.notice(m.text);
     if(skillUI.notice(m.text)&&panel==="skills")skillUI.renderTree();
     if(m.text.startsWith("Tackle:"))tackleUI.notice(m.text);
@@ -509,7 +512,7 @@ function game(m) {
     note("Helper invitation received. Press P to answer.");
     const b = document.createElement("button");
     b.textContent = "Accept helper invitation";
-    b.onclick = () => act("join", { target: invite });
+    b.onclick = () => encounterUI.acceptInvite(m);
     const card=document.createElement("div");card.className="invitation-card";const text=document.createElement("span");text.textContent=nameFor(m.owner)+" invited you to help.";card.append(text,b);$("invite").replaceChildren(card);
   }
   if (m.type === "fight") {
@@ -531,6 +534,7 @@ function game(m) {
     }
     if(fresh&&keys.size){keys.clear();move();}
     fight = m;
+    encounterUI.fight(m);
     $("check").hidden = false;
     combatUI.begin(m);suppliesUI.begin(m);fishingUI.begin(m,me,nameFor,fresh);
     skillUI.begin(m,me);skillUI.update(tick,sent);
@@ -541,7 +545,7 @@ function game(m) {
         ? ["Sounding", "Crosscurrent", "Final ascent"][m.phase] + " · "
         : bossPhase(m)?bossPhase(m).name+" · ":"") +
       fishName(m.weight,m.species)+" · "+m.weight.toLocaleString() +
-      " lb on the line";
+      " lb on the line · "+MODES[fightMode(m)].name;
     $("cast").textContent = "Leave line";
     $("scores").replaceChildren(
       ...[...m.members]
@@ -639,10 +643,11 @@ function startCast(bossId=0,hunt=null){
   if(status!=="ready"){note(castNotice[status]);return;}
   if(bossId){const b=bossNear(x,y,layer);if(b?.id!==bossId||!bossAvailability(inventory,b,tick).ready)return;}
   if(hunt){const s=roamerNear(x,y,layer,tick);if(s?.hunt.species!==hunt.hunt.species||s.window!==hunt.window||!roamerGate(s.hunt,inventory,progressionUI.record()).ready)return;}
+  const command=castCommand(encounterUI.mode(),bossId,hunt);if(!command)return;
   if(!castRequest.begin(performance.now()))return;
   closeTalk();
-  // Send immediately. The server's check deadlines remain unchanged.
-  if(hunt)act("cast_roamer",{species:hunt.hunt.species,window:hunt.window});else if(bossId)act("cast_boss",{boss:bossId});else act("cast");
+  // Send immediately; selected access applies to this cast only.
+  act(command.op,command.args);
   updateCastControls();
 }
 function updateCastControls(){
@@ -659,7 +664,7 @@ function updateCastControls(){
   huntButton.hidden=!s||!!fight;huntButton.disabled=!me||pending||!!fight||status!=="ready"||!huntGate.ready;
   if(s){const name=huntGate.ready?"Hunt giant fish":huntGate.reason;if(huntButton.textContent!==name)huntButton.textContent=name;huntButton.title=s.hunt.name+" · "+huntGate.reason;}
   if(!fight){
-    const activity=ferryRide?"Ferry to "+ferryName(ferryRide.destination):pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast":status==="moving"?"Stop moving to cast":"Explore the island · fish from shore, piers or boats";
+    const activity=ferryRide?"Ferry to "+ferryName(ferryRide.destination):pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast · "+MODES[encounterUI.mode()].name+" (P to change)":status==="moving"?"Stop moving to cast":"Explore the island · fish from shore, piers or boats";
     if($("activity").textContent!==activity)$("activity").textContent=activity;
   }
 }
@@ -756,13 +761,13 @@ for (const b of $("dpad").children) {
 let neighborhood = "";
 setInterval(() => {
   if(panel!=="social"){neighborhood="";return;}
-  partyUI.tick(tick);
+  partyUI.tick(tick);encounterUI.tick();
   const nearby = [...peers]
     .filter(([, p]) => Number.isFinite(p.x))
     .sort((a, b) => a[0] - b[0]);
   const signature =
     JSON.stringify(nearby.map(([id, p]) => [id, p.flags, p.name, p.flags%4===layer && Math.hypot(p.x-x,p.y-y)<=40])) +
-    fight?.owner+partyUI.signature();
+    fight?.owner+fightMode(fight)+partyUI.signature();
   if (neighborhood === signature) return;
   neighborhood = signature;
   $("neighbors").replaceChildren();
@@ -773,10 +778,13 @@ setInterval(() => {
     const label=document.createElement("span"),name=document.createElement("strong"),detail=document.createElement("small");
     name.textContent=p.name;detail.textContent=info.role+" · "+info.peerLayer+" · "+(info.inRange?"In range":"Out of range");
     label.append(name,detail);row.append(label);
-    if(info.action){
+    if(info.action&&!(info.action==="invite"&&fightMode(fight)==="competitive")){
       const b=document.createElement("button");
-      b.textContent=info.action==="invite"?"Invite helper":"Join line";
-      b.onclick=()=>{const current=peers.get(id);if(!current)return;const action=nearbyInfo(current,x,y,layer,fight,me).action;if(action===info.action)act(action,{target:id});};
+      b.textContent=info.action==="invite"?"Invite helper":"Inspect line";
+      b.onclick=()=>{const current=peers.get(id);if(!current)return;const action=nearbyInfo(current,x,y,layer,fight,me).action;if(action!==info.action)return;
+        if(action==="invite"){if(fightMode(fight)!=="competitive")act("invite",{target:id});}
+        else encounterUI.inspect(id);
+      };
       row.append(b);
     }
     if(info.inRange&&partyUI.canInvite(id)){
@@ -793,6 +801,7 @@ const art = createWorldArt(ctx, mask, village);
 const pack=fieldPack($,art);pack.reset();
 const nameFor=id=>id===me?"You":peers.get(id)?.name||"Angler "+id;
 const partyUI=createPartyUI($,act,nameFor,()=>me,id=>note(nameFor(id)+" sent a party invitation. Press P to answer."));
+const encounterUI=createEncounterUI($,act,nameFor,id=>{const p=peers.get(id);return !!p&&nearbyInfo(p,x,y,layer,fight,me).inRange;});
 const fishingUI=createFishingUI($,(canvas,weight,species)=>art.fishPortrait(canvas,weight,species));
 const combatUI=createCombatUI($,act);combatUI.reset();
 const speciesUI=createSpeciesUI($,art);
