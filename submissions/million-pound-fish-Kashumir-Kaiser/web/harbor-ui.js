@@ -88,7 +88,8 @@ export function createMarketUI($,preview,send){
     refresh(){if(active){if(pending)$('market-feedback').textContent='Creel updated. Select your next catch.';load();}},
     receive(m){if(!active||m.request!==request)return;snapshot=m;page=m.page;selected=null;pending=false;render();},
     deliver(offer,window){return trade('deliver_village',{offer,window});},
-    notice(text){if(!active||(!text.startsWith('Market:')&&!text.startsWith('Village:')))return;$('market-feedback').textContent=text.slice(text.indexOf(':')+1).trim();if(pending)load();}
+    starterDeliver(args){return trade('starter_delivery',args);},
+    notice(text){if(!active||(!text.startsWith('Market:')&&!text.startsWith('Village:')&&!text.startsWith('Starter market:')))return;$('market-feedback').textContent=text.slice(text.indexOf(':')+1).trim();if(pending)load();}
   };
 }
 
