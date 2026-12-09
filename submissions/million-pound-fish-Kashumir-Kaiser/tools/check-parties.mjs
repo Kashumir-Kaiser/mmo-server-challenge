@@ -32,5 +32,6 @@ ui.close();ui.reset();me=99;
 assert(ui.receive(party(9,null,{party:2,revision:2,self_seat:2,leader:1,members:[[1,null],[2,99]]})));
 ui.open(1202);assert.equal(messages.at(-1).op,'party_board');assert(ui.receive(party(9,7,{party:2,revision:2,self_seat:2,leader:1,members:[[1,null],[2,99]]})));assert($('party-summary').textContent.includes('2 / 5'));
 assert(ui.manage('leave'));now=8001;ui.tick(1202);assert($('party-feedback').textContent.includes('No confirmation'));assert(!ui.manage('leave'));
+assert(!ui.receive(solo(8,null)));assert(!ui.create());
 assert(ui.refresh());assert(ui.receive(solo(10,9)));assert(ui.create());
 console.log('Persistent party roster, authority, invitations, expiry, stale response and reconnect UI passed.');
