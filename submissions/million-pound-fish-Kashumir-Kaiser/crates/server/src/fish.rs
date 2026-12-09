@@ -3923,6 +3923,110 @@ mod tests {
         let action:Action=serde_json::from_value(json!({"op":"ranking_enroll","season":0,"category":"biggest","request":1,"name":"Fake Champion"})).unwrap();
         assert!(matches!(action,Action::RankingEnroll{name,..} if name.is_empty()));
     }
+    // Three consecutive tournament formats, using unmodified random catches
+    // and real verifier logs. Set only the entry prerequisites, not scores.
+    #[test]
+    fn tournament_rotation_podiums_and_season_circuit_use_actual_solo_settlements(){
+        use crate::tournament::{self,Format};
+        use crate::ranking::{self,Category};
+        let mut game=Fishery::default();let mut rng=SplitMix64(20261210);
+        let at=dock();
+        for id in 1..=4{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();
+            let g=game.accounts.get_mut(&key).unwrap();
+            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            g.association.join(0,true,3).unwrap();
+            game.act(id,at,None,Action::RankingEnroll{season:0,category:Category::Circuit,request:1,name:format!("Angler {id}")},1,false,&mut rng);
+        }
+        let keys:Vec<_>=(1..=4).map(|id|game.tokens[&id].clone()).collect();
+        let mut points=[0u32;4];
+        let mut podiums=[0u8;4];
+        for window in 0..3u32{
+            let base=window*tournament::CYCLE;
+            let format=tournament::schedule(0,base).2;
+            assert_eq!(format,[Format::Biggest,Format::Harvest,Format::Precision][window as usize]);
+            for id in 1..=4{
+                game.act(id,at,None,Action::TournamentEntry{region:0,window,claim:false,request:2},base+2,false,&mut rng);
+                game.act(id,at,None,Action::TournamentEntry{region:0,window,claim:false,request:3},base+3,false,&mut rng);
+            }
+            assert_eq!(game.tournaments.board(&keys[0],0,base+3).entrants,4);
+            let mut tick=base+tournament::ENROLL_END;
+            let mut expected=[0u32;4];let mut reached=[0u32;4];
+            for id in 1..=4{
+                let slot=(id-1) as usize;
+                let count=if id==4{2}else{3};
+                let mut weights=Vec::new();let mut quality=Vec::new();
+                for _ in 0..60{
+                    if weights.len()==count{break;}
+                    let (w,_,species)=acceptance_solo_catch(&mut game,id,at,Action::Cast,0,&mut tick,&mut rng);
+                    assert!((1..=4).contains(&species));
+                    if w<50{continue;}
+                    weights.push(w);
+                    // Recompute the actual accepted average from the fight
+                    // messages, not from the tournament's stored score.
+                    let checks:Vec<_>=game.out.iter().filter(|(who,v)|*who==id&&v["type"]=="fight").map(|(_,v)|{
+                        let kind=v["kind"].as_u64().unwrap() as u8;
+                        let seed=v["seed"].as_u64().unwrap() as u16;
+                        let log=acceptance_log(kind,seed);
+                        u32::from(verify(kind,seed,&log,u32::from(log.last().unwrap()[0])).unwrap().1)
+                    }).collect();
+                    assert!(!checks.is_empty());
+                    quality.push(checks.iter().sum::<u32>()/checks.len() as u32);
+                }
+                assert_eq!(weights.len(),count);
+                reached[slot]=tick-1;
+                expected[slot]=match format{
+                    Format::Biggest=>*weights.iter().max().unwrap(),
+                    Format::Harvest=>weights.iter().sum(),
+                    Format::Precision=>quality.iter().sum(),
+                };
+                let row=game.tournaments.board(&keys[slot],0,tick).personal.unwrap();
+                assert_eq!((row.score,usize::from(row.catches)),(expected[slot],count));
+                assert!(tick<base+tournament::FISH_END);
+            }
+            // A late cast that finishes during the prize period must not
+            // increase the score or qualifying catch count.
+            tick=base+tournament::FISH_END-1;
+            acceptance_solo_catch(&mut game,1,at,Action::Cast,0,&mut tick,&mut rng);
+            let board=game.tournaments.board(&keys[0],0,tick);
+            assert_eq!(board.qualified,3);
+            assert_eq!(board.personal.unwrap().catches,3);
+            let mut order=[0usize,1,2];
+            order.sort_by_key(|&i|(std::cmp::Reverse(expected[i]),reached[i],i));
+            assert_eq!(board.leaders.iter().map(|s|s.entrant).collect::<Vec<_>>(),order.iter().map(|i|(*i+1) as u8).collect::<Vec<_>>());
+            for (rank,slot) in order.into_iter().enumerate(){
+                let id=slot as u32+1;let g=&game.accounts[&keys[slot]];
+                let before=(g.cash,g.material);
+                let prize=tournament::PRIZES[rank];
+                for request in 4..=5{
+                    game.act(id,at,None,Action::TournamentEntry{region:0,window,claim:true,request},tick,false,&mut rng);
+                }
+                let g=&game.accounts[&keys[slot]];
+                assert_eq!((g.cash,g.material),(before.0+prize.0,before.1+prize.1));
+                assert!(game.tournaments.board(&keys[slot],0,tick).personal.unwrap().claimed);
+                points[slot]+=3-rank as u32;podiums[slot]+=1;
+            }
+            let before=(game.accounts[&keys[3]].cash,game.accounts[&keys[3]].material);
+            game.act(4,at,None,Action::TournamentEntry{region:0,window,claim:true,request:6},tick,false,&mut rng);
+            assert_eq!((game.accounts[&keys[3]].cash,game.accounts[&keys[3]].material),before);
+            for (i,key) in keys.iter().enumerate(){
+                let row=game.rankings.board(key,Category::Circuit,tick).own.unwrap();
+                assert_eq!((row.score,row.count),(points[i],podiums[i]));
+                assert_eq!(game.accounts[key].ranking_career.podiums,u32::from(podiums[i]));
+            }
+            assert_eq!(game.tournaments.board(&keys[0],0,base+tournament::CYCLE).entrants,0);
+        }
+        game.disconnect(1);
+        game.act(9,at,None,Action::Resume{token:Some(keys[0].clone())},90000,false,&mut rng);
+        assert_eq!(game.accounts[&keys[0]].ranking_career.podiums,3);
+        assert_eq!(game.rankings.board(&keys[0],Category::Circuit,90000).own.unwrap().score,points[0]);
+        let next=ranking::SEASON_TICKS;
+        assert_eq!(game.rankings.board(&keys[0],Category::Circuit,next).enrolled,0);
+        game.act(9,at,None,Action::RankingEnroll{season:1,category:Category::Circuit,request:7,name:"Next Season".into()},next,false,&mut rng);
+        assert_eq!(game.rankings.board(&keys[0],Category::Circuit,next).own.unwrap().score,0);
+        assert_eq!(game.accounts[&keys[0]].ranking_career.podiums,3);
+    }
     #[test]
     fn tournament_market_and_cast_qualification_survive_reconnect(){
         let mut game=Fishery::default();let mut rng=SplitMix64(441);
