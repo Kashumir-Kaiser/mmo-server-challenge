@@ -512,3 +512,5 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 
 /* Independent guild progression */
 .guild-card>summary{cursor:pointer;font-weight:700;color:#e8c991;margin-bottom:8px}.guild-card #guild-name{box-sizing:border-box;width:100%;margin:4px 0 7px;padding:6px;background:#18383e;color:#f1d9ac;border:1px solid #789488}.guild-milestone{margin:7px 0 10px}.guild-milestone p{margin:4px 0;font-size:.83em}.guild-milestone small{display:block;color:#d5d1b1}.guild-milestone button{margin-top:6px}#guild-feedback{font-size:.82em;color:#dfcca3}
+
+.legacy-card{margin:8px 0;padding:9px;border-color:#c3a36e}.legacy-card summary{cursor:pointer;color:#f1d49b;font-weight:700}.legacy-card p{font-size:.85em;margin:6px 0}.legacy-card small{color:#d5d1b1}

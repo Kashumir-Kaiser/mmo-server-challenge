@@ -29,6 +29,7 @@ mod field;
 mod spirit;
 mod records;
 mod career;
+mod prestige;
 mod mastery_collections;
 mod voyages;
 mod village;

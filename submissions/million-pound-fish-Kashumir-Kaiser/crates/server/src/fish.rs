@@ -85,6 +85,9 @@ pub enum Action {
     LegendaryBoard { guest:u8, request:u32 },
     LegendaryTrial { guest:u8, state:u8, claim:bool, request:u32 },
     CrownClaim,
+    PrestigeBoard { request:u32 },
+    PrestigeStart { generation:u8, request:u32 },
+    PrestigeClaim { generation:u8, request:u32 },
     ClaimMasteryCollection { collection:u8, request:u32 },
     BuySupplies { order:u32 },
     Bag { page: usize },
@@ -203,6 +206,7 @@ struct Gear {
     spirit:crate::spirit::Stock,
     records:crate::records::Book,
     career:crate::career::Book,
+    prestige:crate::prestige::Book,
     guild_account:crate::guild::Account,
     voyages:crate::voyages::Book,
     village:crate::village::Book,
@@ -261,6 +265,7 @@ struct Fight {
     ascended:bool,
     party:Option<u32>,
     guild:Option<(u32,u32)>,
+    prestige:Option<u8>,
     place: Place,
     members: Vec<Member>,
     invites: HashMap<u32,u32>,
@@ -656,7 +661,7 @@ impl Fishery {
             self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
-        let f=Fight{owner,line:self.next_round+1,cast_tick:tick,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,guild:None,place,members,
+        let f=Fight{owner,line:self.next_round+1,cast_tick:tick,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,guild:None,prestige:None,place,members,
             invites:HashMap::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
@@ -894,6 +899,11 @@ impl Fishery {
     fn voyage_board(&mut self,id:u32,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"voyage_board","request":request,"tick":tick,"licensed":g.first_fish==FirstFish::Complete,"rows":g.voyages.rows(tick)})));
+    }
+    fn prestige_ready(g:&Gear)->bool{g.first_fish==FirstFish::Complete&&g.crown.mask(&g.progression,g.bosses.ascended(),true)==31&&g.mastery_collections.claimed()==127}
+    fn prestige_board(&mut self,id:u32,request:u32,message:Option<&str>){
+        let g=&self.accounts[&self.tokens[&id]];
+        self.out.push((id,json!({"type":"prestige_board","request":request,"qualified":Self::prestige_ready(g),"record":g.prestige.snapshot(),"message":message})));
     }
     fn career_board(&mut self,id:u32,request:u32){
         let g=&self.accounts[&self.tokens[&id]];
@@ -1315,6 +1325,21 @@ impl Fishery {
                 let claimed=self.accounts[&self.tokens[&id]].mastery_collections.claimed();
                 let (ok,message)=match result{Ok(())=>(true,"Mastery collection seal and reward claimed."),Err(reason)=>(false,reason)};
                 self.out.push((id,json!({"type":"mastery_collection_result","request":request,"collection":collection,"claimed":claimed,"ok":ok,"message":message})));
+            }
+            Action::PrestigeBoard{request}|Action::PrestigeStart{request,..}|Action::PrestigeClaim{request,..}=>{
+                let write=!matches!(&action,Action::PrestigeBoard{..});
+                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().prestige.allow(tick,write){return self.prestige_board(id,request,Some("Wait one second before another request."));}
+                if !write{return self.prestige_board(id,request,None);}
+                if !place.still||self.roles.contains_key(&id){return self.prestige_board(id,request,Some("Stand still outside fishing."));}
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let qualified=Self::prestige_ready(g);
+                let result=match action{
+                    Action::PrestigeStart{generation,..}=>g.prestige.start(generation,qualified),
+                    Action::PrestigeClaim{generation,..}=>g.prestige.claim(generation,qualified,&mut g.cash,&mut g.material),
+                    _=>unreachable!(),
+                };
+                if result.is_ok(){self.inventory(id);}
+                self.prestige_board(id,request,Some(match result{Ok(())=>"Legacy record updated.",Err(e)=>e}));
             }
             Action::CrownClaim=>{
                 if !place.still||self.roles.contains_key(&id){
@@ -1878,6 +1903,7 @@ impl Fishery {
                     cast_tick:tick,
                     access,party,duel:false,
                     guild:self.guilds.identity(&self.tokens[&id]),
+                    prestige:self.accounts[&self.tokens[&id]].prestige.ticket(),
                     tournament:self.tournaments.start(&self.tokens[&id],fish.species,tick),
                     ranking:self.rankings.start(&self.tokens[&id],party.and_then(|_|self.parties.identity(&self.tokens[&id])),tick),
                     contract:if party.is_some(){self.contract_start(&self.tokens[&id],fish.species)}else{None},
@@ -2513,6 +2539,7 @@ impl Fishery {
                 let solo_crown=g.crown.credit_solo(credit,f.members.len()==1&&f.departed.is_empty());
                 g.records.credit(credit);
                 g.career.credit(credit,m.misses,solo,qualified_crew);
+                if g.first_fish==FirstFish::Complete{g.prestige.credit(credit,solo,m.misses,f.ascended,f.prestige);}
                 if g.first_fish==FirstFish::Complete{g.voyages.credit(credit,m.misses,f.cast_tick,tick);}
                 g.association.credit(credit);
                 g.association.credit_rival(credit,tick);
