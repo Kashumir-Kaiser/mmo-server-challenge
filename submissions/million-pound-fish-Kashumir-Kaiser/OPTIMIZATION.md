@@ -50,6 +50,11 @@ Integrated: Linux batched receive, allocation-free reliable parsing, fixed send 
 - `TIDE_SIM_ITER=scan|active|adaptive|parallel` (scan default). Active mode uses a dense slot set and reverse index, updated on movement commands, developer stops/jumps, and disconnect. Swap-remove is constant time; stationary players are not traversed. Authoritative movement and terrain arithmetic are shared by all modes. Adaptive switches to the contiguous scan when more than one third of allocated player slots are moving; that crossover is deliberately experimental. Parallel mode uses existing Rayon workers with minimum 256-slot tasks; movement is independent per player, terrain is immutable, and extension replies remain after movement on the simulation thread. All four retain one authoritative world and identical tick ordering.
 - Added sim-active, sim-adaptive, sim-parallel cloud profiles and a slot-lifecycle regression. Native execution deferred as requested.
 
+## V1 continuation: workload-aware fan-out
+
+- `TIDE_FANOUT=rayon|fine|weighted` (rayon default). Fine requests Rayon splits of at most 32 viewers. Weighted estimates work from each previous tick's actual candidate count and sent/queued byte count, using a reusable prefix array and recursive cost-midpoint splits. The target task weight is total estimated work divided by four times the worker count. New players receive a minimum weight; vacant slots cost one. The disjoint mutable viewer slices are split safely with Rayon join, preserving every viewer, all update rates, the single authoritative world and thread-local UDP flushing.
+- Added fanout-fine, fanout-weighted and core-combined profiles. Previous-tick load is only a scheduling heuristic: sudden hotspot movement and connection churn may defeat it, and finer tasks/prefix construction can cost more than they save. No changes to event ordering inside a viewer or transport reliability. Native validation deferred.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

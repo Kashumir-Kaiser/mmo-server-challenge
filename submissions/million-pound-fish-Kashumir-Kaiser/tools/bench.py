@@ -19,7 +19,7 @@ ROOT = ENTRY.parents[1]
 DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_CELL_BOUNDS": "off",
-           "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan"}
+           "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -32,6 +32,10 @@ PROFILES = {
     "sim-active": {"TIDE_SIM_ITER": "active"},
     "sim-adaptive": {"TIDE_SIM_ITER": "adaptive"},
     "sim-parallel": {"TIDE_SIM_ITER": "parallel"},
+    "fanout-fine": {"TIDE_FANOUT": "fine"},
+    "fanout-weighted": {"TIDE_FANOUT": "weighted"},
+    "core-combined": {"TIDE_SIM_ITER": "adaptive", "TIDE_FANOUT": "weighted",
+                      "TIDE_GRID_RECORD": "incremental", "TIDE_INFO_CACHE": "on", "TIDE_CELL_BOUNDS": "on"},
     "membership-lanes": {"TIDE_MEMBERSHIP": "lanes"},
     "membership-word": {"TIDE_MEMBERSHIP": "word"},
     "membership-word-runs": {"TIDE_MEMBERSHIP": "word-runs"},

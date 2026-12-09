@@ -757,6 +757,7 @@ unsafe fn word_membership(
 
 #[derive(Default)]
 pub struct View {
+    pub(crate) work_hint:u64,
     known: [Membership; PHASES],
     due_next: Membership,
     left: Vec<u32>,

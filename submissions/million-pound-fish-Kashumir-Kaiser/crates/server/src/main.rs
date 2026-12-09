@@ -10,6 +10,7 @@
 //!   TIDE_CELL_BOUNDS off (default) or on (experimental conservative row bands)
 //!   TIDE_MOVEMENT specialized (default) or reference
 //!   TIDE_SIM_ITER scan (default), active, adaptive, or parallel
+//!   TIDE_FANOUT rayon (default), fine, or weighted
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
 //!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)
 //!   TIDE_WORKERS / TIDE_SENDERS defaults for --workers / --senders

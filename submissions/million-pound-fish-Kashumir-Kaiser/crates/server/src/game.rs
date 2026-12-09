@@ -117,6 +117,42 @@ fn step_player(p:&mut Player,map:&TerrainMap,specialized:bool) {
     };
 }
 
+// Alternative partitioning for the same authoritative viewer array.
+// Weighted splits preserve contiguous ownership and require no unsafe
+// aliasing, job queue locks or per-viewer task allocation.
+#[derive(Clone,Copy,Debug)]
+enum FanoutMode { Rayon, Fine, Weighted }
+impl Default for FanoutMode {
+    fn default()->Self {
+        match std::env::var("TIDE_FANOUT").as_deref().unwrap_or("rayon") {
+            "rayon"=>Self::Rayon,"fine"=>Self::Fine,"weighted"=>Self::Weighted,
+            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine or weighted"),
+        }
+    }
+}
+#[inline]
+fn add_totals(a:(u64,usize),b:(u64,usize))->(u64,usize) {(a.0+b.0,a.1+b.1)}
+
+fn weighted_fanout<F>(views:&mut [View],prefix:&[u64],base:usize,target:u64,process:&F)->(u64,usize)
+where F:Fn(usize,&mut View)->(u64,usize)+Sync {
+    debug_assert_eq!(prefix.len(),views.len()+1);
+    let weight=prefix[views.len()]-prefix[0];
+    if views.len()<=1 || weight<=target {
+        return views.iter_mut().enumerate().map(|(i,v)|process(base+i,v))
+            .fold((0,0),add_totals);
+    }
+    let middle=prefix[0]+weight/2;
+    let split=prefix.partition_point(|&w|w<middle).clamp(1,views.len()-1);
+    // Isolate a very expensive viewer rather than letting a one-sided
+    // split recurse over a long tail of cheap slots.
+    let (left,right)=views.split_at_mut(split);
+    let (a,b)=rayon::join(
+        ||weighted_fanout(left,&prefix[..=split],base,target,process),
+        ||weighted_fanout(right,&prefix[split..],base+split,target,process),
+    );
+    add_totals(a,b)
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
@@ -124,6 +160,8 @@ pub struct World {
     specialized_movement: bool,
     sim_iteration: SimIteration,
     movers: Movers,
+    fanout_mode: FanoutMode,
+    fanout_prefix: Vec<u64>,
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
@@ -158,7 +196,8 @@ impl World {
         eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name());
         let specialized_movement = crate::movement::configured();
         let sim_iteration=SimIteration::default();
-        eprintln!("simulation iteration={sim_iteration:?}");
+        let fanout_mode=FanoutMode::default();
+        eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?}");
         eprintln!("movement={}", if specialized_movement { "specialized" } else { "reference" });
         Self {
             tick: 0,
@@ -172,6 +211,8 @@ impl World {
             specialized_movement,
             sim_iteration,
             movers:Movers::default(),
+            fanout_mode,
+            fanout_prefix:Vec::new(),
             big,
             grid,
             fish: Worker::new(
@@ -445,12 +486,9 @@ impl World {
         let players = &self.players;
         let grid = &self.grid;
         let tick = self.tick;
-        let totals = self
-            .views
-            .par_iter_mut()
-            .enumerate()
-            .filter_map(|(i, v)| {
-                let p = players[i].as_ref()?;
+        let mode=self.fanout_mode;
+        let process=|i:usize,v:&mut View|->(u64,usize) {
+                let Some(p)=players[i].as_ref()else{return (0,0);};
                 let candidates = v.build(p, players, grid, tick);
                 let bytes = match &p.shared {
                     Peer::Udp(s) => crate::udp::send_tick(
@@ -488,9 +526,32 @@ impl World {
                     }
                 };
                 v.events.clear();
-                Some((bytes, candidates))
-            })
-            .reduce(|| (0, 0), |(a, b), (c, d)| (a + c, b + d));
+                if matches!(mode,FanoutMode::Weighted) {
+                    // Previous candidate and byte counts approximate the
+                    // distance/membership and encoding workload. New viewers
+                    // retain a nonzero base cost until their first build.
+                    v.work_hint=64+candidates as u64+bytes/32;
+                }
+                (bytes,candidates)
+        };
+        let totals=match mode {
+            FanoutMode::Rayon=>self.views.par_iter_mut().enumerate()
+                .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
+            FanoutMode::Fine=>self.views.par_iter_mut().with_max_len(32).enumerate()
+                .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
+            FanoutMode::Weighted=>{
+                self.fanout_prefix.clear();
+                self.fanout_prefix.push(0);
+                let mut total=0u64;
+                for (p,v) in players.iter().zip(&self.views) {
+                    total+=if p.is_some(){v.work_hint.max(64)}else{1};
+                    self.fanout_prefix.push(total);
+                }
+                let tasks=(rayon::current_num_threads()*4).max(1) as u64;
+                let target=total.div_ceil(tasks).max(64);
+                weighted_fanout(&mut self.views,&self.fanout_prefix,0,target,&process)
+            }
+        };
         crate::udp::flush_workers(stats);
         self.broadcast.clear();
         totals
@@ -683,6 +744,28 @@ mod tests {
                 grid.rebuild(&w.players);
                 let mut actual=grid.wire.clone();actual.sort_unstable();
                 if expected.is_empty(){expected=actual;}else{assert_eq!(actual,expected);}
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_fanout_visits_every_slot_exactly_once() {
+        for n in [0usize,1,2,31,32,513] {
+            let mut views:Vec<View>=(0..n).map(|_|View::default()).collect();
+            let mut prefix=vec![0u64];
+            for i in 0..n {
+                let cost=if i%17==0 {100_000}else if i%3==0 {1}else{64};
+                prefix.push(prefix.last().unwrap()+cost);
+            }
+            for target in [64,500,50_000,u64::MAX] {
+                for v in &mut views {v.work_hint=0;}
+                let sum=weighted_fanout(&mut views,&prefix,0,target,&|i,v|{
+                    assert_eq!(v.work_hint,0);
+                    v.work_hint=i as u64+1;
+                    (i as u64,1)
+                });
+                assert_eq!(sum,((n as u64)*((n as u64).saturating_sub(1))/2,n));
+                for (i,v) in views.iter().enumerate(){assert_eq!(v.work_hint,i as u64+1);}
             }
         }
     }
