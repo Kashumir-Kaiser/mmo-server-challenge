@@ -839,6 +839,7 @@ impl Fishery {
             if m.role!=3{if let Some(plan)=&plan{personal["crew_plan"]=json!(plan);}}
             if f.access!=Access::Public{personal["access"]=json!(f.access);personal["line"]=json!(f.line);}
             if f.duel{personal["duel"]=json!(true);}
+            if let Some(run)=&f.contract{personal["contract_run"]=json!([run.charter.contract,m.contract_phases,run.combo]);}
             if f.combat.is_some(){personal["combat"]=Self::combat_snapshot(f,m,g);}
             self.out.push((m.id,personal));
             if !f.duel&&(g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0){self.out.push((m.id,Self::skill_snapshot(f.round,m,g)));}
@@ -3023,6 +3024,53 @@ mod tests {
         game.disconnect(1);game.act(2,shop,None,Action::Resume{token:Some(key)},12115,false,&mut rng);
         game.act(2,shop,None,Action::AssociationBoard{region:1,request:7},12116,false,&mut rng);
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="association_board"&&v["request"]==7&&v["rows"][1]==json!([1,2,0,0,0,1])));
+    }
+    #[test]
+    fn crew_contract_charter_signatures_phases_and_claims_are_authoritative(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(444);
+        let b=crate::bosses::definition(1).unwrap();let(x,y)=crate::bosses::position(b);
+        let at=Place{x,y,layer:1,still:true};
+        for id in 1..=3{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
+            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;g.master_quests.test_grant_permit(1);
+        }
+        let a=game.tokens[&1].clone();let helper=game.tokens[&2].clone();let stranger=game.tokens[&3].clone();
+        game.act(1,at,None,Action::PartyCreate{request:1},1,false,&mut rng);
+        game.act(1,at,Some(at),Action::PartyInvite{party:1,revision:1,target:2,request:2},2,false,&mut rng);
+        game.act(2,at,None,Action::PartyAnswer{party:1,nonce:1,accept:true,request:3},3,false,&mut rng);
+        game.act(2,at,None,Action::ContractPublish{party:1,revision:2,previous:0,contract:1,request:1},20,false,&mut rng);
+        assert!(game.live_charter(&a).is_none());
+        game.act(1,at,None,Action::ContractPublish{party:1,revision:2,previous:0,contract:1,request:2},21,false,&mut rng);
+        let c=game.live_charter(&a).unwrap();assert_eq!(c.contract,1);
+        assert!(game.contract_start(&a,18).is_none());
+        game.act(2,at,None,Action::ContractSign{party:1,revision:2,nonce:c.nonce+1,accept:true,request:3},40,false,&mut rng);
+        assert!(game.contract_start(&a,18).is_none());
+        game.act(2,at,None,Action::ContractSign{party:1,revision:2,nonce:c.nonce,accept:true,request:4},60,false,&mut rng);
+        assert!(game.contract_start(&a,18).is_some());assert!(game.contract_start(&stranger,18).is_none());
+        game.act(1,at,None,Action::CastAccess{mode:Access::Private,boss:Some(1),species:None,window:None},61,false,&mut rng);
+        let line=game.fights[&1].line;assert!(game.fights[&1].contract.is_some());
+        game.act(2,at,None,Action::JoinAccess{target:1,line,role:2},62,false,&mut rng);
+        assert_eq!(game.role(2),2);
+        for phase in 0..3{
+            let (round,start)={let f=game.fights.get_mut(&1).unwrap();assert_eq!(f.phase,phase);
+                f.remaining=1;f.kind=0;f.seed=2;f.attack=crate::combat::Attack::Steady;
+                (f.round,f.start)};
+            for id in [1,2]{game.act(id,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);}
+            if phase<2{assert!(game.fights[&1].members.iter().all(|m|m.contract_phases==(1u8<<(phase+1))-1));}
+        }
+        assert_eq!(game.accounts[&a].contracts.masks(),[1,0]);assert_eq!(game.accounts[&helper].contracts.masks(),[1,0]);assert_eq!(game.accounts[&stranger].contracts.masks(),[0,0]);
+        assert_eq!(game.out.iter().filter(|(_,v)|v["type"]=="contract_earned").count(),2);
+        game.act(1,at,None,Action::PartyManage{party:1,revision:2,operation:crate::party::Manage::Disband,seat:None,request:5},200,false,&mut rng);
+        assert!(game.live_charter(&a).is_none());
+        game.disconnect(2);game.act(9,at,None,Action::Resume{token:Some(helper.clone())},201,false,&mut rng);
+        let before=(game.accounts[&helper].cash,game.accounts[&helper].material);
+        game.act(9,at,None,Action::ContractClaim{contract:1,request:6},202,false,&mut rng);
+        game.act(9,at,None,Action::ContractClaim{contract:1,request:7},222,false,&mut rng);
+        assert_eq!((game.accounts[&helper].cash,game.accounts[&helper].material),(before.0+120,before.1+3));
+        assert_eq!(game.accounts[&helper].contracts.masks(),[0,1]);
+        assert!(game.out.iter().any(|(id,v)|*id==9&&v["type"]=="contract_board"&&v["party"]==0&&v["masks"]==json!([0,1])));
+        assert!(!game.out.iter().any(|(_,v)|v["type"]=="contract_board"&&v.to_string().contains(&helper)));
     }
     #[test]
     fn crew_combos_require_armed_verified_allies_and_report_only_to_the_crew(){
