@@ -13,7 +13,13 @@ fn town()->&'static Town {
 }
 pub fn spawn_count()->usize{town().spawns.len()}
 pub fn head(x:f32,y:f32)->bool{town().settlements.iter().any(|s|near(x,y,s.head,44.))}
-pub fn market(x:f32,y:f32)->bool{town().settlements.iter().any(|s|near(x,y,s.market,39.))||town().extra_markets.iter().any(|&p|near(x,y,p,39.))}
+pub fn market(x:f32,y:f32)->bool{starter_market(x,y).is_some()}
+// Stable settlement IDs follow the shared starter-town catalog order.
+// The supplementary main-harbor stall belongs to Ternhaven.
+pub fn starter_market(x:f32,y:f32)->Option<u8>{
+    town().settlements.iter().position(|s|near(x,y,s.market,39.)).map(|i|i as u8)
+        .or_else(||town().extra_markets.iter().any(|&p|near(x,y,p,39.)).then_some(0))
+}
 pub fn fishing_pier(x:f32,y:f32)->bool{town().docks.iter().any(|d|d.fish&&((d.start as f32)*25.0..((d.end+1) as f32)*25.0).contains(&x)&&((d.row as f32)*25.0..((d.row+1) as f32)*25.0).contains(&y))}
 // Shared row-major list of legal beach cells; no terrain scan during casts.
 pub fn shore_fishing(x:f32,y:f32)->bool{
@@ -66,7 +72,8 @@ mod tests {
         assert!(market(9712.5,7637.5));assert!(!market(9712.5,8262.5));
         assert!(fishing_pier(9712.5,7637.5));assert!(!fishing_pier(9712.5,8262.5));
         for y in [7637.5,8262.5]{assert!(map.allowed_at(9812.5,y,0));assert!(map.allowed_at(9812.5,y+25.,1));}
-        for s in &town().settlements{let(x,y)=center(s.head[0],s.head[1]);assert!(head(x,y));let(x,y)=center(s.market[0],s.market[1]);assert!(market(x,y));let(x,y)=center(s.captain[0],s.captain[1]);assert_eq!(port_at(x,y,0),Some(0));}
+        for (id,s) in town().settlements.iter().enumerate(){let(x,y)=center(s.head[0],s.head[1]);assert!(head(x,y));let(x,y)=center(s.market[0],s.market[1]);assert_eq!(starter_market(x,y),Some(id as u8));let(x,y)=center(s.captain[0],s.captain[1]);assert_eq!(port_at(x,y,0),Some(0));}
+        for &[x,y] in &town().extra_markets{let(x,y)=center(x,y);assert_eq!(starter_market(x,y),Some(0));}
         for d in &town().docks{let(x,y)=center(d.end,d.row);assert!(map.allowed_at(x,y,0));assert!(map.allowed_at(x,y+25.,1));assert_eq!(fishing_pier(x,y),d.fish);}
         assert!(town().shore_fishing.len()>=300);
         for &[a,b,u,v] in &town().shore_fishing{
