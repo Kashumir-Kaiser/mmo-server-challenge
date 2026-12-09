@@ -25,6 +25,7 @@ Integrated: Linux batched receive, allocation-free reliable parsing, fixed send 
 
 - `a2062fe`: retain persistent token identity and existing social APIs, but resolve the token to an integer account slot at session creation. Account records use a dense vector, online status is indexed, and 94 direct gear accesses avoid a second string hash. Slots are never reused while the saved account exists; duplicate login and waiting/retry rules remain. The worker retains one lazily opened OS entropy descriptor and retries a random-token collision without weakening randomness or changing the 32-character format. Added growth/reconnect/unknown-token regression coverage. Dense-vector growth can move the large records, so measure join bursts and resident memory before considering chunked storage.
 - Combat catalog compiled once from the existing JSON into 256 indexed optional profiles with bounded phase/attack arrays. The previous profile validation, family mapping, dynamic intensity, phase clamp and turn arithmetic remain. The independent JS model checked all 256 species IDs and 252,000 attack combinations, including maximum u32 turns. Added equivalent Rust tests. No compiled server performance result claimed; Rust tests and official benchmarks remain pending.
+- Independent token-vs-slot lifecycle model matched 50,000 mixed login, resume, disconnect and credit events, including busy sessions and unknown tokens. This checks the modeled transition rules, not the compiled Rust implementation.
 
 ## Validation
 
