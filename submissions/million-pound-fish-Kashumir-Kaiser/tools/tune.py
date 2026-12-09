@@ -41,6 +41,8 @@ GROUPS = {
     "tx-ring-cache": [{"TIDE_TX_RING": str(n),"TIDE_TX_RING_CACHE": k,"senders": 2} for n in (8,32,128) for k in ("off","on")],
     "tx-ring-wake-burst": [{"TIDE_TX_RING": "32","TIDE_TX_RING_WAKE_GATE": w,"TIDE_TX_RING_COMPLETION_BURST": c,"senders": 2} for w in ("off","on") for c in ("off","on")],
     "tx-recycle-try": [{"TIDE_TX_RECYCLE_TRY": k,"TIDE_TX_SHARDED_POOL": "on","senders": 2} for k in ("off","on")],
+    "tx-dirty-flush": [{"TIDE_TX_DIRTY_FLUSH": k} for k in ("off","on")],
+    "tx-ring-drain": [{"TIDE_TX_RING": "32","TIDE_TX_RING_DRAIN_ONCE": k,"senders": 2} for k in ("off","on")],
     "rx-buffer-layout": [{"TIDE_RX_BUFFER_LAYOUT": k} for k in ("full","split-1536","split-2048")],
     "rx-fast-data": [{"TIDE_RX_FAST_DATA": d,"TIDE_RX_FAST_FRAME": f} for d in ("off","on") for f in ("off","on")],
     "world-index": [{"TIDE_WORLD_INDEX": k} for k in ("hash","paged","flat")],

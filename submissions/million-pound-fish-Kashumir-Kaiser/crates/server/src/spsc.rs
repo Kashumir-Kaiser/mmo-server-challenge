@@ -138,6 +138,17 @@ impl<T> Drop for Consumer<T> {
     fn drop(&mut self){self.shared.closed.store(true,Ordering::Release);}
 }
 impl<T> Progress<T> {
+    // Only use this fixed-target barrier after joining all producers.
+    // Acquire observes the final published cursor, including wrap.
+    pub(crate) fn published(&self)->usize{
+        self.shared.written.0.load(Ordering::Acquire)
+    }
+    pub(crate) fn completed_through(&self,target:usize)->bool{
+        // Equality, not an ordered integer comparison: cursor wraps.
+        // With publication frozen, completion cannot pass target.
+        self.shared.closed.load(Ordering::Acquire)||
+            self.shared.completed.0.load(Ordering::Acquire)==target
+    }
     pub fn drained(&self)->bool {
         let s=&self.shared;
         s.closed.load(Ordering::Acquire)||
@@ -148,6 +159,38 @@ impl<T> Progress<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_drain_target_matches_reference_when_publication_is_frozen(){
+        for cached in [false,true]{
+            let (mut p,mut c,progress)=channel_mode(8,cached);
+            let start=usize::MAX-5;
+            p.shared.read.0.store(start,Ordering::Relaxed);
+            p.shared.written.0.store(start,Ordering::Relaxed);
+            p.shared.completed.0.store(start,Ordering::Relaxed);
+            p.next=start;p.peer_read=start;c.next=start;c.peer_written=start;
+            for count in [0usize,1,8,3,7,4,2,6]{
+                for x in 0..count{assert!(p.try_push(x).is_ok());}
+                let target=progress.published();
+                assert_eq!(progress.completed_through(target),progress.drained());
+                let mut seen=0;
+                while c.consume_burst(4,|x|{
+                    assert_eq!(x,seen);seen+=1;
+                    assert!(!progress.completed_through(target));
+                    assert!(!progress.drained());
+                })!=0{
+                    assert_eq!(progress.completed_through(target),progress.drained());
+                }
+                assert_eq!(seen,count);assert!(progress.completed_through(target));
+            }
+            // Preserve the reference's closed-receiver behavior.
+            assert!(p.try_push(99).is_ok());
+            let target=progress.published();
+            assert!(!progress.completed_through(target));
+            drop(c);
+            assert!(progress.completed_through(target));assert!(progress.drained());
+        }
+    }
+
     #[test]
     fn burst_completion_preserves_fifo_and_never_publishes_early(){
         for cached in [false,true]{

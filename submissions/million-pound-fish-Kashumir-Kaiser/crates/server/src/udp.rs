@@ -51,6 +51,8 @@ struct UdpTuning {
     ring_cache:bool,
     ring_wake_gate:bool,
     ring_completion_burst:bool,
+    ring_drain_once:bool,
+    dirty_flush:bool,
     recycle_try:bool,
     direct_pack:bool,
     planned_pack:bool,
@@ -131,6 +133,8 @@ impl UdpTuning {
             ring_cache:flag("TIDE_TX_RING_CACHE"),
             ring_wake_gate:flag("TIDE_TX_RING_WAKE_GATE"),
             ring_completion_burst:flag("TIDE_TX_RING_COMPLETION_BURST"),
+            ring_drain_once:flag("TIDE_TX_RING_DRAIN_ONCE"),
+            dirty_flush:flag("TIDE_TX_DIRTY_FLUSH"),
             recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
             compact_pool:flag("TIDE_TX_SCATTER_POOL"),
@@ -1001,10 +1005,25 @@ fn drain_rings() {
         // Fan-out is joined and all worker batches flushed first. A
         // viewer may migrate between producers on the next tick, so wait
         // for completion (not just pop) before publishing that next tick.
+        let cfg=tuning();
         for s in senders {
-            while s.progress.iter().any(|p|!p.drained()) {
-                s.wake.notify(tuning().ring_wake_gate);
-                std::thread::yield_now();
+            if cfg.ring_drain_once{
+                // No producer can publish after the joined fan-out
+                // and caller flush, until this tick barrier returns.
+                // Capture each immutable target once. A completed lane
+                // never needs to be visited again in this barrier.
+                for p in &s.progress{
+                    let target=p.published();
+                    while !p.completed_through(target){
+                        s.wake.notify(cfg.ring_wake_gate);
+                        std::thread::yield_now();
+                    }
+                }
+            }else{
+                while s.progress.iter().any(|p|!p.drained()) {
+                    s.wake.notify(cfg.ring_wake_gate);
+                    std::thread::yield_now();
+                }
             }
         }
     }
@@ -2130,9 +2149,38 @@ impl SizePool {
     }
 }
 
+// For <=64 socket indices, the bits are exactly the nonempty queues.
+// Out-of-range sockets use the original full scan, never a smaller
+// socket limit. Ascending set-bit traversal preserves flush ordering.
+#[derive(Default)]
+struct DirtySockets(u64);
+impl DirtySockets {
+    #[inline]
+    fn mark(&mut self,sock:usize){
+        if sock<64{self.0|=1u64<<sock;}
+    }
+    #[inline]
+    fn clear(&mut self,sock:usize){
+        if sock<64{self.0&=!(1u64<<sock);}
+    }
+    #[inline]
+    fn take(&mut self)->Self{Self(std::mem::take(&mut self.0))}
+}
+impl Iterator for DirtySockets {
+    type Item=usize;
+    #[inline]
+    fn next(&mut self)->Option<usize>{
+        if self.0==0{return None;}
+        let sock=self.0.trailing_zeros() as usize;
+        self.0&=self.0-1;
+        Some(sock)
+    }
+}
+
 #[derive(Default)]
 struct Tx {
     queues: Vec<Vec<Out>>,
+    dirty:DirtySockets,
     pool: Vec<Vec<u8>>,
     sizes: SizePool,
     #[cfg(target_os="linux")]
@@ -2194,6 +2242,7 @@ impl Tx {
             self.queues.resize_with(sock + 1, Vec::new);
         }
         self.queues[sock].push(out);
+        if tuning().dirty_flush{self.dirty.mark(sock);}
         if self.queues[sock].len() >= BATCH {
             self.flush_one(sock, stats);
         }
@@ -2224,6 +2273,9 @@ impl Tx {
         }
     }
     fn flush_one(&mut self, sock: usize, stats: &NetStats) {
+        // All exit paths leave this socket empty (including inline
+        // fallback if an async sender closes). Clear before dispatch.
+        if tuning().dirty_flush{self.dirty.clear(sock);}
         if self.queues[sock].is_empty() {
             return;
         }
@@ -2263,8 +2315,14 @@ impl Tx {
         self.queues[sock] = q;
     }
     fn flush_all(&mut self, stats: &NetStats) {
-        for s in 0..self.queues.len() {
-            self.flush_one(s, stats);
+        if tuning().dirty_flush&&self.queues.len()<=64{
+            debug_assert_eq!(self.dirty.0,self.queues.iter().enumerate()
+                .filter(|(_,q)|!q.is_empty()).fold(0u64,|mask,(i,_)|mask|(1u64<<i)));
+            for sock in self.dirty.take(){self.flush_one(sock,stats);}
+        }else{
+            for s in 0..self.queues.len() {
+                self.flush_one(s, stats);
+            }
         }
         self.traffic.publish(stats);
     }
@@ -3754,6 +3812,35 @@ mod packing_tests {
         pool.refill_compact(&mut local);
         assert_eq!(local.len(),BATCH);
         assert_eq!(pool.compact.len(),MAX_RECYCLED_PLANS-BATCH);
+    }
+
+    #[test]
+    fn dirty_socket_mask_matches_reference_after_full_and_partial_flushes(){
+        // Model pushes, immediate full-batch flushes, empty flushes
+        // and final ordered flush across the bitmap boundary.
+        let mut rng=tide::rng::SplitMix64(625);
+        for ports in [1usize,16,32,63,64,65,129]{
+            let mut counts=vec![0usize;ports];
+            let mut dirty=DirtySockets::default();
+            for step in 0..10000{
+                let sock=rng.below(ports as u32) as usize;
+                if step%11==0{
+                    counts[sock]=0;dirty.clear(sock);
+                }else{
+                    counts[sock]+=1;dirty.mark(sock);
+                    if counts[sock]==BATCH{counts[sock]=0;dirty.clear(sock);}
+                }
+                let reference:Vec<_>=counts.iter().enumerate().filter(|(_,n)|**n!=0).map(|(i,_)|i).collect();
+                assert_eq!(DirtySockets(dirty.0).collect::<Vec<_>>(),
+                    reference.iter().copied().filter(|&i|i<64).collect::<Vec<_>>());
+                if step%97==0{
+                    let selected=if ports<=64{dirty.take().collect::<Vec<_>>()}else{reference.clone()};
+                    assert_eq!(selected,reference);
+                    for i in selected{counts[i]=0;dirty.clear(i);}
+                    assert_eq!(dirty.0,0);
+                }
+            }
+        }
     }
 
     #[test]

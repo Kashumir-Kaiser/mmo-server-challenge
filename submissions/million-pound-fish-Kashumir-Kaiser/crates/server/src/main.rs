@@ -47,6 +47,8 @@
 //!   TIDE_TX_RING_CACHE off (default) or on (endpoint-local cursors, refresh at capacity boundaries)
 //!   TIDE_TX_RING_WAKE_GATE off (default) or on (arm/recheck before sleeping, conditional unpark)
 //!   TIDE_TX_RING_COMPLETION_BURST off (default) or on (one completion store per <=4 batches)
+//!   TIDE_TX_RING_DRAIN_ONCE off (default) or on (fixed published targets after joined fan-out)
+//!   TIDE_TX_DIRTY_FLUSH off (default) or on (exact nonempty socket mask up to 64 ports)
 //!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)
 //!   TIDE_TX_DIRECT_PACK off (default) or on (direct initialized frame writes)
 //!   TIDE_TX_PLANNED_PACK off (default) or on (preplanned quiet-reliable snapshots)
