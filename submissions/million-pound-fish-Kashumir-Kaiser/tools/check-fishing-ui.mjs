@@ -61,4 +61,8 @@ assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(next,25));
 viewUI.update(next,26,[],false);assert(viewUI.memoryInputReady(next,26));
 viewUI.finish();assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(next,26));
 const retired={...fight,round:102,kind:1};viewUI.begin(retired,1,String,true);viewUI.update(retired,3,[],false);assert(disabled());assert(cleared());assert.equal(find('check').dataset.state,'closed');
+const masteryFight={...fight,species:18,weight:10000,mastery_run:[3,true],round:103};
+viewUI.begin(masteryFight,1,String,true);assert(!find('mastery-run').hidden);assert(find('mastery-run').textContent.includes('✓ ✓ ○'));
+viewUI.begin({...masteryFight,mastery_run:[3,false]},1,String,false);assert(find('mastery-run').textContent.includes('disqualified'));
+viewUI.begin({...fight,round:104},1,String,true);assert(find('mastery-run').hidden);
 console.log('Memory lock: all 729 patterns, premature inputs, stale-frame race, new rounds, submissions and retired-check rejection passed.');

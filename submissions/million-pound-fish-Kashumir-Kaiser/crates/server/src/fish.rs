@@ -236,6 +236,8 @@ struct Fight {
     tournament:Option<crate::tournament::Run>,
     ranking:Option<crate::ranking::Ticket>,
     contract:Option<crate::crew_contract::Run>,
+    // Solo expedition proof: Some only when the owner accepted mastery before casting.
+    mastery_phases:Option<u8>,
     party:Option<u32>,
     place: Place,
     members: Vec<Member>,
@@ -628,7 +630,7 @@ impl Fishery {
             self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
-        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,party:None,place,members,
+        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,party:None,place,members,
             invites:HashMap::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
@@ -919,6 +921,7 @@ impl Fishery {
             if f.access!=Access::Public{personal["access"]=json!(f.access);personal["line"]=json!(f.line);}
             if f.duel{personal["duel"]=json!(true);}
             if let Some(run)=&f.contract{personal["contract_run"]=json!([run.charter.contract,m.contract_phases,run.combo]);}
+            if m.id==f.owner{if let Some(phases)=f.mastery_phases{personal["mastery_run"]=json!([phases,f.members.len()==1&&f.departed.is_empty()&&m.misses==0]);}}
             if f.combat.is_some(){personal["combat"]=Self::combat_snapshot(f,m,g);}
             self.out.push((m.id,personal));
             if !f.duel&&(g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0){self.out.push((m.id,Self::skill_snapshot(f.round,m,g)));}
@@ -1709,6 +1712,7 @@ impl Fishery {
                     tournament:self.tournaments.start(&self.tokens[&id],fish.species,tick),
                     ranking:self.rankings.start(&self.tokens[&id],party.and_then(|_|self.parties.identity(&self.tokens[&id])),tick),
                     contract:if party.is_some(){self.contract_start(&self.tokens[&id],fish.species)}else{None},
+                    mastery_phases:self.accounts[&self.tokens[&id]].legendary.mastery_target(fish.species).then_some(0),
                     place,
                     members: vec![Member {
                         id,
@@ -2159,6 +2163,11 @@ impl Fishery {
                     // A repair can only address damage incurred earlier.
                     m.breaks=m.breaks.saturating_add(result.damage);
                     if m.combat.reaction==crate::combat::Reaction::Countered{
+                        if m.id==owner&&q>=110&&matches!((f.species,f.attack),
+                            (18,crate::combat::Attack::DragonCrush)|(19,crate::combat::Attack::Mirror)|
+                            (20,crate::combat::Attack::Bulwark)|(21,crate::combat::Attack::StormRend)){
+                            if let Some(mask)=&mut f.mastery_phases{*mask|=1u8<<f.phase;}
+                        }
                         m.skills.focus=m.skills.focus.saturating_add(g.tackle.counter_focus()).min(crate::skills::MAX_FOCUS);
                     }
                     // Release never awards contribution or pull damage, even
@@ -2315,6 +2324,12 @@ impl Fishery {
                 g.association.credit_rival(credit,tick);
                 g.tavern.credit_favor(credit,u32::from(m.misses));
                 g.legendary.credit(credit,m.applied_skills);
+                let proof=f.mastery_phases.map(|phases|crate::legendary::MasteryProof{
+                    solo:f.members.len()==1&&f.departed.is_empty(),phases,misses:m.misses,skills:m.applied_skills,
+                });
+                if g.legendary.credit_expedition(credit,proof){
+                    self.out.push((m.id,json!({"type":"notice","text":"Legendary trial: Expedition feat complete. Visit the guest to review your next objective."})));
+                }
                 g.festivals.credit(credit,m.misses,tick);
                 if let Some(run)=f.tournament{self.tournaments.credit(&self.tokens[&m.id],run,f.line,credit,tick);}
                 let xp=g.progression.credit(credit);
@@ -3122,6 +3137,43 @@ mod tests {
         game.act(2,at,None,claim(),6,false,&mut rng);game.act(2,at,None,claim(),7,false,&mut rng);
         let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.regional_parts[0],g.legendary.titles()),(t.coins,t.materials,t.parts,1));
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="legendary_titles"&&v["titles"]==1));
+    }
+    #[test]
+    fn solo_mastery_requires_actual_signature_counters_in_all_phases(){
+        use crate::combat::{Attack,Tactic};
+        let mut game=Fishery::default();let mut rng=SplitMix64(901);
+        let t=crate::legendary::definition(5).unwrap();let b=crate::bosses::definition(1).unwrap();
+        let(x,y)=crate::bosses::position(b);let at=Place{x,y,layer:1,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);let key=game.tokens[&1].clone();
+        let gate=crate::legendary::Gate{license:true,prior:true,grounds:1,rank:t.rank,learned:1u32<<(t.skill-1)};
+        let credit=crate::progression::Credit{species:t.secret,weight:t.weight,role:1,score:200,total:200,won:true,owner_won:true,discovery:false};
+        {
+            let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;g.master_quests.test_grant_permit(1);
+            g.legendary.act(t,gate,1,false,&mut g.cash,&mut g.material,&mut g.regional_parts[0]).unwrap();
+            g.legendary.credit(credit,0);g.legendary.credit(crate::progression::Credit{species:t.boss,..credit},gate.learned);
+            g.legendary.act(t,gate,4,true,&mut g.cash,&mut g.material,&mut g.regional_parts[0]).unwrap();
+            g.legendary.act(t,gate,5,false,&mut g.cash,&mut g.material,&mut g.regional_parts[0]).unwrap();
+            assert!(g.legendary.credit_expedition(crate::progression::Credit{species:t.giant,..credit},None));
+        }
+        game.act(2,at,None,Action::Resume{token:None},0,false,&mut rng);
+        game.accounts.get_mut(&game.tokens[&2]).unwrap().master_quests.test_grant_permit(1);
+        for (attempt,joined) in [(1,true),(1801,false)]{
+            game.act(1,at,None,Action::CastBoss{boss:1},attempt,false,&mut rng);
+            assert_eq!(game.fights[&1].mastery_phases,Some(0));
+            if joined{game.act(2,at,None,Action::Join{target:1},attempt+1,false,&mut rng);assert_ne!(game.role(2),0);game.leave(2);}
+            for phase in 0..3u8{
+                let f=game.fights.get_mut(&1).unwrap();assert_eq!(f.phase,phase);
+                f.remaining=1;f.attack=Attack::DragonCrush;
+                let m=&mut f.members[0];m.combat.select(Tactic::Brace);m.answer=Some((10,150));
+                // Existing technique verification tests cover the applied-skill bit.
+                m.applied_skills=gate.learned;
+                game.resolve(1,attempt+10+u32::from(phase)*20,&mut rng);
+                if phase<2{assert_eq!(game.fights[&1].mastery_phases,Some((1u8<<(phase+1))-1));}
+            }
+            assert_eq!(game.accounts[&key].legendary.state(t,gate),if joined{7}else{8});
+        }
+        game.disconnect(1);game.act(3,at,None,Action::Resume{token:Some(key.clone())},1900,false,&mut rng);
+        assert_eq!(game.accounts[&key].legendary.state(t,gate),8);
     }
     #[test]
     fn inn_favor_uses_real_payout_progress_and_survives_reconnect(){

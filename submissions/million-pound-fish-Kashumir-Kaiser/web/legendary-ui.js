@@ -2,20 +2,31 @@
 import trials from './legendary-trials.json' with {type:'json'};
 import species from './species.json' with {type:'json'};
 import skills from './skills.json' with {type:'json'};
+import {roamerBySpecies,roamerRequirement} from './roamer-ui.js';
+import {ATTACKS} from './combat-ui.js';
 export const TRIALS=trials;
 const U32=0xffffffff;
 const integer=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
 export const trialFor=guest=>TRIALS.find(t=>t.guest===guest)??null;
-export const validTitles=mask=>integer(mask,15);
-export const earnedTitles=mask=>validTitles(mask)?TRIALS.filter(t=>mask&(1<<(t.region-1))).map(t=>t.title):[];
+export const validTitles=mask=>integer(mask,255);
+export const earnedTitles=mask=>validTitles(mask)?TRIALS.flatMap(t=>[...(mask&(1<<(t.region-1))?[t.title]:[]),...(mask&(1<<(t.region+3))?[t.expedition_title]:[])]):[];
 export function validTrialBoard(b){
- return !!b&&!!trialFor(b.guest)&&integer(b.request,U32)&&integer(b.state,5);
+ return !!b&&!!trialFor(b.guest)&&integer(b.request,U32)&&integer(b.state,9);
 }
 export function trialView(t,board){
  if(!t||!board)return {ready:false,title:'Reading the guest’s records…',status:'Synchronizing',visible:false};
  const state=board.state;
  if(state===0)return {ready:false,title:'An untold story',status:'Undiscovered',visible:false,story:t.clue};
  const fish=species.find(s=>s.id===t.secret),boss=species.find(s=>s.id===t.boss),skill=skills.find(s=>s.id===t.skill);
+ if(state>=5){
+  const giant=roamerBySpecies(t.giant),attack=ATTACKS[['dragon_crush','mirror','bulwark','storm_rend'][t.region-1]];
+  return {visible:true,ready:state===5||state===8,claim:state===8,expedition:true,title:t.expedition_name,
+   status:['Inheritance claimed · expedition available','Giant hunt','Solo mastery trial','Ready to report','Mastery claimed'][state-5],
+   story:state===9?'Your second seal is recorded. The sea remembers your mastery.':t.expedition_brief,
+   objective1:'Personally land '+giant.name+' after accepting. Follow its migration in the atlas. Crew assistance is allowed. '+roamerRequirement(giant)+'. '+(state>=7?'Complete.':state===6?'In progress.':'Not started.'),
+   objective2:'Defeat '+boss.name+' entirely alone with zero missed checks, successfully apply '+skill.name+', and counter '+attack.name+' ('+attack.counter+', quality at least 110) in all three phases. Pace your pulls so each signature appears. '+(state>=8?'Complete.':state===7?'In progress.':'Locked until giant is landed.'),
+   reward:t.expedition_title+' · '+t.expedition_coins+' coins · '+t.expedition_materials+' materials · '+t.expedition_parts+' regional parts'};
+ }
  return {visible:true,ready:state===1||state===4,claim:state===4,title:t.name,status:['','Available','Hidden-ground trial','Guardian trial','Ready to report','Inheritance claimed'][state],
   story:state===5?t.complete:t.brief,
   objective1:'Land a '+fish.name+' of at least '+t.weight.toLocaleString()+' lb. '+(state>=3?'Complete.':state===2?'In progress.':'Not started.'),
@@ -36,7 +47,7 @@ export function createLegendaryUI($,send,clock=()=>performance.now()){
   $('legendary-reward').textContent=v.reward??'';
   $('legendary-action').hidden=!v.visible||!v.ready;
   $('legendary-action').disabled=!!pending||!v.ready;
-  $('legendary-action').textContent=v.claim?'Claim inheritance':'Accept secret trial';
+  $('legendary-action').textContent=v.expedition?(v.claim?'Claim mastery seal':'Accept expedition'):(v.claim?'Claim inheritance':'Accept secret trial');
   $('legendary-refresh').disabled=!!pending;
  }
  function ask(op,args={}){

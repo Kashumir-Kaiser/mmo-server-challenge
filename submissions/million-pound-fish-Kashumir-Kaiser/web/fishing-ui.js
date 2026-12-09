@@ -79,6 +79,9 @@ export function createFishingUI($,drawPortrait){
     const regional=bossBySpecies(m.species),roamer=roamerBySpecies(m.species),boss=m.weight===1000000||!!regional||!!roamer;
     hud.classList.toggle("legend",boss);
     const rule=$("fight-boss-rule");rule.hidden=!regional&&!roamer;rule.textContent=roamer?.phases[m.phase]?.description??bossPhase(m)?.description??'';
+    const mastery=$("mastery-run"),run=m.mastery_run;
+    mastery.hidden=!Array.isArray(run)||run.length!==2;
+    mastery.textContent=mastery.hidden?'':!run[1]?'Solo mastery disqualified for this cast (miss or other angler).': 'Solo mastery · signature counters '+[0,1,2].map(i=>run[0]&(1<<i)?'✓':'○').join(' ')+' · no missed checks';
     const species=speciesById(m.species);
     $("fight-title").textContent=m.duel?"Precision duel":species?.name??(boss?"Million-Pound Fish":"Fish on the line");
     hud.dataset.rarity=species?.rarity??"";
