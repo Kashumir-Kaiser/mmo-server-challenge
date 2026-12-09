@@ -49,6 +49,8 @@ pub enum Action {
     FinishTravel { order: u32, cancel: bool },
     FirstFish { turn_in: bool },
     MasterQuest { quest:u8, cycle:u32, turn_in:bool },
+    LegendaryBoard { guest:u8, request:u32 },
+    LegendaryTrial { guest:u8, state:u8, claim:bool, request:u32 },
     BuySupplies { order:u32 },
     Bag { page: usize },
     Breakthrough { rank: u8 },
@@ -141,6 +143,7 @@ struct Gear {
     village:crate::village::Book,
     association:crate::association::Book,
     tavern:crate::tavern::Book,
+    legendary:crate::legendary::Book,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -260,6 +263,9 @@ impl Gear {
         line.tension=line.tension.saturating_sub(self.skiff.effects(layer).tension);line
     }
     fn learned_skills(&self)->u32{crate::skills::learned(&self.master_quests,&self.progression)}
+    fn legendary_gate(&self,t:&crate::legendary::Trial)->crate::legendary::Gate{
+        crate::legendary::Gate{license:self.first_fish==FirstFish::Complete,prior:self.master_quests.completed(t.prerequisite),grounds:self.secret_grounds,rank:self.progression.rank,learned:self.learned_skills()}
+    }
     #[cfg(feature="devtools")]
     fn dev_supplies(&mut self){
         self.cash=1_000_000;
@@ -487,6 +493,14 @@ impl Fishery {
         let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
         self.out.push((id,json!({"type":"relics","record":record})));
     }
+    fn legendary_titles(&mut self,id:u32){
+        let titles=self.accounts[&self.tokens[&id]].legendary.titles();
+        self.out.push((id,json!({"type":"legendary_titles","titles":titles})));
+    }
+    fn legendary_board(&mut self,id:u32,t:&crate::legendary::Trial,request:u32){
+        let g=&self.accounts[&self.tokens[&id]];
+        self.out.push((id,json!({"type":"legendary_board","guest":t.guest,"request":request,"state":g.legendary.state(t,g.legendary_gate(t))})));
+    }
     fn tavern_intel(&mut self,id:u32){
         let charts=self.accounts[&self.tokens[&id]].tavern.charts();
         self.out.push((id,json!({"type":"tavern_intel","charts":charts})));
@@ -607,11 +621,11 @@ impl Fishery {
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
                 self.progression(id);
-                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);
+                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);
             }
         }
         match action {
-            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id); }
+            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id); }
             Action::SetStance { revision, school } => {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
@@ -670,7 +684,7 @@ impl Fishery {
                 g.spirit.revision=spirit_revision.saturating_add(1);
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
-                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.notice(id,match preset{
+                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
                     Preset::Fresh=>"Dev: Fresh player progression restored.",
@@ -730,6 +744,19 @@ impl Fishery {
                     }
                 }
                 self.inventory(id);
+            }
+            Action::LegendaryBoard{guest,request}|Action::LegendaryTrial{guest,request,..}=>{
+                let Some(t)=crate::legendary::definition(guest)else{return self.notice(id,"Legendary trial: Unknown guest.");};
+                let m=crate::quest::definition(guest).expect("legendary guest");
+                if !crate::quest::near(m,place.x,place.y,place.layer){return self.notice(id,"Legendary trial: Speak to the correct guest.");}
+                if let Action::LegendaryTrial{state,claim,..}=action{
+                    if !place.still||self.roles.contains_key(&id){return self.notice(id,"Legendary trial: Stand still beside the guest outside fishing.");}
+                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();let gate=g.legendary_gate(t);
+                    let result=g.legendary.act(t,gate,state,claim,&mut g.cash,&mut g.material,&mut g.regional_parts[(t.region-1) as usize]);
+                    if result.is_ok()&&claim{self.inventory(id);self.legendary_titles(id);}
+                    self.legendary_board(id,t,request);
+                    match result{Ok(message)=>self.notice(id,&format!("Legendary trial: {message}")),Err(reason)=>self.notice(id,&format!("Legendary trial: {reason}"))}
+                }else{self.legendary_board(id,t,request);}
             }
             Action::BuySupplies { order } => {
                 let merchant=crate::quest::definition(crate::quest::SUPPLY_MERCHANT).unwrap();
@@ -1572,6 +1599,7 @@ impl Fishery {
                 g.association.credit(credit);
                 g.association.credit_rival(credit,tick);
                 g.tavern.credit_favor(credit,u32::from(m.misses));
+                g.legendary.credit(credit,m.applied_skills);
                 let xp=g.progression.credit(credit);
                 let learned=g.learned_skills();
                 let mastered_before=g.progression.mastered_mask(m.applied_skills);
@@ -2343,6 +2371,31 @@ mod tests {
         assert_eq!(game.accounts[&key].cash,674);
         game.act(1,ship,None,Action::SpecialistWork{site:4,service:Service::InstallSkiff,target:1,revision:1,request:12},110,false,&mut rng);
         assert_eq!(game.accounts[&key].skiff.snapshot(),(1,1,0,2));
+    }
+    #[test]
+    fn legendary_trial_gate_and_claim_require_correct_guest_and_persist(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(433);
+        let t=crate::legendary::definition(5).unwrap();let m=crate::quest::definition(5).unwrap();
+        let(x,y)=crate::quest::position(m);let at=Place{x,y,layer:3,still:true};
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.master_quests.test_complete(41);}
+        game.act(1,at,None,Action::LegendaryBoard{guest:5,request:1},1,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==1&&v["type"]=="legendary_board"&&v["state"]==0));
+        let gate=crate::legendary::Gate{license:true,prior:true,grounds:1,rank:t.rank,learned:1u32<<(t.skill-1)};
+        let g=game.accounts.get_mut(&key).unwrap();
+        g.legendary.act(t,gate,1,false,&mut g.cash,&mut g.material,&mut g.regional_parts[0]).unwrap();
+        let e=crate::progression::Credit{species:t.secret,weight:t.weight,role:1,score:200,total:200,won:true,owner_won:true,discovery:false};
+        g.legendary.credit(e,0);g.legendary.credit(crate::progression::Credit{species:t.boss,..e},gate.learned);
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key.clone())},2,false,&mut rng);
+        game.act(2,at,None,Action::LegendaryBoard{guest:5,request:2},3,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="legendary_board"&&v["request"]==2&&v["state"]==4));
+        let claim=||Action::LegendaryTrial{guest:5,state:4,claim:true,request:3};
+        game.act(2,Place{x:x+100.,..at},None,claim(),4,false,&mut rng);
+        game.act(2,Place{still:false,..at},None,claim(),5,false,&mut rng);
+        assert_eq!(game.accounts[&key].legendary.titles(),0);
+        game.act(2,at,None,claim(),6,false,&mut rng);game.act(2,at,None,claim(),7,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.regional_parts[0],g.legendary.titles()),(t.coins,t.materials,t.parts,1));
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="legendary_titles"&&v["titles"]==1));
     }
     #[test]
     fn inn_favor_uses_real_payout_progress_and_survives_reconnect(){
