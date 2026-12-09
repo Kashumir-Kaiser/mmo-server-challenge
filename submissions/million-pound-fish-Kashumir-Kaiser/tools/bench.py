@@ -200,6 +200,7 @@ def run_case(args, profile, seed, out):
                     {**DEFAULT, **PROFILES[args.baseline_profile]})
     else:
         settings = {**DEFAULT, **PROFILES[profile]}
+    settings.update(dict(args.baseline_setting if profile == "baseline" else args.setting))
     # Allocator experiments are server-only. Clear inherited preload
     # so the unmodified load generator is not accidentally changed.
     env.pop("LD_PRELOAD", None)
@@ -301,6 +302,12 @@ def run_case(args, profile, seed, out):
     (out / "summary.json").write_text(json.dumps(row, indent=2) + "\n")
     return row
 
+def runtime_setting(value):
+    key, sep, val = value.partition("=")
+    if not sep or key not in DEFAULT or not val or "\n" in val or "\r" in val:
+        raise argparse.ArgumentTypeError("expected a supported TIDE_* KEY=VALUE")
+    return key, val
+
 def positive(s):
     n = int(s)
     if n < 1:
@@ -338,6 +345,10 @@ def main():
         p.add_argument("--pin-"+role, help="server role-specific CPU list (Linux)")
     p.add_argument("--server", type=Path, default=ENTRY / "target/release/tide-server")
     p.add_argument("--baseline-server", type=Path)
+    p.add_argument("--setting", action="append", type=runtime_setting, default=[],
+                   help="explicit runtime override; repeat for multiple keys")
+    p.add_argument("--baseline-setting", action="append", type=runtime_setting, default=[],
+                   help="explicit runtime override for baseline only")
     p.add_argument("--baseline-profile", choices=[x for x in PROFILES if x != "baseline"],
                    help="use identical selected runtime settings on an older/control binary")
     p.add_argument("--server-preload", type=Path,

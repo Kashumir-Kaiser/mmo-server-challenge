@@ -169,6 +169,19 @@ python3 tools/bench.py --profiles default baseline --baseline-profile default --
 
 Use an identical unmodified referee/load generator. Local runs share host resources; confirm finalists with the actual competition environment. No builds, PGO training, allocator or performance tests run in this session.
 
+## V1 continuation: bounded runtime configuration search
+
+- `bench.py --setting KEY=VALUE` and `--baseline-setting KEY=VALUE` allow explicit, logged combinations of known runtime options. `tools/tune.py` performs a budgeted coordinate search over selected knob families (threads, IO, grid, AOI, membership, movement, fan-out, identity cache, packing, queues, reliability, statistics), deduplicates configurations, and normalizes ineffective combinations (e.g. async-only queues with zero senders). Unsupported CPU paths remain ordinary startup failures; nothing modifies the referee or hides a failure.
+- Every promoted configuration must pass every exploratory seed at the requested population. Rank by worst-seed tick p99, then worst-seed bytes/player/s, then worst-seed input p99. Void, invalid, failed, missing-metric or partial trials are not ranked. Select finalists plus a passing control and compare them on disjoint seeds with at least 300-second holds, alternating order. Write `selected.env` only for a complete passing final result. All raw configs/logs/reports remain under the output directory. Fixed-population coordinate search is not global optimization, official capacity, or a substitute for conformance/official holds. Search budget counts configurations, with multiple holds per configuration; final holds are separate.
+
+```sh
+python3 tools/tune.py --list-groups
+python3 tools/tune.py --count 2000 --groups threads io grid aoi --max-configs 24
+python3 tools/tune.py --count 5000 --groups membership movement fanout packing reliable --start-profile core-combined --max-configs 30 --seeds 42 84 --final-seeds 617 2027
+```
+
+Use a population near the locally observed capacity, then validate independently and re-ramp on the official target. No local or cloud runs performed here.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.
