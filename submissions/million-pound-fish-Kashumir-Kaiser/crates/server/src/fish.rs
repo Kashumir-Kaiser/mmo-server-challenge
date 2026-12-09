@@ -2973,6 +2973,7 @@ mod tests {
     #[test]
     fn cooperative_techniques_never_stack_or_boost_intruders(){
         let mut game=Fishery::default();let mut rng=SplitMix64(94);let place=dock();
+        game.act(2,place,None,Action::Resume{token:None},0,false,&mut rng);
         game.act(1,place,None,Action::Cast,0,false,&mut rng);
         game.act(1,place,Some(place),Action::Invite{target:2},1,false,&mut rng);
         game.act(2,place,None,Action::Join{target:1},2,false,&mut rng);
@@ -3203,6 +3204,52 @@ mod tests {
         game.disconnect(1);game.act(2,shop,None,Action::Resume{token:Some(key)},12115,false,&mut rng);
         game.act(2,shop,None,Action::AssociationBoard{region:1,request:7},12116,false,&mut rng);
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="association_board"&&v["request"]==7&&v["rows"][1]==json!([1,2,0,0,0,1])));
+    }
+    #[test]
+    fn safety_preferences_apply_to_chat_invites_and_survive_reconnect(){
+        let mut g=Fishery::default();let mut rng=SplitMix64(446);let at=dock();
+        for id in 1..=3{g.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);let k=g.tokens[&id].clone();g.accounts.get_mut(&k).unwrap().first_fish=FirstFish::Complete;}
+        let k=g.tokens[&2].clone();
+        g.act(2,at,None,Action::SafetySet{revision:0,invites:false,local_chat:false,request:1},1,false,&mut rng);
+        g.act(1,at,None,Action::PartyCreate{request:1},2,false,&mut rng);
+        g.act(1,at,Some(at),Action::PartyInvite{party:1,revision:1,target:2,request:2},3,false,&mut rng);
+        assert_eq!(g.parties.view(&k,None,None)["incoming"],Value::Null);
+        g.act(1,at,Some(at),Action::DuelInvite{target:2,request:3},4,false,&mut rng);assert!(g.duels.current(2,4).is_none());
+        g.act(1,at,Some(at),Action::TradeInvite{target:2,request:4},5,false,&mut rng);assert!(g.trades.current(2,5).is_none());
+        g.act(1,at,None,Action::Cast,6,false,&mut rng);
+        g.act(1,at,Some(at),Action::Invite{target:2},7,false,&mut rng);assert!(g.fights[&1].invites.is_empty());
+        // Quiet mode is not immunity from an intentional public contest.
+        let line=g.fights[&1].line;g.act(2,at,None,Action::JoinAccess{target:1,line,role:3},8,false,&mut rng);assert_eq!(g.role(2),3);g.leave(1);
+        g.out.clear();
+        g.chat(crate::chat::Submission{sender:1,name:"One".into(),channel:crate::chat::Channel::Local,party:None,request:1,text:"Hello".into(),nearby:vec![2,3]},10);
+        assert!(!g.out.iter().any(|(id,v)|*id==2&&v["type"]=="chat_message"));
+        assert!(g.out.iter().any(|(id,v)|*id==3&&v["type"]=="chat_message"));
+        g.act(2,at,Some(at),Action::SafetyIgnore{revision:1,target:1,request:2,name:"One".into()},21,false,&mut rng);
+        g.act(2,at,None,Action::SafetySet{revision:2,invites:true,local_chat:true,request:3},41,false,&mut rng);
+        g.disconnect(2);g.act(9,at,None,Action::Resume{token:Some(k.clone())},42,false,&mut rng);
+        assert!(g.ignored_pair(1,9));assert!(!g.permits_invite(1,9));assert!(!g.permits_invite(9,1));
+        g.out.clear();g.act(9,at,None,Action::SafetyBoard{request:4},61,false,&mut rng);
+        assert!(g.out.iter().any(|(id,v)|*id==9&&v["type"]=="safety_board"&&v["ignored"][0]["name"]=="One"));
+        assert!(!g.out.iter().any(|(_,v)|v.to_string().contains(g.tokens[&1].as_str())));
+        g.act(9,at,None,Action::SafetyUnignore{revision:3,slot:1,request:5},81,false,&mut rng);
+        assert!(g.permits_invite(1,9));
+    }
+    #[test]
+    fn helper_reservations_expire_and_decline_is_line_bound(){
+        let mut g=Fishery::default();let mut rng=SplitMix64(447);let at=dock();
+        for id in 1..=3{g.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);}
+        g.act(1,at,None,Action::Cast,1,false,&mut rng);
+        let line=g.fights[&1].line;g.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
+        assert_eq!(g.fights[&1].invites.get(&2),Some(&602));
+        g.act(2,at,None,Action::DeclineHelper{owner:1,line:line+1},3,false,&mut rng);assert!(g.fights[&1].invites.contains_key(&2));
+        g.act(3,at,None,Action::DeclineHelper{owner:1,line},4,false,&mut rng);assert!(g.fights[&1].invites.contains_key(&2));
+        g.act(2,at,None,Action::DeclineHelper{owner:1,line},5,false,&mut rng);assert!(g.fights[&1].invites.is_empty());
+        g.act(1,at,Some(at),Action::Invite{target:2},6,false,&mut rng);
+        g.act(2,at,None,Action::InspectLine{target:1,request:1},606,false,&mut rng);
+        assert!(g.out.iter().any(|(id,v)|*id==2&&v["type"]=="line_access"&&v["role"]==3&&v["reserved"]==0));
+        g.act(2,at,None,Action::JoinAccess{target:1,line,role:2},607,false,&mut rng);assert_eq!(g.role(2),0);
+        g.act(1,at,Some(at),Action::Invite{target:2},608,false,&mut rng);
+        g.act(2,at,None,Action::JoinAccess{target:1,line,role:2},609,false,&mut rng);assert_eq!(g.role(2),2);
     }
     #[test]
     fn trades_require_dual_current_consent_and_settle_both_wallets_once(){
@@ -4389,6 +4436,7 @@ mod tests {
     #[test]
     fn completed_catches_credit_progression_and_reconnect_without_replay() {
         let mut game=Fishery::default();let mut rng=SplitMix64(120);let at=dock();
+        game.act(2,at,None,Action::Resume{token:None},0,false,&mut rng);
         game.act(1,at,None,Action::Cast,0,false,&mut rng);
         game.act(1,at,Some(at),Action::Invite{target:2},1,false,&mut rng);
         game.act(2,at,None,Action::Join{target:1},2,false,&mut rng);
@@ -4733,6 +4781,7 @@ mod tests {
         let mut rng = SplitMix64(0);
         g.act(1, dock(), None, Action::Cast, 0, false, &mut rng);
         for id in 2..=5 {
+            g.act(id,dock(),None,Action::Resume{token:None},0,false,&mut rng);
             g.act(
                 1,
                 dock(),
