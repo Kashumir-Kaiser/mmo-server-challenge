@@ -38,6 +38,7 @@ mod starter_economy;
 mod party;
 mod chat;
 mod duel;
+mod tournament;
 mod equipment;
 mod tackle;
 mod supplies;
