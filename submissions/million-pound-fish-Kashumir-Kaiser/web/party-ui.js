@@ -20,7 +20,7 @@ export function canInvite(s,target,t,pending=false){
  return !!s?.party&&s.self_seat===s.leader&&s.members.length<CAP&&!pending&&!live(s.outgoing,t)&&positive(target)&&!s.members.some(m=>m[1]===target);
 }
 export function createPartyUI($,send,nameFor,selfId,onInvite=()=>{},clock=()=>performance.now()){
- let state=null,opened=false,request=0,pending=null,tick=0,stamp='',seenInvitation=0,names=new Map(),feedback='';
+ let state=null,lastSerial=-1,opened=false,request=0,pending=null,tick=0,stamp='',seenInvitation=0,names=new Map(),feedback='';
  const button=(text,fn,disabled=false)=>{const b=document.createElement('button');b.type='button';b.textContent=text;b.disabled=disabled;b.onclick=fn;return b;};
  function label(seat,id){
   if(seat===state?.self_seat)return 'You';
@@ -85,9 +85,10 @@ export function createPartyUI($,send,nameFor,selfId,onInvite=()=>{},clock=()=>pe
   tick=t;if(!validPartyState(m))return false;
   if(m.party&&m.members.find(r=>r[0]===m.self_seat)[1]!==selfId())return false;
   const matching=!!pending&&m.request===pending.request;
-  if(state&&m.serial<state.serial){if(matching){pending=null;feedback='Roster updated by a newer event.';render();}return false;}
+  if(m.serial<lastSerial){if(matching){pending=null;feedback='Roster updated by a newer event. Refresh if necessary.';render();}return false;}
   if(m.party!==state?.party)names.clear();
-  state=m;
+  else for(const seat of names.keys())if(!m.members.some(r=>r[0]===seat))names.delete(seat);
+  lastSerial=m.serial;state=m;
   if(matching){pending=null;feedback=m.message??'Roster synchronized.';}
   if(live(m.incoming,tick)&&m.incoming.nonce!==seenInvitation){seenInvitation=m.incoming.nonce;onInvite(m.incoming.from);}
   render();return true;
@@ -99,7 +100,7 @@ export function createPartyUI($,send,nameFor,selfId,onInvite=()=>{},clock=()=>pe
  }
  function open(t){opened=true;stamp='';update(t);if(!pending)refresh();}
  function close(){opened=false;stamp='';}
- function reset(){state=null;opened=false;pending=null;stamp='';seenInvitation=0;names.clear();feedback='';}
+ function reset(){state=null;lastSerial=-1;opened=false;pending=null;stamp='';seenInvitation=0;names.clear();feedback='';}
  $('party-create').onclick=create;$('party-refresh').onclick=refresh;$('party-accept').onclick=()=>answer(true);$('party-decline').onclick=()=>answer(false);
  $('party-leave').onclick=()=>manage('leave');$('party-disband').onclick=()=>manage('disband');
  return {open,close,reset,tick:update,receive,refresh,create,invite,answer,manage,
