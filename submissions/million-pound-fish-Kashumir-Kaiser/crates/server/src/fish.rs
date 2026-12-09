@@ -4379,6 +4379,95 @@ mod tests {
         game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key)},23,false,&mut rng);
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="ecology"&&v["field_seen"]==json!(1)&&v["grounds"]==json!(1)));
     }
+    // Late-game fixtures seed prerequisites, but every successful hunt runs
+    // all of its original phase stamina and server-verified checks.
+    #[test]
+    fn every_roaming_giant_is_solo_clearable_and_pays_exactly_one_sale_or_harvest(){
+        for species in 50..=53u8{
+            let h=crate::roamers::by_species(species).unwrap();
+            let slot=usize::from(h.region-1);
+            let mut game=Fishery::default();
+            let mut rng=SplitMix64(850+u64::from(species));
+            let start=(4800-u32::from(species-50)*1200)%4800;
+            let sight=crate::roamers::sighting(h,start).unwrap();
+            let at=Place{x:sight.x,y:sight.y,layer:1,still:true};
+            let cast=||Action::CastRoamer{species,window:sight.window};
+            for id in 1..=2{
+                game.act(id,at,None,Action::Resume{token:None},start,false,&mut rng);
+                game.act(id,at,None,cast(),start+1,false,&mut rng);
+                assert!(!game.fights.contains_key(&id));
+                let key=game.tokens[&id].clone();
+                let g=game.accounts.get_mut(&key).unwrap();
+                g.first_fish=FirstFish::Complete;
+                g.blank=4;g.line=4;g.progression.rank=7;g.progression.school_xp=[150;4];
+                for boss in 1..=4{g.bosses.clear(crate::bosses::definition(boss).unwrap());}
+            }
+            let key=game.tokens[&1].clone();
+            game.act(1,at,None,Action::CastRoamer{species,window:sight.window+1},start+2,false,&mut rng);
+            assert!(!game.fights.contains_key(&1));
+            game.act(1,at,None,cast(),start+3,false,&mut rng);
+            assert_eq!(game.role(1),1);
+            game.act(2,at,None,cast(),start+4,false,&mut rng);
+            assert!(!game.fights.contains_key(&2));
+            game.disconnect(1);
+            assert_eq!(game.roamer_claimed,[None;4]);
+            assert!(game.fights.is_empty()&&game.deadlines.is_empty());
+            assert_eq!(game.accounts[&key].progression.xp,0);
+            game.act(3,at,None,Action::Resume{token:Some(key.clone())},start+5,false,&mut rng);
+            let mut tick=start+6;
+            assert_eq!(acceptance_solo_catch(&mut game,3,at,cast(),0,&mut tick,&mut rng),(h.weight,h.value,species));
+            assert_eq!(game.roamer_claimed[slot],Some(sight.window));
+            assert_eq!(game.roamer_claimed.iter().flatten().count(),1);
+            // If the original migration is still visible, it remains globally
+            // consumed even when a different eligible account tries to cast.
+            if let Some(now)=crate::roamers::sighting(h,tick).filter(|s|s.window==sight.window){
+                let current=Place{x:now.x,y:now.y,..at};
+                game.act(2,current,None,cast(),tick,false,&mut rng);
+                assert!(!game.fights.contains_key(&2));
+            }
+            let island=&crate::harbor::islands()[slot];
+            let shop=Place{x:(island.cx as f32+6.5)*25.,y:(island.cy as f32-1.5)*25.,layer:3,still:true};
+            let g=&game.accounts[&key];
+            assert!(crate::species::discovered(g.species_seen,g.ecology_seen,species));
+            assert_eq!(g.progression.best,h.weight);
+            assert_eq!(g.records.rows(h.region).into_iter().find(|r|r.0==species),Some((species,1,h.weight,0,0,u64::from(h.weight))));
+            assert_eq!(g.bosses.cleared(),15);
+            assert_eq!(g.tackle.refinement_snapshot().1,[0;4]);
+            assert_eq!(g.tackle.relic_snapshot().0,0);
+            let revision=g.bag_revision;
+            let before=(g.cash,g.material,g.regional_parts,g.progression.xp);
+            let (drop_slot,parts)=crate::species::regional_drop(species).unwrap();
+            assert_eq!(drop_slot,slot);
+            game.act(3,shop,None,Action::Harvest{revision,index:0},tick+1,false,&mut rng);
+            game.act(3,shop,None,Action::Harvest{revision,index:0},tick+2,false,&mut rng);
+            game.act(3,shop,None,Action::Sell{revision,index:0},tick+3,false,&mut rng);
+            let g=&game.accounts[&key];
+            let mut expected=before.2;expected[slot]+=parts;
+            assert!(g.bag.is_empty());
+            assert_eq!((g.cash,g.material,g.regional_parts,g.progression.xp),(before.0,before.1+h.materials,expected,before.3));
+            tick+=4;
+            game.disconnect(3);
+            game.act(4,shop,None,Action::Resume{token:Some(key.clone())},tick,false,&mut rng);
+            let g=&game.accounts[&key];
+            assert_eq!(g.records.rows(h.region).into_iter().find(|r|r.0==species).unwrap().1,1);
+            assert!(g.bag.is_empty());
+            // A later migration, unlike a replay, is a new shared opportunity.
+            tick=start+((tick-start)/4800+1)*4800;
+            let next=crate::roamers::sighting(h,tick).unwrap();
+            assert!(next.window>sight.window);
+            let next_at=Place{x:next.x,y:next.y,..at};
+            acceptance_solo_catch(&mut game,4,next_at,Action::CastRoamer{species,window:next.window},0,&mut tick,&mut rng);
+            assert_eq!(game.roamer_claimed[slot],Some(next.window));
+            let g=&game.accounts[&key];
+            let rev=g.bag_revision;let before=(g.cash,g.material,g.regional_parts,g.progression.xp);
+            game.act(4,shop,None,Action::Sell{revision:rev,index:0},tick,false,&mut rng);
+            game.act(4,shop,None,Action::Sell{revision:rev,index:0},tick+1,false,&mut rng);
+            let g=&game.accounts[&key];
+            assert_eq!((g.cash,g.material,g.regional_parts,g.progression.xp),(before.0+u64::from(h.value),before.1,before.2,before.3));
+            assert!(g.bag.is_empty());
+            assert_eq!(g.records.rows(h.region).into_iter().find(|r|r.0==species),Some((species,2,h.weight,0,0,2*u64::from(h.weight))));
+        }
+    }
     #[test]
     fn roaming_hunt_is_window_bound_shared_and_gated(){
         let mut game=Fishery::default();let mut rng=SplitMix64(237);
