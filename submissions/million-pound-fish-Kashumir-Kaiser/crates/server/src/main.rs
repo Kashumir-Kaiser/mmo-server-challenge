@@ -16,6 +16,7 @@
 //!   TIDE_UDP_IO 1..port count (default port count), grouped receivers
 //!   TIDE_RX_LAZY_LIMITS off (default) or on
 //!   TIDE_TX_EARLY_UNLOCK off (default) or on
+//!   TIDE_UDP_SPLIT_RELIABLE off (default) or on
 //!   TIDE_TX_SHARDED_POOL off (default) or on (async senders only)
 //!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)
 //!   TIDE_WORKERS / TIDE_SENDERS defaults for --workers / --senders

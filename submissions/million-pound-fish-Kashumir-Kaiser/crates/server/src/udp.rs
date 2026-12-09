@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tide::proto::{for_each_frame, parse_client, CMsg};
@@ -42,6 +42,7 @@ struct UdpTuning {
     lazy_limits:bool,
     early_unlock:bool,
     sharded_pool:bool,
+    split_reliable:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -52,7 +53,7 @@ impl UdpTuning {
             }
         }
         Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK"),
-            sharded_pool:flag("TIDE_TX_SHARDED_POOL")}
+            sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE")}
     }
 }
 static TUNING:OnceLock<UdpTuning>=OnceLock::new();
@@ -79,13 +80,73 @@ struct RelOut {
     sent_tick: u32,
 }
 
+// Shared parser/ordering algorithm used by both ownership backends.
+#[derive(Default)]
+struct RxReliable {
+    next:u32,
+    ooo:BTreeMap<u32,Vec<u8>>,
+}
+impl RxReliable {
+    fn new()->Self {Self{next:1,ooo:BTreeMap::new()}}
+    fn receive(&mut self,rel:ReliableIter<'_>,conn:u32,inbox:&mut Vec<NetEv>,count:&mut u32)->bool {
+        let mut ok=true;
+        for (seq,body) in rel {
+            if seq<self.next {continue;}
+            if seq>self.next {
+                if self.ooo.len()<64 {
+                    self.ooo.entry(seq).or_insert_with(||body.to_vec());
+                }
+                continue;
+            }
+            ok&=deliver(body,conn,inbox,count);
+            self.next+=1;
+            while let Some(body)=self.ooo.remove(&self.next) {
+                ok&=deliver(&body,conn,inbox,count);
+                self.next+=1;
+            }
+        }
+        ok
+    }
+}
+
 #[derive(Default)]
 pub struct SessState {
     out: VecDeque<RelOut>,
     next_seq: u32,
     out_bytes: usize,
-    recv_next: u32,
-    ooo: BTreeMap<u32, Vec<u8>>,
+    rx: RxReliable,
+}
+impl SessState {
+    fn acknowledge(&mut self,ack:u32) {
+        while self.out.front().is_some_and(|m|m.seq<ack) {
+            let m=self.out.pop_front().unwrap();
+            self.out_bytes-=m.body.bytes().len();
+        }
+    }
+}
+
+// Receive-owned reordering and send-owned reliable backlog exchange only
+// monotonically advancing cumulative sequence frontiers. No payload or
+// mutable container is shared between the two owners in split mode.
+struct ReliableMailbox {
+    peer_ack:AtomicU32,
+    recv_next:AtomicU32,
+    published_next:AtomicU32,
+}
+impl ReliableMailbox {
+    fn new()->Self {Self{
+        peer_ack:AtomicU32::new(1),recv_next:AtomicU32::new(1),
+        published_next:AtomicU32::new(1),
+    }}
+    #[inline]
+    fn acknowledge(&self,ack:u32) {
+        // Never retain an ACK for messages not yet assigned/published.
+        // A malformed high ACK cannot suppress future reliable messages.
+        let ack=ack.min(self.published_next.load(Ordering::Acquire));
+        if ack>self.peer_ack.load(Ordering::Relaxed) {
+            self.peer_ack.fetch_max(ack,Ordering::Release);
+        }
+    }
 }
 
 pub struct Session {
@@ -94,6 +155,7 @@ pub struct Session {
     pub sock: usize,
     pub kill: AtomicBool,
     st: Mutex<SessState>,
+    mailbox:ReliableMailbox,
 }
 
 /// The server's sockets, one per port. Fan-out workers send on them too.
@@ -293,6 +355,7 @@ struct Local {
     msgs: u32,
     bytes: usize,
     rate_epoch:u64,
+    rx:Option<RxReliable>,
 }
 impl Local {
     #[inline]
@@ -480,10 +543,9 @@ impl IoThread {
                     sock: self.idx,
                     kill: AtomicBool::new(false),
                     st: Mutex::new(SessState {
-                        next_seq: 1,
-                        recv_next: 1,
-                        ..Default::default()
+                        next_seq:1,rx:RxReliable::new(),..Default::default()
                     }),
+                    mailbox:ReliableMailbox::new(),
                 });
                 self.sessions.insert(
                     addr,
@@ -495,6 +557,7 @@ impl IoThread {
                         msgs: 0,
                         bytes: 0,
                         rate_epoch:self.rate_epoch,
+                        rx:tuning().split_reliable.then(RxReliable::new),
                     },
                 );
                 self.stats.accepted.fetch_add(1, Ordering::Relaxed);
@@ -518,31 +581,21 @@ impl IoThread {
                 let conn = l.conn;
                 let mut ok = l.bytes <= MAX_BYTES_PER_TICK;
                 let mut count = 0u32;
-                {
-                    let mut st = l.s.st.lock().unwrap();
-                    while st.out.front().is_some_and(|m| m.seq < data.ack) {
-                        let m = st.out.pop_front().unwrap();
-                        st.out_bytes -= m.body.bytes().len();
-                    }
-                    for (seq, body) in data.rel {
-                        if seq < st.recv_next {
-                            continue;
-                        }
-                        if seq > st.recv_next {
-                            if st.ooo.len() < 64 {
-                                st.ooo.entry(seq).or_insert_with(|| body.to_vec());
-                            }
-                            continue;
-                        }
-                        ok &= deliver(body, conn, &mut self.inbox, &mut count);
-                        st.recv_next += 1;
-                        loop {
-                            let next = st.recv_next;
-                            let Some(b) = st.ooo.remove(&next) else { break };
-                            ok &= deliver(&b, conn, &mut self.inbox, &mut count);
-                            st.recv_next += 1;
+                if let Some(rx)=l.rx.as_mut() {
+                    l.s.mailbox.acknowledge(data.ack);
+                    // ACK-only DATA never touches the session mutex or
+                    // the send-owned reliable queue.
+                    if data.rel.len()!=0 {
+                        let before=rx.next;
+                        ok&=rx.receive(data.rel,conn,&mut self.inbox,&mut count);
+                        if rx.next!=before {
+                            l.s.mailbox.recv_next.store(rx.next,Ordering::Release);
                         }
                     }
+                }else{
+                    let mut st=l.s.st.lock().unwrap();
+                    st.acknowledge(data.ack);
+                    ok&=st.rx.receive(data.rel,conn,&mut self.inbox,&mut count);
                 }
                 l.msgs += count;
                 if !ok || l.msgs > MAX_MSGS_PER_TICK {
@@ -1137,7 +1190,9 @@ pub fn send_tick(
     tick: u32,
     stats: &NetStats,
 ) -> u64 {
-    let mut st = s.st.lock().unwrap();
+    let split=tuning().split_reliable;
+    let mut st=s.st.lock().unwrap();
+    if split {st.acknowledge(s.mailbox.peer_ack.load(Ordering::Acquire));}
     let add = |st: &mut SessState, body: Body| {
         st.out_bytes += body.bytes().len();
         let seq = st.next_seq;
@@ -1159,7 +1214,8 @@ pub fn send_tick(
         s.kill.store(true, Ordering::Relaxed);
         return 0;
     }
-    let hdr = (s.id, st.recv_next, tick, st.next_seq);
+    let recv_next=if split{s.mailbox.recv_next.load(Ordering::Acquire)}else{st.rx.next};
+    let hdr=(s.id,recv_next,tick,st.next_seq);
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
         let mut pk = Packer::new(tx.buf(s.sock), hdr);
@@ -1169,6 +1225,12 @@ pub fn send_tick(
             }
             pk.rel(m.seq, m.body.bytes());
             m.sent_tick = tick;
+        }
+        if split {
+            // Publish only after assigning the prefix and copying every
+            // due message. Valid ACKs can refer to this frontier once
+            // any datagram of the tick reaches the peer.
+            s.mailbox.published_next.store(st.next_seq,Ordering::Release);
         }
         // All reliable bytes and sequence/ack state are now copied into
         // the owned packer. STATE and tail use immutable tick data only.

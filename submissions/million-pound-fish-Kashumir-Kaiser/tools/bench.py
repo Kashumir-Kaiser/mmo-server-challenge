@@ -20,7 +20,7 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon",
-           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off"}
+           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -37,6 +37,7 @@ PROFILES = {
     "udp-io-8": {"TIDE_UDP_IO": "8"},
     "rx-lazy-limits": {"TIDE_RX_LAZY_LIMITS": "on"},
     "tx-early-unlock": {"TIDE_TX_EARLY_UNLOCK": "on"},
+    "udp-split-reliable": {"TIDE_UDP_SPLIT_RELIABLE": "on"},
     "tx-sharded-pool": {"TIDE_TX_SHARDED_POOL": "on"},
     "udp-combined": {"TIDE_RX_WIDTH": "32", "TIDE_RX_LAZY_LIMITS": "on",
                      "TIDE_TX_EARLY_UNLOCK": "on", "TIDE_TX_SHARDED_POOL": "on"},
