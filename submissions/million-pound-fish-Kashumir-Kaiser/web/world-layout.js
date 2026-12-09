@@ -113,9 +113,16 @@ export const isSlipCell=(x,y)=>pierPart(x,y)==="slip"||centralSlip(x,y);
 export const starterAt=(x,y)=>{if(!Number.isFinite(x)||!Number.isFinite(y))return false;const c=Math.floor(x/25),r=Math.floor(y/25);return mainland(c,r)||pierPart(c,r)!==null;};
 export const fishingPier=(x,y)=>STARTER_DOCKS.some(d=>d.fish&&x>=d.start*25&&x<(d.end+1)*25&&y>=d.row*25&&y<(d.row+1)*25);
 const nearCell=(x,y,p,r)=>{const c=cellCenter(p);return Math.hypot(x-c.x,y-c.y)<=r;};
-export const starterHeadAt=(x,y,layer)=>layer===0&&STARTER_SETTLEMENTS.some(s=>nearCell(x,y,s.head,44));
+// Return the stable local settlement ID, not the shared regional ID.
+export function starterVillageAt(x,y,layer,kind='market'){
+ if(layer!==0||!['head','market'].includes(kind))return null;
+ const radius=kind==='head'?44:39,i=STARTER_SETTLEMENTS.findIndex(s=>nearCell(x,y,s[kind],radius));
+ if(i>=0)return i;
+ return kind==='market'&&town.extraMarkets.some(p=>nearCell(x,y,p,radius))?0:null;
+}
+export const starterHeadAt=(x,y,layer)=>starterVillageAt(x,y,layer,'head')!==null;
 export const starterCaptainAt=(x,y,layer)=>layer===0&&STARTER_SETTLEMENTS.some(s=>nearCell(x,y,s.captain,26));
-export const starterMarketAt=(x,y,layer)=>layer===0&&([...STARTER_SETTLEMENTS.map(s=>s.market),...town.extraMarkets]).some(p=>nearCell(x,y,p,39));
+export const starterMarketAt=(x,y,layer)=>starterVillageAt(x,y,layer,'market')!==null;
 export const arterialRoad=(x,y)=>x>=0&&x<400&&y>=0&&y<400&&townRoads.has(cellKey(x,y));
 export function nearestDistrict(x,y){
   const ix=DISTRICT_COLS.reduce((best,c,i)=>Math.abs(x-(c+.5)*25)<Math.abs(x-(DISTRICT_COLS[best]+.5)*25)?i:best,0);
