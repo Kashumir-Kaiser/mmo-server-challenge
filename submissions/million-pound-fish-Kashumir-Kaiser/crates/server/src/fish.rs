@@ -287,9 +287,92 @@ struct Fight {
     end: u32,
     phase: u8,
 }
+// Layer-specific 64-unit bins: any neighbor within 40 units is in the
+// 3x3 stencil. Retain the original hypot predicate at the boundary.
+type CastCell = (u8, i32, i32);
+#[derive(Default)]
+struct CastIndex {
+    cells: HashMap<CastCell, Vec<(u32, Place)>>,
+}
+impl CastIndex {
+    #[inline]
+    fn key(p: Place) -> CastCell {
+        (p.layer, (p.x / 64.).floor() as i32, (p.y / 64.).floor() as i32)
+    }
+    fn occupied(&self, p: Place) -> bool {
+        let (layer, x, y) = Self::key(p);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(bin) = self.cells.get(&(layer, x + dx, y + dy)) {
+                    if bin.iter().any(|&(_, other)| p.near(other)) { return true; }
+                }
+            }
+        }
+        false
+    }
+    fn insert(&mut self, owner: u32, p: Place) {
+        self.cells.entry(Self::key(p)).or_default().push((owner, p));
+    }
+    fn remove(&mut self, owner: u32, p: Place) {
+        let key = Self::key(p);
+        if let Some(bin) = self.cells.get_mut(&key) {
+            if let Some(i) = bin.iter().position(|&(id, _)| id == owner) {
+                bin.swap_remove(i);
+            } else { debug_assert!(false, "missing indexed cast"); }
+            if bin.is_empty() { self.cells.remove(&key); }
+        } else { debug_assert!(false, "missing indexed cast bin"); }
+    }
+}
+
+// At most five members. Equal durations retain original join order.
+fn rank_members(members: &[Member]) -> [usize; 5] {
+    let mut ranks = [0, 1, 2, 3, 4];
+    for i in 1..members.len() {
+        let index = ranks[i];
+        let time = members[index].answer.map_or(u16::MAX, |a| a.0);
+        let mut j = i;
+        while j > 0 && members[ranks[j - 1]].answer.map_or(u16::MAX, |a| a.0) > time {
+            ranks[j] = ranks[j - 1];
+            j -= 1;
+        }
+        ranks[j] = index;
+    }
+    ranks
+}
+
+// All u8 species have a direct counter, including test-fixture species.
+// Counts, cast bins and reverse invitations are maintained only across
+// externally visible encounter lifetime changes, not temporary round takes.
+struct ActiveSpecies([usize; 256]);
+impl Default for ActiveSpecies {
+    fn default() -> Self { Self([0; 256]) }
+}
+impl ActiveSpecies {
+    #[inline] fn contains(&self, species: u8) -> bool { self.0[species as usize] != 0 }
+    #[inline] fn insert(&mut self, species: u8) { self.0[species as usize] += 1; }
+    #[inline] fn remove(&mut self, species: u8) { self.0[species as usize] -= 1; }
+}
+
+type ReverseInvites = HashMap<u32, HashSet<u32>>;
+fn unindex_invite(reverse: &mut ReverseInvites, target: u32, owner: u32) {
+    if let Some(owners) = reverse.get_mut(&target) {
+        owners.remove(&owner);
+        if owners.is_empty() { reverse.remove(&target); }
+    }
+}
+fn prune_invites(reverse: &mut ReverseInvites, f: &mut Fight, tick: u32) {
+    let owner = f.owner;
+    f.invites.retain(|&target, end| {
+        if tick < *end { true } else { unindex_invite(reverse,target,owner); false }
+    });
+}
+
 #[derive(Default)]
 pub struct Fishery {
     fights: HashMap<u32, Fight>,
+    casts: CastIndex,
+    active_species: ActiveSpecies,
+    invited_by: ReverseInvites,
     pub roles: HashMap<u32, (u32, u8)>,
     pub changed: Vec<u32>,
     pub out: Vec<(u32, Value)>,
@@ -778,9 +861,30 @@ impl Fishery {
                 &&!self.roles.contains_key(&id)&&place.still&&(place.layer==1||place.dock())
         })
     }
+    fn register_fight(&mut self, f: &Fight) {
+        self.casts.insert(f.owner,f.place);
+        self.active_species.insert(f.species);
+        debug_assert!(f.invites.is_empty());
+    }
+    fn unregister_fight(&mut self, f: &Fight) {
+        self.casts.remove(f.owner,f.place);
+        self.active_species.remove(f.species);
+        for &target in f.invites.keys() {
+            unindex_invite(&mut self.invited_by,target,f.owner);
+        }
+    }
+    // Fixture-only species overrides must keep the new direct count exact.
+    #[cfg(test)]
+    fn fixture_species(&mut self, owner: u32, species: u8) -> &mut Fight {
+        let f = self.fights.get_mut(&owner).unwrap();
+        self.active_species.remove(f.species);
+        f.species = species;
+        self.active_species.insert(species);
+        f
+    }
     fn duel_pair(&self,id:u32,place:Place,target:u32,target_place:Option<Place>,tick:u32)->bool{
         id!=target&&self.duel_ready(id,place,tick)&&target_place.is_some_and(|p|place.near(p)&&self.duel_ready(target,p,tick))
-            &&!self.fights.values().any(|f|place.near(f.place)||target_place.is_some_and(|p|p.near(f.place)))
+            && !self.casts.occupied(place) && !target_place.is_some_and(|p|self.casts.occupied(p))
     }
     fn begin_duel(&mut self,owner:u32,rival:u32,place:Place,tick:u32,rng:&mut SplitMix64){
         let members=[owner,rival].into_iter().enumerate().map(|(i,id)|Member{
@@ -800,6 +904,7 @@ impl Fishery {
     }
     fn finish_duel(&mut self,f:Fight,completed:bool){
         use crate::duel::Outcome;
+        self.unregister_fight(&f);
         self.deadlines.remove(&(f.end,f.round));
         let a=&f.members[0];let b=&f.members[1];
         let outcomes=if completed{crate::duel::result(a.score,b.score,(crate::duel::ROUNDS as u8).saturating_sub(a.misses),(crate::duel::ROUNDS as u8).saturating_sub(b.misses))}else{[Outcome::Incomplete;2]};
@@ -1121,6 +1226,7 @@ impl Fishery {
         }
     }
     fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
+        if f.round == 0 { self.register_fight(&f); }
         self.next_round += 1;
         f.round = self.next_round;
         if f.duel{f.kind=crate::duel::CHECKS[(crate::duel::ROUNDS-f.remaining) as usize];}else{
@@ -1971,7 +2077,7 @@ impl Fishery {
                 {
                     return self.notice(id, "Stop at a shore or pier, or cast from a boat.");
                 }
-                if self.fights.values().any(|f| place.near(f.place)) {
+                if self.casts.occupied(place) {
                     return self.notice(
                         id,
                         "A line is already in the water here. Select the angler to join.",
@@ -1988,7 +2094,7 @@ impl Fishery {
                     let Some(s)=crate::roamers::sighting(h,tick)else{return self.notice(id,"Giant hunt: The fish has moved on.");};
                     if s.window!=window||!crate::roamers::near(s,place.x,place.y,place.layer)||region!=Some(h.region){return self.notice(id,"Giant hunt: Follow the current sighting and stop nearby.");}
                     if self.roamer_claimed[(species-50) as usize].is_some_and(|w|w>=window){return self.notice(id,"Giant hunt: This sighting has already been landed. Track the next migration.");}
-                    if self.fights.values().any(|f|f.species==species){return self.notice(id,"Giant hunt: Another crew has hooked this fish. Join their line or wait.");}
+                    if self.active_species.contains(species){return self.notice(id,"Giant hunt: Another crew has hooked this fish. Join their line or wait.");}
                     let g=&self.accounts[&self.tokens[&id]];
                     if let Err(reason)=g.can_hunt(h){return self.notice(id,&format!("Giant hunt: {reason}"));}
                     roamer_window=Some(window);
@@ -1998,7 +2104,7 @@ impl Fishery {
                     if !crate::bosses::near(b,place.x,place.y,place.layer)||region!=Some(b.id){
                         return self.notice(id,"Boss challenge: Sail to the marked challenge waters and stop.");
                     }
-                    if self.fights.values().any(|f|f.species==b.species){
+                    if self.active_species.contains(b.species){
                         return self.notice(id,"Boss challenge: Another crew is challenging this boss. Join them or wait.");
                     }
                     let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
@@ -2093,7 +2199,7 @@ impl Fishery {
                     return;
                 };
                 if f.access==Access::Competitive{return self.notice(id,"Encounter: Competitive lines do not allow helpers.");}
-                f.invites.retain(|_,end|tick<*end);
+                prune_invites(&mut self.invited_by,f,tick);
                 if target==id||self.roles.contains_key(&target)
                     || self.tokens.get(&target).is_some_and(|key|f.departed.contains(key))
                     || !target_place.is_some_and(|p| p.near(f.place)&&p.near(place))
@@ -2105,12 +2211,17 @@ impl Fishery {
                 }
                 let expires=tick.saturating_add(crate::social_safety::HELPER_TICKS);
                 f.invites.insert(target,expires);
+                self.invited_by.entry(target).or_default().insert(id);
                 self.out.push((target, json!({"type":"invite","owner":id,"line":f.line,"mode":f.access,"expires":expires})));
                 self.received_invite(target,tick);
                 self.notice(id, "A helper slot is reserved.");
             }
             Action::DeclineHelper{owner,line}=>{
-                if let Some(f)=self.fights.get_mut(&owner){if f.line==line{f.invites.remove(&id);}}
+                if let Some(f)=self.fights.get_mut(&owner){
+                    if f.line==line && f.invites.remove(&id).is_some(){
+                        unindex_invite(&mut self.invited_by,id,owner);
+                    }
+                }
             }
             Action::InspectLine{target,request}=>self.inspect_line(id,place,target,request,tick),
             Action::Join { target } | Action::JoinAccess { target,.. } => {
@@ -2120,7 +2231,7 @@ impl Fishery {
                 let Some(mut f) = self.fights.remove(&target) else {
                     return self.notice(id, "That line is gone.");
                 };
-                f.invites.retain(|_,end|tick<*end);
+                prune_invites(&mut self.invited_by,&mut f,tick);
                 let admission=self.admission(&f,id,place,tick).and_then(|role|match action{
                     Action::JoinAccess{line,role:expected,..} if line==f.line&&expected==role=>Ok(role),
                     Action::JoinAccess{..}=>Err("Line or access changed. Inspect the encounter again."),
@@ -2144,7 +2255,7 @@ impl Fishery {
                 if let Some(h)=crate::roamers::by_species(f.species){
                     if let Err(reason)=self.accounts[&self.tokens[&id]].can_hunt(h){self.fights.insert(target,f);return self.notice(id,&format!("Giant hunt: {reason}"));}
                 }
-                f.invites.remove(&id);
+                if f.invites.remove(&id).is_some(){unindex_invite(&mut self.invited_by,id,target);}
                 // Any admitted second participant disqualifies this cast, even if they later leave.
                 f.tournament=None;
                 if f.contract.as_ref().is_some_and(|r|!r.includes(&self.tokens[&id])){f.contract=None;}
@@ -2441,8 +2552,7 @@ impl Fishery {
                 c.recover(m.id,&mut m.combat);self.out.push((m.id,msg.clone()));
             }
         }
-        let mut ranks: Vec<_> = (0..f.members.len()).collect();
-        ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
+        let ranks = rank_members(&f.members);
         let regional_boss=crate::bosses::by_species(f.species);
         let roamer=crate::roamers::by_species(f.species);
         let phase=regional_boss.map(|b|crate::bosses::phase(b,f.phase,f.ascended)).or_else(||roamer.map(|h|&h.phases[f.phase as usize]));
@@ -2453,7 +2563,7 @@ impl Fishery {
             let b=if f.combat.is_some()&&!m.combat.productive(){0}else{b};
             (bonus.max(b),guard||g)
         });
-        for (rank, i) in ranks.into_iter().enumerate() {
+        for (rank, &i) in ranks[..f.members.len()].iter().enumerate() {
             let m = &mut f.members[i];
             let g = &self.accounts[&self.tokens[&m.id]];
             let q=m.answer.map_or(0,|a|a.1);
@@ -2569,6 +2679,7 @@ impl Fishery {
             f.remaining=crate::combat::final_stamina(f.attack,f.remaining,f.members[0].combat.reaction==crate::combat::Reaction::Countered);
         }
         if f.remaining == 0 {
+            self.unregister_fight(&f);
             if let Some(window)=f.roamer_window{self.roamer_claimed[(f.species-50) as usize]=Some(window);}
             let winner = f
                 .members
@@ -2710,6 +2821,7 @@ impl Fishery {
     }
     fn finish(&mut self, f: Fight, reason: &str) {
         if f.duel{return self.finish_duel(f,false);}
+        self.unregister_fight(&f);
         self.deadlines.remove(&(f.end, f.round));
         for m in f.members {
             self.roles.remove(&m.id);
@@ -2747,8 +2859,10 @@ impl Fishery {
             let affected=self.guilds.disconnect(&t);
             self.guild_updates(affected,None);
         }
-        for f in self.fights.values_mut() {
-            f.invites.remove(&id);
+        if let Some(owners) = self.invited_by.remove(&id) {
+            for owner in owners {
+                if let Some(f) = self.fights.get_mut(&owner) { f.invites.remove(&id); }
+            }
         }
     }
     pub fn advance(&mut self, tick: u32, rng: &mut SplitMix64) {
@@ -2872,6 +2986,137 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cast_index_matches_scan_at_edges_and_after_removals() {
+        let mut rng = SplitMix64(84);
+        let mut index = CastIndex::default();
+        let mut all = Vec::new();
+        for id in 0..4096 {
+            let p = Place {
+                x: rng.below(10001) as f32, y: rng.below(10001) as f32,
+                layer: rng.below(3) as u8, still: true,
+            };
+            index.insert(id, p);
+            all.push((id, p));
+        }
+        for i in 0..12000 {
+            let p = if i % 2 == 0 {
+                let (_, p) = all[rng.below(all.len() as u32) as usize];
+                Place { x: p.x + (rng.below(161) as f32 - 80.), ..p }
+            } else {
+                Place { x: rng.below(10001) as f32, y: rng.below(10001) as f32,
+                    layer: rng.below(3) as u8, still: true }
+            };
+            assert_eq!(index.occupied(p), all.iter().any(|&(_, q)| p.near(q)));
+            if i % 8 == 0 && all.len() > 1 {
+                let (id,p) = all.swap_remove(rng.below(all.len() as u32) as usize);
+                index.remove(id,p);
+            }
+        }
+        for (id,p) in all { index.remove(id,p); }
+        assert!(index.cells.is_empty());
+        let p = Place { x: 63.75, y: 64., layer: 1, still: true };
+        index.insert(7,p);
+        assert!(index.occupied(Place { x: p.x + 40., ..p }));
+        assert!(!index.occupied(Place { x: p.x + 40.01, ..p }));
+        assert!(!index.occupied(Place { layer: 2, ..p }));
+    }
+
+    // Check every secondary index against the authoritative map at stable
+    // command boundaries; this also detects stale invitation owners.
+    fn assert_fight_indexes(g: &Fishery) {
+        let mut count = [0usize;256];
+        let mut reverse = ReverseInvites::new();
+        let mut casts = 0usize;
+        for (&owner,f) in &g.fights {
+            count[f.species as usize] += 1;
+            assert!(g.casts.cells[&CastIndex::key(f.place)].iter().any(|&(id,_)|id==owner));
+            for &target in f.invites.keys() { reverse.entry(target).or_default().insert(owner); }
+            casts += 1;
+        }
+        assert_eq!(g.active_species.0,count);
+        assert_eq!(g.invited_by,reverse);
+        assert_eq!(g.casts.cells.values().map(Vec::len).sum::<usize>(),casts);
+    }
+
+    #[test]
+    fn encounter_indexes_survive_rounds_join_decline_and_disconnect() {
+        let mut g = Fishery::default();
+        let mut rng = SplitMix64(42);
+        let at = dock();
+        g.act(1,at,None,Action::Cast,0,false,&mut rng);
+        assert!(g.casts.occupied(at));
+        assert_fight_indexes(&g);
+        for id in 2..=4 {
+            g.act(id,at,None,Action::Resume{token:None},1,false,&mut rng);
+        }
+        g.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
+        let line=g.fights[&1].line;
+        assert_fight_indexes(&g);
+        assert!(g.invited_by.contains_key(&2));
+        g.act(2,at,None,Action::DeclineHelper{owner:1,line:line+1},3,false,&mut rng);
+        assert!(g.invited_by.contains_key(&2));
+        g.act(2,at,None,Action::DeclineHelper{owner:1,line},4,false,&mut rng);
+        assert!(!g.invited_by.contains_key(&2));
+        assert_fight_indexes(&g);
+        g.act(1,at,Some(at),Action::Invite{target:3},5,false,&mut rng);
+        assert_fight_indexes(&g);
+        g.disconnect(3);
+        assert!(!g.invited_by.contains_key(&3));
+        assert_fight_indexes(&g);
+        g.act(1,at,Some(at),Action::Invite{target:4},7,false,&mut rng);
+        assert_fight_indexes(&g);
+        g.act(4,at,None,Action::Join{target:1},8,false,&mut rng);
+        assert_eq!(g.role(4),2);
+        assert_fight_indexes(&g);
+        // A normal round must not add a second entry to any index.
+        let f=g.fixture_species(1,1);
+        f.remaining=20;f.combat=None;
+        f.members[0].answer=Some((10,150));f.members[1].answer=Some((11,150));
+        g.resolve(1,20,&mut rng);
+        assert!(g.fights.contains_key(&1));assert_fight_indexes(&g);
+        g.leave(4);assert_fight_indexes(&g);
+        g.leave(1);assert_fight_indexes(&g);
+        assert!(!g.casts.occupied(at));assert!(!g.active_species.contains(1));
+        assert!(g.fights.is_empty());
+    }
+
+    #[test]
+    fn encounter_indexes_release_on_payout_and_expiry() {
+        let mut g=Fishery::default();let mut rng=SplitMix64(84);let at=dock();
+        g.act(1,at,None,Action::Cast,0,false,&mut rng);
+        g.act(2,at,None,Action::Resume{token:None},1,false,&mut rng);
+        g.act(3,at,None,Action::Resume{token:None},1,false,&mut rng);
+        g.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
+        let expires=g.fights[&1].invites[&2];
+        g.act(1,at,Some(at),Action::Invite{target:3},expires,false,&mut rng);
+        assert!(!g.invited_by.contains_key(&2));assert_fight_indexes(&g);
+        let f=g.fixture_species(1,1);f.remaining=1;f.combat=None;f.members[0].answer=Some((10,150));
+        g.resolve(1,expires+20,&mut rng);
+        assert!(g.fights.is_empty());assert_fight_indexes(&g);
+    }
+
+    #[test]
+    fn bounded_rank_sort_matches_stable_reference() {
+        let mut g=Fishery::default();let mut rng=SplitMix64(72);let at=dock();
+        g.act(1,at,None,Action::Cast,0,false,&mut rng);
+        for id in 2..=5 {
+            g.act(id,at,None,Action::Join{target:1},1,false,&mut rng);
+        }
+        let members=&mut g.fights.get_mut(&1).unwrap().members;
+        assert_eq!(members.len(),5);
+        for len in 1..=5 {
+            for _ in 0..1000 {
+                for m in &mut members[..len] {
+                    m.answer=match rng.below(5){4=>None,n=>Some((n as u16,150))};
+                }
+                let mut reference:Vec<_>=(0..len).collect();
+                reference.sort_by_key(|&i|members[i].answer.map_or(u16::MAX,|a|a.0));
+                assert_eq!(&rank_members(&members[..len])[..len],reference.as_slice());
+            }
+        }
+    }
+
     #[test]
     fn compile_time_flow_tables_match_all_seeds() {
         for seed in 0..=u16::MAX {
@@ -3234,7 +3479,7 @@ mod tests {
         assert_eq!(game.accounts[&key].master_quests.snapshot(game.accounts[&key].quest_gear())[44][0],1);
         game.act(1,guest,None,action(false),2,false,&mut rng);
         game.act(1,pier,None,Action::Cast,3,false,&mut rng);
-        {let f=game.fights.get_mut(&1).unwrap();f.species=23;f.weight=700;f.value=220;f.remaining=1;
+        {let f=game.fixture_species(1,23);f.weight=700;f.value=220;f.remaining=1;
             f.combat=crate::combat::Profile::for_species(23);f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
         game.resolve(1,23,&mut rng);
         assert_eq!(game.accounts[&key].master_quests.snapshot(game.accounts[&key].quest_gear())[44],[2,1,0,0,0]);
@@ -3316,7 +3561,7 @@ mod tests {
         let key=game.tokens[&1].clone();
         {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
         game.act(1,at,None,Action::Cast,1,false,&mut rng);
-        {let f=game.fights.get_mut(&1).unwrap();f.species=41;f.weight=8000;f.value=1500;f.remaining=10;f.phase_max=25;
+        {let f=game.fixture_species(1,41);f.weight=8000;f.value=1500;f.remaining=10;f.phase_max=25;
             f.combat=Profile::for_species(41);f.attack=Attack::Mend;
             f.members[0].combat.select(Tactic::Release);f.members[0].answer=Some((10,150));}
         game.resolve(1,21,&mut rng);assert_eq!(game.fights[&1].remaining,12);
@@ -3341,7 +3586,7 @@ mod tests {
         {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
         for tick in [1,30]{
             game.act(1,at,None,Action::Cast,tick,false,&mut rng);
-            {let f=game.fights.get_mut(&1).unwrap();f.species=33;f.weight=1800;f.value=621;f.remaining=1;
+            {let f=game.fixture_species(1,33);f.weight=1800;f.value=621;f.remaining=1;
                 f.combat=crate::combat::Profile::for_species(33);f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
             game.resolve(1,tick+20,&mut rng);
         }
@@ -3365,9 +3610,9 @@ mod tests {
         let token=game.tokens[&1].clone();
         game.accounts.get_mut(&token).unwrap().first_fish=FirstFish::Complete;
         game.act(1,pier,None,Action::Cast,1,false,&mut rng);
-        let f=game.fights.get_mut(&1).unwrap();
+        let f=game.fixture_species(1,7);
         assert_eq!(f.region,Some(1));
-        f.species=7;f.weight=1800;f.value=621;f.remaining=1;f.members[0].answer=Some((10,100));
+        f.weight=1800;f.value=621;f.remaining=1;f.members[0].answer=Some((10,100));
         game.resolve(1,20,&mut rng);
         let g=&game.accounts[&token];
         assert_eq!(g.bag.last(),Some(&(1800,621,7)));
@@ -3703,7 +3948,7 @@ mod tests {
             let round=game.fights[&1].round;
             game.act(1,pier,None,Action::UseSkill{round,skill:9},tick+1,false,&mut rng);
             {
-                let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.species=6;f.weight=500;f.members[0].answer=Some((10,100));
+                let f=game.fixture_species(1,6);f.remaining=1;f.weight=500;f.members[0].answer=Some((10,100));
             }
             game.resolve(1,tick+20,&mut rng);
             assert_eq!(progress(&game)[1],i as u32+1);
@@ -3823,7 +4068,7 @@ mod tests {
         let i=&crate::harbor::islands()[0];let sea=Place{x:(i.cx as f32+i.edge as f32+9.5)*25.,y:(i.cy as f32+0.5)*25.,layer:1,still:true};
         for j in 0..2{
             let t=10+j*30;game.act(1,sea,None,Action::Cast,t,false,&mut rng);
-            {let f=game.fights.get_mut(&1).unwrap();f.species=5;f.weight=300;f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+            {let f=game.fixture_species(1,5);f.weight=300;f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
             game.resolve(1,t+20,&mut rng);
         }
         assert_eq!(game.accounts[&key].tavern.favor_row(3),[0,3,2,1]);
@@ -3875,7 +4120,7 @@ mod tests {
         let at=Place{x:(i.cx as f32+i.edge as f32+9.5)*25.,y:(i.cy as f32+0.5)*25.,layer:1,still:true};
         for j in 0..3{
             let t=12010+j*30;game.act(1,at,None,Action::Cast,t,false,&mut rng);
-            {let f=game.fights.get_mut(&1).unwrap();f.species=5;f.weight=300;f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+            {let f=game.fixture_species(1,5);f.weight=300;f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
             game.resolve(1,t+20,&mut rng);
         }
         assert_eq!(game.accounts[&key].association.rows(12100)[1],[1,0,0,3,0,0]);
@@ -4051,7 +4296,7 @@ mod tests {
             game.act(id,at,None,Action::Join{target:1},3,false,&mut rng);
         }
         game.act(4,at,None,Action::Join{target:1},4,false,&mut rng);
-        {let f=game.fights.get_mut(&1).unwrap();f.remaining=100;f.phase_max=100;f.species=1;f.combat=None;f.kind=0;f.seed=2;}
+        {let f=game.fixture_species(1,1);f.remaining=100;f.phase_max=100;f.combat=None;f.kind=0;f.seed=2;}
         let (round,start)=(game.fights[&1].round,game.fights[&1].start);
         game.out.clear();
         for(id,skill)in [(1,1),(2,3),(3,3),(4,1)]{
@@ -4081,7 +4326,7 @@ mod tests {
         let key=game.tokens[&1].clone();
         game.act(1,at,None,Action::RankingEnroll{season:0,category:Category::Biggest,request:1,name:"Fisher One".into()},1,false,&mut rng);
         game.act(1,at,None,Action::Cast,2,false,&mut rng);
-        {let f=game.fights.get_mut(&1).unwrap();assert!(f.ranking.is_some());f.species=1;f.weight=200;f.remaining=1;f.combat=None;f.kind=0;f.seed=2;}
+        {let f=game.fixture_species(1,1);assert!(f.ranking.is_some());f.weight=200;f.remaining=1;f.combat=None;f.kind=0;f.seed=2;}
         let (round,start)=(game.fights[&1].round,game.fights[&1].start);
         game.act(1,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
         assert_eq!(game.accounts[&key].ranking_career.row(),[1,200,0,0]);
@@ -4098,8 +4343,8 @@ mod tests {
         game.act(1,at,None,Action::CastAccess{mode:Access::Private,boss:None,species:None,window:None},40,false,&mut rng);
         let line=game.fights[&1].line;
         game.act(2,at,None,Action::JoinAccess{target:1,line,role:2},41,false,&mut rng);
-        {let f=game.fights.get_mut(&1).unwrap();assert!(!f.ranking.unwrap().solo);assert_eq!(f.members.len(),2);
-            f.species=1;f.weight=200;f.combat=None;f.remaining=1;f.kind=0;f.seed=2;}
+        {let f=game.fixture_species(1,1);assert!(!f.ranking.unwrap().solo);assert_eq!(f.members.len(),2);
+            f.weight=200;f.combat=None;f.remaining=1;f.kind=0;f.seed=2;}
         let (round,start)=(game.fights[&1].round,game.fights[&1].start);
         game.act(1,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
         game.act(2,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
@@ -4243,8 +4488,8 @@ mod tests {
                 game.act(id,at,None,Action::Cast,t,false,&mut rng);
                 // Use a deterministic qualifying fish fixture while retaining
                 // the actual cast-time tournament ticket and live verifier.
-                let f=game.fights.get_mut(&id).unwrap();assert!(f.tournament.is_some());
-                f.species=1;f.weight=200-id*10;f.remaining=1;f.combat=None;f.kind=0;f.seed=2;
+                let f=game.fixture_species(id,1);assert!(f.tournament.is_some());
+                f.weight=200-id*10;f.remaining=1;f.combat=None;f.kind=0;f.seed=2;
                 let round=f.round;let start=f.start;
                 game.act(id,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
                 assert_eq!(game.role(id),0);
@@ -4760,7 +5005,7 @@ mod tests {
                 assert_eq!(game.role(2),2);
                 if departed{game.leave(2);}
             }
-            {let f=game.fights.get_mut(&1).unwrap();f.species=1;f.weight=200;f.remaining=1;
+            {let f=game.fixture_species(1,1);f.weight=200;f.remaining=1;
              for m in &mut f.members{m.answer=Some((10,150));}}
             game.resolve(1,tick+20,&mut rng);
         }
@@ -4807,7 +5052,7 @@ mod tests {
         for species in 1..=4{
             let tick=1+u32::from(species)*30;
             game.act(1,at,None,Action::Cast,tick,false,&mut rng);
-            {let f=game.fights.get_mut(&1).unwrap();f.species=species;f.weight=crate::species::definition(species).unwrap().max;f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
+            {let f=game.fixture_species(1,species);f.weight=crate::species::definition(species).unwrap().max;f.remaining=1;f.attack=crate::combat::Attack::Steady;f.members[0].answer=Some((10,150));}
             game.resolve(1,tick+20,&mut rng);
         }
         assert_eq!(game.accounts[&key].records.counts(),[4,0,0,0,0,0,4]);
@@ -5348,8 +5593,8 @@ mod tests {
                 game.act(1, at, None, Action::Cast, 0, false, &mut rng);
                 game.act(2, at, None, Action::Join { target: 1 }, 1, false, &mut rng);
                 {
-                    let f = game.fights.get_mut(&1).unwrap();
-                    f.species = species;
+                    let f=game.fixture_species(1,species);
+                    
                     f.weight = if species == crate::species::LEVIATHAN { 1_000_000 } else { 100 };
                     f.phase = if species==crate::species::LEVIATHAN{4}else{2};
                     if species==crate::species::LEVIATHAN{f.combat=crate::combat::Profile::for_species(species);f.attack=crate::combat::Attack::FinalCast;}
@@ -5448,7 +5693,7 @@ mod tests {
         game.act(1,at,None,Action::UseSkill{round,skill:1},2,false,&mut rng);
         assert!(!game.fights[&1].members[0].skills.armed_evolved);
         {
-            let f=game.fights.get_mut(&1).unwrap();f.species=1;f.weight=200;f.remaining=1;
+            let f=game.fixture_species(1,1);f.weight=200;f.remaining=1;
             f.members[0].answer=Some((10,100));
         }
         game.resolve(1,20,&mut rng);
@@ -5650,7 +5895,7 @@ mod tests {
         assert_eq!(game.accounts[&key].progression.stance,0);
         game.act(1,at,None,Action::Cast,2,false,&mut rng);
         {
-            let f=game.fights.get_mut(&1).unwrap();f.species=1;f.weight=200;f.remaining=1;
+            let f=game.fixture_species(1,1);f.weight=200;f.remaining=1;
             f.members[0].answer=Some((10,150));f.members[0].applied_skills=1;
         }
         game.resolve(1,20,&mut rng);
@@ -5725,8 +5970,8 @@ mod tests {
         game.act(2,at,None,Action::Join{target:1},2,false,&mut rng);
         game.act(3,at,None,Action::Join{target:1},3,false,&mut rng);
         let (round,start)={
-            let f=game.fights.get_mut(&1).unwrap();
-            f.species=1;f.weight=200;f.remaining=1;
+            let f=game.fixture_species(1,1);
+            f.weight=200;f.remaining=1;
             f.members[0].answer=Some((10,150));
             f.members[1].answer=Some((11,100));
             f.members[2].answer=Some((u16::MAX,0));
