@@ -80,6 +80,7 @@
 //!   TIDE_TX_QUEUED_SCATTER off (default) or on (Linux async shared tick snapshots)
 //!   TIDE_TX_SNAPSHOT_MOVE off (default) or on (transfer grid wire allocation)
 //!   TIDE_TX_IOV_REUSE off (default) or on (sender-local fragment descriptor scratch)
+//!   TIDE_TX_DESC stack (default), rearm (persistent header bank), or template (also reuse constant GSO control bytes)
 //!   TIDE_TX_SHARED_GSO off (default) or on (one read-only UDP_SEGMENT control per sendmmsg)
 //!   TIDE_TX_BATCH_CLASSIFY off (default) or on (single pass scatter batch classification)
 //!   TIDE_TX_CONTIG_SEND off (default) or on (specialized contiguous-only sendmmsg)

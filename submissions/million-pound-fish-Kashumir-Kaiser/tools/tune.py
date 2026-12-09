@@ -38,6 +38,8 @@ GROUPS = {
     "tx-shared-gso": [{"TIDE_TX_SHARED_GSO": k} for k in ("off","on")],
     "tx-batch-classify": [{"TIDE_TX_BATCH_CLASSIFY": k} for k in ("off","on")],
     "tx-contiguous": [{"TIDE_TX_CONTIG_SEND": c,"TIDE_TX_SHARED_GSO": g} for c in ("off","on") for g in ("off","on")],
+    "tx-desc": [{"TIDE_TX_DESC": d,"TIDE_TX_SHARED_GSO": g,"senders": 2} for d in ("stack","rearm","template") for g in ("off","on")],
+    "tx-desc-scatter": [{"TIDE_TX_DESC": d,"TIDE_TX_QUEUED_SCATTER": "on","TIDE_TX_SCATTER_COMPACT": "on","TIDE_TX_IOV_REUSE": "on","TIDE_TX_SHARED_GSO": "on","senders": 2} for d in ("stack","rearm","template")],
     "tx-ring-cache": [{"TIDE_TX_RING": str(n),"TIDE_TX_RING_CACHE": k,"senders": 2} for n in (8,32,128) for k in ("off","on")],
     "tx-ring-wake-burst": [{"TIDE_TX_RING": "32","TIDE_TX_RING_WAKE_GATE": w,"TIDE_TX_RING_COMPLETION_BURST": c,"senders": 2} for w in ("off","on") for c in ("off","on")],
     "tx-ring-sparse": [{"TIDE_TX_RING": "32","TIDE_TX_RING_SPARSE": s,"TIDE_TX_RING_WAKE_GATE": w,"senders": 2} for s in ("off","on") for w in ("off","on")],

@@ -75,6 +75,7 @@ struct UdpTuning {
     queued_scatter:bool,
     snapshot_move:bool,
     iov_reuse:bool,
+    tx_desc:TxDescMode,
     shared_gso:bool,
     batch_classify:bool,
     contiguous_send:bool,
@@ -143,6 +144,7 @@ impl UdpTuning {
             queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
+            tx_desc:TxDescMode::configured(),
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
             batch_classify:flag("TIDE_TX_BATCH_CLASSIFY"),
             contiguous_send:flag("TIDE_TX_CONTIG_SEND"),
@@ -1698,6 +1700,8 @@ pub fn start(
         std::mem::offset_of!(RingWake,armed),std::mem::offset_of!(RingWake,ready));
     eprintln!("udp recycle layout class_bitmap={} local_class_bytes={} shared_class_bytes={}",
         cfg!(feature="udp-class-bitmap"),std::mem::size_of::<SizePool>(),std::mem::size_of::<SharedClasses>());
+    #[cfg(target_os="linux")]
+    eprintln!("udp tx descriptors mode={:?} bank_bytes={}",tuning().tx_desc,std::mem::size_of::<TxDescriptors>());
     eprintln!("udp send layout native_address={} address_bytes={} out_bytes={}",
         cfg!(all(target_os="linux",feature="udp-native-address")),std::mem::size_of::<SendAddress>(),std::mem::size_of::<Out>());
     eprintln!("udp receive layout lazy_reorder={} local_bytes={} rx_reliable_bytes={} reorder_slot_bytes={} rel_scan_avx2={}",
@@ -3256,11 +3260,62 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     (dropped, bytes)
 }
 
+// Linux descriptor storage is independent of the packet/plan owners.
+// Keep the original stack implementation and two persistent alternatives.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum TxDescMode{Stack,Rearm,Template}
+impl TxDescMode{
+    fn configured()->Self{
+        match std::env::var("TIDE_TX_DESC").as_deref().unwrap_or("stack"){
+            "stack"=>Self::Stack,"rearm"=>Self::Rearm,"template"=>Self::Template,
+            v=>panic!("unknown TIDE_TX_DESC={v}; use stack, rearm or template"),
+        }
+    }
+}
+
+// Raw pointer fields in retained headers are never dereferenced between
+// calls. All submitted rows receive fresh pointers/counts on every call.
+// No owner is retained by this storage and it is never shared or sent.
+#[cfg(target_os="linux")]
+struct TxDescriptors{
+    #[cfg(not(feature="udp-native-address"))]
+    addrs:[std::mem::MaybeUninit<libc::sockaddr_storage>;BATCH],
+    iovs:[std::mem::MaybeUninit<libc::iovec>;BATCH],
+    cmsgs:[std::mem::MaybeUninit<[u64;4]>;BATCH],
+    shared_control:std::mem::MaybeUninit<[u64;4]>,
+    msgs:[std::mem::MaybeUninit<libc::mmsghdr>;BATCH],
+    control_ready:u32,
+    shared_ready:bool,
+}
+#[cfg(target_os="linux")]
+impl TxDescriptors{
+    fn new(initialized:bool)->Self{
+        use std::mem::MaybeUninit;
+        let mut bank=Self{
+            #[cfg(not(feature="udp-native-address"))]
+            addrs:[const{MaybeUninit::uninit()};BATCH],
+            iovs:[const{MaybeUninit::uninit()};BATCH],
+            cmsgs:[const{MaybeUninit::uninit()};BATCH],
+            shared_control:MaybeUninit::uninit(),
+            msgs:[const{MaybeUninit::uninit()};BATCH],
+            control_ready:0,shared_ready:false,
+        };
+        if initialized{
+            // Linux mmsghdr contains only integer and raw pointer fields.
+            // A zero header is valid and the actual fields are rearmed
+            // before every use. Only the persistent path reads these.
+            for row in &mut bank.msgs{row.write(unsafe{std::mem::zeroed()});}
+        }
+        bank
+    }
+}
+
 // Sender-local descriptor capacity; entries themselves are rebuilt from
 // owned plans every syscall. Raw addresses never cross thread boundaries.
 #[cfg(target_os="linux")]
 thread_local! {
     static SCATTER_IOVS:RefCell<ScatterScratch>=const{RefCell::new(ScatterScratch{fragments:Vec::new(),headers:Vec::new()})};
+    static TX_DESCRIPTORS:RefCell<Option<Box<TxDescriptors>>>=const{RefCell::new(None)};
 }
 #[cfg(target_os="linux")]
 #[derive(Default)]
@@ -3329,22 +3384,51 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
 #[cfg(target_os="linux")]
 fn send_chunk_mode<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
                                     shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u32)->(usize,usize) {
-    use std::{mem::{size_of, MaybeUninit}, os::fd::AsRawFd, ptr};
+    let mode=tuning().tx_desc;
+    if mode==TxDescMode::Stack{
+        return send_chunk_stack::<MIXED,_>(sock,q,scratch,shared_gso,kinds,boundaries);
+    }
+    TX_DESCRIPTORS.with(|storage|{
+        if let Ok(mut slot)=storage.try_borrow_mut(){
+            let bank=slot.get_or_insert_with(||Box::new(TxDescriptors::new(true)));
+            send_chunk_storage::<MIXED,_,true>(sock,q,scratch,shared_gso,kinds,boundaries,
+                bank.as_mut(),mode==TxDescMode::Template)
+        }else{
+            // Nested scatter materialization retry must never alias or
+            // overwrite the outer call's live descriptors.
+            send_chunk_stack::<MIXED,_>(sock,q,scratch,shared_gso,kinds,boundaries)
+        }
+    })
+}
+
+// Keep the large fixed stack bank out of the persistent caller's frame.
+#[cfg(target_os="linux")]
+#[inline(never)]
+fn send_chunk_stack<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
+                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u32)->(usize,usize){
+    let mut bank=TxDescriptors::new(false);
+    send_chunk_storage::<MIXED,_,false>(sock,q,scratch,shared_gso,kinds,boundaries,&mut bank,false)
+}
+
+#[cfg(target_os="linux")]
+fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
+    sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
+    kinds:Option<BatchKinds>,boundaries:u32,bank:&mut TxDescriptors,template:bool)->(usize,usize) {
+    use std::{mem::size_of, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
     assert!(q.len() <= BATCH);
 
-    // Fixed-size stack descriptors. Only the entries actually submitted
-    // to sendmmsg are initialized, and their backing arrays never move
-    // between creating the pointers and returning from the syscall.
-    #[cfg(not(feature="udp-native-address"))]
-    let mut addrs = [const { MaybeUninit::<libc::sockaddr_storage>::uninit() }; BATCH];
-    let mut iovs = [const { MaybeUninit::<libc::iovec>::uninit() }; BATCH];
-    let mut cmsgs = [const { MaybeUninit::<[u64; 4]>::uninit() }; BATCH];
-    let mut shared_control=MaybeUninit::<[u64;4]>::uninit();
+    // Destructure disjoint storage so no backing array can be moved
+    // during synchronous submission. The stack reference initializes
+    // only the submitted prefix, while persistent headers start valid.
+    let TxDescriptors{
+        #[cfg(not(feature="udp-native-address"))]
+        addrs,
+        iovs,cmsgs,shared_control,msgs,control_ready,shared_ready,
+    }=bank;
     let shared_ptr=shared_control.as_mut_ptr();
     let mut shared_len:libc::size_t=0;
-    let mut msgs = [const { MaybeUninit::<libc::mmsghdr>::uninit() }; BATCH];
     // The normal contiguous batch keeps its original stack iovecs. For
     // queued scatter, build all fragment descriptors before taking any
     // pointers into the scratch vector, so no later push can move them.
@@ -3429,11 +3513,24 @@ fn send_chunk_mode<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch
                 iov_base:bytes.as_ptr() as *mut _,iov_len:bytes.len(),
             }) as *mut libc::iovec,1)
         };
-        let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
+        let row=if REARM{
+            // SAFETY: persistent construction initialized every row.
+            // No stale pointer is read or dereferenced.
+            unsafe{msgs[i].assume_init_mut()}
+        }else{
+            msgs[i].write(libc::mmsghdr{msg_hdr:unsafe{std::mem::zeroed()},msg_len:0})
+        };
+        let h=&mut row.msg_hdr;
         h.msg_name = addr;
         h.msg_namelen = addr_len;
         h.msg_iov = iov;
         h.msg_iovlen = iov_len as _;
+        // Both kernel output and optional control state must be
+        // rearmed, particularly when a GSO slot becomes plain UDP.
+        h.msg_control=ptr::null_mut();
+        h.msg_controllen=0;
+        h.msg_flags=0;
+        row.msg_len=0;
         if o.segs > 1 {
             // Linux ancillary headers require alignment; u64 backing words
             // supply it on our Linux targets. The initialized storage is
@@ -3449,20 +3546,29 @@ fn send_chunk_mode<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch
                     let space = libc::CMSG_SPACE(2) as usize;
                     assert!(space <= size_of::<[u64; 4]>());
                     let storage=if shared_gso{shared_ptr}else{cmsgs[i].as_mut_ptr()};
-                    storage.write([0;4]);
                     h.msg_control=storage.cast();
                     h.msg_controllen=space as _;
-                    let c = libc::CMSG_FIRSTHDR(&h);
-                    assert!(!c.is_null());
-                    (*c).cmsg_level=SOL_UDP;
-                    (*c).cmsg_type=UDP_SEGMENT;
-                    (*c).cmsg_len=libc::CMSG_LEN(2) as _;
-                    ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,DGRAM_MAX as u16);
+                    // sendmmsg reads (never writes) ancillary bytes.
+                    // Cached storage contains only the constant
+                    // UDP_SEGMENT header and segment size, no pointers.
+                    let bit=1u32<<i;
+                    let initialized=REARM&&template&&if shared_gso{*shared_ready}else{*control_ready&bit!=0};
+                    if !initialized{
+                        storage.write([0;4]);
+                        let c = libc::CMSG_FIRSTHDR(&*h);
+                        assert!(!c.is_null());
+                        (*c).cmsg_level=SOL_UDP;
+                        (*c).cmsg_type=UDP_SEGMENT;
+                        (*c).cmsg_len=libc::CMSG_LEN(2) as _;
+                        ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,DGRAM_MAX as u16);
+                        if REARM&&template{
+                            if shared_gso{*shared_ready=true;}else{*control_ready|=bit;}
+                        }
+                    }
                     if shared_gso{shared_len=space as _;}
                 }
             }
         }
-        msgs[i].write(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
     }
     let (mut done, mut bytes, mut dropped) = (0usize, 0usize, 0usize);
     while done < q.len() {
@@ -3540,6 +3646,102 @@ mod send_batch_tests {
             for o in &q{
                 let (n,source)=rx.recv_from(&mut buf).unwrap();
                 assert_eq!(source,tx.local_addr().unwrap());assert_eq!(&buf[..n],o.buf.bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_descriptors_rearm_live_prefix_after_gso_and_width_changes(){
+        let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receivers=[UdpSocket::bind("127.0.0.1:0").unwrap(),UdpSocket::bind("127.0.0.1:0").unwrap()];
+        for rx in &receivers{rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();}
+        let addr=receivers[0].local_addr().unwrap();
+        let probe=[Out{sock:0,addr:test_send_address(addr),
+            buf:PacketBuf::Own(vec![17;DGRAM_MAX+7]),segs:2}];
+        let gso=send_chunk_stack::<false,_>(&tx,&probe,&mut ScatterScratch::default(),false,None,0).0==0;
+        let mut recv=[0u8;DGRAM_MAX];
+        if gso{
+            assert_eq!(receivers[0].recv_from(&mut recv).unwrap().0,DGRAM_MAX);
+            assert_eq!(receivers[0].recv_from(&mut recv).unwrap().0,7);
+        }
+        for template in [false,true]{
+            let mut bank=TxDescriptors::new(true);
+            let mut scratch=ScatterScratch::default();
+            for round in 0..24usize{
+                let n=[1,7,2,32,3,16][round%6];
+                let shared=round%2==0;
+                // Simulate stale output/optional input fields, without
+                // changing any constant ancillary template bytes.
+                for slot in &mut bank.msgs{
+                    let row=unsafe{slot.assume_init_mut()};
+                    row.msg_len=u32::MAX;
+                    row.msg_hdr.msg_flags=i32::MAX;
+                    row.msg_hdr.msg_control=std::ptr::null_mut();
+                    row.msg_hdr.msg_controllen=999;
+                    row.msg_hdr.msg_iovlen=999;
+                    row.msg_hdr.msg_namelen=0;
+                }
+                let q:Vec<_>=(0..n).map(|i|{
+                    let addr=receivers[(i+round)%2].local_addr().unwrap();
+                    let len=if gso&&(i+round)%3==0{DGRAM_MAX+11}else{8+i};
+                    Out{sock:0,addr:test_send_address(addr),
+                        buf:PacketBuf::Own(vec![(round+i) as u8;len]),segs:len.div_ceil(DGRAM_MAX)}
+                }).collect();
+                let expected=q.iter().map(|o|o.buf.bytes().len()).sum::<usize>();
+                for reuse in [false,true]{
+                    let result=if reuse{
+                        if round%2==0{
+                            send_chunk_storage::<false,_,true>(&tx,&q,&mut scratch,shared,None,0,&mut bank,template)
+                        }else{
+                            send_chunk_storage::<true,_,true>(&tx,&q,&mut scratch,shared,Some(BatchKinds::default()),0,&mut bank,template)
+                        }
+                    }else{
+                        send_chunk_stack::<false,_>(&tx,&q,&mut scratch,shared,None,0)
+                    };
+                    assert_eq!(result,(0,expected));
+                    for (i,out) in q.iter().enumerate(){
+                        for bytes in out.buf.bytes().chunks(DGRAM_MAX){
+                            let (n,source)=receivers[(i+round)%2].recv_from(&mut recv).unwrap();
+                            assert_eq!(source,tx.local_addr().unwrap());
+                            assert_eq!(&recv[..n],bytes);
+                        }
+                    }
+                }
+                for (i,out) in q.iter().enumerate(){
+                    let row=unsafe{bank.msgs[i].assume_init_ref()};
+                    assert_eq!(row.msg_len as usize,out.buf.bytes().len());
+                    if out.segs==1{
+                        assert!(row.msg_hdr.msg_control.is_null());
+                        assert_eq!(row.msg_hdr.msg_controllen,0);
+                    }else{
+                        assert!(!row.msg_hdr.msg_control.is_null());
+                    }
+                }
+                if n<BATCH{assert_eq!(unsafe{bank.msgs[n].assume_init_ref()}.msg_len,u32::MAX);}
+            }
+            if template&&gso{assert!(bank.shared_ready&&bank.control_ready!=0);}
+            if !template{assert!(!bank.shared_ready&&bank.control_ready==0);}
+        }
+    }
+
+    #[test]
+    fn persistent_group_failure_scope_keeps_later_batch(){
+        let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr=rx.local_addr().unwrap();
+        let q:Vec<_>=[8usize,65536,8,8,8].into_iter().enumerate().map(|(i,len)|Out{
+            sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(vec![i as u8;len]),segs:1,
+        }).collect();
+        let refs:Vec<_>=q.iter().collect();
+        let mut bank=TxDescriptors::new(true);
+        for template in [false,true]{
+            assert_eq!(send_chunk_storage::<false,_,true>(&tx,&refs,&mut ScatterScratch::default(),
+                true,None,(1<<2)|(1<<4),&mut bank,template),(2,24));
+            let mut buf=[0u8;32];
+            for tag in [0u8,3,4]{
+                let (n,_)=rx.recv_from(&mut buf).unwrap();
+                assert_eq!(&buf[..n],&[tag;8]);
             }
         }
     }
