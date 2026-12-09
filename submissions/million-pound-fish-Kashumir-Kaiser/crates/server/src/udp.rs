@@ -52,6 +52,8 @@ struct UdpTuning {
     scatter:bool,
     batch_stats:bool,
     resend_hint:bool,
+    rel_body:BodyMode,
+    flat_reorder:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -68,6 +70,8 @@ impl UdpTuning {
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
             resend_hint:flag("TIDE_TX_RESEND_HINT"),
+            rel_body:BodyMode::configured(),
+            flat_reorder:flag("TIDE_RX_FLAT_REORDER"),
             ring_capacity:std::env::var("TIDE_TX_RING").ok().map(|v|v.parse::<usize>()
                 .expect("TIDE_TX_RING integer")).unwrap_or(0),
             send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
@@ -113,18 +117,71 @@ impl TrafficDelta {
     }
 }
 
+// A short reliable message (e.g. a single LEAVE or small client input)
+// fits in the same-sized payload area as a Vec on the 64-bit target.
+// Shared slabs avoid a separate allocation for each REL_MAX-sized chunk.
+const INLINE_BODY:usize=23;
+const MAX_REL_SLAB:usize=64<<10;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum BodyMode { Vector, Inline, Slab }
+impl BodyMode {
+    fn configured()->Self {
+        match std::env::var("TIDE_REL_BODY").as_deref().unwrap_or("vec") {
+            "vec"=>Self::Vector,"inline"=>Self::Inline,"slab"=>Self::Slab,
+            v=>panic!("unknown TIDE_REL_BODY={v}; use vec, inline or slab"),
+        }
+    }
+}
 enum Body {
     Own(Vec<u8>),
     Shared(Arc<Vec<u8>>),
+    Inline {len:u8,data:[u8;INLINE_BODY]},
+    Slice {data:Arc<[u8]>,start:u32,end:u32},
 }
-
 impl Body {
-    fn bytes(&self) -> &[u8] {
+    #[inline]
+    fn copy(bytes:&[u8],mode:BodyMode)->Self {
+        if mode!=BodyMode::Vector&&bytes.len()<=INLINE_BODY {
+            let mut data=[0;INLINE_BODY];
+            data[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline{len:bytes.len() as u8,data}
+        }else{Self::Own(bytes.to_vec())}
+    }
+    #[inline]
+    fn bytes(&self)->&[u8] {
         match self {
-            Body::Own(v) => v,
-            Body::Shared(a) => a,
+            Self::Own(v)=>v,
+            Self::Shared(a)=>a,
+            Self::Inline{len,data}=>&data[..*len as usize],
+            Self::Slice{data,start,end}=>&data[*start as usize..*end as usize],
         }
     }
+}
+
+// Preserve the original whole-frame chunk boundaries and sequence count.
+// In slab mode copy a bounded, already-owned tick stream once; the chunks
+// share it until cumulatively acknowledged. Avoid retaining unparsed tails
+// by allocating only the valid frame prefix.
+fn body_chunks(buf:&[u8],mode:BodyMode,mut emit:impl FnMut(Body)) {
+    if mode==BodyMode::Slab && buf.len()>REL_MAX && buf.len()<=MAX_REL_SLAB {
+        let mut used=0usize;
+        split_frames(buf,|c|used+=c.len());
+        if used>REL_MAX {
+            let shared:Arc<[u8]>=Arc::from(&buf[..used]);
+            let mut offset=0usize;
+            split_frames(&buf[..used],|c|{
+                let end=offset+c.len();
+                if c.len()<=INLINE_BODY {
+                    emit(Body::copy(c,mode));
+                }else{
+                    emit(Body::Slice{data:shared.clone(),start:offset as u32,end:end as u32});
+                }
+                offset=end;
+            });
+            return;
+        }
+    }
+    split_frames(buf,|c|emit(Body::copy(c,mode)));
 }
 
 struct RelOut {
@@ -133,28 +190,70 @@ struct RelOut {
     sent_tick: u32,
 }
 
+// The receiver never stores more than 64 out-of-order messages. The
+// optional descending flat array retains its allocation between bursts;
+// releasing the smallest sequence is normally a pop from the end.
+enum Reorder {
+    Tree(BTreeMap<u32,Body>),
+    Flat(Vec<(u32,Body)>),
+}
+impl Default for Reorder {
+    fn default()->Self {Self::Tree(BTreeMap::new())}
+}
+impl Reorder {
+    fn new(flat:bool)->Self {if flat{Self::Flat(Vec::new())}else{Self::default()}}
+    #[inline]
+    fn insert(&mut self,seq:u32,bytes:&[u8],mode:BodyMode) {
+        match self {
+            Self::Tree(tree)=>{
+                if tree.len()<64{tree.entry(seq).or_insert_with(||Body::copy(bytes,mode));}
+            }
+            Self::Flat(items)=>{
+                if items.len()<64 {
+                    if let Err(i)=items.binary_search_by(|(s,_)|seq.cmp(s)) {
+                        items.insert(i,(seq,Body::copy(bytes,mode)));
+                    }
+                }
+            }
+        }
+    }
+    #[inline]
+    fn remove(&mut self,seq:u32)->Option<Body> {
+        match self {
+            Self::Tree(tree)=>tree.remove(&seq),
+            Self::Flat(items)=>{
+                if items.last().is_some_and(|(s,_)|*s==seq) {
+                    return items.pop().map(|(_,body)|body);
+                }
+                // Defensive exact lookup also preserves the tree behavior
+                // on unusual sequence histories (including wraparound).
+                let i=items.binary_search_by(|(s,_)|seq.cmp(s)).ok()?;
+                Some(items.remove(i).1)
+            }
+        }
+    }
+}
+
 // Shared parser/ordering algorithm used by both ownership backends.
 #[derive(Default)]
 struct RxReliable {
     next:u32,
-    ooo:BTreeMap<u32,Vec<u8>>,
+    ooo:Reorder,
 }
 impl RxReliable {
-    fn new()->Self {Self{next:1,ooo:BTreeMap::new()}}
+    fn new()->Self {Self{next:1,ooo:Reorder::new(tuning().flat_reorder)}}
     fn receive(&mut self,rel:ReliableIter<'_>,conn:u32,inbox:&mut Vec<NetEv>,count:&mut u32)->bool {
         let mut ok=true;
         for (seq,body) in rel {
             if seq<self.next {continue;}
             if seq>self.next {
-                if self.ooo.len()<64 {
-                    self.ooo.entry(seq).or_insert_with(||body.to_vec());
-                }
+                self.ooo.insert(seq,body,tuning().rel_body);
                 continue;
             }
             ok&=deliver(body,conn,inbox,count);
             self.next+=1;
-            while let Some(body)=self.ooo.remove(&self.next) {
-                ok&=deliver(&body,conn,inbox,count);
+            while let Some(body)=self.ooo.remove(self.next) {
+                ok&=deliver(body.bytes(),conn,inbox,count);
                 self.next+=1;
             }
         }
@@ -1513,11 +1612,11 @@ pub fn send_tick(
             sent_tick: NEVER,
         });
     };
-    split_frames(events, |c| add(&mut st, Body::Own(c.to_vec())));
+    body_chunks(events,options.rel_body,|body|add(&mut st,body));
     for b in bcast {
         add(&mut st, Body::Shared(b.clone()));
     }
-    split_frames(rel, |c| add(&mut st, Body::Own(c.to_vec())));
+    body_chunks(rel,options.rel_body,|body|add(&mut st,body));
     if st.out_bytes > MAX_BACKLOG {
         // the client stopped acking: drop it
         st.resend.wait=0;
@@ -1810,6 +1909,65 @@ mod packing_tests {
         let mut local=Vec::new();pool.refill(&mut local);
         assert_eq!(local.len(),2);assert_eq!(pool.bytes,0);
         assert!(pool.buffers.is_empty());
+    }
+
+    #[test]
+    fn reliable_storage_preserves_chunk_bytes_and_partial_acks() {
+        let mut buf=Vec::new();
+        for n in [1usize,7,21,22,1000,299,12,1280,20,3] {
+            buf.extend_from_slice(&(n as u16).to_le_bytes());
+            buf.extend((0..n).map(|i|(i%251) as u8));
+        }
+        // A malformed trailing frame was ignored by the original splitter.
+        buf.extend_from_slice(&[200,0,12]);
+        let mut expected=Vec::new();
+        split_frames(&buf,|c|expected.push(c.to_vec()));
+        for mode in [BodyMode::Vector,BodyMode::Inline,BodyMode::Slab] {
+            let mut state=SessState::default();
+            body_chunks(&buf,mode,|body|{
+                state.out_bytes+=body.bytes().len();
+                let seq=state.out.len() as u32+1;
+                state.out.push_back(RelOut{seq,body,sent_tick:NEVER});
+            });
+            assert_eq!(state.out.len(),expected.len());
+            for (m,c) in state.out.iter().zip(&expected){assert_eq!(m.body.bytes(),c.as_slice());}
+            for i in 0..expected.len() {
+                state.acknowledge(i as u32+2);
+                assert_eq!(state.out_bytes,expected[i+1..].iter().map(Vec::len).sum::<usize>());
+                for (m,c) in state.out.iter().zip(&expected[i+1..]) {assert_eq!(m.body.bytes(),c.as_slice());}
+            }
+        }
+        for n in 0..=INLINE_BODY+1 {
+            let data=vec![37;n];
+            let body=Body::copy(&data,BodyMode::Inline);
+            assert_eq!(body.bytes(),&data);
+            assert_eq!(matches!(body,Body::Inline{..}),n<=INLINE_BODY);
+        }
+    }
+
+    #[test]
+    fn flat_reorder_matches_tree_limit_duplicates_and_release_order() {
+        let (mut tree,mut flat)=(Reorder::new(false),Reorder::new(true));
+        for i in 0..100u32 {
+            let seq=(i*73)%97+1;
+            let data=[i as u8;15];
+            tree.insert(seq,&data,BodyMode::Vector);
+            flat.insert(seq,&data,BodyMode::Inline);
+            // Duplicates must retain the first accepted body.
+            tree.insert(seq,&[255],BodyMode::Vector);
+            flat.insert(seq,&[255],BodyMode::Inline);
+        }
+        for seq in 0..100u32 {
+            let a=tree.remove(seq);let b=flat.remove(seq);
+            assert_eq!(a.as_ref().map(Body::bytes),b.as_ref().map(Body::bytes));
+        }
+        for seq in (1..=64u32).rev() {
+            tree.insert(seq,&seq.to_le_bytes(),BodyMode::Slab);
+            flat.insert(seq,&seq.to_le_bytes(),BodyMode::Slab);
+        }
+        for seq in 1..=64 {
+            assert_eq!(tree.remove(seq).unwrap().bytes(),flat.remove(seq).unwrap().bytes());
+        }
     }
 
     #[test]

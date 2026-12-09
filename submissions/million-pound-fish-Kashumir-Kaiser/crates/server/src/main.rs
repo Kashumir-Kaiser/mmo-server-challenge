@@ -26,6 +26,8 @@
 //!   TIDE_TX_SCATTER off (default) or on (Linux inline dense snapshots)
 //!   TIDE_NET_STATS_BATCH off (default) or on (owner-local traffic diagnostics)
 //!   TIDE_TX_RESEND_HINT off (default) or on (skip quiet reliable prefixes)
+//!   TIDE_REL_BODY vec (default), inline, or slab (inline plus shared chunks)
+//!   TIDE_RX_FLAT_REORDER off (default) or on (bounded descending flat buffer)
 //!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)
 //!   TIDE_WORKERS / TIDE_SENDERS defaults for --workers / --senders
 //!   HOTSPOT_SEED  u64 seed for the core hotspot path (required by the rules; default 1; FRENZY_SEED also accepted)
