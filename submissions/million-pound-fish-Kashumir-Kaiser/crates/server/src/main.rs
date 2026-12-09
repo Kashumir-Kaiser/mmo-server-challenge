@@ -43,6 +43,7 @@ mod ranking;
 mod crew;
 mod crew_contract;
 mod trade;
+mod social_safety;
 mod equipment;
 mod tackle;
 mod supplies;
