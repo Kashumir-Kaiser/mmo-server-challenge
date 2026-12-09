@@ -2,10 +2,22 @@ import {duelPresentation} from './duel-ui.js';
 // Presentation only. The server independently validates all check logs.
 import { sequence, needle, quality, checkLimit, MEMORY_HIDE_TICK, MEMORY_INPUT_TICK } from "./check.js";
 import {fishName,speciesById} from "./fish-visuals.js";
-import {bossBySpecies,bossPhase} from './boss-catalog.js';
+import {bossBySpecies} from './boss-catalog.js';
 import {BALANCE} from './balance.js';
 import {roamerBySpecies} from './roamer-ui.js';
 import {SKILLS} from './skill-catalog.js';
+// Use a single presentation model for the main activity banner and the fight HUD.
+export function encounterPresentation(m){
+  const regional=bossBySpecies(m?.species),roamer=roamerBySpecies(m?.species);
+  const leviathan=m?.species===17||m?.weight===1000000;
+  const stages=leviathan?BALANCE.leviathan_phases:roamer?.phases??(m?.ascended?regional?.ascended.phases:regional?.phases)??[];
+  const phase=stages[m?.phase]??null;
+  const boss=stages.length>0;
+  const title=m?.duel?'Precision duel':(m?.ascended?regional?.ascended.name:null)??speciesById(m?.species)?.name??(leviathan?'Million-Pound Fish':'Fish on the line');
+  const activity=m?.duel?'Precision duel · Round '+(5-m.remaining)+' / 4':
+    (phase?phase.name+' · ':'')+(boss?title:fishName(m?.weight,m?.species))+' · '+(m?.weight??0).toLocaleString()+' lb on the line';
+  return {stages,phase,boss,title,activity};
+}
 export function perfectedNames(mask){return mask?SKILLS.filter(s=>(mask>>>(s.id-1))&1).map(s=>s.evolution.name):[];}
 // A STATE packet may advance the tick before the next animation frame.
 // Require two consecutive scene callbacks with the answer concealed, AND
@@ -77,20 +89,18 @@ export function createFishingUI($,drawPortrait){
       $("cue").textContent="Get ready…";
       $("check-progress").hidden=true;
     }
-    const regional=bossBySpecies(m.species),roamer=roamerBySpecies(m.species),boss=m.weight===1000000||!!regional||!!roamer;
+    const presentation=encounterPresentation(m),{boss,phase,stages}=presentation;
     hud.classList.toggle("legend",boss);
-    const leviathan=m.species===17?BALANCE.leviathan_phases:null;
-    const rule=$("fight-boss-rule");rule.hidden=!regional&&!roamer&&!leviathan;rule.textContent=leviathan?.[m.phase]?.description??roamer?.phases[m.phase]?.description??bossPhase(m)?.description??'';
+    const rule=$("fight-boss-rule");rule.hidden=!phase;rule.textContent=phase?.description??'';
     const mastery=$("mastery-run"),run=m.mastery_run;
     mastery.hidden=!Array.isArray(run)||run.length!==2;
     mastery.textContent=mastery.hidden?'':!run[1]?'Solo mastery disqualified for this cast (miss or other angler).': 'Solo mastery · signature counters '+[0,1,2].map(i=>run[0]&(1<<i)?'✓':'○').join(' ')+' · no missed checks';
     const species=speciesById(m.species);
-    $("fight-title").textContent=m.duel?"Precision duel":(m.ascended?regional?.ascended.name:null)??species?.name??(boss?"Million-Pound Fish":"Fish on the line");
+    $("fight-title").textContent=presentation.title;
     hud.dataset.rarity=species?.rarity??"";
     $("fight-weight").textContent=m.duel?"Equal tackle":m.weight.toLocaleString()+" lb";
     $("fight-pulls").textContent=m.duel?"Round "+(5-m.remaining)+" / 4":m.combat?m.remaining+" stamina":m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
     $("fight-phases").hidden=!boss;
-    const stages=leviathan??roamer?.phases??(m.ascended?regional?.ascended.phases:regional?.phases)??[];
     $("fight-phases").dataset.count=String(stages.length);
     phases.forEach((p,i)=>{p.hidden=i>=stages.length;p.textContent=stages[i]?.name??'';p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
     const rows=crewRows(m.members,me,nameFor).map(r=>{

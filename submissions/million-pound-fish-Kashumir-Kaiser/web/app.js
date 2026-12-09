@@ -6,7 +6,7 @@ import {FIELD_GROUNDS,migrationView,migrationLabel,fieldHint,fieldMarkers,paintF
 import { landingDuration } from "./boss-art.js";
 import {createFerryNavigator,ferryDistance} from './ferry-route.js';
 import {DEV_LOCATIONS,canDevJump,canDevPreset} from './dev-ui.js';
-import {BOSSES,bossById,bossNear,bossPosition,bossAvailability,bossPermitted,bossCleared,bossPhase,ascendedAvailability} from './boss-catalog.js';
+import {BOSSES,bossById,bossNear,bossPosition,bossAvailability,bossPermitted,bossCleared,ascendedAvailability} from './boss-catalog.js';
 import { islandIdentity } from "./coastal-art.js";
 import { villagePlace } from "./village-ground.js";
 import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFootprints } from "./character-art.js";
@@ -18,7 +18,7 @@ import {canUpgrade} from './balance.js';
 import {createProgressionUI} from './progression-ui.js';
 import { checkPosition, checkLimit, CHECK_NAMES } from "./check.js";
 import { createAdvancedChecks } from "./advanced-checks.js";
-import { createFishingUI } from "./fishing-ui.js";
+import { createFishingUI,encounterPresentation } from "./fishing-ui.js";
 import {createCombatUI,TACTICS} from "./combat-ui.js";
 import { createHarborUI, createMarketUI, bearingInfo, nearbyInfo } from "./harbor-ui.js";
 import {createVillageUI} from "./village-services-ui.js";
@@ -579,12 +579,7 @@ function game(m) {
     if(m.duel)skillUI.setFishing(false);else{skillUI.begin(m,me);skillUI.update(tick,sent);}
     $("standings").hidden = false;
     $("invite").replaceChildren();
-    $("activity").textContent = m.duel?"Precision duel · Round "+(5-m.remaining)+" / 4":
-      (m.weight === 1000000
-        ? ["Sounding", "Crosscurrent", "Final ascent"][m.phase] + " · "
-        : bossPhase(m)?bossPhase(m).name+" · ":"") +
-      fishName(m.weight,m.species)+" · "+m.weight.toLocaleString() +
-      " lb on the line · "+MODES[fightMode(m)].name;
+    $("activity").textContent=encounterPresentation(m).activity+(m.duel?"":" · "+MODES[fightMode(m)].name);
     $("cast").textContent = "Leave line";
     $("scores").replaceChildren(
       ...[...m.members]
@@ -609,8 +604,7 @@ function game(m) {
     if(fresh)positionCheck($("check"),$("scene"),checkSpot);
     note(m.duel?"Duel · Round "+(5-m.remaining)+" / 4 · Equal tackle":
       m.remaining +
-        " pull" +
-        (m.remaining === 1 ? "" : "s") +
+        (m.combat?" stamina":" pull"+(m.remaining===1?"":"s")) +
         " remaining · " +
         (m.members.length === 1 ? "Solo line" : m.members.length + " anglers"),
     );
