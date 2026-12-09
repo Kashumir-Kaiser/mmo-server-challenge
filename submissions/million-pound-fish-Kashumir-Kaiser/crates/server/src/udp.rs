@@ -71,6 +71,8 @@ struct UdpTuning {
     idle_index:bool,
     batch_clock:bool,
     ready_only:bool,
+    fast_frame:bool,
+    inbox_swap:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -96,6 +98,8 @@ impl UdpTuning {
             idle_index:flag("TIDE_RX_IDLE_INDEX"),
             batch_clock:flag("TIDE_RX_BATCH_CLOCK"),
             ready_only:flag("TIDE_RX_READY_ONLY"),
+            fast_frame:flag("TIDE_RX_FAST_FRAME"),
+            inbox_swap:flag("TIDE_RX_INBOX_SWAP"),
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
@@ -1007,7 +1011,7 @@ impl IoThread {
     fn publish(&mut self) {
         self.traffic.publish(&self.stats);
         if !self.inbox.is_empty() {
-            self.h.inbox.lock().unwrap().append(&mut self.inbox);
+            publish_events(&mut *self.h.inbox.lock().unwrap(),&mut self.inbox,tuning().inbox_swap);
         }
     }
     fn run(mut self,mut poll:Poll) {
@@ -1224,7 +1228,7 @@ fn run_group(mut ports:Vec<IoThread>,mut poll:Poll,h:Arc<IoHandle>) {
         // Append all port-local ordered events under one inbox lock.
         if ports.iter().any(|p|!p.inbox.is_empty()) {
             let mut inbox=h.inbox.lock().unwrap();
-            for port in &mut ports {inbox.append(&mut port.inbox);}
+            for port in &mut ports {publish_events(&mut *inbox,&mut port.inbox,cfg.inbox_swap);}
         }
     }
 }
@@ -1296,8 +1300,49 @@ fn parse_client_data(d: &[u8]) -> Option<ClientData<'_>> {
     })
 }
 
+// Preserve the mutex-defined publication order, but move an entire
+// allocation rather than copying its events when the destination is empty.
+fn publish_events(dst:&mut Vec<NetEv>,src:&mut Vec<NetEv>,swap:bool) {
+    if src.is_empty(){return;}
+    if swap&&dst.is_empty(){std::mem::swap(dst,src);}
+    else{dst.append(src);}
+}
+
 /// Parse a reliable message's frames into game messages. False on garbage.
-fn deliver(body: &[u8], conn: u32, inbox: &mut Vec<NetEv>, count: &mut u32) -> bool {
+#[inline]
+fn deliver(body:&[u8],conn:u32,inbox:&mut Vec<NetEv>,count:&mut u32)->bool {
+    deliver_mode(body,conn,inbox,count,tuning().fast_frame)
+}
+
+#[inline]
+fn deliver_mode(body:&[u8],conn:u32,inbox:&mut Vec<NetEv>,count:&mut u32,fast:bool)->bool {
+    if fast&&body.len()>=3&&le16(body)+2==body.len() {
+        // An exact, nonzero length proves this is one complete frame.
+        // Fixed core messages need neither the generic frame loop nor
+        // Rd's cursor. All reads are gated by the exact frame size.
+        use tide::proto::{C_MOVE,C_USE,C_LAYER};
+        let msg=match (body[2],body.len()) {
+            (C_MOVE,15)=>{
+                let dx=f32::from_bits(le32(&body[7..11]));
+                let dy=f32::from_bits(le32(&body[11..15]));
+                if !dx.is_finite()||!dy.is_finite(){return false;}
+                Some(CMsg::Move{seq:le32(&body[3..7]),dx,dy})
+            }
+            (C_USE,7)=>Some(CMsg::Use{seq:le32(&body[3..7])}),
+            (C_LAYER,8)=>Some(CMsg::Layer{seq:le32(&body[3..7]),layer:body[7]}),
+            (op,_)=>parse_client(op,&body[3..]),
+        };
+        match msg {
+            Some(CMsg::Ext)=>{*count+=1;true}
+            Some(msg)=>{*count+=1;inbox.push(NetEv::Msg{conn,msg});true}
+            None=>false,
+        }
+    }else{
+        deliver_reference(body,conn,inbox,count)
+    }
+}
+
+fn deliver_reference(body: &[u8], conn: u32, inbox: &mut Vec<NetEv>, count: &mut u32) -> bool {
     match for_each_frame(body, |op, payload| match parse_client(op, payload) {
         Some(CMsg::Ext) => {
             *count += 1;
@@ -2285,6 +2330,73 @@ pub fn chunk_broadcast(bcast: &[u8]) -> Vec<Arc<Vec<u8>>> {
 #[cfg(test)]
 mod client_data_tests {
     use super::*;
+
+    #[test]
+    fn exact_single_frame_delivery_matches_reference() {
+        use tide::proto::{put_client,C_MOVE,C_USE,C_LAYER};
+        fn run(body:&[u8],fast:bool)->(bool,u32,Vec<(u32,Vec<u8>)>) {
+            let mut inbox=Vec::new();
+            let mut count=17;
+            let ok=deliver_mode(body,123,&mut inbox,&mut count,fast);
+            let frames=inbox.into_iter().map(|ev|match ev {
+                NetEv::Msg{conn,msg}=>{
+                    let mut bytes=Vec::new();put_client(&mut bytes,&msg);(conn,bytes)
+                }
+                _=>panic!("unexpected event"),
+            }).collect();
+            (ok,count,frames)
+        }
+        let mut bodies=vec![vec![],vec![0,0],vec![1,0,0xa1],vec![1,0,0x05]];
+        for msg in [
+            CMsg::Move{seq:u32::MAX,dx:-0.0,dy:f32::from_bits(1)},
+            CMsg::Move{seq:5,dx:f32::MAX,dy:-f32::MAX},
+            CMsg::Move{seq:6,dx:f32::INFINITY,dy:0.0},
+            CMsg::Move{seq:7,dx:f32::from_bits(0x7fc01234),dy:1.0},
+            CMsg::Use{seq:u32::MAX},CMsg::Layer{seq:42,layer:255},
+            CMsg::Hello{name:"Angler".into()},CMsg::Game(vec![1,2,3]),
+            CMsg::Game(vec![0;513]),
+        ] {
+            let mut bytes=Vec::new();put_client(&mut bytes,&msg);
+            bodies.push(bytes.clone());
+            for end in 0..bytes.len(){bodies.push(bytes[..end].to_vec());}
+            let mut trailing=bytes.clone();trailing.push(0);bodies.push(trailing);
+            let mut double=bytes.clone();double.extend_from_slice(&bytes);bodies.push(double);
+        }
+        for op in [C_MOVE,C_USE,C_LAYER,0xb0,0xff,0x00] {
+            for len in 0..32usize {
+                let mut body=((len+1) as u16).to_le_bytes().to_vec();
+                body.push(op);body.extend((0..len).map(|i|(i*31) as u8));
+                bodies.push(body);
+            }
+        }
+        for body in bodies {assert_eq!(run(&body,false),run(&body,true),"{body:?}");}
+    }
+
+    #[test]
+    fn event_buffer_swap_preserves_publish_order_and_transfers_allocation() {
+        fn event(conn:u32)->NetEv{NetEv::Close{conn}}
+        fn ids(events:&[NetEv])->Vec<u32>{events.iter().map(|e|match e {
+            NetEv::Close{conn}=>*conn,_=>panic!("unexpected event"),
+        }).collect()}
+        for swap in [false,true] {
+            let mut dst=Vec::with_capacity(8);
+            let mut src=Vec::with_capacity(32);
+            src.extend([event(1),event(2)]);
+            let ptr=src.as_ptr();
+            publish_events(&mut dst,&mut src,swap);
+            if swap{assert_eq!(dst.as_ptr(),ptr);}
+            assert!(src.is_empty());
+            src.extend([event(3),event(4)]);
+            publish_events(&mut dst,&mut src,swap);
+            publish_events(&mut dst,&mut src,swap);
+            assert_eq!(ids(&dst),vec![1,2,3,4]);
+            assert!(src.is_empty());
+            dst.clear();src.push(event(5));
+            publish_events(&mut dst,&mut src,swap);
+            assert_eq!(ids(&dst),vec![5]);
+            assert!(src.is_empty());
+        }
+    }
 
     fn compare(bytes: &[u8]) {
         let a = tide::udp::parse_data(bytes);

@@ -39,6 +39,7 @@ GROUPS = {
     "grid-dirty-rows": [{"TIDE_GRID_RECORD": "incremental","TIDE_GRID_LIVE": "on","TIDE_GRID_INCREMENTAL": "reuse","TIDE_GRID_LOOKUP": "persistent","TIDE_GRID_DIRTY_ROWS": k} for k in ("off","on")],
     "rx-idle": [{"TIDE_RX_IDLE_INDEX": k} for k in ("off","on")],
     "rx-clock": [{"TIDE_RX_BATCH_CLOCK": k} for k in ("off","on")],
+    "rx-ingress": [{"TIDE_RX_FAST_FRAME": f, "TIDE_RX_INBOX_SWAP": s} for f in ("off","on") for s in ("off","on")],
     "rx-ready": [{"TIDE_UDP_IO": "4","TIDE_RX_READY_ONLY": k} for k in ("off","on")],
     "rx-gro": [{"TIDE_RX_GRO": k} for k in ("off","on")],
     "socket-buffers": [{"TIDE_UDP_RCVBUF": str(m<<20),"TIDE_UDP_SNDBUF": str(m<<20)} for m in (4,16,32,64)],
