@@ -33,6 +33,7 @@
 //!   TIDE_GROUP_AOI 0 (default) or 2..64 viewers with the same query-window/band key
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
 //!   TIDE_RX_WIDTH 1..64 (default 16), Linux recvmmsg slots
+//!   TIDE_RX_ADAPTIVE off (default) or on (per-socket adaptive submitted batch width)
 //!   TIDE_RX_GRO off (default) or on (Linux UDP_GRO, requires batched receive)
 //!   TIDE_UDP_IO 1..port count (default port count), grouped receivers
 //!   TIDE_RX_LAZY_LIMITS off (default) or on
@@ -53,6 +54,7 @@
 //!   TIDE_TX_QUEUED_SCATTER off (default) or on (Linux async shared tick snapshots)
 //!   TIDE_TX_SNAPSHOT_MOVE off (default) or on (transfer grid wire allocation)
 //!   TIDE_TX_IOV_REUSE off (default) or on (sender-local fragment descriptor scratch)
+//!   TIDE_TX_SHARED_GSO off (default) or on (one read-only UDP_SEGMENT control per sendmmsg)
 //!   TIDE_TX_SCATTER_COMPACT off (default) or on (deferred segment headers, narrow checked ranges)
 //!   TIDE_TX_SCATTER_POOL off (default) or on (reuse compact boxes with sharded TX pools)
 //!   TIDE_NET_STATS_BATCH off (default) or on (owner-local traffic diagnostics)

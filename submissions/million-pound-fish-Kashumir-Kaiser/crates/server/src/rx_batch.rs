@@ -15,6 +15,31 @@ pub const UDP_GRO:libc::c_int=104;
 type Control=[usize;8];
 const CONTROL_BYTES:usize=std::mem::size_of::<Control>();
 
+// One hint per socket, not per shared ReceiveScratch. Neither a short
+// result nor a small requested width is interpreted as "socket drained".
+#[derive(Default)]
+pub(crate) struct AdaptiveWidth{next:usize}
+impl AdaptiveWidth {
+    #[inline]
+    pub(crate) fn request(&self,max:usize)->usize{
+        if self.next==0{max.min(4)}else{self.next.clamp(1,max)}
+    }
+    #[inline]
+    pub(crate) fn observe(&mut self,requested:usize,received:usize,max:usize){
+        debug_assert!((1..=max).contains(&requested)&&received<=requested);
+        let floor=max.min(4);
+        self.next=if received==requested{
+            requested.saturating_mul(2).min(max)
+        }else if received==0{
+            (requested/2).max(floor)
+        }else{
+            // Leave one extra slot to distinguish a full next batch
+            // from a burst of the observed length; round up for growth.
+            (received+1).next_power_of_two().clamp(floor,max)
+        };
+    }
+}
+
 pub struct RxBatch {
     bytes: Vec<u8>,
     // Optional compact first iovec per slot. The cold full-size slots
@@ -77,13 +102,13 @@ impl RxBatch {
         batch
     }
 
-    fn prepare_split(&mut self){
+    fn prepare_split(&mut self,n:usize){
         let prefix=self.prefix_len;
         debug_assert!(prefix!=0&&prefix<SLOT);
         // Each message still accepts SLOT bytes. Kernel writes the
         // initial bytes to the packed hot area and any remainder to
         // the corresponding cold slot, after reserved prefix headroom.
-        for (i,m) in self.msgs.iter_mut().enumerate(){
+        for (i,m) in self.msgs[..n].iter_mut().enumerate(){
             let pair=&mut self.iovs[2*i..2*i+2];
             pair[0].iov_base=self.prefixes[i*prefix..(i+1)*prefix].as_mut_ptr().cast();
             pair[1].iov_base=self.bytes[i*SLOT+prefix..(i+1)*SLOT].as_mut_ptr().cast();
@@ -109,8 +134,11 @@ impl RxBatch {
         }
     }
 
-    fn prepare(&mut self){
-        if self.prefix_len!=0{self.prepare_split();return;}
+    #[cfg(test)]
+    fn prepare(&mut self){self.prepare_width(self.msgs.len());}
+    fn prepare_width(&mut self,n:usize){
+        assert!((1..=self.msgs.len()).contains(&n));
+        if self.prefix_len!=0{self.prepare_split(n);return;}
         if self.reuse_descriptors{
             // Re-arm the in/out lengths and outputs even after EAGAIN
             // or EINTR. Keep the fixed iovec sizes and avoid zeroing and
@@ -122,7 +150,7 @@ impl RxBatch {
             let iovs=self.iovs.as_mut_ptr();
             let control=self.control.as_mut_ptr();
             let gro=!self.control.is_empty();
-            for (i,m) in self.msgs.iter_mut().enumerate(){
+            for (i,m) in self.msgs[..n].iter_mut().enumerate(){
                 // SAFETY: i < slot count; backing allocations have fixed
                 // lengths and each pointer is unique to its slot.
                 unsafe{
@@ -137,7 +165,6 @@ impl RxBatch {
                 m.msg_len=0;
             }
         }else{
-            let n=self.msgs.len();
             for i in 0..n{
                 self.iovs[i]=libc::iovec{
                     iov_base:self.bytes[i*SLOT..(i+1)*SLOT].as_mut_ptr().cast(),
@@ -157,11 +184,18 @@ impl RxBatch {
         }
     }
 
-    pub fn receive(&mut self, sock: &impl AsRawFd) -> io::Result<usize> {
+    pub(crate) fn width(&self)->usize{self.msgs.len()}
+    #[cfg(test)]
+    pub fn receive(&mut self,sock:&impl AsRawFd)->io::Result<usize>{
+        self.receive_width(sock,self.width())
+    }
+
+    pub(crate) fn receive_width(&mut self,sock:&impl AsRawFd,width:usize)->io::Result<usize>{
         // All backing allocations stay fixed for the duration of the syscall.
         // Each entry references a separate, non-overlapping writable buffer.
-        let n=self.msgs.len();
-        self.prepare();
+        assert!((1..=self.width()).contains(&width));
+        let n=if self.single_msg{1}else{width};
+        self.prepare_width(n);
         // SAFETY: descriptors and referenced storage remain live, unique and
         // writable until the synchronous syscall completes; no timeout pointer.
         if !self.single_msg {
@@ -173,6 +207,7 @@ impl RxBatch {
             // GRO must never fall back to recv_from: it would lose the
             // segmentation metadata. Keep recvmsg with the same buffers.
             self.single_msg=true;
+            self.prepare_width(1);
         }
         let m=&mut self.msgs[0];
         let n=unsafe{libc::recvmsg(sock.as_raw_fd(),&mut m.msg_hdr,libc::MSG_DONTWAIT)};
@@ -411,9 +446,52 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_width_bounds_and_growth_are_exact(){
+        for max in 1..=MAX_BATCH{
+            let mut w=AdaptiveWidth::default();
+            assert_eq!(w.request(max),max.min(4));
+            for _ in 0..8{
+                let n=w.request(max);w.observe(n,n,max);
+            }
+            assert_eq!(w.request(max),max);
+            for _ in 0..8{
+                let n=w.request(max);w.observe(n,0,max);
+            }
+            assert_eq!(w.request(max),max.min(4));
+            for n in 1..=max{
+                for got in 0..=n{
+                    w.observe(n,got,max);
+                    assert!((1..=max).contains(&w.request(max)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_prepare_does_not_touch_unsubmitted_descriptors(){
+        for prefix in [0,1536,2048]{
+            for reuse in [false,true]{
+                for gro in [false,true]{
+                    let mut b=RxBatch::with_layout(8,gro,reuse,prefix);
+                    b.prepare_width(8);
+                    for m in &mut b.msgs{m.msg_len=91;m.msg_hdr.msg_flags=libc::MSG_TRUNC;}
+                    b.prepare_width(3);
+                    for (i,m) in b.msgs.iter().enumerate(){
+                        if i<3{assert_eq!((m.msg_len,m.msg_hdr.msg_flags),(0,0));}
+                        else{assert_eq!((m.msg_len,m.msg_hdr.msg_flags),(91,libc::MSG_TRUNC));}
+                    }
+                    b.prepare_width(8);
+                    assert!(b.msgs.iter().all(|m|m.msg_len==0&&m.msg_hdr.msg_flags==0));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn loopback_preserves_packet_boundaries_and_addresses() {
         for prefix in [0,1536,2048]{
         for reuse in [false,true]{
+        for adaptive in [false,true]{
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_nonblocking(true).unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -426,16 +504,21 @@ mod tests {
         for p in &payloads { assert_eq!(tx.send_to(p, rx.local_addr().unwrap()).unwrap(), p.len()); }
         let mut batch = RxBatch::with_layout(BATCH,false,reuse,prefix);
         let mut at = 0;
+        let mut hint=AdaptiveWidth::default();
         let until = Instant::now() + Duration::from_secs(2);
         while at < payloads.len() {
             assert!(Instant::now() < until, "receive timeout");
-            match batch.receive(&rx) {
-                Ok(n) => for i in 0..n {
-                    let (mut packets,addr)=batch.packets(i).unwrap();
-                    assert_eq!(addr,source);
-                    assert_eq!(packets.next().unwrap(),payloads[at].as_slice());
-                    assert!(packets.next().is_none());
-                    at+=1;
+            let width=if adaptive{hint.request(BATCH)}else{BATCH};
+            match batch.receive_width(&rx,width) {
+                Ok(n) => {
+                    if adaptive{hint.observe(width,n,BATCH);}
+                    for i in 0..n {
+                        let (mut packets,addr)=batch.packets(i).unwrap();
+                        assert_eq!(addr,source);
+                        assert_eq!(packets.next().unwrap(),payloads[at].as_slice());
+                        assert!(packets.next().is_none());
+                        at+=1;
+                    }
                 },
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {
                     std::thread::yield_now();
@@ -444,6 +527,7 @@ mod tests {
             }
         }
         assert_eq!(batch.receive(&rx).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
         }
         }
     }

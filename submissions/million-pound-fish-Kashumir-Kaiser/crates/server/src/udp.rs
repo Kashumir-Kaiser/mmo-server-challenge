@@ -53,6 +53,7 @@ struct UdpTuning {
     queued_scatter:bool,
     snapshot_move:bool,
     iov_reuse:bool,
+    shared_gso:bool,
     compact_scatter:bool,
     compact_pool:bool,
     ack_fast:bool,
@@ -66,6 +67,7 @@ struct UdpTuning {
     send_buf:usize,
     busy_poll:u32,
     rx_budget:usize,
+    rx_adaptive:bool,
     poll_ms:u64,
     gro:bool,
     idle_index:bool,
@@ -100,6 +102,7 @@ impl UdpTuning {
             send_buf:integer("TIDE_UDP_SNDBUF",SOCK_BUF,64<<10,128<<20),
             busy_poll:integer("TIDE_UDP_BUSY_POLL",0,0,100) as u32,
             rx_budget:integer("TIDE_RX_BUDGET",256,64,8192),
+            rx_adaptive:flag("TIDE_RX_ADAPTIVE"),
             poll_ms:integer("TIDE_RX_POLL_MS",20,1,20) as u64,
             gro:flag("TIDE_RX_GRO"),
             idle_index:flag("TIDE_RX_IDLE_INDEX"),
@@ -116,6 +119,7 @@ impl UdpTuning {
             queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
+            shared_gso:flag("TIDE_TX_SHARED_GSO"),
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
             compact_pool:flag("TIDE_TX_SCATTER_POOL"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
@@ -1411,6 +1415,8 @@ struct IoThread {
     t0: Instant,
     rate_epoch:u64,
     lazy_limits:bool,
+    #[cfg(target_os="linux")]
+    width:crate::rx_batch::AdaptiveWidth,
     traffic:TrafficDelta,
     idle:Option<IdleIndex>,
 }
@@ -1434,6 +1440,8 @@ impl IoThread {
             t0: Instant::now(),
             rate_epoch:0,
             lazy_limits:tuning().lazy_limits,
+            #[cfg(target_os="linux")]
+            width:crate::rx_batch::AdaptiveWidth::default(),
             traffic:TrafficDelta::default(),
             idle:tuning().idle_index.then(IdleIndex::default),
         }
@@ -1464,17 +1472,24 @@ impl IoThread {
     // Return true on budget exhaustion: the grouped event loop must
     // keep polling without sleep until potentially unread sockets drain.
     fn receive(&mut self,rx:&mut ReceiveScratch,mut budget:usize)->bool {
+        let cfg=tuning();
         while budget>0 {
             #[cfg(target_os="linux")]
             if let Some(batch)=rx.batch.as_mut() {
-                match batch.receive(&self.sock) {
-                    Ok(0)=>return false,
+                let max=batch.width();
+                let width=if cfg.rx_adaptive{self.width.request(max)}else{max};
+                match batch.receive_width(&self.sock,width) {
+                    Ok(0)=>{
+                        if cfg.rx_adaptive{self.width.observe(width,0,max);}
+                        return false;
+                    }
                     Ok(n)=>{
+                        if cfg.rx_adaptive{self.width.observe(width,n,max);}
                         budget=budget.saturating_sub(n);
                         let mut bytes=0u64;
                         // Timestamp a received syscall batch, not the
                         // poll interval. Only validated DATA uses this.
-                        let received_at=tuning().batch_clock.then(Instant::now);
+                        let received_at=cfg.batch_clock.then(Instant::now);
                         for i in 0..n {
                             if let Some((packets,addr))=batch.packets(i) {
                                 budget=budget.saturating_sub(packets.len().saturating_sub(1));
@@ -1488,10 +1503,15 @@ impl IoThread {
                         continue;
                     }
                     Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
-                    Err(e) if !tuning().gro&&e.raw_os_error()==Some(libc::ENOSYS)=>{
+                    Err(e) if !cfg.gro&&e.raw_os_error()==Some(libc::ENOSYS)=>{
                         rx.batch=None;
                     }
-                    Err(_)=>return false,
+                    Err(e)=>{
+                        if cfg.rx_adaptive&&e.kind()==ErrorKind::WouldBlock{
+                            self.width.observe(width,0,max);
+                        }
+                        return false;
+                    }
                 }
             }
             match self.sock.recv_from(&mut rx.buf) {
@@ -2172,23 +2192,24 @@ impl ScatterScratch {
 }
 #[cfg(target_os = "linux")]
 fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
-    if tuning().iov_reuse&&q.iter().any(|o|o.buf.is_scatter()){
+    let cfg=tuning();
+    if cfg.iov_reuse&&q.iter().any(|o|o.buf.is_scatter()){
         return SCATTER_IOVS.with(|scratch|{
             if let Ok(mut scratch)=scratch.try_borrow_mut(){
                 scratch.clear();
-                let result=send_chunk_with(sock,q,&mut scratch);
+                let result=send_chunk_with(sock,q,&mut scratch,cfg.shared_gso);
                 // Retain only capacity, not pointers to dropped plans.
                 scratch.clear();result
             }else{
                 // Defensive reentrant fallback: no overlapping borrows.
-                send_chunk_with(sock,q,&mut ScatterScratch::default())
+                send_chunk_with(sock,q,&mut ScatterScratch::default(),cfg.shared_gso)
             }
         });
     }
-    send_chunk_with(sock,q,&mut ScatterScratch::default())
+    send_chunk_with(sock,q,&mut ScatterScratch::default(),cfg.shared_gso)
 }
 #[cfg(target_os="linux")]
-fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch)->(usize,usize) {
+fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_gso:bool)->(usize,usize) {
     use std::{mem::{size_of, MaybeUninit}, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -2200,6 +2221,9 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch)->(usize
     let mut addrs = [const { MaybeUninit::<libc::sockaddr_storage>::uninit() }; BATCH];
     let mut iovs = [const { MaybeUninit::<libc::iovec>::uninit() }; BATCH];
     let mut cmsgs = [const { MaybeUninit::<[u64; 4]>::uninit() }; BATCH];
+    let mut shared_control=MaybeUninit::<[u64;4]>::uninit();
+    let shared_ptr=shared_control.as_mut_ptr();
+    let mut shared_len:libc::size_t=0;
     let mut msgs = [const { MaybeUninit::<libc::mmsghdr>::uninit() }; BATCH];
     // The normal contiguous batch keeps its original stack iovecs. For
     // queued scatter, build all fragment descriptors before taking any
@@ -2284,17 +2308,28 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch)->(usize
             // Linux ancillary headers require alignment; u64 backing words
             // supply it on our Linux targets. The initialized storage is
             // large enough for the header and the u16 GSO segment size.
-            unsafe {
-                let space = libc::CMSG_SPACE(2) as usize;
-                assert!(space <= size_of::<[u64; 4]>());
-                h.msg_control = cmsgs[i].write([0; 4]).as_mut_ptr().cast();
-                h.msg_controllen = space as _;
-                let c = libc::CMSG_FIRSTHDR(&h);
-                assert!(!c.is_null());
-                (*c).cmsg_level = SOL_UDP;
-                (*c).cmsg_type = UDP_SEGMENT;
-                (*c).cmsg_len = libc::CMSG_LEN(2) as _;
-                ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16, DGRAM_MAX as u16);
+            if shared_gso&&shared_len!=0 {
+                // Linux reads ancillary data for sendmsg/sendmmsg. It
+                // does not write the user control buffer. All GSO
+                // messages here use the same constant segment size.
+                h.msg_control=shared_ptr.cast();
+                h.msg_controllen=shared_len as _;
+            }else{
+                unsafe {
+                    let space = libc::CMSG_SPACE(2) as usize;
+                    assert!(space <= size_of::<[u64; 4]>());
+                    let storage=if shared_gso{shared_ptr}else{cmsgs[i].as_mut_ptr()};
+                    storage.write([0;4]);
+                    h.msg_control=storage.cast();
+                    h.msg_controllen=space as _;
+                    let c = libc::CMSG_FIRSTHDR(&h);
+                    assert!(!c.is_null());
+                    (*c).cmsg_level=SOL_UDP;
+                    (*c).cmsg_type=UDP_SEGMENT;
+                    (*c).cmsg_len=libc::CMSG_LEN(2) as _;
+                    ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,DGRAM_MAX as u16);
+                    if shared_gso{shared_len=space as _;}
+                }
             }
         }
         msgs[i].write(libc::mmsghdr { msg_hdr: h, msg_len: 0 });
@@ -2322,7 +2357,7 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch)->(usize
                             buf:PacketBuf::Own(bytes),segs:q[done].segs};
                         // Contiguous retry cannot require any scatter
                         // descriptors and cannot reborrow the TLS vector.
-                        let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default());
+                        let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso);
                         if d==0{bytes+=b;done+=1;continue;}
                     }
                 }
@@ -2357,6 +2392,35 @@ mod send_batch_tests {
             assert_eq!(source, tx.local_addr().unwrap());
             assert_eq!(&buf[..n], o.buf.bytes());
         }
+    }
+
+    #[test]
+    fn shared_gso_control_matches_independent_control_on_loopback(){
+        // Some CI kernels do not support UDP_SEGMENT. Probe the
+        // reference first; if it succeeds, require byte-for-byte parity.
+        fn attempt(shared:bool)->Option<Vec<Vec<u8>>>{
+            let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
+            let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
+            rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let addr=rx.local_addr().unwrap();
+            let payloads=[vec![11;DGRAM_MAX+33],vec![22;17],vec![33;2*DGRAM_MAX+9],vec![44;DGRAM_MAX]];
+            let q:Vec<_>=payloads.into_iter().map(|bytes|{
+                let segs=bytes.len().div_ceil(DGRAM_MAX);
+                Out{sock:0,addr,buf:PacketBuf::Own(bytes),segs}
+            }).collect();
+            let (drops,bytes)=send_chunk_with(&tx,&q,&mut ScatterScratch::default(),shared);
+            if drops!=0{return None;}
+            assert_eq!(bytes,q.iter().map(|o|o.buf.bytes().len()).sum::<usize>());
+            let expected:Vec<_>=q.iter().flat_map(|o|o.buf.bytes().chunks(DGRAM_MAX)).map(|b|b.to_vec()).collect();
+            let mut result=Vec::new();let mut buf=[0;DGRAM_MAX];
+            for e in &expected{
+                let (n,source)=rx.recv_from(&mut buf).unwrap();
+                assert_eq!(source,tx.local_addr().unwrap());assert_eq!(&buf[..n],e.as_slice());
+                result.push(buf[..n].to_vec());
+            }
+            Some(result)
+        }
+        if let Some(reference)=attempt(false){assert_eq!(attempt(true),Some(reference));}
     }
 
     #[test]
