@@ -33,6 +33,8 @@ pub struct Book{
 }
 type Change=Result<Vec<u32>,&'static str>;
 impl Book{
+    pub fn id(&self,key:&str)->Option<u32>{self.membership.get(key).copied()}
+    pub fn contains(&self,id:u32,key:&str)->bool{self.id(key)==Some(id)}
     fn changed(&mut self){self.serial=self.serial.saturating_add(1);}
     // Invitations are lazily expired. At most one inbound per account and one
     // outbound per party; a disconnect, disband or membership change cancels it.
