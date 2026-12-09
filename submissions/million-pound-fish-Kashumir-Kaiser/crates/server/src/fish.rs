@@ -52,6 +52,7 @@ pub enum Action {
     CastRoamer { species:u8, window:u32 },
     CastAccess { mode:Access, boss:Option<u8>, species:Option<u8>, window:Option<u32> },
     Invite { target: u32 },
+    Chat { channel:crate::chat::Channel, party:Option<u32>, request:u32, text:String },
     PartyBoard { request:u32 },
     PartyCreate { request:u32 },
     PartyInvite { party:u32, revision:u32, target:u32, request:u32 },
@@ -168,6 +169,7 @@ struct Gear {
     legendary:crate::legendary::Book,
     festivals:crate::festival::Book,
     starter:crate::starter_economy::Book,
+    chat:crate::chat::Rate,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -234,6 +236,7 @@ pub struct Fishery {
     deadlines: BTreeMap<(u32, u64), u32>,
     accounts: HashMap<String, Gear>,
     parties:crate::party::Book,
+    chat_budget:crate::chat::Budget,
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
@@ -498,6 +501,43 @@ impl Fishery {
     pub fn ferry(&self,id:u32)->bool{
         self.tokens.get(&id).and_then(|t|self.accounts.get(t)).is_some_and(|g|g.ferry_ticket.is_some())
     }
+    fn chat_reject(&mut self,id:u32,request:u32,reason:&str){
+        self.out.push((id,json!({"type":"chat_result","request":request,"reason":reason})));
+    }
+    fn chat(&mut self,msg:crate::chat::Submission,tick:u32){
+        use crate::chat::Channel;
+        let crate::chat::Submission{sender,name,channel,party,request,text,nearby}=msg;
+        // Chat must never implicitly create a new fishing account.
+        let Some(key)=self.tokens.get(&sender)else{return;};
+        if !self.accounts.get_mut(key).expect("chat account").chat.send(tick){
+            return self.chat_reject(sender,request,"Wait two seconds between messages.");
+        }
+        let clean=match crate::chat::text(&text){Ok(s)=>s,Err(reason)=>return self.chat_reject(sender,request,reason)};
+        let mut recipients=match (channel,party){
+            (Channel::Local,None)=>nearby.into_iter().take(crate::chat::LOCAL_LIMIT).collect::<Vec<_>>(),
+            (Channel::Party,Some(id))=>match self.parties.online_members(id,key){
+                Some(members)=>members,
+                None=>return self.chat_reject(sender,request,"Your party changed. Refresh the roster."),
+            },
+            _=>return self.chat_reject(sender,request,"Invalid chat channel."),
+        };
+        // The world supplies local IDs from its authoritative spatial index;
+        // the party book supplies online connections from actual membership.
+        recipients.sort_unstable();recipients.dedup();
+        let serial=self.chat_budget.next();
+        let event=json!({"type":"chat_message","serial":serial,"sender":sender,"name":name,"channel":channel,"party":party,"tick":tick,"text":clean,"request":null,"delivered":null});
+        let mut delivered=0u8;
+        for id in recipients{
+            if id==sender{continue;}
+            if !self.chat_budget.available(tick){break;}
+            let Some(key)=self.tokens.get(&id)else{continue;};
+            if !self.accounts.get_mut(key).expect("chat recipient").chat.receive(tick){continue;}
+            self.out.push((id,event.clone()));self.chat_budget.delivered();delivered+=1;
+        }
+        // Echo only after the bounded delivery attempt, never optimistically.
+        let mut echo=event;echo["request"]=json!(request);echo["delivered"]=json!(delivered);
+        self.out.push((sender,echo));
+    }
     fn party_state(&mut self,id:u32,request:Option<u32>,message:Option<&str>){
         if let Some(key)=self.tokens.get(&id){
             self.out.push((id,self.parties.view(key,request,message)));
@@ -664,6 +704,8 @@ impl Fishery {
         shoal: bool,
         rng: &mut SplitMix64,
     ) {
+        // The world handles chat via its separately bounded submission path.
+        if matches!(&action,Action::Chat{..}){return;}
         if !self.tokens.contains_key(&id) {
             if let Action::Resume { token: Some(key) } = &action {
                 if self.online.contains(key) {
@@ -709,6 +751,7 @@ impl Fishery {
         }
         match action {
             Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id); }
+            Action::Chat{..}=>unreachable!("chat uses dedicated input"),
             Action::PartyBoard{request}=>self.party_state(id,Some(request),None),
             Action::PartyCreate{request}=>{
                 let result=self.parties.create(&self.tokens[&id],id,tick);
@@ -783,14 +826,14 @@ impl Fishery {
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
-                let spirit_revision=g.spirit.revision;
+                let spirit_revision=g.spirit.revision;let chat=g.chat;
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
                     Preset::Fresh=>Gear::default(),
                     Preset::Bosses=>unreachable!(),
                 };
-                g.spirit.revision=spirit_revision.saturating_add(1);
+                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
                 self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
@@ -1857,6 +1900,7 @@ impl Fishery {
 /// accounts and fights. A deadline wakes it even if every angler stays silent.
 pub enum Input {
     Act(u32, Place, Option<Place>, Action, bool),
+    Chat(crate::chat::Submission),
     Leave(u32),
     Disconnect(u32),
 }
@@ -1889,6 +1933,7 @@ impl Worker {
                                 game.act(id, place, target, action, tick, shoal, &mut rng);
                                 game.changed.push(id);
                             }
+                            Input::Chat(msg)=>game.chat(msg,tick),
                             Input::Leave(id) => game.leave(id),
                             Input::Disconnect(id) => game.disconnect(id),
                         }
@@ -2699,6 +2744,38 @@ mod tests {
         assert_eq!(game.accounts[&key].festivals.row(1,13200)[0],2);
         game.act(2,shop,None,claim(),13201,false,&mut rng);game.act(2,shop,None,claim(),13202,false,&mut rng);
         let g=&game.accounts[&key];assert_eq!((g.cash,g.material),(520,2));assert_eq!(g.festivals.row(1,13202),[3,2000,1,1]);
+    }
+    #[test]
+    fn chat_routes_only_authoritative_recipients_and_keeps_account_rate_on_resume(){
+        use crate::chat::{Channel,Submission};
+        let mut g=Fishery::default();let mut rng=SplitMix64(439);let at=dock();
+        for id in 1..=4{g.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);}
+        let submit=|sender,channel,party,request,nearby:Vec<u32>|Submission{sender,name:format!("Angler{sender}"),channel,party,request,text:"Xin chào 🎣".into(),nearby};
+        g.out.clear();
+        g.chat(submit(1,Channel::Local,None,1,vec![2,2,3,99]),0);
+        let delivered=g.out.iter().filter(|(_,v)|v["type"]=="chat_message").map(|(id,_)|*id).collect::<Vec<_>>();
+        assert_eq!(delivered,vec![2,3,1]);assert_eq!(g.out.last().unwrap().1["delivered"],2);
+        assert_eq!(g.out.last().unwrap().1["name"],"Angler1");
+        assert!(!g.out.iter().any(|(_,v)|v.to_string().contains(&g.tokens[&1])));
+        g.chat(submit(1,Channel::Local,None,2,vec![2]),1);
+        assert_eq!(g.out.last().unwrap().1["type"],"chat_result");
+        g.act(1,at,None,Action::PartyCreate{request:1},2,false,&mut rng);
+        g.act(1,at,Some(at),Action::PartyInvite{party:1,revision:1,target:2,request:2},3,false,&mut rng);
+        g.act(2,at,None,Action::PartyAnswer{party:1,nonce:1,accept:true,request:3},4,false,&mut rng);
+        g.out.clear();g.chat(submit(1,Channel::Party,Some(1),3,vec![3,4]),40);
+        assert_eq!(g.out.iter().map(|(id,_)|*id).collect::<Vec<_>>(),vec![2,1]);
+        assert_eq!(g.out[0].1["party"],1);assert_eq!(g.out[0].1["request"],Value::Null);
+        g.chat(submit(3,Channel::Party,Some(1),4,vec![]),41);
+        assert_eq!(g.out.last().unwrap().1["type"],"chat_result");
+        let key=g.tokens[&1].clone();g.disconnect(1);g.act(9,at,None,Action::Resume{token:Some(key)},42,false,&mut rng);
+        g.out.clear();g.chat(submit(9,Channel::Party,Some(1),5,vec![]),79);
+        assert_eq!(g.out.last().unwrap().1["type"],"chat_result");
+        g.chat(submit(9,Channel::Party,Some(1),6,vec![]),80);
+        assert_eq!(g.out.last().unwrap().1["delivered"],1);
+        g.act(9,at,None,Action::PartyManage{party:1,revision:2,operation:crate::party::Manage::Disband,seat:None,request:7},81,false,&mut rng);
+        g.out.clear();g.chat(submit(9,Channel::Party,Some(1),8,vec![]),120);
+        assert_eq!(g.out.len(),1);assert_eq!(g.out[0].1["type"],"chat_result");
+        g.chat(submit(999,Channel::Local,None,9,vec![2]),121);assert!(!g.tokens.contains_key(&999));
     }
     #[test]
     fn access_modes_preserve_roles_and_check_live_party_and_line_identity(){
