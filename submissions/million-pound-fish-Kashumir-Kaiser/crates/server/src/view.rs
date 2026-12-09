@@ -218,6 +218,22 @@ impl GridRecord {
     }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum IncrementalMode{Reference,Lazy,Reuse}
+impl Default for IncrementalMode{
+    fn default()->Self{
+        match std::env::var("TIDE_GRID_INCREMENTAL").as_deref().unwrap_or("reference"){
+            "reference"=>Self::Reference,"lazy"=>Self::Lazy,"reuse"=>Self::Reuse,
+            v=>panic!("unknown TIDE_GRID_INCREMENTAL={v}; use reference, lazy or reuse"),
+        }
+    }
+}
+impl IncrementalMode {
+    fn name(self)->&'static str {
+        match self{Self::Reference=>"reference",Self::Lazy=>"lazy",Self::Reuse=>"reuse"}
+    }
+}
+
 // Reuse the already-sorted subsequence whose keys have not changed. Sort
 // only movers/new identities and merge the two sorted subsequences. The
 // identity check is essential: a newly joined player can reuse a slot.
@@ -244,6 +260,56 @@ impl IncrementalScratch {
         for (slot,p) in live {
             if !self.seen[slot] {self.moved.push(CompactRecord::new(slot,p));}
         }
+        self.merge(records);
+    }
+
+    // Return true only when the entire sorted (key,id,slot) sequence is
+    // provably unchanged. The old records contain unique live slots;
+    // a valid old record matches both current identity and cell key.
+    // Consequently if every old record is valid and the exact live
+    // population equals its length, no unrepresented player can exist.
+    fn rebuild_lazy<'a>(&mut self,records:&mut Vec<CompactRecord>,
+                        players:&'a[Option<Player>],
+                        live:impl Iterator<Item=(usize,&'a Player)>+Clone,
+                        live_count:Option<usize>)->bool {
+        let count=live_count.unwrap_or_else(||live.clone().count());
+        let mut prefix=0;
+        for &old in records.iter(){
+            let Some(p)=players.get(old.slot).and_then(Option::as_ref)else{break;};
+            if p.id!=old.id||CompactRecord::new(old.slot,p).key!=old.key{break;}
+            prefix+=1;
+        }
+        if prefix==records.len()&&prefix==count {
+            // No scratch writes, seen clearing or newcomer walk.
+            return true;
+        }
+        self.retained.clear();self.moved.clear();
+        self.retained.extend_from_slice(&records[..prefix]);
+        for &old in &records[prefix..] {
+            let Some(p)=players.get(old.slot).and_then(Option::as_ref)else{continue;};
+            if p.id!=old.id{continue;}
+            let new=CompactRecord::new(old.slot,p);
+            if old.key==new.key{self.retained.push(new);}
+            else{self.moved.push(new);}
+        }
+        let represented=self.retained.len()+self.moved.len();
+        debug_assert!(represented<=count);
+        // Every retained/moved old row identifies a distinct current
+        // player. Equal cardinality proves coverage; only a genuine
+        // unrepresented identity needs a seen map or newcomer pass.
+        if represented<count {
+            self.seen.resize(players.len(),false);self.seen.fill(false);
+            for r in self.retained.iter().chain(&self.moved){self.seen[r.slot]=true;}
+            for (slot,p) in live {
+                if !self.seen[slot]{self.moved.push(CompactRecord::new(slot,p));}
+            }
+        }
+        debug_assert_eq!(self.retained.len()+self.moved.len(),count);
+        self.merge(records);
+        false
+    }
+
+    fn merge(&mut self,records:&mut Vec<CompactRecord>) {
         // The retained subsequence is already sorted. With no moved
         // or newly joined records, the merge is an identity (or simply
         // deletion of missing rows). Avoid a second full record copy.
@@ -1327,6 +1393,10 @@ pub struct Grid {
     packed:Vec<u64>,
     packed_scratch:Vec<u64>,
     incremental: IncrementalScratch,
+    incremental_mode:IncrementalMode,
+    structural_ready:bool,
+    #[cfg(test)]
+    structural_reuses:usize,
     record_mode: GridRecord,
     gather_prefetch:GatherPrefetch,
     snapshot_parallel:SnapshotParallel,
@@ -1385,12 +1455,26 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_shared(&mut self,n:usize){self.shared_threshold=SharedThreshold(n);self.shared.tick=None;self.grouped.tick=None;}
     pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
+    pub(crate) fn incremental_name(&self)->&'static str{self.incremental_mode.name()}
+    #[cfg(test)]
+    pub(crate) fn force_incremental(&mut self,name:&str){
+        self.incremental_mode=match name{"reference"=>IncrementalMode::Reference,"lazy"=>IncrementalMode::Lazy,"reuse"=>IncrementalMode::Reuse,_=>panic!("unknown incremental mode")};
+        self.structural_ready=false;
+    }
+    #[cfg(test)]
+    pub(crate) fn structural_reuses(&self)->usize{self.structural_reuses}
+    #[cfg(test)]
+    pub(crate) fn force_lookup(&mut self,name:&str){
+        self.lookup=match name{"direct"=>GridLookup::Direct,"binary"=>GridLookup::Binary,"bitmap"=>GridLookup::Bitmap,"persistent"=>GridLookup::Persistent,_=>panic!("unknown lookup")};
+        self.persistent=PersistentLookup::default();self.structural_ready=false;
+        self.shared.tick=None;self.grouped.tick=None;
+    }
     pub(crate) fn prefetch_distance(&self)->usize {self.gather_prefetch.0}
     pub(crate) fn parallel_threshold(&self)->usize{self.snapshot_parallel.0}
     #[cfg(test)]
     pub(crate) fn force_hierarchical(&mut self){self.sort=GridSort::Hierarchical;self.shared.tick=None;self.grouped.tick=None;}
     #[cfg(test)]
-    pub(crate) fn force_persistent_lookup(&mut self){self.lookup=GridLookup::Persistent;self.persistent=PersistentLookup::default();self.shared.tick=None;self.grouped.tick=None;}
+    pub(crate) fn force_persistent_lookup(&mut self){self.lookup=GridLookup::Persistent;self.persistent=PersistentLookup::default();self.structural_ready=false;self.shared.tick=None;self.grouped.tick=None;}
     #[cfg(test)]
     pub(crate) fn force_parallel(&mut self,n:usize){self.snapshot_parallel=SnapshotParallel(n);}
     #[cfg(test)]
@@ -1404,7 +1488,7 @@ impl Grid {
         self.record_mode=match name {"full"=>GridRecord::Full,"compact"=>GridRecord::Compact,
             "incremental"=>GridRecord::Incremental,"packed"=>GridRecord::Packed,_=>panic!("unknown record mode")};
         // Incremental input must already be sorted by (key,id).
-        self.compact.clear();self.packed.clear();
+        self.compact.clear();self.packed.clear();self.structural_ready=false;
     }
     #[cfg(test)]
     pub(crate) fn force_info_cache(&mut self,on:bool) {
@@ -1437,6 +1521,7 @@ impl Grid {
     pub(crate) fn force_membership(&mut self, name: &str) -> bool {
         if let Some(mode) = MembershipMode::select(name) {
             self.membership = mode;
+            self.structural_ready=false;
             self.shared.tick=None;self.grouped.tick=None;
             true
         } else { false }
@@ -1540,6 +1625,9 @@ impl Grid {
                 let p=source.record(i,players);
                 *key=p.key;*x=p.x;*y=p.y;*id=p.id;*slot=p.slot;*bytes=encode_state_record(p);
             });
+        self.refresh_info_parallel(players,cold);
+    }
+    fn refresh_info_parallel(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
         if self.info_cache.enabled() {
             // The INFO cache is indexed by original slot rather than by
             // sort index. Process it separately using disjoint slots.
@@ -1554,21 +1642,58 @@ impl Grid {
                 });
         }
     }
+    // Geometry membership is rebuilt every tick from the fresh
+    // positions, but structural directories depend only on the sorted
+    // (key,id,slot) sequence. The caller has proved that sequence is
+    // identical and that the previous directory publication is valid.
+    fn refresh_unchanged(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]){
+        let n=self.compact.len();
+        debug_assert_eq!(self.keys.len(),n);
+        debug_assert_eq!(self.ids.len(),n);
+        debug_assert_eq!(self.slots.len(),n);
+        debug_assert_eq!(self.rows.last().copied(),Some(n));
+        self.wire.begin_rebuild();
+        self.wire.rows.resize(n,[0;13]);
+        #[inline]
+        fn refresh(r:CompactRecord,players:&[Option<Player>],x:&mut f32,y:&mut f32,wire:&mut[u8;13]){
+            let p=players[r.slot].as_ref().expect("unchanged live slot");
+            debug_assert_eq!(p.id,r.id);
+            *x=p.x;*y=p.y;
+            *wire=encode_state_record(Record{key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags:p.flags()});
+        }
+        if self.snapshot_parallel.0!=0&&n>=self.snapshot_parallel.0{
+            (self.compact.as_slice(),self.xs.as_mut_slice(),self.ys.as_mut_slice(),self.wire.rows.as_mut_slice())
+                .into_par_iter().with_min_len(512).for_each(|(&r,x,y,wire)|refresh(r,players,x,y,wire));
+            self.refresh_info_parallel(players,cold);
+        }else{
+            let info=self.info_cache.enabled();
+            if info{self.info.resize_with(players.len(),InfoFrame::default);}
+            for (i,&r) in self.compact.iter().enumerate(){
+                refresh(r,players,&mut self.xs[i],&mut self.ys[i],&mut self.wire.rows[i]);
+                if info {
+                    let frame=&mut self.info[r.slot];
+                    if frame.id!=r.id||frame.len==0{
+                        frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
+                    }
+                }
+            }
+        }
+    }
     pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
-        self.rebuild_rows(players,cold,players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))));
+        self.rebuild_rows(players,cold,players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))),None);
     }
     pub(crate) fn rebuild_live(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>],slots:&[usize]) {
         debug_assert!(slots.windows(2).all(|w|w[0]<w[1]));
         debug_assert_eq!(slots.len(),players.iter().flatten().count());
-        self.rebuild_rows(players,cold,slots.iter().map(|&i|(i,players[i].as_ref().expect("live grid slot"))));
+        self.rebuild_rows(players,cold,slots.iter().map(|&i|(i,players[i].as_ref().expect("live grid slot"))),Some(slots.len()));
     }
     // Monomorphize the normal scan and live-slot iteration independently.
     // Both enumerate in ascending slot order, preserving stable tie order.
     fn rebuild_rows<'a>(&mut self,players:&'a[Option<Player>],cold:&[Option<PlayerCold>],
-                       live:impl Iterator<Item=(usize,&'a Player)>+Clone) {
+                       live:impl Iterator<Item=(usize,&'a Player)>+Clone,live_count:Option<usize>) {
         debug_assert_eq!(players.len(),cold.len());
         self.shared.tick=None;self.grouped.tick=None;
-        if matches!(self.lookup,GridLookup::Persistent){self.persistent.capture(&mut self.keys,&mut self.rows);}
+        let mut unchanged=false;
         let mut packed_active=false;
         if matches!(self.record_mode,GridRecord::Packed) {
             self.packed.clear();
@@ -1635,8 +1760,23 @@ impl Grid {
                     GridSort::HierarchicalParallel=>self.parallel_sort.hierarchical(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                 }
             }
-            GridRecord::Incremental=>self.incremental.rebuild(&mut self.compact,players,live),
+            GridRecord::Incremental=>{
+                if self.incremental_mode==IncrementalMode::Reference {
+                    self.incremental.rebuild(&mut self.compact,players,live);
+                }else{
+                    unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count);
+                }
+            }
         }
+        if unchanged&&self.structural_ready&&self.incremental_mode==IncrementalMode::Reuse{
+            self.refresh_unchanged(players,cold);
+            #[cfg(test)]
+            {self.structural_reuses+=1;}
+            return;
+        }
+        // Capture only if a full structural publication will follow.
+        // The previous rows remain valid across every reused tick.
+        if matches!(self.lookup,GridLookup::Persistent){self.persistent.capture(&mut self.keys,&mut self.rows);}
         let n=match self.record_mode {
             GridRecord::Full=>self.records.len(),
             GridRecord::Packed if packed_active=>self.packed.len(),
@@ -1689,6 +1829,7 @@ impl Grid {
             GridLookup::Persistent=>{self.persistent.rebuild(&self.keys,&self.rows);}
             GridLookup::Binary=>{},
         }
+        self.structural_ready=matches!(self.record_mode,GridRecord::Incremental);
     }
 }
 

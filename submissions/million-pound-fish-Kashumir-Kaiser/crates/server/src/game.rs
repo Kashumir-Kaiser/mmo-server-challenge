@@ -624,7 +624,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} aoi_batch={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.aoi_batch_size());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} aoi_batch={} incremental={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.aoi_batch_size(),grid.incremental_name());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -1132,6 +1132,67 @@ mod tests {
         assert_eq!(live.sorted(),&[0,1,63,65,255]);
         live.set(64,true);assert_eq!(live.sorted(),&[0,1,63,64,65,255]);
     }
+    #[test]
+    fn lazy_incremental_reuses_only_exact_structure_with_moves_churn_and_parallel_publication(){
+        for lookup in ["binary","direct","bitmap","persistent"]{
+            for membership in ["lanes","mask","grouped","word","word-runs"]{
+                let mut w=World::new(42,TerrainMap::open());
+                w.live_slots=Some(LiveSlots::default());
+                let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+                for conn in 1..=160u32{w.join(conn,peer.clone(),format!("Test{conn}"));}
+                let mut grids:Vec<Grid>=(0..3).map(|_|Grid::default()).collect();
+                let mut supported=true;
+                for (i,mode) in ["reference","lazy","reuse"].into_iter().enumerate(){
+                    grids[i].force_record("incremental");
+                    grids[i].force_incremental(mode);
+                    grids[i].force_lookup(lookup);
+                    grids[i].force_info_cache(true);
+                    grids[i].force_parallel(if i==2{1}else{0});
+                    supported&=grids[i].force_membership(membership);
+                }
+                if !supported{continue;}
+                let mut views:Vec<View>=(0..3).map(|_|View::default()).collect();
+                let mut old_snapshots=Vec::new();
+                // Identity/cardinality changes: close+join keeps count;
+                // pure close lowers count; later join grows it.
+                for tick in 0..10u32{
+                    if tick==3{w.event(NetEv::Close{conn:2});w.join(1000,peer.clone(),"New1000".into());}
+                    if tick==6{w.event(NetEv::Close{conn:3});}
+                    if tick==8{w.join(1001,peer.clone(),"New1001".into());}
+                    for p in w.players.iter_mut().flatten(){
+                        let change=if tick>=5&&p.id%7==0{25.}else{0.};
+                        p.x=5001.+(p.id%5) as f32*25.+tick as f32/8.+change;
+                        p.y=5001.+(p.id%3) as f32*25.+tick as f32/16.;
+                    }
+                    let slots=w.live_slots.as_mut().unwrap().sorted();
+                    let mut counts=[0;3];
+                    for (i,grid) in grids.iter_mut().enumerate(){
+                        if i==0{grid.rebuild(&w.players,&w.cold);}
+                        else{grid.rebuild_live(&w.players,&w.cold,slots);}
+                        views[i].events.clear();
+                        counts[i]=views[i].build(w.players[0].as_ref().unwrap(),&w.cold,grid,tick);
+                    }
+                    assert_eq!(counts,[counts[0];3]);
+                    for i in 1..3{
+                        assert_eq!(grids[0].wire.as_slice(),grids[i].wire.as_slice());
+                        assert_eq!(views[0].events,views[i].events,"lookup={lookup} membership={membership} tick={tick}");
+                        assert_eq!(views[0].runs,views[i].runs);
+                        assert_eq!(views[0].tail,views[i].tail);
+                    }
+                    assert_eq!(grids[1].structural_reuses(),0);
+                    if tick==1{assert_eq!(grids[2].structural_reuses(),1);}
+                    if tick==3{assert_eq!(grids[2].structural_reuses(),2);}
+                    if tick%2==0{
+                        let expected=grids[2].wire.to_vec();
+                        old_snapshots.push((grids[2].wire.publish(),expected));
+                    }
+                    for (snapshot,expected) in &old_snapshots{assert_eq!(snapshot.as_slice(),expected.as_slice());}
+                }
+                assert_eq!(grids[2].structural_reuses(),5);
+            }
+        }
+    }
+
     #[test]
     fn live_grid_gather_matches_scan_across_record_modes_and_churn() {
         let mut w=World::new(42,TerrainMap::open());

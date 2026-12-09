@@ -35,6 +35,7 @@ GROUPS = {
     "rx-index": [{"TIDE_RX_INDEX": k} for k in ("hash","direct")],
     "world-index": [{"TIDE_WORLD_INDEX": k} for k in ("hash","paged","flat")],
     "grid-live": [{"TIDE_GRID_LIVE": k} for k in ("off","on")],
+    "grid-incremental": [{"TIDE_GRID_RECORD": "incremental","TIDE_GRID_LIVE": "on","TIDE_GRID_INCREMENTAL": k} for k in ("reference","lazy","reuse")],
     "rx-idle": [{"TIDE_RX_IDLE_INDEX": k} for k in ("off","on")],
     "rx-clock": [{"TIDE_RX_BATCH_CLOCK": k} for k in ("off","on")],
     "rx-ready": [{"TIDE_UDP_IO": "4","TIDE_RX_READY_ONLY": k} for k in ("off","on")],
@@ -139,6 +140,8 @@ def normalize(cfg):
         s["TIDE_RX_BATCH_CLOCK"] = "off"
     if s["TIDE_TX_RING"] != "0":
         s["TIDE_TX_QUEUE"] = "0"
+    if s["TIDE_GRID_RECORD"] != "incremental":
+        s["TIDE_GRID_INCREMENTAL"] = "reference"
     if s["TIDE_GRID_RECORD"] == "incremental":
         s["TIDE_GRID_SORT"] = "comparison"
     if s["TIDE_MEMBERSHIP"] not in ("word","word-runs"):
