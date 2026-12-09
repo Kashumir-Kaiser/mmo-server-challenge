@@ -46,7 +46,7 @@ pub fn plan(wallets:[Wallet<'_>;2],offers:[Offer;2])->Result<[Delta;2],&'static 
         let remove=w.validate(o)?;
         let cash=(w.cash-u64::from(o.coins)).checked_add(u64::from(incoming.coins)).ok_or("Recipient coin balance is full.")?;
         let materials=(w.materials-o.materials).checked_add(incoming.materials).ok_or("Recipient material stock is full.")?;
-        if incoming.fish.is_some()&&w.bag.len()-usize::from(remove.is_some())>=RECEIVE_LIMIT{return Err("Recipient creel has no trade space (256 catches).");}
+        if incoming.fish.is_some()&&w.bag.len()-(if remove.is_some(){1}else{0})>=RECEIVE_LIMIT{return Err("Recipient creel has no trade space (256 catches).");}
         let revision=if remove.is_some()||incoming.fish.is_some(){w.revision.checked_add(1).ok_or("Creel revision limit reached.")?}else{w.revision};
         Ok(Delta{cash,materials,revision,remove,incoming:incoming.fish.map(|f|f.item)})
     };
