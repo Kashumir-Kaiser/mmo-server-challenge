@@ -39,9 +39,10 @@ GROUPS = {
     "grid": [
         {"TIDE_GRID_RECORD": record, "TIDE_GRID_SORT": sort}
         for record,sort in [("full","comparison"),("compact","radix"),
-                            ("packed","comparison"),("packed","radix"),
+                            ("packed","comparison"),("packed","radix"),("packed","radix-fused"),
                             ("incremental","comparison")]
     ],
+    "grid-lookup": [{"TIDE_GRID_LOOKUP": k} for k in ("direct","binary","bitmap")],
     "prefetch": [{"TIDE_GRID_PREFETCH": str(n)} for n in (0,4,8,16,32)],
     "grid-publish": [{"TIDE_GRID_PARALLEL": str(n)} for n in (0,1024,4096,8192)],
     "aoi": [

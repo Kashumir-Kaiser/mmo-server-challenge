@@ -241,6 +241,7 @@ impl InfoCache {
 enum GridSort {
     Comparison,
     Radix,
+    RadixFused,
 }
 
 impl Default for GridSort {
@@ -248,7 +249,8 @@ impl Default for GridSort {
         match std::env::var("TIDE_GRID_SORT").as_deref().unwrap_or("comparison") {
             "comparison" => Self::Comparison,
             "radix" => Self::Radix,
-            value => panic!("unknown TIDE_GRID_SORT={value}; use comparison or radix"),
+            "radix-fused" => Self::RadixFused,
+            value => panic!("unknown TIDE_GRID_SORT={value}; use comparison, radix or radix-fused"),
         }
     }
 }
@@ -276,14 +278,54 @@ fn radix_sort(records:&mut[Record],scratch:&mut Vec<Record>) {
     radix_sort_by_key(records,scratch,|p|p.key);
 }
 
+// Both digit histograms are invariant under the first stable scatter.
+// Count them together, then reuse them for the two scatters. A constant
+// digit is the identity permutation and needs no scatter at all.
+fn radix_sort_fused<T:Copy>(records:&mut[T],scratch:&mut Vec<T>,key:impl Fn(T)->u32+Copy) {
+    let n=records.len();
+    if n<2{return;}
+    let mut low=[0usize;1024];
+    let mut high=[0usize;1024];
+    let first=key(records[0]);
+    for &r in records.iter() {
+        let k=key(r);
+        debug_assert!(k<1<<20);
+        low[(k&1023) as usize]+=1;
+        high[(k>>10) as usize]+=1;
+    }
+    let use_low=low[(first&1023) as usize]!=n;
+    let use_high=high[(first>>10) as usize]!=n;
+    if !use_low&&!use_high{return;}
+    scratch.resize(n,records[0]);
+    #[inline]
+    fn scatter<T:Copy>(src:&[T],dst:&mut[T],counts:&mut[usize;1024],shift:u32,key:impl Fn(T)->u32) {
+        let mut at=0;
+        for count in counts.iter_mut(){let n=*count;*count=at;at+=n;}
+        for &r in src {
+            let d=((key(r)>>shift)&1023) as usize;
+            dst[counts[d]]=r;
+            counts[d]+=1;
+        }
+    }
+    if use_low {
+        scatter(records,scratch,&mut low,0,key);
+        if use_high{scatter(scratch,records,&mut high,10,key);}
+        else{records.copy_from_slice(scratch);}
+    }else{
+        scatter(records,scratch,&mut high,10,key);
+        records.copy_from_slice(scratch);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
-enum GridLookup { Binary, Direct }
+enum GridLookup { Binary, Direct, Bitmap }
 impl Default for GridLookup {
     fn default() -> Self {
         match std::env::var("TIDE_GRID_LOOKUP").as_deref().unwrap_or("direct") {
             "binary" => Self::Binary,
             "direct" => Self::Direct,
-            value => panic!("unknown TIDE_GRID_LOOKUP={value}; use binary or direct"),
+            "bitmap" => Self::Bitmap,
+            value => panic!("unknown TIDE_GRID_LOOKUP={value}; use binary, direct or bitmap"),
         }
     }
 }
@@ -334,6 +376,89 @@ impl CellLookup {
         let a = r.offset + lo.saturating_sub(r.first).min(r.span);
         let b = r.offset + (hi + 1).saturating_sub(r.first).min(r.span);
         (self.offsets[a], self.offsets[b])
+    }
+}
+
+// Each occupied column contributes exactly one offset, regardless of the
+// distance to the next occupied column. Rank (number of set column bits
+// below a boundary) locates the first sorted record at/after that boundary.
+// Seven 64-bit words cover all 400 columns, including the exclusive end.
+const COLUMN_WORDS:usize=SIDE.div_ceil(64);
+#[derive(Default)]
+struct BitmapRow {
+    occupied:[u64;COLUMN_WORDS],
+    prefix:[u16;COLUMN_WORDS],
+    offset:usize,
+}
+impl BitmapRow {
+    #[inline]
+    fn rank(&self,col:usize)->usize {
+        debug_assert!(col<=SIDE);
+        let word=col/64;
+        let bit=col%64;
+        self.prefix[word] as usize+
+            (self.occupied[word]&((1u64<<bit)-1)).count_ones() as usize
+    }
+}
+#[derive(Default)]
+struct BitmapLookup {
+    rows:Vec<BitmapRow>,
+    offsets:Vec<usize>,
+    // Absolute next nonempty row; 1600 is the sentinel. Bounded by the
+    // fixed 4*400 grid rows, independent of player count or identity.
+    next_nonempty:Vec<u16>,
+}
+impl BitmapLookup {
+    fn rebuild(&mut self,keys:&[u32],rows:&[usize]) {
+        self.rows.clear();self.offsets.clear();
+        for (row,pair) in rows.windows(2).enumerate() {
+            let (start,end)=(pair[0],pair[1]);
+            let mut info=BitmapRow{offset:self.offsets.len(),..Default::default()};
+            let mut previous=None;
+            for i in start..end {
+                let col=keys[i] as usize-row*SIDE;
+                if previous==Some(col){continue;}
+                previous=Some(col);
+                info.occupied[col/64]|=1u64<<(col%64);
+                self.offsets.push(i);
+            }
+            let mut count=0u16;
+            for (prefix,bits) in info.prefix.iter_mut().zip(info.occupied) {
+                *prefix=count;count+=bits.count_ones() as u16;
+            }
+            // A sentinel for rank==number of occupied columns, including
+            // empty rows. No player-count narrowing or dropped cells.
+            self.offsets.push(end);
+            self.rows.push(info);
+        }
+        self.next_nonempty.resize(rows.len(),0);
+        let mut next=(rows.len()-1) as u16;
+        self.next_nonempty[rows.len()-1]=next;
+        for row in (0..rows.len()-1).rev() {
+            if rows[row]!=rows[row+1]{next=row as u16;}
+            self.next_nonempty[row]=next;
+        }
+    }
+    #[inline]
+    fn range(&self,row:usize,lo:usize,hi:usize)->(usize,usize) {
+        let r=&self.rows[row];
+        (self.offsets[r.offset+r.rank(lo)],self.offsets[r.offset+r.rank(hi+1)])
+    }
+}
+// Default backends retain the linear row traversal. Bitmap mode jumps over
+// empty rows but yields every nonempty row in precisely the original order.
+struct ScanRows<'a> {
+    next:usize,end:usize,occupied:Option<&'a[u16]>,
+}
+impl Iterator for ScanRows<'_> {
+    type Item=usize;
+    #[inline]
+    fn next(&mut self)->Option<usize> {
+        if self.next>=self.end{return None;}
+        let row=self.occupied.map_or(self.next,|rows|rows[self.next] as usize);
+        if row>=self.end{self.next=self.end;return None;}
+        self.next=row+1;
+        Some(row)
     }
 }
 
@@ -539,6 +664,7 @@ pub struct Grid {
     sort: GridSort,
     lookup: GridLookup,
     cells: CellLookup,
+    bitmap: BitmapLookup,
     kernel: Dispatch,
     membership: MembershipMode,
     word_fast:WordFast,
@@ -558,9 +684,11 @@ impl Grid {
         (self.kernel.name(), match self.sort {
             GridSort::Comparison => "comparison",
             GridSort::Radix => "radix",
+            GridSort::RadixFused => "radix-fused",
         }, match self.lookup {
             GridLookup::Binary => "binary",
             GridLookup::Direct => "direct",
+            GridLookup::Bitmap => "bitmap",
         }, self.membership.name())
     }
 
@@ -619,7 +747,14 @@ impl Grid {
         match self.lookup {
             GridLookup::Binary => binary_range(&self.keys, &self.rows, row, lo, hi),
             GridLookup::Direct => self.cells.range(&self.rows, row, lo, hi),
+            GridLookup::Bitmap => self.bitmap.range(row,lo,hi),
         }
+    }
+
+    #[inline]
+    fn scan_rows(&self,phase:usize,lo:u32,hi:u32)->ScanRows<'_> {
+        ScanRows{next:phase*SIDE+lo as usize,end:phase*SIDE+hi as usize+1,
+            occupied:if matches!(self.lookup,GridLookup::Bitmap){Some(&self.bitmap.next_nonempty)}else{None}}
     }
 
     // Only called on a chat submission. The published grid is from the
@@ -738,6 +873,8 @@ impl Grid {
                     // masks. BMI2 needs ascending identity in each cell.
                     GridSort::Radix if !self.membership.ordered()=>
                         radix_sort_by_key(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
+                    GridSort::RadixFused if !self.membership.ordered()=>
+                        radix_sort_fused(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
                     _=>self.packed.par_sort_unstable(),
                 }
             }
@@ -754,6 +891,7 @@ impl Grid {
                         self.records.par_sort_unstable_by_key(|p|(p.key,p.id)),
                     GridSort::Comparison=>self.records.par_sort_unstable_by_key(|p|p.key),
                     GridSort::Radix=>radix_sort(&mut self.records,&mut self.radix_scratch),
+                    GridSort::RadixFused=>radix_sort_fused(&mut self.records,&mut self.radix_scratch,|p|p.key),
                 }
             }
             GridRecord::Packed if packed_active=>{},
@@ -767,6 +905,7 @@ impl Grid {
                         self.compact.par_sort_unstable_by_key(|p|p.order()),
                     GridSort::Comparison=>self.compact.par_sort_unstable_by_key(|p|p.key),
                     GridSort::Radix=>radix_sort_by_key(&mut self.compact,&mut self.compact_scratch,|p|p.key),
+                    GridSort::RadixFused=>radix_sort_fused(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                 }
             }
             GridRecord::Incremental=>self.incremental.rebuild(&mut self.compact,players),
@@ -816,8 +955,10 @@ impl Grid {
             }
             self.rows.push(at);
         }
-        if matches!(self.lookup, GridLookup::Direct) {
-            self.cells.rebuild(&self.keys, &self.rows);
+        match self.lookup {
+            GridLookup::Direct=>self.cells.rebuild(&self.keys,&self.rows),
+            GridLookup::Bitmap=>self.bitmap.rebuild(&self.keys,&self.rows),
+            GridLookup::Binary=>{},
         }
     }
 }
@@ -1193,8 +1334,8 @@ impl View {
             let is_due = phase == due;
             let Window{lo,hi,ly,hy,radius_sq}=if is_due {far}else{near};
             let known = &mut self.known[phase];
-            for y in ly..=hy {
-                let row = phase * SIDE + y as usize;
+            for row in grid.scan_rows(phase,ly,hy) {
+                let y=row%SIDE;
                 let mut full=None;
                 let (a,b)=if bounded {
                     let dy=(y as usize).abs_diff(cy);
@@ -1599,6 +1740,31 @@ mod tests {
     }
 
     #[test]
+    fn fused_radix_matches_stable_reference_and_constant_digit_cases() {
+        let mut scratch=Vec::new();
+        for n in [0,1,2,17,4096,16384] {
+            for mode in 0..5 {
+                let mut records=random_records(n,mode==0);
+                for (i,r) in records.iter_mut().enumerate() {
+                    r.key=match mode {
+                        1=>((i*7919%625) as u32)<<10 | 7, // constant low
+                        2=>300*1024+(i*7919%1024) as u32, // constant high
+                        3=>17, // both constant
+                        _=>r.key,
+                    };
+                }
+                let mut reference=records.clone();reference.sort_by_key(|r|r.key);
+                radix_sort_fused(&mut records,&mut scratch,|r|r.key);
+                assert_eq!(records.len(),reference.len());
+                for (a,b) in records.iter().zip(reference) {
+                    assert_eq!((a.key,a.id,a.slot,a.x.to_bits(),a.y.to_bits(),a.flags),
+                               (b.key,b.id,b.slot,b.x.to_bits(),b.y.to_bits(),b.flags));
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "microbenchmark; run with --ignored --nocapture"]
     fn benchmark_grid_sort() {
         use std::{hint::black_box,time::Instant};
@@ -1698,6 +1864,7 @@ mod tests {
     fn cell_prefix_ranges_match_binary_search() {
         let mut rng = tide::rng::SplitMix64(23);
         let mut lookup = CellLookup::default();
+        let mut bitmap=BitmapLookup::default();
         for n in [0, 1, 500, 16384] {
             for crowded in [false, true] {
                 let mut records = random_records(n, crowded);
@@ -1707,11 +1874,22 @@ mod tests {
                 let rows: Vec<_> = (0..=PHASES * SIDE)
                     .map(|row| keys.partition_point(|&k| k < (row * SIDE) as u32)).collect();
                 lookup.rebuild(&keys, &rows);
+                bitmap.rebuild(&keys,&rows);
+                assert!(bitmap.offsets.len()<=keys.len()+PHASES*SIDE);
+                for phase in 0..PHASES {
+                    for (lo,hi) in [(0,399),(0,0),(399,399),(63,64),(123,153)] {
+                        let start=phase*SIDE+lo;let end=phase*SIDE+hi+1;
+                        let got:Vec<_>=ScanRows{next:start,end,occupied:Some(&bitmap.next_nonempty)}.collect();
+                        let want:Vec<_>=(start..end).filter(|&r|rows[r]!=rows[r+1]).collect();
+                        assert_eq!(got,want);
+                    }
+                }
                 assert!(lookup.offsets.len() <= PHASES * SIDE * (SIDE + 1));
                 for row in 0..PHASES * SIDE {
                     for (lo, hi) in [(0,0), (399,399), (0,399), (199,200), (49,50)] {
                         assert_eq!(lookup.range(&rows,row,lo,hi),
                             binary_range(&keys,&rows,row,lo,hi));
+                        assert_eq!(bitmap.range(row,lo,hi),binary_range(&keys,&rows,row,lo,hi));
                     }
                     for _ in 0..40 {
                         let a = rng.below(SIDE as u32) as usize;
@@ -1720,6 +1898,7 @@ mod tests {
                         assert_eq!(lookup.range(&rows,row,lo,hi),
                             binary_range(&keys,&rows,row,lo,hi),
                             "n={n} crowded={crowded} row={row} lo={lo} hi={hi}");
+                        assert_eq!(bitmap.range(row,lo,hi),binary_range(&keys,&rows,row,lo,hi));
                     }
                 }
             }
