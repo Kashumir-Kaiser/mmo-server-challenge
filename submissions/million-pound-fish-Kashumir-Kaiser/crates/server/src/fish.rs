@@ -2845,6 +2845,52 @@ mod tests {
         let g=&game.accounts[&key];assert_eq!((g.cash,g.material),(520,2));assert_eq!(g.festivals.row(1,13202),[3,2000,1,1]);
     }
     #[test]
+    fn duel_consent_verified_checks_and_isolated_settlement(){
+        let mut g=Fishery::default();let mut rng=SplitMix64(440);let at=dock();
+        for id in 1..=3{g.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);}
+        for id in 1..=3{let key=g.tokens[&id].clone();g.accounts.get_mut(&key).unwrap().first_fish=FirstFish::Complete;}
+        let invite=|target|Action::DuelInvite{target,request:1};
+        let answer=|target,nonce,accept|Action::DuelAnswer{target,nonce,accept,request:2};
+        g.act(1,at,Some(Place{x:at.x+41.,..at}),invite(2),0,false,&mut rng);
+        assert!(g.duels.current(1,0).is_none());
+        g.act(1,at,Some(at),invite(2),100,false,&mut rng);
+        let o=g.duels.current(2,100).unwrap();
+        g.act(1,at,Some(at),answer(2,o.nonce,true),101,false,&mut rng);assert!(g.fights.is_empty());
+        g.act(3,at,Some(at),answer(1,o.nonce,true),102,false,&mut rng);assert!(g.fights.is_empty());
+        g.act(2,at,Some(at),answer(1,o.nonce,true),103,false,&mut rng);
+        assert_eq!((g.role(1),g.role(2)),(1,3));assert!(g.fights[&1].duel);
+        let line=g.fights[&1].line;
+        g.act(3,at,None,Action::JoinAccess{target:1,line,role:3},104,false,&mut rng);assert_eq!(g.role(3),0);
+        g.act(1,at,Some(at),Action::Invite{target:3},105,false,&mut rng);assert!(g.fights[&1].invites.is_empty());
+        let mut kinds=vec![];
+        // First check enters via the actual live verifier; later rounds inject
+        // already verified answer tuples to isolate deterministic settlement.
+        {let f=g.fights.get_mut(&1).unwrap();f.seed=2;kinds.push(f.kind);}
+        let round=g.fights[&1].round;let start=g.fights[&1].start;
+        g.act(1,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
+        g.act(1,at,None,Action::Check{round,log:vec![[11,0]]},start+11,false,&mut rng);
+        assert_eq!(g.fights[&1].members[0].answer,Some((10,150)));
+        g.act(2,at,None,Action::Check{round,log:vec![[11,0]]},start+11,false,&mut rng);
+        assert_eq!(g.fights[&1].members[0].score,150);assert_eq!(g.fights[&1].members[1].score,132);
+        for _ in 0..3{
+            let end={let f=g.fights.get_mut(&1).unwrap();kinds.push(f.kind);f.members[0].answer=Some((10,150));f.members[1].answer=Some((12,130));f.end};
+            g.resolve(1,end,&mut rng);
+        }
+        assert_eq!(kinds,vec![0,2,3,4]);assert!(g.fights.is_empty());assert_eq!((g.role(1),g.role(2)),(0,0));
+        for id in [1,2]{let a=&g.accounts[&g.tokens[&id]];assert!(a.bag.is_empty());assert_eq!((a.cash,a.material,a.progression.xp,a.progression.catches),(0,0,0,0));}
+        assert_eq!(g.accounts[&g.tokens[&1]].duel.row(),[1,0,0,0,1303]);
+        assert_eq!(g.accounts[&g.tokens[&2]].duel.row(),[0,1,0,0,1303]);
+        assert!(!g.out.iter().any(|(_,v)|v["type"]=="payout"));
+        assert!(g.out.iter().any(|(id,v)|*id==1&&v["type"]=="duel_result"&&v["score"]==600&&v["outcome"]=="win"));
+        let key=g.tokens[&1].clone();g.disconnect(1);g.act(9,at,None,Action::Resume{token:Some(key.clone())},1300,false,&mut rng);
+        g.act(9,at,None,Action::DuelBoard{request:3},1300,false,&mut rng);
+        assert!(g.out.iter().any(|(id,v)|*id==9&&v["type"]=="duel_board"&&v["record"]==json!([1,0,0,0,1303])));
+        g.act(9,at,Some(at),invite(2),1400,false,&mut rng);let o=g.duels.current(2,1400).unwrap();
+        g.act(2,at,Some(at),answer(9,o.nonce,true),1401,false,&mut rng);
+        g.disconnect(2);assert!(g.fights.is_empty());assert_eq!(g.role(9),0);assert_eq!(g.accounts[&key].duel.row(),[1,0,0,1,2601]);
+        assert!(g.out.iter().any(|(id,v)|*id==9&&v["type"]=="duel_result"&&v["outcome"]=="incomplete"));
+    }
+    #[test]
     fn chat_routes_only_authoritative_recipients_and_keeps_account_rate_on_resume(){
         use crate::chat::{Channel,Submission};
         let mut g=Fishery::default();let mut rng=SplitMix64(439);let at=dock();
