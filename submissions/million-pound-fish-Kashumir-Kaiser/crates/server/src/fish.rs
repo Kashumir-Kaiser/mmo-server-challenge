@@ -369,12 +369,49 @@ fn prune_invites(reverse: &mut ReverseInvites, f: &mut Fight, tick: u32) {
 
 // Emit directly into a reliable extension frame. Preserve the existing
 // JSON schema, including absent optional fight fields versus explicit nulls.
-fn fish_frame(message: &impl serde::Serialize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(128);
-    let at = tide::proto::begin(&mut bytes, 0xb1);
-    serde_json::to_writer(&mut bytes, message).unwrap();
-    tide::proto::end(&mut bytes, at);
+fn encode_fish_frame(mut bytes:Vec<u8>,message:&impl serde::Serialize)->Vec<u8> {
+    bytes.clear();
+    let at=tide::proto::begin(&mut bytes,0xb1);
+    serde_json::to_writer(&mut bytes,message).unwrap();
+    tide::proto::end(&mut bytes,at);
     bytes
+}
+fn fish_frame(message:&impl serde::Serialize)->Vec<u8> {
+    encode_fish_frame(Vec::with_capacity(128),message)
+}
+
+fn recycle_replies()->bool {
+    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ENABLED.get_or_init(||match std::env::var("TIDE_FISH_RECYCLE").as_deref().unwrap_or("off") {
+        "off"=>false,"on"=>true,
+        v=>panic!("unknown TIDE_FISH_RECYCLE={v}; use off or on"),
+    })
+}
+const FRAME_POOL_BUDGET:usize=512<<10;
+const FRAME_POOL_COUNT:usize=256;
+const MAX_FRAME_CAPACITY:usize=8192;
+const MAX_REPLY_ROWS:usize=4096;
+
+#[derive(Default,Debug)]
+struct FramePool {
+    buffers:Vec<Vec<u8>>,
+    bytes:usize,
+}
+impl FramePool {
+    fn give(&mut self,mut bytes:Vec<u8>) {
+        let cap=bytes.capacity();
+        if cap==0||cap>MAX_FRAME_CAPACITY||self.buffers.len()>=FRAME_POOL_COUNT
+            ||cap>FRAME_POOL_BUDGET.saturating_sub(self.bytes){return;}
+        bytes.clear();self.bytes+=cap;self.buffers.push(bytes);
+    }
+    fn take(&mut self)->Vec<u8> {
+        if let Some(mut b)=self.buffers.pop() {
+            self.bytes-=b.capacity();b.clear();b
+        }else{Vec::with_capacity(128)}
+    }
+    fn merge(&mut self,mut other:Self) {
+        for b in other.buffers.drain(..){self.give(b);}
+    }
 }
 
 // Production holds only encoded bytes, not intermediate JSON object trees.
@@ -382,14 +419,32 @@ fn fish_frame(message: &impl serde::Serialize) -> Vec<u8> {
 // are decoded from the identical production encoder before those assertions.
 #[derive(Default, Debug)]
 pub struct FishOut {
+    pool:FramePool,
     #[cfg(not(test))]
     frames: Vec<(u32, Vec<u8>)>,
     #[cfg(test)]
     values: Vec<(u32, Value)>,
 }
 impl FishOut {
-    fn emit(&mut self, id: u32, message: impl serde::Serialize) {
-        self.emit_frame(id, fish_frame(&message));
+    fn encode(&mut self,message:&impl serde::Serialize)->Vec<u8> {
+        if recycle_replies(){encode_fish_frame(self.pool.take(),message)}else{fish_frame(message)}
+    }
+    fn emit(&mut self,id:u32,message:impl serde::Serialize) {
+        let bytes=self.encode(&message);
+        self.emit_frame(id,bytes);
+    }
+    fn copy_frame(&mut self,id:u32,source:&[u8]) {
+        let bytes=if recycle_replies() {
+            let mut bytes=self.pool.take();bytes.extend_from_slice(source);bytes
+        }else{source.to_vec()};
+        self.emit_frame(id,bytes);
+    }
+    fn reclaim(&mut self,storage:&mut ReplyStorage) {
+        self.pool.merge(std::mem::take(&mut storage.pool));
+        #[cfg(not(test))]
+        if self.frames.is_empty()&&storage.frames.capacity()>self.frames.capacity() {
+            std::mem::swap(&mut self.frames,&mut storage.frames);
+        }
     }
     fn emit_frame(&mut self, id: u32, bytes: Vec<u8>) {
         #[cfg(not(test))]
@@ -399,6 +454,7 @@ impl FishOut {
             assert_eq!(bytes[2], 0xb1);
             assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]) as usize, bytes.len()-2);
             self.values.push((id, serde_json::from_slice(&bytes[3..]).unwrap()));
+            if recycle_replies(){self.pool.give(bytes);}
         }
     }
     // Compatibility path for less frequent messages still built with json!.
@@ -1010,6 +1066,16 @@ impl Fishery {
     pub fn ferry(&self,id:u32)->bool{
         self.tokens.get_slot(&id).map(|slot| &self.accounts.rows[slot]).is_some_and(|g|g.ferry_ticket.is_some())
     }
+    // The worker publishes these fields together; one session lookup
+    // and one account row load replace three identical token-map probes.
+    #[inline]
+    fn player_flags(&self,id:u32)->(u32,u8,bool,bool,bool) {
+        let role=self.role(id);
+        let Some(slot)=self.tokens.get_slot(&id)else{return (id,role,false,false,false);};
+        let g=&self.accounts.rows[slot];
+        let boat=g.first_fish==FirstFish::Complete;
+        (id,role,boat,boat&&g.blank>0,g.ferry_ticket.is_some())
+    }
     fn ignored_pair(&self,a:u32,b:u32)->bool{
         let (Some(ka),Some(kb))=(self.tokens.get(&a),self.tokens.get(&b))else{return true;};
         self.accounts[ka].safety.ignores(kb)||self.accounts[kb].safety.ignores(ka)
@@ -1463,9 +1529,11 @@ impl Fishery {
         for (i,m) in f.members.iter().enumerate() {
             let g=&self.accounts.rows[self.tokens.slot(&m.id)];
             if common.is_some() {
-                let bytes=if i+1==f.members.len() { common.take().unwrap() }
-                    else { common.as_ref().unwrap().clone() };
-                self.out.emit_frame(m.id,bytes);
+                if i+1==f.members.len() {
+                    self.out.emit_frame(m.id,common.take().unwrap());
+                }else{
+                    self.out.copy_frame(m.id,common.as_ref().unwrap());
+                }
             } else {
                 let message=FightMessage {
                 tag:"fight",owner:f.owner,members,round:f.round,seed:f.seed,kind:f.kind,
@@ -1479,8 +1547,8 @@ impl Fishery {
                 combat:f.combat.is_some().then(||Self::combat_snapshot(f,m,g)),
                 };
                 if share {
-                    let bytes=fish_frame(&message);
-                    self.out.emit_frame(m.id,bytes.clone());
+                    let bytes=self.out.encode(&message);
+                    self.out.copy_frame(m.id,&bytes);
                     common=Some(bytes);
                 } else {
                     self.out.emit(m.id,message);
@@ -3207,15 +3275,40 @@ pub struct Reply {
     deadline: Option<u32>,
     input_buffer: Vec<Input>,
 }
+type PlayerFlags=(u32,u8,bool,bool,bool);
+#[derive(Default)]
+struct ReplyStorage {
+    frames:Vec<(u32,Vec<u8>)>,
+    players:Vec<PlayerFlags>,
+    pool:FramePool,
+}
+impl ReplyStorage {
+    fn accept(&mut self,mut reply:Reply) {
+        for (_,bytes) in reply.frames.drain(..){self.pool.give(bytes);}
+        reply.players.clear();
+        if reply.frames.capacity()<=MAX_REPLY_ROWS&&reply.frames.capacity()>self.frames.capacity(){
+            self.frames=reply.frames;
+        }
+        if reply.players.capacity()<=MAX_REPLY_ROWS&&reply.players.capacity()>self.players.capacity(){
+            self.players=reply.players;
+        }
+    }
+}
+struct WorkBatch {
+    tick:u32,
+    inputs:Vec<Input>,
+    recycled:ReplyStorage,
+}
 pub struct Worker {
-    send: std::sync::mpsc::Sender<(u32, Vec<Input>)>,
-    receive: std::sync::mpsc::Receiver<Reply>,
-    pub inputs: Vec<Input>,
-    deadline: Option<u32>,
+    send:std::sync::mpsc::Sender<WorkBatch>,
+    receive:std::sync::mpsc::Receiver<Reply>,
+    pub inputs:Vec<Input>,
+    deadline:Option<u32>,
+    recycled:ReplyStorage,
 }
 impl Worker {
     pub fn new(seed: u64) -> Self {
-        let (send, commands) = std::sync::mpsc::channel::<(u32, Vec<Input>)>();
+        let (send,commands)=std::sync::mpsc::channel::<WorkBatch>();
         let (results, receive) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("fishery".into())
@@ -3225,7 +3318,8 @@ impl Worker {
                 #[cfg(feature="devtools")]
                 {game.dev_mode=crate::dev::enabled();}
                 let mut rng = SplitMix64(seed);
-                for (tick, mut inputs) in commands {
+                for WorkBatch{tick,mut inputs,mut recycled} in commands {
+                    if recycle_replies(){game.out.reclaim(&mut recycled);}
                     for input in inputs.drain(..) {
                         match input {
                             Input::Act(id, place, target, action, shoal) => {
@@ -3242,9 +3336,8 @@ impl Worker {
                     game.changed.dedup();
                     // Reuse the worker's change-list allocation every batch.
                     let mut changed = std::mem::take(&mut game.changed);
-                    let players = changed.iter().copied()
-                        .map(|id| (id, game.role(id), game.boat(id), game.deep(id), game.ferry(id)))
-                        .collect();
+                    let mut players=recycled.players;
+                    players.extend(changed.iter().copied().map(|id|game.player_flags(id)));
                     changed.clear();
                     game.changed = changed;
                     let frames = game.out.take_frames();
@@ -3266,9 +3359,16 @@ impl Worker {
         Self {
             send,
             receive,
-            inputs: vec![],
-            deadline: None,
+            inputs:vec![],
+            deadline:None,
+            recycled:ReplyStorage::default(),
         }
+    }
+    // Called only after the world has copied all frames and applied flags.
+    // Returned capacity travels with the next ordinary input/deadline batch;
+    // recycling never wakes the fishery or changes command/deadline order.
+    pub fn recycle_reply(&mut self,reply:Reply) {
+        if recycle_replies(){self.recycled.accept(reply);}
     }
     pub fn reply(&mut self) -> Option<Reply> {
         let mut r = self.receive.try_recv().ok()?;
@@ -3286,7 +3386,8 @@ impl Worker {
         }
         self.deadline = None;
         self.send
-            .send((tick, std::mem::take(&mut self.inputs)))
+            .send(WorkBatch{tick,inputs:std::mem::take(&mut self.inputs),
+                recycled:std::mem::take(&mut self.recycled)})
             .expect("fishery worker exited")
     }
 }
@@ -3294,6 +3395,30 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fish_reply_pool_reuses_initialized_frames_and_bounds_capacity() {
+        let mut pool=FramePool::default();
+        let bytes=Vec::with_capacity(256);
+        let ptr=bytes.as_ptr();
+        pool.give(bytes);
+        let got=pool.take();
+        assert_eq!(got.as_ptr(),ptr);
+        let value=json!({"type":"notice","text":"test"});
+        let encoded=encode_fish_frame(got,&value);
+        assert_eq!(encoded,fish_frame(&value));
+        pool.give(encoded);
+        for _ in 0..1000{pool.give(Vec::with_capacity(MAX_FRAME_CAPACITY));}
+        assert!(pool.bytes<=FRAME_POOL_BUDGET&&pool.buffers.len()<=FRAME_POOL_COUNT);
+        let n=pool.bytes;
+        pool.give(Vec::with_capacity(MAX_FRAME_CAPACITY+1));
+        assert_eq!(pool.bytes,n);
+        let mut game=Fishery::default();let mut rng=SplitMix64(45);
+        game.act(1,dock(),None,Action::Resume{token:None},0,false,&mut rng);
+        for id in [1,99] {
+            assert_eq!(game.player_flags(id),(id,game.role(id),game.boat(id),game.deep(id),game.ferry(id)));
+        }
+    }
+
     #[test]
     fn account_slots_survive_growth_disconnect_and_resume() {
         let mut game=Fishery::default();let mut rng=SplitMix64(45);let at=dock();

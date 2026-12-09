@@ -58,6 +58,7 @@ GROUPS = {
     ],
     "fanout": [{"TIDE_FANOUT": k} for k in ("rayon","fine","weighted")],
     "cache": [{"TIDE_INFO_CACHE": k} for k in ("off","on")],
+    "fish": [{"TIDE_FISH_RECYCLE": k} for k in ("off","on")],
     "packing": [
         {"TIDE_TX_DIRECT_PACK": direct,"TIDE_TX_SIZE_CLASSES": pool,"TIDE_TX_SCATTER": scatter}
         for direct,pool,scatter in [("off","off","off"),("on","off","off"),

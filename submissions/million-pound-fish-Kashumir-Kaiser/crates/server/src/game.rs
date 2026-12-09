@@ -624,12 +624,12 @@ impl World {
             hotspot(&mut self.broadcast, self.tick, &self.big)
         }
         while let Some(reply) = self.fish.reply() {
-            for (id, frame) in reply.frames {
-                if let Some(&slot) = self.ids.get(&id) {
-                    self.views[slot].events.extend_from_slice(&frame)
+            for (id,frame) in &reply.frames {
+                if let Some(&slot)=self.ids.get(id) {
+                    self.views[slot].events.extend_from_slice(frame);
                 }
             }
-            for (id, role, boat, deep, ferry) in reply.players {
+            for &(id,role,boat,deep,ferry) in &reply.players {
                 if let Some(&slot) = self.ids.get(&id) {
                     let p = self.players[slot].as_mut().unwrap();
                     p.role = role;
@@ -638,6 +638,7 @@ impl World {
                     p.ferry = ferry
                 }
             }
+            self.fish.recycle_reply(reply);
             // Extension replies never write player positions or layers.
         }
         self.fish.flush(self.tick);
