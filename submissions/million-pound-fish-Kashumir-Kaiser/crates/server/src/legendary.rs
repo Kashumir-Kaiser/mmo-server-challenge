@@ -44,6 +44,9 @@ pub struct MasteryProof{pub solo:bool,pub phases:u8,pub misses:u8,pub skills:u32
 #[derive(Default,Debug)]
 pub struct Book{stages:[u8;4]}
 impl Book{
+    // Local fixtures only: grant both title seals without awarding trial currency.
+    #[cfg(any(test,feature="devtools"))]
+    pub(crate) fn dev_mastered()->Self{Self{stages:[9;4]}}
     pub fn state(&self,t:&Trial,g:Gate)->u8{
         let stage=self.stages[(t.guest-5) as usize];
         if stage==0{u8::from(g.permits(t))}else{stage}
