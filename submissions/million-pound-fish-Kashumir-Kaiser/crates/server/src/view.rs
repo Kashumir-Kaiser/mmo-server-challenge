@@ -115,19 +115,40 @@ impl CompactRecord {
     #[inline]
     fn order(self)->(u32,u32) {(self.key,self.id)}
 }
+// 20 key bits (640000 cells), 24 identity bits, 20 slot bits. Sorting
+// the unsigned integer orders by cell then identity. Limits apply only
+// to this representation, never to admissions or identity lifetime.
+const PACK_SLOT_BITS:u32=20;
+const PACK_ID_BITS:u32=24;
+const PACK_SLOT_MASK:u64=(1<<PACK_SLOT_BITS)-1;
+const PACK_ID_MASK:u64=(1<<PACK_ID_BITS)-1;
+const PACK_KEY_SHIFT:u32=PACK_SLOT_BITS+PACK_ID_BITS;
+#[inline]
+fn pack_record(r:CompactRecord)->Option<u64> {
+    if r.key>=1<<20 || r.id as u64>PACK_ID_MASK || r.slot as u64>PACK_SLOT_MASK {
+        return None;
+    }
+    Some((u64::from(r.key)<<PACK_KEY_SHIFT)|(u64::from(r.id)<<PACK_SLOT_BITS)|r.slot as u64)
+}
+#[inline]
+fn unpack_record(r:u64)->CompactRecord {
+    CompactRecord{key:(r>>PACK_KEY_SHIFT) as u32,
+        id:((r>>PACK_SLOT_BITS)&PACK_ID_MASK) as u32,slot:(r&PACK_SLOT_MASK) as usize}
+}
+
 #[derive(Clone,Copy,Debug)]
-enum GridRecord { Full, Compact, Incremental }
+enum GridRecord { Full, Compact, Incremental, Packed }
 impl Default for GridRecord {
     fn default()->Self {
         match std::env::var("TIDE_GRID_RECORD").as_deref().unwrap_or("full") {
-            "full"=>Self::Full,"compact"=>Self::Compact,"incremental"=>Self::Incremental,
-            value=>panic!("unknown TIDE_GRID_RECORD={value}; use full, compact or incremental"),
+            "full"=>Self::Full,"compact"=>Self::Compact,"incremental"=>Self::Incremental,"packed"=>Self::Packed,
+            value=>panic!("unknown TIDE_GRID_RECORD={value}; use full, compact, incremental or packed"),
         }
     }
 }
 impl GridRecord {
     fn name(self)->&'static str {
-        match self {Self::Full=>"full",Self::Compact=>"compact",Self::Incremental=>"incremental"}
+        match self {Self::Full=>"full",Self::Compact=>"compact",Self::Incremental=>"incremental",Self::Packed=>"packed"}
     }
 }
 
@@ -415,6 +436,8 @@ pub struct Grid {
     radix_scratch: Vec<Record>,
     compact: Vec<CompactRecord>,
     compact_scratch: Vec<CompactRecord>,
+    packed:Vec<u64>,
+    packed_scratch:Vec<u64>,
     incremental: IncrementalScratch,
     record_mode: GridRecord,
     info_cache: InfoCache,
@@ -453,9 +476,9 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_record(&mut self,name:&str) {
         self.record_mode=match name {"full"=>GridRecord::Full,"compact"=>GridRecord::Compact,
-            "incremental"=>GridRecord::Incremental,_=>panic!("unknown record mode")};
+            "incremental"=>GridRecord::Incremental,"packed"=>GridRecord::Packed,_=>panic!("unknown record mode")};
         // Incremental input must already be sorted by (key,id).
-        self.compact.clear();
+        self.compact.clear();self.packed.clear();
     }
     #[cfg(test)]
     pub(crate) fn force_info_cache(&mut self,on:bool) {
@@ -541,6 +564,29 @@ impl Grid {
     }
     pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
         debug_assert_eq!(players.len(),cold.len());
+        let mut packed_active=false;
+        if matches!(self.record_mode,GridRecord::Packed) {
+            self.packed.clear();
+            packed_active=true;
+            for (slot,p) in players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))) {
+                if let Some(word)=pack_record(CompactRecord::new(slot,p)) {
+                    self.packed.push(word);
+                } else {
+                    // Whole-snapshot fallback avoids merging incompatible
+                    // orders and never truncates an ID or slot.
+                    self.packed.clear();packed_active=false;break;
+                }
+            }
+            if packed_active {
+                match self.sort {
+                    // Key-only stable radix is sufficient for ordinary
+                    // masks. BMI2 needs ascending identity in each cell.
+                    GridSort::Radix if !self.membership.ordered()=>
+                        radix_sort_by_key(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
+                    _=>self.packed.par_sort_unstable(),
+                }
+            }
+        }
         match self.record_mode {
             GridRecord::Full=>{
                 self.records.clear();
@@ -555,7 +601,8 @@ impl Grid {
                     GridSort::Radix=>radix_sort(&mut self.records,&mut self.radix_scratch),
                 }
             }
-            GridRecord::Compact=>{
+            GridRecord::Packed if packed_active=>{},
+            GridRecord::Compact|GridRecord::Packed=>{
                 self.compact.clear();
                 for (slot,p) in players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))) {
                     self.compact.push(CompactRecord::new(slot,p));
@@ -579,6 +626,14 @@ impl Grid {
                 for i in 0..self.records.len() {
                     let p=self.records[i];
                     self.snapshot_record(p,cold);
+                }
+            }
+            GridRecord::Packed if packed_active=>{
+                for i in 0..self.packed.len() {
+                    let r=unpack_record(self.packed[i]);
+                    let p=players[r.slot].as_ref().unwrap();
+                    debug_assert_eq!(r.id,p.id);
+                    self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()},cold);
                 }
             }
             _=>{
@@ -1065,6 +1120,29 @@ mod tests {
                 }
                 assert_eq!(bits,r.bits);
             }
+        }
+    }
+
+    #[test]
+    fn packed_record_roundtrip_and_order() {
+        for key in [0,399,400,639999,(1<<20)-1] {
+            for id in [1,65535,(1<<24)-1] {
+                for slot in [0,100000,(1<<20)-1] {
+                    let r=CompactRecord{key,id,slot};
+                    let got=unpack_record(pack_record(r).unwrap());
+                    assert_eq!((got.key,got.id,got.slot),(key,id,slot));
+                }
+            }
+        }
+        assert!(pack_record(CompactRecord{key:0,id:1<<24,slot:0}).is_none());
+        assert!(pack_record(CompactRecord{key:0,id:1,slot:1<<20}).is_none());
+        let mut rng=tide::rng::SplitMix64(87);
+        let mut values:Vec<_>=(0..10000).map(|slot|CompactRecord{
+            key:rng.below(640000),id:rng.below(1<<24),slot}).collect();
+        let mut words:Vec<_>=values.iter().copied().map(|r|pack_record(r).unwrap()).collect();
+        values.sort_unstable_by_key(|r|(r.key,r.id,r.slot));words.sort_unstable();
+        for (r,w) in values.iter().zip(words) {
+            let a=unpack_record(w);assert_eq!((a.key,a.id,a.slot),(r.key,r.id,r.slot));
         }
     }
 

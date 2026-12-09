@@ -4,7 +4,7 @@
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, or avx512
 //!   TIDE_GRID_SORT comparison (default) or radix (experimental)
 //!   TIDE_GRID_LOOKUP direct (default) or binary
-//!   TIDE_GRID_RECORD full (default), compact, or incremental (experimental)
+//!   TIDE_GRID_RECORD full (default), compact, incremental, or packed (experimental)
 //!   TIDE_INFO_CACHE off (default) or on
 //!   TIDE_MEMBERSHIP mask (default), lanes, word, or word-runs (experimental BMI2)
 //!   TIDE_CELL_BOUNDS off (default) or on (experimental conservative row bands)

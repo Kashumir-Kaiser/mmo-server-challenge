@@ -741,6 +741,7 @@ mod tests {
         let mut baseline=Grid::default();baseline.force_record("full");
         let mut compact=Grid::default();compact.force_record("compact");compact.force_info_cache(true);
         let mut incremental=Grid::default();incremental.force_record("incremental");incremental.force_info_cache(true);
+        let mut packed=Grid::default();packed.force_record("packed");packed.force_info_cache(true);
         for tick in 0..16u32 {
             for p in w.players.iter_mut().flatten() {
                 p.x=5000.+(p.id%10) as f32*5.+(rng.below(10) as f32);
@@ -751,7 +752,11 @@ mod tests {
                 w.join(200+tick,peer.clone(),format!("New{tick}"));
             }
             let mut expected=Vec::new();
-            for grid in [&mut baseline,&mut compact,&mut incremental] {
+            if tick==12 {
+                // Exercise the packed path's wide-ID fallback without losing subjects.
+                w.players[0].as_mut().unwrap().id=1<<24;
+            }
+            for grid in [&mut baseline,&mut compact,&mut incremental,&mut packed] {
                 grid.rebuild(&w.players,&w.cold);
                 let mut actual=grid.wire.clone();actual.sort_unstable();
                 if expected.is_empty(){expected=actual;}else{assert_eq!(actual,expected);}
