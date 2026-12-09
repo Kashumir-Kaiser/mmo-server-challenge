@@ -3,7 +3,7 @@ import rules from './taverns.json' with {type:'json'};
 import {FIELD_GROUNDS,groundPosition,groundKnown,groundRequirement,migrationView,migrationLabel} from './field-ui.js';
 import {ROAMERS,roamerView,roamerTrackLabel} from './roamer-ui.js';
 import {supplyById,validStock,STOCK_MAX} from './supplies-ui.js';
-export const INNS=rules.inns,INN_CHAPTERS=rules.chapters;
+export const INNS=rules.inns,INN_CHAPTERS=rules.chapters,RELATIONSHIPS=rules.relationships;
 const U32=0xffffffff,integer=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
 export const innPosition=d=>({x:(d.cell[0]+.5)*25,y:(d.cell[1]+.5)*25});
 export const innWindow=tick=>Math.floor(tick/rules.window_ticks);
@@ -11,7 +11,18 @@ export function innNear(x,y,layer){
  return INNS.find(d=>{const p=innPosition(d);return layer===d.layer&&(x-p.x)**2+(y-p.y)**2<=rules.radius**2;})??null;
 }
 export function validInnBoard(b){
- return !!b&&integer(b.inn,INNS.length-1)&&integer(b.request,U32)&&integer(b.window,innWindow(U32))&&integer(b.standing,99)&&integer(b.charts,15)&&integer(b.grounds,15)&&typeof b.served==='boolean';
+ return !!b&&integer(b.inn,INNS.length-1)&&integer(b.request,U32)&&integer(b.window,innWindow(U32))&&integer(b.standing,99)&&integer(b.charts,15)&&integer(b.grounds,15)&&typeof b.served==='boolean'&&validFavor(b);
+}
+export function validFavor(b){
+ const v=b.favor,d=INNS[b.inn];
+ if(!d||!Array.isArray(v)||v.length!==4||!integer(v[0],3)||!integer(v[1],7)||!integer(v[2],3)||!integer(v[3],U32))return false;
+ return v[1]===b.inn?v[0]<3&&v[2]<=d.favors[v[0]].goal:v[2]===0;
+}
+export function favorState(d,b,m){
+ if(!d||!b)return {ready:false,abandon:false,reason:'Reading friendship records…'};
+ const [stage,active,count,revision]=b.favor,f=d.favors[stage],mine=active===d.id;
+ const reason=!f?'All personal stories completed':!m?.boat?'Earn the skiff license':mine?(count>=f.goal?'Ready to claim':'Complete the fishing favor'):active!==7?'Active favor at '+INNS[active].name:b.standing<f.standing?'Earn '+f.standing+' local standing':'Ready to accept';
+ return {stage,active,count,revision,f,ready:reason==='Ready to claim'||reason==='Ready to accept',action:mine?'claim':'accept',abandon:!!m?.boat&&!!f&&mine,reason};
 }
 export function chartState(d,b,m){
  if(!d?.region)return {ready:false,reason:'No survey for starter waters'};
@@ -64,6 +75,18 @@ export function createTavernUI($,send,clock=()=>performance.now()){
    $('inn-chart-clue').textContent=g.clue+' · '+groundRequirement(g);
    $('inn-buy-chart').disabled=!!pending||!st.ready;
   }
+  const fs=favorState(active,board,inventory),stage=fs.stage??0,f=fs.f;
+  $('inn-friendship').textContent=board?RELATIONSHIPS[stage]+' · '+stage+' / 3 stories':'Synchronizing friendship';
+  $('inn-favor-title').textContent=f?.title??(board?'Personal stories complete':'Personal favor');
+  $('inn-favor-story').textContent=f?.brief??'';
+  const names=['','Ternhaven Silverfin','Copper Bream','Reef Spineback','Moonstripe Bass','Bronze Dragon Carp','Emberfin Carp','Crimson Hornfish','Cloudveil Koi','Silver Taiji Koi','Moon Mirrorfish','Jade Shoalfish','Lantern Ray','Emerald Shellback','Slate Mackerel','Thunderjaw Pike','Stormcrest Shark'];
+  $('inn-favor-objective').textContent=f?'Personally win '+f.goal+' '+names[f.species]+' catch'+(f.goal===1?'':'es')+' of at least '+f.weight.toLocaleString()+' lb each, with at most '+f.max_misses+' failed check'+(f.max_misses===1?'':'s')+' per catch. '+(active.region?'Ordinary and tide specimens count. ':'')+(fs.active===active.id?'Progress '+fs.count+' / '+f.goal+'.':''):'';
+  $('inn-favor-reward').textContent=f?'Reward: '+f.coins+' coins + '+f.materials+' materials · '+fs.reason:fs.reason;
+  $('inn-favor-memory').textContent=stage>0?active.favors[stage-1].complete:'';
+  $('inn-favor-action').hidden=!!board&&!f;
+  $('inn-favor-action').textContent=fs.action==='claim'?'Claim favor reward':'Accept personal favor';
+  $('inn-favor-action').disabled=!!pending||!fs.ready;
+  $('inn-favor-abandon').hidden=!fs.abandon;$('inn-favor-abandon').disabled=!!pending||!fs.abandon;
   $('inn-refresh').disabled=!!pending;
  }
  function ask(op,args={}){
@@ -73,6 +96,11 @@ export function createTavernUI($,send,clock=()=>performance.now()){
  function refresh(){if(!active||pending)return false;lastWindow=Math.max(lastWindow,innWindow(tick));return ask('tavern_board');}
  function buyChart(){return chartState(active,board,inventory).ready&&ask('buy_chart');}
  function buyMeal(){return mealState(active,board,inventory,stock).ready&&ask('buy_inn_meal',{window:board.window,revision:stock.revision});}
+ function favor(abandon=false){
+  const st=favorState(active,board,inventory);
+  if(abandon?!st.abandon:!st.ready)return false;
+  return ask('inn_favor',{stage:st.stage,revision:st.revision,action:abandon?'abandon':st.action});
+ }
  function receive(m){
   if(!active||!pending||!validInnBoard(m)||m.inn!==active.id||m.request!==pending.request)return false;
   board=m;pending=null;lastWindow=Math.max(lastWindow,m.window);intel(m.charts);setGrounds(m.grounds);$('inn-feedback').textContent='Inn records updated.';render();return true;
@@ -90,9 +118,9 @@ export function createTavernUI($,send,clock=()=>performance.now()){
  }
  function close(){active=null;board=null;pending=null;stamp='';}
  function open(d,m,t){close();if(!d)return;active=d;inventory=m;tick=t;lastWindow=-1;refresh();update(t);}
- $('inn-buy-chart').onclick=buyChart;$('inn-buy-meal').onclick=buyMeal;$('inn-refresh').onclick=refresh;
+ $('inn-buy-chart').onclick=buyChart;$('inn-buy-meal').onclick=buyMeal;$('inn-refresh').onclick=refresh;$('inn-favor-action').onclick=()=>favor();$('inn-favor-abandon').onclick=()=>favor(true);
  renderSurveys();
- return {open,close,refresh,buyChart,buyMeal,receive,intel,setGrounds,notice,tick:update,charts:()=>charts,
+ return {open,close,refresh,buyChart,buyMeal,favor,receive,intel,setGrounds,notice,tick:update,charts:()=>charts,
   target:()=>surveyTarget(Number(selector.value),charts,grounds),current:()=>active,
   reset(){close();inventory=null;stock=null;charts=0;grounds=0;renderSurveys();},
   inventory(m){inventory=m;render();},supplies(s){if(!validStock(s)||stock&&s.revision<stock.revision)return false;stock=s;render();return true;}
