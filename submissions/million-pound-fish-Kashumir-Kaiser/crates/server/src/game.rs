@@ -30,6 +30,7 @@ pub struct Player {
     shared: Peer,
     use_total: u64,
     last_use: Option<u32>,
+    chat_attempt:Option<u32>,
     boat: bool,
     deep: bool,
     ferry: bool,
@@ -57,6 +58,7 @@ pub struct World {
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
+    chat_ingress:crate::chat::Ingress,
     players: Vec<Option<Player>>,
     views: Vec<View>,
     free: Vec<usize>,
@@ -99,6 +101,7 @@ impl World {
                     .unwrap()
                     .as_nanos() as u64,
             ),
+            chat_ingress:Default::default(),
             players: vec![],
             views: vec![],
             free: vec![],
@@ -146,6 +149,7 @@ impl World {
             shared: peer,
             use_total: 0,
             last_use: None,
+            chat_attempt:None,
             boat: false,
             deep: false,
             ferry: false,
@@ -227,6 +231,17 @@ impl World {
                 let Some(action) = crate::fish::command(&bytes) else {
                     return;
                 };
+                if let crate::fish::Action::Chat{channel,party,request,text}=action{
+                    // Per-connection and per-tick admission before any
+                    // spatial query or worker allocation. Floods are dropped.
+                    if !self.chat_ingress.allow(&mut p.chat_attempt,self.tick){return;}
+                    let name=p.name.clone();
+                    let nearby=if channel==crate::chat::Channel::Local{
+                        self.grid.chat_near(&self.players,id,place.x,place.y,place.layer)
+                    }else{Vec::new()};
+                    self.fish.inputs.push(Input::Chat(crate::chat::Submission{sender:id,name,channel,party,request,text,nearby}));
+                    return;
+                }
                 #[cfg(feature="devtools")]
                 if let crate::fish::Action::DevSpeed{multiplier}=&action{
                     if !crate::dev::enabled(){return;}
@@ -422,6 +437,23 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
 mod tests {
     use super::*;
     use crate::net::ConnShared;
+    #[test]
+    fn chat_grid_checks_actual_layer_range_and_stale_slots_and_caps_crowds(){
+        let mut w=World::new(42,TerrainMap::open());
+        for id in 1..=32{
+            w.join(id,Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()})),format!("Test{id}"));
+            let p=w.players[(id-1) as usize].as_mut().unwrap();p.x=1000.+id as f32;p.y=1000.;p.layer=0;
+        }
+        w.grid.rebuild(&w.players);
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,0),(2..=25).collect::<Vec<_>>());
+        w.players[1].as_mut().unwrap().layer=1;
+        w.players[2].as_mut().unwrap().x=1101.01;
+        w.players[3].as_mut().unwrap().id=99;
+        let list=w.grid.chat_near(&w.players,1,1001.,1000.,0);
+        assert_eq!(list.len(),24);assert!(!list.contains(&2)&&!list.contains(&3)&&!list.contains(&4)&&!list.contains(&99));
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),vec![2]);
+        assert!(w.grid.chat_near(&w.players,1,5000.,5000.,0).is_empty());
+    }
     #[test]
     fn cross_layer_visibility_and_churn() {
         let mut w = World::new(42, TerrainMap::open());
