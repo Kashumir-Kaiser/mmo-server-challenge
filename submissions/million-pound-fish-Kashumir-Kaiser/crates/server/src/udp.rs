@@ -41,6 +41,7 @@ const SOCK_BUF: usize = 32 << 20;
 struct UdpTuning {
     lazy_limits:bool,
     early_unlock:bool,
+    sharded_pool:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -50,7 +51,8 @@ impl UdpTuning {
                 value=>panic!("unknown {name}={value}; use off or on"),
             }
         }
-        Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK")}
+        Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK"),
+            sharded_pool:flag("TIDE_TX_SHARDED_POOL")}
     }
 }
 static TUNING:OnceLock<UdpTuning>=OnceLock::new();
@@ -109,6 +111,50 @@ static SENDERS: OnceLock<Vec<std::sync::mpsc::Sender<Vec<Out>>>> = OnceLock::new
 /// Buffers coming back from sender threads, for the fan-out workers to reuse.
 static RETURNED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
+// One recycle cache per asynchronous sender. A worker refills from the
+// sender associated with its socket, and uses try_lock so a recycling
+// operation never stalls its fan-out on that lock. All retained allocations
+// have bounded capacity; reliable data itself is never discarded here.
+const RECYCLE_BUDGET:usize=64<<20;
+const MAX_RECYCLED_BATCHES:usize=64;
+struct RecyclePool {
+    buffers:Vec<Vec<u8>>,
+    batches:Vec<Vec<Out>>,
+    bytes:usize,
+    limit:usize,
+}
+impl RecyclePool {
+    fn new(limit:usize)->Self {
+        Self{buffers:Vec::new(),batches:Vec::new(),bytes:0,limit}
+    }
+    fn give(&mut self,mut batch:Vec<Out>) {
+        for out in batch.drain(..) {
+            if let Some(buf)=out.buf.recycle() {
+                let cap=buf.capacity();
+                if self.buffers.len()<4096 && cap<=self.limit.saturating_sub(self.bytes) {
+                    self.bytes+=cap;self.buffers.push(buf);
+                }
+            }
+        }
+        if self.batches.len()<MAX_RECYCLED_BATCHES && batch.capacity()<=2*BATCH {
+            self.batches.push(batch);
+        }
+    }
+    fn refill(&mut self,local:&mut Vec<Vec<u8>>) {
+        for _ in 0..BATCH {
+            let Some(buf)=self.buffers.pop()else{break;};
+            self.bytes-=buf.capacity();
+            local.push(buf);
+        }
+    }
+    fn batch(&mut self)->Option<Vec<Out>> {self.batches.pop()}
+}
+static RECYCLE:OnceLock<Vec<Mutex<RecyclePool>>>=OnceLock::new();
+fn recycle_pool(sock:usize)->Option<&'static Mutex<RecyclePool>> {
+    let pools=RECYCLE.get()?;
+    pools.get(sock%pools.len())
+}
+
 pub fn start(
     bind: &str,
     ports: std::ops::Range<u16>,
@@ -117,6 +163,10 @@ pub fn start(
 ) -> std::io::Result<Vec<Arc<IoHandle>>> {
     eprintln!("udp tuning {:?}",tuning());
     if senders > 0 {
+        if tuning().sharded_pool {
+            let pools=(0..senders).map(|_|Mutex::new(RecyclePool::new(RECYCLE_BUDGET/senders))).collect();
+            RECYCLE.set(pools).map_err(|_|std::io::Error::other("udp recycle pools already started"))?;
+        }
         let mut txs = Vec::new();
         for i in 0..senders {
             let (tx, rx) = std::sync::mpsc::channel::<Vec<Out>>();
@@ -133,9 +183,13 @@ pub fn start(
                         if dropped > 0 {
                             st.tx_drops.fetch_add(dropped as u64, Ordering::Relaxed);
                         }
-                        let mut r = RETURNED.lock().unwrap();
-                        if r.len() < 1 << 16 {
-                            r.extend(q.drain(..).filter_map(|o| o.buf.recycle()));
+                        if let Some(pool)=recycle_pool(sock) {
+                            pool.lock().unwrap().give(q);
+                        }else{
+                            let mut r=RETURNED.lock().unwrap();
+                            if r.len()<1<<16 {
+                                r.extend(q.drain(..).filter_map(|o|o.buf.recycle()));
+                            }
                         }
                     }
                 })?;
@@ -634,13 +688,16 @@ const BATCH: usize = 32;
 const MAX_SEGS: usize = 40;
 
 impl Tx {
-    fn buf(&mut self) -> Vec<u8> {
+    fn buf(&mut self,sock:usize) -> Vec<u8> {
         if self.pool.is_empty() && SENDERS.get().is_some() {
-            // refill from what the sender threads have finished with
-            let mut r = RETURNED.lock().unwrap();
-            let n = r.len().min(BATCH);
-            let at = r.len() - n;
-            self.pool.extend(r.drain(at..));
+            if let Some(pool)=recycle_pool(sock) {
+                if let Ok(mut pool)=pool.try_lock() {pool.refill(&mut self.pool);}
+            }else{
+                let mut r=RETURNED.lock().unwrap();
+                let n=r.len().min(BATCH);
+                let at=r.len()-n;
+                self.pool.extend(r.drain(at..));
+            }
         }
         let mut b = self
             .pool
@@ -663,8 +720,11 @@ impl Tx {
             return;
         }
         if let Some(senders) = SENDERS.get() {
-            let q = std::mem::replace(&mut self.queues[sock], Vec::with_capacity(BATCH));
-            let _ = senders[sock % senders.len()].send(q);
+            let replacement=recycle_pool(sock)
+                .and_then(|pool|pool.try_lock().ok().and_then(|mut pool|pool.batch()))
+                .unwrap_or_else(||Vec::with_capacity(BATCH));
+            let q=std::mem::replace(&mut self.queues[sock],replacement);
+            let _=senders[sock%senders.len()].send(q);
             return;
         }
         let mut q = std::mem::take(&mut self.queues[sock]);
@@ -1031,7 +1091,7 @@ pub fn send_tick(
     let hdr = (s.id, st.recv_next, tick, st.next_seq);
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
-        let mut pk = Packer::new(tx.buf(), hdr);
+        let mut pk = Packer::new(tx.buf(s.sock), hdr);
         for m in st.out.iter_mut() {
             if m.sent_tick != NEVER && tick.wrapping_sub(m.sent_tick) < RESEND_TICKS {
                 continue;
@@ -1233,6 +1293,24 @@ mod packing_tests {
             actual.unrel(&tail);
             assert_eq!(actual.finish(),reference.finish(),"trial {trial}");
         }
+    }
+
+    #[test]
+    fn sharded_recycle_retains_only_bounded_capacity_and_reuses_batch() {
+        let mut pool=RecyclePool::new(4096);
+        let addr="127.0.0.1:7000".parse().unwrap();
+        let mut batch=Vec::with_capacity(BATCH);
+        for size in [1024,2048,4096] {
+            batch.push(Out{sock:0,addr,buf:PacketBuf::Own(Vec::with_capacity(size)),segs:1});
+        }
+        let ptr=batch.as_ptr();
+        pool.give(batch);
+        assert_eq!(pool.bytes,3072);
+        let reused=pool.batch().unwrap();
+        assert_eq!(reused.as_ptr(),ptr);assert!(reused.is_empty());
+        let mut local=Vec::new();pool.refill(&mut local);
+        assert_eq!(local.len(),2);assert_eq!(pool.bytes,0);
+        assert!(pool.buffers.is_empty());
     }
 
     #[test]

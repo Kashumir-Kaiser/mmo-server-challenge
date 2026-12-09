@@ -61,6 +61,11 @@ Integrated: Linux batched receive, allocation-free reliable parsing, fixed send 
 - `TIDE_TX_EARLY_UNLOCK=on` releases the session mutex as soon as the reliable prefix has been copied and resend ticks updated; immutable STATE and TICK_END packing and final segment header patching happen outside it. The ack/sequence header is the same snapshot captured under the lock. Existing later release is default.
 - `TIDE_RX_WIDTH=1..64` selects the actual Linux receive batch width (default 16), retaining the full 64 KiB buffer per slot, original datagram boundaries and recv_from fallback. Wider batches trade syscall frequency for descriptor setup, receive working set and scheduling delay. Bench profiles rx-width-8/32/64, rx-lazy-limits and tx-early-unlock. Native performance selection deferred to the cloud.
 
+## V1 continuation: sharded asynchronous send recycling
+
+- `TIDE_TX_SHARDED_POOL=on` (off default, requires --senders > 0). Shard returned packet buffers by their owning sender, refill the fan-out worker's existing local pool in batches, and recycle the drained Vec<Out> allocation itself. Producer refill/replacement use try_lock and fall back to allocating if busy; the sender takes one recycle lock per completed batch. Packet buffers retained in the shared recycle caches have a 64 MiB aggregate capacity budget and per-shard count limit, plus at most 64 batch-vector allocations per shard. Worker-local pools retain their existing policy. This budget does not bound queued live traffic or reliable backlog. Shared GSO buffer ownership is unchanged.
+- Benchmark profiles tx-sharded-pool and udp-combined; use the same positive --senders count for control and treatment, e.g. --senders 2. With inline sends (default 0), the recycle toggle has no effect. Shard imbalance and try-lock allocation fallback can offset savings; select after cloud measurement. Existing unbounded async channel unchanged.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

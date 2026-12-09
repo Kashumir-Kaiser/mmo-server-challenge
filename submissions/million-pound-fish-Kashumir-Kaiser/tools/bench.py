@@ -20,7 +20,7 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon",
-           "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off"}
+           "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -34,6 +34,9 @@ PROFILES = {
     "rx-width-64": {"TIDE_RX_WIDTH": "64"},
     "rx-lazy-limits": {"TIDE_RX_LAZY_LIMITS": "on"},
     "tx-early-unlock": {"TIDE_TX_EARLY_UNLOCK": "on"},
+    "tx-sharded-pool": {"TIDE_TX_SHARDED_POOL": "on"},
+    "udp-combined": {"TIDE_RX_WIDTH": "32", "TIDE_RX_LAZY_LIMITS": "on",
+                     "TIDE_TX_EARLY_UNLOCK": "on", "TIDE_TX_SHARDED_POOL": "on"},
     "movement-reference": {"TIDE_MOVEMENT": "reference"},
     "sim-active": {"TIDE_SIM_ITER": "active"},
     "sim-adaptive": {"TIDE_SIM_ITER": "adaptive"},
