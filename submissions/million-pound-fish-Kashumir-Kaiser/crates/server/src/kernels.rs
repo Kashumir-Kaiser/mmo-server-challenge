@@ -214,7 +214,7 @@ mod x86 {
                     xs=in(reg)xs,ys=in(reg)ys,px=in(ymm_reg)px,py=in(ymm_reg)py,r=in(ymm_reg)r,
                     x0=out(ymm_reg)_,y0=out(ymm_reg)_,x1=out(ymm_reg)_,y1=out(ymm_reg)_,
                     a=lateout(reg)a,c=lateout(reg)c,
-                    options(nostack,readonly,preserves_flags),
+                    options(nostack,readonly),
                 );
                 let mask=(a|(c<<8)) as u16;
                 return (mask,mask);
@@ -246,7 +246,7 @@ mod x86 {
                 r=in(ymm_reg)r,e=in(ymm_reg)e,
                 x0=out(ymm_reg)_,y0=out(ymm_reg)_,x1=out(ymm_reg)_,y1=out(ymm_reg)_,
                 a=lateout(reg)a,b=lateout(reg)b,c=lateout(reg)c,d=lateout(reg)d,
-                options(nostack,readonly,preserves_flags),
+                options(nostack,readonly),
             );
             let outer=(a|(c<<8)) as u16;
             return (outer,((b|(d<<8)) as u16)&outer);
@@ -266,7 +266,7 @@ mod x86 {
                 "vmovmskps {a:e}, {x}",
                 xs=in(reg)xs,ys=in(reg)ys,px=in(ymm_reg)px,py=in(ymm_reg)py,r=in(ymm_reg)r,
                 x=out(ymm_reg)_,y=out(ymm_reg)_,a=lateout(reg)a,
-                options(nostack,readonly,preserves_flags),
+                options(nostack,readonly),
             );
             return (a as u16,a as u16);
         }
@@ -284,7 +284,7 @@ mod x86 {
             "vmovmskps {b:e}, {x}",
             xs=in(reg)xs,ys=in(reg)ys,px=in(ymm_reg)px,py=in(ymm_reg)py,r=in(ymm_reg)r,e=in(ymm_reg)e,
             x=out(ymm_reg)_,y=out(ymm_reg)_,a=lateout(reg)a,b=lateout(reg)b,
-            options(nostack,readonly,preserves_flags),
+            options(nostack,readonly),
         );
         (a as u16,(b&a) as u16)
     }
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn optimized_tail_and_entry_radius_boundaries() {
-        for name in ["scalar","avx2","avx512"] {
+        for name in ["scalar","avx2","avx2-asm","avx512"] {
             let Ok(kernel) = Dispatch::select(name) else { continue };
             for n in 0..=LANES {
                 // Separate exact-size allocations, including partial vectors.
