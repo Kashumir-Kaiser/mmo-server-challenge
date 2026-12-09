@@ -489,3 +489,6 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 
 /* Stage 8.7: compact, event-driven allied technique preparation display. */
 #crew-resonance{margin-top:6px;padding:5px 6px;border-top:1px solid #759b91;color:#c7dfcd;font-size:10px;line-height:1.25}#crew-resonance strong{color:#f1cf9a}#crew-resonance p{margin:2px 0;overflow-wrap:anywhere}#crew-resonance small{font-size:10px;color:#bed2d1}#crew-last{color:#e3ca8d}#crew-recipes .fitting-card p{font-size:.76rem;line-height:1.35;margin:4px 0}
+
+/* Stage 8.8: compact expedition progress and charter controls. */
+#contract-run{margin:4px 0 0;font-size:10px;line-height:1.3;color:#f1cf9a;border-top:1px solid #759b91;padding-top:4px}#contract-details #contract-current{display:block;margin:5px 0;color:#e8cb94}#contract-details p{overflow-wrap:anywhere}
