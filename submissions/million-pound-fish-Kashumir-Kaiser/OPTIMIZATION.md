@@ -21,6 +21,11 @@ Integrated: Linux batched receive, allocation-free reliable parsing, fixed send 
 - Ordinary multiplayer encounters with no personalized combat, contract, mastery or crew-plan fields now encode the shared fight frame once, copy for earlier recipients and move the last buffer. Personalized fields retain separate encoding, and skill messages retain their interleaved ordering.
 - Static field audit matched all 29 inventory keys and 21 fight keys against the previous V1 builders. Added Rust reference-builder and wire-frame differential tests, including existing payload-limit tests. The tests are not executed here because Cargo and direct git network access are unavailable. No official benchmark gain is claimed.
 
+## V1 continuation: dense account slots and combat lookup
+
+- `a2062fe`: retain persistent token identity and existing social APIs, but resolve the token to an integer account slot at session creation. Account records use a dense vector, online status is indexed, and 94 direct gear accesses avoid a second string hash. Slots are never reused while the saved account exists; duplicate login and waiting/retry rules remain. The worker retains one lazily opened OS entropy descriptor and retries a random-token collision without weakening randomness or changing the 32-character format. Added growth/reconnect/unknown-token regression coverage. Dense-vector growth can move the large records, so measure join bursts and resident memory before considering chunked storage.
+- Combat catalog compiled once from the existing JSON into 256 indexed optional profiles with bounded phase/attack arrays. The previous profile validation, family mapping, dynamic intensity, phase clamp and turn arithmetic remain. The independent JS model checked all 256 species IDs and 252,000 attack combinations, including maximum u32 turns. Added equivalent Rust tests. No compiled server performance result claimed; Rust tests and official benchmarks remain pending.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

@@ -21,8 +21,17 @@ struct ProfileDef {
 }
 #[derive(Deserialize)]
 struct Catalog { profiles:Vec<ProfileDef> }
-fn catalog()->&'static Catalog{
-    static DATA:OnceLock<Catalog>=OnceLock::new();
+// Compile the catalog into a bounded direct index at first use. No profile
+// searches, phase Vec indirection or heap-allocated patterns in a round.
+#[derive(Clone,Copy)]
+struct CompiledProfile {
+    intensity: u8,
+    phase_count: u8,
+    lengths: [u8;5],
+    phases: [[Attack;4];5],
+}
+fn catalog()->&'static [Option<CompiledProfile>;256]{
+    static DATA:OnceLock<[Option<CompiledProfile>;256]>=OnceLock::new();
     DATA.get_or_init(||{
         let c:Catalog=serde_json::from_str(include_str!("../../../web/combat.json")).expect("combat catalog");
         let mut seen=0u64;
@@ -34,7 +43,17 @@ fn catalog()->&'static Catalog{
             assert!(p.phases.iter().all(|v|!v.is_empty()&&v.len()<=4&&v.iter().all(|&a|a!=Attack::Steady)));
         }
         assert_eq!(c.profiles.len(),37);
-        c
+        let mut table=[None;256];
+        for p in c.profiles {
+            let mut compiled=CompiledProfile{intensity:p.intensity,phase_count:p.phases.len() as u8,lengths:[0;5],phases:[[Attack::Steady;4];5]};
+            assert!(p.phases.len()<=compiled.phases.len());
+            for (i,pattern) in p.phases.into_iter().enumerate() {
+                compiled.lengths[i]=pattern.len() as u8;
+                compiled.phases[i][..pattern.len()].copy_from_slice(&pattern);
+            }
+            table[p.species as usize]=Some(compiled);
+        }
+        table
     })
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -42,7 +61,7 @@ pub struct Profile { pub intensity:u8, species:u8 }
 impl Profile {
     pub fn for_species(species:u8)->Option<Self>{
         let species=crate::species::family(species);
-        catalog().profiles.iter().find(|p|p.species==species).map(|p|Self{species,intensity:p.intensity})
+        catalog()[species as usize].as_ref().map(|p|Self{species,intensity:p.intensity})
     }
     // No RNG calls: check seeds, catch weights and competition randomness
     // remain unchanged. A counter is always followed by a steady round.
@@ -51,9 +70,9 @@ impl Profile {
         let interval=if ascended||self.species==crate::species::LEVIATHAN&&phase>=3{2}else{3};
         let offset=if interval==2{1}else if self.intensity>=3{2}else{1};
         if turn%interval!=offset{return Attack::Steady;}
-        let def=catalog().profiles.iter().find(|p|p.species==self.species).unwrap();
-        let pattern=&def.phases[(phase as usize).min(def.phases.len()-1)];
-        pattern[(turn/interval) as usize%pattern.len()]
+        let def=catalog()[self.species as usize].as_ref().expect("validated combat profile");
+        let phase=(phase as usize).min(def.phase_count as usize-1);
+        def.phases[phase][(turn/interval) as usize%def.lengths[phase] as usize]
     }
 }
 #[derive(Clone,Copy,Debug,Serialize)]
@@ -192,6 +211,35 @@ pub struct Resolution{pub pulls:u32,pub score_pct:u32,pub damage:u8}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn indexed_combat_catalog_matches_original_for_every_species_and_attack_cycle() {
+        let original:Catalog=serde_json::from_str(include_str!("../../../web/combat.json")).unwrap();
+        for species in 0..=u8::MAX {
+            let family=crate::species::family(species);
+            let reference=original.profiles.iter().find(|p|p.species==family);
+            let actual=Profile::for_species(species);
+            assert_eq!(actual.is_some(),reference.is_some());
+            let (Some(mut profile),Some(def))=(actual,reference) else {continue;};
+            assert_eq!(profile.intensity,def.intensity);
+            for intensity in 1..=4 {
+                profile.intensity=intensity;
+                for phase in [0,1,2,3,4,5,u8::MAX] {
+                    for ascended in [false,true] {
+                        for turn in (0..=96u32).chain([u32::MAX-2,u32::MAX-1,u32::MAX]) {
+                            let interval=if ascended||family==crate::species::LEVIATHAN&&phase>=3{2}else{3};
+                            let offset=if interval==2{1}else if intensity>=3{2}else{1};
+                            let expected=if turn%interval!=offset {Attack::Steady}else{
+                                let pattern=&def.phases[(phase as usize).min(def.phases.len()-1)];
+                                pattern[(turn/interval) as usize%pattern.len()]
+                            };
+                            assert_eq!(profile.attack_variant(phase,turn,ascended),expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn mutated_attacks_counter_and_recover_once_without_reviving(){
         let p=Profile::for_species(41).unwrap();assert_eq!(p.intensity,3);
