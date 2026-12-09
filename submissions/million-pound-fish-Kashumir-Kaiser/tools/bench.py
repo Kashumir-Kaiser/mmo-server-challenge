@@ -494,11 +494,12 @@ def run_case(args, profile, seed, out):
     # Never let the caller's previous A/B settings leak into a new trial.
     for k in DEFAULT:
         env.pop(k, None)
+    anchor = {**DEFAULT, **args.config_settings}
     if profile == "baseline":
         settings = ({} if args.baseline_profile is None else
-                    {**DEFAULT, **PROFILES[args.baseline_profile]})
+                    {**anchor, **PROFILES[args.baseline_profile]})
     else:
-        settings = {**DEFAULT, **PROFILES[profile]}
+        settings = {**anchor, **PROFILES[profile]}
     settings.update(dict(args.baseline_setting if profile == "baseline" else args.setting))
     # Allocator experiments are server-only. Clear inherited preload
     # so the unmodified load generator is not accidentally changed.
@@ -611,6 +612,24 @@ def runtime_setting(value):
         raise argparse.ArgumentTypeError("expected a supported TIDE_* KEY=VALUE")
     return key, val
 
+def read_tuning_config(path):
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("expected JSON object")
+    cfg = raw.get("config", raw)
+    if not isinstance(cfg, dict) or set(cfg) != {"settings", "workers", "senders"}:
+        raise ValueError("expected settings, workers and senders")
+    settings = cfg["settings"]
+    if not isinstance(settings, dict) or set(settings) != set(DEFAULT):
+        raise ValueError("saved runtime registry differs from current registry")
+    for k, v in settings.items():
+        if not isinstance(v, str) or not v or "\n" in v or "\r" in v:
+            raise ValueError(f"invalid saved runtime setting: {k}")
+    for k, minimum in (("workers", 1), ("senders", 0)):
+        if type(cfg[k]) is not int or cfg[k] < minimum:
+            raise ValueError(f"invalid saved {k}")
+    return cfg
+
 def positive(s):
     n = int(s)
     if n < 1:
@@ -648,6 +667,8 @@ def main():
     p.add_argument("--bot-cpus", help="taskset CPU list for the load generator")
     for role in ("fan","io","send","sim","fish"):
         p.add_argument("--pin-"+role, help="server role-specific CPU list (Linux)")
+    p.add_argument("--config", type=Path,
+                   help="saved tune.py config; profiles and explicit settings override")
     p.add_argument("--server", type=Path, default=ENTRY / "target/release/tide-server")
     p.add_argument("--baseline-server", type=Path)
     p.add_argument("--setting", action="append", type=runtime_setting, default=[],
@@ -680,6 +701,17 @@ def main():
         return 0
     if not sys.platform.startswith("linux"):
         p.error("use Linux or WSL2 for this runner")
+    args.config_settings = {}
+    if args.config is not None:
+        try:
+            cfg = read_tuning_config(args.config)
+        except (OSError, ValueError) as e:
+            p.error(f"cannot load --config: {e}")
+        args.config_settings = cfg["settings"]
+        if args.workers is None:
+            args.workers = cfg["workers"]
+        if args.senders is None:
+            args.senders = cfg["senders"]
     if args.port > 65520 or (args.senders is not None and args.senders < 0):
         p.error("port must leave room for 16 sockets; senders cannot be negative")
     if len(set(args.seeds)) != len(args.seeds) or len(set(args.profiles)) != len(args.profiles):
