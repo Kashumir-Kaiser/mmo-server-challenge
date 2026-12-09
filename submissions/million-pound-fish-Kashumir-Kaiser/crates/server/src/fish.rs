@@ -318,7 +318,17 @@ fn token() -> String {
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))
         .expect("OS random");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    encode_token(buf)
+}
+// Keep the exact lowercase 32-character token encoding without 16 temporary Strings.
+fn encode_token(raw: [u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(32);
+    for b in raw {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 15) as usize]);
+    }
+    String::from_utf8(out).expect("ASCII hex")
 }
 // Per-account four-check shuffle bag. Kind 1 (Trace) is retired.
 // Across catches and boss phases,
@@ -473,6 +483,101 @@ const FLOW_TEMPLATES: [[u8; 18]; 12] = [
     [4, 9, 11, 15, 14, 13, 12, 8, 4, 5, 9, 10, 6, 7, 3, 2, 1, 0],
     [4, 10, 14, 15, 11, 7, 3, 2, 1, 0, 4, 5, 6, 10, 9, 13, 12, 8],
 ];
+// There are exactly 12 templates x 8 symmetries. Precompute the board's
+// endpoint colors and opposite endpoints at compile time (~3 KiB).
+// No runtime transform, scan of endpoint pairs or division for adjacency.
+const FLOW_COUNT: usize = FLOW_TEMPLATES.len() * 8;
+#[derive(Clone, Copy)]
+struct FlowBoard {
+    color: [u8;16],
+    target: [u8;16],
+}
+const fn transform_cell(cell: u8, symmetry: usize) -> u8 {
+    let mut x = cell % 4;
+    let mut y = cell / 4;
+    if symmetry & 4 != 0 { x = 3 - x; }
+    let mut i = 0;
+    while i < (symmetry & 3) {
+        let old_x = x;
+        x = 3 - y;
+        y = old_x;
+        i += 1;
+    }
+    y * 4 + x
+}
+const fn flow_boards() -> [FlowBoard; FLOW_COUNT] {
+    let empty = FlowBoard { color: [3;16], target: [0;16] };
+    let mut boards = [empty; FLOW_COUNT];
+    let mut n = 0;
+    while n < FLOW_COUNT {
+        let t = FLOW_TEMPLATES[n % FLOW_TEMPLATES.len()];
+        let symmetry = n / FLOW_TEMPLATES.len();
+        let a = t[0] as usize;
+        let b = t[1] as usize;
+        let pairs = [[t[2],t[a+1]],[t[a+2],t[b+1]],[t[b+2],t[17]]];
+        let mut c = 0;
+        while c < 3 {
+            let p = transform_cell(pairs[c][0],symmetry) as usize;
+            let q = transform_cell(pairs[c][1],symmetry) as usize;
+            boards[n].color[p] = c as u8;
+            boards[n].color[q] = c as u8;
+            boards[n].target[p] = q as u8;
+            boards[n].target[q] = p as u8;
+            c += 1;
+        }
+        n += 1;
+    }
+    boards
+}
+const FLOW_BOARDS: [FlowBoard; FLOW_COUNT] = flow_boards();
+
+const fn neighbor_masks() -> [u16;16] {
+    let mut masks = [0u16;16];
+    let mut c = 0usize;
+    while c < 16 {
+        if c % 4 != 0 { masks[c] |= 1 << (c - 1); }
+        if c % 4 != 3 { masks[c] |= 1 << (c + 1); }
+        if c >= 4 { masks[c] |= 1 << (c - 4); }
+        if c < 12 { masks[c] |= 1 << (c + 4); }
+        c += 1;
+    }
+    masks
+}
+const NEIGHBORS: [u16;16] = neighbor_masks();
+
+fn flow_valid(seed: u16, log: &[[u16; 2]]) -> bool {
+    if log.len() != 16 { return false; }
+    let board = &FLOW_BOARDS[seed as usize % FLOW_COUNT];
+    let mut seen = 0u16;
+    let mut color = 3u8; // no active path
+    let mut target = 0u16;
+    let mut prev = 0usize;
+    let mut done = 0u8;
+    for &[_, cell] in log {
+        if cell >= 16 { return false; }
+        let bit = 1u16 << cell;
+        if seen & bit != 0 { return false; }
+        seen |= bit;
+        let endpoint = board.color[cell as usize];
+        if color != 3 {
+            if NEIGHBORS[prev] & bit == 0 { return false; }
+            if cell == target {
+                done |= 1 << color;
+                color = 3;
+            } else if endpoint != 3 {
+                return false;
+            }
+        } else {
+            if endpoint == 3 || done & (1 << endpoint) != 0 { return false; }
+            color = endpoint;
+            target = board.target[cell as usize] as u16;
+        }
+        prev = cell as usize;
+    }
+    color == 3 && done == 7 && seen == u16::MAX
+}
+
+#[cfg(test)]
 fn flow_pairs(seed: u16) -> [[u16; 2]; 3] {
     let n = seed as usize;
     let t = FLOW_TEMPLATES[n % FLOW_TEMPLATES.len()];
@@ -490,7 +595,8 @@ fn flow_pairs(seed: u16) -> [[u16; 2]; 3] {
      [transform(t[a+2]), transform(t[b+1])],
      [transform(t[b+2]), transform(t[17])]]
 }
-fn flow_valid(seed: u16, log: &[[u16; 2]]) -> bool {
+#[cfg(test)]
+fn reference_flow_valid(seed: u16, log: &[[u16; 2]]) -> bool {
     if log.len() != 16 { return false; }
     let pairs = flow_pairs(seed);
     let mut seen = 0u16;
@@ -2667,6 +2773,7 @@ pub struct Reply {
     pub frames: Vec<(u32, Vec<u8>)>,
     pub players: Vec<(u32, u8, bool, bool, bool)>,
     deadline: Option<u32>,
+    input_buffer: Vec<Input>,
 }
 pub struct Worker {
     send: std::sync::mpsc::Sender<(u32, Vec<Input>)>,
@@ -2681,12 +2788,13 @@ impl Worker {
         std::thread::Builder::new()
             .name("fishery".into())
             .spawn(move || {
+                crate::affinity::pin(crate::affinity::Role::Fish,0);
                 let mut game = Fishery::default();
                 #[cfg(feature="devtools")]
                 {game.dev_mode=crate::dev::enabled();}
                 let mut rng = SplitMix64(seed);
-                for (tick, inputs) in commands {
-                    for input in inputs {
+                for (tick, mut inputs) in commands {
+                    for input in inputs.drain(..) {
                         match input {
                             Input::Act(id, place, target, action, shoal) => {
                                 game.act(id, place, target, action, tick, shoal, &mut rng);
@@ -2700,10 +2808,13 @@ impl Worker {
                     game.advance(tick, &mut rng);
                     game.changed.sort_unstable();
                     game.changed.dedup();
-                    let players = std::mem::take(&mut game.changed)
-                        .into_iter()
+                    // Reuse the worker's change-list allocation every batch.
+                    let mut changed = std::mem::take(&mut game.changed);
+                    let players = changed.iter().copied()
                         .map(|id| (id, game.role(id), game.boat(id), game.deep(id), game.ferry(id)))
                         .collect();
+                    changed.clear();
+                    game.changed = changed;
                     let frames = game
                         .out
                         .drain(..)
@@ -2721,6 +2832,7 @@ impl Worker {
                             players,
                             frames,
                             deadline,
+                            input_buffer: inputs,
                         })
                         .is_err()
                     {
@@ -2737,8 +2849,13 @@ impl Worker {
         }
     }
     pub fn reply(&mut self) -> Option<Reply> {
-        let r = self.receive.try_recv().ok()?;
+        let mut r = self.receive.try_recv().ok()?;
         self.deadline = r.deadline;
+        // Keep the larger empty allocation when possible. A pending command
+        // batch must never be overwritten or reordered.
+        if self.inputs.is_empty() && r.input_buffer.capacity() > self.inputs.capacity() {
+            std::mem::swap(&mut self.inputs, &mut r.input_buffer);
+        }
         Some(r)
     }
     pub fn flush(&mut self, tick: u32) {
@@ -2755,6 +2872,84 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compile_time_flow_tables_match_all_seeds() {
+        for seed in 0..=u16::MAX {
+            let reference = flow_pairs(seed);
+            let board = &FLOW_BOARDS[seed as usize % FLOW_COUNT];
+            for cell in 0..16u16 {
+                let color = reference.iter().position(|p| p.contains(&cell));
+                assert_eq!(board.color[cell as usize],color.map_or(3,|c| c as u8));
+                if let Some(c) = color {
+                    let other = if reference[c][0] == cell { reference[c][1] } else { reference[c][0] };
+                    assert_eq!(board.target[cell as usize] as u16,other);
+                }
+                for to in 0..16u16 {
+                    let near = (cell % 4).abs_diff(to % 4) + (cell / 4).abs_diff(to / 4) == 1;
+                    assert_eq!(NEIGHBORS[cell as usize] & (1 << to) != 0,near);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_flow_validator_matches_reference() {
+        let mut rng = SplitMix64(789);
+        for seed in 0..FLOW_COUNT as u16 {
+            let t = FLOW_TEMPLATES[seed as usize % FLOW_TEMPLATES.len()];
+            let symmetry = seed as usize / FLOW_TEMPLATES.len();
+            let mut log: Vec<[u16; 2]> = t[2..].iter().enumerate()
+                .map(|(i, &cell)| [3 + i as u16, transform_cell(cell, symmetry) as u16])
+                .collect();
+            assert!(reference_flow_valid(seed, &log));
+            assert!(flow_valid(seed, &log));
+            // The three paths can be traversed in either direction and in
+            // any order; verify each of the 48 valid path-order variants.
+            let a = t[0] as usize;
+            let b = t[1] as usize;
+            let paths = [&log[..a], &log[a..b], &log[b..]];
+            for order in [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]] {
+                for reverse in 0..8u8 {
+                    let mut variant = Vec::with_capacity(16);
+                    for i in order {
+                        if reverse & (1 << i) != 0 {
+                            variant.extend(paths[i].iter().rev().copied());
+                        } else {
+                            variant.extend(paths[i].iter().copied());
+                        }
+                    }
+                    assert!(reference_flow_valid(seed, &variant));
+                    assert!(flow_valid(seed, &variant));
+                }
+            }
+            for i in 0..16 {
+                let original = log[i][1];
+                for cell in 0..=17u16 {
+                    log[i][1] = cell;
+                    assert_eq!(flow_valid(seed, &log), reference_flow_valid(seed, &log));
+                }
+                log[i][1] = original;
+            }
+            for _ in 0..128 {
+                let mut random = log.clone();
+                for i in (1..16).rev() {
+                    random.swap(i, rng.below((i+1) as u32) as usize);
+                }
+                assert_eq!(flow_valid(seed, &random), reference_flow_valid(seed, &random));
+            }
+            assert!(!flow_valid(seed, &log[..15]));
+        }
+    }
+
+    #[test]
+    fn token_hex_matches_original_encoding() {
+        for i in 0..=u8::MAX {
+            let raw = std::array::from_fn(|n| i.wrapping_add(n as u8));
+            let expected: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(encode_token(raw), expected);
+        }
+    }
+
     #[test]
     fn every_account_cycles_all_four_checks_without_repeats_across_catches() {
         let mut rng = SplitMix64(42);
