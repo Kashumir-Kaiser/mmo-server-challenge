@@ -50,6 +50,7 @@ struct UdpTuning {
     ring_capacity:usize,
     direct_pack:bool,
     scatter:bool,
+    batch_stats:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -64,6 +65,7 @@ impl UdpTuning {
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
             scatter:flag("TIDE_TX_SCATTER"),
+            batch_stats:flag("TIDE_NET_STATS_BATCH"),
             ring_capacity:std::env::var("TIDE_TX_RING").ok().map(|v|v.parse::<usize>()
                 .expect("TIDE_TX_RING integer")).unwrap_or(0),
             send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
@@ -73,6 +75,41 @@ impl UdpTuning {
 static TUNING:OnceLock<UdpTuning>=OnceLock::new();
 #[inline]
 fn tuning()->UdpTuning {*TUNING.get_or_init(UdpTuning::read)}
+
+// Traffic diagnostics do not participate in admission, retransmission,
+// rate limits or gameplay. Aggregate them on the owner thread and publish
+// at natural flush boundaries, or after a bounded amount of traffic.
+// Keep real kernel send failures counted exactly (no estimated bytes).
+const STATS_BYTES:u64=1<<20;
+#[derive(Default)]
+struct TrafficDelta { rx:u64, tx:u64, drops:u64 }
+impl TrafficDelta {
+    #[inline]
+    fn received(&mut self,stats:&NetStats,n:u64) {
+        if !tuning().batch_stats {
+            stats.bytes_in.fetch_add(n,Ordering::Relaxed);
+        }else{
+            self.rx+=n;
+            if self.rx>=STATS_BYTES {self.publish(stats);}
+        }
+    }
+    #[inline]
+    fn sent(&mut self,stats:&NetStats,bytes:usize,dropped:usize) {
+        if !tuning().batch_stats {
+            stats.bytes_out.fetch_add(bytes as u64,Ordering::Relaxed);
+            if dropped!=0 {stats.tx_drops.fetch_add(dropped as u64,Ordering::Relaxed);}
+        }else{
+            self.tx+=bytes as u64;self.drops+=dropped as u64;
+            if self.tx>=STATS_BYTES||self.drops>=32{self.publish(stats);}
+        }
+    }
+    #[inline]
+    fn publish(&mut self,stats:&NetStats) {
+        if self.rx!=0 {stats.bytes_in.fetch_add(std::mem::take(&mut self.rx),Ordering::Relaxed);}
+        if self.tx!=0 {stats.bytes_out.fetch_add(std::mem::take(&mut self.tx),Ordering::Relaxed);}
+        if self.drops!=0 {stats.tx_drops.fetch_add(std::mem::take(&mut self.drops),Ordering::Relaxed);}
+    }
+}
 
 enum Body {
     Own(Vec<u8>),
@@ -220,11 +257,10 @@ fn async_senders()->usize {
     RING_SENDERS.get().map(|v|v.len()).or_else(||SENDERS.get().map(|v|v.len())).unwrap_or(0)
 }
 
-fn complete_batch(mut q:SendBatch,st:&NetStats) {
+fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta) {
     let sock=q[0].sock;
     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
-    st.bytes_out.fetch_add(bytes as u64,Ordering::Relaxed);
-    if dropped>0 {st.tx_drops.fetch_add(dropped as u64,Ordering::Relaxed);}
+    delta.sent(st,bytes,dropped);
     if let Some(pool)=recycle_pool(sock) {
         pool.lock().unwrap().give(q);
     }else{
@@ -235,16 +271,18 @@ fn complete_batch(mut q:SendBatch,st:&NetStats) {
 
 fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<OnceLock<std::thread::Thread>>,st:Arc<NetStats>) {
     let _=wake.set(std::thread::current());
+    let mut delta=TrafficDelta::default();
     loop {
         let mut did_work=false;
         for lane in &mut lanes {
             // Fair service of all producer lanes; a hot producer cannot
             // monopolize the sender. No allocation or lock on pop.
             for _ in 0..4 {
-                if !lane.consume(|q|complete_batch(q,&st)){break;}
+                if !lane.consume(|q|complete_batch(q,&st,&mut delta)){break;}
                 did_work=true;
             }
         }
+        delta.publish(&st);
         // unpark has a retained token, so no lost wake between scan/park.
         if !did_work {std::thread::park();}
     }
@@ -353,7 +391,16 @@ pub fn start(
                 let st=stats.clone();
                 std::thread::Builder::new().name(format!("udp-send-{i}")).spawn(move||{
                     crate::affinity::pin(crate::affinity::Role::Send,i);
-                    for q in rx {complete_batch(q,&st);}
+                    let mut delta=TrafficDelta::default();
+                    while let Ok(q)=rx.recv() {
+                        complete_batch(q,&st,&mut delta);
+                        if tuning().batch_stats {
+                            // Drain only already queued work, never wait for
+                            // extra batches just to amortize diagnostics.
+                            for q in rx.try_iter().take(7) {complete_batch(q,&st,&mut delta);}
+                        }
+                        delta.publish(&st);
+                    }
                 })?;
             }
             let _=SENDERS.set(txs);
@@ -478,6 +525,7 @@ struct IoThread {
     t0: Instant,
     rate_epoch:u64,
     lazy_limits:bool,
+    traffic:TrafficDelta,
 }
 
 impl IoThread {
@@ -499,6 +547,7 @@ impl IoThread {
             t0: Instant::now(),
             rate_epoch:0,
             lazy_limits:tuning().lazy_limits,
+            traffic:TrafficDelta::default(),
         }
     }
 
@@ -541,7 +590,7 @@ impl IoThread {
                                 self.on_datagram(d,addr);
                             }
                         }
-                        self.stats.bytes_in.fetch_add(bytes,Ordering::Relaxed);
+                        self.traffic.received(&self.stats,bytes);
                         continue;
                     }
                     Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
@@ -554,7 +603,7 @@ impl IoThread {
             match self.sock.recv_from(&mut rx.buf) {
                 Ok((n,addr))=>{
                     budget-=1;
-                    self.stats.bytes_in.fetch_add(n as u64,Ordering::Relaxed);
+                    self.traffic.received(&self.stats,n as u64);
                     self.on_datagram(&rx.buf[..n],addr);
                 }
                 Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
@@ -570,6 +619,7 @@ impl IoThread {
         for a in dead.drain(..) {self.close(a,true);}
     }
     fn publish(&mut self) {
+        self.traffic.publish(&self.stats);
         if !self.inbox.is_empty() {
             self.h.inbox.lock().unwrap().append(&mut self.inbox);
         }
@@ -761,6 +811,10 @@ fn run_group(mut ports:Vec<IoThread>,mut poll:Poll,h:Arc<IoHandle>) {
             last_sweep=now;
             for port in &mut ports {port.sweep(now,&mut dead);}
         }
+        // Combine the group counters before the single publication.
+        let mut received=0u64;
+        for port in &mut ports {received+=std::mem::take(&mut port.traffic.rx);}
+        if received!=0 {ports[0].stats.bytes_in.fetch_add(received,Ordering::Relaxed);}
         // Append all port-local ordered events under one inbox lock.
         if ports.iter().any(|p|!p.inbox.is_empty()) {
             let mut inbox=h.inbox.lock().unwrap();
@@ -947,6 +1001,7 @@ struct Tx {
     pool: Vec<Vec<u8>>,
     sizes: SizePool,
     rings:Vec<Option<Producer<SendBatch>>>,
+    traffic:TrafficDelta,
 }
 
 /// Clients per sendmmsg. Smaller batches keep the packed bytes in cache
@@ -1042,8 +1097,7 @@ impl Tx {
                 Ok(())=>return,
                 Err(mut q)=>{
                     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
-                    stats.bytes_out.fetch_add(bytes as u64,Ordering::Relaxed);
-                    if dropped>0 {stats.tx_drops.fetch_add(dropped as u64,Ordering::Relaxed);}
+                    self.traffic.sent(stats,bytes,dropped);
                     for o in q.drain(..) {
                         if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
                     }
@@ -1053,10 +1107,7 @@ impl Tx {
         }
         let mut q = std::mem::take(&mut self.queues[sock]);
         let (dropped, bytes) = send_batch(&sockets()[sock], &q);
-        stats.bytes_out.fetch_add(bytes as u64, Ordering::Relaxed);
-        if dropped > 0 {
-            stats.tx_drops.fetch_add(dropped as u64, Ordering::Relaxed);
-        }
+        self.traffic.sent(stats,bytes,dropped);
         for o in q.drain(..) {
             if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
         }
@@ -1066,6 +1117,7 @@ impl Tx {
         for s in 0..self.queues.len() {
             self.flush_one(s, stats);
         }
+        self.traffic.publish(stats);
     }
 }
 
@@ -1459,7 +1511,7 @@ pub fn send_tick(
             // queue remains the fallback for syscall errors, and is the
             // only path for asynchronous senders or a reliable prefix.
             if let Some(n)=plan.send(&sockets()[s.sock],s.addr,records,runs,unrel) {
-                stats.bytes_out.fetch_add(n as u64,Ordering::Relaxed);
+                TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
                 return plan.total as u64;
             }
             return TX.with(|tx|{
