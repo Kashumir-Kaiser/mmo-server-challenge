@@ -50,6 +50,9 @@
 //!   TIDE_TX_RING_DRAIN_ONCE off (default) or on (fixed published targets after joined fan-out)
 //!   TIDE_TX_DIRTY_FLUSH off (default) or on (exact nonempty socket mask up to 64 ports)
 //!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)
+//!   TIDE_TX_RECYCLE_STAGE off (default) or on (extract recycle ownership before sharded pool lock)
+//!   TIDE_TX_BATCH_CACHE 0 (default) or 1..16 empty batches per producer refill
+//!   TIDE_TX_LAZY_QUEUE off (default) or on (defer async replacement until next packet)
 //!   TIDE_TX_DIRECT_PACK off (default) or on (direct initialized frame writes)
 //!   TIDE_TX_PLANNED_PACK off (default) or on (preplanned quiet-reliable snapshots)
 //!   TIDE_REL_ACK_FAST off (default) or on (split-reliable frontier fast paths)

@@ -54,6 +54,9 @@ struct UdpTuning {
     ring_drain_once:bool,
     dirty_flush:bool,
     recycle_try:bool,
+    recycle_stage:bool,
+    batch_cache:usize,
+    lazy_queue:bool,
     direct_pack:bool,
     planned_pack:bool,
     queued_scatter:bool,
@@ -136,6 +139,9 @@ impl UdpTuning {
             ring_drain_once:flag("TIDE_TX_RING_DRAIN_ONCE"),
             dirty_flush:flag("TIDE_TX_DIRTY_FLUSH"),
             recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
+            recycle_stage:flag("TIDE_TX_RECYCLE_STAGE"),
+            batch_cache:integer("TIDE_TX_BATCH_CACHE",0,0,16),
+            lazy_queue:flag("TIDE_TX_LAZY_QUEUE"),
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
             compact_pool:flag("TIDE_TX_SCATTER_POOL"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
@@ -954,9 +960,19 @@ fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta) {
     let sock=q[0].sock;
     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
     delta.sent(st,bytes,dropped);
-    let nonblocking=tuning().recycle_try;
+    let cfg=tuning();
+    let nonblocking=cfg.recycle_try;
     if let Some(pool)=recycle_pool(sock) {
-        recycle_with(pool,nonblocking,move|pool|pool.give(q));
+        if cfg.recycle_stage&&q.len()<=BATCH{
+            // Extract shared ownership, release snapshots, and reset
+            // compact plans before acquiring the common pool lock.
+            let mut prepared=PreparedRecycle::new(q,cfg.compact_pool);
+            recycle_with(pool,nonblocking,|pool|pool.accept_prepared(&mut prepared));
+            // Rejected allocations remain in prepared and are dropped
+            // only after recycle_with has released the mutex.
+        }else{
+            recycle_with(pool,nonblocking,move|pool|pool.give(q));
+        }
     }else{
         // Move capture is important: a busy pool drops the batch
         // immediately rather than retaining another unbounded queue.
@@ -1039,6 +1055,53 @@ const RECYCLE_BUDGET:usize=64<<20;
 const MAX_RECYCLED_BATCHES:usize=64;
 #[cfg(target_os="linux")]
 const MAX_RECYCLED_PLANS:usize=256;
+// One bounded stack staging record per processed batch. No new heap
+// allocation is needed for its ownership slots. Prepared buffers that
+// fail the pool's existing capacity checks stay here until unlock.
+struct PreparedRecycle {
+    buffers:[Option<Vec<u8>>;BATCH],
+    buffer_count:usize,
+    #[cfg(target_os="linux")]
+    compact:[Option<Box<scatter::CompactPlan>>;BATCH],
+    #[cfg(target_os="linux")]
+    compact_count:usize,
+    batch:Option<Vec<Out>>,
+}
+impl PreparedRecycle {
+    fn new(mut batch:Vec<Out>,compact_pool:bool)->Self{
+        assert!(batch.len()<=BATCH);
+        let mut result=Self{
+            buffers:std::array::from_fn(|_|None),buffer_count:0,
+            #[cfg(target_os="linux")]
+            compact:std::array::from_fn(|_|None),
+            #[cfg(target_os="linux")]
+            compact_count:0,
+            batch:None,
+        };
+        #[cfg(not(target_os="linux"))]
+        let _=compact_pool;
+        for out in batch.drain(..){
+            let buf=out.buf;
+            #[cfg(target_os="linux")]
+            let buf=match buf{
+                PacketBuf::ScatterCompact(mut plan) if compact_pool=>{
+                    plan.reset();
+                    result.compact[result.compact_count]=Some(plan);
+                    result.compact_count+=1;
+                    continue;
+                }
+                other=>other,
+            };
+            if let Some(buf)=buf.recycle(){
+                result.buffers[result.buffer_count]=Some(buf);
+                result.buffer_count+=1;
+            }
+        }
+        result.batch=Some(batch);
+        result
+    }
+}
+
 struct RecyclePool {
     buffers:Vec<Vec<u8>>,
     batches:Vec<Vec<Out>>,
@@ -1073,6 +1136,40 @@ impl RecyclePool {
         if self.batches.len()<MAX_RECYCLED_BATCHES && batch.capacity()<=2*BATCH {
             self.batches.push(batch);
         }
+    }
+    fn accept_prepared(&mut self,prepared:&mut PreparedRecycle){
+        // Same admission checks and per-kind FIFO insertion as give.
+        // Reserve only accepted entries; rejected values are not taken.
+        for slot in &mut prepared.buffers[..prepared.buffer_count]{
+            if let Some(buf)=slot.as_ref(){
+                let cap=buf.capacity();
+                if self.buffers.len()<4096&&cap<=self.limit.saturating_sub(self.bytes){
+                    self.bytes+=cap;
+                    self.buffers.push(slot.take().unwrap());
+                }
+            }
+        }
+        #[cfg(target_os="linux")]
+        for slot in &mut prepared.compact[..prepared.compact_count]{
+            if self.compact.len()>=MAX_RECYCLED_PLANS{break;}
+            if let Some(plan)=slot.take(){self.compact.push(plan);}
+        }
+        if self.batches.len()<MAX_RECYCLED_BATCHES&&
+            prepared.batch.as_ref().is_some_and(|b|b.capacity()<=2*BATCH){
+            self.batches.push(prepared.batch.take().unwrap());
+        }
+    }
+    fn refill_batches(&mut self,local:&mut Vec<Vec<Out>>,limit:usize){
+        debug_assert!(local.is_empty());
+        debug_assert!(limit<=16);
+        for _ in 0..limit{
+            let Some(batch)=self.batches.pop()else{break;};
+            debug_assert!(batch.is_empty()&&batch.capacity()<=2*BATCH);
+            local.push(batch);
+        }
+        // Match repeated pool.batch() LIFO order when the local cache
+        // is subsequently popped. Empty batches carry no socket identity.
+        local.reverse();
     }
     fn refill(&mut self,local:&mut Vec<Vec<u8>>) {
         for _ in 0..BATCH {
@@ -2181,6 +2278,7 @@ impl Iterator for DirtySockets {
 struct Tx {
     queues: Vec<Vec<Out>>,
     dirty:DirtySockets,
+    empty_batches:Vec<Vec<Out>>,
     pool: Vec<Vec<u8>>,
     sizes: SizePool,
     #[cfg(target_os="linux")]
@@ -2237,12 +2335,35 @@ impl Tx {
         }
         Box::default()
     }
+    fn replacement_batch(&mut self,sock:usize)->Vec<Out>{
+        let limit=tuning().batch_cache;
+        if limit==0{
+            return recycle_pool(sock)
+                .and_then(|pool|pool.try_lock().ok().and_then(|mut pool|pool.batch()))
+                .unwrap_or_else(||Vec::with_capacity(BATCH));
+        }
+        if let Some(batch)=self.empty_batches.pop(){return batch;}
+        // Allocate the tiny producer-local descriptor cache before the
+        // lock. Empty vectors are usable on any socket/sender shard.
+        self.empty_batches.reserve(limit);
+        if let Some(pool)=recycle_pool(sock){
+            if let Ok(mut pool)=pool.try_lock(){
+                pool.refill_batches(&mut self.empty_batches,limit);
+            }
+        }
+        self.empty_batches.pop().unwrap_or_else(||Vec::with_capacity(BATCH))
+    }
     fn push(&mut self, sock: usize, out: Out, stats: &NetStats) {
         if self.queues.len() <= sock {
             self.queues.resize_with(sock + 1, Vec::new);
         }
+        let cfg=tuning();
+        if cfg.lazy_queue&&self.queues[sock].capacity()==0&&async_senders()!=0{
+            let replacement=self.replacement_batch(sock);
+            self.queues[sock]=replacement;
+        }
         self.queues[sock].push(out);
-        if tuning().dirty_flush{self.dirty.mark(sock);}
+        if cfg.dirty_flush{self.dirty.mark(sock);}
         if self.queues[sock].len() >= BATCH {
             self.flush_one(sock, stats);
         }
@@ -2281,10 +2402,15 @@ impl Tx {
         }
         let count=async_senders();
         if count>0 {
-            let replacement=recycle_pool(sock)
-                .and_then(|pool|pool.try_lock().ok().and_then(|mut pool|pool.batch()))
-                .unwrap_or_else(||Vec::with_capacity(BATCH));
-            let q=std::mem::replace(&mut self.queues[sock],replacement);
+            let q=if tuning().lazy_queue{
+                // No replacement allocation until another packet is
+                // actually queued for this socket. The sent batch
+                // retains its original allocation and ownership.
+                std::mem::take(&mut self.queues[sock])
+            }else{
+                let replacement=self.replacement_batch(sock);
+                std::mem::replace(&mut self.queues[sock],replacement)
+            };
             // Never silently lose a batch if an asynchronous worker
             // exits. Account for failure and use the existing inline send
             // path rather than wedging all future traffic on this socket.
@@ -2301,6 +2427,9 @@ impl Tx {
                     self.traffic.sent(stats,bytes,dropped);
                     for o in q.drain(..) {
                         if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
+                    }
+                    if tuning().lazy_queue&&q.capacity()<=2*BATCH{
+                        self.queues[sock]=q;
                     }
                     return;
                 }
@@ -3910,6 +4039,76 @@ mod packing_tests {
             assert!(progress.drained());
         }
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn staged_recycling_matches_reference_admission_and_keeps_rejections(){
+        let addr="127.0.0.1:7000".parse().unwrap();
+        fn batch(addr:SocketAddr,sizes:&[usize])->Vec<Out>{
+            let mut q=Vec::with_capacity(BATCH);
+            for &size in sizes{
+                q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(size)),segs:1});
+            }
+            q
+        }
+        for limit in [0,1024,4096,65536]{
+            let mut a=RecyclePool::new(limit);
+            let mut b=RecyclePool::new(limit);
+            for _ in 0..MAX_RECYCLED_BATCHES+3{
+                let q=batch(addr,&[1024,2048,4096,512]);
+                let ptr=q.as_ptr();
+                let mut prepared=PreparedRecycle::new(q,false);
+                assert_eq!(prepared.buffer_count,4);
+                assert!(prepared.batch.as_ref().unwrap().is_empty());
+                let before=b.buffers.len();
+                b.accept_prepared(&mut prepared);
+                a.give(batch(addr,&[1024,2048,4096,512]));
+                assert_eq!(a.bytes,b.bytes);
+                assert_eq!(a.buffers.iter().map(Vec::capacity).collect::<Vec<_>>(),
+                    b.buffers.iter().map(Vec::capacity).collect::<Vec<_>>());
+                assert_eq!(a.batches.len(),b.batches.len());
+                if let Some(q)=&prepared.batch{
+                    assert_eq!(q.as_ptr(),ptr);
+                    assert_eq!(b.batches.len(),MAX_RECYCLED_BATCHES);
+                }else{
+                    assert_eq!(b.batches.last().unwrap().as_ptr(),ptr);
+                }
+                assert_eq!(prepared.buffers.iter().flatten().count()+b.buffers.len()-before,4);
+            }
+        }
+        // Two shared chunks: only the last Arc owner returns the
+        // allocation, even though the chunks themselves are disjoint.
+        let mut q=Vec::with_capacity(BATCH);
+        let data=Arc::new(vec![0u8;2048]);let ptr=data.as_ptr();
+        for start in [0,1024]{
+            q.push(Out{sock:0,addr:test_send_address(addr),
+                buf:PacketBuf::Shared{bytes:data.clone(),range:start..start+1024},segs:1});
+        }
+        drop(data);
+        let prepared=PreparedRecycle::new(q,false);
+        assert_eq!(prepared.buffer_count,1);
+        assert_eq!(prepared.buffers[0].as_ref().unwrap().as_ptr(),ptr);
+    }
+
+    #[test]
+    fn local_batch_refill_is_bounded_and_preserves_pop_order(){
+        let mut pool=RecyclePool::new(0);
+        let mut order=Vec::new();
+        for _ in 0..MAX_RECYCLED_BATCHES{
+            let q=Vec::<Out>::with_capacity(BATCH);
+            order.push(q.as_ptr());pool.batches.push(q);
+        }
+        for limit in [1,4,8,16,16,16,16]{
+            let mut local=Vec::with_capacity(limit);
+            let expected=limit.min(order.len());
+            pool.refill_batches(&mut local,limit);
+            assert_eq!(local.len(),expected);
+            while let Some(q)=local.pop(){
+                assert!(q.is_empty());assert_eq!(q.as_ptr(),order.pop().unwrap());
+            }
+            assert_eq!(pool.batches.len(),order.len());
+        }
+        assert!(pool.batches.is_empty());
     }
 
     #[test]
