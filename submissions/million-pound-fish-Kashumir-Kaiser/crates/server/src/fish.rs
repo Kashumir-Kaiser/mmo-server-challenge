@@ -4291,6 +4291,102 @@ mod tests {
             assert!(game.out.iter().any(|(who,v)|*who==id&&v["type"]=="payout"&&v["guardian_core"]==u8::from(qualified)));
         }
     }
+    // Shorten phase stamina only: admission, phase transitions, combat
+    // resolution, reward eligibility and account persistence use real paths.
+    #[test]
+    fn every_guardian_normal_and_ascended_rewards_are_role_bound_and_repeat_safe(){
+        for boss in 1..=4 {
+            let b=crate::bosses::definition(boss).unwrap();
+            let (x,y)=crate::bosses::position(b);
+            let at=Place{x,y,layer:1,still:true};
+            for ascended in [false,true] {
+                let mut game=Fishery::default();
+                let mut rng=SplitMix64(150+u64::from(boss));
+                for id in 1..=4 {
+                    game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+                    let key=game.tokens[&id].clone();
+                    let g=game.accounts.get_mut(&key).unwrap();
+                    g.first_fish=FirstFish::Complete;
+                    g.blank=4;g.line=4;g.progression.rank=7;
+                    g.master_quests.test_grant_permit(boss);
+                    if ascended {
+                        g.bosses.clear(b);
+                        g.legendary=crate::legendary::Book::dev_mastered();
+                    }
+                }
+                let keys:Vec<_>=(1..=4).map(|id|game.tokens[&id].clone()).collect();
+                let cast=||if ascended{Action::CastAscended{boss,mode:Access::Public}}else{Action::CastBoss{boss}};
+                let bit=crate::bosses::bit(b);
+                let slot=usize::from(boss-1);
+                for (attempt,tick) in [1u32,2001].into_iter().enumerate(){
+                    game.act(1,at,None,cast(),tick,false,&mut rng);
+                    assert_eq!(game.fights[&1].ascended,ascended);
+                    assert_eq!(game.fights[&1].remaining,crate::bosses::phase(b,0,ascended).pulls);
+                    for id in [2,3] {
+                        game.act(1,at,Some(at),Action::Invite{target:id},tick+1,false,&mut rng);
+                        game.act(id,at,None,Action::Join{target:1},tick+2,false,&mut rng);
+                        assert_eq!(game.role(id),2);
+                    }
+                    game.act(4,at,None,Action::Join{target:1},tick+3,false,&mut rng);
+                    assert_eq!(game.role(4),3);
+                    let before:Vec<_>=keys.iter().map(|key|{
+                        let g=&game.accounts[key];
+                        (g.cash,g.regional_parts,g.bag.len())
+                    }).collect();
+                    for phase in 0..3 {
+                        let f=game.fights.get_mut(&1).unwrap();
+                        assert_eq!(f.phase,phase);
+                        f.remaining=1;
+                        f.attack=crate::combat::Attack::Steady;
+                        for m in &mut f.members {
+                            // Owner > qualifying helper > rival > noncontributing helper.
+                            m.score=match m.id{1=>1000,2=>200,3=>0,_=>100};
+                            m.answer=Some(if m.id==3{(u16::MAX,0)}else{(10+m.id as u16,150)});
+                        }
+                        game.resolve(1,tick+20+u32::from(phase)*20,&mut rng);
+                    }
+                    assert!(!game.fights.contains_key(&1));
+                    assert!(game.roles.is_empty());
+                    assert!(game.deadlines.is_empty());
+                    for (i,key) in keys.iter().enumerate(){
+                        let g=&game.accounts[key];
+                        let qualified=i<2;
+                        let first=qualified&&!ascended&&attempt==0;
+                        let awakened=qualified&&ascended&&attempt==0;
+                        let parts=if first{b.first_parts}else if awakened{b.ascended.parts}else{0};
+                        let bonus=if first{b.first_coins}else if awakened{b.ascended.coins}else{0};
+                        assert_eq!(g.bosses.cleared(),if ascended||qualified{bit}else{0});
+                        assert_eq!(g.bosses.ascended(),if ascended&&qualified{bit}else{0});
+                        let mut cores=[0;4];if qualified{cores[slot]=attempt as u8+1;}
+                        assert_eq!(g.tackle.refinement_snapshot().1,cores);
+                        let mut expected_parts=before[i].1;expected_parts[slot]+=parts;
+                        assert_eq!(g.regional_parts,expected_parts);
+                        assert_eq!(g.bag.len(),before[i].2+usize::from(i==0));
+                        if i==0{
+                            assert_eq!(g.cash,before[i].0+bonus);
+                            assert_eq!(g.bag.last(),Some(&(b.weight,b.value,b.species)));
+                        }
+                        let payout=game.out.iter().rev().find(|(id,v)|*id==i as u32+1&&v["type"]=="payout");
+                        if let Some((_,v))=payout {
+                            assert_eq!(v["first_clear"],first);
+                            assert_eq!(v["ascended_clear"],awakened);
+                            assert_eq!(v["guardian_core"],if qualified{boss}else{0});
+                            assert_eq!(g.cash,before[i].0+v["cash"].as_u64().unwrap());
+                        }else{assert_eq!(i,2);assert_eq!(g.cash,before[i].0);}
+                    }
+                    game.out.clear();
+                    game.act(1,at,None,cast(),tick+61,false,&mut rng);
+                    assert!(!game.fights.contains_key(&1));
+                }
+                game.disconnect(1);
+                game.act(5,at,None,Action::Resume{token:Some(keys[0].clone())},4100,false,&mut rng);
+                let g=&game.accounts[&keys[0]];
+                assert_eq!(g.bosses.ascended(),if ascended{bit}else{0});
+                assert_eq!(g.tackle.refinement_snapshot().1[slot],2);
+                assert_eq!(g.bag.len(),2);
+            }
+        }
+    }
     #[test]
     fn regional_final_counterattack_can_cancel_the_catch(){
         let mut game=Fishery::default();let mut rng=SplitMix64(98);
