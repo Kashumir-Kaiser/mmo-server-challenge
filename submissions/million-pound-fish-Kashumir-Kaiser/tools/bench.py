@@ -25,6 +25,8 @@ PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
     "avx2": {"TIDE_AOI": "avx2"},
+    "avx2-asm": {"TIDE_AOI": "avx2-asm"},
+    "avx2-asm-bounds": {"TIDE_AOI": "avx2-asm", "TIDE_CELL_BOUNDS": "on"},
     "avx512": {"TIDE_AOI": "avx512"},
     "radix": {"TIDE_GRID_SORT": "radix"},
     "binary": {"TIDE_GRID_LOOKUP": "binary"},

@@ -1,7 +1,7 @@
 //! Million-Pound Fish challenge server.
 //!
 //! Env / flags:
-//!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, or avx512
+//!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
 //!   TIDE_GRID_SORT comparison (default) or radix (experimental)
 //!   TIDE_GRID_LOOKUP direct (default) or binary
 //!   TIDE_GRID_RECORD full (default), compact, incremental, or packed (experimental)

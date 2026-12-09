@@ -30,6 +30,7 @@ pub fn candidate_masks(xs: &[f32], ys: &[f32], px: f32, py: f32, radius_sq: f32)
 enum Kernel {
     Scalar,
     Avx2,
+    Avx2Asm,
     Avx512,
 }
 
@@ -38,7 +39,7 @@ impl Kernel {
         match self {
             Self::Scalar => true,
             #[cfg(target_arch = "x86_64")]
-            Self::Avx2 => std::is_x86_feature_detected!("avx2"),
+            Self::Avx2 | Self::Avx2Asm => std::is_x86_feature_detected!("avx2"),
             #[cfg(target_arch = "x86_64")]
             Self::Avx512 => std::is_x86_feature_detected!("avx512f")
                 && std::is_x86_feature_detected!("avx2"),
@@ -65,7 +66,11 @@ impl Kernel {
                 // SAFETY: AVX2 detected. Only complete 8-lane blocks are
                 // read; the remainder uses the independent scalar path.
                 let n = xs.len() & !7;
-                let mut out = unsafe { x86::mask256(xs.as_ptr(),ys.as_ptr(),n,px,py,radius_sq) };
+                let mut out=if self==Self::Avx2Asm {
+                    unsafe {x86::mask256_asm(xs.as_ptr(),ys.as_ptr(),n,px,py,radius_sq)}
+                }else{
+                    unsafe {x86::mask256(xs.as_ptr(),ys.as_ptr(),n,px,py,radius_sq)}
+                };
                 if n < xs.len() {
                     let (a,b) = candidate_masks(&xs[n..],&ys[n..],px,py,radius_sq);
                     out.0 |= a << n;
@@ -88,8 +93,9 @@ impl Dispatch {
             "auto" => if Kernel::Avx2.supported() { Kernel::Avx2 } else { Kernel::Scalar },
             "scalar" => Kernel::Scalar,
             "avx2" => Kernel::Avx2,
+            "avx2-asm" => Kernel::Avx2Asm,
             "avx512" => Kernel::Avx512,
-            _ => return Err(format!("unknown TIDE_AOI={request}; use auto, scalar, avx2 or avx512")),
+            _ => return Err(format!("unknown TIDE_AOI={request}; use auto, scalar, avx2, avx2-asm or avx512")),
         };
         if !k.supported() { return Err(format!("TIDE_AOI={request} is not supported by this CPU/OS")); }
         Ok(Self(k))
@@ -101,7 +107,7 @@ impl Dispatch {
     }
 
     pub fn name(self) -> &'static str {
-        match self.0 { Kernel::Scalar => "scalar", Kernel::Avx2 => "avx2", Kernel::Avx512 => "avx512" }
+        match self.0 { Kernel::Scalar => "scalar", Kernel::Avx2 => "avx2", Kernel::Avx2Asm=>"avx2-asm", Kernel::Avx512 => "avx512" }
     }
 }
 
@@ -165,6 +171,124 @@ mod x86 {
         }
     }
 
+    // Hand-scheduled native alternative. Full 16-lane blocks interleave
+    // independent x/y chains across both YMM vectors. The explicit
+    // compare uses the same ordered <= predicate (0x12) as intrinsics.
+    // No load beyond the provided complete vector(s), no FMA, no
+    // approximate arithmetic, no assumptions about cache alignment.
+    #[target_feature(enable="avx2")]
+    pub unsafe fn mask256_asm(xs:*const f32,ys:*const f32,n:usize,
+                              px:f32,py:f32,r2:f32)->(u16,u16) {
+        use std::arch::asm;
+        debug_assert!(n==8||n==16);
+        let px=_mm256_set1_ps(px);
+        let py=_mm256_set1_ps(py);
+        let r=_mm256_set1_ps(r2);
+        let e=_mm256_set1_ps(ENTRY_SQ);
+        let (a,b): (u32,u32);
+        if n==16 {
+            let (c,d):(u32,u32);
+            // SAFETY: n==16, so both full vectors at byte offsets 0
+            // and 32 are in bounds. Outputs are registers, and input
+            // vectors cannot alias the early-clobber scratch registers.
+            if r2<=ENTRY_SQ {
+                asm!(
+                    "vmovups {x0}, [{xs}]",
+                    "vmovups {y0}, [{ys}]",
+                    "vmovups {x1}, [{xs}+32]",
+                    "vmovups {y1}, [{ys}+32]",
+                    "vsubps {x0}, {x0}, {px}",
+                    "vsubps {y0}, {y0}, {py}",
+                    "vsubps {x1}, {x1}, {px}",
+                    "vsubps {y1}, {y1}, {py}",
+                    "vmulps {x0}, {x0}, {x0}",
+                    "vmulps {y0}, {y0}, {y0}",
+                    "vmulps {x1}, {x1}, {x1}",
+                    "vmulps {y1}, {y1}, {y1}",
+                    "vaddps {x0}, {x0}, {y0}",
+                    "vaddps {x1}, {x1}, {y1}",
+                    "vcmpps {x0}, {x0}, {r}, 18",
+                    "vcmpps {x1}, {x1}, {r}, 18",
+                    "vmovmskps {a:e}, {x0}",
+                    "vmovmskps {c:e}, {x1}",
+                    xs=in(reg)xs,ys=in(reg)ys,px=in(ymm_reg)px,py=in(ymm_reg)py,r=in(ymm_reg)r,
+                    x0=out(ymm_reg)_,y0=out(ymm_reg)_,x1=out(ymm_reg)_,y1=out(ymm_reg)_,
+                    a=lateout(reg)a,c=lateout(reg)c,
+                    options(nostack,readonly,preserves_flags),
+                );
+                let mask=(a|(c<<8)) as u16;
+                return (mask,mask);
+            }
+            asm!(
+                "vmovups {x0}, [{xs}]",
+                "vmovups {y0}, [{ys}]",
+                "vmovups {x1}, [{xs}+32]",
+                "vmovups {y1}, [{ys}+32]",
+                "vsubps {x0}, {x0}, {px}",
+                "vsubps {y0}, {y0}, {py}",
+                "vsubps {x1}, {x1}, {px}",
+                "vsubps {y1}, {y1}, {py}",
+                "vmulps {x0}, {x0}, {x0}",
+                "vmulps {y0}, {y0}, {y0}",
+                "vmulps {x1}, {x1}, {x1}",
+                "vmulps {y1}, {y1}, {y1}",
+                "vaddps {x0}, {x0}, {y0}",
+                "vaddps {x1}, {x1}, {y1}",
+                "vcmpps {y0}, {x0}, {r}, 18",
+                "vcmpps {y1}, {x1}, {r}, 18",
+                "vcmpps {x0}, {x0}, {e}, 18",
+                "vcmpps {x1}, {x1}, {e}, 18",
+                "vmovmskps {a:e}, {y0}",
+                "vmovmskps {c:e}, {y1}",
+                "vmovmskps {b:e}, {x0}",
+                "vmovmskps {d:e}, {x1}",
+                xs=in(reg)xs,ys=in(reg)ys,px=in(ymm_reg)px,py=in(ymm_reg)py,
+                r=in(ymm_reg)r,e=in(ymm_reg)e,
+                x0=out(ymm_reg)_,y0=out(ymm_reg)_,x1=out(ymm_reg)_,y1=out(ymm_reg)_,
+                a=lateout(reg)a,b=lateout(reg)b,c=lateout(reg)c,d=lateout(reg)d,
+                options(nostack,readonly,preserves_flags),
+            );
+            let outer=(a|(c<<8)) as u16;
+            return (outer,((b|(d<<8)) as u16)&outer);
+        }
+        // Eight-lane path. Scalar dispatch handles all incomplete tails.
+        // For the near radius the second comparison is omitted entirely.
+        if r2<=ENTRY_SQ {
+            asm!(
+                "vmovups {x}, [{xs}]",
+                "vmovups {y}, [{ys}]",
+                "vsubps {x}, {x}, {px}",
+                "vsubps {y}, {y}, {py}",
+                "vmulps {x}, {x}, {x}",
+                "vmulps {y}, {y}, {y}",
+                "vaddps {x}, {x}, {y}",
+                "vcmpps {x}, {x}, {r}, 18",
+                "vmovmskps {a:e}, {x}",
+                xs=in(reg)xs,ys=in(reg)ys,px=in(ymm_reg)px,py=in(ymm_reg)py,r=in(ymm_reg)r,
+                x=out(ymm_reg)_,y=out(ymm_reg)_,a=lateout(reg)a,
+                options(nostack,readonly,preserves_flags),
+            );
+            return (a as u16,a as u16);
+        }
+        asm!(
+            "vmovups {x}, [{xs}]",
+            "vmovups {y}, [{ys}]",
+            "vsubps {x}, {x}, {px}",
+            "vsubps {y}, {y}, {py}",
+            "vmulps {x}, {x}, {x}",
+            "vmulps {y}, {y}, {y}",
+            "vaddps {x}, {x}, {y}",
+            "vcmpps {y}, {x}, {r}, 18",
+            "vcmpps {x}, {x}, {e}, 18",
+            "vmovmskps {a:e}, {y}",
+            "vmovmskps {b:e}, {x}",
+            xs=in(reg)xs,ys=in(reg)ys,px=in(ymm_reg)px,py=in(ymm_reg)py,r=in(ymm_reg)r,e=in(ymm_reg)e,
+            x=out(ymm_reg)_,y=out(ymm_reg)_,a=lateout(reg)a,b=lateout(reg)b,
+            options(nostack,readonly,preserves_flags),
+        );
+        (a as u16,(b&a) as u16)
+    }
+
     #[target_feature(enable = "avx512f")]
     pub unsafe fn mask512(
         xs: *const f32, ys: *const f32, n: usize, px: f32, py: f32, r2: f32,
@@ -197,7 +321,7 @@ mod tests {
         let xs = [0., 49.999, 50., 50.001, 149.999, 150., 150.001, 155.,
             155.001, -50., -150., -155., 90., 120., 93., 124.];
         let ys = [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 120., 90., 124., 93.];
-        for name in ["scalar", "avx2", "avx512"] {
+        for name in ["scalar", "avx2", "avx2-asm", "avx512"] {
             let Ok(kernel) = Dispatch::select(name) else { continue };
             for n in 0..=LANES {
                 for r2 in [2500., 24025.] {
@@ -230,7 +354,7 @@ mod tests {
             a as u64 + ((b as u64) << 16)
         }).sum::<u64>() * 128;
         let count = inputs.iter().map(|v| v.2).sum::<usize>() * 128;
-        for name in ["scalar", "avx2", "avx512"] {
+        for name in ["scalar", "avx2", "avx2-asm", "avx512"] {
             let Ok(kernel) = Dispatch::select(name) else { continue };
             for _ in 0..3 {
                 let start = Instant::now();
@@ -277,7 +401,7 @@ mod tests {
     }
     #[test]
     fn scalar_masks_match_original_arithmetic() {
-        let variants: Vec<_> = ["scalar", "avx2", "avx512"].into_iter()
+        let variants: Vec<_> = ["scalar", "avx2", "avx2-asm", "avx512"].into_iter()
             .filter_map(|name| Dispatch::select(name).ok()).collect();
         let mut rng = tide::rng::SplitMix64(42);
         for n in 0..=LANES {
