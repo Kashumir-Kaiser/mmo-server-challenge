@@ -53,7 +53,8 @@ GROUPS = {
         for k,it in [("specialized","scan"),("specialized","active"),
                      ("specialized","adaptive"),("cached","active"),
                      ("region","adaptive"),("region","parallel"),
-                     ("specialized","simd"),("specialized","simd-parallel")]
+                     ("specialized","simd"),("specialized","simd-parallel"),
+                     ("specialized","persistent"),("specialized","persistent-parallel")]
     ],
     "fanout": [{"TIDE_FANOUT": k} for k in ("rayon","fine","weighted")],
     "cache": [{"TIDE_INFO_CACHE": k} for k in ("off","on")],
@@ -93,8 +94,8 @@ def normalize(cfg):
         s["TIDE_TX_QUEUE"] = "0"
     if s["TIDE_GRID_RECORD"] == "incremental":
         s["TIDE_GRID_SORT"] = "comparison"
-    if s["TIDE_SIM_ITER"] in ("simd","simd-parallel") and s["TIDE_MOVEMENT"] != "specialized":
-        s["TIDE_SIM_ITER"] = "parallel" if s["TIDE_SIM_ITER"] == "simd-parallel" else "scan"
+    if s["TIDE_SIM_ITER"] in ("simd","simd-parallel","persistent","persistent-parallel") and s["TIDE_MOVEMENT"] != "specialized":
+        s["TIDE_SIM_ITER"] = "parallel" if s["TIDE_SIM_ITER"].endswith("-parallel") else "scan"
     return cfg
 
 def apply(cfg, change):

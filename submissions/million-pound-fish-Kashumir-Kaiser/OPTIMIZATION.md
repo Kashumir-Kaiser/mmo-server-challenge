@@ -182,6 +182,11 @@ python3 tools/tune.py --count 5000 --groups membership movement fanout packing r
 
 Use a population near the locally observed capacity, then validate independently and re-ramp on the official target. No local or cloud runs performed here.
 
+## V1 continuation: persistent SIMD motion tiles
+
+- `TIDE_SIM_ITER=persistent|persistent-parallel`: maintain an optional array of eight-lane movement tiles as a derived cache, updated on MOVE/layer changes and slot lifecycle. Every simulation writes both tile coordinates and authoritative player coordinates before other subsystems observe them. Empty tiles skip all player reads; active tiles avoid repeated gather of directions, layers and positions. Dense tiles use the existing AVX2 proposal kernel with exact scalar terrain resolution; sparse tiles retain scalar movement. Parallel variant owns disjoint slices of tiles/rows. No additional authority, protocol change, or delayed positions. Developer overrides enabled at startup, incompatible movement modes, or missing AVX2 use ordinary scalar traversal; join/reuse/stop clear cached lanes. Default scan unchanged. Memory increases by one tile per eight allocated slots; frequent commands may offset gather savings.
+- Profiles sim-persistent and sim-persistent-parallel; tuner movement family extended. Added source-only command/churn differential regression. Native testing deferred.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

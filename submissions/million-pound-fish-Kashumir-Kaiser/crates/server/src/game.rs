@@ -90,20 +90,22 @@ impl Movers {
 }
 
 #[derive(Clone,Copy,Debug)]
-enum SimIteration { Scan, Active, Adaptive, Parallel, Simd, SimdParallel }
+enum SimIteration { Scan, Active, Adaptive, Parallel, Simd, SimdParallel, Persistent, PersistentParallel }
 impl Default for SimIteration {
     fn default()->Self {
         match std::env::var("TIDE_SIM_ITER").as_deref().unwrap_or("scan") {
             "scan"=>Self::Scan,"active"=>Self::Active,"adaptive"=>Self::Adaptive,
             "parallel"=>Self::Parallel,"simd"=>Self::Simd,"simd-parallel"=>Self::SimdParallel,
-            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive, parallel, simd or simd-parallel"),
+            "persistent"=>Self::Persistent,"persistent-parallel"=>Self::PersistentParallel,
+            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive, parallel, simd, simd-parallel, persistent or persistent-parallel"),
         }
     }
 }
 impl SimIteration {
     fn indexed(self)->bool {matches!(self,Self::Active|Self::Adaptive)}
-    fn simd(self)->bool {matches!(self,Self::Simd|Self::SimdParallel)}
-    fn parallel(self)->bool {matches!(self,Self::Parallel|Self::SimdParallel)}
+    fn persistent(self)->bool {matches!(self,Self::Persistent|Self::PersistentParallel)}
+    fn simd(self)->bool {matches!(self,Self::Simd|Self::SimdParallel)|self.persistent()}
+    fn parallel(self)->bool {matches!(self,Self::Parallel|Self::SimdParallel|Self::PersistentParallel)}
     fn use_index(self,active:usize,slots:usize)->bool {
         // A/B heuristic, not a measured crossover: indirect writes win
         // only if they skip enough of the contiguous player scan.
@@ -171,6 +173,70 @@ fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::moveme
     }
 }
 
+// Persistent motion tiles are a derived cache of the authoritative rows.
+// Only moving lanes are populated. Commands refresh those lanes immediately;
+// simulation writes their results to both the cache and the authoritative row
+// before any other subsystem runs. Stationary/vacant rows are never gathered.
+#[derive(Default)]
+struct MotionTiles {
+    tiles:Vec<crate::movement::MoveTile>,
+}
+impl MotionTiles {
+    fn ensure(&mut self,slot:usize) {
+        let index=slot/crate::movement::MOVE_LANES;
+        if index>=self.tiles.len(){self.tiles.resize_with(index+1,Default::default);}
+    }
+    fn clear(&mut self,slot:usize) {
+        let index=slot/crate::movement::MOVE_LANES;
+        if let Some(t)=self.tiles.get_mut(index) {
+            t.active&=!(1<<(slot%crate::movement::MOVE_LANES));
+        }
+    }
+    fn sync(&mut self,slot:usize,p:&Player) {
+        self.ensure(slot);
+        if p.dir==(0.,0.){self.clear(slot);return;}
+        let index=slot/crate::movement::MOVE_LANES;
+        self.tiles[index].set(slot%crate::movement::MOVE_LANES,p.x,p.y,p.dir.0,p.dir.1,p.layer);
+    }
+    fn simulate(&mut self,players:&mut[Option<Player>],map:&TerrainMap,parallel:bool) {
+        use crate::movement::MOVE_LANES;
+        debug_assert_eq!(self.tiles.len(),players.len().div_ceil(MOVE_LANES));
+        if parallel {
+            self.tiles.par_iter_mut().zip(players.par_chunks_mut(MOVE_LANES))
+                .with_min_len(32).for_each(|(tile,rows)|step_cached_tile(tile,rows,map));
+        }else{
+            for (tile,rows) in self.tiles.iter_mut().zip(players.chunks_mut(MOVE_LANES)) {
+                step_cached_tile(tile,rows,map);
+            }
+        }
+    }
+}
+
+#[inline]
+fn step_cached_tile(tile:&mut crate::movement::MoveTile,rows:&mut[Option<Player>],map:&TerrainMap) {
+    if tile.active==0{return;}
+    let mut bits=tile.active;
+    // Each tile has complete initialized 8-lane storage, even at the
+    // end of the slot array. Only active lanes scatter to real slots.
+    let result=if bits.count_ones()>=4 {
+        // SAFETY: selected only after AVX2 detection with specialized
+        // movement and developer overrides disabled.
+        Some(unsafe {crate::movement::step_tile(map,tile)})
+    }else{None};
+    while bits!=0 {
+        let i=bits.trailing_zeros() as usize;bits&=bits-1;
+        let p=rows[i].as_mut().expect("live persistent motion lane");
+        debug_assert_eq!((p.x.to_bits(),p.y.to_bits()),(tile.x[i].to_bits(),tile.y[i].to_bits()));
+        debug_assert_eq!((p.dir.0.to_bits(),p.dir.1.to_bits()),(tile.dx[i].to_bits(),tile.dy[i].to_bits()));
+        debug_assert_eq!(p.layer,tile.layer[i]);
+        let (x,y)=match &result {
+            Some(r)=>r[i],
+            None=>crate::movement::step(map,tile.x[i],tile.y[i],tile.dx[i],tile.dy[i],tile.layer[i]),
+        };
+        tile.x[i]=x;tile.y[i]=y;p.x=x;p.y=y;
+    }
+}
+
 // Alternative partitioning for the same authoritative viewer array.
 // Weighted splits preserve contiguous ownership and require no unsafe
 // aliasing, job queue locks or per-viewer task allocation.
@@ -216,6 +282,7 @@ pub struct World {
     terrain_cache:Vec<u32>,
     sim_iteration: SimIteration,
     simd_movement:bool,
+    motion_tiles:MotionTiles,
     movers: Movers,
     fanout_mode: FanoutMode,
     fanout_prefix: Vec<u64>,
@@ -255,8 +322,13 @@ impl World {
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
-        let simd_movement=sim_iteration.simd()&&matches!(movement,crate::movement::Movement::Specialized)&&crate::movement::avx2_available();
-        if sim_iteration.simd()&&!simd_movement {eprintln!("SIMD movement unavailable or non-specialized mode selected; using scalar traversal");}
+        #[cfg(feature="devtools")]
+        let persistent_allowed=!crate::dev::enabled();
+        #[cfg(not(feature="devtools"))]
+        let persistent_allowed=true;
+        let simd_movement=sim_iteration.simd()&&matches!(movement,crate::movement::Movement::Specialized)
+            &&crate::movement::avx2_available()&&(!sim_iteration.persistent()||persistent_allowed);
+        if sim_iteration.simd()&&!simd_movement {eprintln!("SIMD movement unavailable, incompatible movement mode, or persistent dev overrides; using scalar traversal");}
         let fanout_mode=FanoutMode::default();
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
         eprintln!("movement={}",movement.name());
@@ -274,6 +346,7 @@ impl World {
             terrain_cache:Vec::new(),
             sim_iteration,
             simd_movement,
+            motion_tiles:MotionTiles::default(),
             movers:Movers::default(),
             fanout_mode,
             fanout_prefix:Vec::new(),
@@ -325,6 +398,9 @@ impl World {
         hotspot(out, self.tick, &self.big);
         debug_assert!(self.players[slot].is_none()&&self.cold[slot].is_none());
         self.terrain_cache[slot]=crate::movement::NO_CELL;
+        if self.simd_movement&&self.sim_iteration.persistent() {
+            self.motion_tiles.ensure(slot);self.motion_tiles.clear(slot);
+        }
         self.cold[slot]=Some(PlayerCold{name,shared:peer,use_total:0,last_use:None,chat_attempt:None});
         self.players[slot] = Some(Player {
             id,
@@ -351,6 +427,7 @@ impl World {
                 self.pending.remove(&conn);
                 if let Some(slot) = self.conn.remove(&conn) {
                     self.movers.remove(slot);
+                    self.motion_tiles.clear(slot);
                     let p = self.players[slot].take().unwrap();
                     self.cold[slot].take().expect("live cold row");
                     self.ids.remove(&p.id);
@@ -378,6 +455,7 @@ impl World {
         match msg {
             CMsg::Move { seq, dx, dy } => {
                 p.dir = unit_dir(dx, dy);
+                if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
                 if self.sim_iteration.indexed(){self.movers.set(slot,p.dir!=(0.,0.));}
                 p.seq = seq;
                 if (p.armed||p.role!=0) && p.dir != (0., 0.) {
@@ -411,7 +489,8 @@ impl World {
                     self.fish.inputs.push(Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0;
-                    p.layer = layer
+                    p.layer = layer;
+                    if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
                 }
             }
             CMsg::Game(bytes) => {
@@ -442,6 +521,7 @@ impl World {
                     }
                     p.dev_speed=*multiplier;
                     p.dir=(0.,0.);
+                    self.motion_tiles.clear(slot);
                     self.movers.remove(slot);
                     let i=begin(out,0xb1);
                     serde_json::to_writer(&mut *out,&serde_json::json!({"type":"dev_speed","multiplier":p.dev_speed})).unwrap();
@@ -465,6 +545,7 @@ impl World {
                     // This is deliberately compiled out of scored builds.
                     self.fish.inputs.push(Input::Leave(id));
                     p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
+                    self.motion_tiles.clear(slot);
                     self.movers.remove(slot);
                     self.fish.inputs.push(Input::Act(id,p.place(),None,action,false));
                     return;
@@ -512,6 +593,8 @@ impl World {
                 debug_assert_ne!(p.dir,(0.,0.));
                 step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
             }
+        }else if self.simd_movement&&self.sim_iteration.persistent() {
+            self.motion_tiles.simulate(&mut self.players,map,self.sim_iteration.parallel());
         }else if self.simd_movement {
             if self.sim_iteration.parallel() {
                 self.players.par_chunks_mut(256).for_each(|chunk|step_tiles(chunk,map,table));
@@ -869,6 +952,49 @@ mod tests {
                 });
                 assert_eq!(sum,((n as u64)*((n as u64).saturating_sub(1))/2,n));
                 for (i,v) in views.iter().enumerate(){assert_eq!(v.work_hint,i as u64+1);}
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_tiles_match_reference_across_commands_and_churn() {
+        if !crate::movement::avx2_available(){return;}
+        let map=TerrainMap::open();
+        let mut w=World::new(42,map);
+        w.movement=crate::movement::Movement::Specialized;
+        w.sim_iteration=SimIteration::Persistent;
+        w.simd_movement=true;
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for conn in 1..=19 {w.join(conn,peer.clone(),format!("Test{conn}"));}
+        let mut rng=SplitMix64(813);
+        for tick in 0..32u32 {
+            w.sim_iteration=if tick%2==0{SimIteration::Persistent}else{SimIteration::PersistentParallel};
+            if tick%8==0 {
+                w.event(NetEv::Close{conn:tick/8+1});
+                w.join(100+tick,peer.clone(),format!("New{tick}"));
+            }
+            for slot in 0..w.players.len() {
+                if tick%3==0||slot%5==0 {
+                    let (dx,dy)=if slot%7==0 {(0.,0.)}else{
+                        (rng.f64() as f32*2.-1.,rng.f64() as f32*2.-1.)
+                    };
+                    w.handle(slot,CMsg::Move{seq:tick,dx,dy});
+                    if slot%3==0 {
+                        // Open map permits all terrain layers; admission
+                        // policy may reject a layer, which is fine here.
+                        w.handle(slot,CMsg::Layer{seq:tick,layer:(tick%4) as u8});
+                    }
+                }
+            }
+            let expected:Vec<_>=w.players.iter().map(|p|p.as_ref().map(|p|{
+                if p.dir==(0.,0.){(p.x,p.y)}
+                else{step_terrain(&w.map,p.x,p.y,p.dir.0,p.dir.1,p.layer)}
+            })).collect();
+            w.simulate();
+            for (p,e) in w.players.iter().zip(expected) {
+                if let (Some(p),Some((x,y)))=(p,e) {
+                    assert_eq!((p.x.to_bits(),p.y.to_bits()),(x.to_bits(),y.to_bits()));
+                }
             }
         }
     }
