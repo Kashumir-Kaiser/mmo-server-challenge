@@ -19,7 +19,7 @@ ROOT = ENTRY.parents[1]
 DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_CELL_BOUNDS": "off",
-           "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off"}
+           "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -29,6 +29,9 @@ PROFILES = {
     "binary": {"TIDE_GRID_LOOKUP": "binary"},
     "rx-single": {"TIDE_RX_BATCH": "0"},
     "movement-reference": {"TIDE_MOVEMENT": "reference"},
+    "sim-active": {"TIDE_SIM_ITER": "active"},
+    "sim-adaptive": {"TIDE_SIM_ITER": "adaptive"},
+    "sim-parallel": {"TIDE_SIM_ITER": "parallel"},
     "membership-lanes": {"TIDE_MEMBERSHIP": "lanes"},
     "membership-word": {"TIDE_MEMBERSHIP": "word"},
     "membership-word-runs": {"TIDE_MEMBERSHIP": "word-runs"},

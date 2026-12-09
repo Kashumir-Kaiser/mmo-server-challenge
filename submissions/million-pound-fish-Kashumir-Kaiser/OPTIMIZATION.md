@@ -45,6 +45,11 @@ Integrated: Linux batched receive, allocation-free reliable parsing, fixed send 
 - `TIDE_MEMBERSHIP=word-runs`: precompute variable-width, same-cell, same-phase, ascending identity groups within one dense membership word. Use PDEP/PEXT for 8–16 lanes even when not globally aligned; other spans keep exact lane membership. Store suffix metadata once per snapshot; no per-view group construction. The fallback width stops before the next eligible group, preserving original scan order. Self exclusion, entry/exit hysteresis and stable IDs are unchanged. The existing mask, lanes and aligned word modes remain selectable.
 - Added benchmark profiles membership-word-runs and word-runs-incremental. This path can reduce bitset updates and improve bulk mask handling at dense hotspots, but metadata traffic, shorter SIMD chunks and CPU-specific BMI2 latency may offset the gains. Leave the default mask mode until cloud comparisons.
 
+## V1 continuation: active movement traversal
+
+- `TIDE_SIM_ITER=scan|active|adaptive|parallel` (scan default). Active mode uses a dense slot set and reverse index, updated on movement commands, developer stops/jumps, and disconnect. Swap-remove is constant time; stationary players are not traversed. Authoritative movement and terrain arithmetic are shared by all modes. Adaptive switches to the contiguous scan when more than one third of allocated player slots are moving; that crossover is deliberately experimental. Parallel mode uses existing Rayon workers with minimum 256-slot tasks; movement is independent per player, terrain is immutable, and extension replies remain after movement on the simulation thread. All four retain one authoritative world and identical tick ordering.
+- Added sim-active, sim-adaptive, sim-parallel cloud profiles and a slot-lifecycle regression. Native execution deferred as requested.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

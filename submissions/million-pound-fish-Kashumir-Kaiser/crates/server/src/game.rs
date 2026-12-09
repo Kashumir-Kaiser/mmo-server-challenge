@@ -51,11 +51,79 @@ impl Player {
     }
 }
 
+// Dense active-slot set with a reverse index. Updating a movement command,
+// stopping, and disconnecting are O(1); traversing the set is O(movers).
+// Slot ownership is authoritative on the simulation thread.
+#[derive(Default)]
+struct Movers {
+    dense: Vec<usize>,
+    reverse: Vec<usize>,
+}
+impl Movers {
+    const ABSENT:usize=usize::MAX;
+    fn set(&mut self,slot:usize,active:bool) {
+        if !active {self.remove(slot);return;}
+        if self.reverse.len()<=slot {
+            self.reverse.resize(slot+1,Self::ABSENT);
+        }
+        if self.reverse[slot]==Self::ABSENT {
+            self.reverse[slot]=self.dense.len();
+            self.dense.push(slot);
+        }
+    }
+    fn remove(&mut self,slot:usize) {
+        let Some(pos)=self.reverse.get_mut(slot) else{return;};
+        if *pos==Self::ABSENT{return;}
+        let index=*pos;*pos=Self::ABSENT;
+        self.dense.swap_remove(index);
+        if index<self.dense.len() {
+            self.reverse[self.dense[index]]=index;
+        }
+    }
+}
+
+#[derive(Clone,Copy,Debug)]
+enum SimIteration { Scan, Active, Adaptive, Parallel }
+impl Default for SimIteration {
+    fn default()->Self {
+        match std::env::var("TIDE_SIM_ITER").as_deref().unwrap_or("scan") {
+            "scan"=>Self::Scan,"active"=>Self::Active,"adaptive"=>Self::Adaptive,
+            "parallel"=>Self::Parallel,
+            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive or parallel"),
+        }
+    }
+}
+impl SimIteration {
+    fn indexed(self)->bool {matches!(self,Self::Active|Self::Adaptive)}
+    fn use_index(self,active:usize,slots:usize)->bool {
+        // A/B heuristic, not a measured crossover: indirect writes win
+        // only if they skip enough of the contiguous player scan.
+        matches!(self,Self::Active) ||
+            matches!(self,Self::Adaptive)&&active<=slots/3
+    }
+}
+
+#[inline]
+fn step_player(p:&mut Player,map:&TerrainMap,specialized:bool) {
+    #[cfg(feature="devtools")]
+    if crate::dev::enabled() && p.dev_speed>1 && !p.ferry {
+        (p.x,p.y)=crate::dev::step(map,p.x,p.y,p.dir,p.layer,p.dev_speed);
+        return;
+    }
+    (p.x,p.y)=if specialized {
+        crate::movement::step(map,p.x,p.y,p.dir.0,p.dir.1,p.layer)
+    }else{
+        step_terrain(map,p.x,p.y,p.dir.0,p.dir.1,p.layer)
+    };
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
     map: TerrainMap,
     specialized_movement: bool,
+    sim_iteration: SimIteration,
+    movers: Movers,
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
@@ -89,6 +157,8 @@ impl World {
         let (aoi, sort, lookup, membership) = grid.configuration();
         eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name());
         let specialized_movement = crate::movement::configured();
+        let sim_iteration=SimIteration::default();
+        eprintln!("simulation iteration={sim_iteration:?}");
         eprintln!("movement={}", if specialized_movement { "specialized" } else { "reference" });
         Self {
             tick: 0,
@@ -100,6 +170,8 @@ impl World {
             ),
             map,
             specialized_movement,
+            sim_iteration,
+            movers:Movers::default(),
             big,
             grid,
             fish: Worker::new(
@@ -172,6 +244,7 @@ impl World {
             NetEv::Close { conn } => {
                 self.pending.remove(&conn);
                 if let Some(slot) = self.conn.remove(&conn) {
+                    self.movers.remove(slot);
                     let p = self.players[slot].take().unwrap();
                     self.ids.remove(&p.id);
                     self.fish.inputs.push(Input::Disconnect(p.id));
@@ -198,6 +271,7 @@ impl World {
         match msg {
             CMsg::Move { seq, dx, dy } => {
                 p.dir = unit_dir(dx, dy);
+                if self.sim_iteration.indexed(){self.movers.set(slot,p.dir!=(0.,0.));}
                 p.seq = seq;
                 if (p.armed||p.role!=0) && p.dir != (0., 0.) {
                     self.fish.inputs.push(Input::Leave(p.id));
@@ -260,6 +334,7 @@ impl World {
                     }
                     p.dev_speed=*multiplier;
                     p.dir=(0.,0.);
+                    self.movers.remove(slot);
                     let i=begin(out,0xb1);
                     serde_json::to_writer(&mut *out,&serde_json::json!({"type":"dev_speed","multiplier":p.dev_speed})).unwrap();
                     end(out,i);
@@ -282,6 +357,7 @@ impl World {
                     // This is deliberately compiled out of scored builds.
                     self.fish.inputs.push(Input::Leave(id));
                     p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
+                    self.movers.remove(slot);
                     self.fish.inputs.push(Input::Act(id,p.place(),None,action,false));
                     return;
                 }
@@ -319,18 +395,25 @@ impl World {
                 false
             })
         }
-        for p in self.players.iter_mut().flatten() {
-            if p.dir != (0., 0.) {
-                #[cfg(feature="devtools")]
-                if crate::dev::enabled() && p.dev_speed>1 && !p.ferry{
-                    (p.x,p.y)=crate::dev::step(&self.map,p.x,p.y,p.dir,p.layer,p.dev_speed);
-                    continue;
+        let map=&self.map;
+        let specialized=self.specialized_movement;
+        if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()) {
+            for &slot in &self.movers.dense {
+                let p=self.players[slot].as_mut().expect("active movement slot");
+                debug_assert_ne!(p.dir,(0.,0.));
+                step_player(p,map,specialized);
+            }
+        }else if matches!(self.sim_iteration,SimIteration::Parallel) {
+            // All moves read only immutable terrain; no player can affect
+            // another's step. The worker reply phase remains sequential.
+            self.players.par_iter_mut().with_min_len(256).for_each(|p|{
+                if let Some(p)=p {
+                    if p.dir!=(0.,0.){step_player(p,map,specialized);}
                 }
-                (p.x, p.y) = if self.specialized_movement {
-                    crate::movement::step(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
-                } else {
-                    step_terrain(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
-                }
+            });
+        }else{
+            for p in self.players.iter_mut().flatten() {
+                if p.dir!=(0.,0.){step_player(p,map,specialized);}
             }
         }
         if self.tick > 0 && self.tick % 1200 == 0 {
@@ -601,6 +684,29 @@ mod tests {
                 let mut actual=grid.wire.clone();actual.sort_unstable();
                 if expected.is_empty(){expected=actual;}else{assert_eq!(actual,expected);}
             }
+        }
+    }
+
+    #[test]
+    fn mover_index_follows_start_stop_disconnect_and_slot_reuse() {
+        let mut w=World::new(42,TerrainMap::open());
+        w.sim_iteration=SimIteration::Active;
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for conn in 1..=4 {w.join(conn,peer.clone(),format!("Test{conn}"));}
+        for slot in 0..4 {
+            w.handle(slot,CMsg::Move{seq:1,dx:1.,dy:0.});
+        }
+        w.handle(1,CMsg::Move{seq:2,dx:0.,dy:0.});
+        w.event(NetEv::Close{conn:3});
+        w.join(9,peer,"Replacement".into());
+        assert_eq!(w.movers.dense.len(),2);
+        assert!(w.movers.dense.contains(&0));assert!(w.movers.dense.contains(&3));
+        let before:Vec<_>=w.players.iter().map(|p|p.as_ref().map(|p|(p.x,p.y))).collect();
+        w.simulate();
+        for (i,p) in w.players.iter().enumerate() {
+            let p=p.as_ref().unwrap();let (x,y)=before[i].unwrap();
+            let expected=if i==0||i==3 {crate::movement::step(&w.map,x,y,1.,0.,p.layer)}else{(x,y)};
+            assert_eq!((p.x.to_bits(),p.y.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
         }
     }
 
