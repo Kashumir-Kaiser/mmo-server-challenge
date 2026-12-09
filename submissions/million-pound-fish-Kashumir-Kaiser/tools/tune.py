@@ -86,6 +86,9 @@ GROUPS = {
     "rank": [{"TIDE_RANK_BOARD": k} for k in ("sort","top")],
     "fish-tables": [{"TIDE_FISH_TABLES": k} for k in ("off","on")],
     "fish-deadlines": [{"TIDE_FISH_DEADLINES": k} for k in ("tree","bucket","wheel")],
+    "fish-members": [{"TIDE_FISH_MEMBERS": k} for k in ("vec","inline")],
+    "fish-departed": [{"TIDE_FISH_DEPARTED": k} for k in ("tokens","slots")],
+    "fish-crew-scratch": [{"TIDE_FISH_CREW_SCRATCH": k} for k in ("vec","stack")],
     "packing": [
         {"TIDE_TX_DIRECT_PACK": direct,"TIDE_TX_SIZE_CLASSES": pool,"TIDE_TX_SCATTER": scatter}
         for direct,pool,scatter in [("off","off","off"),("on","off","off"),

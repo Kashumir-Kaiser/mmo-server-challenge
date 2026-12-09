@@ -251,6 +251,144 @@ struct Member {
     combat:crate::combat::Line,
     recovery:crate::supplies::Uses,
 }
+// Both storage modes expose exactly the same admitted member order.
+// Solo lines avoid a heap allocation in inline mode. Promote on the
+// first join; retain the crew vector through subsequent rounds/leaves.
+fn inline_members()->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||match std::env::var("TIDE_FISH_MEMBERS").as_deref().unwrap_or("vec") {
+        "vec"=>false,"inline"=>true,
+        v=>panic!("unknown TIDE_FISH_MEMBERS={v}; use vec or inline"),
+    })
+}
+enum Members {
+    Solo(Member),
+    Heap(Vec<Member>),
+}
+impl Members {
+    fn solo(member:Member,inline:bool)->Self {
+        if inline{Self::Solo(member)}else{Self::Heap(vec![member])}
+    }
+    fn push(&mut self,member:Member) {
+        if let Self::Heap(rows)=self {rows.push(member);return;}
+        let Self::Solo(owner)=std::mem::replace(self,Self::Heap(Vec::new())) else {unreachable!()};
+        let mut rows=Vec::with_capacity(5);
+        rows.push(owner);rows.push(member);*self=Self::Heap(rows);
+    }
+    fn retain(&mut self,mut keep:impl FnMut(&Member)->bool) {
+        match self {
+            Self::Solo(m)=>{if !keep(m){*self=Self::Heap(Vec::new());}}
+            Self::Heap(rows)=>rows.retain(keep),
+        }
+    }
+}
+impl FromIterator<Member> for Members {
+    fn from_iter<I:IntoIterator<Item=Member>>(rows:I)->Self {
+        let mut rows=rows.into_iter();
+        if !inline_members(){return Self::Heap(rows.collect());}
+        let Some(first)=rows.next()else{return Self::Heap(Vec::new());};
+        let mut result=Self::Solo(first);
+        for m in rows{result.push(m);}
+        result
+    }
+}
+impl std::ops::Deref for Members {
+    type Target=[Member];
+    #[inline]
+    fn deref(&self)->&[Member] {
+        match self{Self::Solo(m)=>std::slice::from_ref(m),Self::Heap(rows)=>rows}
+    }
+}
+impl std::ops::DerefMut for Members {
+    #[inline]
+    fn deref_mut(&mut self)->&mut[Member] {
+        match self{Self::Solo(m)=>std::slice::from_mut(m),Self::Heap(rows)=>rows}
+    }
+}
+impl<'a> IntoIterator for &'a Members {
+    type Item=&'a Member;
+    type IntoIter=std::slice::Iter<'a,Member>;
+    fn into_iter(self)->Self::IntoIter{self.iter()}
+}
+impl<'a> IntoIterator for &'a mut Members {
+    type Item=&'a mut Member;
+    type IntoIter=std::slice::IterMut<'a,Member>;
+    fn into_iter(self)->Self::IntoIter{self.iter_mut()}
+}
+
+// Account rows are append-only and never reclaimed or reused during
+// this server session. SessionKey.slot therefore identifies exactly
+// the same persistent account as its token, even after a reconnect.
+// Store only the slot in compact mode, not a cloned token allocation.
+enum DepartedAccounts {
+    Tokens(HashSet<String>),
+    Slots(Vec<usize>),
+}
+impl DepartedAccounts {
+    fn new(slots:bool)->Self {
+        if slots{Self::Slots(Vec::new())}else{Self::Tokens(HashSet::new())}
+    }
+    fn len(&self)->usize {
+        match self{Self::Tokens(s)=>s.len(),Self::Slots(s)=>s.len()}
+    }
+    fn is_empty(&self)->bool{self.len()==0}
+    fn contains(&self,sessions:&Sessions,id:u32)->bool {
+        match self {
+            Self::Tokens(s)=>sessions.get(&id).is_some_and(|token|s.contains(token)),
+            Self::Slots(s)=>sessions.get_slot(&id).is_some_and(|slot|s.contains(&slot)),
+        }
+    }
+    fn insert(&mut self,sessions:&Sessions,id:u32) {
+        match self {
+            Self::Tokens(s)=>{s.insert(sessions[&id].clone());}
+            Self::Slots(s)=>{
+                let slot=sessions.slot(&id);
+                if !s.contains(&slot){s.push(slot);}
+            }
+        }
+    }
+}
+impl Default for DepartedAccounts {
+    fn default()->Self {
+        static SLOTS:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        Self::new(*SLOTS.get_or_init(||match std::env::var("TIDE_FISH_DEPARTED").as_deref().unwrap_or("tokens") {
+            "tokens"=>false,"slots"=>true,
+            v=>panic!("unknown TIDE_FISH_DEPARTED={v}; use tokens or slots"),
+        }))
+    }
+}
+
+// Small participant snapshots are consumed synchronously by crew,
+// contract, guild and ranking rules. Only the initialized prefix is
+// exposed, and every original member is mapped exactly once.
+fn stack_crew_rows()->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||match std::env::var("TIDE_FISH_CREW_SCRATCH").as_deref().unwrap_or("vec") {
+        "vec"=>false,"stack"=>true,
+        v=>panic!("unknown TIDE_FISH_CREW_SCRATCH={v}; use vec or stack"),
+    })
+}
+enum CrewRows<T:Copy> {
+    Heap(Vec<T>),
+    Stack{rows:[T;5],len:usize},
+}
+impl<T:Copy> CrewRows<T> {
+    fn build(members:&[Member],stack:bool,map:impl FnMut(&Member)->T)->Self {
+        let mut iter=members.iter().map(map);
+        if !stack||members.is_empty()||members.len()>5{return Self::Heap(iter.collect());}
+        let first=iter.next().expect("nonempty crew");
+        let mut rows=[first;5];
+        for (slot,value) in rows[1..].iter_mut().zip(iter){*slot=value;}
+        Self::Stack{rows,len:members.len()}
+    }
+}
+impl<T:Copy> std::ops::Deref for CrewRows<T> {
+    type Target=[T];
+    fn deref(&self)->&[T] {
+        match self{Self::Heap(rows)=>rows,Self::Stack{rows,len}=>&rows[..*len]}
+    }
+}
+
 struct Fight {
     owner: u32,
     line:u64,
@@ -267,9 +405,9 @@ struct Fight {
     guild:Option<(u32,u32)>,
     prestige:Option<u8>,
     place: Place,
-    members: Vec<Member>,
+    members: Members,
     invites: HashMap<u32,u32>,
-    departed: HashSet<String>,
+    departed: DepartedAccounts,
     weight: u32,
     value: u32,
     species:u8,
@@ -1436,7 +1574,7 @@ impl Fishery {
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
         let f=Fight{owner,line:self.next_round+1,cast_tick:tick,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,guild:None,prestige:None,place,members,
-            invites:HashMap::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
+            invites:HashMap::new(),departed:DepartedAccounts::default(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
         self.round(f,tick,rng);
@@ -1647,11 +1785,11 @@ impl Fishery {
     fn contract_qualified(&self,f:&Fight,winner:u32)->Option<u8>{
         let run=f.contract.as_ref()?;
         let key=&self.tokens[&f.owner];
-        let members=f.members.iter().map(|m|{
+        let members=CrewRows::build(&f.members,stack_crew_rows(),|m|{
             let k=&self.tokens[&m.id];
             crate::crew_contract::Participant{key:k.as_str(),role:m.role,score:m.score,phases:m.contract_phases,
                 signed:self.accounts[k].contracts.signed==Some(run.charter)&&self.parties.identity(k)==Some(run.charter.identity())}
-        }).collect::<Vec<_>>();
+        });
         if run.qualifies(self.live_charter(key),f.species,winner==f.owner,!f.departed.is_empty(),&members){Some(run.charter.contract)}else{None}
     }
     fn ranking_board(&mut self,id:u32,category:crate::ranking::Category,request:u32,tick:u32,message:Option<&str>){
@@ -1733,7 +1871,7 @@ impl Fishery {
         if self.roles.contains_key(&id){return Err("Leave your current line first.");}
         if !place.near(f.place){return Err("Move within 40 units on the same layer.");}
         let key=&self.tokens[&id];
-        if f.departed.contains(key){return Err("You have already left this encounter.");}
+        if f.departed.contains(&self.tokens,id){return Err("You have already left this encounter.");}
         if f.departed.len()>=MAX_DEPARTED{return Err("This line has reached its replacement limit.");}
         let invited=f.invites.get(&id).is_some_and(|&end|tick<end)&&self.permits_invite(f.owner,id);
         let reserved=f.invites.values().filter(|&&end|tick<end).count();
@@ -2786,7 +2924,7 @@ impl Fishery {
                     mastery_phases:(!ascended&&self.accounts.rows[self.tokens.slot(&id)].legendary.mastery_target(fish.species)).then_some(0),
                     ascended,
                     place,
-                    members: vec![Member {
+                    members: Members::solo(Member {
                         id,
                         role: 1,
                         score: 10,
@@ -2799,9 +2937,9 @@ impl Fishery {
                         skills:crate::skills::Encounter{focus:self.accounts.rows[self.tokens.slot(&id)].starting_focus(place.layer),..Default::default()},
                         combat:self.accounts.rows[self.tokens.slot(&id)].combat_line(place.layer),
                         recovery:crate::supplies::Uses::with_bonus(self.accounts.rows[self.tokens.slot(&id)].skiff.effects(place.layer).recovery),
-                    }],
+                    },inline_members()),
                     invites: HashMap::new(),
-                    departed: HashSet::new(),
+                    departed: DepartedAccounts::default(),
                     weight:fish.weight,
                     value:fish.value,
                     species:fish.species,
@@ -2836,7 +2974,7 @@ impl Fishery {
                 if f.access==Access::Competitive{return self.notice(id,"Encounter: Competitive lines do not allow helpers.");}
                 prune_invites(&mut self.invited_by,f,tick);
                 if target==id||self.roles.contains_key(&target)
-                    || self.tokens.get(&target).is_some_and(|key|f.departed.contains(key))
+                    || f.departed.contains(&self.tokens,target)
                     || !target_place.is_some_and(|p| p.near(f.place)&&p.near(place))
                     || f.departed.len()>=MAX_DEPARTED
                     || f.members.len() + f.invites.len() >= 5
@@ -3176,8 +3314,8 @@ impl Fishery {
         }
         if let Some(run)=&mut f.tournament{run.check(f.members[0].answer.map_or(0,|a|a.1));}
         let combo=if f.members.len()>1&&f.members[0].skills.armed!=0&&f.members.iter().any(|m|m.role==2&&m.skills.armed!=0){
-            let participants=f.members.iter().map(|m|crate::crew::Participant{id:m.id,role:m.role,skill:m.skills.armed,
-                quality:m.answer.map_or(0,|a|a.1),tactic:m.combat.tactic,tension:m.combat.tension,endurance:m.combat.endurance,endurance_max:m.combat.endurance_max}).collect::<Vec<_>>();
+            let participants=CrewRows::build(&f.members,stack_crew_rows(),|m|crate::crew::Participant{id:m.id,role:m.role,skill:m.skills.armed,
+                quality:m.answer.map_or(0,|a|a.1),tactic:m.combat.tactic,tension:m.combat.tension,endurance:m.combat.endurance,endurance_max:m.combat.endurance_max});
             crate::crew::choose(f.combat.is_some(),&participants)
         }else{None};
         if let Some(c)=combo{
@@ -3284,7 +3422,7 @@ impl Fishery {
         let departed = &mut f.departed;
         f.members.retain(|m| {
             if m.breaks < self.accounts.rows[self.tokens.slot(&m.id)].line_limit() { return true; }
-            departed.insert(self.tokens[&m.id].clone());
+            departed.insert(&self.tokens,m.id);
             self.roles.remove(&m.id);
             self.changed.push(m.id);
             self.out.push((m.id, json!({"type":"ended","text":if boss {"The boss snapped your line."} else {"Your line snapped."}})));
@@ -3319,25 +3457,22 @@ impl Fishery {
             let winner = f
                 .members
                 .iter()
-                .filter(|m| m.role != 2)
-                .max_by_key(|m| {
-                    (
-                        m.score,
-                        m.id == owner,
-                        std::cmp::Reverse(f.members.iter().position(|x| x.id == m.id).unwrap()),
-                    )
+                .enumerate()
+                .filter(|(_,m)| m.role != 2)
+                .max_by_key(|(index,m)| {
+                    (m.score,m.id == owner,std::cmp::Reverse(*index))
                 })
                 .unwrap()
-                .id;
+                .1.id;
             let total = f.members.iter().map(|m| m.score as u64).sum::<u64>().max(1);
             let region=f.region;
             // A guild expedition is a real shared catch, not a passive guild bonus.
             if let Some(ticket)=f.guild{
                 if winner==owner&&f.departed.is_empty()&&f.members.len()>=2{
-                    let participants=f.members.iter().map(|m|{
+                    let participants=CrewRows::build(&f.members,stack_crew_rows(),|m|{
                         let key=&self.tokens[&m.id];
                         crate::guild::Participant{key,role:m.role,score:m.score,licensed:self.accounts[key].first_fish==FirstFish::Complete}
-                    }).collect::<Vec<_>>();
+                    });
                     self.guilds.credit(ticket,f.species,f.weight,true,false,&participants);
                 }
             }
@@ -3349,7 +3484,7 @@ impl Fishery {
                 if winner==owner&&f.members[0].score>10&&f.departed.is_empty(){
                     if f.members.len()==1{ranked_solo=self.rankings.solo_credit(&self.tokens[&owner],ticket,f.line,f.species,f.weight,tick);}
                     else if f.access==Access::Private&&f.members.iter().skip(1).all(|m|m.role==2&&m.score>0&&u64::from(m.score)*20>=total){
-                        let members=f.members.iter().map(|m|self.tokens[&m.id].as_str()).collect::<Vec<_>>();
+                        let members=CrewRows::build(&f.members,stack_crew_rows(),|m|self.tokens[&m.id].as_str());
                         ranked_crew=self.rankings.team_credit(ticket,self.parties.identity(&self.tokens[&owner]),&members,f.line,f.species,f.weight,tick);
                     }
                 }
@@ -3458,7 +3593,7 @@ impl Fishery {
         if f.duel{return self.finish_duel(f,false);}
         self.unregister_fight(&f);
         self.deadlines.remove(&(f.end, f.round));
-        for m in f.members {
+        for m in &f.members {
             self.roles.remove(&m.id);
             self.changed.push(m.id);
             self.out.push((m.id, json!({"type":"ended","text":reason})))
@@ -3476,7 +3611,7 @@ impl Fishery {
             self.finish(f, "The owner reeled in.");
             return;
         }
-        f.departed.insert(self.tokens[&id].clone());
+        f.departed.insert(&self.tokens,id);
         f.members.retain(|m| m.id != id);
         self.changed.push(id);
         self.out
@@ -3646,6 +3781,92 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inline_member_storage_keeps_order_and_mutable_state_through_promotion() {
+        fn member(id:u32)->Member {
+            Member{id,role:if id==1{1}else{2},score:id*10,answer:None,breaks:0,misses:0,guard_used:false,
+                applied_skills:0,contract_phases:0,skills:Default::default(),
+                combat:crate::combat::Line::new(0),recovery:crate::supplies::Uses::with_bonus(0)}
+        }
+        for inline in [false,true] {
+            let mut rows=Members::solo(member(1),inline);
+            assert_eq!(matches!(&rows,Members::Solo(_)),inline);
+            rows[0].answer=Some((11,140));
+            rows[0].combat.tension=17;
+            rows[0].skills.ready[3]=99;
+            rows.retain(|_|true);
+            for id in 2..=5{rows.push(member(id));}
+            assert!(matches!(&rows,Members::Heap(_)));
+            assert_eq!(rows.iter().map(|m|m.id).collect::<Vec<_>>(),vec![1,2,3,4,5]);
+            assert_eq!((rows[0].answer,rows[0].combat.tension,rows[0].skills.ready[3]),(Some((11,140)),17,99));
+            for m in &mut rows{m.score+=3;}
+            rows.retain(|m|m.id%2==1);
+            assert_eq!(rows.iter().map(|m|(m.id,m.score)).collect::<Vec<_>>(),vec![(1,13),(3,33),(5,53)]);
+            for stack in [false,true] {
+                let mut calls=0;
+                let snapshot=CrewRows::build(&rows,stack,|m|{calls+=1;(m.id,m.score)});
+                assert_eq!(&*snapshot,&[(1,13),(3,33),(5,53)]);
+                assert_eq!(calls,rows.len());
+                assert_eq!(matches!(snapshot,CrewRows::Stack{..}),stack);
+            }
+            rows.retain(|m|m.id==1);
+            rows.push(member(9));assert_eq!(rows[1].id,9);
+        }
+    }
+
+    #[test]
+    fn departed_slots_match_tokens_after_reconnect_and_distinct_accounts() {
+        let mut sessions=Sessions::Hash(HashMap::new());
+        let mut reference=DepartedAccounts::new(false);
+        let mut compact=DepartedAccounts::new(true);
+        for id in 0..40u32{sessions.insert(id,format!("account{id}"),id as usize);}
+        for id in 0..30u32 {
+            reference.insert(&sessions,id);compact.insert(&sessions,id);
+            reference.insert(&sessions,id);compact.insert(&sessions,id);
+            let session=sessions.remove(&id).unwrap();
+            sessions.insert(id+100,session.token,session.slot);
+            for target in 0..140 {
+                assert_eq!(reference.contains(&sessions,target),compact.contains(&sessions,target));
+            }
+            assert_eq!(reference.len(),compact.len());
+        }
+        assert_eq!(compact.len(),30); // no new storage cap
+        assert!(compact.contains(&sessions,100));
+        assert!(!compact.contains(&sessions,39));
+        assert!(!compact.contains(&sessions,0));
+    }
+
+    #[test]
+    fn compact_fight_retains_departure_identity_and_deadline_after_join_leave() {
+        for inline in [false,true] {
+            let mut g=Fishery::default();let mut rng=SplitMix64(42);let at=dock();
+            g.act(1,at,None,Action::Cast,0,false,&mut rng);
+            {
+                let f=g.fights.get_mut(&1).unwrap();
+                // Force both storage paths without mutating global env.
+                let old=std::mem::replace(&mut f.members,Members::Heap(Vec::new()));
+                let m=match old{Members::Solo(m)=>m,Members::Heap(mut rows)=>rows.remove(0)};
+                f.members=Members::solo(m,inline);
+                f.departed=DepartedAccounts::new(inline);
+            }
+            let deadline=g.deadlines.first();
+            g.act(2,at,None,Action::Resume{token:None},1,false,&mut rng);
+            g.act(2,at,None,Action::Join{target:1},2,false,&mut rng);
+            assert_eq!(g.fights[&1].members.len(),2);
+            let token=g.tokens[&2].clone();
+            g.disconnect(2);
+            g.act(3,at,None,Action::Resume{token:Some(token)},3,false,&mut rng);
+            assert!(g.fights[&1].departed.contains(&g.tokens,3));
+            g.act(3,at,None,Action::Join{target:1},4,false,&mut rng);
+            assert_eq!(g.role(3),0);
+            assert_eq!(g.fights[&1].members.len(),1);
+            assert_eq!(g.deadlines.first(),deadline);
+            assert_fight_indexes(&g);
+            g.leave(1);
+            assert!(g.fights.is_empty()&&g.deadlines.is_empty());
+        }
+    }
+
     #[test]
     fn deadline_buckets_match_tree_through_collisions_and_cancellation() {
         for wheel in [false,true] {
