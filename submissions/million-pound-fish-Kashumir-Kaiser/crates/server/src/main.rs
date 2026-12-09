@@ -34,6 +34,7 @@ mod tavern;
 mod specialist;
 mod legendary;
 mod festival;
+mod starter_economy;
 mod equipment;
 mod tackle;
 mod supplies;
