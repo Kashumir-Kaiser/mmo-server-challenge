@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 use crate::progression::Credit;
 const REGIONS:usize=5;
-#[derive(Debug,Deserialize)]
+#[derive(Clone,Copy,Debug,Deserialize)]
 #[serde(rename_all="snake_case")]
 enum Kind{Haul,Precision}
 #[derive(Debug,Deserialize)]
