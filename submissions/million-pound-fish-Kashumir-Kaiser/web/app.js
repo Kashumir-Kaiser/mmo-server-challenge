@@ -1,4 +1,5 @@
 import { createWorldArt, CAST_MS } from "./art.js";
+import {createFrameDecoder,createTerrainMask} from "./wire.js";
 import { depthFishingName,depthFishingHint,depthZone } from './depth-ecology.js';
 import { serverClock,conditionHint,conditionView } from './conditions-ui.js';
 import { ROAMERS,roamerBySpecies,roamerViews,roamerView,roamerNear,roamerGate,roamerTrackLabel,paintRoamerSighting } from './roamer-ui.js';
@@ -74,7 +75,6 @@ let sock,
   layer = 0,
   hx = 5000,
   hy = 5000,
-  buffer = new Uint8Array(),
   fight = null,
   log = [],
   sent = false,
@@ -89,12 +89,7 @@ const terrain = mapText
   .trim()
   .split(/\r?\n/)
   .slice(2);
-const mask = (cx, cy) =>
-  parseInt(
-    terrain[Math.max(0, Math.min(399, cy))]?.[Math.max(0, Math.min(399, cx))] ||
-      "2",
-    16,
-  );
+const mask = createTerrainMask(terrain);
 let inventory=null, tideContractRows=null, panel=null, bagPage=0, checkSpot=[0.5,0.5], mapAt=-Infinity, ledgerTab="creel";
 let devMode=false,devPending=null,devSpeed=1;
 const skillUI=createSkillUI($,(op,args)=>act(op,args));skillUI.reset();
@@ -264,26 +259,19 @@ function connect() {
     let n = enc.encode($("name").value.trim() || "Minnow");
     frame(1, Uint8Array.of(n.length, ...n));
   };
+  const decoder=createFrameDecoder(read);
   ws.onmessage = (e) => {
-    const b = new Uint8Array(buffer.length + e.data.byteLength);
-    b.set(buffer);
-    b.set(new Uint8Array(e.data), buffer.length);
-    const v = new DataView(b.buffer);
-    let i = 0;
-    while (i + 2 <= b.length) {
-      const n = v.getUint16(i, true);
-      if (!n || i + n + 2 > b.length) break;
-      read(b[i + 2], new DataView(b.buffer, i + 3, n - 1));
-      i += 2 + n;
+    try{decoder.push(e.data);}catch(error){
+      if(error instanceof RangeError){ws.close(1002,"Invalid protocol frame");return;}
+      throw error;
     }
-    buffer = b.slice(i);
   };
   ws.onclose = () => {
     me = 0;devMode=false;devPending=null;devSpeed=1;$("dev-speed").value="1";$("dev-weather").value="auto";art.setWeatherOverride("auto");$("dev-button").hidden=true;$("dev-feedback").textContent="";
     peers.clear();visibility.reset();$("roamer-track").value="0";$("field-track").value="0";
     keys.clear();
     lastMove = "";
-    buffer = new Uint8Array();
+    decoder.reset();
     finish();
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();masteryCollectionsUI.reset();crewUI.reset();
     invite = null;
