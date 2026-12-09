@@ -62,6 +62,8 @@ GROUPS = {
         {"TIDE_MEMBERSHIP": k, "TIDE_MEM_STORAGE": storage}
         for k,storage in [("mask","dense"),("grouped","dense"),("grouped","adaptive")]
     ],
+    "cell-bounds": [{"TIDE_CELL_BOUNDS": k} for k in ("off","on","subcell")],
+    "mem-storage": [{"TIDE_MEM_STORAGE": k} for k in ("dense","indexed","adaptive","window")],
     "word-fast": [{"TIDE_MEMBERSHIP": "word-runs","TIDE_WORD_FAST": k} for k in ("off","on")],
     "movement": [
         {"TIDE_MOVEMENT": k, "TIDE_SIM_ITER": it}

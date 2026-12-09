@@ -10,8 +10,8 @@
 //!   TIDE_INFO_CACHE off (default) or on
 //!   TIDE_MEMBERSHIP mask (default), lanes, grouped (portable word batching), word, or word-runs (experimental BMI2)
 //!   TIDE_WORD_FAST off (default) or on (shortcut redundant BMI2 bit mappings)
-//!   TIDE_MEM_STORAGE dense (default), indexed, or adaptive
-//!   TIDE_CELL_BOUNDS off (default) or on (experimental conservative row bands)
+//!   TIDE_MEM_STORAGE dense (default), indexed, adaptive, or window (rebased dense)
+//!   TIDE_CELL_BOUNDS off (default), on (cell bands), or subcell (tighter 5-unit bands)
 //!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region
 //!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, simd-parallel, persistent, or persistent-parallel
 //!   TIDE_FANOUT rayon (default), fine, weighted, or spatial (Morton order)

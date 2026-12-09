@@ -41,18 +41,83 @@ const NEAR_BANDS:[RowBand;BAND_DELTA+1]=build_bands(2500,2500);
 const FAR_BANDS:[RowBand;BAND_DELTA+1]=build_bands(24025,22500);
 
 #[derive(Clone,Copy,Debug)]
-enum CellBounds { Off, On }
+enum CellBounds { Off, On, Subcell }
 impl Default for CellBounds {
     fn default()->Self {
         match std::env::var("TIDE_CELL_BOUNDS").as_deref().unwrap_or("off") {
             "off"=>Self::Off,
             "on"=>Self::On,
-            value=>panic!("unknown TIDE_CELL_BOUNDS={value}; use off or on"),
+            "subcell"=>Self::Subcell,
+            value=>panic!("unknown TIDE_CELL_BOUNDS={value}; use off, on or subcell"),
         }
     }
 }
 impl CellBounds {
-    fn enabled(self)->bool { matches!(self,Self::On) }
+    fn enabled(self)->bool { !matches!(self,Self::Off) }
+    fn name(self)->&'static str {match self{Self::Off=>"off",Self::On=>"on",Self::Subcell=>"subcell"}}
+}
+
+// A tighter conservative table uses the viewer's exact integer-floor
+// five-unit subcell. A viewer in subcell s of base cell c lies in the
+// closed interval [25*c+5*s,25*c+5*s+5]. The subject cell still uses the
+// original rounded f32 grid classification, padded by one at each end.
+// Integer extrema bound the rounded f32 operations by monotonicity.
+// No viewer coordinate is replaced by its subcell in the exact kernel.
+const SUB_SIDE:usize=5;
+const SIGNED_BANDS:usize=2*BAND_DELTA+1;
+#[derive(Clone,Copy)]
+struct SignedBand {outer_lo:i8,outer_hi:i8,full_lo:i8,full_hi:i8}
+const EMPTY_BAND:SignedBand=SignedBand{outer_lo:9,outer_hi:-9,full_lo:9,full_hi:-9};
+const fn sub_axis_bounds(sub:usize,delta:i32)->(i32,i32) {
+    let v0=5*sub as i32;let v1=v0+5;
+    let s0=25*delta-1;let s1=25*(delta+1)+1;
+    let low=if s0>v1{s0-v1}else if v0>s1{v0-s1}else{0};
+    let a=v0-s1;let b=s0-v1;
+    let a=if a<0{-a}else{a};let b=if b<0{-b}else{b};
+    (low,if a>b{a}else{b})
+}
+const fn build_sub_bands(outer_sq:i32,entry_sq:i32)->[[SignedBand;SIGNED_BANDS];SUB_SIDE*SUB_SIDE] {
+    let mut out=[[EMPTY_BAND;SIGNED_BANDS];SUB_SIDE*SUB_SIDE];
+    let mut s=0;
+    while s<SUB_SIDE*SUB_SIDE {
+        let mut y=0;
+        while y<SIGNED_BANDS {
+            let (yl,yh)=sub_axis_bounds(s/SUB_SIDE,y as i32-BAND_DELTA as i32);
+            let mut x=0;
+            while x<SIGNED_BANDS {
+                let d=x as i32-BAND_DELTA as i32;
+                let (xl,xh)=sub_axis_bounds(s%SUB_SIDE,d);
+                let band=&mut out[s][y];
+                if xl*xl+yl*yl<=outer_sq {
+                    if d<band.outer_lo as i32{band.outer_lo=d as i8;}
+                    if d>band.outer_hi as i32{band.outer_hi=d as i8;}
+                }
+                if xh*xh+yh*yh<=entry_sq {
+                    if d<band.full_lo as i32{band.full_lo=d as i8;}
+                    if d>band.full_hi as i32{band.full_hi=d as i8;}
+                }
+                x+=1;
+            }
+            y+=1;
+        }
+        s+=1;
+    }
+    out
+}
+const SUB_NEAR:[[SignedBand;SIGNED_BANDS];SUB_SIDE*SUB_SIDE]=build_sub_bands(2500,2500);
+const SUB_FAR:[[SignedBand;SIGNED_BANDS];SUB_SIDE*SUB_SIDE]=build_sub_bands(24025,22500);
+#[inline]
+fn subcell(v:f32)->(usize,usize) {
+    // The final subcell includes the exact world edge at 10000.
+    let sub=(v as usize).min(9999)/5;
+    (sub/SUB_SIDE,sub%SUB_SIDE)
+}
+#[inline]
+fn signed_columns(cx:usize,lo:i8,hi:i8)->Option<(usize,usize)> {
+    if lo>hi{return None;}
+    let lo=(cx as i32+lo as i32).max(0);
+    let hi=(cx as i32+hi as i32).min(SIDE as i32-1);
+    if lo>hi{None}else{Some((lo as usize,hi as usize))}
 }
 
 // Preserve row order. The exact path is one span. In dense rows, split
@@ -771,13 +836,15 @@ impl Grid {
     }
 
     pub(crate) fn cell_bounds_name(&self)->&'static str {
-        if self.cell_bounds.enabled() {"on"} else {"off"}
+        self.cell_bounds.name()
     }
     #[cfg(test)]
     pub(crate) fn force_cell_bounds(&mut self,on:bool) {
         self.cell_bounds=if on {CellBounds::On}else{CellBounds::Off};
         self.shared.tick=None;
     }
+    #[cfg(test)]
+    pub(crate) fn force_subcell_bounds(&mut self){self.cell_bounds=CellBounds::Subcell;self.shared.tick=None;}
     #[cfg(test)]
     pub(crate) fn force_membership(&mut self, name: &str) -> bool {
         if let Some(mode) = MembershipMode::select(name) {
@@ -1037,17 +1104,17 @@ const DENSE_WORDS:usize=DENSE_IDS as usize/PHASES/64;
 const SMALL_WORDS:usize=8;
 const ADAPTIVE_WORDS:usize=96;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum WordLayout { Dense, Indexed, Adaptive }
+enum WordLayout { Dense, Indexed, Adaptive, Window }
 impl WordLayout {
     fn configured()->Self {
         static MODE:std::sync::OnceLock<WordLayout>=std::sync::OnceLock::new();
         *MODE.get_or_init(||match std::env::var("TIDE_MEM_STORAGE").as_deref().unwrap_or("dense") {
-            "dense"=>Self::Dense,"indexed"=>Self::Indexed,"adaptive"=>Self::Adaptive,
-            value=>panic!("unknown TIDE_MEM_STORAGE={value}; use dense, indexed or adaptive"),
+            "dense"=>Self::Dense,"indexed"=>Self::Indexed,"adaptive"=>Self::Adaptive,"window"=>Self::Window,
+            value=>panic!("unknown TIDE_MEM_STORAGE={value}; use dense, indexed, adaptive or window"),
         })
     }
     fn name(self)->&'static str {
-        match self {Self::Dense=>"dense",Self::Indexed=>"indexed",Self::Adaptive=>"adaptive"}
+        match self {Self::Dense=>"dense",Self::Indexed=>"indexed",Self::Adaptive=>"adaptive",Self::Window=>"window"}
     }
 }
 
@@ -1059,13 +1126,14 @@ struct Membership {
     sparse:HashSet<u32>,
     directory:Option<Box<[u8;DENSE_WORDS]>>,
     layout:WordLayout,
+    first_word:u16,
 }
 impl Default for Membership {
     fn default()->Self {Self::new(WordLayout::configured())}
 }
 impl Membership {
     fn new(layout:WordLayout)->Self {
-        Self{bits:Vec::new(),active_words:Vec::new(),sparse:HashSet::new(),directory:None,layout}
+        Self{bits:Vec::new(),active_words:Vec::new(),sparse:HashSet::new(),directory:None,layout,first_word:0}
     }
     #[inline]
     fn dense_location(id:u32)->(usize,u64) {
@@ -1086,6 +1154,8 @@ impl Membership {
     fn word(&self,word:usize)->u64 {
         if self.layout==WordLayout::Dense {
             self.bits.get(word).copied().unwrap_or(0)
+        }else if self.layout==WordLayout::Window {
+            word.checked_sub(self.first_word as usize).and_then(|i|self.bits.get(i)).copied().unwrap_or(0)
         }else{
             self.packed_slot(word).map_or(0,|i|self.bits[i])
         }
@@ -1114,9 +1184,33 @@ impl Membership {
         self.directory=None;
         self.layout=WordLayout::Dense;
     }
+    // Rebased dense storage: contiguous between minimum and maximum
+    // touched word, rather than zero and maximum. Keep absolute active
+    // word numbers and preserve their original insertion order.
+    #[inline]
+    fn insert_window(&mut self,word:usize,bits:u64)->u64 {
+        debug_assert!(word<DENSE_WORDS&&bits!=0);
+        if self.bits.is_empty(){self.first_word=word as u16;}
+        let first=self.first_word as usize;
+        if word<first {
+            let shift=first-word;
+            let len=self.bits.len();
+            self.bits.resize(len+shift,0);
+            self.bits.copy_within(..len,shift);
+            self.bits[..shift].fill(0);
+            self.first_word=word as u16;
+        }
+        let i=word-self.first_word as usize;
+        if i>=self.bits.len(){self.bits.resize(i+1,0);}
+        let old=self.bits[i];
+        if old==0{self.active_words.push(word as u16);}
+        self.bits[i]=old|bits;
+        bits&!old
+    }
     #[inline]
     fn insert_word(&mut self,word:usize,bits:u64)->u64 {
         if bits==0{return 0;}
+        if self.layout==WordLayout::Window{return self.insert_window(word,bits);}
         if self.layout!=WordLayout::Dense {
             if let Some(i)=self.packed_slot(word) {
                 let old=self.bits[i];self.bits[i]=old|bits;return bits&!old;
@@ -1150,6 +1244,8 @@ impl Membership {
     fn clear(&mut self) {
         if self.layout==WordLayout::Dense {
             for &word in &self.active_words{self.bits[word as usize]=0;}
+        }else if self.layout==WordLayout::Window {
+            self.bits.clear();self.first_word=0;
         }else{
             if let Some(directory)=self.directory.as_mut() {
                 for &word in &self.active_words {directory[word as usize]=0;}
@@ -1411,7 +1507,11 @@ impl Grid {
         let mut candidates = 0;
         let due = tick as usize % PHASES;
         let bounded=self.cell_bounds.enabled();
-        let (cx,cy)=if bounded {(cell(px) as usize,cell(py) as usize)}else{(0,0)};
+        let sub=matches!(self.cell_bounds,CellBounds::Subcell);
+        let (cx,cy,sub_index)=if sub {
+            let (cx,sx)=subcell(px);let (cy,sy)=subcell(py);
+            (cx,cy,sy*SUB_SIDE+sx)
+        }else if bounded{(cell(px) as usize,cell(py) as usize,0)}else{(0,0,0)};
         let near=Window::new(px,py,50.);
         let far=Window::new(px,py,155.);
         for phase in 0..PHASES {
@@ -1420,7 +1520,17 @@ impl Grid {
             for row in self.scan_rows(phase,ly,hy) {
                 let y=row%SIDE;
                 let mut full=None;
-                let (a,b)=if bounded {
+                let (a,b)=if sub {
+                    let dy=y as i32-cy as i32+BAND_DELTA as i32;
+                    if (0..SIGNED_BANDS as i32).contains(&dy) {
+                        let band=if is_due{SUB_FAR[sub_index][dy as usize]}else{SUB_NEAR[sub_index][dy as usize]};
+                        let Some((left,right))=signed_columns(cx,band.outer_lo,band.outer_hi)else{continue;};
+                        let (lo,hi)=(lo.max(left),hi.min(right));
+                        if lo>hi{continue;}
+                        full=signed_columns(cx,band.full_lo,band.full_hi);
+                        self.range(row,lo,hi)
+                    }else{self.range(row,lo,hi)}
+                }else if bounded {
                     let dy=(y as usize).abs_diff(cy);
                     // The maximum legal 155-unit coordinate window crosses
                     // at most eight cell boundaries. Fall back defensively
@@ -1616,6 +1726,51 @@ mod tests {
     }
 
     #[test]
+    fn subcell_bands_bound_exact_float_masks() {
+        use crate::kernels::candidate_masks;
+        let mut rng=tide::rng::SplitMix64(9124);
+        for i in 0..250_000u32 {
+            let px=(rng.below(10_000_001) as f32/1000.).min(10000.);
+            let py=(rng.below(10_000_001) as f32/1000.).min(10000.);
+            let (cx,sx)=subcell(px);let (cy,sy)=subcell(py);
+            assert!(px>=((cx*25+sx*5) as f32)&&px<=((cx*25+sx*5+5) as f32));
+            assert!(py>=((cy*25+sy*5) as f32)&&py<=((cy*25+sy*5+5) as f32));
+            let scx=(cx as i32+rng.below(17) as i32-8).clamp(0,399);
+            let scy=(cy as i32+rng.below(17) as i32-8).clamp(0,399);
+            let x=(scx as f32*25.+rng.below(25001) as f32/1000.).min(10000.);
+            let y=(scy as f32*25.+rng.below(25001) as f32/1000.).min(10000.);
+            let dx=cell(x) as i32-cx as i32;
+            let dy=cell(y) as i32-cy as i32+BAND_DELTA as i32;
+            if !(0..SIGNED_BANDS as i32).contains(&dy)||dx.abs()>BAND_DELTA as i32{continue;}
+            let (table,radius)=if i%2==0{(&SUB_NEAR,2500.)}else{(&SUB_FAR,24025.)};
+            let b=table[sy*SUB_SIDE+sx][dy as usize];
+            let (outer,entry)=candidate_masks(&[x],&[y],px,py,radius);
+            if dx<b.outer_lo as i32||dx>b.outer_hi as i32{assert_eq!(outer,0);}
+            if dx>=b.full_lo as i32&&dx<=b.full_hi as i32{assert_eq!((outer,entry),(1,1));}
+        }
+        assert_eq!(subcell(10000.),(399,4));
+        assert_eq!(signed_columns(0,-8,-1),None);
+        assert_eq!(signed_columns(399,1,8),None);
+    }
+
+    #[test]
+    fn rebased_membership_uses_only_touched_span() {
+        let mut set=Membership::new(WordLayout::Window);
+        assert_eq!(set.insert_word(250,3),3);
+        assert_eq!((set.first_word,set.bits.len()),(250,1));
+        assert_eq!(set.insert_word(253,4),4);
+        assert_eq!((set.first_word,set.bits.len()),(250,4));
+        assert_eq!(set.insert_word(247,8),8);
+        assert_eq!((set.first_word,set.bits.len()),(247,7));
+        assert_eq!((set.word(247),set.word(250),set.word(253)),(8,3,4));
+        assert_eq!(set.active_words,vec![250,253,247]);
+        set.clear();
+        assert_eq!(set.word(250),0);
+        assert_eq!(set.insert_word(254,1),1);
+        assert_eq!((set.first_word,set.bits.len()),(254,1));
+    }
+
+    #[test]
     fn cell_bounds_match_float_kernel_at_cell_edges() {
         use crate::kernels::candidate_masks;
         // Sample immediately below/on/above each cell boundary. Include
@@ -1670,7 +1825,7 @@ mod tests {
     #[test]
     fn grouped_membership_matches_lanes_with_mixed_words_and_sparse_ids() {
         let mut rng=tide::rng::SplitMix64(1804);
-        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive] {
+        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window] {
             for trial in 0..4096 {
                 let phase=trial%PHASES;
                 let n=1+rng.below(LANES as u32) as usize;
@@ -1907,7 +2062,7 @@ mod tests {
 
     #[test]
     fn indexed_membership_promotes_and_clears_without_losing_identity() {
-        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive] {
+        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window] {
             let mut set=Membership::new(layout);
             let mut control=Membership::new(WordLayout::Dense);
             let mut rng=tide::rng::SplitMix64(734);

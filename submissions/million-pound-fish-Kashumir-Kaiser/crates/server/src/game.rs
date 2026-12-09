@@ -904,7 +904,7 @@ mod tests {
         }
         for mode in ["lanes","mask","word"] {
             if !w.grid.force_membership(mode) {continue;}
-            let mut exact=View::default();let mut bounded=View::default();
+            let mut exact=View::default();let mut bounded=View::default();let mut subcell=View::default();
             let mut rejected=0usize;
             for tick in 0..32u32 {
                 let p=w.players[0].as_mut().unwrap();
@@ -917,7 +917,7 @@ mod tests {
                     else if i%7==0 {p.x=4800.+rng.below(40001) as f32/100.;}
                 }
                 w.grid.rebuild(&w.players,&w.cold);
-                exact.events.clear();bounded.events.clear();
+                exact.events.clear();bounded.events.clear();subcell.events.clear();
                 let viewer=w.players[0].as_ref().unwrap();
                 w.grid.force_cell_bounds(false);
                 let a=exact.build(viewer,&w.cold,&w.grid,tick);
@@ -927,6 +927,12 @@ mod tests {
                 assert_eq!(exact.runs,bounded.runs,"mode={mode} tick={tick}");
                 assert_eq!(exact.events,bounded.events,"mode={mode} tick={tick}");
                 assert_eq!(exact.tail,bounded.tail);
+                w.grid.force_subcell_bounds();
+                let c=subcell.build(viewer,&w.cold,&w.grid,tick);
+                assert!(c<=a);
+                assert_eq!(exact.runs,subcell.runs,"subcell mode={mode} tick={tick}");
+                assert_eq!(exact.events,subcell.events,"subcell mode={mode} tick={tick}");
+                assert_eq!(exact.tail,subcell.tail);
             }
             assert!(rejected>0,"expected some whole-cell rejections");
         }
