@@ -41,6 +41,7 @@ GROUPS = {
                             ("packed","comparison"),("packed","radix"),
                             ("incremental","comparison")]
     ],
+    "prefetch": [{"TIDE_GRID_PREFETCH": str(n)} for n in (0,4,8,16,32)],
     "aoi": [
         {"TIDE_AOI": k, "TIDE_CELL_BOUNDS": bounds}
         for k,bounds in [("avx2","off"),("avx2","on"),("avx2-asm","off"),
@@ -101,6 +102,8 @@ def normalize(cfg):
         s["TIDE_TX_QUEUE"] = "0"
     if s["TIDE_GRID_RECORD"] == "incremental":
         s["TIDE_GRID_SORT"] = "comparison"
+    if s["TIDE_GRID_RECORD"] == "full":
+        s["TIDE_GRID_PREFETCH"] = "0"
     if s["TIDE_SIM_ITER"] in ("simd","simd-parallel","persistent","persistent-parallel") and s["TIDE_MOVEMENT"] != "specialized":
         s["TIDE_SIM_ITER"] = "parallel" if s["TIDE_SIM_ITER"].endswith("-parallel") else "scan"
     return cfg

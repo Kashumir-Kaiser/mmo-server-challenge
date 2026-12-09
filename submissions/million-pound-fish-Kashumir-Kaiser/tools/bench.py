@@ -20,7 +20,7 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon",
-           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20"}
+           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -116,6 +116,11 @@ PROFILES = {
     "grid-compact-radix": {"TIDE_GRID_RECORD": "compact", "TIDE_GRID_SORT": "radix"},
     "grid-packed": {"TIDE_GRID_RECORD": "packed"},
     "grid-packed-radix": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_SORT": "radix"},
+    "grid-packed-prefetch-4": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_PREFETCH": "4"},
+    "grid-packed-prefetch-8": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_PREFETCH": "8"},
+    "grid-packed-prefetch-16": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_PREFETCH": "16"},
+    "grid-packed-prefetch-32": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_PREFETCH": "32"},
+    "grid-incremental-prefetch": {"TIDE_GRID_RECORD": "incremental", "TIDE_GRID_PREFETCH": "8"},
     "grid-packed-word": {"TIDE_GRID_RECORD": "packed", "TIDE_MEMBERSHIP": "word-runs"},
     "grid-incremental": {"TIDE_GRID_RECORD": "incremental"},
     "info-cache": {"TIDE_INFO_CACHE": "on"},

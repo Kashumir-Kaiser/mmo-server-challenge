@@ -179,9 +179,20 @@ impl IncrementalScratch {
                 if let Some(p)=p {self.moved.push(CompactRecord::new(slot,p));}
             }
         }
+        // The retained subsequence is already sorted. With no moved
+        // or newly joined records, the merge is an identity (or simply
+        // deletion of missing rows). Avoid a second full record copy.
+        if self.moved.is_empty() {
+            if self.retained.len()!=records.len(){std::mem::swap(records,&mut self.retained);}
+            return;
+        }
         // Total ordering is intentional: eligible BMI2 blocks require
         // ascending identity. It also makes the merge deterministic.
         self.moved.par_sort_unstable_by_key(|r|r.order());
+        if self.retained.is_empty() {
+            std::mem::swap(records,&mut self.moved);
+            return;
+        }
         records.clear();
         records.reserve(self.retained.len()+self.moved.len());
         let (mut i,mut j)=(0,0);
@@ -429,6 +440,33 @@ impl WordRun {
     }
 }
 
+#[derive(Clone,Copy)]
+struct GatherPrefetch(usize);
+impl Default for GatherPrefetch {
+    fn default()->Self {
+        let distance=std::env::var("TIDE_GRID_PREFETCH").ok().map(|v|v.parse::<usize>()
+            .expect("TIDE_GRID_PREFETCH integer")).unwrap_or(0);
+        assert!(matches!(distance,0|4|8|16|32),"TIDE_GRID_PREFETCH must be 0, 4, 8, 16 or 32");
+        Self(distance)
+    }
+}
+// Address formation remains within a live allocation. The instruction is
+// only a cache hint; it has no effect on row contents or visibility.
+#[inline]
+fn prefetch_row<T>(rows:&[T],slot:usize) {
+    #[cfg(target_arch="x86_64")]
+    if let Some(row)=rows.get(slot) {
+        // SAFETY: row is an initialized live reference, and prefetch is
+        // supported on x86_64. No pointer dereference or mutation in asm.
+        unsafe {
+            use std::arch::x86_64::{_mm_prefetch,_MM_HINT_T0};
+            _mm_prefetch::<_MM_HINT_T0>((row as *const T).cast::<i8>());
+        }
+    }
+    #[cfg(not(target_arch="x86_64"))]
+    let _=(rows,slot);
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -440,6 +478,7 @@ pub struct Grid {
     packed_scratch:Vec<u64>,
     incremental: IncrementalScratch,
     record_mode: GridRecord,
+    gather_prefetch:GatherPrefetch,
     info_cache: InfoCache,
     info: Vec<InfoFrame>,
     sort: GridSort,
@@ -470,6 +509,9 @@ impl Grid {
     }
 
     pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
+    pub(crate) fn prefetch_distance(&self)->usize {self.gather_prefetch.0}
+    #[cfg(test)]
+    pub(crate) fn force_prefetch(&mut self,distance:usize){self.gather_prefetch=GatherPrefetch(distance);}
     pub(crate) fn storage_name(&self)->&'static str {WordLayout::configured().name()}
     pub(crate) fn info_cache_name(&self)->&'static str {
         if self.info_cache.enabled() {"on"} else {"off"}
@@ -563,6 +605,27 @@ impl Grid {
             }
         }
     }
+    // Separate monomorphizations keep both the original non-prefetch
+    // gather and the packed-vs-compact dispatch out of the inner loop.
+    #[inline]
+    fn gather_sorted<const PACKED:bool,const PREFETCH:bool>(&mut self,
+                          players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
+        let len=if PACKED{self.packed.len()}else{self.compact.len()};
+        let distance=self.gather_prefetch.0;
+        let info=self.info_cache.enabled();
+        for i in 0..len {
+            if PREFETCH && distance<len-i {
+                let ahead=i+distance;
+                let slot=if PACKED{unpack_record(self.packed[ahead]).slot}else{self.compact[ahead].slot};
+                prefetch_row(players,slot);
+                if info{prefetch_row(&self.info,slot);}
+            }
+            let r=if PACKED{unpack_record(self.packed[i])}else{self.compact[i]};
+            let p=players[r.slot].as_ref().unwrap();
+            debug_assert_eq!(r.id,p.id);
+            self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()},cold);
+        }
+    }
     pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
         debug_assert_eq!(players.len(),cold.len());
         let mut packed_active=false;
@@ -630,18 +693,12 @@ impl Grid {
                 }
             }
             GridRecord::Packed if packed_active=>{
-                for i in 0..self.packed.len() {
-                    let r=unpack_record(self.packed[i]);
-                    let p=players[r.slot].as_ref().unwrap();
-                    debug_assert_eq!(r.id,p.id);
-                    self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()},cold);
-                }
+                if self.gather_prefetch.0==0 {self.gather_sorted::<true,false>(players,cold);}
+                else{self.gather_sorted::<true,true>(players,cold);}
             }
             _=>{
-                for i in 0..self.compact.len() {
-                    let r=self.compact[i];let p=players[r.slot].as_ref().unwrap();
-                    self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()},cold);
-                }
+                if self.gather_prefetch.0==0 {self.gather_sorted::<false,false>(players,cold);}
+                else{self.gather_sorted::<false,true>(players,cold);}
             }
         }
         self.word_blocks.clear();

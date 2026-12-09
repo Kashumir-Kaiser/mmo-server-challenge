@@ -318,7 +318,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -896,10 +896,13 @@ mod tests {
         let mut compact=Grid::default();compact.force_record("compact");compact.force_info_cache(true);
         let mut incremental=Grid::default();incremental.force_record("incremental");incremental.force_info_cache(true);
         let mut packed=Grid::default();packed.force_record("packed");packed.force_info_cache(true);
+        compact.force_prefetch(4);packed.force_prefetch(16);incremental.force_prefetch(8);
         for tick in 0..16u32 {
-            for p in w.players.iter_mut().flatten() {
-                p.x=5000.+(p.id%10) as f32*5.+(rng.below(10) as f32);
-                p.y=5000.+(p.id/10) as f32*5.;
+            if tick%4!=3 {
+                for p in w.players.iter_mut().flatten() {
+                    p.x=5000.+(p.id%10) as f32*5.+(rng.below(10) as f32);
+                    p.y=5000.+(p.id/10) as f32*5.;
+                }
             }
             if tick%4==0 {
                 w.event(NetEv::Close{conn:tick+1});
