@@ -43,6 +43,7 @@ struct UdpTuning {
     early_unlock:bool,
     sharded_pool:bool,
     split_reliable:bool,
+    send_queue:usize,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -53,7 +54,9 @@ impl UdpTuning {
             }
         }
         Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK"),
-            sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE")}
+            sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
+            send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
+                .expect("TIDE_TX_QUEUE nonnegative integer")).unwrap_or(0)}
     }
 }
 static TUNING:OnceLock<UdpTuning>=OnceLock::new();
@@ -169,7 +172,30 @@ fn sockets() -> &'static [UdpSocket] {
 /// batches to these instead of calling sendmmsg themselves, so the kernel's
 /// send work happens off the tick's critical path. One channel per thread;
 /// a socket always uses the same thread, so a client's datagrams stay in order.
-static SENDERS: OnceLock<Vec<std::sync::mpsc::Sender<Vec<Out>>>> = OnceLock::new();
+// The bounded backend applies backpressure rather than dropping any
+// queued reliable or unreliable segments. Keep FIFO ownership per socket.
+enum SendQueue {
+    Unbounded(std::sync::mpsc::Sender<Vec<Out>>),
+    Bounded(std::sync::mpsc::SyncSender<Vec<Out>>),
+}
+impl SendQueue {
+    fn channel(capacity:usize)->(Self,std::sync::mpsc::Receiver<Vec<Out>>) {
+        if capacity==0 {
+            let (tx,rx)=std::sync::mpsc::channel();
+            (Self::Unbounded(tx),rx)
+        }else{
+            let (tx,rx)=std::sync::mpsc::sync_channel(capacity);
+            (Self::Bounded(tx),rx)
+        }
+    }
+    fn send(&self,q:Vec<Out>)->Result<(),std::sync::mpsc::SendError<Vec<Out>>> {
+        match self {
+            Self::Unbounded(tx)=>tx.send(q),
+            Self::Bounded(tx)=>tx.send(q),
+        }
+    }
+}
+static SENDERS:OnceLock<Vec<SendQueue>>=OnceLock::new();
 /// Buffers coming back from sender threads, for the fan-out workers to reuse.
 static RETURNED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -231,7 +257,7 @@ pub fn start(
         }
         let mut txs = Vec::new();
         for i in 0..senders {
-            let (tx, rx) = std::sync::mpsc::channel::<Vec<Out>>();
+            let (tx,rx)=SendQueue::channel(tuning().send_queue);
             txs.push(tx);
             let st = stats.clone();
             std::thread::Builder::new()
@@ -848,8 +874,24 @@ impl Tx {
                 .and_then(|pool|pool.try_lock().ok().and_then(|mut pool|pool.batch()))
                 .unwrap_or_else(||Vec::with_capacity(BATCH));
             let q=std::mem::replace(&mut self.queues[sock],replacement);
-            let _=senders[sock%senders.len()].send(q);
-            return;
+            // Never silently lose a batch if an asynchronous worker
+            // exits. Account for failure and use the existing inline send
+            // path rather than wedging all future traffic on this socket.
+            match senders[sock%senders.len()].send(q) {
+                Ok(())=>return,
+                Err(e)=>{
+                    let mut q=e.0;
+                    let (dropped,bytes)=send_batch(&sockets()[sock],&q);
+                    stats.bytes_out.fetch_add(bytes as u64,Ordering::Relaxed);
+                    if dropped>0 {stats.tx_drops.fetch_add(dropped as u64,Ordering::Relaxed);}
+                    for o in q.drain(..) {
+                        if self.pool.len()<256 {
+                            if let Some(buf)=o.buf.recycle(){self.pool.push(buf);}
+                        }
+                    }
+                    return;
+                }
+            }
         }
         let mut q = std::mem::take(&mut self.queues[sock]);
         let (dropped, bytes) = send_batch(&sockets()[sock], &q);
