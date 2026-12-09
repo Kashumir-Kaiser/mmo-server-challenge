@@ -97,6 +97,114 @@ struct Record {
     flags: u8,
 }
 
+// Only the sortable key and identity move through the sort. The full
+// position/flags are gathered once from the authoritative slot afterward.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CompactRecord {
+    key: u32,
+    id: u32,
+    slot: usize,
+}
+impl CompactRecord {
+    #[inline]
+    fn new(slot:usize,p:&Player)->Self {
+        let row=(p.id%PHASES as u32)*SIDE as u32+cell(p.y);
+        Self{key:row*SIDE as u32+cell(p.x),id:p.id,slot}
+    }
+    #[inline]
+    fn order(self)->(u32,u32) {(self.key,self.id)}
+}
+#[derive(Clone,Copy,Debug)]
+enum GridRecord { Full, Compact, Incremental }
+impl Default for GridRecord {
+    fn default()->Self {
+        match std::env::var("TIDE_GRID_RECORD").as_deref().unwrap_or("full") {
+            "full"=>Self::Full,"compact"=>Self::Compact,"incremental"=>Self::Incremental,
+            value=>panic!("unknown TIDE_GRID_RECORD={value}; use full, compact or incremental"),
+        }
+    }
+}
+impl GridRecord {
+    fn name(self)->&'static str {
+        match self {Self::Full=>"full",Self::Compact=>"compact",Self::Incremental=>"incremental"}
+    }
+}
+
+// Reuse the already-sorted subsequence whose keys have not changed. Sort
+// only movers/new identities and merge the two sorted subsequences. The
+// identity check is essential: a newly joined player can reuse a slot.
+#[derive(Default)]
+struct IncrementalScratch {
+    retained: Vec<CompactRecord>,
+    moved: Vec<CompactRecord>,
+    seen: Vec<bool>,
+}
+impl IncrementalScratch {
+    fn rebuild(&mut self, records:&mut Vec<CompactRecord>, players:&[Option<Player>]) {
+        self.retained.clear();self.moved.clear();
+        self.seen.resize(players.len(),false);
+        self.seen.fill(false);
+        for &old in records.iter() {
+            let Some(p)=players.get(old.slot).and_then(Option::as_ref) else {continue;};
+            if p.id!=old.id {continue;}
+            self.seen[old.slot]=true;
+            let new=CompactRecord::new(old.slot,p);
+            if old.key==new.key {self.retained.push(new);}
+            else {self.moved.push(new);}
+        }
+        for (slot,p) in players.iter().enumerate() {
+            if !self.seen[slot] {
+                if let Some(p)=p {self.moved.push(CompactRecord::new(slot,p));}
+            }
+        }
+        // Total ordering is intentional: eligible BMI2 blocks require
+        // ascending identity. It also makes the merge deterministic.
+        self.moved.par_sort_unstable_by_key(|r|r.order());
+        records.clear();
+        records.reserve(self.retained.len()+self.moved.len());
+        let (mut i,mut j)=(0,0);
+        while i<self.retained.len()&&j<self.moved.len() {
+            if self.retained[i].order()<=self.moved[j].order() {
+                records.push(self.retained[i]);i+=1;
+            } else {records.push(self.moved[j]);j+=1;}
+        }
+        records.extend_from_slice(&self.retained[i..]);
+        records.extend_from_slice(&self.moved[j..]);
+    }
+}
+
+// S_INFO is immutable for the lifetime of a player identity. Keep its
+// pre-encoded bytes in a separate cold array, not the Player hot record.
+#[derive(Default)]
+struct InfoFrame { id:u32, len:u8, bytes:[u8;24] }
+impl InfoFrame {
+    fn refresh(&mut self,id:u32,name:&str) {
+        assert!(name.len()<=16);
+        let n=name.len();
+        self.id=id;self.len=(8+n) as u8;
+        self.bytes[..2].copy_from_slice(&((6+n) as u16).to_le_bytes());
+        self.bytes[2]=S_INFO;
+        self.bytes[3..7].copy_from_slice(&id.to_le_bytes());
+        self.bytes[7]=n as u8;
+        self.bytes[8..8+n].copy_from_slice(name.as_bytes());
+    }
+    fn append(&self,out:&mut Vec<u8>) {out.extend_from_slice(&self.bytes[..self.len as usize]);}
+}
+#[derive(Clone,Copy,Debug)]
+enum InfoCache { Off, On }
+impl Default for InfoCache {
+    fn default()->Self {
+        match std::env::var("TIDE_INFO_CACHE").as_deref().unwrap_or("off") {
+            "off"=>Self::Off,"on"=>Self::On,
+            value=>panic!("unknown TIDE_INFO_CACHE={value}; use off or on"),
+        }
+    }
+}
+impl InfoCache {
+    fn enabled(self)->bool {matches!(self,Self::On)}
+}
+
 #[derive(Clone, Copy, Debug)]
 enum GridSort {
     Comparison,
@@ -115,24 +223,25 @@ impl Default for GridSort {
 
 // The key range is 0..640000 (< 2^20). Two stable 10-bit passes are
 // sufficient; only 1024 counters rather than the whole cell key space.
-fn radix_pass(src: &[Record], dst: &mut [Record], shift: u32) {
-    let mut offsets = [0usize; 1024];
-    for p in src { offsets[((p.key >> shift) & 1023) as usize] += 1; }
-    let mut at = 0;
-    for n in &mut offsets { let count = *n; *n = at; at += count; }
-    for p in src {
-        let i = ((p.key >> shift) & 1023) as usize;
-        dst[offsets[i]] = *p;
-        offsets[i] += 1;
+fn radix_pass<T:Copy>(src:&[T],dst:&mut[T],shift:u32,key:impl Fn(T)->u32) {
+    let mut offsets=[0usize;1024];
+    for &p in src {offsets[((key(p)>>shift)&1023) as usize]+=1;}
+    let mut at=0;
+    for n in &mut offsets {let count=*n;*n=at;at+=count;}
+    for &p in src {
+        let i=((key(p)>>shift)&1023) as usize;
+        dst[offsets[i]]=p;offsets[i]+=1;
     }
 }
-
-fn radix_sort(records: &mut [Record], scratch: &mut Vec<Record>) {
-    if records.len() < 2 { return; }
-    debug_assert!(records.iter().all(|p| p.key < 1 << 20));
-    scratch.resize(records.len(), records[0]);
-    radix_pass(records, scratch, 0);
-    radix_pass(scratch, records, 10);
+fn radix_sort_by_key<T:Copy>(records:&mut[T],scratch:&mut Vec<T>,key:impl Fn(T)->u32+Copy) {
+    if records.len()<2{return;}
+    debug_assert!(records.iter().all(|&p|key(p)<1<<20));
+    scratch.resize(records.len(),records[0]);
+    radix_pass(records,scratch,0,key);
+    radix_pass(scratch,records,10,key);
+}
+fn radix_sort(records:&mut[Record],scratch:&mut Vec<Record>) {
+    radix_sort_by_key(records,scratch,|p|p.key);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -265,6 +374,12 @@ pub struct Grid {
     // Sort scratch (cold to the viewer scan).
     records: Vec<Record>,
     radix_scratch: Vec<Record>,
+    compact: Vec<CompactRecord>,
+    compact_scratch: Vec<CompactRecord>,
+    incremental: IncrementalScratch,
+    record_mode: GridRecord,
+    info_cache: InfoCache,
+    info: Vec<InfoFrame>,
     sort: GridSort,
     lookup: GridLookup,
     cells: CellLookup,
@@ -289,6 +404,34 @@ impl Grid {
             GridLookup::Binary => "binary",
             GridLookup::Direct => "direct",
         }, self.membership.name())
+    }
+
+    pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
+    pub(crate) fn info_cache_name(&self)->&'static str {
+        if self.info_cache.enabled() {"on"} else {"off"}
+    }
+    #[cfg(test)]
+    pub(crate) fn force_record(&mut self,name:&str) {
+        self.record_mode=match name {"full"=>GridRecord::Full,"compact"=>GridRecord::Compact,
+            "incremental"=>GridRecord::Incremental,_=>panic!("unknown record mode")};
+        // Incremental input must already be sorted by (key,id).
+        self.compact.clear();
+    }
+    #[cfg(test)]
+    pub(crate) fn force_info_cache(&mut self,on:bool) {
+        self.info_cache=if on {InfoCache::On}else{InfoCache::Off};
+    }
+    #[inline]
+    fn append_info(&self,players:&[Option<Player>],i:usize,out:&mut Vec<u8>) {
+        let slot=self.slots[i];
+        if self.info_cache.enabled() {
+            debug_assert_eq!(self.info[slot].id,self.ids[i]);
+            self.info[slot].append(out);
+        } else {
+            let at=begin(out,S_INFO);
+            out.u32(self.ids[i]).str(&players[slot].as_ref().unwrap().name);
+            end(out,at);
+        }
     }
 
     pub(crate) fn cell_bounds_name(&self)->&'static str {
@@ -325,14 +468,12 @@ impl Grid {
         'phases:for phase in 0..4{
             for cy in cell(y-R)..=cell(y+R){
                 let row=phase*400+cy as usize;
-                let items=&self.records[self.rows[row]..self.rows[row+1]];
-                let lo=row as u32*400+cell(x-R);let hi=row as u32*400+cell(x+R);
-                let a=items.partition_point(|r|r.key<lo);let b=items.partition_point(|r|r.key<=hi);
-                for r in &items[a..b]{
+                let (a,b)=self.range(row,cell(x-R) as usize,cell(x+R) as usize);
+                for i in a..b {
                     if examined>=CANDIDATE_LIMIT{break 'phases;}
                     examined+=1;
-                    let Some(p)=players.get(r.slot).and_then(Option::as_ref)else{continue;};
-                    if p.id!=r.id||p.id==sender||p.layer!=layer{continue;}
+                    let Some(p)=players.get(self.slots[i]).and_then(Option::as_ref)else{continue;};
+                    if p.id!=self.ids[i]||p.id==sender||p.layer!=layer{continue;}
                     let d=(p.x-x).powi(2)+(p.y-y).powi(2);
                     if d<=R*R{found.push((d,p.id));}
                 }
@@ -341,39 +482,70 @@ impl Grid {
         found.sort_unstable_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         found.into_iter().take(LOCAL_LIMIT).map(|(_,id)|id).collect()
     }
+    #[inline]
+    fn snapshot_record(&mut self,p:Record,players:&[Option<Player>]) {
+        self.keys.push(p.key);
+        self.xs.push(p.x);self.ys.push(p.y);
+        self.ids.push(p.id);self.slots.push(p.slot);
+        let mut wire=[0;13];
+        wire[..4].copy_from_slice(&p.id.to_le_bytes());
+        wire[4..8].copy_from_slice(&p.x.to_le_bytes());
+        wire[8..12].copy_from_slice(&p.y.to_le_bytes());
+        wire[12]=p.flags;self.wire.push(wire);
+        if self.info_cache.enabled() {
+            let info=&mut self.info[p.slot];
+            if info.id!=p.id || info.len==0 {
+                info.refresh(p.id,&players[p.slot].as_ref().unwrap().name);
+            }
+        }
+    }
     pub fn rebuild(&mut self, players: &[Option<Player>]) {
-        self.records.clear();
-        for (slot, p) in players.iter().enumerate().filter_map(|(i,p)| Some((i,p.as_ref()?))) {
-            let row = (p.id % PHASES as u32) * SIDE as u32 + cell(p.y);
-            self.records.push(Record {
-                key: row * SIDE as u32 + cell(p.x), slot, id: p.id,
-                x: p.x, y: p.y, flags: p.flags(),
-            });
+        match self.record_mode {
+            GridRecord::Full=>{
+                self.records.clear();
+                for (slot,p) in players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))) {
+                    let r=CompactRecord::new(slot,p);
+                    self.records.push(Record{key:r.key,slot,id:r.id,x:p.x,y:p.y,flags:p.flags()});
+                }
+                match self.sort {
+                    GridSort::Comparison if self.membership==MembershipMode::Word=>
+                        self.records.par_sort_unstable_by_key(|p|(p.key,p.id)),
+                    GridSort::Comparison=>self.records.par_sort_unstable_by_key(|p|p.key),
+                    GridSort::Radix=>radix_sort(&mut self.records,&mut self.radix_scratch),
+                }
+            }
+            GridRecord::Compact=>{
+                self.compact.clear();
+                for (slot,p) in players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))) {
+                    self.compact.push(CompactRecord::new(slot,p));
+                }
+                match self.sort {
+                    GridSort::Comparison if self.membership==MembershipMode::Word=>
+                        self.compact.par_sort_unstable_by_key(|p|p.order()),
+                    GridSort::Comparison=>self.compact.par_sort_unstable_by_key(|p|p.key),
+                    GridSort::Radix=>radix_sort_by_key(&mut self.compact,&mut self.compact_scratch,|p|p.key),
+                }
+            }
+            GridRecord::Incremental=>self.incremental.rebuild(&mut self.compact,players),
         }
-        match self.sort {
-            GridSort::Comparison if self.membership == MembershipMode::Word =>
-                self.records.par_sort_unstable_by_key(|p| (p.key,p.id)),
-            GridSort::Comparison => self.records.par_sort_unstable_by_key(|p| p.key),
-            GridSort::Radix => radix_sort(&mut self.records, &mut self.radix_scratch),
+        self.keys.clear();self.xs.clear();self.ys.clear();
+        self.ids.clear();self.slots.clear();self.wire.clear();
+        if self.info_cache.enabled() {
+            self.info.resize_with(players.len(),InfoFrame::default);
         }
-        self.keys.clear();
-        self.xs.clear();
-        self.ys.clear();
-        self.ids.clear();
-        self.slots.clear();
-        self.wire.clear();
-        for p in &self.records {
-            self.keys.push(p.key);
-            self.xs.push(p.x);
-            self.ys.push(p.y);
-            self.ids.push(p.id);
-            self.slots.push(p.slot);
-            let mut wire = [0; 13];
-            wire[..4].copy_from_slice(&p.id.to_le_bytes());
-            wire[4..8].copy_from_slice(&p.x.to_le_bytes());
-            wire[8..12].copy_from_slice(&p.y.to_le_bytes());
-            wire[12] = p.flags;
-            self.wire.push(wire);
+        match self.record_mode {
+            GridRecord::Full=>{
+                for i in 0..self.records.len() {
+                    let p=self.records[i];
+                    self.snapshot_record(p,players);
+                }
+            }
+            _=>{
+                for i in 0..self.compact.len() {
+                    let r=self.compact[i];let p=players[r.slot].as_ref().unwrap();
+                    self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()},players);
+                }
+            }
         }
         self.word_blocks.clear();
         if self.membership == MembershipMode::Word {
@@ -645,9 +817,7 @@ impl View {
                                     fresh
                                 } else { known.insert(id) };
                                 if fresh {
-                                    let at = begin(&mut self.events, S_INFO);
-                                    self.events.u32(id).str(&players[grid.slots[i]].as_ref().unwrap().name);
-                                    end(&mut self.events, at);
+                                    grid.append_info(players,i,&mut self.events);
                                 }
                                 append_run(&mut self.runs,i,i+1);
                             }
@@ -672,9 +842,7 @@ impl View {
                                 let lane = fresh.trailing_zeros() as usize;
                                 fresh &= fresh - 1;
                                 let i = base + lane;
-                                let at = begin(&mut self.events,S_INFO);
-                                self.events.u32(grid.ids[i]).str(&players[grid.slots[i]].as_ref().unwrap().name);
-                                end(&mut self.events,at);
+                                grid.append_info(players,i,&mut self.events);
                             }
                             append_mask(&mut self.runs,base,visible);
                         }
@@ -715,6 +883,19 @@ mod tests {
             Record { key: (phase * 400 + y) * 400 + x, slot, id: slot as u32 + 1,
                 x: x as f32 * 25., y: y as f32 * 25., flags: phase as u8 }
         }).collect()
+    }
+
+    #[test]
+    fn cached_info_frame_matches_protocol_encoder() {
+        for id in [1,65_535,u32::MAX] {
+            for name in ["A","Angler 123","ABCDEFGHIJKLMNOP"] {
+                let mut expected=Vec::new();
+                let at=begin(&mut expected,S_INFO);expected.u32(id).str(name);end(&mut expected,at);
+                let mut cache=InfoFrame::default();cache.refresh(id,name);
+                let mut actual=Vec::new();cache.append(&mut actual);
+                assert_eq!(actual,expected);
+            }
+        }
     }
 
     #[test]

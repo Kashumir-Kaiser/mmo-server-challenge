@@ -87,7 +87,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={}",grid.cell_bounds_name());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name());
         let specialized_movement = crate::movement::configured();
         eprintln!("movement={}", if specialized_movement { "specialized" } else { "reference" });
         Self {
@@ -573,6 +573,33 @@ mod tests {
                     }
                 }
                 eprintln!("cell_bounds={enabled} spread={spread} candidates={candidates} emitted={emitted} elapsed={:?}",start.elapsed());
+            }
+        }
+    }
+
+    #[test]
+    fn grid_rebuild_modes_preserve_subjects_across_movement_and_slot_reuse() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut rng=SplitMix64(41);
+        for conn in 1..=128u32 {w.join(conn,peer.clone(),format!("Test{conn}"));}
+        let mut baseline=Grid::default();baseline.force_record("full");
+        let mut compact=Grid::default();compact.force_record("compact");compact.force_info_cache(true);
+        let mut incremental=Grid::default();incremental.force_record("incremental");incremental.force_info_cache(true);
+        for tick in 0..16u32 {
+            for p in w.players.iter_mut().flatten() {
+                p.x=5000.+(p.id%10) as f32*5.+(rng.below(10) as f32);
+                p.y=5000.+(p.id/10) as f32*5.;
+            }
+            if tick%4==0 {
+                w.event(NetEv::Close{conn:tick+1});
+                w.join(200+tick,peer.clone(),format!("New{tick}"));
+            }
+            let mut expected=Vec::new();
+            for grid in [&mut baseline,&mut compact,&mut incremental] {
+                grid.rebuild(&w.players);
+                let mut actual=grid.wire.clone();actual.sort_unstable();
+                if expected.is_empty(){expected=actual;}else{assert_eq!(actual,expected);}
             }
         }
     }
