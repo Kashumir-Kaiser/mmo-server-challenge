@@ -2897,6 +2897,50 @@ mod tests {
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="association_board"&&v["request"]==7&&v["rows"][1]==json!([1,2,0,0,0,1])));
     }
     #[test]
+    fn ranking_actions_solo_credit_and_crew_identity_are_authoritative(){
+        use crate::ranking::Category;
+        let mut game=Fishery::default();let mut rng=SplitMix64(442);let at=dock();
+        for id in 1..=3{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();game.accounts.get_mut(&key).unwrap().first_fish=FirstFish::Complete;
+        }
+        let key=game.tokens[&1].clone();
+        game.act(1,at,None,Action::RankingEnroll{season:0,category:Category::Biggest,request:1,name:"Fisher One".into()},1,false,&mut rng);
+        game.act(1,at,None,Action::Cast,2,false,&mut rng);
+        {let f=game.fights.get_mut(&1).unwrap();assert!(f.ranking.is_some());f.species=1;f.weight=200;f.remaining=1;f.combat=None;f.kind=0;f.seed=2;}
+        let (round,start)=(game.fights[&1].round,game.fights[&1].start);
+        game.act(1,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
+        assert_eq!(game.accounts[&key].ranking_career.row(),[1,200,0,0]);
+        assert_eq!(game.rankings.board(&key,Category::Weight,30).own.unwrap().score,200);
+        game.act(1,at,None,Action::PartyCreate{request:1},30,false,&mut rng);
+        game.act(1,at,Some(at),Action::PartyInvite{party:1,revision:1,target:2,request:2},31,false,&mut rng);
+        game.act(2,at,None,Action::PartyAnswer{party:1,nonce:1,accept:true,request:3},32,false,&mut rng);
+        game.act(2,at,None,Action::RankingEnroll{season:0,category:Category::Crew,request:1,name:"Fisher Two".into()},33,false,&mut rng);
+        assert_eq!(game.rankings.board(&key,Category::Crew,33).enrolled,0);
+        game.act(1,at,None,Action::RankingEnroll{season:0,category:Category::Crew,request:2,name:"Fisher One".into()},34,false,&mut rng);
+        assert_eq!(game.rankings.board(&key,Category::Crew,34).enrolled,1);
+        game.act(1,at,None,Action::CastAccess{mode:Access::Private,boss:None,species:None,window:None},40,false,&mut rng);
+        let line=game.fights[&1].line;
+        game.act(2,at,None,Action::JoinAccess{target:1,line,role:2},41,false,&mut rng);
+        {let f=game.fights.get_mut(&1).unwrap();assert!(!f.ranking.unwrap().solo);assert_eq!(f.members.len(),2);
+            f.species=1;f.weight=200;f.combat=None;f.remaining=1;f.kind=0;f.seed=2;}
+        let (round,start)=(game.fights[&1].round,game.fights[&1].start);
+        game.act(1,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
+        game.act(2,at,None,Action::Check{round,log:vec![[10,0]]},start+10,false,&mut rng);
+        assert_eq!(game.accounts[&key].ranking_career.row(),[1,200,1,0]);
+        assert_eq!(game.accounts[&game.tokens[&2]].ranking_career.crew,1);
+        assert_eq!(game.rankings.board(&key,Category::Crew,70).own.unwrap().score,200);
+        game.disconnect(1);game.act(9,at,None,Action::Resume{token:Some(key.clone())},80,false,&mut rng);
+        assert_eq!(game.rankings.team_status(&key,game.parties.identity(&key),80),1);
+        game.act(9,at,None,Action::PartyManage{party:1,revision:2,operation:crate::party::Manage::Transfer,seat:Some(2),request:4},81,false,&mut rng);
+        assert_eq!(game.rankings.team_status(&key,game.parties.identity(&key),81),2);
+        game.act(9,at,None,Action::RankingBoard{category:Category::Crew,request:3},82,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==9&&v["type"]=="ranking_board"&&v["team_status"]==2&&v["career"]==json!([1,200,1,0])));
+        assert!(!game.out.iter().any(|(_,v)|v["type"]=="ranking_board"&&v.to_string().contains(&key)));
+        assert_eq!(game.rankings.board(&key,Category::Crew,crate::ranking::SEASON_TICKS).enrolled,0);
+        assert_eq!(game.accounts[&key].ranking_career.row(),[1,200,1,0]);
+    }
+    #[test]
     fn tournament_market_and_cast_qualification_survive_reconnect(){
         let mut game=Fishery::default();let mut rng=SplitMix64(441);
         let shop=Place{x:9712.5,y:7637.5,layer:0,still:true};let at=dock();
