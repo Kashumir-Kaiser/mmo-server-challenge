@@ -51,6 +51,9 @@
 //!   TIDE_TX_RING_COMPLETION_BURST off (default) or on (one completion store per <=4 batches)
 //!   TIDE_TX_RING_READ_BURST off (default) or on (move <=4 forward owners before one read release)
 //!   TIDE_TX_RING_SPARSE off (default) or on (ready bitmap for <=64 producer lanes)
+//!   TIDE_TX_RING_COALESCE off (default) or on (one wake notification per nonempty ready epoch)
+//!   TIDE_TX_RING_PUBLISH 1 (default) or 2..4 (stage and publish bounded batch prefixes)
+//!   TIDE_TX_RING_RETRY_NOTIFY 1..1024 (default 1), notify every N full-ring retries
 //!   TIDE_TX_RING_DRAIN_ONCE off (default) or on (fixed published targets after joined fan-out)
 //!   TIDE_TX_DIRTY_FLUSH off (default) or on (exact nonempty socket mask up to 64 ports)
 //!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)

@@ -71,6 +71,37 @@ pub(crate) fn cache_channel<T:Send>(capacity:usize,cached:bool)->(Producer<T>,Ca
     (producer,CacheConsumer{inner:consumer})
 }
 impl<T> Producer<T> {
+    // Publish a contiguous FIFO prefix of a producer-local staging
+    // queue. Closed or full leaves every untransferred owner intact.
+    // The only shared write frontier advances after ALL selected slots
+    // are initialized. No user callbacks occur between moves/release.
+    pub(crate) fn try_push_prefix(&mut self,pending:&mut std::collections::VecDeque<T>,limit:usize)->Result<usize,()>{
+        let wanted=pending.len().min(limit);
+        if wanted==0{return Ok(0);}
+        let s=&self.shared;
+        if s.closed.load(Ordering::Acquire){return Err(());}
+        let w=if self.cached{self.next}else{s.written.0.load(Ordering::Relaxed)};
+        let capacity=s.mask+1;
+        let r=if self.cached{
+            if capacity-w.wrapping_sub(self.peer_read)<wanted{
+                self.peer_read=s.read.0.load(Ordering::Acquire);
+            }
+            self.peer_read
+        }else{s.read.0.load(Ordering::Acquire)};
+        let count=wanted.min(capacity-w.wrapping_sub(r));
+        if count==0{return Ok(0);}
+        for i in 0..count{
+            // SAFETY: acquired read frontier proves these slots free;
+            // unique producer. pop_front succeeds because count<=len.
+            let item=pending.pop_front().unwrap();
+            unsafe{(*s.slots[w.wrapping_add(i)&s.mask].get()).write(item);}
+        }
+        let next=w.wrapping_add(count);
+        if self.cached{self.next=next;}
+        s.written.0.store(next,Ordering::Release);
+        Ok(count)
+    }
+
     pub fn try_push(&mut self,item:T)->Result<(),PushError<T>> {
         let s=&self.shared;
         if s.closed.load(Ordering::Acquire){return Err(PushError::Closed(item));}
@@ -230,6 +261,48 @@ impl<T> Progress<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staged_prefix_publication_preserves_partial_fifo_wrap_and_close(){
+        use std::collections::VecDeque;
+        for cached in [false,true]{
+            for capacity in [2usize,4,8,32]{
+                let (mut p,mut c,progress)=channel_mode(capacity,cached);
+                let start=usize::MAX-2;
+                p.shared.read.0.store(start,Ordering::Relaxed);
+                p.shared.written.0.store(start,Ordering::Relaxed);
+                p.shared.completed.0.store(start,Ordering::Relaxed);
+                p.next=start;p.peer_read=start;c.next=start;c.peer_written=start;
+                let mut pending=VecDeque::from([0usize,1,2,3]);
+                assert_eq!(progress.published(),start);
+                assert!(progress.drained());
+                let count=p.try_push_prefix(&mut pending,4).unwrap();
+                assert_eq!(count,capacity.min(4));
+                assert_eq!(progress.published(),start.wrapping_add(count));
+                assert_eq!(pending.len(),4-count);
+                let mut seen=0;
+                for _ in 0..count{
+                    assert!(c.consume(|x|{assert_eq!(x,seen);seen+=1;}));
+                }
+                while !pending.is_empty(){
+                    let n=p.try_push_prefix(&mut pending,4).unwrap();
+                    assert!(n!=0);
+                    for _ in 0..n{assert!(c.consume(|x|{assert_eq!(x,seen);seen+=1;}));}
+                }
+                assert_eq!(seen,4);assert!(progress.drained());
+                for x in 0..capacity{assert!(p.try_push(x).is_ok());}
+                pending.extend([8,9,10,11]);
+                assert_eq!(p.try_push_prefix(&mut pending,4),Ok(0));
+                assert_eq!(pending.iter().copied().collect::<Vec<_>>(),vec![8,9,10,11]);
+                assert!(c.consume(|x|assert_eq!(x,0)));
+                assert_eq!(p.try_push_prefix(&mut pending,4),Ok(1));
+                assert_eq!(pending.iter().copied().collect::<Vec<_>>(),vec![9,10,11]);
+                drop(c);
+                assert_eq!(p.try_push_prefix(&mut pending,4),Err(()));
+                assert_eq!(pending.into_iter().collect::<Vec<_>>(),vec![9,10,11]);
+            }
+        }
+    }
+
     #[test]
     fn forward_owned_burst_reclaims_slots_but_not_completion_early(){
         for cached in [false,true]{

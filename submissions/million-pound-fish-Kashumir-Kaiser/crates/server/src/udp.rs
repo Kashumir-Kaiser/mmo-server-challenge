@@ -53,6 +53,9 @@ struct UdpTuning {
     ring_completion_burst:bool,
     ring_read_burst:bool,
     ring_sparse:bool,
+    ring_coalesce:bool,
+    ring_publish:usize,
+    ring_retry_notify:usize,
     ring_drain_once:bool,
     dirty_flush:bool,
     recycle_try:bool,
@@ -145,6 +148,9 @@ impl UdpTuning {
             ring_completion_burst:flag("TIDE_TX_RING_COMPLETION_BURST"),
             ring_read_burst:flag("TIDE_TX_RING_READ_BURST"),
             ring_sparse:flag("TIDE_TX_RING_SPARSE"),
+            ring_coalesce:flag("TIDE_TX_RING_COALESCE"),
+            ring_publish:integer("TIDE_TX_RING_PUBLISH",1,1,4),
+            ring_retry_notify:integer("TIDE_TX_RING_RETRY_NOTIFY",1,1,1024),
             ring_drain_once:flag("TIDE_TX_RING_DRAIN_ONCE"),
             dirty_flush:flag("TIDE_TX_DIRTY_FLUSH"),
             recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
@@ -939,6 +945,7 @@ struct RingWake {
     thread:OnceLock<std::thread::Thread>,
     armed:AtomicBool,
     sparse:bool,
+    coalesce:bool,
     ready:AtomicU64,
 }
 impl RingWake {
@@ -950,7 +957,12 @@ impl RingWake {
         // it: a concurrent producer may already have marked it.
         if self.sparse{
             debug_assert!(lane<64);
-            self.ready.fetch_or(1u64<<lane,Ordering::AcqRel);
+            let before=self.ready.fetch_or(1u64<<lane,Ordering::AcqRel);
+            // Every nonempty ready epoch starts with a notifier.
+            // An exchange that consumes this mark must acquire the
+            // whole RMW chain; if not exchanged, arm/recheck sees the
+            // pending mask or the first notifier supplies a token.
+            if self.coalesce&&before!=0{return;}
         }
         self.notify(gated);
     }
@@ -975,6 +987,9 @@ struct RingEndpoint {
     index:usize,
     outgoing:Producer<SendBatch>,
     returned:Option<spsc::CacheConsumer<ReturnRecord>>,
+    // Lazily allocated, bounded by ring_publish <= 4. Only this
+    // endpoint's owner can stage, publish or recover these batches.
+    pending:VecDeque<SendBatch>,
 }
 struct RingSender {
     available:Mutex<Vec<RingEndpoint>>,
@@ -1557,9 +1572,10 @@ pub fn start(
                         returns.push(ReverseSender{tx:back,budget:return_budget});
                         Some(front)
                     }else{None};
-                    txs.push(RingEndpoint{index:lane,outgoing:tx,returned});rxs.push(rx);progress.push(p);
+                    txs.push(RingEndpoint{index:lane,outgoing:tx,returned,pending:VecDeque::new()});rxs.push(rx);progress.push(p);
                 }
-                let wake=Arc::new(RingWake{sparse:cfg.ring_sparse&&producers<=64,..RingWake::default()});
+                let wake=Arc::new(RingWake{sparse:cfg.ring_sparse&&producers<=64,
+                    coalesce:cfg.ring_coalesce,..RingWake::default()});
                 groups.push(RingSender{available:Mutex::new(txs),progress,wake:wake.clone()});
                 let st=stats.clone();
                 std::thread::Builder::new().name(format!("udp-ring-{i}")).spawn(move||{
@@ -2667,6 +2683,25 @@ const BATCH: usize = 32;
 /// UDP GSO allows at most 64 segments (and 64 KB) per message.
 const MAX_SEGS: usize = 40;
 
+// Retry notification is separate from actual capacity checks: always
+// retry the push, notify on the first full result and every N full
+// results thereafter. No timer, sleep, drop, or retry count limit.
+#[derive(Default)]
+struct RingRetry{until_notify:usize,spins:u8}
+impl RingRetry{
+    #[inline]
+    fn notify_due(&mut self,stride:usize)->bool{
+        if self.until_notify==0{
+            self.until_notify=stride-1;true
+        }else{self.until_notify-=1;false}
+    }
+    #[inline]
+    fn wait(&mut self){
+        if self.spins<32{std::hint::spin_loop();self.spins+=1;}
+        else{std::thread::yield_now();}
+    }
+}
+
 impl Tx {
     fn claim_ring(&mut self,index:usize,s:&RingSender){
         if self.rings.len()<=index{self.rings.resize_with(index+1,||None);}
@@ -2847,26 +2882,76 @@ impl Tx {
             self.flush_one(sock, stats);
         }
     }
-    fn enqueue_ring(&mut self,index:usize,s:&RingSender,mut q:SendBatch)->Result<(),SendBatch> {
+    fn enqueue_ring(&mut self,index:usize,s:&RingSender,mut q:SendBatch,stats:&NetStats)->Result<(),SendBatch> {
         self.claim_ring(index,s);
         let Some(endpoint)=self.rings[index].as_mut()else{return Err(q);};
-        let mut spins=0;
-        let gated=tuning().ring_wake_gate;
+        let cfg=tuning();
+        if cfg.ring_publish>1{
+            debug_assert!(endpoint.pending.len()<cfg.ring_publish);
+            endpoint.pending.push_back(q);
+            if endpoint.pending.len()==cfg.ring_publish{
+                self.flush_pending_ring(index,s,stats);
+            }
+            return Ok(());
+        }
+        let mut retry=RingRetry::default();
         loop {
             match endpoint.outgoing.try_push(q) {
                 Ok(())=>{
-                    s.wake.publish_lane(endpoint.index,gated);
+                    s.wake.publish_lane(endpoint.index,cfg.ring_wake_gate);
                     return Ok(());
                 }
                 Err(PushError::Closed(batch))=>return Err(batch),
                 Err(PushError::Full(batch))=>{
                     q=batch;
-                    s.wake.publish_lane(endpoint.index,gated);
-                    if spins<32 {std::hint::spin_loop();spins+=1;}
-                    else {std::thread::yield_now();}
+                    if retry.notify_due(cfg.ring_retry_notify){
+                        s.wake.publish_lane(endpoint.index,cfg.ring_wake_gate);
+                    }
+                    retry.wait();
                 }
             }
         }
+    }
+
+    fn flush_pending_ring(&mut self,index:usize,s:&RingSender,stats:&NetStats){
+        let Some(endpoint)=self.rings.get_mut(index).and_then(Option::as_mut)else{return;};
+        if endpoint.pending.is_empty(){return;}
+        let cfg=tuning();
+        let mut retry=RingRetry::default();
+        while !endpoint.pending.is_empty(){
+            match endpoint.outgoing.try_push_prefix(&mut endpoint.pending,4){
+                Ok(0)=>{
+                    if retry.notify_due(cfg.ring_retry_notify){
+                        s.wake.publish_lane(endpoint.index,cfg.ring_wake_gate);
+                    }
+                    retry.wait();
+                }
+                Ok(_)=>{
+                    s.wake.publish_lane(endpoint.index,cfg.ring_wake_gate);
+                    retry=RingRetry::default();
+                }
+                Err(())=>break,
+            }
+        }
+        if endpoint.pending.is_empty(){return;}
+        // Receiver closed: only the unpublished owners remain here.
+        // Send them inline in staging order, exactly once. A queue
+        // may already contain later packets for this socket, so only
+        // install a recycled empty vector in a genuinely vacant slot.
+        let mut failed=std::mem::take(&mut endpoint.pending);
+        while let Some(mut q)=failed.pop_front(){
+            let sock=q[0].sock;
+            let (dropped,bytes)=send_batch(&sockets()[sock],&q);
+            self.traffic.sent(stats,bytes,dropped);
+            for o in q.drain(..){
+                if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
+            }
+            if cfg.lazy_queue&&self.queues[sock].capacity()==0&&q.capacity()<=2*BATCH{
+                self.queues[sock]=q;
+            }
+        }
+        // Reuse the bounded staging descriptor allocation after fallback.
+        self.rings[index].as_mut().unwrap().pending=failed;
     }
     fn flush_one(&mut self, sock: usize, stats: &NetStats) {
         // All exit paths leave this socket empty (including inline
@@ -2891,7 +2976,7 @@ impl Tx {
             // path rather than wedging all future traffic on this socket.
             let index=sock%count;
             let result=if let Some(senders)=RING_SENDERS.get() {
-                self.enqueue_ring(index,&senders[index],q)
+                self.enqueue_ring(index,&senders[index],q,stats)
             }else{
                 SENDERS.get().unwrap()[index].send(q).map_err(|e|e.0)
             };
@@ -2926,6 +3011,16 @@ impl Tx {
         }else{
             for s in 0..self.queues.len() {
                 self.flush_one(s, stats);
+            }
+        }
+        // Crucially, flush even when there are no dirty socket queues:
+        // full socket batches may already have moved into staging.
+        // This runs on every actual producer before the fan-out join.
+        if tuning().ring_publish>1{
+            if let Some(senders)=RING_SENDERS.get(){
+                for (index,sender) in senders.iter().enumerate().take(self.rings.len()){
+                    self.flush_pending_ring(index,sender,stats);
+                }
             }
         }
         self.traffic.publish(stats);
@@ -4467,6 +4562,32 @@ mod packing_tests {
             assert!(recycle_with(&lock,nonblocking,|value|*value+=1));
         }
         assert_eq!(*lock.lock().unwrap(),2);
+    }
+
+    #[test]
+    fn coalesced_ready_epochs_and_retry_notifications(){
+        let wake=RingWake{sparse:true,coalesce:true,..RingWake::default()};
+        wake.arm();
+        wake.publish_lane(2,true);
+        assert!(!wake.armed.load(Ordering::Acquire));
+        // Model arm while a previous epoch is still pending. The
+        // recheck observes work, so a repeated notifier is unnecessary.
+        wake.arm();
+        wake.publish_lane(2,true);
+        wake.publish_lane(5,true);
+        assert!(wake.armed.load(Ordering::Acquire));
+        assert!(wake.has_ready());
+        wake.disarm();
+        assert_eq!(wake.take_ready(),(1<<2)|(1<<5));
+        wake.arm();
+        assert!(!wake.has_ready());
+        wake.publish_lane(1,true);
+        assert!(!wake.armed.load(Ordering::Acquire));
+        assert_eq!(wake.take_ready(),1<<1);
+        for stride in [1usize,2,8,32,64,1024]{
+            let mut retry=RingRetry::default();
+            for n in 0..4097{assert_eq!(retry.notify_due(stride),n%stride==0);}
+        }
     }
 
     #[test]
