@@ -470,6 +470,7 @@ impl Grid {
     }
 
     pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
+    pub(crate) fn storage_name(&self)->&'static str {WordLayout::configured().name()}
     pub(crate) fn info_cache_name(&self)->&'static str {
         if self.info_cache.enabled() {"on"} else {"off"}
     }
@@ -671,71 +672,142 @@ fn cell(v: f32) -> u32 {
 // One set is owned by exactly one stable subject phase. Dividing an ID by
 // four is injective *within that phase*. High IDs use the exact original ID
 // in the sparse set; no wrapping or slot reuse aliases a player.
-#[derive(Default)]
+// A viewer that knows one high-ID subject should not allocate every
+// preceding word. Indexed storage keeps only occupied words, with a
+// lazily allocated byte directory for direct lookup. The dense path
+// remains the control and is preferable for sufficiently occupied sets.
+const DENSE_WORDS:usize=DENSE_IDS as usize/PHASES/64;
+const SMALL_WORDS:usize=8;
+const ADAPTIVE_WORDS:usize=96;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum WordLayout { Dense, Indexed, Adaptive }
+impl WordLayout {
+    fn configured()->Self {
+        static MODE:std::sync::OnceLock<WordLayout>=std::sync::OnceLock::new();
+        *MODE.get_or_init(||match std::env::var("TIDE_MEM_STORAGE").as_deref().unwrap_or("dense") {
+            "dense"=>Self::Dense,"indexed"=>Self::Indexed,"adaptive"=>Self::Adaptive,
+            value=>panic!("unknown TIDE_MEM_STORAGE={value}; use dense, indexed or adaptive"),
+        })
+    }
+    fn name(self)->&'static str {
+        match self {Self::Dense=>"dense",Self::Indexed=>"indexed",Self::Adaptive=>"adaptive"}
+    }
+}
+
 struct Membership {
-    bits: Vec<u64>,
-    active_words: Vec<u16>,
-    sparse: HashSet<u32>,
+    // Dense: indexed by word number. Indexed: packed in the same
+    // insertion order as active_words, with a one-based directory.
+    bits:Vec<u64>,
+    active_words:Vec<u16>,
+    sparse:HashSet<u32>,
+    directory:Option<Box<[u8;DENSE_WORDS]>>,
+    layout:WordLayout,
+}
+impl Default for Membership {
+    fn default()->Self {Self::new(WordLayout::configured())}
 }
 impl Membership {
-    #[inline]
-    fn dense_location(id: u32) -> (usize, u64) {
-        let local = id as usize / PHASES;
-        (local / 64, 1u64 << (local % 64))
+    fn new(layout:WordLayout)->Self {
+        Self{bits:Vec::new(),active_words:Vec::new(),sparse:HashSet::new(),directory:None,layout}
     }
-
     #[inline]
-    fn contains(&self, id: u32) -> bool {
-        if id >= DENSE_IDS { return self.sparse.contains(&id); }
-        let (word, bit) = Self::dense_location(id);
-        self.bits.get(word).is_some_and(|v| v & bit != 0)
+    fn dense_location(id:u32)->(usize,u64) {
+        let local=id as usize/PHASES;
+        (local/64,1u64<<(local%64))
     }
-
-    // Returns true only when the ID was not already known. A word is appended
-    // to active_words exactly once between clears, when its first bit is set.
     #[inline]
-    fn insert(&mut self, id: u32) -> bool {
-        if id >= DENSE_IDS { return self.sparse.insert(id); }
-        let (word, bit) = Self::dense_location(id);
-        if word >= self.bits.len() { self.bits.resize(word + 1, 0); }
-        let old = self.bits[word];
-        if old & bit != 0 { return false; }
-        if old == 0 { self.active_words.push(word as u16); }
-        self.bits[word] = old | bit;
-        true
+    fn packed_slot(&self,word:usize)->Option<usize> {
+        if let Some(directory)=&self.directory {
+            let slot=directory[word];
+            if slot==0 {None}else{Some((slot-1) as usize)}
+        }else{
+            // At most eight occupied words before a directory is built.
+            self.active_words.iter().position(|&w|w as usize==word)
+        }
     }
-
     #[inline]
-    fn word(&self, word: usize) -> u64 {
-        self.bits.get(word).copied().unwrap_or(0)
+    fn word(&self,word:usize)->u64 {
+        if self.layout==WordLayout::Dense {
+            self.bits.get(word).copied().unwrap_or(0)
+        }else{
+            self.packed_slot(word).map_or(0,|i|self.bits[i])
+        }
     }
-
     #[inline]
-    fn insert_word(&mut self, word: usize, bits: u64) -> u64 {
-        if bits == 0 { return 0; }
-        if word >= self.bits.len() { self.bits.resize(word + 1, 0); }
-        let old = self.bits[word];
-        if old == 0 { self.active_words.push(word as u16); }
-        self.bits[word] = old | bits;
-        bits & !old
+    fn contains(&self,id:u32)->bool {
+        if id>=DENSE_IDS {return self.sparse.contains(&id);}
+        let (word,bit)=Self::dense_location(id);
+        self.word(word)&bit!=0
     }
-
+    #[inline]
+    fn insert(&mut self,id:u32)->bool {
+        if id>=DENSE_IDS {return self.sparse.insert(id);}
+        let (word,bit)=Self::dense_location(id);
+        self.insert_word(word,bit)!=0
+    }
+    // Preserve active-word insertion order, including across promotion.
+    // This maintains the order of emitted dense S_LEAVE identities.
+    #[cold]
+    fn promote(&mut self) {
+        let mut dense=vec![0;DENSE_WORDS];
+        for (&word,&bits) in self.active_words.iter().zip(&self.bits) {
+            dense[word as usize]=bits;
+        }
+        self.bits=dense;
+        self.directory=None;
+        self.layout=WordLayout::Dense;
+    }
+    #[inline]
+    fn insert_word(&mut self,word:usize,bits:u64)->u64 {
+        if bits==0{return 0;}
+        if self.layout!=WordLayout::Dense {
+            if let Some(i)=self.packed_slot(word) {
+                let old=self.bits[i];self.bits[i]=old|bits;return bits&!old;
+            }
+            let n=self.active_words.len();
+            let limit=if self.layout==WordLayout::Adaptive {ADAPTIVE_WORDS}else{u8::MAX as usize};
+            if n>=limit {
+                // A byte directory can encode 255 nonzero slots. The
+                // 256th word promotes losslessly, never truncating.
+                self.promote();
+            }else{
+                if n>=SMALL_WORDS&&self.directory.is_none() {
+                    let mut directory=Box::new([0;DENSE_WORDS]);
+                    for (i,&w) in self.active_words.iter().enumerate() {
+                        directory[w as usize]=(i+1) as u8;
+                    }
+                    self.directory=Some(directory);
+                }
+                if let Some(directory)=self.directory.as_mut(){directory[word]=(n+1) as u8;}
+                self.active_words.push(word as u16);
+                self.bits.push(bits);
+                return bits;
+            }
+        }
+        if word>=self.bits.len(){self.bits.resize(word+1,0);}
+        let old=self.bits[word];
+        if old==0{self.active_words.push(word as u16);}
+        self.bits[word]=old|bits;
+        bits&!old
+    }
     fn clear(&mut self) {
-        for &word in &self.active_words { self.bits[word as usize] = 0; }
-        self.active_words.clear();
-        self.sparse.clear();
+        if self.layout==WordLayout::Dense {
+            for &word in &self.active_words{self.bits[word as usize]=0;}
+        }else{
+            if let Some(directory)=self.directory.as_mut() {
+                for &word in &self.active_words {directory[word as usize]=0;}
+            }
+            self.bits.clear();
+        }
+        self.active_words.clear();self.sparse.clear();
     }
-
-    // One AND-NOT per occupied word, then enumerate only actual departures.
-    // Neither the old set nor the next set is modified during this operation.
-    fn departures(&self, next: &Self, phase: usize, out: &mut Vec<u32>) {
+    fn departures(&self,next:&Self,phase:usize,out:&mut Vec<u32>) {
         for &word in &self.active_words {
-            let word = word as usize;
-            let mut left = self.bits[word] & !next.bits.get(word).copied().unwrap_or(0);
-            while left != 0 {
-                let bit = left.trailing_zeros() as usize;
-                left &= left - 1;
-                out.push(((word * 64 + bit) * PHASES + phase) as u32);
+            let word=word as usize;
+            let mut left=self.word(word)&!next.word(word);
+            while left!=0 {
+                let bit=left.trailing_zeros() as usize;left&=left-1;
+                out.push(((word*64+bit)*PHASES+phase) as u32);
             }
         }
         out.extend(self.sparse.difference(&next.sparse).copied());
@@ -1187,6 +1259,42 @@ mod tests {
                         start.elapsed().as_secs_f64()*1e6/100.);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn indexed_membership_promotes_and_clears_without_losing_identity() {
+        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive] {
+            let mut set=Membership::new(layout);
+            let mut control=Membership::new(WordLayout::Dense);
+            let mut rng=tide::rng::SplitMix64(734);
+            for tick in 0..12 {
+                set.clear();control.clear();
+                let count=if tick<3 {3}else if tick<6 {48}else{256};
+                // A permutation exercises a full byte directory, then
+                // promotion and clearing, with non-monotonic word order.
+                for i in 0..count {
+                    let w=(i*73+tick*31)%DENSE_WORDS;
+                    let bits=1u64<<rng.below(64);
+                    assert_eq!(set.insert_word(w,bits),control.insert_word(w,bits));
+                    assert_eq!(set.insert_word(w,bits),0);
+                    if i%7==0 {
+                        assert_eq!(set.insert_word(w,u64::MAX),control.insert_word(w,u64::MAX));
+                    }
+                }
+                for w in 0..DENSE_WORDS {assert_eq!(set.word(w),control.word(w));}
+                assert_eq!(set.active_words,control.active_words);
+                let mut next=Membership::new(layout);
+                for w in (0..DENSE_WORDS).step_by(3){next.insert_word(w,0xffff);}
+                let (mut a,mut b)=(Vec::new(),Vec::new());
+                set.departures(&next,2,&mut a);control.departures(&next,2,&mut b);
+                assert_eq!(a,b);
+                assert_eq!(set.insert(DENSE_IDS+2),control.insert(DENSE_IDS+2));
+                assert!(set.contains(DENSE_IDS+2));
+            }
+            set.clear();
+            for w in 0..DENSE_WORDS {assert_eq!(set.word(w),0);}
+            assert!(!set.contains(DENSE_IDS+2));
         }
     }
 

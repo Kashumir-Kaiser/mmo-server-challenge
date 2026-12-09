@@ -251,7 +251,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();

@@ -18,7 +18,7 @@ ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
 DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
-           "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_CELL_BOUNDS": "off",
+           "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon",
            "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off"}
 PROFILES = {
@@ -77,6 +77,9 @@ PROFILES = {
     "membership-lanes": {"TIDE_MEMBERSHIP": "lanes"},
     "membership-word": {"TIDE_MEMBERSHIP": "word"},
     "membership-word-runs": {"TIDE_MEMBERSHIP": "word-runs"},
+    "mem-indexed": {"TIDE_MEM_STORAGE": "indexed"},
+    "mem-adaptive": {"TIDE_MEM_STORAGE": "adaptive"},
+    "mem-adaptive-word": {"TIDE_MEM_STORAGE": "adaptive", "TIDE_MEMBERSHIP": "word-runs"},
     "word-runs-incremental": {"TIDE_MEMBERSHIP": "word-runs", "TIDE_GRID_RECORD": "incremental"},
     "cell-bounds": {"TIDE_CELL_BOUNDS": "on"},
     "grid-compact": {"TIDE_GRID_RECORD": "compact"},

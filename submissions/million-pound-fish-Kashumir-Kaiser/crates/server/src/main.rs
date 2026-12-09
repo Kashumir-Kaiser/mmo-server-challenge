@@ -7,6 +7,7 @@
 //!   TIDE_GRID_RECORD full (default), compact, incremental, or packed (experimental)
 //!   TIDE_INFO_CACHE off (default) or on
 //!   TIDE_MEMBERSHIP mask (default), lanes, word, or word-runs (experimental BMI2)
+//!   TIDE_MEM_STORAGE dense (default), indexed, or adaptive
 //!   TIDE_CELL_BOUNDS off (default) or on (experimental conservative row bands)
 //!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region
 //!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, or simd-parallel
