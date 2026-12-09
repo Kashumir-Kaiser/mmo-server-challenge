@@ -34,6 +34,8 @@ GROUPS = {
     ],
     "rx-index": [{"TIDE_RX_INDEX": k} for k in ("hash","direct","tagged","tagged4")],
     "rx-descriptors": [{"TIDE_RX_DESC_REUSE": k} for k in ("off","on")],
+    "rx-buffer-layout": [{"TIDE_RX_BUFFER_LAYOUT": k} for k in ("full","split-1536","split-2048")],
+    "rx-fast-data": [{"TIDE_RX_FAST_DATA": d,"TIDE_RX_FAST_FRAME": f} for d in ("off","on") for f in ("off","on")],
     "world-index": [{"TIDE_WORLD_INDEX": k} for k in ("hash","paged","flat")],
     "grid-live": [{"TIDE_GRID_LIVE": k} for k in ("off","on")],
     "grid-incremental": [{"TIDE_GRID_RECORD": "incremental","TIDE_GRID_LIVE": "on","TIDE_GRID_INCREMENTAL": k} for k in ("reference","lazy","reuse")],

@@ -73,10 +73,12 @@
 //!   TIDE_RX_FLAT_REORDER off (default) or on (bounded descending flat buffer)
 //!   TIDE_RX_INDEX hash (default), direct, tagged, or tagged4 (exact IPv4 cookie/address cache)
 //!   TIDE_RX_DESC_REUSE off (default) or on (rearm Linux batched receive descriptors)
+//!   TIDE_RX_BUFFER_LAYOUT full (default), split-1536, or split-2048 (dense prefixes, full capacity)
 //!   TIDE_RX_IDLE_INDEX off (default) or on (lazy exact timeout deadlines)
 //!   TIDE_RX_BATCH_CLOCK off (default) or on (timestamp one receive batch)
 //!   TIDE_RX_READY_ONLY off (default) or on (grouped socket readiness)
 //!   TIDE_RX_FAST_FRAME off (default) or on (exact single-frame core decoding)
+//!   TIDE_RX_FAST_DATA off (default) or on (validate and decode one reliable header once)
 //!   TIDE_RX_INBOX_SWAP off (default) or on (transfer event vectors into empty tick inboxes)
 //!   TIDE_RX_INBOX_BATCHES 0 (default flat), or 2..64 owned batches per IO inbox
 //!   TIDE_RX_REORDER_HINT off (default) or on (exact minimum pending reliable key)

@@ -72,6 +72,7 @@ struct UdpTuning {
     batch_clock:bool,
     ready_only:bool,
     fast_frame:bool,
+    fast_data:bool,
     inbox_swap:bool,
     reorder_hint:bool,
     ack_owner:bool,
@@ -105,6 +106,7 @@ impl UdpTuning {
             batch_clock:flag("TIDE_RX_BATCH_CLOCK"),
             ready_only:flag("TIDE_RX_READY_ONLY"),
             fast_frame:flag("TIDE_RX_FAST_FRAME"),
+            fast_data:flag("TIDE_RX_FAST_DATA"),
             inbox_swap:flag("TIDE_RX_INBOX_SWAP"),
             reorder_hint:flag("TIDE_RX_REORDER_HINT"),
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
@@ -1751,9 +1753,10 @@ struct ClientData<'a> {
     ack: u32,
     rel: ReliableIter<'a>,
 }
-struct ReliableIter<'a> {
-    bytes: &'a [u8],
-    left: usize,
+enum ReliableIter<'a> {
+    Many{bytes:&'a[u8],left:usize},
+    // Already validated and decoded by the one-message DATA fast path.
+    Single(Option<(u32,&'a[u8])>),
 }
 #[inline]
 fn le16(b: &[u8]) -> usize {
@@ -1767,25 +1770,46 @@ impl<'a> Iterator for ReliableIter<'a> {
     type Item = (u32, &'a [u8]);
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.left == 0 { return None; }
-        // Constructor has already checked every header and payload length.
-        let seq = le32(self.bytes);
-        let len = le16(&self.bytes[4..]);
-        let (head, rest) = self.bytes.split_at(REL_HDR + len);
-        self.bytes = rest;
-        self.left -= 1;
-        Some((seq, &head[REL_HDR..]))
+        match self{
+            Self::Single(item)=>item.take(),
+            Self::Many{bytes,left}=>{
+                if *left==0{return None;}
+                // Constructor has already checked every header and payload length.
+                let seq=le32(bytes);
+                let len=le16(&bytes[4..]);
+                let (head,rest)=bytes.split_at(REL_HDR+len);
+                *bytes=rest;*left-=1;
+                Some((seq,&head[REL_HDR..]))
+            }
+        }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.left, Some(self.left))
+        let n=match self{Self::Single(item)=>usize::from(item.is_some()),Self::Many{left,..}=>*left};
+        (n,Some(n))
     }
 }
 impl ExactSizeIterator for ReliableIter<'_> {}
 
 #[inline]
 fn parse_client_data(d: &[u8]) -> Option<ClientData<'_>> {
+    parse_client_data_mode(d,tuning().fast_data)
+}
+
+#[inline]
+fn parse_client_data_mode(d:&[u8],fast:bool)->Option<ClientData<'_>>{
     if d.len() < DATA_HDR || d[0] != K_DATA { return None; }
     let n = le16(&d[19..]);
+    if fast&&n==1{
+        // Validate the entire reliable region before touching any
+        // session state. Unreliable/padding tails are ignored exactly
+        // as in the reference. Decode the header once, not again when
+        // the reliable iterator is consumed.
+        let h=d.get(DATA_HDR..DATA_HDR+REL_HDR)?;
+        let end=DATA_HDR+REL_HDR+le16(&h[4..]);
+        let body=d.get(DATA_HDR+REL_HDR..end)?;
+        return Some(ClientData{session:le32(&d[1..]),ack:le32(&d[5..]),
+            rel:ReliableIter::Single(Some((le32(h),body)))});
+    }
     let mut p = DATA_HDR;
     // Each message requires at least its six-byte reliable header.
     if n > (d.len() - DATA_HDR) / REL_HDR { return None; }
@@ -1797,7 +1821,7 @@ fn parse_client_data(d: &[u8]) -> Option<ClientData<'_>> {
     Some(ClientData {
         session: le32(&d[1..]),
         ack: le32(&d[5..]),
-        rel: ReliableIter { bytes: &d[DATA_HDR..p], left: n },
+        rel: ReliableIter::Many { bytes: &d[DATA_HDR..p], left: n },
     })
 }
 
@@ -2877,7 +2901,7 @@ mod client_data_tests {
                     else{put_client(&mut body,&CMsg::Use{seq:seq*16+(j as u32)});}
                     put_rel(&mut data,seq,&body);
                 }
-                let rel=||ReliableIter{bytes:&data,left:group.len()};
+                let rel=||ReliableIter::Many{bytes:&data,left:group.len()};
                 let x=a.receive_mode(rel(),51,&mut ia,&mut ca,false,false,BodyMode::Inline);
                 let y=b.receive_mode(rel(),51,&mut ib,&mut cb,false,true,BodyMode::Inline);
                 assert_eq!((x,a.next,ca),(y,b.next,cb),"group {i}");
@@ -2962,11 +2986,14 @@ mod client_data_tests {
 
     fn compare(bytes: &[u8]) {
         let a = tide::udp::parse_data(bytes);
-        let b = parse_client_data(bytes);
-        assert_eq!(a.is_some(), b.is_some());
-        if let (Some(a),Some(b)) = (a,b) {
-            assert_eq!((a.session,a.ack),(b.session,b.ack));
-            assert_eq!(a.rel,b.rel.collect::<Vec<_>>());
+        for fast in [false,true]{
+            let b=parse_client_data_mode(bytes,fast);
+            assert_eq!(a.is_some(),b.is_some());
+            if let (Some(a),Some(b))=(&a,b){
+                assert_eq!((a.session,a.ack),(b.session,b.ack));
+                assert_eq!(a.rel.len(),b.rel.len());
+                assert_eq!(a.rel,b.rel.collect::<Vec<_>>());
+            }
         }
     }
 
@@ -2998,6 +3025,27 @@ mod client_data_tests {
         let at = put_data_header(&mut d,1,1,0,1,0,1);
         set_nrel(&mut d,at,u16::MAX);
         assert!(parse_client_data(&d).is_none());
+    }
+
+    #[test]
+    fn single_reliable_header_is_decoded_once_with_exact_iterator_length(){
+        for size in [0,1,7,15,255,1300,1400,65535]{
+            let mut d=Vec::new();
+            let at=put_data_header(&mut d,17,91,13,1,0,1);
+            set_nrel(&mut d,at,1);
+            let body:Vec<u8>=(0..size).map(|i|(i*31) as u8).collect();
+            put_rel(&mut d,u32::MAX,&body);
+            compare(&d);
+            if size>0{compare(&d[..d.len()-1]);}
+            d.extend_from_slice(&[0,1,2,3]);
+            compare(&d);
+            let mut rel=parse_client_data_mode(&d,true).unwrap().rel;
+            assert!(matches!(&rel,ReliableIter::Single(_)));
+            assert_eq!(rel.len(),1);
+            assert_eq!(rel.next(),Some((u32::MAX,body.as_slice())));
+            assert_eq!(rel.len(),0);
+            assert!(rel.next().is_none());
+        }
     }
 
     #[test]

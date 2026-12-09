@@ -17,6 +17,10 @@ const CONTROL_BYTES:usize=std::mem::size_of::<Control>();
 
 pub struct RxBatch {
     bytes: Vec<u8>,
+    // Optional compact first iovec per slot. The cold full-size slots
+    // retain headroom for reconstructing only large datagrams.
+    prefixes:Vec<u8>,
+    prefix_len:usize,
     addrs: Vec<libc::sockaddr_storage>,
     iovs: Vec<libc::iovec>,
     msgs: Vec<libc::mmsghdr>,
@@ -32,19 +36,27 @@ impl RxBatch {
         let reuse=match std::env::var("TIDE_RX_DESC_REUSE").as_deref().unwrap_or("off"){
             "off"=>false,"on"=>true,v=>panic!("unknown TIDE_RX_DESC_REUSE={v}; use off or on"),
         };
-        Self::with_mode(n,gro,reuse)
+        let prefix_len=match std::env::var("TIDE_RX_BUFFER_LAYOUT").as_deref().unwrap_or("full"){
+            "full"=>0,"split-1536"=>1536,"split-2048"=>2048,
+            v=>panic!("unknown TIDE_RX_BUFFER_LAYOUT={v}; use full, split-1536 or split-2048"),
+        };
+        Self::with_layout(n,gro,reuse,prefix_len)
     }
 
     #[cfg(test)]
-    fn with_width(n:usize,gro:bool)->Self {Self::with_mode(n,gro,false)}
+    fn with_mode(n:usize,gro:bool,reuse:bool)->Self{Self::with_layout(n,gro,reuse,0)}
 
-    fn with_mode(n:usize,gro:bool,reuse_descriptors:bool)->Self {
+    fn with_layout(n:usize,gro:bool,reuse_descriptors:bool,prefix_len:usize)->Self {
         assert!((1..=MAX_BATCH).contains(&n),"TIDE_RX_WIDTH must be 1..=64");
+        assert!(matches!(prefix_len,0|1536|2048));
+        let parts=if prefix_len==0{1}else{2};
         let mut batch=Self {
             bytes: vec![0; n * SLOT],
+            prefixes:vec![0;n*prefix_len],
+            prefix_len,
             // These C descriptor types consist solely of scalars and pointers.
             addrs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
-            iovs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
+            iovs: (0..n*parts).map(|_| unsafe { std::mem::zeroed() }).collect(),
             msgs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
             control:if gro{vec![[0;8];n]}else{Vec::new()},
             single_msg:false,
@@ -54,14 +66,51 @@ impl RxBatch {
             // These input-only sizes are identical for the lifetime
             // of every slot. All pointer fields are refreshed below.
             for i in 0..n{
-                batch.iovs[i].iov_len=SLOT;
-                batch.msgs[i].msg_hdr.msg_iovlen=1;
+                if parts==1{batch.iovs[i].iov_len=SLOT;}
+                else{
+                    batch.iovs[2*i].iov_len=prefix_len;
+                    batch.iovs[2*i+1].iov_len=SLOT-prefix_len;
+                }
+                batch.msgs[i].msg_hdr.msg_iovlen=parts as _;
             }
         }
         batch
     }
 
+    fn prepare_split(&mut self){
+        let prefix=self.prefix_len;
+        debug_assert!(prefix!=0&&prefix<SLOT);
+        // Each message still accepts SLOT bytes. Kernel writes the
+        // initial bytes to the packed hot area and any remainder to
+        // the corresponding cold slot, after reserved prefix headroom.
+        for (i,m) in self.msgs.iter_mut().enumerate(){
+            let pair=&mut self.iovs[2*i..2*i+2];
+            pair[0].iov_base=self.prefixes[i*prefix..(i+1)*prefix].as_mut_ptr().cast();
+            pair[1].iov_base=self.bytes[i*SLOT+prefix..(i+1)*SLOT].as_mut_ptr().cast();
+            if !self.reuse_descriptors{
+                pair[0].iov_len=prefix;
+                pair[1].iov_len=SLOT-prefix;
+                // C descriptors contain only scalar and pointer fields.
+                m.msg_hdr=unsafe{std::mem::zeroed()};
+                m.msg_hdr.msg_iovlen=2;
+            }
+            m.msg_hdr.msg_name=(&mut self.addrs[i] as *mut libc::sockaddr_storage).cast();
+            m.msg_hdr.msg_namelen=std::mem::size_of::<libc::sockaddr_storage>() as _;
+            m.msg_hdr.msg_iov=pair.as_mut_ptr();
+            if let Some(control)=self.control.get_mut(i){
+                m.msg_hdr.msg_control=control.as_mut_ptr().cast();
+                m.msg_hdr.msg_controllen=CONTROL_BYTES as _;
+            }else{
+                m.msg_hdr.msg_control=std::ptr::null_mut();
+                m.msg_hdr.msg_controllen=0;
+            }
+            m.msg_hdr.msg_flags=0;
+            m.msg_len=0;
+        }
+    }
+
     fn prepare(&mut self){
+        if self.prefix_len!=0{self.prepare_split();return;}
         if self.reuse_descriptors{
             // Re-arm the in/out lengths and outputs even after EAGAIN
             // or EINTR. Keep the fixed iovec sizes and avoid zeroing and
@@ -131,14 +180,13 @@ impl RxBatch {
     }
 
     // Only indices returned by the most recent receive may be passed here.
-    pub fn packets(&self,i:usize)->Option<(Datagrams<'_>,SocketAddr)> {
+    pub fn packets(&mut self,i:usize)->Option<(Datagrams<'_>,SocketAddr)> {
         let m=self.msgs.get(i)?;
         let flags=m.msg_hdr.msg_flags;
         if flags&libc::MSG_TRUNC!=0{return None;}
         let len=m.msg_len as usize;
         if len>SLOT{return None;}
         let addr=decode_addr(&self.addrs[i],m.msg_hdr.msg_namelen)?;
-        let bytes=&self.bytes[i*SLOT..i*SLOT+len];
         let stride=if let Some(control)=self.control.get(i) {
             if flags&libc::MSG_CTRUNC!=0{return None;}
             let n=m.msg_hdr.msg_controllen as usize;
@@ -148,8 +196,22 @@ impl RxBatch {
             let data=unsafe{std::slice::from_raw_parts(control.as_ptr().cast::<u8>(),n)};
             gro_stride(data)?
         }else{None};
+        let bytes=payload_bytes(&self.prefixes,&mut self.bytes,self.prefix_len,i,len);
         Datagrams::new(bytes,stride).map(|packets|(packets,addr))
     }
+}
+
+// Called only after the complete message and ancillary metadata have
+// passed their original length checks. Normal packets borrow the dense
+// hot prefix directly. Large packets reconstruct contiguous storage by
+// copying only the initial prefix, never the overflow payload.
+fn payload_bytes<'a>(prefixes:&'a[u8],cold:&'a mut[u8],prefix:usize,i:usize,len:usize)->&'a[u8]{
+    let at=i*SLOT;
+    if prefix==0{return &cold[at..at+len];}
+    let start=i*prefix;
+    if len<=prefix{return &prefixes[start..start+len];}
+    cold[at..at+prefix].copy_from_slice(&prefixes[start..start+prefix]);
+    &cold[at..at+len]
 }
 
 // Parse ancillary data in native endian; Linux exposes an int segment
@@ -299,17 +361,70 @@ mod tests {
     }
 
     #[test]
+    fn split_payload_preserves_boundary_bytes_and_gro_reassembly(){
+        for prefix in [1536,2048]{
+            let mut hot=vec![0;3*prefix];
+            let mut cold=vec![0;3*SLOT];
+            for i in 0..3 {
+                for len in [0,1,1400,prefix-1,prefix,prefix+1,4097,65536]{
+                    let expected:Vec<u8>=(0..len).map(|j|(j*31+i*13) as u8).collect();
+                    let first=len.min(prefix);
+                    hot[i*prefix..i*prefix+first].copy_from_slice(&expected[..first]);
+                    if len>prefix{cold[i*SLOT+prefix..i*SLOT+len].copy_from_slice(&expected[prefix..]);}
+                    let bytes=payload_bytes(&hot,&mut cold,prefix,i,len);
+                    assert_eq!(bytes,expected);
+                    if len<=prefix{assert_eq!(bytes.as_ptr(),hot[i*prefix..].as_ptr());}
+                    if len>1400{
+                        let packets=Datagrams::new(bytes,Some(1400)).unwrap();
+                        assert_eq!(packets.collect::<Vec<_>>(),expected.chunks(1400).collect::<Vec<_>>());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_descriptors_rearm_both_iovecs_and_preserve_full_capacity(){
+        for prefix in [1536,2048]{
+            for reuse in [false,true]{
+                for gro in [false,true]{
+                    let mut b=RxBatch::with_layout(4,gro,reuse,prefix);
+                    for _ in 0..3{
+                        b.prepare();
+                        for (i,m) in b.msgs.iter_mut().enumerate(){
+                            let pair=&b.iovs[2*i..2*i+2];
+                            assert_eq!(m.msg_hdr.msg_iov as *const _,pair.as_ptr());
+                            assert_eq!(m.msg_hdr.msg_iovlen,2);
+                            assert_eq!((pair[0].iov_len,pair[1].iov_len),(prefix,SLOT-prefix));
+                            assert_eq!(pair[0].iov_base as *const u8,b.prefixes[i*prefix..].as_ptr());
+                            assert_eq!(pair[1].iov_base as *const u8,b.bytes[i*SLOT+prefix..].as_ptr());
+                            assert_eq!(m.msg_hdr.msg_namelen as usize,std::mem::size_of::<libc::sockaddr_storage>());
+                            assert_eq!(m.msg_hdr.msg_controllen as usize,if gro{CONTROL_BYTES}else{0});
+                            assert_eq!((m.msg_hdr.msg_flags,m.msg_len),(0,0));
+                            m.msg_hdr.msg_namelen=0;m.msg_hdr.msg_controllen=0;
+                            m.msg_hdr.msg_flags=libc::MSG_TRUNC;m.msg_len=9;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn loopback_preserves_packet_boundaries_and_addresses() {
+        for prefix in [0,1536,2048]{
         for reuse in [false,true]{
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_nonblocking(true).unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let source = tx.local_addr().unwrap();
         let payloads: Vec<_> = (0..BATCH + 1).map(|i|
-            vec![i as u8; match i { 0 => 0, 1 => 1400, 2 => 5000, _ => i * 9 }]
+            (0..match i {0=>0,1=>1400,2=>5000,3=>1535,4=>1536,5=>1537,
+                          6=>2047,7=>2048,8=>2049,9=>65507,_=>i*9})
+                .map(|j|(i*17+j*31) as u8).collect::<Vec<_>>()
         ).collect();
         for p in &payloads { assert_eq!(tx.send_to(p, rx.local_addr().unwrap()).unwrap(), p.len()); }
-        let mut batch = if reuse{RxBatch::with_mode(BATCH,false,true)}else{RxBatch::with_width(BATCH,false)};
+        let mut batch = RxBatch::with_layout(BATCH,false,reuse,prefix);
         let mut at = 0;
         let until = Instant::now() + Duration::from_secs(2);
         while at < payloads.len() {
@@ -329,6 +444,7 @@ mod tests {
             }
         }
         assert_eq!(batch.receive(&rx).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
         }
     }
 }
