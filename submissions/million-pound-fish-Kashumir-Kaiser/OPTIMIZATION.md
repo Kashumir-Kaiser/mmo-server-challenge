@@ -212,6 +212,10 @@ BOLT training, rewriting and evaluation are deferred to the cloud. Rebuild with 
 
 - `TIDE_FISH_SESSIONS=hash|paged` (hash default). Direct two-level ID lookup for IDs below 2^20, with 256 entries per allocated page. Pages allocated on first live session, freed on last removal; directory grows only as needed and is bounded to 4096 pointer slots. High IDs use the original hash map, without admission or identity truncation. No token, reconnect, account slot or social membership changes. Hot gear lookup and player flag publication avoid hashing normal IDs. Sparse live sessions within pages may consume more memory than hashing; dense sessions should benefit from direct indexing. Source regression covers page boundaries, overflow and reuse. Profiles fish-paged and fish-paged-recycle, fish tuner extended; native tests deferred.
 
+## V1 continuation: allocation-bounded ranking boards
+
+- `TIDE_RANK_BOARD=sort|top` (sort default). Instead of cloning every enrolled name and sorting the whole season, scan borrowed rows once; maintain a fixed ten-entry ordered stack array and count positive scores plus the rows strictly ahead of the requesting player. Original key (descending score, ascending ID), zero-score rank, enrollment count, own row outside the top ten, and all four ranking categories remain identical. Only the returned own row and at most ten leaders clone strings. Cost is O(N) for fixed K=10, with O(K) auxiliary candidate storage; the original full sort remains the control. Season caps remain unchanged. Profiles rank-top and fish-social; optional rank tuner family. Source differential regression compares serialized boards at all ranks, ties, missing identities and rollover. Native testing deferred.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

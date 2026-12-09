@@ -29,6 +29,63 @@ pub struct Book{season:Option<u32>,solo:HashMap<String,Solo>,teams:HashMap<u32,T
 pub struct Row{pub id:u32,pub name:String,pub rank:u16,pub score:u32,pub count:u8}
 #[derive(Serialize)]
 pub struct Board{pub enrolled:usize,pub ranked:usize,pub own:Option<Row>,pub leaders:Vec<Row>}
+// Borrow names for comparisons and clone only the at most eleven
+// rows present in the response (own row plus ten leaders).
+#[derive(Clone,Copy)]
+struct Candidate<'a>{id:u32,name:&'a str,score:u32,count:u8}
+impl Candidate<'_> {
+    #[inline]
+    fn key(self)->(std::cmp::Reverse<u32>,u32){(std::cmp::Reverse(self.score),self.id)}
+    fn row(self,rank:u16)->Row {
+        Row{id:self.id,name:self.name.to_owned(),rank,score:self.score,count:self.count}
+    }
+}
+impl Solo {
+    fn candidate(&self,category:Category)->Candidate<'_>{
+        Candidate{id:self.id,name:&self.name,score:match category {
+            Category::Biggest=>self.best,Category::Weight=>self.weight,
+            Category::Circuit=>self.points,Category::Crew=>unreachable!(),
+        },count:if category==Category::Circuit{self.podiums}else{self.catches}}
+    }
+}
+impl Team {
+    fn candidate(&self)->Candidate<'_>{
+        Candidate{id:self.id,name:&self.name,score:self.weight,count:self.lines.len() as u8}
+    }
+}
+
+fn top_board<'a>(rows:impl Iterator<Item=Candidate<'a>>,own:Option<Candidate<'a>>)->Board {
+    const K:usize=10;
+    let mut top=[None::<Candidate<'a>>;K];
+    let mut enrolled=0;
+    let mut ranked=0;
+    let mut better=0usize;
+    let own_key=own.filter(|r|r.score>0).map(Candidate::key);
+    for r in rows {
+        enrolled+=1;
+        if r.score==0{continue;}
+        ranked+=1;
+        let key=r.key();
+        if own_key.is_some_and(|own|key<own){better+=1;}
+        // Reject the vast majority once the top ten are populated.
+        if top[K-1].is_some_and(|last|key>=last.key()){continue;}
+        let i=top.partition_point(|slot|slot.is_some_and(|entry|entry.key()<key));
+        if i<K {
+            top.copy_within(i..K-1,i+1);
+            top[i]=Some(r);
+        }
+    }
+    Board{enrolled,ranked,own:own.map(|r|r.row(if r.score==0{0}else{(better+1) as u16})),
+        leaders:top.into_iter().flatten().enumerate().map(|(i,r)|r.row((i+1) as u16)).collect()}
+}
+fn use_top_board()->bool {
+    static MODE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *MODE.get_or_init(||match std::env::var("TIDE_RANK_BOARD").as_deref().unwrap_or("sort") {
+        "sort"=>false,"top"=>true,
+        v=>panic!("unknown TIDE_RANK_BOARD={v}; use sort or top"),
+    })
+}
+
 fn clean_name(name:&str)->String{
     if name.is_empty()||name.len()>16||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b" _-.".contains(&b)){
         "Angler".into()
@@ -96,6 +153,19 @@ impl Book{
         }
     }
     pub fn board(&self,key:&str,category:Category,tick:u32)->Board{
+        if use_top_board(){self.board_top(key,category,tick)}else{self.board_sorted(key,category,tick)}
+    }
+    fn board_top(&self,key:&str,category:Category,tick:u32)->Board{
+        if !self.current(tick){return Board{enrolled:0,ranked:0,own:None,leaders:vec![]};}
+        if category==Category::Crew {
+            let own=self.team_by_account.get(key).and_then(|id|self.teams.get(id)).map(Team::candidate);
+            top_board(self.teams.values().map(Team::candidate),own)
+        }else{
+            let own=self.solo.get(key).map(|r|r.candidate(category));
+            top_board(self.solo.values().map(|r|r.candidate(category)),own)
+        }
+    }
+    fn board_sorted(&self,key:&str,category:Category,tick:u32)->Board{
         if !self.current(tick){return Board{enrolled:0,ranked:0,own:None,leaders:vec![]};}
         let (own_id,mut rows)=if category==Category::Crew{
             (self.team_by_account.get(key).copied(),self.teams.values().map(|r|Row{id:r.id,name:r.name.clone(),rank:0,score:r.weight,count:r.lines.len() as u8}).collect::<Vec<_>>())
@@ -111,6 +181,35 @@ impl Book{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn borrowed_top_board_matches_full_sort_for_every_rank_and_tie() {
+        let mut b=Book::default();
+        b.season=Some(0);
+        for i in 0..SOLO_CAP {
+            let id=i as u32+1;
+            let key=format!("account-{id}");
+            b.solo.insert(key,Solo{id,name:format!("Angler{id}"),
+                best:((id*37)%29)*100,weight:((id*13)%31)*100,
+                points:(id*11)%8,catches:(id%31) as u8,podiums:(id%4) as u8,last_line:0});
+        }
+        for i in 0..TEAM_CAP {
+            let id=500+i as u32;
+            let key=format!("team-member-{id}");
+            b.team_by_account.insert(key.clone(),id);
+            b.teams.insert(id,Team{id,name:format!("Team{id}"),revision:1,roster:vec![key],
+                weight:((id*7)%15)*100,lines:vec![1; i%30]});
+        }
+        for category in [Category::Biggest,Category::Weight,Category::Circuit,Category::Crew] {
+            for key in b.solo.keys().chain(b.team_by_account.keys()).map(String::as_str).chain(["missing"]) {
+                let a=serde_json::to_value(b.board_sorted(key,category,0)).unwrap();
+                let z=serde_json::to_value(b.board_top(key,category,0)).unwrap();
+                assert_eq!(a,z,"{category:?}, {key}");
+            }
+            assert_eq!(serde_json::to_value(b.board_top("missing",category,SEASON_TICKS)).unwrap(),
+                       serde_json::to_value(b.board_sorted("missing",category,SEASON_TICKS)).unwrap());
+        }
+    }
+
     #[test]
     fn solo_is_opt_in_capped_and_rolls_over_without_a_scheduler(){
         let mut b=Book::default();
