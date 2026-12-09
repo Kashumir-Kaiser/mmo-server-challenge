@@ -81,6 +81,13 @@ pub enum Action {
     VillageBoard { region:u8, request:u32 },
     StarterBoard { village:u8, request:u32 },
     StarterDelivery { village:u8, window:u32, introduction:bool, revision:u32, supply_revision:Option<u32>, index:usize },
+    TradeBoard { request:u32 },
+    TradeCreel { page:usize, request:u32 },
+    TradeInvite { target:u32, request:u32 },
+    TradeAnswer { target:u32, trade:u32, revision:u32, accept:bool, request:u32 },
+    TradeOffer { target:u32, trade:u32, revision:u32, coins:u32, materials:u32, fish:Option<crate::trade::Selection>, request:u32 },
+    TradeConfirm { target:u32, trade:u32, revision:u32, request:u32 },
+    TradeCancel { target:u32, trade:u32, request:u32 },
     ContractBoard { request:u32 },
     ContractPublish { party:u32, revision:u32, previous:u32, contract:u8, request:u32 },
     ContractSign { party:u32, revision:u32, nonce:u32, accept:bool, request:u32 },
@@ -136,7 +143,7 @@ pub fn command(bytes: &[u8]) -> Option<Action> {
 impl Action {
     pub fn target(&self) -> Option<u32> {
         match self {
-            Self::Invite { target } | Self::Join { target } | Self::PartyInvite { target,.. } | Self::DuelInvite { target,.. } | Self::DuelAnswer { target,.. } => Some(*target),
+            Self::Invite { target } | Self::Join { target } | Self::PartyInvite { target,.. } | Self::DuelInvite { target,.. } | Self::DuelAnswer { target,.. } | Self::TradeInvite { target,.. } | Self::TradeAnswer { target,.. } | Self::TradeOffer { target,.. } | Self::TradeConfirm { target,.. } => Some(*target),
             _ => None,
         }
     }
@@ -185,6 +192,7 @@ struct Gear {
     ranking_career:crate::ranking::Career,
     ranking_read:Option<u32>,
     contracts:crate::crew_contract::Book,
+    trade_rate:crate::trade::Rate,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -261,6 +269,7 @@ pub struct Fishery {
     tournaments:crate::tournament::Book,
     rankings:crate::ranking::Book,
     next_charter:u32,
+    trades:crate::trade::Book,
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
@@ -590,6 +599,7 @@ impl Fishery {
             skills:Default::default(),combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),recovery:crate::supplies::Uses::with_bonus(0),
         }).collect();
         for (id,role) in [(owner,1),(rival,3)]{
+            self.cancel_trade(id,"Trade cancelled by duel.");
             self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
@@ -668,6 +678,49 @@ impl Fishery {
     fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing(),"rival":g.association.rival_row(region,tick)})));
+    }
+    fn trade_wallet(&self,id:u32)->crate::trade::Wallet<'_>{
+        let g=&self.accounts[&self.tokens[&id]];
+        crate::trade::Wallet{cash:g.cash,materials:g.material,revision:g.bag_revision,bag:&g.bag}
+    }
+    fn trade_state(&mut self,id:u32,request:Option<u32>,tick:u32,message:Option<&str>){
+        if let Some(key)=self.tokens.get(&id){
+            let g=&self.accounts[key];
+            self.out.push((id,json!({"type":"trade_state","request":request,"serial":self.trades.serial,"licensed":g.first_fish==FirstFish::Complete,
+                "coins":g.cash.min(u64::from(crate::trade::MAX_COINS)),"materials":g.material.min(crate::trade::MAX_MATERIALS),
+                "session":self.trades.current(id,tick),"message":message})));
+        }
+    }
+    fn cancel_trade(&mut self,id:u32,reason:&str){
+        if let Some(s)=self.trades.clear(id){
+            for who in s.players{self.trade_state(who,None,0,Some(reason));}
+        }
+    }
+    fn expire_trade(&mut self,id:u32,tick:u32){
+        if let Some(s)=self.trades.expire(id,tick){
+            for who in s.players{self.trade_state(who,None,tick,Some("Trade expired. Nothing was transferred."));}
+        }
+    }
+    fn trade_ready(&self,id:u32,p:Place)->bool{
+        p.still&&matches!(p.layer,0|3)&&!self.roles.contains_key(&id)&&self.tokens.get(&id).is_some_and(|k|{
+            let g=&self.accounts[k];g.first_fish==FirstFish::Complete&&g.ferry_ticket.is_none()
+        })
+    }
+    fn trade_pair(&self,id:u32,p:Place,target:u32,other:Option<Place>)->bool{
+        id!=target&&self.trade_ready(id,p)&&other.is_some_and(|q|p.near(q)&&self.trade_ready(target,q))
+    }
+    fn trade_plan(&self,s:&crate::trade::Session)->Result<[crate::trade::Delta;2],&'static str>{
+        crate::trade::plan([self.trade_wallet(s.players[0]),self.trade_wallet(s.players[1])],s.offers)
+    }
+    fn trade_apply(&mut self,s:&crate::trade::Session,deltas:[crate::trade::Delta;2]){
+        // Both deltas were checked against the same worker-owned snapshot.
+        // The worker is single-threaded; no commands interleave the two writes.
+        for (id,d) in s.players.into_iter().zip(deltas){
+            let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+            if let Some(slot)=d.remove{g.bag.remove(slot);}
+            if let Some(item)=d.incoming{g.bag.push(item);}
+            g.bag_revision=d.revision;g.cash=d.cash;g.material=d.materials;
+        }
     }
     fn live_charter(&self,key:&str)->Option<crate::crew_contract::Charter>{
         let identity=self.parties.identity(key)?;
@@ -1016,20 +1069,21 @@ impl Fishery {
                 use crate::dev::Preset;
                 if matches!(preset,Preset::Fresh)&&place.layer!=0{return self.notice(id,"Dev: Jump to Ternhaven before resetting to a new player.");}
                 if matches!(preset,Preset::Progression)&&place.layer==2{return self.notice(id,"Dev: Surface or jump to a harbor before resetting progression.");}
+                self.cancel_trade(id,"Trade cancelled by developer reset.");
                 let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 if matches!(preset,Preset::Bosses){
                     g.bosses=crate::bosses::Record::default();
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
-                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);
+                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);let trade_rate=g.trade_rate;
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
                     Preset::Fresh=>Gear::default(),
                     Preset::Bosses=>unreachable!(),
                 };
-                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;g.contracts=contracts;
+                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;g.contracts=contracts;g.trade_rate=trade_rate;
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
                 self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
@@ -1259,6 +1313,72 @@ impl Fishery {
                 self.association_board(id,region,request,tick);
                 match result{Ok(message)=>self.notice(id,&format!("Association: {message}")),Err(reason)=>self.notice(id,&format!("Association: {reason}"))}
             }
+            Action::TradeBoard{request}|Action::TradeCreel{request,..}|Action::TradeInvite{request,..}|Action::TradeAnswer{request,..}|Action::TradeOffer{request,..}|Action::TradeConfirm{request,..}|Action::TradeCancel{request,..}=>{
+                let key=&self.tokens[&id];
+                if !self.accounts.get_mut(key).unwrap().trade_rate.allow(tick){return self.notice(id,"Trade: Wait one second before another request.");}
+                self.expire_trade(id,tick);
+                match action{
+                    Action::TradeBoard{..}=>self.trade_state(id,Some(request),tick,None),
+                    Action::TradeCreel{page,..}=>{
+                        let g=&self.accounts[&self.tokens[&id]];
+                        let pages=g.bag.len().div_ceil(8).max(1);let page=page.min(pages-1);
+                        let items=g.bag.iter().rev().skip(page*8).take(8).copied().collect::<Vec<_>>();
+                        self.out.push((id,json!({"type":"trade_creel","request":request,"revision":g.bag_revision,"page":page,"pages":pages,"items":items})));
+                    }
+                    Action::TradeInvite{target,..}=>{
+                        let result=if !self.accounts.get_mut(&self.tokens[&id]).unwrap().trade_rate.invite(tick){Err("Wait five seconds between invitations.")}
+                        else if !self.trade_pair(id,place,target,target_place){Err("Both licensed anglers must stand nearby on land, outside fishing and ferry travel.")}
+                        else{self.expire_trade(target,tick);self.trades.invite(id,target,tick).map(|_|"Trade invitation sent.")};
+                        if result.is_ok(){self.trade_state(target,None,tick,Some("A nearby angler wants to trade."));}
+                        self.trade_state(id,Some(request),tick,Some(match result{Ok(s)|Err(s)=>s}));
+                    }
+                    Action::TradeCancel{target,trade,..}=>{
+                        let result=self.trades.checked(id,target,trade,None,tick).map(|_|());
+                        if result.is_ok(){self.trades.clear(id);self.trade_state(target,None,tick,Some("Trade cancelled. Nothing transferred."));}
+                        self.trade_state(id,Some(request),tick,Some(result.err().unwrap_or("Trade cancelled. Nothing transferred.")));
+                    }
+                    Action::TradeAnswer{target,trade,revision,accept,..}=>{
+                        let result=if accept&&!self.trade_pair(id,place,target,target_place){Err("Both anglers must still be nearby and stationary on land.")}
+                        else{self.trades.answer(id,target,trade,revision,accept,tick).map(|_|if accept{"Trade opened. Review both offers."}else{"Trade declined."})};
+                        if let Ok(s)=result{self.trade_state(target,None,tick,Some(s));}
+                        self.trade_state(id,Some(request),tick,Some(match result{Ok(s)|Err(s)=>s}));
+                    }
+                    Action::TradeOffer{target,trade,revision,coins,materials,fish,..}=>{
+                        let result=if !self.trade_pair(id,place,target,target_place){Err("Both anglers must still be nearby and stationary on land.")}
+                        else{self.trade_wallet(id).offer(coins,materials,fish).and_then(|offer|self.trades.edit(id,target,trade,revision,offer,tick)).map(|_|"Offer updated. Both confirmations cleared.")};
+                        if let Ok(s)=result{self.trade_state(target,None,tick,Some(s));}
+                        self.trade_state(id,Some(request),tick,Some(match result{Ok(s)|Err(s)=>s}));
+                    }
+                    Action::TradeConfirm{target,trade,revision,..}=>{
+                        let s=match self.trades.checked(id,target,trade,Some(revision),tick){
+                            Ok(s) if s.accepted=>s.clone(),
+                            Ok(_)=>return self.trade_state(id,Some(request),tick,Some("Accept the invitation first.")),
+                            Err(reason)=>return self.trade_state(id,Some(request),tick,Some(reason)),
+                        };
+                        if !self.trade_pair(id,place,target,target_place){
+                            self.trades.clear(id);self.trade_state(target,None,tick,Some("Trade cancelled: anglers no longer nearby and idle."));
+                            return self.trade_state(id,Some(request),tick,Some("Trade cancelled: anglers no longer nearby and idle."));
+                        }
+                        let delta=match self.trade_plan(&s){
+                            Ok(d)=>d,Err(reason)=>{
+                                self.trades.clear(id);self.trade_state(target,None,tick,Some(reason));
+                                return self.trade_state(id,Some(request),tick,Some(reason));
+                            }
+                        };
+                        match self.trades.confirm(id,target,trade,revision,tick){
+                            Ok(true)=>{
+                                self.trade_apply(&s,delta);self.trades.clear(id);
+                                self.inventory(id);self.inventory(target);
+                                self.trade_state(target,None,tick,Some("Trade completed. Both offers transferred."));
+                                self.trade_state(id,Some(request),tick,Some("Trade completed. Both offers transferred."));
+                            }
+                            Ok(false)=>{self.trade_state(target,None,tick,Some("Partner confirmed this exact offer."));self.trade_state(id,Some(request),tick,Some("Confirmed. Waiting for partner."));}
+                            Err(reason)=>self.trade_state(id,Some(request),tick,Some(reason)),
+                        }
+                    }
+                    _=>unreachable!()
+                }
+            }
             Action::ContractBoard{request}|Action::ContractPublish{request,..}|Action::ContractSign{request,..}|Action::ContractClaim{request,..}=>{
                 let key=&self.tokens[&id];
                 if !self.accounts.get_mut(key).unwrap().contracts.allow(tick){return self.notice(id,"Contract: Wait one second before requesting the board.");}
@@ -1437,6 +1557,7 @@ impl Fishery {
                 g.cash -= fare;
                 g.ferry_order=next;
                 g.ferry_ticket=Some(destination);
+                self.cancel_trade(id,"Trade cancelled by ferry departure.");
                 self.inventory(id);
                 self.notice(id, "Ferry: Passage accepted. Follow the physical crossing.");
             }
@@ -1576,6 +1697,7 @@ impl Fishery {
                     phase: 0,
                 };
                 self.cancel_duel_offer(id);
+                self.cancel_trade(id,"Trade cancelled by fishing encounter.");
                 self.roles.insert(id, (id, 1));
                 self.changed.push(id);
                 if requested.is_some(){self.inventory(id);}
@@ -1653,6 +1775,7 @@ impl Fishery {
                         recovery:crate::supplies::Uses::with_bonus(self.accounts[&self.tokens[&id]].skiff.effects(place.layer).recovery),
                 });
                 self.cancel_duel_offer(id);
+                self.cancel_trade(id,"Trade cancelled by fishing encounter.");
                 self.roles.insert(id, (target, role));
                 self.changed.push(id);
                 if regional_boss.is_some(){self.inventory(id);}
@@ -2167,6 +2290,7 @@ impl Fishery {
         }
     }
     pub fn leave(&mut self, id: u32) {
+        self.cancel_trade(id,"Trade cancelled. Angler left or changed layer.");
         self.cancel_duel_offer(id);
         let Some((owner, _)) = self.roles.remove(&id) else {
             return;
