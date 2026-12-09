@@ -59,6 +59,16 @@
       "name": "Heaven-Rending Thunder",
       "counter": "Release (C) or Brace (X), quality 120+",
       "description": "Otherwise +20 tension and lose 12 endurance. At 70+ resulting tension, the strike deals one extra line damage; overload remains dangerous."
+    },
+    "abyssal_drag": {
+      "name": "Abyssal Drag",
+      "counter": "Release (C), quality 100+",
+      "description": "Follow the descent to recover and open a counter window. Otherwise gain 18 tension and lose 28 endurance."
+    },
+    "final_cast": {
+      "name": "The Final Cast",
+      "counter": "Reel (Z), quality 120+, after pull: endurance 20+, tension 70 or less",
+      "description": "Only the owner's verified counter on the finishing round can land the fish. Other attempts on this attack remove at most one stamina. Brace or Release safely to prepare another attempt."
     }
   },
   "profiles": [
@@ -156,14 +166,24 @@
           "surge"
         ],
         [
-          "surge",
-          "dive",
+          "abyssal_drag",
+          "siphon",
           "armor"
         ],
         [
           "lightning",
+          "surge",
           "armor",
-          "dive"
+          "siphon"
+        ],
+        [
+          "rend",
+          "siphon",
+          "lightning",
+          "mend"
+        ],
+        [
+          "final_cast"
         ]
       ]
     },

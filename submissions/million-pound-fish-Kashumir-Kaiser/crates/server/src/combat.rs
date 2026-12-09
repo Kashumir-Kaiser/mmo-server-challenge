@@ -9,7 +9,7 @@ pub enum Tactic { #[default] Reel, Brace, Release }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize,Default)]
 #[serde(rename_all="snake_case")]
-pub enum Attack { #[default] Steady, Surge, Dive, Armor, Lightning, Siphon, Rend, Mend, DragonCrush, Mirror, Bulwark, StormRend }
+pub enum Attack { #[default] Steady, Surge, Dive, Armor, Lightning, Siphon, Rend, Mend, DragonCrush, Mirror, Bulwark, StormRend, AbyssalDrag, FinalCast }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Default)]
 #[serde(rename_all="snake_case")]
 pub enum Reaction { #[default] None, Countered, Pressured, Exposed }
@@ -30,7 +30,7 @@ fn catalog()->&'static Catalog{
             assert!((1..=crate::species::COUNT as u8).contains(&p.species));
             let bit=1u64<<(p.species-1);assert_eq!(seen&bit,0);seen|=bit;
             assert!((1..=4).contains(&p.intensity));
-            assert_eq!(p.phases.len(),if (17..=21).contains(&p.species)||(50..=53).contains(&p.species){3}else{1});
+            assert_eq!(p.phases.len(),if p.species==17{crate::balance::LEVIATHAN_PHASES as usize}else if (18..=21).contains(&p.species)||(50..=53).contains(&p.species){3}else{1});
             assert!(p.phases.iter().all(|v|!v.is_empty()&&v.len()<=4&&v.iter().all(|&a|a!=Attack::Steady)));
         }
         assert_eq!(c.profiles.len(),37);
@@ -47,11 +47,12 @@ impl Profile {
     // No RNG calls: check seeds, catch weights and competition randomness
     // remain unchanged. A counter is always followed by a steady round.
     pub fn attack(self,phase:u8,turn:u32)->Attack{
-        let offset=if self.intensity>=3{2}else{1};
-        if turn%3!=offset{return Attack::Steady;}
+        let interval=if self.species==crate::species::LEVIATHAN&&phase>=3{2}else{3};
+        let offset=if interval==2{1}else if self.intensity>=3{2}else{1};
+        if turn%interval!=offset{return Attack::Steady;}
         let def=catalog().profiles.iter().find(|p|p.species==self.species).unwrap();
         let pattern=&def.phases[(phase as usize).min(def.phases.len()-1)];
-        pattern[(turn/3) as usize%pattern.len()]
+        pattern[(turn/interval) as usize%pattern.len()]
     }
 }
 #[derive(Clone,Copy,Debug,Serialize)]
@@ -135,6 +136,8 @@ impl Line {
                 Attack::DragonCrush=>self.tactic==Tactic::Brace&&quality>=110,
                 Attack::Mirror=>self.tactic==Tactic::Release,
                 Attack::StormRend=>self.tactic==Tactic::Release||(self.tactic==Tactic::Brace&&quality>=120),
+                Attack::AbyssalDrag=>self.tactic==Tactic::Release&&quality>=100,
+                Attack::FinalCast=>self.tactic==Tactic::Reel&&quality>=120&&!self.last_exhausted&&self.endurance>=20&&self.tension<=70&&r.pulls>0,
             };
             if countered{
                 self.opening=true;self.reaction=Reaction::Countered;
@@ -148,6 +151,9 @@ impl Line {
                     // Reflect only actual productive pull effort, before the cap.
                     Attack::Mirror=>((r.pulls.min(6)*4) as u8,0),
                     Attack::StormRend=>(20,12),
+                    Attack::AbyssalDrag=>(18,28),
+                    // Defensive recovery during the final trial is safe, but cannot finish it.
+                    Attack::FinalCast=>(0,0),
                     Attack::Surge=>(18,0),Attack::Dive=>(6,12),Attack::Lightning=>(24,8),
                     Attack::Siphon=>(10,24),Attack::Rend=>(8,0),
                 };
@@ -156,7 +162,7 @@ impl Line {
                 let reduction=(if supported{8u8}else{0}).saturating_add(if quality>0{self.attack_relief}else{0});
                 self.tension=self.tension.saturating_add(tension.saturating_sub(reduction));
                 self.endurance=self.endurance.saturating_sub(fatigue);
-                if matches!(attack,Attack::Armor|Attack::Mirror|Attack::Bulwark){r.pulls=r.pulls.min(1);}
+                if matches!(attack,Attack::Armor|Attack::Mirror|Attack::Bulwark|Attack::FinalCast){r.pulls=r.pulls.min(1);}
                 // Thunderjaw tears an already strained line even on a hit.
                 // Overload below is a separate, existing damage source.
                 if attack==Attack::Rend||(attack==Attack::StormRend&&self.tension>=70){r.damage=1;}
@@ -174,6 +180,10 @@ pub fn heals_stamina(attack:Attack)->bool{matches!(attack,Attack::Mend|Attack::B
 pub fn recover_stamina(attack:Attack,remaining:u32,max:u32,countered:bool)->u32{
     let recovery=match attack{Attack::Mend=>2,Attack::Bulwark=>3,_=>0};
     if recovery>0&&remaining>0&&!countered{remaining.saturating_add(recovery).min(max)}else{remaining}
+}
+// Final gate: evaluate after snapped lines are removed, using the current round only.
+pub fn final_stamina(attack:Attack,remaining:u32,owner_countered:bool)->u32{
+    if remaining==0&&!(attack==Attack::FinalCast&&owner_countered){1}else{remaining}
 }
 #[derive(Debug,PartialEq,Eq)]
 pub struct Resolution{pub pulls:u32,pub score_pct:u32,pub damage:u8}
@@ -296,10 +306,12 @@ mod tests{
         assert_eq!(Profile::for_species(13).unwrap().attack(0,1),Attack::Armor);
         assert_eq!(Profile::for_species(15).unwrap().attack(0,1),Attack::Lightning);
         let p=Profile::for_species(17).unwrap();
-        assert_eq!(p.attack(0,2),Attack::Dive);assert_eq!(p.attack(1,2),Attack::Surge);assert_eq!(p.attack(2,2),Attack::Lightning);
+        assert_eq!(p.attack(0,2),Attack::Dive);assert_eq!(p.attack(1,2),Attack::AbyssalDrag);assert_eq!(p.attack(2,2),Attack::Lightning);
+        assert_eq!(p.attack(3,0),Attack::Steady);assert_eq!(p.attack(3,1),Attack::Rend);assert_eq!(p.attack(3,3),Attack::Siphon);
+        assert_eq!(p.attack(4,1),Attack::FinalCast);assert_eq!(p.attack(4,3),Attack::FinalCast);
         for species in 1..=crate::species::COUNT as u8{
             if let Some(p)=Profile::for_species(species){
-                for phase in 0..3{for turn in 0..100{
+                for phase in 0..(if species==17{crate::balance::LEVIATHAN_PHASES}else{3}){for turn in 0..100{
                     if p.attack(phase,turn)!=Attack::Steady{assert_eq!(p.attack(phase,turn+1),Attack::Steady);}
                 }}
             }
@@ -339,7 +351,7 @@ mod tests{
             let boss=crate::bosses::by_species(species);
             for (blank,quality) in [(1,120),(4,150)]{
                 let mut l=Line::new(0);let mut rounds=0;
-                for phase in 0..3{
+                for phase in 0..(if species==17{crate::balance::LEVIATHAN_PHASES}else{3}){
                     let rule=boss.map(|b|&b.phases[phase as usize]);
                     let mut remaining=rule.map_or_else(||crate::balance::leviathan_pulls(phase),|r|r.pulls);
                     let base=crate::balance::rod_pulls(blank,quality);
@@ -349,8 +361,10 @@ mod tests{
                         rounds+=1;assert!(rounds<300,"species {species}, blank {blank}");l.next_round();
                         let attack=p.attack(phase,turn);turn+=1;
                         let tactic=match attack{
-                            Attack::Surge|Attack::DragonCrush=>Tactic::Brace,
-                            Attack::Dive|Attack::Lightning|Attack::Mirror|Attack::StormRend=>Tactic::Release,
+                            Attack::Surge|Attack::DragonCrush|Attack::Siphon=>Tactic::Brace,
+                            Attack::Dive|Attack::Lightning|Attack::Mirror|Attack::StormRend|Attack::AbyssalDrag|Attack::Rend=>Tactic::Release,
+                            Attack::FinalCast if l.endurance>=30&&l.tension<=62=>Tactic::Reel,
+                            Attack::FinalCast=>Tactic::Release,
                             Attack::Bulwark if l.endurance>=6+p.intensity&&l.tension<70=>Tactic::Reel,
                             _ if l.endurance<20||l.tension>=70=>Tactic::Release,
                             _=>Tactic::Reel,
@@ -358,6 +372,7 @@ mod tests{
                         let r=l.settle_attack(p,attack,quality,pulls,false);
                         assert_eq!(r.damage,0,"species {species}, attack {attack:?}, blank {blank}");
                         remaining=recover_stamina(attack,remaining.saturating_sub(r.pulls),rule.map_or_else(||crate::balance::leviathan_pulls(phase),|r|r.pulls),l.reaction==Reaction::Countered);
+                        if species==17&&phase==crate::balance::LEVIATHAN_PHASES-1{remaining=final_stamina(attack,remaining,l.reaction==Reaction::Countered);}
                     }
                 }
             }
@@ -391,19 +406,27 @@ mod tests{
         assert_eq!((l.tension,l.endurance),(25,30));assert!(!l.last_overload&&!l.last_exhausted);
     }
     #[test]
-    fn prudent_solo_play_can_finish_leviathan_with_starter_upgraded_rod(){
-        let p=Profile::for_species(17).unwrap();let mut line=Line::new(0);
-        let mut rounds=0;let mut damage=0;
-        for phase in [24u32,32,40]{
-            let mut stamina=phase;
-            while stamina>0{
-                rounds+=1;assert!(rounds<200);
-                line.next_round();
-                if line.endurance<20||line.tension>=70{line.select(Tactic::Release);}
-                let r=line.settle(p,120,2);
-                stamina=stamina.saturating_sub(r.pulls);damage+=r.damage;
-            }
+    fn leviathan_descent_and_final_cast_require_verified_resource_control(){
+        let p=Profile::for_species(17).unwrap();
+        let mut l=Line::new(0);l.settle_attack(p,Attack::AbyssalDrag,150,5,false);
+        assert_eq!((l.tension,l.endurance,l.reaction),(46,62,Reaction::Pressured));
+        let mut l=Line::new(0);l.select(Tactic::Release);
+        let r=l.settle_attack(p,Attack::AbyssalDrag,100,5,false);
+        assert_eq!((r.pulls,r.score_pct,l.reaction),(0,0,Reaction::Countered));
+        for (quality,endurance,tension,tactic,success) in [
+            (120,30,62,Tactic::Reel,true),(119,100,20,Tactic::Reel,false),
+            (150,29,20,Tactic::Reel,false),(150,100,63,Tactic::Reel,false),
+            (150,100,20,Tactic::Brace,false),(150,100,20,Tactic::Release,false),
+            (0,100,20,Tactic::Reel,false),(150,100,20,Tactic::Reel,true),
+        ]{
+            let mut l=Line::new(0);l.endurance=endurance;l.tension=tension;l.select(tactic);
+            let r=l.settle_attack(p,Attack::FinalCast,quality,5,false);
+            assert_eq!(l.reaction==Reaction::Countered,success);
+            assert_eq!(final_stamina(Attack::FinalCast,0,success),u32::from(!success));
+            if !success{assert!(r.pulls<=1);}
         }
-        assert_eq!(damage,0);assert!(rounds>48);
+        assert_eq!(final_stamina(Attack::Steady,0,true),1);
+        assert_eq!(final_stamina(Attack::FinalCast,5,true),5);
+        assert_eq!(final_stamina(Attack::FinalCast,0,false),1);
     }
 }

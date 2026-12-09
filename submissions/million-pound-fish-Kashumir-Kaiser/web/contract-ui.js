@@ -1,5 +1,7 @@
 // Server-owned party charters and one-time account rewards.
 import data from './crew-contracts.json' with {type:'json'};
+import {BALANCE} from './balance.js';
+const phaseCount=d=>d.species===17?BALANCE.leviathan_pulls.length:3;
 export const CONTRACTS=data;
 const U32=0xffffffff,ALL=(1<<CONTRACTS.length)-1;
 const uint=(n,max=U32)=>Number.isInteger(n)&&n>=0&&n<=max;
@@ -20,7 +22,7 @@ export function validContractBoard(m){
 }
 export function validRun(f){
  const r=f?.contract_run,d=Array.isArray(r)&&r.length===3&&contractById(r[0]);
- return !!d&&f.access==='private'&&!f.duel&&Number.isSafeInteger(f.line)&&f.line>0&&d.species===f.species&&uint(r[1],7)&&typeof r[2]==='boolean';
+ return !!d&&f.access==='private'&&!f.duel&&Number.isSafeInteger(f.line)&&f.line>0&&d.species===f.species&&uint(r[1],(1<<phaseCount(d))-1)&&typeof r[2]==='boolean';
 }
 const identity=(a,b)=>a&&b&&a.party===b.party&&a.revision===b.revision;
 export function createContractUI($,send,clock=()=>performance.now()){
@@ -35,7 +37,7 @@ export function createContractUI($,send,clock=()=>performance.now()){
   const blocked=!b||!!pending||dirty||clock()<nextAsk||!!active;
   const key=JSON.stringify([b,selected,blocked,feedback]);if(key===stamp)return;stamp=key;
   choice.value=String(selected);
-  $('contract-target').textContent=d.target+' · All three phases · '+(d.combo?'Crew resonance required':'No resonance requirement');
+  $('contract-target').textContent=d.target+' · All '+phaseCount(d)+' phases · '+(d.combo?'Crew resonance required':'No resonance requirement');
   $('contract-reward').textContent=d.coins.toLocaleString()+' coins + '+d.materials+' materials per qualified signer · '+({unknown:'Awaiting records',claimed:'Already claimed',ready:'Ready to claim',unearned:'Not earned'}[ready]);
   $('contract-current').textContent=!b?'Awaiting charter':!b.party?'Create or join a party':offer?contractById(offer.contract).title+' · '+b.signers+'/'+b.members+' signed · '+(b.signed?'You signed':'Not signed'):'No active charter';
   $('contract-publish').textContent=offer?'Replace charter':'Publish and sign';
@@ -89,7 +91,7 @@ export function createContractUI($,send,clock=()=>performance.now()){
   $('contract-run').hidden=!valid;
   if(valid){
    const [id,phases,combo]=f.contract_run,d=contractById(id);
-   $('contract-run').textContent=d.title+' · Your phases '+[1,2,4].filter(b=>phases&b).length+'/3'+(d.combo?' · Resonance '+(combo?'done':'needed'):'');
+   $('contract-run').textContent=d.title+' · Your phases '+Array.from({length:phaseCount(d)},(_,i)=>1<<i).filter(b=>phases&b).length+'/'+phaseCount(d)+(d.combo?' · Resonance '+(combo?'done':'needed'):'');
   }else $('contract-run').textContent='';
   render();
  }

@@ -2,7 +2,7 @@
 use serde::{Deserialize,Serialize};
 use std::sync::OnceLock;
 pub const COUNT:usize=9;
-pub const PHASES:u8=7;
+pub fn phase_mask(species:u8)->u8{if species==crate::species::LEVIATHAN{(1u8<<crate::balance::LEVIATHAN_PHASES)-1}else{7}}
 pub const QUALITY:u16=100;
 #[derive(Debug,Deserialize)]
 pub struct Definition{pub id:u8,pub species:u8,pub coins:u64,pub materials:u32,pub combo:bool}
@@ -61,7 +61,8 @@ impl Run{
         if live!=Some(self.charter)||d.species!=species||!owner_won||departed||!(2..=5).contains(&members.len())||d.combo&&!self.combo{return false;}
         if members[0].role!=1||members[0].score<=10||members[1..].iter().any(|m|m.role!=2){return false;}
         let total=members.iter().map(|m|u64::from(m.score)).sum::<u64>();
-        members.iter().enumerate().all(|(i,m)|m.signed&&self.includes(m.key)&&m.phases&PHASES==PHASES&&m.score>0&&u64::from(m.score)*20>=total&&
+        let phases=phase_mask(species);
+        members.iter().enumerate().all(|(i,m)|m.signed&&self.includes(m.key)&&m.phases&phases==phases&&m.score>0&&u64::from(m.score)*20>=total&&
             !members[..i].iter().any(|other|other.key==m.key))
     }
 }
@@ -76,9 +77,10 @@ mod tests{
             let d=definition(id).unwrap();let c=charter(id);
             assert!(Run::start(c,"a",d.species,vec!["a".into()]).is_none());
             let mut r=Run::start(c,"a",d.species,vec!["a".into(),"b".into()]).unwrap();
-            let a=member("a",1,500);let b=member("b",2,200);
+            let a=Participant{phases:phase_mask(d.species),..member("a",1,500)};let b=Participant{phases:phase_mask(d.species),..member("b",2,200)};
             assert_eq!(r.qualifies(Some(c),d.species,true,false,&[a,b]),!d.combo);
             r.combo=true;assert!(r.qualifies(Some(c),d.species,true,false,&[a,b]));
+            if d.species==17{assert!(!r.qualifies(Some(c),d.species,true,false,&[a,Participant{phases:7,..b}]));assert!(!r.qualifies(Some(c),d.species,true,false,&[a,Participant{phases:15,..b}]));}
             assert!(!r.qualifies(Some(Charter{revision:3,..c}),d.species,true,false,&[a,b]));
             assert!(!r.qualifies(Some(Charter{nonce:4,..c}),d.species,true,false,&[a,b]));
             assert!(!r.qualifies(Some(c),d.species,false,false,&[a,b]));

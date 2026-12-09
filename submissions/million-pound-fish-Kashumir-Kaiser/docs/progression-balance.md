@@ -43,9 +43,9 @@ Sale and harvest are mutually exclusive. Regional harvest also grants regional p
 | Twin-Soul Koi | 18 / 24 / 26 | 68 | 13 checks |
 | Jadeback Guardian | 20 / 26 / 30 | 76 | 15 checks |
 | Thunderjaw Shark | 22 / 28 / 32 | 82 | 14 checks |
-| Leviathan | 24 / 32 / 40 | 96 | 20 checks |
+| Leviathan | 24 / 32 / 40 / 48 / 36 | 180 | 38 baseline checks |
 
-The regional boss model assumes quality 150, so its phase bonuses apply. Leviathan has no phase-specific modifiers yet. Its expanded resistance is an interim fix, not the final boss redesign. With only the level-2 blank, Leviathan takes 48 successful checks before misses or other effects. Early access remains a choice rather than a recommendation.
+The regional boss model assumes quality 150, so its phase bonuses apply. Leviathan has five phases and an owner-only finishing gate. A level-2 blank has a raw 90-check stamina budget, excluding counters, recovery, techniques and the finishing gate. Early access remains a choice rather than a recommendation.
 
 ## Validation gates
 

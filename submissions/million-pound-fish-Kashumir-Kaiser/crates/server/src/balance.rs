@@ -13,7 +13,7 @@ struct Balance {
     rod_quality: [u16; 5],
     shoal_weight_step: u32,
     regional_weight_bonus: u32,
-    leviathan_pulls: [u32; 3],
+    leviathan_pulls: [u32; LEVIATHAN_PHASES as usize],
 }
 fn tuning() -> &'static Balance {
     static DATA: OnceLock<Balance> = OnceLock::new();
@@ -42,6 +42,7 @@ pub fn regional_pulls(base: u32, min: u32, max: u32, weight: u32) -> u32 {
     let offset = u64::from(weight.clamp(min, max) - min);
     base + (offset * u64::from(tuning().regional_weight_bonus + 1) / span) as u32
 }
+pub const LEVIATHAN_PHASES:u8=5;
 pub fn leviathan_pulls(phase: u8) -> u32 {
     tuning().leviathan_pulls[phase as usize]
 }
@@ -67,6 +68,6 @@ mod tests {
         assert_eq!(open_pulls(4009), 12);
         assert_eq!(regional_pulls(12, 1450, 3900, 1450), 12);
         assert_eq!(regional_pulls(12, 1450, 3900, 3900), 14);
-        assert_eq!((0..3).map(leviathan_pulls).sum::<u32>(), 96);
+        assert_eq!((0..LEVIATHAN_PHASES).map(leviathan_pulls).sum::<u32>(), 180);
     }
 }

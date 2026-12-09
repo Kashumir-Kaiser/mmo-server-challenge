@@ -43,7 +43,7 @@ gate.reset(3);assert(!gate.frame(3,20,true));assert(!gate.frame(3,25,true));asse
 const make=()=>({hidden:false,disabled:false,textContent:'',dataset:{},style:{},classList:{toggle(){},remove(){}},children:[],append(){},replaceChildren(){},setAttribute(){},querySelector(){return make();}});
 const elements=new Map(),find=id=>{if(!elements.has(id))elements.set(id,make());return elements.get(id);};
 find('pads').children=Array.from({length:9},make);
-for(const id of ['check-pattern','check-progress','fight-phases'])find(id).children=Array.from({length:3},make);
+for(const id of ['check-pattern','check-progress','fight-phases'])find(id).children=Array.from({length:id==='fight-phases'?5:3},make);
 const viewUI=createFishingUI(find,()=>{});
 const fight={kind:2,seed:317,round:100,weight:50,remaining:3,phase:0,members:[]};
 const disabled=()=>find('pads').children.every(p=>p.disabled);
@@ -66,3 +66,6 @@ viewUI.begin(masteryFight,1,String,true);assert(!find('mastery-run').hidden);ass
 viewUI.begin({...masteryFight,mastery_run:[3,false]},1,String,false);assert(find('mastery-run').textContent.includes('disqualified'));
 viewUI.begin({...fight,round:104},1,String,true);assert(find('mastery-run').hidden);
 console.log('Memory lock: all 729 patterns, premature inputs, stale-frame race, new rounds, submissions and retired-check rejection passed.');
+
+viewUI.begin({...fight,round:105,species:17,weight:1000000,phase:4},1,String,true);assert.equal(find('fight-phases').dataset.count,'5');assert.equal(find('fight-phases').children[4].textContent,'The Final Cast');
+viewUI.begin({...fight,round:106,species:18,weight:10000,phase:2},1,String,true);assert(find('fight-phases').children[3].hidden&&find('fight-phases').children[4].hidden);

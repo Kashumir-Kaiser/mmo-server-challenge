@@ -2225,13 +2225,16 @@ impl Fishery {
             f.combat_turn=0;
             self.round(f,tick,rng);return;
         }
-        if f.remaining == 0 && f.species == crate::species::LEVIATHAN && f.phase < 2 {
+        if f.remaining == 0 && f.species == crate::species::LEVIATHAN && f.phase < crate::balance::LEVIATHAN_PHASES-1 {
             f.phase += 1;
             f.remaining = crate::balance::leviathan_pulls(f.phase) + (f.members.len() - 1) as u32;
             f.phase_max=f.remaining;
             f.combat_turn=0;
             self.round(f, tick, rng);
             return;
+        }
+        if f.species==crate::species::LEVIATHAN&&f.phase==crate::balance::LEVIATHAN_PHASES-1{
+            f.remaining=crate::combat::final_stamina(f.attack,f.remaining,f.members[0].combat.reaction==crate::combat::Reaction::Countered);
         }
         if f.remaining == 0 {
             if let Some(window)=f.roamer_window{self.roamer_claimed[(f.species-50) as usize]=Some(window);}
@@ -4042,7 +4045,7 @@ mod tests {
             assert_eq!(game.fights[&1].species,crate::species::LEVIATHAN);
             for id in [2,3]{game.act(1,deep,Some(deep),Action::Invite{target:id},tick+1,false,&mut rng);game.act(id,deep,None,Action::Join{target:1},tick+2,false,&mut rng);}
             game.act(4,deep,None,Action::Join{target:1},tick+3,false,&mut rng);
-            {let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;f.attack=crate::combat::Attack::Steady;
+            {let f=game.fights.get_mut(&1).unwrap();f.phase=4;f.remaining=1;f.attack=crate::combat::Attack::FinalCast;
                 for m in &mut f.members{m.score=if m.id==1{1000}else if m.id==3{0}else{100};
                     m.answer=Some(if m.id==3{(u16::MAX,0)}else{(10+m.id as u16,150)});}
             }
@@ -4149,7 +4152,8 @@ mod tests {
                     let f = game.fights.get_mut(&1).unwrap();
                     f.species = species;
                     f.weight = if species == crate::species::LEVIATHAN { 1_000_000 } else { 100 };
-                    f.phase = 2;
+                    f.phase = if species==crate::species::LEVIATHAN{4}else{2};
+                    if species==crate::species::LEVIATHAN{f.combat=crate::combat::Profile::for_species(species);f.attack=crate::combat::Attack::FinalCast;}
                     f.remaining = 1;
                     f.members[1].score = 10_000;
                     let snapped = if owner_snaps { 0 } else { 1 };
@@ -4197,7 +4201,7 @@ mod tests {
         let round=game.fights[&1].round;assert_eq!(game.fights[&1].members[0].skills.last_applied,5);
         game.act(1,at,None,Action::UseSkill{round,skill:13},21,false,&mut rng);
         assert_eq!(game.fights[&1].members[0].skills.armed,13);
-        {let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;f.members[0].answer=Some((10,150));}
+        {let f=game.fights.get_mut(&1).unwrap();f.phase=4;f.attack=crate::combat::Attack::FinalCast;f.remaining=1;f.members[0].answer=Some((10,150));}
         game.resolve(1,40,&mut rng);
         assert_eq!(game.accounts[&key].progression.technique_xp[12],8);
         assert_eq!(game.accounts[&key].progression.technique_xp[4],23);
@@ -4266,7 +4270,7 @@ mod tests {
         game.act(1,at,None,Action::Cast,21,false,&mut rng);
         let round=game.fights[&1].round;
         {
-            let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;
+            let f=game.fights.get_mut(&1).unwrap();f.phase=4;f.attack=crate::combat::Attack::FinalCast;f.remaining=1;
             let m=&mut f.members[0];m.skills.focus=100;m.skills.streak=3;
         }
         game.act(1,at,None,Action::UseSkill{round,skill:32},22,false,&mut rng);
@@ -4296,7 +4300,7 @@ mod tests {
         assert_ne!(game.accounts[&key].learned_skills()&(1u32<<23),0);
         game.act(1,at,None,Action::Cast,3,false,&mut rng);
         let round=game.fights[&1].round;
-        {let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;
+        {let f=game.fights.get_mut(&1).unwrap();f.phase=4;f.attack=crate::combat::Attack::FinalCast;f.remaining=1;
             let m=&mut f.members[0];m.skills.focus=100;m.skills.streak=1;}
         game.act(1,at,None,Action::UseSkill{round,skill:24},4,false,&mut rng);
         assert_eq!(game.fights[&1].members[0].skills.armed,24);
@@ -4563,16 +4567,58 @@ mod tests {
         game.act(1,place,None,Action::Cast,1,false,&mut rng);
         assert_eq!(game.fights[&1].species,crate::species::LEVIATHAN);
         assert_eq!(game.fights[&1].remaining,24);
-        for (phase,pulls) in [(0,32),(1,40)] {
+        for (phase,pulls) in [(0,32),(1,40),(2,48),(3,36)] {
             let fight=game.fights.get_mut(&1).unwrap();
             assert_eq!(fight.phase,phase);fight.remaining=1;fight.members[0].answer=Some((10,150));
             game.resolve(1,20+u32::from(phase)*20,&mut rng);
             assert_eq!(game.fights[&1].remaining,pulls);
         }
         let fight=game.fights.get_mut(&1).unwrap();
-        fight.remaining=1;fight.members[0].answer=Some((10,150));
-        game.resolve(1,60,&mut rng);
+        assert_eq!(fight.phase,4);fight.remaining=1;fight.members[0].answer=Some((10,150));
+        game.resolve(1,100,&mut rng);
+        assert_eq!(game.fights[&1].remaining,1);assert!(game.accounts[&key].bag.is_empty());
+        {let f=game.fights.get_mut(&1).unwrap();assert_eq!(f.attack,crate::combat::Attack::FinalCast);f.members[0].answer=Some((10,150));}
+        game.resolve(1,120,&mut rng);
         assert_eq!(game.accounts[&key].bag.last(),Some(&(1_000_000,10_000,17)));
+    }
+    #[test]
+    fn leviathan_final_gate_requires_the_owner_not_a_helper_and_cannot_pay_early(){
+        use crate::combat::{Attack,Tactic};
+        let mut game=Fishery::default();let mut rng=SplitMix64(902);
+        let at=Place{x:1050.,y:1050.,layer:2,still:true};
+        for id in 1..=2{
+            game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
+            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+        }
+        game.act(1,at,None,Action::Cast,1,false,&mut rng);
+        game.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
+        game.act(2,at,None,Action::Join{target:1},3,false,&mut rng);
+        assert_eq!(game.role(2),2);
+        let key=game.tokens[&1].clone();
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.phase=4;f.remaining=1;f.attack=Attack::FinalCast;
+            f.members[0].combat.select(Tactic::Release);
+            for m in &mut f.members{m.answer=Some((10,150));}
+        }
+        game.resolve(1,20,&mut rng);
+        assert_eq!(game.fights[&1].remaining,1);assert!(game.accounts[&key].bag.is_empty());
+        assert_eq!(game.accounts[&key].tackle.relic_snapshot(),(0,0,0));
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.attack=Attack::FinalCast;
+            f.members[0].combat.endurance=29;
+            for m in &mut f.members{m.answer=Some((10,150));}
+        }
+        game.resolve(1,40,&mut rng);
+        assert_eq!(game.fights[&1].remaining,1);
+        {
+            let f=game.fights.get_mut(&1).unwrap();f.attack=Attack::FinalCast;
+            f.members[0].combat.endurance=60;f.members[0].combat.tension=20;
+            for m in &mut f.members{m.answer=Some((10,150));}
+        }
+        game.resolve(1,60,&mut rng);
+        assert!(!game.fights.contains_key(&1));assert_eq!(game.accounts[&key].bag.last(),Some(&(1_000_000,10_000,17)));
+        assert_eq!(game.accounts[&key].tackle.relic_snapshot().1,1);
     }
     #[test]
     fn giant_harvests_have_bounded_material_yields() {

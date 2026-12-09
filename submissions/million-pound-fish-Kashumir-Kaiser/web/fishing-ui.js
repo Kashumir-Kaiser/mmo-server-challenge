@@ -3,6 +3,7 @@ import {duelPresentation} from './duel-ui.js';
 import { sequence, needle, quality, checkLimit, MEMORY_HIDE_TICK, MEMORY_INPUT_TICK } from "./check.js";
 import {fishName,speciesById} from "./fish-visuals.js";
 import {bossBySpecies,bossPhase} from './boss-catalog.js';
+import {BALANCE} from './balance.js';
 import {roamerBySpecies} from './roamer-ui.js';
 import {SKILLS} from './skill-catalog.js';
 export function perfectedNames(mask){return mask?SKILLS.filter(s=>(mask>>>(s.id-1))&1).map(s=>s.evolution.name):[];}
@@ -78,7 +79,8 @@ export function createFishingUI($,drawPortrait){
     }
     const regional=bossBySpecies(m.species),roamer=roamerBySpecies(m.species),boss=m.weight===1000000||!!regional||!!roamer;
     hud.classList.toggle("legend",boss);
-    const rule=$("fight-boss-rule");rule.hidden=!regional&&!roamer;rule.textContent=roamer?.phases[m.phase]?.description??bossPhase(m)?.description??'';
+    const leviathan=m.species===17?BALANCE.leviathan_phases:null;
+    const rule=$("fight-boss-rule");rule.hidden=!regional&&!roamer&&!leviathan;rule.textContent=leviathan?.[m.phase]?.description??roamer?.phases[m.phase]?.description??bossPhase(m)?.description??'';
     const mastery=$("mastery-run"),run=m.mastery_run;
     mastery.hidden=!Array.isArray(run)||run.length!==2;
     mastery.textContent=mastery.hidden?'':!run[1]?'Solo mastery disqualified for this cast (miss or other angler).': 'Solo mastery · signature counters '+[0,1,2].map(i=>run[0]&(1<<i)?'✓':'○').join(' ')+' · no missed checks';
@@ -88,7 +90,9 @@ export function createFishingUI($,drawPortrait){
     $("fight-weight").textContent=m.duel?"Equal tackle":m.weight.toLocaleString()+" lb";
     $("fight-pulls").textContent=m.duel?"Round "+(5-m.remaining)+" / 4":m.combat?m.remaining+" stamina":m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
     $("fight-phases").hidden=!boss;
-    phases.forEach((p,i)=>{p.textContent=roamer?.phases[i].name??regional?.phases[i].name??['Sounding','Crosscurrent','Final ascent'][i];p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
+    const stages=leviathan??roamer?.phases??regional?.phases??[];
+    $("fight-phases").dataset.count=String(stages.length);
+    phases.forEach((p,i)=>{p.hidden=i>=stages.length;p.textContent=stages[i]?.name??'';p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
     const rows=crewRows(m.members,me,nameFor).map(r=>{
       const row=document.createElement("li");
       row.className="crew-card";row.dataset.role=r.role.toLowerCase();

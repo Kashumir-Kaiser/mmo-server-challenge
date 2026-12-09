@@ -11,7 +11,7 @@ for(const b of [board(1,{masks:[1,1]}),board(1,{masks:[512,0]}),board(1,{offer:{
 assert(validContractBoard(board(1,{party:0,revision:0,members:0,leader:false,masks:[1,2]})));
 assert.equal(rewardState(board(1,{masks:[1,2]}),1),'ready');assert.equal(rewardState(board(1,{masks:[1,2]}),2),'claimed');
 const fight=(extra={})=>({line:11,access:'private',species:18,contract_run:[1,3,false],...extra});
-assert(validRun(fight()));assert(!validRun(fight({species:19})));assert(!validRun(fight({access:'public'})));assert(!validRun(fight({contract_run:[1,8,false]})));
+assert(validRun(fight()));assert(validRun(fight({species:17,contract_run:[9,31,true]})));assert(!validRun(fight({species:17,contract_run:[9,32,true]})));assert(!validRun(fight({species:19})));assert(!validRun(fight({access:'public'})));assert(!validRun(fight({contract_run:[1,8,false]})));
 const node=()=>({children:[],replaceChildren(...a){this.children=a;},open:false});
 globalThis.document={createElement:node};
 const nodes=new Map(),$=id=>{if(!nodes.has(id))nodes.set(id,node());return nodes.get(id);};

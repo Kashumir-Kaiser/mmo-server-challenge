@@ -25,7 +25,7 @@ for(let i=1;i<=4;i++){
 }
 assert.equal(SPECIES[16].pulls,BALANCE.leviathan_pulls[0]);
 const leviathan=BALANCE.leviathan_pulls.reduce((a,b)=>a+b,0);
-assert.equal(leviathan,96);
+assert.equal(leviathan,180);assert.equal(BALANCE.leviathan_phases.length,5);assert.equal(BALANCE.leviathan_pulls.length,5);
 assert(bosses.every(b=>b.phases.reduce((a,p)=>a+p.pulls,0)<leviathan));
 // Exhaustively enumerate the starter rolls; do not assume a best-case reward.
 const weights=Array.from({length:400},(_,i)=>i+10);
@@ -35,6 +35,6 @@ assert.equal(average(weights.map(w=>Math.min(20,1+Math.floor(w/200)))),1.55);
 assert.equal(average(weights.map(w=>Math.ceil(openPulls(w)/rodPulls(1)))),2);
 assert.equal(BALANCE.upgrades.reduce((n,c)=>n+c.materials,0),27);
 assert.equal(BALANCE.upgrades.reduce((n,c)=>n+c.coins,0),550);
-assert.equal(BALANCE.leviathan_pulls.reduce((n,p)=>n+Math.ceil(p/rodPulls(1)),0),48);
-assert.equal(BALANCE.leviathan_pulls.reduce((n,p)=>n+Math.ceil(p/rodPulls(4)),0),20);
+assert.equal(BALANCE.leviathan_pulls.reduce((n,p)=>n+Math.ceil(p/rodPulls(1)),0),90);
+assert.equal(BALANCE.leviathan_pulls.reduce((n,p)=>n+Math.ceil(p/rodPulls(4)),0),38);
 console.log('Shared upgrade costs, quality-gated rods, weight progression, Leviathan budgets and progression model passed.');

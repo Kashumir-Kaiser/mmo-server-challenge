@@ -172,6 +172,7 @@ async def fish(crew, leader, boss=False):
     """Solve the same checks as a player, submitting promptly with a small delivery delay."""
     seen = set()
     kinds = set()
+    phases = set()
     previous = None
     for p in crew:
         p.latest.pop('payout', None)
@@ -181,6 +182,7 @@ async def fish(crew, leader, boss=False):
             break
         f = crew[0].latest['fight']
         seen.add(f['round'])
+        phases.add(f['phase'])
         assert f['kind'] in (0, 2, 3, 4)
         assert f['kind'] != previous
         previous = f['kind']
@@ -195,9 +197,15 @@ async def fish(crew, leader, boss=False):
             if combat:
                 line=combat['line']
                 attack=combat['attack']
-                assert attack in ('steady','surge','dive','armor','lightning')
-                tactic=('brace' if attack=='surge' else 'release'
-                        if attack in ('dive','lightning') or line['endurance']<20 or line['tension']>=70 else None)
+                assert attack in ('steady','surge','dive','armor','lightning','siphon','rend','mend','dragon_crush','mirror','bulwark','storm_rend','abyssal_drag','final_cast')
+                if attack in ('surge','siphon','dragon_crush'):
+                    tactic='brace'
+                elif attack in ('dive','lightning','rend','mirror','storm_rend','abyssal_drag'):
+                    tactic='release'
+                elif attack=='final_cast':
+                    tactic='reel' if line['endurance']>=30 and line['tension']<=62 else 'release'
+                else:
+                    tactic='release' if line['endurance']<20 or line['tension']>=70 else None
                 if tactic:
                     await p.act('tactic',round=f['round'],tactic=tactic)
                     await p.until(lambda: p.latest.get('combat_state',{}).get('round')==f['round'])
@@ -225,6 +233,7 @@ async def fish(crew, leader, boss=False):
     if boss:
         # The bag carries across catches; six rounds can straddle two bags.
         assert len(kinds) >= 3
+        assert phases==set(range(5)), phases
         assert crew[0].latest['payout']['weight'] == 1_000_000
 
 
@@ -392,7 +401,7 @@ async def main(url):
         await restored.until(lambda: 'Creel changed' in restored.latest.get('notice', {}).get('text', ''))
         assert restored.latest['inventory']['count'] == remaining
         assert restored.latest['inventory']['cash'] == balance+10_000
-        print('All three boss phases landed, reconnect restored the trophy and cultivation record, relics preserved, sale credited exactly once.')
+        print('All five Leviathan phases landed, reconnect restored the trophy and cultivation record, relics preserved, sale credited exactly once.')
     finally:
         await asyncio.gather(*(p.close() for p in players), return_exceptions=True)
 

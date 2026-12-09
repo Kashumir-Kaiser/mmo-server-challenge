@@ -471,7 +471,7 @@ for(let y=244;y<=398;y++)for(let x=254;x<=394;x++){
 }
 assert(foundPalm&&foundPeak&&foundBeach);
 // Phase-specific boss pose, actor/line, sprite, and extended confirmed landing.
-for(let stage=0;stage<3;stage++)for(let layer=0;layer<4;layer++)for(let t=0;t<5000;t+=71){
+for(let stage=0;stage<5;stage++)for(let layer=0;layer<4;layer++)for(let t=0;t<5000;t+=71){
   const pose=a.fishingPose(t+CAST_MS,1000000,t+CAST_MS,layer,t,stage,t);
   assert.equal(pose.bossStage,stage);assert(pose.tension>=0&&pose.tension<=1);
   assert(pose.dx>pose.hookOffset&&pose.tail>=0&&pose.tail<5);

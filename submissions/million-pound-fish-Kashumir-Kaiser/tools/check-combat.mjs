@@ -29,7 +29,7 @@ assert(ui.receive({round:10,source:'supply',combat:{...snapshot,recovery:[1,1],l
 ui.begin({round:10,combat:{...snapshot,recovery:[0,0]}});assert.equal($('combat-tension').value,0);
 assert.equal(COMBAT_PROFILES.length,37);
 assert.equal(new Set(COMBAT_PROFILES.map(p=>p.species)).size,37);
-for(const p of COMBAT_PROFILES){assert.equal(p.phases.length,(p.species>=17&&p.species<=21||p.species>=50&&p.species<=53)?3:1);for(const pattern of p.phases){assert(pattern.length>0);for(const attack of pattern){assert(attack!=='steady'&&Object.hasOwn(ATTACKS,attack));}}}
+for(const p of COMBAT_PROFILES){assert.equal(p.phases.length,p.species===17?5:(p.species>=18&&p.species<=21||p.species>=50&&p.species<=53)?3:1);for(const pattern of p.phases){assert(pattern.length>0);for(const attack of pattern){assert(attack!=='steady'&&Object.hasOwn(ATTACKS,attack));}}}
 assert(!validCombat({...snapshot,attack:'unknown'}));
 assert(!validCombat({...snapshot,line:{...snapshot.line,opening:'yes'}}));
 for(const [species,signature] of [[18,'dragon_crush'],[19,'mirror'],[20,'bulwark'],[21,'storm_rend']]){
