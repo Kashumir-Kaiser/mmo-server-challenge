@@ -92,6 +92,8 @@ fn catalog()->&'static [Skill;COUNT]{
         defs
     })
 }
+// Collection membership follows the visible lineage grouping, not stance affinity.
+pub fn collection_group(s:&Skill)->u8{if s.lineage==0{s.school}else{s.lineage}}
 pub fn definition(id:u8)->Option<&'static Skill>{
     id.checked_sub(1).and_then(|i|catalog().get(i as usize))
 }

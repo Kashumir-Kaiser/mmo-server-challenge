@@ -51,6 +51,7 @@ import {createSpeciesUI} from './species-ui.js';
 import {createRecordsUI} from './records-ui.js';
 import {createVoyageUI} from './voyage-ui.js';
 import {createCareerUI} from './career-ui.js';
+import {createMasteryCollectionsUI} from './mastery-collections-ui.js';
 import {createEquipmentUI,fittingById} from './equipment-ui.js';
 import {createTackleUI} from './tackle-ui.js';
 import {createSkiffUI} from './skiff-ui.js';
@@ -132,6 +133,7 @@ function showPanel(id){
   if(panel==='inn-chat'&&id!=='inn-chat')tavernUI.close();
   if(panel==='specialist-chat'&&id!=='specialist-chat')specialistUI.close();
   if(panel==='master-chat'&&id!=='master-chat')legendaryUI.close();
+  if(panel==='skills'&&id!=='skills')masteryCollectionsUI.close();
   if(panel==='social'&&id!=='social'){partyUI.close();encounterUI.close();chatUI.close();duelUI.close();rankingUI.close();contractUI.close();tradeUI.close();safetyUI.close();}
   panel=id;
   $("panel").hidden=!id;
@@ -139,7 +141,7 @@ function showPanel(id){
   if(!id){document.activeElement?.blur();return;}
   closeTalk();keys.clear();move();
   $("panel").dataset.panel=id;
-  if(id==="skills"){$("skill-timer-note").hidden=!fight;skillUI.renderTree();crewUI.guide();}
+  if(id==="skills"){$("skill-timer-note").hidden=!fight;skillUI.renderTree();crewUI.guide();masteryCollectionsUI.open(inventory,progressionUI.record(),Boolean(me)&&!!inventory?.boat&&!fight); }
   if(id==="ferry")renderFerry();
   if(id==="social"){partyUI.open(tick);encounterUI.open(fight);chatUI.open();duelUI.open(tick);rankingUI.open(tick);contractUI.open();tradeUI.open(tick);safetyUI.open();}
   if(id==="shop"){const region=layer===3?centralAt(x,y)?.id??0:0,local=starterVillageAt(x,y,layer);equipmentUI.render(inventory,region);tackleUI.render(inventory,region);spiritUI.render(inventory,region);villageUI.open(region,inventory,tick,local);associationUI.open(region,inventory,tick);festivalUI.open(region,inventory,tick);tournamentUI.open(region,tick);starterUI.open(local,inventory,tick);marketUI.open();}
@@ -281,7 +283,7 @@ function connect() {
     lastMove = "";
     buffer = new Uint8Array();
     finish();
-    visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();crewUI.reset();
+    visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();masteryCollectionsUI.reset();crewUI.reset();
     invite = null;
     $("invite").replaceChildren();
     questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();recordsUI.reset();voyageUI.reset();careerUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();villageUI.reset();associationUI.reset();festivalUI.reset();tournamentUI.reset();starterUI.reset();tavernUI.reset();specialistUI.reset();legendaryUI.reset();partyUI.reset();encounterUI.reset();chatUI.reset();duelUI.reset();rankingUI.reset();contractUI.reset();tradeUI.reset();safetyUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
@@ -444,7 +446,7 @@ function game(m) {
   if(m.type==='tavern_board')tavernUI.receive(m);
   if(m.type==='specialist_result')specialistUI.receive(m);
   if(m.type==='legendary_board')legendaryUI.receive(m);
-  if(m.type==='legendary_titles'){legendaryUI.titles(m.titles,m.ascended??0,m.crown??0);careerUI.setTitle(m.career_title??0);}
+  if(m.type==='legendary_titles'){legendaryUI.titles(m.titles,m.ascended??0,m.crown??0);careerUI.setTitle(m.career_title??0);masteryCollectionsUI.setClaimed(m.mastery_collections??0);}
   if(m.type==='tavern_intel'&&tavernUI.intel(m.charts))mapAt=-Infinity;
   if (m.type === 'progression') {progressionUI.receive(m.record);skillUI.receiveProgression(m.record);if(panel==='skills')skillUI.renderTree();}
   if(m.type==='supplies'){suppliesUI.receive(m.record);spiritUI.receiveSupplies(m.record);associationUI.supplies(m.record);festivalUI.supplies(m.record);starterUI.supplies(m.record);tavernUI.supplies(m.record);specialistUI.supplies(m.record);}
@@ -453,6 +455,7 @@ function game(m) {
   if(m.type==='atlas_records')recordsUI.receive(m);
   if(m.type==='voyage_board')voyageUI.receive(m);
   if(m.type==='career_board')careerUI.receive(m);
+  if(m.type==='mastery_collection_result')masteryCollectionsUI.receive(m);
   if(m.type==='skiff'){skiffUI.receive(m.record);specialistUI.skiff(m.record);}
   if(m.type==='ecology'&&speciesUI.receive(m.seen,m.field_seen??0,m.grounds??0)){tavernUI.setGrounds(speciesUI.grounds());mapAt=-Infinity;if(panel==='inventory'&&ledgerTab==='species')speciesUI.render(inventory);}
   if(m.type==='tide_contracts')tideContractRows=validTideContractRows(m.rows)?m.rows:null;
@@ -867,6 +870,7 @@ const speciesUI=createSpeciesUI($,art);
 const recordsUI=createRecordsUI($,act,()=>Boolean(me)&&!!inventory?.boat&&!fight);recordsUI.reset();
 const voyageUI=createVoyageUI($,act,()=>Boolean(me)&&!!inventory?.boat&&!fight);voyageUI.reset();
 const careerUI=createCareerUI($,act,()=>Boolean(me)&&!!inventory?.boat&&!fight);careerUI.reset();
+const masteryCollectionsUI=createMasteryCollectionsUI($,act);masteryCollectionsUI.reset();
 const equipmentUI=createEquipmentUI($,act);
 const tackleUI=createTackleUI($,act);
 const skiffUI=createSkiffUI($,act);skiffUI.reset();
@@ -1314,7 +1318,7 @@ function scene(now) {
     }
     if(panel==='inventory'&&ledgerTab==='quests')renderSchoolLedger();
     if(panel==='shop'){const region=layer===3?centralAt(x,y)?.id??0:0;equipmentUI.render(inventory,region,now);tackleUI.tick(inventory,region,now);spiritUI.render(inventory,region,now);}
-    if(panel==='skills')skillUI.renderTree(now);
+    if(panel==='skills'){skillUI.renderTree(now);masteryCollectionsUI.update(inventory,progressionUI.record(),Boolean(me)&&!!inventory?.boat&&!fight,now);}
     if(panel==='inventory'&&ledgerTab==='species'){speciesUI.updateTides(tick);recordsUI.tick(now);}
     if(panel==='inventory'&&ledgerTab==='voyages')voyageUI.tick(tick,now);
     if(panel==='inventory'&&ledgerTab==='career')careerUI.tick(now);

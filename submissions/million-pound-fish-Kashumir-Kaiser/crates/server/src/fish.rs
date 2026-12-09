@@ -79,6 +79,7 @@ pub enum Action {
     LegendaryBoard { guest:u8, request:u32 },
     LegendaryTrial { guest:u8, state:u8, claim:bool, request:u32 },
     CrownClaim,
+    ClaimMasteryCollection { collection:u8, request:u32 },
     BuySupplies { order:u32 },
     Bag { page: usize },
     Breakthrough { rank: u8 },
@@ -183,6 +184,7 @@ struct Gear {
     bag_revision: u32,
     progression: crate::progression::Record,
     crown:crate::progression::Crown,
+    mastery_collections:crate::mastery_collections::Book,
     species_seen:u32,
     ecology_seen:u32,
     field_seen:u8,
@@ -703,7 +705,7 @@ impl Fishery {
     }
     fn legendary_titles(&mut self,id:u32){
         let g=&self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended(),"career_title":g.career.active(),"crown":g.crown.mask(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete)})));
+        self.out.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended(),"career_title":g.career.active(),"mastery_collections":g.mastery_collections.claimed(),"crown":g.crown.mask(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete)})));
     }
     fn legendary_board(&mut self,id:u32,t:&crate::legendary::Trial,request:u32){
         let g=&self.accounts[&self.tokens[&id]];
@@ -1222,6 +1224,21 @@ impl Fishery {
                     }
                 }
                 self.inventory(id);
+            }
+            Action::ClaimMasteryCollection{collection,request}=>{
+                let result={
+                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    if !g.mastery_collections.allow(tick){Err("Wait one second before another claim.")}
+                    else if !place.still||self.roles.contains_key(&id){Err("Stand still outside a fishing encounter.")}
+                    else{
+                        let learned=g.learned_skills();
+                        g.mastery_collections.claim(collection,&g.progression,learned,g.first_fish==FirstFish::Complete,&mut g.cash,&mut g.material,&mut g.regional_parts)
+                    }
+                };
+                if result.is_ok(){self.inventory(id);self.legendary_titles(id);}
+                let claimed=self.accounts[&self.tokens[&id]].mastery_collections.claimed();
+                let (ok,message)=match result{Ok(())=>(true,"Mastery collection seal and reward claimed."),Err(reason)=>(false,reason)};
+                self.out.push((id,json!({"type":"mastery_collection_result","request":request,"collection":collection,"claimed":claimed,"ok":ok,"message":message})));
             }
             Action::CrownClaim=>{
                 if !place.still||self.roles.contains_key(&id){
@@ -4353,6 +4370,34 @@ mod tests {
         assert_eq!(game.accounts[&key].progression.technique_xp[12],8);
         assert_eq!(game.accounts[&key].progression.technique_xp[4],23);
         assert_eq!(game.accounts[&key].bag.last().unwrap().2,17);
+    }
+    #[test]
+    fn mastery_collection_claim_uses_real_unlocks_and_restores_on_resume(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(1043);let at=dock();
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        {
+            let g=game.accounts.get_mut(&key).unwrap();
+            g.first_fish=FirstFish::Complete;g.progression.rank=4;g.progression.school_xp=[150;4];g.progression.technique_xp=[75;crate::skills::COUNT];
+            for q in [1,5,9,17]{g.master_quests.test_complete(q);}
+        }
+        let claim=|request|Action::ClaimMasteryCollection{collection:1,request};
+        game.act(1,at,None,claim(1),20,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,0);
+        {let g=game.accounts.get_mut(&key).unwrap();g.master_quests.test_complete(21);g.progression.technique_xp[20]=74;}
+        game.act(1,at,None,claim(2),40,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,0);
+        game.accounts.get_mut(&key).unwrap().progression.technique_xp[20]=75;
+        game.act(1,Place{still:false,..at},None,claim(3),60,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,0);
+        game.act(1,at,None,Action::Cast,80,false,&mut rng);
+        game.act(1,at,None,claim(4),81,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,0);game.leave(1);
+        game.act(1,at,None,claim(5),101,false,&mut rng);
+        game.act(1,at,None,claim(6),121,false,&mut rng);
+        {let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.regional_parts,g.mastery_collections.claimed()),(300,8,[4,0,0,0],1));}
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key.clone())},140,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="legendary_titles"&&v["mastery_collections"]==1));
     }
     #[test]
     fn account_mastery_evolves_after_settlement_and_survives_reconnect(){

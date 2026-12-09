@@ -392,6 +392,22 @@ Four optional advanced rematches reuse the original regional challenge waters, p
 
 All four use intensity 4 and their own signature attack cycles every other round. Their phase quality thresholds are 115/120/125; weaker hits remove at most one stamina. The third phase has extra miss damage and one extra pull for sufficiently precise hits. Normal Jade paired-hit bonuses remain. Successful owner victories pay a one-time account reward to the productive owner and qualifying surviving invited helpers with at least 5% contribution; intruders receive no ascended title or bonus. The fish retains its normal species ID, weight, sale value and material yield. Repeat victories pay normal loot only; no additional rank XP or repeatable ascended bonus. A compact four-bit title mask is delivered with the existing legendary title message on reconnect and first clear. Boss reset in developer mode also resets the ascended record. No new world instances or per-tick work. Initial budgets and rewards are provisional design choices.
 
+## Technique mastery collections (Stage 10.3)
+
+Open **K → Technique mastery collections**. Each codex requires learned ownership and 75 verified proficiency XP in every exact member technique. Four school codices contain six techniques each; the two hidden lineages contain four each, grouped by lineage rather than their stance-school affinity. Hidden codex names and seal names stay concealed until a corresponding teaching is revealed. No unrecovered individual technique names are added to this view.
+
+| Collection | Perfected techniques | Coins | Materials | Regional parts |
+| --- | ---: | ---: | ---: | ---: |
+| Dragonhook | 6 | 300 | 8 | 4 |
+| Yin-Yang | 6 | 350 | 10 | 5 |
+| Jade Current | 6 | 400 | 12 | 6 |
+| Stormfang | 6 | 450 | 14 | 7 |
+| Mountain Road | 4 | 700 | 16 | — |
+| Northern Immortal | 4 | 900 | 20 | — |
+| Complete Codex of the Four Seas | 32 + six earlier seals claimed | 1,600 | 40 | — |
+
+Each claim requires the skiff license and a stationary player outside any encounter. The server derives the exact masks from the skill catalog, checks current learned ownership and mastered proficiency, then commits the checked coin/material/part reward and claim bit atomically. No stat multiplier, additional skill slot or combat effect. Seven account-bound seals use a single byte, restored with the existing title snapshot. Requests are rate-limited to one claim per second; matching request IDs protect confirmation UI. The client computes visible progress from existing inventory and progression snapshots without additional reads, polling, encounter work or RNG. Full developer resets reset claims; boss-only reset does not. Normal session persistence applies. Rewards are initial balancing choices.
+
 ## Lifetime career distinctions (Stage 10.2)
 
 The Angler's Ledger Career tab adds 16 permanent session achievements and selectable cosmetic titles. Goals cover 10/50/200 qualified personal landings, 10,000/100,000/1,000,000 cumulative personal pounds, 20/40 exact species, 10/50 owner wins without missed checks, 20 invited assists, five cooperative boss victories, five strictly solo boss wins, four/all nine distinct personal legendary victories and four Ascended Guardian titles. Existing atlas records are reused for lifetime totals; only flawless owner victories, qualifying cooperative bosses, solo boss victories and a nine-bit personally defeated legend mask need additional settlement state. A qualifying crew is an owner victory with verified owner contribution and at least one surviving invited helper earning at least 5% contribution. Rival wins may count toward the ordinary atlas totals, but not the owner-specific feats. Solo proof excludes all other admitted participants, even those who departed. Purchased fish and failed encounters do not generate credit. Normal and enhanced forms share the same legendary species bit.
