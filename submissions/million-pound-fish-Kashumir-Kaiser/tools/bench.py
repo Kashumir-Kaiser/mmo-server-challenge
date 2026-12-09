@@ -174,11 +174,11 @@ def wait_ready(proc, port):
         time.sleep(0.1)
     return False
 
-def stop(proc):
+def stop(proc, timeout=5):
     if proc.poll() is None:
         proc.terminate()
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
@@ -222,8 +222,10 @@ def run_case(args, profile, seed, out):
     env["HOTSPOT_SEED"] = str(seed)
     env.pop("TIDE_PGO_TRAIN", None)
     env.pop("LLVM_PROFILE_FILE", None)
-    if args.profile_dir is not None:
+    if args.normal_exit or args.profile_dir is not None:
         env["TIDE_PGO_TRAIN"] = "1"
+        settings["TIDE_PGO_TRAIN"] = "1"
+    if args.profile_dir is not None:
         env["LLVM_PROFILE_FILE"] = str(args.profile_dir / f"{seed}-{profile}-%p-%m.profraw")
         settings["TIDE_PGO_TRAIN"] = env["TIDE_PGO_TRAIN"]
         settings["LLVM_PROFILE_FILE"] = env["LLVM_PROFILE_FILE"]
@@ -275,8 +277,10 @@ def run_case(args, profile, seed, out):
                     except subprocess.TimeoutExpired:
                         row["status"] = "timeout"
         finally:
-            server_exit = stop(proc)
+            server_exit = stop(proc,args.shutdown_timeout)
     row["server_exit"] = server_exit
+    if args.normal_exit and server_exit != 0:
+        row["status"] = "profile-shutdown-failed"
     if args.profile_dir is not None:
         if server_exit != 0:
             row["status"] = "profile-shutdown-failed"
@@ -360,6 +364,10 @@ def main():
                    help="optional locally installed allocator .so, baseline server only")
     p.add_argument("--profile-dir", type=Path,
                    help="LLVM raw profile directory; training binaries only")
+    p.add_argument("--normal-exit", action="store_true",
+                   help="training-only SIGTERM normal exit for post-link instrumentation")
+    p.add_argument("--shutdown-timeout", type=positive, default=5,
+                   help="seconds to wait for server shutdown before killing it")
     p.add_argument("--bot", type=Path, default=ROOT / "target/release/tide-bot")
     p.add_argument("--terrain", type=Path, default=ENTRY / "terrain.txt")
     p.add_argument("--out", type=Path,

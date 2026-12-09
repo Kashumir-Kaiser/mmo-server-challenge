@@ -192,6 +192,18 @@ Use a population near the locally observed capacity, then validate independently
 - `TIDE_FISH_RECYCLE=on`: after the simulation copies a fishery reply's encoded frames and applies its player flags, return bounded empty frame allocations and reply-array capacities on the next ordinary command/deadline batch. Worker reuses them in the existing direct JSON frame encoder and common fight-frame copies. No extra wake, message batching delay or change in action/reply ordering. Each retained frame pool is bounded to 512 KiB, 256 buffers and 8 KiB per buffer, plus reusable reply vectors of up to 4096 capacity; in-flight replies and the normal outbox are not subject to these retention caps. The worker and simulation own separate pools. Oversize messages keep normal allocation behavior. Default remains off.
 - Combine boat/deep/ferry lookups into a single account lookup when publishing player flags; identical original conditions and role lookup. Added fish-recycle profile and optional fish tuning family. Source regression covers frame reuse, budget, and flags; native execution deferred.
 
+## V1 continuation: BOLT post-link optimization
+
+- `tools/bolt.py` builds a separate unstripped server with linker relocations (`--emit-relocs`), optionally from matching LLVM PGO profile data, or accepts an existing relocation-enabled ELF. Checks .rela.text/.symtab, instruments it with llvm-bolt, collects separate per-process profiles on independent training holds, merges them with merge-fdata, and emits block-layout, function-layout and hot/cold-split variants. Each rewritten binary is compared against its exact pre-BOLT binary under identical runtime options and disjoint evaluation seeds (at least 300 seconds). Tool/version compatibility, profile creation, rewrite failures, binary hashes, and local hold results are recorded. Missing profiles fail rather than reusing stale data.
+- Training-only normal exit uses the existing signal hook, with an explicit 60-second shutdown timeout for instrumentation output. Normal benchmark and competition defaults are unchanged. BOLT can improve instruction-cache/branch locality but is not guaranteed to improve Rust/LLVM code; some BOLT builds may not support this ELF, instrumentation runtime or selected layout. This experiment requires compatible tools on Linux x86_64, not a new dependency in the submission. No instrumented/rewritten binary or profile is checked in. See upstream guide https://github.com/llvm/llvm-project/blob/main/bolt/README.md.
+
+```sh
+python3 tools/bolt.py --target-cpu native --layouts blocks functions split --runtime-profile core-combined --workers 6 --senders 0
+python3 tools/bolt.py --pgo-profile /absolute/path/to/matching/merged.profdata --target-cpu native --lto thin --runtime-profile core-combined
+```
+
+BOLT training, rewriting and evaluation are deferred to the cloud. Rebuild with the same settings as the PGO profile when combining the two.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.

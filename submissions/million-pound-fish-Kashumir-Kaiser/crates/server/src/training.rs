@@ -1,4 +1,4 @@
-//! Development-only normal-exit hook for collecting LLVM raw profiles.
+//! Development-only normal-exit hook for compiler/post-link profile collection.
 //! A signal handler performs only a lock-free atomic store; the simulation
 //! observes it at a tick boundary. No change to default signal behavior.
 use std::sync::atomic::{AtomicBool,Ordering};
@@ -24,7 +24,7 @@ pub fn init() {
         libc::sigemptyset(&mut action.sa_mask);
         assert_eq!(libc::sigaction(libc::SIGTERM,&action,std::ptr::null_mut()),0,
             "cannot install profiling shutdown handler: {}",std::io::Error::last_os_error());
-        eprintln!("PGO training: normal exit on SIGTERM at tick boundary");
+        eprintln!("Profiling training: normal exit on SIGTERM at tick boundary");
     }
 }
 
