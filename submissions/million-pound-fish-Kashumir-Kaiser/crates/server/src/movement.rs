@@ -9,12 +9,12 @@ const CELL: f32 = 25.0;
 const GRID: usize = 400;
 
 #[derive(Clone,Copy,Debug)]
-pub enum Movement { Reference, Specialized, Table, Cached }
+pub enum Movement { Reference, Specialized, Table, Cached, Region }
 impl Movement {
     pub fn name(self)->&'static str {
-        match self {Self::Reference=>"reference",Self::Specialized=>"specialized",Self::Table=>"table",Self::Cached=>"cached"}
+        match self {Self::Reference=>"reference",Self::Specialized=>"specialized",Self::Table=>"table",Self::Cached=>"cached",Self::Region=>"region"}
     }
-    pub fn cached(self)->bool {matches!(self,Self::Cached)}
+    pub fn cached(self)->bool {matches!(self,Self::Cached|Self::Region)}
 }
 
 pub fn configured() -> Movement {
@@ -28,7 +28,8 @@ pub fn configured() -> Movement {
         "reference"=>Movement::Reference,
         "table"=>Movement::Table,
         "cached"=>Movement::Cached,
-        v=>panic!("unknown TIDE_MOVEMENT={v}; use specialized, reference, table or cached"),
+        "region"=>Movement::Region,
+        v=>panic!("unknown TIDE_MOVEMENT={v}; use specialized, reference, table, cached or region"),
     }
 }
 
@@ -57,7 +58,60 @@ pub fn step(map: &TerrainMap, x: f32, y: f32, dx: f32, dy: f32, layer: u8) -> (f
 // c=1..399, find the first representable nonnegative f32 whose reference
 // cell is at least c. Positive finite f32 bit patterns are ordered by
 // value, and division by positive 25 is monotone. Build once, not per tick.
-pub struct AxisTable { lower:[f32;GRID+1] }
+// A region is passable for layer k iff every actual terrain cell in
+// that region permits k. Partial regions at the world edge intersect
+// only real cells. Parent masks are intersections of their child masks.
+const REGION_SHIFT:usize=3;
+const REGION_SIDE:usize=1<<REGION_SHIFT;
+const COARSE_SHIFT:usize=5;
+const FINE_COLS:usize=GRID.div_ceil(REGION_SIDE);
+const COARSE_COLS:usize=GRID.div_ceil(1<<COARSE_SHIFT);
+struct RegionMasks {
+    fine:Vec<u8>,
+    coarse:Vec<u8>,
+}
+impl RegionMasks {
+    fn new(map:&TerrainMap)->Self {
+        assert_eq!(map.grid,GRID);
+        let mut fine=vec![15;FINE_COLS*FINE_COLS];
+        let mut coarse=vec![15;COARSE_COLS*COARSE_COLS];
+        for (row,line) in map.cells.chunks_exact(GRID).enumerate() {
+            for (col,&mask) in line.iter().enumerate() {
+                fine[(row>>REGION_SHIFT)*FINE_COLS+(col>>REGION_SHIFT)]&=mask;
+            }
+        }
+        let ratio_shift=COARSE_SHIFT-REGION_SHIFT;
+        for row in 0..FINE_COLS {
+            for col in 0..FINE_COLS {
+                coarse[(row>>ratio_shift)*COARSE_COLS+(col>>ratio_shift)]&=fine[row*FINE_COLS+col];
+            }
+        }
+        Self{fine,coarse}
+    }
+    #[inline]
+    fn permits<const SHIFT:usize>(masks:&[u8],width:usize,table:&AxisTable,
+                                col:usize,row:usize,x:f32,y:f32,bit:u8)->bool {
+        let c=col>>SHIFT;let r=row>>SHIFT;
+        if masks[r*width+c]&bit==0 {return false;}
+        let left=c<<SHIFT;let top=r<<SHIFT;
+        let right=(left+(1<<SHIFT)).min(GRID);
+        let bottom=(top+(1<<SHIFT)).min(GRID);
+        // These are exact rounded-division thresholds, not approximate
+        // geometric bounds. Check the *proposed* coordinates, never trust
+        // that a cached hint or previous layer/position is still current.
+        x>=table.lower[left]&&x<table.lower[right]&&
+        y>=table.lower[top]&&y<table.lower[bottom]
+    }
+    #[inline]
+    fn allows(&self,table:&AxisTable,col:usize,row:usize,x:f32,y:f32,layer:u8)->bool {
+        if col>=GRID||row>=GRID||layer>=4{return false;}
+        let bit=1u8<<layer;
+        Self::permits::<COARSE_SHIFT>(&self.coarse,COARSE_COLS,table,col,row,x,y,bit)||
+        Self::permits::<REGION_SHIFT>(&self.fine,FINE_COLS,table,col,row,x,y,bit)
+    }
+}
+
+pub struct AxisTable { lower:[f32;GRID+1], regions:Option<RegionMasks> }
 impl AxisTable {
     pub fn new()->Self {
         let mut lower=[0.;GRID+1];
@@ -70,7 +124,12 @@ impl AxisTable {
             *bound=f32::from_bits(lo);
         }
         lower[GRID]=f32::INFINITY; // the clamped final cell includes SIZE
-        Self{lower}
+        Self{lower,regions:None}
+    }
+    pub fn for_map(map:&TerrainMap,mode:Movement)->Self {
+        let mut table=Self::new();
+        if matches!(mode,Movement::Region){table.regions=Some(RegionMasks::new(map));}
+        table
     }
     #[inline]
     fn locate(&self,v:f32)->usize {
@@ -135,6 +194,22 @@ pub fn step_indexed(map:&TerrainMap,table:&AxisTable,cache:&mut u32,use_cache:bo
     }
     if use_cache {save_axes(cache,locate(x,hint_col),locate(y,hint_row));}
     (x,y)
+}
+
+// In uniform regions (open sea, large land areas), exact target-cell
+// permission follows from the intersection mask and four comparisons.
+// The cache may continue to refer to an older cell within that region;
+// subsequent accesses always verify the region/interval before accepting.
+#[inline]
+pub fn step_region(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
+                   x:f32,y:f32,dx:f32,dy:f32,layer:u8)->(f32,f32) {
+    let tx=(x+dx*STEP).clamp(0.,SIZE);
+    let ty=(y+dy*STEP).clamp(0.,SIZE);
+    let (col,row)=cached_axes(*cache);
+    if table.regions.as_ref().is_some_and(|r|r.allows(table,col,row,tx,ty,layer)) {
+        return (tx,ty);
+    }
+    step_indexed(map,table,cache,true,x,y,dx,dy,layer)
 }
 
 // An eight-lane stack AoSoA tile. The world retains one authoritative
@@ -227,6 +302,30 @@ pub unsafe fn step_tile(map:&TerrainMap,input:&MoveTile)->[(f32,f32);MOVE_LANES]
 mod tests {
     use super::*;
     use tide::{core::{step_terrain, unit_dir}, rng::SplitMix64};
+
+    #[test]
+    fn region_masks_match_reference_even_with_stale_hints_and_partial_edges() {
+        let mut rng=SplitMix64(194);
+        let map=TerrainMap::from_cells((0..GRID*GRID).map(|i|{
+            let row=i/GRID;let col=i%GRID;
+            if row<128 {15} else if col<96 {3} else if col>370 {12}
+            else {((row/8+col/8)%15+1) as u8}
+        }).collect());
+        let table=AxisTable::for_map(&map,Movement::Region);
+        let mut hint=NO_CELL;
+        for i in 0..40_000 {
+            let x=if i%2==0{rng.below(401) as f32*25.}else{rng.f64() as f32*SIZE};
+            let y=if i%3==0{rng.below(401) as f32*25.}else{rng.f64() as f32*SIZE};
+            let layer=rng.below(5) as u8;
+            let (dx,dy)=unit_dir(rng.f64() as f32*2.-1.,rng.f64() as f32*2.-1.);
+            if i%7==0 {hint=rng.below(512*512);}
+            if i%11==0 {hint=NO_CELL;}
+            if i%4==0 {save_axes(&mut hint,cell(x),cell(y));}
+            let a=step_region(&map,&table,&mut hint,x,y,dx,dy,layer);
+            let b=step_terrain(&map,x,y,dx,dy,layer);
+            assert_eq!((a.0.to_bits(),a.1.to_bits()),(b.0.to_bits(),b.1.to_bits()));
+        }
+    }
 
     #[test]
     fn avx2_proposals_match_scalar_and_reference_bitwise() {

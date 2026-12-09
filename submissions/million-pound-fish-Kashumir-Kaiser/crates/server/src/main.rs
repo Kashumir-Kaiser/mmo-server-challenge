@@ -8,7 +8,7 @@
 //!   TIDE_INFO_CACHE off (default) or on
 //!   TIDE_MEMBERSHIP mask (default), lanes, word, or word-runs (experimental BMI2)
 //!   TIDE_CELL_BOUNDS off (default) or on (experimental conservative row bands)
-//!   TIDE_MOVEMENT specialized (default), reference, table, or cached
+//!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region
 //!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, or simd-parallel
 //!   TIDE_FANOUT rayon (default), fine, or weighted
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux

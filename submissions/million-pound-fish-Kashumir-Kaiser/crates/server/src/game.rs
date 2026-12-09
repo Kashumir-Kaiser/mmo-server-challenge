@@ -127,6 +127,8 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
         Movement::Specialized=>crate::movement::step(map,p.x,p.y,p.dir.0,p.dir.1,p.layer),
         Movement::Table|Movement::Cached=>crate::movement::step_indexed(
             map,table,cache,movement.cached(),p.x,p.y,p.dir.0,p.dir.1,p.layer),
+        Movement::Region=>crate::movement::step_region(
+            map,table,cache,p.x,p.y,p.dir.0,p.dir.1,p.layer),
     };
 }
 
@@ -251,6 +253,7 @@ impl World {
         let (aoi, sort, lookup, membership) = grid.configuration();
         eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name());
         let movement=crate::movement::configured();
+        let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
         let simd_movement=sim_iteration.simd()&&matches!(movement,crate::movement::Movement::Specialized)&&crate::movement::avx2_available();
         if sim_iteration.simd()&&!simd_movement {eprintln!("SIMD movement unavailable or non-specialized mode selected; using scalar traversal");}
@@ -267,7 +270,7 @@ impl World {
             ),
             map,
             movement,
-            axis_table:crate::movement::AxisTable::new(),
+            axis_table,
             terrain_cache:Vec::new(),
             sim_iteration,
             simd_movement,
