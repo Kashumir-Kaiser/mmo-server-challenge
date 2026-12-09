@@ -192,7 +192,7 @@ impl World {
             CMsg::Move { seq, dx, dy } => {
                 p.dir = unit_dir(dx, dy);
                 p.seq = seq;
-                if p.armed && p.dir != (0., 0.) {
+                if (p.armed||p.role!=0) && p.dir != (0., 0.) {
                     self.fish.inputs.push(Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0
@@ -279,7 +279,7 @@ impl World {
                 }
                 if matches!(
                     action,
-                    crate::fish::Action::Cast | crate::fish::Action::CastBoss { .. } | crate::fish::Action::CastRoamer { .. } | crate::fish::Action::CastAccess { .. } | crate::fish::Action::Join { .. } | crate::fish::Action::JoinAccess { .. }
+                    crate::fish::Action::Cast | crate::fish::Action::CastBoss { .. } | crate::fish::Action::CastRoamer { .. } | crate::fish::Action::CastAccess { .. } | crate::fish::Action::Join { .. } | crate::fish::Action::JoinAccess { .. } | crate::fish::Action::DuelInvite { .. } | crate::fish::Action::DuelAnswer { accept:true,.. }
                 ) {
                     p.armed = true
                 }
