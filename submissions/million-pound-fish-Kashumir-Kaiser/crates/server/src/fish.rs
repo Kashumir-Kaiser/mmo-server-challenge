@@ -58,6 +58,8 @@ pub enum Action {
     SetStance { revision:u32, school:u8 },
     MarketBag { page: usize, request: u32 },
     VillageBoard { region:u8, request:u32 },
+    StarterBoard { village:u8, request:u32 },
+    StarterDelivery { village:u8, window:u32, introduction:bool, revision:u32, supply_revision:Option<u32>, index:usize },
     FestivalBoard { region:u8, request:u32 },
     FestivalActivity { region:u8, window:u32, claim:bool, request:u32 },
     FestivalDeal { region:u8, window:u32, revision:u32, request:u32 },
@@ -148,6 +150,7 @@ struct Gear {
     tavern:crate::tavern::Book,
     legendary:crate::legendary::Book,
     festivals:crate::festival::Book,
+    starter:crate::starter_economy::Book,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -521,6 +524,10 @@ impl Fishery {
         let Some(s)=crate::festival::schedule(region,tick)else{return;};
         let g=&self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"festival_board","region":region,"request":request,"window":s.window,"active":s.active,"row":g.festivals.row(region,tick),"standing":g.village.standing()[region as usize]})));
+    }
+    fn starter_board(&mut self,id:u32,village:u8,request:u32,tick:u32){
+        let g=&self.accounts[&self.tokens[&id]];let w=crate::starter_economy::window(tick);
+        self.out.push((id,json!({"type":"starter_board","village":village,"request":request,"window":w,"row":g.starter.row(village,w)})));
     }
     fn village_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let book=&self.accounts[&self.tokens[&id]].village;let window=crate::village::window(tick);
@@ -952,6 +959,31 @@ impl Fishery {
                 if result.is_ok(){self.inventory(id);}
                 self.festival_board(id,region,request,tick);
                 match result{Ok(message)=>self.notice(id,&format!("Festival: {message}")),Err(reason)=>self.notice(id,&format!("Festival: {reason}"))}
+            }
+            Action::StarterBoard{village,request}=>{
+                if village>=3||place.layer!=0||crate::harbor::starter_market(place.x,place.y)!=Some(village){return self.notice(id,"Starter market: Visit the correct village market.");}
+                self.starter_board(id,village,request,tick);
+            }
+            Action::StarterDelivery{village,window,introduction,revision,supply_revision,index}=>{
+                if village>=3||place.layer!=0||crate::harbor::starter_market(place.x,place.y)!=Some(village)||!place.still||self.roles.contains_key(&id){return self.notice(id,"Starter market: Stand still at the correct village market outside fishing.");}
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let result=(||->Result<bool,&'static str>{
+                    if revision!=g.bag_revision{return Err("Creel changed. Select the catch again.");}
+                    let next=g.bag_revision.checked_add(1).ok_or("Transaction limit reached.")?;
+                    let slot=g.bag.len().checked_sub(1).and_then(|last|last.checked_sub(index)).ok_or("That catch is no longer available.")?;
+                    let d=g.starter.prepare(village,introduction,window,tick,g.first_fish==FirstFish::Complete,g.progression.rank,g.bag[slot],g.cash,g.material)?;
+                    if d.item!=0{
+                        let revision=supply_revision.ok_or("Synchronize supply stock first.")?;
+                        g.supplies.association_pack(d.item,d.quantity,revision,g.progression.rank)?;
+                    }
+                    // All fallible checks are complete before consuming the catch.
+                    g.bag.remove(slot);g.bag_revision=next;g.cash=d.cash;g.material=d.materials;g.starter.complete(village,introduction,window);
+                    Ok(d.item!=0)
+                })();
+                match result{
+                    Ok(barter)=>{if barter{self.supplies(id);}self.inventory(id);self.notice(id,if introduction{"Starter market: Introduction completed. Local trade unlocked."}else{"Starter market: Local order fulfilled."});}
+                    Err(reason)=>{if supply_revision.is_some(){self.supplies(id);}self.notice(id,&format!("Starter market: {reason}"));}
+                }
             }
             Action::VillageBoard{region,request}=>{
                 // Reads need no stationary check, so opening the shop can
@@ -2552,6 +2584,32 @@ mod tests {
         assert_eq!(game.accounts[&key].festivals.row(1,13200)[0],2);
         game.act(2,shop,None,claim(),13201,false,&mut rng);game.act(2,shop,None,claim(),13202,false,&mut rng);
         let g=&game.accounts[&key];assert_eq!((g.cash,g.material),(520,2));assert_eq!(g.festivals.row(1,13202),[3,2000,1,1]);
+    }
+    #[test]
+    fn starter_markets_isolate_local_deliveries_and_atomic_bait_barter(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(435);
+        let north=Place{x:9162.5,y:6962.5,layer:0,still:true};
+        let south=Place{x:9337.5,y:9237.5,layer:0,still:true};
+        game.act(1,north,None,Action::Resume{token:None},0,false,&mut rng);let key=game.tokens[&1].clone();
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=2;g.bag=vec![(400,100,3),(100,35,1),(100,35,1),(100,35,1)];}
+        let send=|village,introduction,revision,supply_revision,index,window|Action::StarterDelivery{village,window,introduction,revision,supply_revision,index};
+        game.act(1,north,None,send(2,true,0,None,0,0),1,false,&mut rng);
+        assert_eq!(game.accounts[&key].bag.len(),4);
+        game.act(1,north,None,send(1,true,0,None,0,0),2,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.bag.len(),g.starter.row(1,0)),(40,2,3,[1,0,0]));
+        game.act(1,north,None,send(1,true,1,None,0,0),3,false,&mut rng);assert_eq!(game.accounts[&key].bag.len(),3);
+        game.act(1,south,None,send(2,true,1,None,0,0),4,false,&mut rng);
+        game.act(1,south,None,send(2,false,2,Some(99),0,0),5,false,&mut rng);
+        assert_eq!(game.accounts[&key].bag.len(),2);assert_eq!(game.accounts[&key].starter.row(2,0),[1,0,0]);
+        game.act(1,south,None,send(2,false,2,Some(0),0,0),6,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material,g.bag.len(),g.supplies.snapshot().stock[0]),(83,3,1,2));
+        game.act(1,south,None,send(2,false,3,Some(1),0,0),7,false,&mut rng);
+        assert_eq!(game.accounts[&key].bag.len(),1);
+        game.disconnect(1);game.act(2,south,None,Action::Resume{token:Some(key.clone())},12000,false,&mut rng);
+        game.act(2,south,None,Action::StarterBoard{village:2,request:7},12001,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="starter_board"&&v["row"]==json!([1,0,1])));
+        game.act(2,south,None,send(2,false,3,Some(1),0,1),12002,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.bag.len(),g.supplies.snapshot().stock[1]),(83,0,2));assert_eq!(g.starter.row(2,1),[1,1,2]);
     }
     #[test]
     fn village_delivery_consumes_only_one_selected_catch_and_survives_resume(){
