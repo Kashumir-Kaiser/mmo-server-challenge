@@ -307,6 +307,7 @@ enum GridSort {
     Comparison,
     Radix,
     RadixFused,
+    Hierarchical,
 }
 
 impl Default for GridSort {
@@ -315,7 +316,8 @@ impl Default for GridSort {
             "comparison" => Self::Comparison,
             "radix" => Self::Radix,
             "radix-fused" => Self::RadixFused,
-            value => panic!("unknown TIDE_GRID_SORT={value}; use comparison, radix or radix-fused"),
+            "hierarchical" => Self::Hierarchical,
+            value => panic!("unknown TIDE_GRID_SORT={value}; use comparison, radix, radix-fused or hierarchical"),
         }
     }
 }
@@ -382,15 +384,78 @@ fn radix_sort_fused<T:Copy>(records:&mut[T],scratch:&mut Vec<T>,key:impl Fn(T)->
     }
 }
 
+// The linear key is exactly row*SIDE+column. Stable row bucketing
+// followed by stable sorting within each row is a stable key sort.
+// Do not clear a 640000-entry histogram: count just 1600 rows and
+// reuse a 400-entry column histogram across nonempty large rows.
+fn hierarchical_sort<T:Copy>(records:&mut[T],scratch:&mut Vec<T>,key:impl Fn(T)->u32+Copy) {
+    let n=records.len();
+    if n<2{return;}
+    let mut rows=[0usize;PHASES*SIDE];
+    let mut prev=key(records[0]);
+    let mut sorted=true;
+    for &r in records.iter() {
+        let k=key(r);
+        debug_assert!((k as usize)<PHASES*SIDE*SIDE);
+        rows[k as usize/SIDE]+=1;
+        sorted&=prev<=k;prev=k;
+    }
+    if sorted{return;}
+    scratch.resize(n,records[0]);
+    let mut at=0;
+    for count in &mut rows {let n=*count;*count=at;at+=n;}
+    for &r in records.iter() {
+        let row=key(r) as usize/SIDE;
+        scratch[rows[row]]=r;rows[row]+=1;
+    }
+    // The mutated row cursors are now the exclusive row endpoints.
+    let mut start=0;
+    let mut cols=[0usize;SIDE];
+    for (row,end) in rows.into_iter().enumerate() {
+        if start==end{continue;}
+        let src=&scratch[start..end];
+        let dst=&mut records[start..end];
+        if src.windows(2).all(|w|key(w[0])<=key(w[1])) {
+            dst.copy_from_slice(src);
+        }else if src.len()<=16 {
+            // Small rows: stable insertion, no full column histogram.
+            dst.copy_from_slice(src);
+            for i in 1..dst.len() {
+                let r=dst[i];let k=key(r);let mut j=i;
+                while j>0&&key(dst[j-1])>k{dst[j]=dst[j-1];j-=1;}
+                dst[j]=r;
+            }
+        }else{
+            let base=row*SIDE;
+            let (mut lo,mut hi)=(SIDE-1,0);
+            for &r in src {
+                let col=key(r) as usize-base;
+                cols[col]+=1;lo=lo.min(col);hi=hi.max(col);
+            }
+            let mut offset=0;
+            for count in &mut cols[lo..=hi]{let n=*count;*count=offset;offset+=n;}
+            for &r in src {
+                let col=key(r) as usize-base;
+                dst[cols[col]]=r;cols[col]+=1;
+            }
+            // Reset only the span actually used by this row.
+            cols[lo..=hi].fill(0);
+        }
+        start=end;
+    }
+    debug_assert_eq!(start,n);
+}
+
 #[derive(Clone, Copy, Debug)]
-enum GridLookup { Binary, Direct, Bitmap }
+enum GridLookup { Binary, Direct, Bitmap, Persistent }
 impl Default for GridLookup {
     fn default() -> Self {
         match std::env::var("TIDE_GRID_LOOKUP").as_deref().unwrap_or("direct") {
             "binary" => Self::Binary,
             "direct" => Self::Direct,
             "bitmap" => Self::Bitmap,
-            value => panic!("unknown TIDE_GRID_LOOKUP={value}; use binary, direct or bitmap"),
+            "persistent" => Self::Persistent,
+            value => panic!("unknown TIDE_GRID_LOOKUP={value}; use binary, direct, bitmap or persistent"),
         }
     }
 }
@@ -510,6 +575,87 @@ impl BitmapLookup {
         (self.offsets[r.offset+r.rank(lo)],self.offsets[r.offset+r.rank(hi+1)])
     }
 }
+// Relative offsets make row metadata independent of changes to every
+// preceding row. Compare complete sorted key slices, not a hash or
+// just the population count: equal slices prove equal column ranges.
+// This never reuses positions, flags, identities or encoded STATE data.
+#[derive(Default)]
+struct PersistentRow {
+    rank:BitmapRow,
+    offsets:Vec<usize>,
+}
+impl PersistentRow {
+    fn rebuild(&mut self,row:usize,keys:&[u32]) {
+        self.rank=BitmapRow::default();self.offsets.clear();
+        let base=row*SIDE;
+        let mut previous=None;
+        for (i,&key) in keys.iter().enumerate() {
+            let col=key as usize-base;
+            if previous==Some(col){continue;}
+            previous=Some(col);
+            self.rank.occupied[col/64]|=1u64<<(col%64);
+            self.offsets.push(i);
+        }
+        let mut count=0u16;
+        for (prefix,bits) in self.rank.prefix.iter_mut().zip(self.rank.occupied) {
+            *prefix=count;count+=bits.count_ones() as u16;
+        }
+        self.offsets.push(keys.len());
+    }
+}
+#[derive(Default)]
+struct PersistentLookup {
+    rows:Vec<PersistentRow>,
+    next_nonempty:Vec<u16>,
+    previous_keys:Vec<u32>,
+    previous_rows:Vec<usize>,
+    initialized:bool,
+}
+impl PersistentLookup {
+    // Exchange the previous published key/row vectors with the reusable
+    // scratch vectors before publishing the new snapshot. No copy of N
+    // keys and no references to a mutable authoritative player row.
+    fn capture(&mut self,keys:&mut Vec<u32>,rows:&mut Vec<usize>) {
+        std::mem::swap(keys,&mut self.previous_keys);
+        std::mem::swap(rows,&mut self.previous_rows);
+    }
+    fn rebuild(&mut self,keys:&[u32],rows:&[usize])->usize {
+        let comparable=self.initialized&&self.previous_rows.len()==rows.len()
+            &&self.previous_rows.last().copied()==Some(self.previous_keys.len());
+        self.rows.resize_with(rows.len()-1,PersistentRow::default);
+        let mut rebuilt=0;
+        for (row,pair) in rows.windows(2).enumerate() {
+            let new=&keys[pair[0]..pair[1]];
+            if comparable {
+                let old=&self.previous_keys[self.previous_rows[row]..self.previous_rows[row+1]];
+                if old==new{continue;}
+            }
+            self.rows[row].rebuild(row,new);
+            rebuilt+=1;
+        }
+        // Recompute the small fixed next-row directory only when rows
+        // changed between empty and nonempty (or on initial publication).
+        if !comparable||self.next_nonempty.len()!=rows.len()
+            ||rows.windows(2).zip(self.previous_rows.windows(2))
+                .any(|(a,b)|(a[0]==a[1])!=(b[0]==b[1])) {
+            self.next_nonempty.resize(rows.len(),0);
+            let mut next=(rows.len()-1) as u16;
+            self.next_nonempty[rows.len()-1]=next;
+            for row in (0..rows.len()-1).rev(){
+                if rows[row]!=rows[row+1]{next=row as u16;}
+                self.next_nonempty[row]=next;
+            }
+        }
+        self.initialized=true;
+        rebuilt
+    }
+    #[inline]
+    fn range(&self,rows:&[usize],row:usize,lo:usize,hi:usize)->(usize,usize) {
+        let info=&self.rows[row];let base=rows[row];
+        (base+info.offsets[info.rank.rank(lo)],base+info.offsets[info.rank.rank(hi+1)])
+    }
+}
+
 // Default backends retain the linear row traversal. Bitmap mode jumps over
 // empty rows but yields every nonempty row in precisely the original order.
 struct ScanRows<'a> {
@@ -768,6 +914,7 @@ pub struct Grid {
     lookup: GridLookup,
     cells: CellLookup,
     bitmap: BitmapLookup,
+    persistent:PersistentLookup,
     kernel: Dispatch,
     membership: MembershipMode,
     word_fast:WordFast,
@@ -790,10 +937,12 @@ impl Grid {
             GridSort::Comparison => "comparison",
             GridSort::Radix => "radix",
             GridSort::RadixFused => "radix-fused",
+            GridSort::Hierarchical => "hierarchical",
         }, match self.lookup {
             GridLookup::Binary => "binary",
             GridLookup::Direct => "direct",
             GridLookup::Bitmap => "bitmap",
+            GridLookup::Persistent => "persistent",
         }, self.membership.name())
     }
 
@@ -803,6 +952,10 @@ impl Grid {
     pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
     pub(crate) fn prefetch_distance(&self)->usize {self.gather_prefetch.0}
     pub(crate) fn parallel_threshold(&self)->usize{self.snapshot_parallel.0}
+    #[cfg(test)]
+    pub(crate) fn force_hierarchical(&mut self){self.sort=GridSort::Hierarchical;self.shared.tick=None;}
+    #[cfg(test)]
+    pub(crate) fn force_persistent_lookup(&mut self){self.lookup=GridLookup::Persistent;self.persistent=PersistentLookup::default();self.shared.tick=None;}
     #[cfg(test)]
     pub(crate) fn force_parallel(&mut self,n:usize){self.snapshot_parallel=SnapshotParallel(n);}
     #[cfg(test)]
@@ -860,13 +1013,15 @@ impl Grid {
             GridLookup::Binary => binary_range(&self.keys, &self.rows, row, lo, hi),
             GridLookup::Direct => self.cells.range(&self.rows, row, lo, hi),
             GridLookup::Bitmap => self.bitmap.range(row,lo,hi),
+            GridLookup::Persistent => self.persistent.range(&self.rows,row,lo,hi),
         }
     }
 
     #[inline]
     fn scan_rows(&self,phase:usize,lo:u32,hi:u32)->ScanRows<'_> {
         ScanRows{next:phase*SIDE+lo as usize,end:phase*SIDE+hi as usize+1,
-            occupied:if matches!(self.lookup,GridLookup::Bitmap){Some(&self.bitmap.next_nonempty)}else{None}}
+            occupied:match self.lookup{GridLookup::Bitmap=>Some(&self.bitmap.next_nonempty),
+                GridLookup::Persistent=>Some(&self.persistent.next_nonempty),_=>None}}
     }
 
     // Only called on a chat submission. The published grid is from the
@@ -967,6 +1122,7 @@ impl Grid {
     pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
         debug_assert_eq!(players.len(),cold.len());
         self.shared.tick=None;
+        if matches!(self.lookup,GridLookup::Persistent){self.persistent.capture(&mut self.keys,&mut self.rows);}
         let mut packed_active=false;
         if matches!(self.record_mode,GridRecord::Packed) {
             self.packed.clear();
@@ -988,6 +1144,8 @@ impl Grid {
                         radix_sort_by_key(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
                     GridSort::RadixFused if !self.membership.ordered()=>
                         radix_sort_fused(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
+                    GridSort::Hierarchical if !self.membership.ordered()=>
+                        hierarchical_sort(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
                     _=>self.packed.par_sort_unstable(),
                 }
             }
@@ -1005,6 +1163,7 @@ impl Grid {
                     GridSort::Comparison=>self.records.par_sort_unstable_by_key(|p|p.key),
                     GridSort::Radix=>radix_sort(&mut self.records,&mut self.radix_scratch),
                     GridSort::RadixFused=>radix_sort_fused(&mut self.records,&mut self.radix_scratch,|p|p.key),
+                    GridSort::Hierarchical=>hierarchical_sort(&mut self.records,&mut self.radix_scratch,|p|p.key),
                 }
             }
             GridRecord::Packed if packed_active=>{},
@@ -1019,6 +1178,7 @@ impl Grid {
                     GridSort::Comparison=>self.compact.par_sort_unstable_by_key(|p|p.key),
                     GridSort::Radix=>radix_sort_by_key(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                     GridSort::RadixFused=>radix_sort_fused(&mut self.compact,&mut self.compact_scratch,|p|p.key),
+                    GridSort::Hierarchical=>hierarchical_sort(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                 }
             }
             GridRecord::Incremental=>self.incremental.rebuild(&mut self.compact,players),
@@ -1071,6 +1231,7 @@ impl Grid {
         match self.lookup {
             GridLookup::Direct=>self.cells.rebuild(&self.keys,&self.rows),
             GridLookup::Bitmap=>self.bitmap.rebuild(&self.keys,&self.rows),
+            GridLookup::Persistent=>{self.persistent.rebuild(&self.keys,&self.rows);}
             GridLookup::Binary=>{},
         }
     }
@@ -2006,6 +2167,62 @@ mod tests {
                         (b.key,b.slot,b.id,b.x.to_bits(),b.y.to_bits(),b.flags));
                 }
                 assert_eq!(records.len(), expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn hierarchical_sort_is_stable_across_sparse_dense_and_sorted_rows() {
+        let mut scratch=Vec::new();
+        for n in [0,1,2,15,16,17,500,16384] {
+            for mode in 0..6 {
+                let mut records=random_records(n,mode==0);
+                for (i,r) in records.iter_mut().enumerate() {
+                    r.key=match mode {
+                        1=>((i*37)%400) as u32+400*17,
+                        2=>639999,
+                        3=>((i%1600)*400+(i*17)%400) as u32,
+                        4=>((n-i)%640000) as u32,
+                        _=>r.key,
+                    };
+                }
+                if mode==5{records.sort_by_key(|r|r.key);}
+                let mut expected=records.clone();expected.sort_by_key(|r|r.key);
+                hierarchical_sort(&mut records,&mut scratch,|r|r.key);
+                for (a,b) in records.iter().zip(&expected) {
+                    assert_eq!((a.key,a.slot,a.id,a.x.to_bits(),a.y.to_bits(),a.flags),
+                        (b.key,b.slot,b.id,b.x.to_bits(),b.y.to_bits(),b.flags));
+                }
+                assert_eq!(records.len(),expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_rows_reuse_relative_offsets_after_other_rows_shift() {
+        let mut lookup=PersistentLookup::default();
+        let mut keys=Vec::new();let mut rows=Vec::new();
+        let base=1200u32*400;
+        for (i,mut next) in [
+            vec![1,1,base+63,base+63,base+399,639999],
+            vec![1,1,1,base+63,base+63,base+399,639999],
+            vec![1,1,1,base+63,base+63,base+399,639999],
+            vec![1,1,1,base+64,base+64,base+399,639999],
+            vec![base+64,base+64,base+399,639999],
+            vec![],
+        ].into_iter().enumerate() {
+            lookup.capture(&mut keys,&mut rows);
+            std::mem::swap(&mut keys,&mut next);
+            rows.clear();
+            rows.extend((0..=PHASES*SIDE).map(|r|keys.partition_point(|&k|k<(r*SIDE) as u32)));
+            let rebuilt=lookup.rebuild(&keys,&rows);
+            assert_eq!(rebuilt,[PHASES*SIDE,1,0,1,1,2][i]);
+            for row in 0..PHASES*SIDE {
+                for (lo,hi) in [(0,0),(63,64),(64,64),(399,399),(0,399),(1,398)] {
+                    assert_eq!(lookup.range(&rows,row,lo,hi),binary_range(&keys,&rows,row,lo,hi));
+                }
+                let expected=(row..PHASES*SIDE).find(|&r|rows[r]!=rows[r+1]).unwrap_or(PHASES*SIDE);
+                assert_eq!(lookup.next_nonempty[row] as usize,expected);
             }
         }
     }

@@ -993,6 +993,8 @@ mod tests {
         let mut par_full=Grid::default();par_full.force_record("full");par_full.force_parallel(1);
         let mut par_packed=Grid::default();par_packed.force_record("packed");par_packed.force_parallel(1);par_packed.force_info_cache(true);
         let mut par_inc=Grid::default();par_inc.force_record("incremental");par_inc.force_parallel(1);par_inc.force_info_cache(true);
+        let mut hierarchical=Grid::default();hierarchical.force_hierarchical();hierarchical.force_persistent_lookup();
+        let mut persistent_inc=Grid::default();persistent_inc.force_record("incremental");persistent_inc.force_parallel(1);persistent_inc.force_persistent_lookup();
         for tick in 0..16u32 {
             if tick%4!=3 {
                 for p in w.players.iter_mut().flatten() {
@@ -1009,7 +1011,7 @@ mod tests {
                 // Exercise the packed path's wide-ID fallback without losing subjects.
                 w.players[0].as_mut().unwrap().id=1<<24;
             }
-            for grid in [&mut baseline,&mut compact,&mut incremental,&mut packed,&mut par_full,&mut par_packed,&mut par_inc] {
+            for grid in [&mut baseline,&mut compact,&mut incremental,&mut packed,&mut par_full,&mut par_packed,&mut par_inc,&mut hierarchical,&mut persistent_inc] {
                 grid.rebuild(&w.players,&w.cold);
                 let mut actual=grid.wire.clone();actual.sort_unstable();
                 if expected.is_empty(){expected=actual;}else{assert_eq!(actual,expected);}
@@ -1018,6 +1020,7 @@ mod tests {
             // order, not just the multiset, after parallel publication.
             assert_eq!(par_packed.wire,packed.wire);
             assert_eq!(par_inc.wire,incremental.wire);
+            assert_eq!(persistent_inc.wire,incremental.wire);
             assert_eq!(par_full.wire,baseline.wire);
         }
     }
