@@ -210,23 +210,37 @@ pub fn start(
     SOCKETS
         .set(socks)
         .map_err(|_| std::io::Error::other("udp already started"))?;
-    let secret = RandomState::new();
-    let mut handles = Vec::new();
-    for (i, s) in clones.into_iter().enumerate() {
-        let poll = Poll::new()?;
-        let waker = Waker::new(poll.registry(), Token(usize::MAX))?;
-        let mut sock = MioUdp::from_std(s);
-        poll.registry()
-            .register(&mut sock, Token(0), Interest::READABLE)?;
-        let h = Arc::new(IoHandle::new(waker));
+    let secret=RandomState::new();
+    let count=clones.len();
+    let groups=std::env::var("TIDE_UDP_IO").ok()
+        .map(|s|s.parse::<usize>().expect("TIDE_UDP_IO integer")).unwrap_or(count);
+    assert!(groups>0&&groups<=count,"TIDE_UDP_IO must be 1..=UDP port count");
+    let mut assignments:Vec<Vec<(usize,UdpSocket)>>=(0..groups).map(|_|Vec::new()).collect();
+    for (i,sock) in clones.into_iter().enumerate() {
+        assignments[i%groups].push((i,sock));
+    }
+    let mut handles=Vec::with_capacity(groups);
+    for (group,sockets) in assignments.into_iter().enumerate() {
+        let poll=Poll::new()?;
+        let waker=Waker::new(poll.registry(),Token(usize::MAX))?;
+        let h=Arc::new(IoHandle::new(waker));
         handles.push(h.clone());
-        let (st, secret) = (stats.clone(), secret.clone());
-        std::thread::Builder::new()
-            .name(format!("udp-{i}"))
-            .spawn(move || {
-                crate::affinity::pin(crate::affinity::Role::Io,i);
-                IoThread::new(i,sock,h,st,secret).run(poll)
-            })?;
+        let mut threads=Vec::with_capacity(sockets.len());
+        // Each member still owns its port index, receive session map,
+        // cookie state, and the exact socket from which it replies.
+        for (idx,s) in sockets {
+            let mut sock=MioUdp::from_std(s);
+            poll.registry().register(&mut sock,Token(threads.len()),Interest::READABLE)?;
+            threads.push(IoThread::new(idx,sock,h.clone(),stats.clone(),secret.clone()));
+        }
+        std::thread::Builder::new().name(format!("udp-{group}")).spawn(move||{
+            crate::affinity::pin(crate::affinity::Role::Io,group);
+            if groups==count {
+                threads.pop().unwrap().run(poll);
+            }else{
+                run_group(threads,poll,h);
+            }
+        })?;
     }
     Ok(handles)
 }
@@ -338,76 +352,79 @@ impl IoThread {
         let _ = self.sock.send_to(d, addr);
     }
 
-    fn run(mut self, mut poll: Poll) {
-        let mut events = Events::with_capacity(64);
-        let mut buf = vec![0u8; 65536];
-        #[cfg(target_os = "linux")]
-        let mut batch = if std::env::var("TIDE_RX_BATCH").as_deref() == Ok("0") {
-            None
-        } else {
-            Some(crate::rx_batch::RxBatch::new())
-        };
-        let mut last_sweep = Instant::now();
+    fn reset_limits(&mut self) {
+        if self.lazy_limits {
+            self.rate_epoch=self.rate_epoch.wrapping_add(1);
+        }else{
+            for l in self.sessions.values_mut() {l.msgs=0;l.bytes=0;}
+        }
+    }
+
+    // Return true on budget exhaustion: the grouped event loop must
+    // keep polling without sleep until potentially unread sockets drain.
+    fn receive(&mut self,rx:&mut ReceiveScratch,mut budget:usize)->bool {
+        while budget>0 {
+            #[cfg(target_os="linux")]
+            if let Some(batch)=rx.batch.as_mut() {
+                match batch.receive(&self.sock) {
+                    Ok(0)=>return false,
+                    Ok(n)=>{
+                        budget=budget.saturating_sub(n);
+                        let mut bytes=0u64;
+                        for i in 0..n {
+                            if let Some((d,addr))=batch.packet(i) {
+                                bytes+=d.len() as u64;
+                                self.on_datagram(d,addr);
+                            }
+                        }
+                        self.stats.bytes_in.fetch_add(bytes,Ordering::Relaxed);
+                        continue;
+                    }
+                    Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
+                    Err(e) if e.raw_os_error()==Some(libc::ENOSYS)=>{
+                        rx.batch=None;
+                    }
+                    Err(_)=>return false,
+                }
+            }
+            match self.sock.recv_from(&mut rx.buf) {
+                Ok((n,addr))=>{
+                    budget-=1;
+                    self.stats.bytes_in.fetch_add(n as u64,Ordering::Relaxed);
+                    self.on_datagram(&rx.buf[..n],addr);
+                }
+                Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
+                Err(_)=>return false,
+            }
+        }
+        true
+    }
+    fn sweep(&mut self,now:Instant,dead:&mut Vec<SocketAddr>) {
+        dead.extend(self.sessions.iter().filter(|(_,l)|
+            l.s.kill.load(Ordering::Relaxed)||now-l.last_rx>IDLE_TIMEOUT
+        ).map(|(a,_)|*a));
+        for a in dead.drain(..) {self.close(a,true);}
+    }
+    fn publish(&mut self) {
+        if !self.inbox.is_empty() {
+            self.h.inbox.lock().unwrap().append(&mut self.inbox);
+        }
+    }
+    fn run(mut self,mut poll:Poll) {
+        let mut events=Events::with_capacity(64);
+        let mut rx=ReceiveScratch::new();
+        let mut last_sweep=Instant::now();
         let mut dead=Vec::new();
         loop {
-            let _ = poll.poll(&mut events, Some(Duration::from_millis(20)));
-            if self.h.take_flush() {
-                // Preserve the existing take_flush window semantics.
-                // A quiet session never needs a counter reset in lazy mode.
-                if self.lazy_limits {
-                    self.rate_epoch=self.rate_epoch.wrapping_add(1);
-                } else {
-                    for l in self.sessions.values_mut() {
-                        l.msgs=0;l.bytes=0;
-                    }
-                }
+            let _=poll.poll(&mut events,Some(Duration::from_millis(20)));
+            if self.h.take_flush(){self.reset_limits();}
+            // Keep the original one-port drain-until-WouldBlock behavior.
+            self.receive(&mut rx,usize::MAX);
+            let now=Instant::now();
+            if now-last_sweep>=Duration::from_millis(50) {
+                last_sweep=now;self.sweep(now,&mut dead);
             }
-            loop {
-                #[cfg(target_os = "linux")]
-                if let Some(rx) = batch.as_mut() {
-                    match rx.receive(&self.sock) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let mut bytes = 0u64;
-                            for i in 0..n {
-                                if let Some((d, addr)) = rx.packet(i) {
-                                    bytes += d.len() as u64;
-                                    self.on_datagram(d, addr);
-                                }
-                            }
-                            self.stats.bytes_in.fetch_add(bytes, Ordering::Relaxed);
-                            continue;
-                        }
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
-                            batch = None; // portable receive path below
-                        }
-                        Err(_) => break,
-                    }
-                }
-                match self.sock.recv_from(&mut buf) {
-                    Ok((n, addr)) => {
-                        self.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                        self.on_datagram(&buf[..n], addr);
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break, // e.g. ICMP unreachable reported on a later recv
-                }
-            }
-            let now = Instant::now();
-            if now - last_sweep >= Duration::from_millis(50) {
-                last_sweep = now;
-                dead.extend(self.sessions.iter().filter(|(_,l)|
-                    l.s.kill.load(Ordering::Relaxed)||now-l.last_rx>IDLE_TIMEOUT
-                ).map(|(a,_)|*a));
-                for a in dead.drain(..) {
-                    self.close(a, true);
-                }
-            }
-            if !self.inbox.is_empty() {
-                self.h.inbox.lock().unwrap().append(&mut self.inbox);
-            }
+            self.publish();
         }
     }
 
@@ -540,6 +557,60 @@ impl IoThread {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+// One group owns one receive scratch allocation instead of one per port.
+// Ports are still registered individually and never share session maps.
+struct ReceiveScratch {
+    buf:Vec<u8>,
+    #[cfg(target_os="linux")]
+    batch:Option<crate::rx_batch::RxBatch>,
+}
+impl ReceiveScratch {
+    fn new()->Self {
+        Self{
+            buf:vec![0;65536],
+            #[cfg(target_os="linux")]
+            batch:if std::env::var("TIDE_RX_BATCH").as_deref()==Ok("0") {None}
+                else{Some(crate::rx_batch::RxBatch::new())},
+        }
+    }
+}
+fn run_group(mut ports:Vec<IoThread>,mut poll:Poll,h:Arc<IoHandle>) {
+    let mut events=Events::with_capacity(64);
+    let mut rx=ReceiveScratch::new();
+    let mut dead=Vec::new();
+    let mut last_sweep=Instant::now();
+    let mut first=0usize;
+    let mut pending=false;
+    // Bounded round-robin service. Draining every socket also handles
+    // edge-triggered readiness after a budget-limited receive. If any
+    // port might still have packets, the next poll must not sleep.
+    const PER_PORT_BUDGET:usize=256;
+    loop {
+        let timeout=if pending {Duration::ZERO}else{Duration::from_millis(20)};
+        let _=poll.poll(&mut events,Some(timeout));
+        if h.take_flush() {
+            for port in &mut ports {port.reset_limits();}
+        }
+        pending=false;
+        let n=ports.len();
+        for i in 0..n {
+            let port=&mut ports[(first+i)%n];
+            pending|=port.receive(&mut rx,PER_PORT_BUDGET);
+        }
+        first=(first+1)%n;
+        let now=Instant::now();
+        if now-last_sweep>=Duration::from_millis(50) {
+            last_sweep=now;
+            for port in &mut ports {port.sweep(now,&mut dead);}
+        }
+        // Append all port-local ordered events under one inbox lock.
+        if ports.iter().any(|p|!p.inbox.is_empty()) {
+            let mut inbox=h.inbox.lock().unwrap();
+            for port in &mut ports {inbox.append(&mut port.inbox);}
         }
     }
 }

@@ -20,7 +20,7 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon",
-           "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off"}
+           "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off"}
 PROFILES = {
     "default": {},
     "scalar": {"TIDE_AOI": "scalar"},
@@ -32,6 +32,9 @@ PROFILES = {
     "rx-width-8": {"TIDE_RX_WIDTH": "8"},
     "rx-width-32": {"TIDE_RX_WIDTH": "32"},
     "rx-width-64": {"TIDE_RX_WIDTH": "64"},
+    "udp-io-2": {"TIDE_UDP_IO": "2"},
+    "udp-io-4": {"TIDE_UDP_IO": "4"},
+    "udp-io-8": {"TIDE_UDP_IO": "8"},
     "rx-lazy-limits": {"TIDE_RX_LAZY_LIMITS": "on"},
     "tx-early-unlock": {"TIDE_TX_EARLY_UNLOCK": "on"},
     "tx-sharded-pool": {"TIDE_TX_SHARDED_POOL": "on"},
