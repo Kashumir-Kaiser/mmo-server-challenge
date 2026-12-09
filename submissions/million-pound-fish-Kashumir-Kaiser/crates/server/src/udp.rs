@@ -53,6 +53,8 @@ struct UdpTuning {
     queued_scatter:bool,
     snapshot_move:bool,
     iov_reuse:bool,
+    compact_scatter:bool,
+    compact_pool:bool,
     ack_fast:bool,
     scatter:bool,
     batch_stats:bool,
@@ -101,6 +103,8 @@ impl UdpTuning {
             queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
+            compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
+            compact_pool:flag("TIDE_TX_SCATTER_POOL"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
@@ -502,19 +506,33 @@ static RETURNED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 // have bounded capacity; reliable data itself is never discarded here.
 const RECYCLE_BUDGET:usize=64<<20;
 const MAX_RECYCLED_BATCHES:usize=64;
+#[cfg(target_os="linux")]
+const MAX_RECYCLED_PLANS:usize=256;
 struct RecyclePool {
     buffers:Vec<Vec<u8>>,
     batches:Vec<Vec<Out>>,
+    #[cfg(target_os="linux")]
+    compact:Vec<Box<scatter::CompactPlan>>,
     bytes:usize,
     limit:usize,
 }
 impl RecyclePool {
     fn new(limit:usize)->Self {
-        Self{buffers:Vec::new(),batches:Vec::new(),bytes:0,limit}
+        Self{buffers:Vec::new(),batches:Vec::new(),bytes:0,limit,
+            #[cfg(target_os="linux")]
+            compact:Vec::new()}
     }
     fn give(&mut self,mut batch:Vec<Out>) {
         for out in batch.drain(..) {
-            if let Some(buf)=out.buf.recycle() {
+            let buf=out.buf;
+            #[cfg(target_os="linux")]
+            let buf=match buf{
+                PacketBuf::ScatterCompact(plan) if tuning().compact_pool=>{
+                    self.keep_compact(plan);continue;
+                }
+                other=>other,
+            };
+            if let Some(buf)=buf.recycle() {
                 let cap=buf.capacity();
                 if self.buffers.len()<4096 && cap<=self.limit.saturating_sub(self.bytes) {
                     self.bytes+=cap;self.buffers.push(buf);
@@ -531,6 +549,17 @@ impl RecyclePool {
             self.bytes-=buf.capacity();
             local.push(buf);
         }
+    }
+    #[cfg(target_os="linux")]
+    fn keep_compact(&mut self,mut plan:Box<scatter::CompactPlan>){
+        plan.reset();
+        if self.compact.len()<MAX_RECYCLED_PLANS{self.compact.push(plan);}
+    }
+    #[cfg(target_os="linux")]
+    fn refill_compact(&mut self,local:&mut Vec<Box<scatter::CompactPlan>>){
+        debug_assert!(local.is_empty());
+        let at=self.compact.len().saturating_sub(BATCH);
+        local.extend(self.compact.drain(at..));
     }
     fn batch(&mut self)->Option<Vec<Out>> {self.batches.pop()}
 }
@@ -1306,15 +1335,27 @@ enum PacketBuf {
     Shared { bytes: Arc<Vec<u8>>, range: std::ops::Range<usize> },
     #[cfg(target_os="linux")]
     Scatter(Box<scatter::OwnedPlan>),
+    #[cfg(target_os="linux")]
+    ScatterCompact(Box<scatter::CompactPlan>),
 }
 impl PacketBuf {
+    #[cfg(target_os="linux")]
+    fn is_scatter(&self)->bool{matches!(self,Self::Scatter(_)|Self::ScatterCompact(_))}
+    #[cfg(target_os="linux")]
+    fn materialize_scatter(&self)->Option<Vec<u8>>{
+        match self{
+            Self::Scatter(plan)=>Some(plan.materialize()),
+            Self::ScatterCompact(plan)=>Some(plan.materialize()),
+            _=>None,
+        }
+    }
     #[inline]
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Own(v) => v,
             Self::Shared { bytes,range } => &bytes[range.clone()],
             #[cfg(target_os="linux")]
-            Self::Scatter(_)=>unreachable!("scatter is not contiguous"),
+            Self::Scatter(_)|Self::ScatterCompact(_)=>unreachable!("scatter is not contiguous"),
         }
     }
     fn recycle(self) -> Option<Vec<u8>> {
@@ -1324,7 +1365,7 @@ impl PacketBuf {
             // if chunks are completed concurrently by different workers.
             Self::Shared { bytes,.. } => Arc::into_inner(bytes),
             #[cfg(target_os="linux")]
-            Self::Scatter(_)=>None,
+            Self::Scatter(_)|Self::ScatterCompact(_)=>None,
         }
     }
 }
@@ -1383,6 +1424,8 @@ struct Tx {
     queues: Vec<Vec<Out>>,
     pool: Vec<Vec<u8>>,
     sizes: SizePool,
+    #[cfg(target_os="linux")]
+    compact:Vec<Box<scatter::CompactPlan>>,
     rings:Vec<Option<Producer<SendBatch>>>,
     traffic:TrafficDelta,
 }
@@ -1422,6 +1465,18 @@ impl Tx {
     fn recycle(&mut self,buf:Vec<u8>) {
         if tuning().size_classes{self.sizes.give(buf);}
         else if self.pool.len()<256{self.pool.push(buf);}
+    }
+    #[cfg(target_os="linux")]
+    fn compact_plan(&mut self,sock:usize)->Box<scatter::CompactPlan>{
+        if tuning().compact_pool {
+            if self.compact.is_empty(){
+                if let Some(pool)=recycle_pool(sock){
+                    if let Ok(mut pool)=pool.try_lock(){pool.refill_compact(&mut self.compact);}
+                }
+            }
+            if let Some(plan)=self.compact.pop(){return plan;}
+        }
+        Box::default()
     }
     fn push(&mut self, sock: usize, out: Out, stats: &NetStats) {
         if self.queues.len() <= sock {
@@ -1546,11 +1601,21 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
 // owned plans every syscall. Raw addresses never cross thread boundaries.
 #[cfg(target_os="linux")]
 thread_local! {
-    static SCATTER_IOVS:RefCell<Vec<libc::iovec>>=const{RefCell::new(Vec::new())};
+    static SCATTER_IOVS:RefCell<ScatterScratch>=const{RefCell::new(ScatterScratch{fragments:Vec::new(),headers:Vec::new()})};
+}
+#[cfg(target_os="linux")]
+#[derive(Default)]
+struct ScatterScratch {
+    fragments:Vec<libc::iovec>,
+    headers:Vec<scatter::Plan>,
+}
+#[cfg(target_os="linux")]
+impl ScatterScratch {
+    fn clear(&mut self){self.fragments.clear();self.headers.clear();}
 }
 #[cfg(target_os = "linux")]
 fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
-    if tuning().iov_reuse&&q.iter().any(|o|matches!(&o.buf,PacketBuf::Scatter(_))){
+    if tuning().iov_reuse&&q.iter().any(|o|o.buf.is_scatter()){
         return SCATTER_IOVS.with(|scratch|{
             if let Ok(mut scratch)=scratch.try_borrow_mut(){
                 scratch.clear();
@@ -1559,14 +1624,14 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
                 scratch.clear();result
             }else{
                 // Defensive reentrant fallback: no overlapping borrows.
-                send_chunk_with(sock,q,&mut Vec::new())
+                send_chunk_with(sock,q,&mut ScatterScratch::default())
             }
         });
     }
-    send_chunk_with(sock,q,&mut Vec::new())
+    send_chunk_with(sock,q,&mut ScatterScratch::default())
 }
 #[cfg(target_os="linux")]
-fn send_chunk_with(sock:&UdpSocket,q:&[Out],fragments:&mut Vec<libc::iovec>)->(usize,usize) {
+fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch)->(usize,usize) {
     use std::{mem::{size_of, MaybeUninit}, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -1582,22 +1647,38 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],fragments:&mut Vec<libc::iovec>)->(u
     // The normal contiguous batch keeps its original stack iovecs. For
     // queued scatter, build all fragment descriptors before taking any
     // pointers into the scratch vector, so no later push can move them.
-    let scatter_count=q.iter().filter(|o|matches!(&o.buf,PacketBuf::Scatter(_))).count();
-    debug_assert!(fragments.is_empty());
+    let scatter_count=q.iter().filter(|o|o.buf.is_scatter()).count();
+    let ScatterScratch{fragments,headers}=scratch;
+    debug_assert!(fragments.is_empty()&&headers.is_empty());
     fragments.reserve(scatter_count*scatter::MAX_IOVS);
+    // Construct all deferred header arrays BEFORE any fragment pointer
+    // refers to them. Reserve at most BATCH plans. No growth or mutation
+    // of headers occurs during descriptor construction or the syscall.
+    if scatter_count!=0 {
+        let count=q.iter().filter(|o|matches!(&o.buf,PacketBuf::ScatterCompact(_))).count();
+        headers.reserve(count);
+        for o in q {
+            if let PacketBuf::ScatterCompact(plan)=&o.buf{headers.push(plan.headers());}
+        }
+    }
+    let mut header_iter=headers.iter();
     let mut fragment_ranges=[(0usize,0usize);BATCH];
     if scatter_count!=0 {
         for (i,o) in q.iter().enumerate() {
-            if let PacketBuf::Scatter(plan)=&o.buf {
-                let start=fragments.len();
-                plan.parts(|part|fragments.push(libc::iovec{
-                    iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
-                }));
-                let len=fragments.len()-start;
-                assert!(len>0&&len<=scatter::MAX_IOVS);
-                fragment_ranges[i]=(start,len);
+            let start=fragments.len();
+            let emit=|part:&[u8]|fragments.push(libc::iovec{
+                iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
+            });
+            match &o.buf {
+                PacketBuf::Scatter(plan)=>plan.parts(emit),
+                PacketBuf::ScatterCompact(plan)=>plan.parts(header_iter.next().expect("compact headers"),emit),
+                _=>continue,
             }
+            let len=fragments.len()-start;
+            assert!(len>0&&len<=scatter::MAX_IOVS);
+            fragment_ranges[i]=(start,len);
         }
+        debug_assert!(header_iter.next().is_none());
     }
     for (i, o) in q.iter().enumerate() {
         // sockaddr_storage is aligned/sized for both Internet address
@@ -1679,12 +1760,12 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],fragments:&mut Vec<libc::iovec>)->(u
                 // retry only that scatter message as contiguous bytes.
                 // EAGAIN and other errors keep the original drop policy.
                 if matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
-                    if let PacketBuf::Scatter(plan)=&q[done].buf {
+                    if let Some(bytes)=q[done].buf.materialize_scatter() {
                         let owned=Out{sock:q[done].sock,addr:q[done].addr,
-                            buf:PacketBuf::Own(plan.materialize()),segs:q[done].segs};
+                            buf:PacketBuf::Own(bytes),segs:q[done].segs};
                         // Contiguous retry cannot require any scatter
                         // descriptors and cannot reborrow the TLS vector.
-                        let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut Vec::new());
+                        let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default());
                         if d==0{bytes+=b;done+=1;continue;}
                     }
                 }
@@ -2069,7 +2150,7 @@ pub fn send_tick(
     if (options.scatter&&async_senders()==0||
         queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&st.out.iter().skip(skip).all(|m|
         m.sent_tick!=NEVER&&tick.wrapping_sub(m.sent_tick)<RESEND_TICKS) {
-        if let Some(plan)=scatter::Plan::new(hdr,state_count,runs,unrel) {
+        if let Some(layout)=scatter::Layout::new(state_count,runs,unrel) {
             if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
             if options.resend_hint {
                 // If scatter had to inspect any old entries, conservatively
@@ -2079,13 +2160,21 @@ pub fn send_tick(
             }
             drop(st);
             if let Some(snapshot)=queued_snapshot {
-                let plan=Box::new(scatter::OwnedPlan::new(plan,snapshot,runs,unrel));
-                let total=plan.total() as u64;
-                let segs=plan.segs();
-                TX.with(|tx|tx.borrow_mut().push(s.sock,Out{sock:s.sock,addr:s.addr,
-                    buf:PacketBuf::Scatter(plan),segs},stats));
-                return total;
+                TX.with(|tx|{
+                    let tx=&mut *tx.borrow_mut();
+                    let buf=if options.compact_scatter&&scatter::CompactPlan::fits(runs,unrel){
+                        let mut plan=tx.compact_plan(s.sock);
+                        plan.fill(hdr,layout,snapshot,runs,unrel);
+                        PacketBuf::ScatterCompact(plan)
+                    }else{
+                        let plan=scatter::Plan::from_layout(hdr,layout);
+                        PacketBuf::Scatter(Box::new(scatter::OwnedPlan::new(plan,snapshot,runs,unrel)))
+                    };
+                    tx.push(s.sock,Out{sock:s.sock,addr:s.addr,buf,segs:layout.segs},stats);
+                });
+                return layout.total as u64;
             }
+            let plan=scatter::Plan::from_layout(hdr,layout);
             // Borrow grid records only during synchronous sendmsg. Due
             // reliable prefixes and ineligible snapshots still use Packer.
             if let Some(n)=plan.send(&sockets()[s.sock],s.addr,records,runs,unrel) {
@@ -2396,6 +2485,34 @@ mod packing_tests {
             assert_eq!(actual.finish(),expected,"safe trial {trial}");
             assert_eq!(direct.finish(),expected,"direct trial {trial}");
         }
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn compact_plan_pool_bounds_and_reuses_boxes_without_snapshot_refs(){
+        let mut pool=RecyclePool::new(4096);
+        let rows=Arc::new(vec![[0;13];300]);
+        let runs=[0..300];
+        let mut tail=vec![19,0,tide::proto::S_TICK_END];tail.resize(21,0);
+        let layout=scatter::Layout::new(300,&runs,&tail).unwrap();
+        let mut plan=Box::<scatter::CompactPlan>::default();
+        let ptr=&*plan as *const scatter::CompactPlan;
+        plan.fill((1,2,3,4),layout,&rows,&runs,&tail);
+        assert_eq!(Arc::strong_count(&rows),2);
+        pool.keep_compact(plan);
+        assert_eq!(Arc::strong_count(&rows),1);
+        let mut local=Vec::new();
+        pool.refill_compact(&mut local);
+        let mut plan=local.pop().unwrap();
+        assert_eq!(&*plan as *const scatter::CompactPlan,ptr);
+        plan.fill((9,8,7,6),layout,&rows,&runs,&tail);
+        pool.keep_compact(plan);
+        for _ in 0..MAX_RECYCLED_PLANS+17{pool.keep_compact(Box::default());}
+        assert_eq!(pool.compact.len(),MAX_RECYCLED_PLANS);
+        assert_eq!(Arc::strong_count(&rows),1);
+        pool.refill_compact(&mut local);
+        assert_eq!(local.len(),BATCH);
+        assert_eq!(pool.compact.len(),MAX_RECYCLED_PLANS-BATCH);
     }
 
     #[test]

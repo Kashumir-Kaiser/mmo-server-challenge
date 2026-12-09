@@ -16,6 +16,31 @@ pub(super) const MAX_IOVS:usize=3*MAX_SEGS+MAX_RUNS+2;
 pub(super) const QUEUED_TAIL:usize=64;
 static ZEROES:[u8;DGRAM_MAX]=[0;DGRAM_MAX];
 
+// Admission and wire size are independent of the actual header bytes.
+// Compute once on the producer; compact plans materialize headers only
+// when the sending thread has the batch in hand.
+#[derive(Clone,Copy,Default)]
+pub(super) struct Layout {
+    count:usize,
+    pub(super) segs:usize,
+    pub(super) total:usize,
+}
+impl Layout {
+    pub(super) fn new(count:usize,runs:&[Range<usize>],tail:&[u8])->Option<Self>{
+        if count<MIN_RECORDS||count>MAX_SEGS*FIT||runs.len()>MAX_RUNS{return None;}
+        if tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR||
+            tail[2]!=tide::proto::S_TICK_END||
+            2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return None;}
+        let state_segs=count.div_ceil(FIT);
+        let last_count=count-(state_segs-1)*FIT;
+        let last_len=DATA_HDR+STATE_HEADER+RECORD*last_count;
+        let separate=tail.len()>DGRAM_MAX-last_len;
+        let segs=state_segs+usize::from(separate);
+        if segs>MAX_SEGS{return None;}
+        let final_len=if separate{DATA_HDR+tail.len()}else{last_len+tail.len()};
+        Some(Self{count,segs,total:(segs-1)*DGRAM_MAX+final_len})
+    }
+}
 pub(super) struct Plan {
     headers:[[u8;DATA_HDR+STATE_HEADER];MAX_SEGS],
     counts:[usize;MAX_SEGS],
@@ -25,21 +50,12 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn new(hdr:(u32,u32,u32,u32),count:usize,
                       runs:&[Range<usize>],tail:&[u8])->Option<Self> {
-        if count<MIN_RECORDS||count>MAX_SEGS*FIT||runs.len()>MAX_RUNS{return None;}
-        // The production tail is one TICK_END frame. Do not reinterpret
-        // other extension payloads or split a malformed frame here.
-        if tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR||
-            tail[2]!=tide::proto::S_TICK_END||
-            2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return None;}
-        let state_segs=count.div_ceil(FIT);
-        let last_count=count-(state_segs-1)*FIT;
-        let last_len=DATA_HDR+STATE_HEADER+RECORD*last_count;
-        let tail_separate=tail.len()>DGRAM_MAX-last_len;
-        let segs=state_segs+usize::from(tail_separate);
-        if segs>MAX_SEGS{return None;}
-        let final_len=if tail_separate{DATA_HDR+tail.len()}else{last_len+tail.len()};
+        Some(Self::from_layout(hdr,Layout::new(count,runs,tail)?))
+    }
+    pub(super) fn from_layout(hdr:(u32,u32,u32,u32),layout:Layout)->Self{
+        let Layout{count,segs,total}=layout;
         let mut plan=Self{headers:[[0;DATA_HDR+STATE_HEADER];MAX_SEGS],
-            counts:[0;MAX_SEGS],segs,total:(segs-1)*DGRAM_MAX+final_len};
+            counts:[0;MAX_SEGS],segs,total};
         let (session,ack,tick,rel_next)=hdr;
         let mut remaining=count;
         for (i,h) in plan.headers[..segs].iter_mut().enumerate() {
@@ -57,10 +73,10 @@ impl Plan {
             }
         }
         debug_assert_eq!(remaining,0);
-        Some(plan)
+        plan
     }
 
-    fn parts<'a>(&'a self,records:&'a [[u8;RECORD]],runs:&'a [Range<usize>],
+    fn parts<'a>(&'a self,records:&'a [[u8;RECORD]],runs:&[Range<usize>],
                  tail:&'a [u8],mut emit:impl FnMut(&'a [u8])) {
         let mut spans=runs.iter().cloned().filter(|r|!r.is_empty());
         let mut run=spans.next();
@@ -182,10 +198,102 @@ impl OwnedPlan {
     }
 }
 
+// Compact queue metadata: no 40-element segment header/count arrays.
+// Keep full session, ACK, tick and reliable frontier values. The u32
+// range endpoints are used only after checked conversion; otherwise
+// the existing full-width plan is selected. No new population limit.
+pub(super) struct CompactPlan {
+    hdr:(u32,u32,u32,u32),
+    layout:Layout,
+    records:Option<Arc<Vec<[u8;RECORD]>>>,
+    runs:[(u32,u32);MAX_RUNS],
+    run_count:u8,
+    tail:[u8;QUEUED_TAIL],
+    tail_len:u8,
+}
+impl Default for CompactPlan {
+    fn default()->Self{
+        Self{hdr:(0,0,0,0),layout:Layout::default(),records:None,
+            runs:[(0,0);MAX_RUNS],run_count:0,tail:[0;QUEUED_TAIL],tail_len:0}
+    }
+}
+impl CompactPlan {
+    pub(super) fn fits(runs:&[Range<usize>],tail:&[u8])->bool{
+        runs.len()<=MAX_RUNS&&tail.len()<=QUEUED_TAIL&&
+            runs.iter().all(|r|r.start<=r.end&&u32::try_from(r.end).is_ok())
+    }
+    pub(super) fn fill(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
+                        records:&Arc<Vec<[u8;RECORD]>>,runs:&[Range<usize>],tail:&[u8]){
+        assert!(Self::fits(runs,tail));
+        debug_assert!(self.records.is_none());
+        self.hdr=hdr;self.layout=layout;
+        for (dest,run) in self.runs.iter_mut().zip(runs){
+            *dest=(u32::try_from(run.start).expect("compact run start"),
+                   u32::try_from(run.end).expect("compact run end"));
+        }
+        self.run_count=runs.len() as u8;
+        self.tail[..tail.len()].copy_from_slice(tail);
+        self.tail_len=tail.len() as u8;
+        self.records=Some(Arc::clone(records));
+    }
+    // The pool owns no snapshot reference. Logical lengths are reset;
+    // stale unused range/tail bytes are never consumed.
+    pub(super) fn reset(&mut self){
+        self.records=None;self.run_count=0;self.tail_len=0;
+    }
+    pub(super) fn headers(&self)->Plan{Plan::from_layout(self.hdr,self.layout)}
+    pub(super) fn parts<'a>(&'a self,headers:&'a Plan,emit:impl FnMut(&'a[u8])){
+        let records=self.records.as_ref().expect("live compact scatter");
+        let runs:[Range<usize>;MAX_RUNS]=std::array::from_fn(|i|{
+            let (start,end)=self.runs[i];start as usize..end as usize
+        });
+        headers.parts(records,&runs[..self.run_count as usize],&self.tail[..self.tail_len as usize],emit);
+    }
+    pub(super) fn materialize(&self)->Vec<u8>{
+        let headers=self.headers();
+        let mut buf=Vec::with_capacity(self.layout.total);
+        self.parts(&headers,|part|buf.extend_from_slice(part));
+        debug_assert_eq!(buf.len(),self.layout.total);
+        buf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tide::proto::S_TICK_END;
+    #[test]
+    fn compact_scatter_matches_full_headers_and_releases_snapshot_on_reset(){
+        let records=Arc::new((0..MAX_SEGS*FIT+64).map(|i|
+            std::array::from_fn(|j|((i*17+j*31)%251) as u8)).collect::<Vec<_>>());
+        let mut compact=Box::<CompactPlan>::default();
+        let address=&*compact as *const CompactPlan;
+        let mut rng=tide::rng::SplitMix64(773);
+        for i in 0..2000u32{
+            let count=MIN_RECORDS+rng.below((MAX_SEGS*FIT-MIN_RECORDS+1) as u32) as usize;
+            let split=1+rng.below((count-1) as u32) as usize;
+            let runs=[0..split,split..split,split+7..count+7];
+            let hdr=(i,i.wrapping_mul(79),i.wrapping_mul(17),u32::MAX-i);
+            let mut tail=vec![19,0,S_TICK_END];
+            tail.extend_from_slice(&hdr.2.to_le_bytes());
+            tail.extend_from_slice(&7u32.to_le_bytes());
+            tail.extend_from_slice(&1f32.to_le_bytes());tail.extend_from_slice(&2f32.to_le_bytes());
+            tail.extend_from_slice(&[0,0]);
+            let Some(layout)=Layout::new(count,&runs,&tail)else{continue;};
+            compact.fill(hdr,layout,&records,&runs,&tail);
+            let full=OwnedPlan::new(Plan::new(hdr,count,&runs,&tail).unwrap(),&records,&runs,&tail);
+            assert_eq!(compact.materialize(),full.materialize());
+            assert_eq!(Arc::strong_count(&records),3);
+            compact.reset();
+            assert_eq!(Arc::strong_count(&records),2);
+            assert_eq!(&*compact as *const CompactPlan,address);
+        }
+        assert_eq!(Arc::strong_count(&records),1);
+        assert!(std::mem::size_of::<CompactPlan>()<std::mem::size_of::<OwnedPlan>());
+        #[cfg(target_pointer_width="64")]
+        assert!(!CompactPlan::fits(&[0..u32::MAX as usize+1],&[0;21]));
+    }
+
     #[test]
     fn owned_scatter_keeps_snapshot_alive_and_matches_contiguous_packer(){
         let n=MAX_SEGS*FIT-17;

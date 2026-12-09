@@ -101,6 +101,7 @@ GROUPS = {
     "planned-pack": [{"TIDE_TX_PLANNED_PACK": k} for k in ("off","on")],
     "queued-scatter": [{"TIDE_TX_QUEUED_SCATTER": k,"senders": n} for n in (1,2,4) for k in ("off","on")],
     "scatter-reuse": [{"TIDE_TX_QUEUED_SCATTER": "on","TIDE_TX_SNAPSHOT_MOVE": move,"TIDE_TX_IOV_REUSE": iov,"senders": n} for n in (1,2) for move,iov in (("off","off"),("on","off"),("off","on"),("on","on"))],
+    "scatter-compact": [{"TIDE_TX_QUEUED_SCATTER": "on","TIDE_TX_SCATTER_COMPACT": compact,"TIDE_TX_SCATTER_POOL": pool,"TIDE_TX_SHARDED_POOL": "on","senders": n} for n in (1,2,4) for compact,pool in (("off","off"),("on","off"),("on","on"))],
     "ack-fast": [{"TIDE_REL_ACK_FAST": k,"TIDE_UDP_SPLIT_RELIABLE": "on"} for k in ("off","on")],
     "queues": [
         {"TIDE_TX_QUEUE": q,"TIDE_TX_RING": ring,"TIDE_TX_SHARDED_POOL": pool}
@@ -130,7 +131,9 @@ def normalize(cfg):
     else:
         s["TIDE_TX_SCATTER"] = "off"
     if s["TIDE_TX_QUEUED_SCATTER"] == "off":
-        s.update(TIDE_TX_SNAPSHOT_MOVE="off", TIDE_TX_IOV_REUSE="off")
+        s.update(TIDE_TX_SNAPSHOT_MOVE="off", TIDE_TX_IOV_REUSE="off", TIDE_TX_SCATTER_COMPACT="off")
+    if s["TIDE_TX_SCATTER_COMPACT"] == "off" or s["TIDE_TX_SHARDED_POOL"] == "off":
+        s["TIDE_TX_SCATTER_POOL"] = "off"
     if s["TIDE_RX_BATCH"] == "0":
         s["TIDE_RX_GRO"] = "off"
         s["TIDE_RX_BATCH_CLOCK"] = "off"
