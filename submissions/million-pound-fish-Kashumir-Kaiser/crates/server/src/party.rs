@@ -34,6 +34,14 @@ pub struct Book{
 type Change=Result<Vec<u32>,&'static str>;
 impl Book{
     pub fn id(&self,key:&str)->Option<u32>{self.membership.get(key).copied()}
+    pub fn identity(&self,key:&str)->Option<(u32,u32)>{
+        let id=self.id(key)?;Some((id,self.parties.get(&id)?.revision))
+    }
+    pub fn ranking_roster(&self,key:&str)->Option<(u32,u32,Vec<String>)>{
+        let id=self.id(key)?;let p=self.parties.get(&id)?;
+        if !p.leader(key)||p.members.len()<2{return None;}
+        Some((id,p.revision,p.members.iter().map(|m|m.key.clone()).collect()))
+    }
     pub fn contains(&self,id:u32,key:&str)->bool{self.id(key)==Some(id)}
     pub fn online_members(&self,id:u32,key:&str)->Option<Vec<u32>>{
         if !self.contains(id,key){return None;}
