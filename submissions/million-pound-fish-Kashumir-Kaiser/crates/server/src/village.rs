@@ -32,13 +32,16 @@ pub fn offer(id:u8)->Option<(u8,&'static Offer)>{
     Some(((i/TIERS) as u8,catalog().villages.get(i/TIERS)?.offers.get(i%TIERS)?))
 }
 pub fn target(region:u8,o:&Offer,window:u32)->u8{o.species[((window%2+u32::from(region)+u32::from(o.tier))%2) as usize]}
+static EMPTY_WINDOWS:[[Option<u32>;TIERS];REGIONS]=[[None;TIERS];REGIONS];
 #[derive(Default,Debug)]
-pub struct Book{standing:[u8;REGIONS],last:[[Option<u32>;TIERS];REGIONS]}
+pub struct Book{standing:[u8;REGIONS],last:Option<Box<[[Option<u32>;TIERS];REGIONS]>>}
 pub struct Delivery{pub cash:u64,pub materials:u32,pub standing:u8}
 impl Book{
+    #[inline]
+    fn last(&self)->&[[Option<u32>;TIERS];REGIONS]{self.last.as_deref().unwrap_or(&EMPTY_WINDOWS)}
     pub fn standing(&self)->[u8;REGIONS]{self.standing}
     pub fn claimed(&self,region:u8,window:u32)->u8{
-        self.last.get(region as usize).map_or(0,|rows|rows.iter().enumerate().fold(0u8,|mask,(i,w)|if *w==Some(window){mask|(1<<i)}else{mask}))
+        self.last().get(region as usize).map_or(0,|rows|rows.iter().enumerate().fold(0u8,|mask,(i,w)|if *w==Some(window){mask|(1<<i)}else{mask}))
     }
     pub fn prepare(&self,region:u8,o:&Offer,licensed:bool,requested:u32,tick:u32,fish:(u32,u32,u8),cash:u64,materials:u32)->Result<Delivery,&'static str>{
         let current=window(tick);
@@ -47,14 +50,14 @@ impl Book{
         if offer(o.id).map(|(r,_)|r)!=Some(region){return Err("Deliver to the requesting village market.");}
         let i=region as usize;let tier=o.tier as usize;
         if self.standing[i]<o.required{return Err("Earn more local standing first.");}
-        if self.last[i][tier].is_some_and(|w|w>=current){return Err("This order is already filled for the current market window.");}
+        if self.last()[i][tier].is_some_and(|w|w>=current){return Err("This order is already filled for the current market window.");}
         if fish.2!=target(region,o,current){return Err("Select the exact requested fish in your creel.");}
         let cash=cash.checked_add(u64::from(fish.1)+u64::from(o.bonus)).ok_or("Coin balance is full.")?;
         let materials=materials.checked_add(o.materials).ok_or("Material stock is full.")?;
         Ok(Delivery{cash,materials,standing:self.standing[i].saturating_add(o.standing).min(catalog().standing_cap)})
     }
     pub fn complete(&mut self,region:u8,o:&Offer,window:u32,d:&Delivery){
-        self.standing[region as usize]=d.standing;self.last[region as usize][o.tier as usize]=Some(window);
+        self.standing[region as usize]=d.standing;self.last.get_or_insert_with(||Box::new(EMPTY_WINDOWS))[region as usize][o.tier as usize]=Some(window);
     }
     #[cfg(feature="devtools")]
     pub fn dev_everything()->Self{Self{standing:[99;REGIONS],..Self::default()}}
@@ -62,6 +65,19 @@ impl Book{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn market_windows_allocate_only_on_completion() {
+        let mut b=Book::default();
+        let (region,o)=offer(1).unwrap();
+        assert_eq!(b.claimed(region,0),0);assert!(b.last.is_none());
+        let fish=(100,10,target(region,o,0));
+        assert!(b.prepare(region,o,false,0,0,fish,0,0).is_err());
+        assert!(b.last.is_none());
+        let delivered=b.prepare(region,o,true,0,0,fish,0,0).unwrap();
+        b.complete(region,o,0,&delivered);
+        assert!(b.last.is_some());
+        assert_ne!(b.claimed(region,0),0);
+    }
     #[test]
     fn local_orders_rotate_and_require_exact_species_and_standing(){
         let mut b=Book::default();
