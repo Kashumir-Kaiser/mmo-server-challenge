@@ -279,6 +279,33 @@ async def main(url):
         await owner.core(2, 'ff', 1., 0.)
         await owner.until(lambda: 'ended' in owner.latest)
         print('Helper protected owner, faster thief won, full party defended, movement cancelled, duplicate checks paid once.', flush=True)
+        # An interrupted owner encounter must not settle or reward either account.
+        for p in (owner, helper):
+            for event in ('fight', 'ended', 'payout', 'invite'):
+                p.latest.pop(event, None)
+        owner_record = dict(owner.latest['progression']['record'])
+        helper_record = dict(helper.latest['progression']['record'])
+        owner_count = owner.latest['inventory']['count']
+        helper_count = helper.latest['inventory']['count']
+        token = owner.latest['token']['token']
+        await owner.act('cast')
+        await owner.until(lambda: 'fight' in owner.latest)
+        await owner.act('invite', target=helper.id)
+        await helper.until(lambda: 'invite' in helper.latest)
+        await helper.act('join', target=owner.id)
+        await owner.until(lambda: len(owner.latest['fight']['members']) == 2)
+        await owner.close()
+        players.remove(owner)
+        await helper.until(lambda: 'ended' in helper.latest)
+        assert 'payout' not in helper.latest
+        assert helper.latest['progression']['record'] == helper_record
+        assert helper.latest['inventory']['count'] == helper_count
+        restored_owner = await Angler.open(url, token)
+        players.append(restored_owner)
+        assert restored_owner.latest['token']['token'] == token
+        assert restored_owner.latest['progression']['record'] == owner_record
+        assert restored_owner.latest['inventory']['count'] == owner_count
+        print('Owner disconnect cancelled the shared encounter without granting rewards; account restored.', flush=True)
         await physical_ferry(deep,(9437.5,7712.5,0))
         await deep.act('first_fish',turn_in=False)
         await deep.until(lambda: deep.latest['inventory']['quest']=='active')
