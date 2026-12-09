@@ -81,6 +81,8 @@ pub enum Action {
     VillageBoard { region:u8, request:u32 },
     StarterBoard { village:u8, request:u32 },
     StarterDelivery { village:u8, window:u32, introduction:bool, revision:u32, supply_revision:Option<u32>, index:usize },
+    TournamentBoard { region:u8, request:u32 },
+    TournamentEntry { region:u8, window:u32, claim:bool, request:u32 },
     FestivalBoard { region:u8, request:u32 },
     FestivalActivity { region:u8, window:u32, claim:bool, request:u32 },
     FestivalDeal { region:u8, window:u32, revision:u32, request:u32 },
@@ -207,6 +209,7 @@ struct Fight {
     line:u64,
     access:Access,
     duel:bool,
+    tournament:Option<crate::tournament::Run>,
     party:Option<u32>,
     place: Place,
     members: Vec<Member>,
@@ -243,6 +246,7 @@ pub struct Fishery {
     parties:crate::party::Book,
     chat_budget:crate::chat::Budget,
     duels:crate::duel::Book,
+    tournaments:crate::tournament::Book,
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
@@ -575,7 +579,7 @@ impl Fishery {
             self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
-        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,party:None,place,members,
+        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,party:None,place,members,
             invites:HashSet::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
@@ -650,6 +654,11 @@ impl Fishery {
     fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing(),"rival":g.association.rival_row(region,tick)})));
+    }
+    fn tournament_board(&mut self,id:u32,region:u8,request:u32,tick:u32,message:Option<&str>){
+        let key=&self.tokens[&id];let g=&self.accounts[key];let (window,phase,_)=crate::tournament::schedule(region,tick);
+        self.out.push((id,json!({"type":"tournament_board","region":region,"request":request,"window":window,"phase":phase,
+            "eligible":g.first_fish==FirstFish::Complete&&g.association.member(region),"board":self.tournaments.board(key,region,tick),"message":message})));
     }
     fn festival_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let Some(s)=crate::festival::schedule(region,tick)else{return;};
@@ -1147,6 +1156,23 @@ impl Fishery {
                 self.association_board(id,region,request,tick);
                 match result{Ok(message)=>self.notice(id,&format!("Association: {message}")),Err(reason)=>self.notice(id,&format!("Association: {reason}"))}
             }
+            Action::TournamentBoard{region,request}|Action::TournamentEntry{region,request,..}=>{
+                let actual=if place.shop(){Some(crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0))}else{None};
+                if region>=5||actual!=Some(region){return self.notice(id,"Tournament: Visit the correct regional market.");}
+                if matches!(&action,Action::TournamentBoard{..}){return self.tournament_board(id,region,request,tick,None);}
+                if !place.still||self.roles.contains_key(&id){return self.tournament_board(id,region,request,tick,Some("Stand still at the market outside fishing."));}
+                let key=&self.tokens[&id];
+                let g=self.accounts.get_mut(key).unwrap();
+                let Action::TournamentEntry{window,claim,..}=action else{unreachable!()};
+                let eligible=g.first_fish==FirstFish::Complete&&g.association.member(region);
+                let result=if claim{
+                    self.tournaments.claim(key,region,window,tick,&mut g.cash,&mut g.material).map(|_|"Tournament prize claimed.")
+                }else{
+                    self.tournaments.join(key,region,window,tick,eligible).map(|_|"Enrolled. Cast after the competition opens.")
+                };
+                if claim&&result.is_ok(){self.inventory(id);}
+                self.tournament_board(id,region,request,tick,Some(match result{Ok(message)|Err(message)=>message}));
+            }
             Action::FestivalBoard{region,request}|Action::FestivalActivity{region,request,..}|Action::FestivalDeal{region,request,..}=>{
                 let actual=if place.shop(){Some(crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0))}else{None};
                 if region>=5||actual!=Some(region){return self.notice(id,"Festival: Visit the correct regional market.");}
@@ -1370,6 +1396,7 @@ impl Fishery {
                     owner: id,
                     line:self.next_round+1,
                     access,party,duel:false,
+                    tournament:self.tournaments.start(&self.tokens[&id],fish.species,tick),
                     place,
                     members: vec![Member {
                         id,
@@ -1460,6 +1487,8 @@ impl Fishery {
                     if let Err(reason)=self.accounts[&self.tokens[&id]].can_hunt(h){self.fights.insert(target,f);return self.notice(id,&format!("Giant hunt: {reason}"));}
                 }
                 f.invites.remove(&id);
+                // Any admitted second participant disqualifies this cast, even if they later leave.
+                f.tournament=None;
                 f.remaining += 1;
                 f.phase_max=f.phase_max.saturating_add(1);
                 f.members.push(Member {
@@ -1731,6 +1760,7 @@ impl Fishery {
             if f.remaining==0{self.finish_duel(f,true);}else{self.round(f,tick,rng);}
             return;
         }
+        if let Some(run)=&mut f.tournament{run.check(f.members[0].answer.map_or(0,|a|a.1));}
         let mut ranks: Vec<_> = (0..f.members.len()).collect();
         ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
         let regional_boss=crate::bosses::by_species(f.species);
@@ -1927,6 +1957,7 @@ impl Fishery {
                 g.tavern.credit_favor(credit,u32::from(m.misses));
                 g.legendary.credit(credit,m.applied_skills);
                 g.festivals.credit(credit,m.misses,tick);
+                if let Some(run)=f.tournament{self.tournaments.credit(&self.tokens[&m.id],run,f.line,credit,tick);}
                 let xp=g.progression.credit(credit);
                 let learned=g.learned_skills();
                 let mastered_before=g.progression.mastered_mask(m.applied_skills);
