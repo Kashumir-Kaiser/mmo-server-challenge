@@ -13,6 +13,7 @@ udp-lazy-reorder = []
 udp-native-address = []
 udp-class-bitmap = []
 udp-reverse-compact = []
+udp-wake-isolated = []
 
 [dependencies]
 tide = { path = "../common" }

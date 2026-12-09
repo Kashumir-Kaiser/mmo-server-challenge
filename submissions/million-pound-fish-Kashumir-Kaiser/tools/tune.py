@@ -44,6 +44,7 @@ GROUPS = {
     "tx-ring-coalesce": [{"TIDE_TX_RING": "32","TIDE_TX_RING_SPARSE": "on","TIDE_TX_RING_COALESCE": c,"TIDE_TX_RING_WAKE_GATE": w,"senders": 2} for c in ("off","on") for w in ("off","on")],
     "tx-ring-fused-wake": [{"TIDE_TX_RING": "32","TIDE_TX_RING_SPARSE": "on","TIDE_TX_RING_WAKE_GATE": "on","TIDE_TX_RING_COALESCE": c,"TIDE_TX_RING_FUSED_WAKE": f,"senders": 2} for c,f in [("off","off"),("on","off"),("off","on")]],
     "tx-ring-group-send": [{"TIDE_TX_RING": "32","TIDE_TX_RING_READ_BURST": "on","TIDE_TX_RING_COMPLETION_BURST": "on","TIDE_TX_RING_GROUP_SEND": g,"TIDE_TX_SHARED_GSO": s,"senders": 2} for g in ("off","on") for s in ("off","on")],
+    "tx-ring-quantum": [{"TIDE_TX_RING": "32","TIDE_TX_RING_SPARSE": "on","TIDE_TX_RING_QUANTUM": q,"TIDE_TX_RING_READ_BURST": "on","TIDE_TX_RING_COMPLETION_BURST": "on","senders": 2} for q in ("4","8","16","adaptive")],
     "tx-ring-publish": [{"TIDE_TX_RING": "32","TIDE_TX_RING_PUBLISH": str(n),"TIDE_TX_RING_CACHE": "on","senders": 2} for n in (1,2,3,4)],
     "tx-ring-retry": [{"TIDE_TX_RING": "32","TIDE_TX_RING_RETRY_NOTIFY": str(n),"senders": 2} for n in (1,8,32,64)],
     "tx-ring-read-burst": [{"TIDE_TX_RING": "32","TIDE_TX_RING_READ_BURST": r,"TIDE_TX_RING_COMPLETION_BURST": c,"TIDE_TX_RING_CACHE": "on","senders": 2} for r in ("off","on") for c in ("off","on")],
@@ -185,6 +186,7 @@ def normalize(cfg):
         s["TIDE_TX_RING_READ_BURST"] = "off"
         s["TIDE_TX_RING_PUBLISH"] = "1"
         s["TIDE_TX_RING_RETRY_NOTIFY"] = "1"
+        s["TIDE_TX_RING_QUANTUM"] = "4"
     if s["TIDE_TX_RING_SPARSE"] == "off":
         s["TIDE_TX_RING_COALESCE"] = "off"
     if s["TIDE_TX_RING_SPARSE"] == "off" or s["TIDE_TX_RING_WAKE_GATE"] == "off":

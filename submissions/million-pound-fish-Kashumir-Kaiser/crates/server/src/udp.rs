@@ -56,6 +56,7 @@ struct UdpTuning {
     ring_coalesce:bool,
     ring_fused_wake:bool,
     ring_group_send:bool,
+    ring_quantum:RingQuantum,
     ring_publish:usize,
     ring_retry_notify:usize,
     ring_drain_once:bool,
@@ -153,6 +154,7 @@ impl UdpTuning {
             ring_coalesce:flag("TIDE_TX_RING_COALESCE"),
             ring_fused_wake:flag("TIDE_TX_RING_FUSED_WAKE"),
             ring_group_send:flag("TIDE_TX_RING_GROUP_SEND"),
+            ring_quantum:RingQuantum::configured(),
             ring_publish:integer("TIDE_TX_RING_PUBLISH",1,1,4),
             ring_retry_notify:integer("TIDE_TX_RING_RETRY_NOTIFY",1,1,1024),
             ring_drain_once:flag("TIDE_TX_RING_DRAIN_ONCE"),
@@ -938,20 +940,67 @@ static SENDERS:OnceLock<Vec<SendQueue>>=OnceLock::new();
 
 use crate::spsc::{self,Producer,Consumer,Progress,PushError};
 type SendBatch=Vec<Out>;
+// Bound service in four-owner subquanta, keeping the same ownership
+// and completion primitives. Adaptive scheduling uses only the
+// already acquired ready snapshot, never a queue-length estimate.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RingQuantum{Fixed(usize),Adaptive}
+impl RingQuantum{
+    fn configured()->Self{
+        match std::env::var("TIDE_TX_RING_QUANTUM").as_deref().unwrap_or("4"){
+            "4"=>Self::Fixed(4),"8"=>Self::Fixed(8),"16"=>Self::Fixed(16),
+            "adaptive"=>Self::Adaptive,
+            v=>panic!("unknown TIDE_TX_RING_QUANTUM={v}; use 4, 8, 16 or adaptive"),
+        }
+    }
+    #[inline]
+    fn limit(self,sparse:bool,ready:u64)->usize{
+        match self{
+            Self::Fixed(n)=>n,
+            Self::Adaptive if sparse=>match ready.count_ones(){
+                1=>16,2=>8,_=>4,
+            },
+            Self::Adaptive=>4,
+        }
+    }
+}
+
+// Only the experiment changes the physical cache-line layout.
+// Separate the mutable ready word and sleep arm from each other and
+// the immutable thread handle / configuration. 128B also separates
+// neighboring 64B lines on the target; the control stays transparent.
+#[cfg_attr(feature="udp-wake-isolated",repr(align(128)))]
+#[cfg_attr(not(feature="udp-wake-isolated"),repr(transparent))]
+#[derive(Default)]
+struct WakeArm(AtomicBool);
+impl std::ops::Deref for WakeArm{
+    type Target=AtomicBool;
+    #[inline] fn deref(&self)->&AtomicBool{&self.0}
+}
+#[cfg_attr(feature="udp-wake-isolated",repr(align(128)))]
+#[cfg_attr(not(feature="udp-wake-isolated"),repr(transparent))]
+#[derive(Default)]
+struct WakeReady(AtomicU64);
+impl std::ops::Deref for WakeReady{
+    type Target=AtomicU64;
+    #[inline] fn deref(&self)->&AtomicU64{&self.0}
+}
+
 // Every gate mutation is an acquire/release RMW. The producer
 // publishes its lane before notifying; an idle receiver arms and
 // rechecks every lane before sleeping. If notification precedes arm,
 // the arm acquires the RMW chain. If it follows arm, one notifier
 // disarms and unparks; the retained token covers the race with park.
 #[repr(align(64))]
+#[cfg_attr(feature="udp-wake-isolated",repr(C))]
 #[derive(Default)]
 struct RingWake {
     thread:OnceLock<std::thread::Thread>,
-    armed:AtomicBool,
     sparse:bool,
     coalesce:bool,
     fused:bool,
-    ready:AtomicU64,
+    armed:WakeArm,
+    ready:WakeReady,
 }
 impl RingWake {
     const ARM:u64=1u64<<63;
@@ -996,6 +1045,13 @@ impl RingWake {
     fn has_ready(&self)->bool{
         let mask=self.ready.load(Ordering::Acquire);
         if self.fused{mask&Self::LANES!=0}else{mask!=0}
+    }
+    #[inline]
+    fn other_ready(&self,lane:usize)->bool{
+        debug_assert!(self.sparse&&lane<64);
+        let mask=self.ready.load(Ordering::Acquire);
+        let lanes=if self.fused{mask&Self::LANES}else{mask};
+        lanes&!(1u64<<lane)!=0
     }
     #[inline]
     fn notify(&self,gated:bool){
@@ -1191,35 +1247,50 @@ fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetS
         // Exchange only at round boundaries. Marks concurrent with a
         // service quantum remain in the atomic ready mask for the next
         // round. Full quanta are carried locally without an atomic RMW.
-        let mut ready=DirtySockets(if wake.sparse{
+        let snapshot=if wake.sparse{
             wake.take_ready()|std::mem::take(&mut carry)
-        }else{0});
+        }else{0};
+        let quantum=cfg.ring_quantum.limit(wake.sparse,snapshot);
+        let adaptive=cfg.ring_quantum==RingQuantum::Adaptive&&wake.sparse;
+        let mut ready=DirtySockets(snapshot);
         let mut scan=0..lanes.len();
         while let Some(index)=if wake.sparse{ready.next()}else{scan.next()}{
             let lane=&mut lanes[index];
             let preferred=pools.and_then(|group|group.get(index));
             let mut returned=returns.as_mut().and_then(|group|group.get_mut(index));
-            // Same bounded four-batch service, in ascending lane order.
-            let count=if cfg.ring_group_send&&cfg.ring_read_burst&&cfg.ring_completion_burst&&cfg!(target_os="linux"){
-                lane.consume_owned_group(|owners,n|
-                    complete_owned_group(owners,n,&st,&mut delta,preferred,returned.as_deref_mut()))
-            }else{
-                let mut process=|q|complete_batch(q,&st,&mut delta,preferred,returned.as_deref_mut());
-                if cfg.ring_read_burst{
-                    lane.consume_owned_four(cfg.ring_completion_burst,&mut process)
-                }else if cfg.ring_completion_burst{
-                    lane.consume_burst(4,&mut process)
+            // The reference remains one four-batch service. Larger
+            // quanta use the identical bounded subgroups and complete
+            // each subgroup before attempting another.
+            let mut count=0;
+            let mut last=0;
+            while count<quantum{
+                last=if cfg.ring_group_send&&cfg.ring_read_burst&&cfg.ring_completion_burst&&cfg!(target_os="linux"){
+                    lane.consume_owned_group(|owners,n|
+                        complete_owned_group(owners,n,&st,&mut delta,preferred,returned.as_deref_mut()))
                 }else{
-                    let mut n=0;
-                    while n<4&&lane.consume(&mut process){n+=1;}
-                    n
-                }
-            };
+                    let mut process=|q|complete_batch(q,&st,&mut delta,preferred,returned.as_deref_mut());
+                    if cfg.ring_read_burst{
+                        lane.consume_owned_four(cfg.ring_completion_burst,&mut process)
+                    }else if cfg.ring_completion_burst{
+                        lane.consume_burst(4,&mut process)
+                    }else{
+                        let mut n=0;
+                        while n<4&&lane.consume(&mut process){n+=1;}
+                        n
+                    }
+                };
+                count+=last;
+                if last<4{break;}
+                // Don't let a hot lane monopolize the sender when
+                // another producer becomes ready during an extended
+                // adaptive quantum. The current snapshot still runs.
+                if adaptive&&count<quantum&&wake.other_ready(index){break;}
+            }
             did_work|=count!=0;
-            if wake.sparse&&count==4{
-                // May be a false positive if exactly four were ready.
-                // A short burst cannot strand a published item: every
-                // concurrent publication sets its own bit.
+            if wake.sparse&&last==4{
+                // Full final subgroup may leave work, including an
+                // early adaptive yield. Short subgroup is covered by
+                // concurrent publication marks. Never clear those.
                 carry|=1u64<<index;
             }
         }
@@ -1622,6 +1693,9 @@ pub fn start(
         std::mem::size_of::<ReliableMailbox>(),std::mem::size_of::<RelQueue>(),
         if cfg!(feature="udp-queue-soa"){8}else{std::mem::size_of::<RelOut>()},
         std::mem::size_of::<Body>());
+    eprintln!("udp wake layout isolated={} wake_bytes={} align={} arm_offset={} ready_offset={}",
+        cfg!(feature="udp-wake-isolated"),std::mem::size_of::<RingWake>(),std::mem::align_of::<RingWake>(),
+        std::mem::offset_of!(RingWake,armed),std::mem::offset_of!(RingWake,ready));
     eprintln!("udp recycle layout class_bitmap={} local_class_bytes={} shared_class_bytes={}",
         cfg!(feature="udp-class-bitmap"),std::mem::size_of::<SizePool>(),std::mem::size_of::<SharedClasses>());
     eprintln!("udp send layout native_address={} address_bytes={} out_bytes={}",
@@ -4725,6 +4799,63 @@ mod packing_tests {
             assert!(recycle_with(&lock,nonblocking,|value|*value+=1));
         }
         assert_eq!(*lock.lock().unwrap(),2);
+    }
+
+    #[test]
+    fn adaptive_quantum_is_bounded_and_yields_to_new_lanes(){
+        let mode=RingQuantum::Adaptive;
+        assert_eq!(mode.limit(false,u64::MAX),4);
+        for bits in [0u64,1,3,7,15,u64::MAX]{
+            let expected=match bits.count_ones(){1=>16,2=>8,_=>4};
+            assert_eq!(mode.limit(true,bits),expected);
+            for n in [4,8,16]{assert_eq!(RingQuantum::Fixed(n).limit(true,bits),n);}
+        }
+        for fused in [false,true]{
+            let wake=RingWake{sparse:true,fused,..RingWake::default()};
+            let (mut p,mut c,progress)=spsc::channel_mode(32,true);
+            for seq in 0..20{assert!(p.try_push(seq).is_ok());}
+            wake.publish_lane(0,true);
+            let snapshot=wake.take_ready();
+            assert_eq!(mode.limit(true,snapshot),16);
+            assert!(!wake.other_ready(0));
+            let mut count=0;
+            let quantum=mode.limit(true,snapshot);
+            let mut last=0;
+            while count<quantum{
+                last=c.consume_owned_four(true,|seq|assert!(seq>=count&&seq<count+4));
+                count+=last;
+                wake.publish_lane(1,true);
+                if last<4||wake.other_ready(0){break;}
+            }
+            assert_eq!(count,4);assert_eq!(last,4);
+            assert_eq!(wake.take_ready(),1<<1);
+            // Carry the busy lane; remaining work is neither dropped
+            // nor prematurely completed by the adaptive yield.
+            assert!(!progress.drained());
+            while c.consume_owned_four(true,|seq|{assert_eq!(seq,count);count+=1;})!=0{}
+            assert_eq!(count,20);assert!(progress.drained());
+            wake.arm();
+            assert!(!wake.other_ready(0));wake.disarm();
+        }
+    }
+
+    #[test]
+    fn wake_layout_keeps_atomic_alignment(){
+        let arm=std::mem::offset_of!(RingWake,armed);
+        let ready=std::mem::offset_of!(RingWake,ready);
+        assert_eq!(ready%std::mem::align_of::<AtomicU64>(),0);
+        #[cfg(feature="udp-wake-isolated")]
+        {
+            assert_eq!(arm%128,0);assert_eq!(ready%128,0);
+            assert!(arm.abs_diff(ready)>=128);
+            assert!(std::mem::align_of::<RingWake>()>=128);
+        }
+        #[cfg(not(feature="udp-wake-isolated"))]
+        {
+            let _=arm;
+            assert_eq!(std::mem::size_of::<WakeArm>(),std::mem::size_of::<AtomicBool>());
+            assert_eq!(std::mem::size_of::<WakeReady>(),std::mem::size_of::<AtomicU64>());
+        }
     }
 
     #[test]

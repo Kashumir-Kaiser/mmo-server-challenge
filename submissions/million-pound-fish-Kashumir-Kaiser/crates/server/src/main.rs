@@ -6,7 +6,8 @@
 //!   udp-lazy-reorder (allocate reorder container only after first sequence gap),
 //!   udp-native-address (pre-encode immutable Linux destination socket addresses),
 //!   udp-class-bitmap (exact local/shared size-class occupancy bitmaps),
-//!   udp-reverse-compact (reuse the emptied packet batch allocation as a return record).
+//!   udp-reverse-compact (reuse the emptied packet batch allocation as a return record),
+//!   udp-wake-isolated (128-byte isolation of sender ready and arm words).
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
 //!   TIDE_AOI_BATCH 0 (default), 32 or 64 contiguous candidate lanes
@@ -54,6 +55,7 @@
 //!   TIDE_TX_RING_COALESCE off (default) or on (one wake notification per nonempty ready epoch)
 //!   TIDE_TX_RING_FUSED_WAKE off (default) or on (sparse+gated, <=63 lanes, fused arm and ready bits)
 //!   TIDE_TX_RING_GROUP_SEND off (default) or on (Linux, both consumer bursts, adjacent same-socket contiguous groups)
+//!   TIDE_TX_RING_QUANTUM 4 (default), 8, 16, or adaptive (16/8/4 by ready-lane count)
 //!   TIDE_TX_RING_PUBLISH 1 (default) or 2..4 (stage and publish bounded batch prefixes)
 //!   TIDE_TX_RING_RETRY_NOTIFY 1..1024 (default 1), notify every N full-ring retries
 //!   TIDE_TX_RING_DRAIN_ONCE off (default) or on (fixed published targets after joined fan-out)
