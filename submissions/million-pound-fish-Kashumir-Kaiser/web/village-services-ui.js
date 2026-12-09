@@ -1,6 +1,7 @@
 // Market procurement uses authoritative board snapshots and the existing
 // revision-bound creel selector. No periodic server broadcasts.
 import data from './village-services.json' with {type:'json'};
+import starter from './starter-economy.json' with {type:'json'};
 import {speciesById} from './fish-visuals.js';
 export const VILLAGES=data.villages,WINDOW_TICKS=data.window_ticks;
 const U32=0xffffffff,integer=(v,max)=>Number.isInteger(v)&&v>=0&&v<=max;
@@ -17,14 +18,14 @@ export function offerState(board,offer,fish,licensed){
  return {ready:!claimed&&licensed&&points>=offer.required&&fish?.[2]===id,reason,id,claimed};
 }
 export function createVillageUI($,send,deliver,clock=()=>performance.now()){
- let region=0,active=false,board=null,request=0,pendingRead=null,pendingDelivery=null,fish=null,tradePending=false,inventory=null,tick=0,lastWindow=-1,stamp='';
+ let region=0,localVillage=null,active=false,board=null,request=0,pendingRead=null,pendingDelivery=null,fish=null,tradePending=false,inventory=null,tick=0,lastWindow=-1,stamp='';
  function render(){
   if(!active)return;
-  const v=VILLAGES[region],points=board?.standing[region],key=JSON.stringify([region,board,!!inventory?.boat,fish,tradePending,!!pendingRead,!!pendingDelivery]);
+  const v=VILLAGES[region],local=region===0?starter.villages[localVillage]:null,points=board?.standing[region],key=JSON.stringify([region,localVillage,board,!!inventory?.boat,fish,tradePending,!!pendingRead,!!pendingDelivery]);
   if(key===stamp)return;stamp=key;
-  $('market-identity').textContent=v.merchant+' · '+v.role;
-  $('market-heading').textContent=v.market;
-  $('market-description').textContent=v.specialty;
+  $('market-identity').textContent=(local??v).merchant+' · '+(local??v).role;
+  $('market-heading').textContent=(local??v).market;
+  $('market-description').textContent=local?.description??v.specialty;
   $('village-standing').textContent=points===undefined?'Reading local standing…':standingTitle(points)+' · '+points+' / '+data.standing_cap+' standing';
   $('village-standing-bar').style.transform='scaleX('+((points??0)/data.standing_cap)+')';
   $('village-region-stats').textContent=board?VILLAGES.map(w=>w.name+' '+board.standing[w.region]).join(' · '):'';
@@ -73,7 +74,7 @@ export function createVillageUI($,send,deliver,clock=()=>performance.now()){
   if(w>lastWindow&&!pendingDelivery&&!pendingRead)load();
  }
  function close(){active=false;board=null;pendingRead=null;pendingDelivery=null;fish=null;tradePending=false;stamp='';}
- function open(r,m,t){close();if(!VILLAGES[r])return;active=true;region=r;inventory=m;tick=t;lastWindow=-1;$('village-feedback').textContent='';load();update(t);}
+ function open(r,m,t,local=null){close();if(!VILLAGES[r])return;active=true;region=r;localVillage=local;inventory=m;tick=t;lastWindow=-1;$('village-feedback').textContent='';load();update(t);}
  $('village-refresh').onclick=()=>{if(!pendingRead&&!pendingDelivery)load();};
  return {open,close,reset:close,receive,notice,tick:update,submit,
   inventory(m){inventory=m;render();},selection(f,p){fish=f;tradePending=p;render();}
