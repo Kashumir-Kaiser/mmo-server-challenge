@@ -1,7 +1,7 @@
 //! Stable subject phases and cache-friendly visibility snapshots.
 use crate::{game::{Player,PlayerCold}, kernels::{Dispatch, LANES}};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap,HashSet};
 use tide::proto::*;
 
 const SIDE: usize = 400;
@@ -646,6 +646,44 @@ fn encode_state_record(p:Record)->[u8;13] {
     wire
 }
 
+// Geometry depends on coordinates, the immutable subject snapshot, and
+// the due phase, not the viewer's identity or previous membership.
+// Share only bit-identical coordinates: no quantization or fuzzy reuse.
+#[derive(Clone,Copy)]
+struct GeometryBlock {
+    base:usize,
+    len:u8,
+    phase:u8,
+    outer:u16,
+    entry:u16,
+    use_group:bool,
+}
+#[derive(Clone,Copy)]
+struct GeometryPlan {start:usize,end:usize,candidates:usize}
+#[derive(Default)]
+struct SharedGeometry {
+    tick:Option<u32>,
+    counts:HashMap<u64,usize>,
+    plans:HashMap<u64,GeometryPlan>,
+    blocks:Vec<GeometryBlock>,
+}
+const MAX_SHARED_BLOCKS:usize=262_144;
+const MAX_SHARED_PLANS:usize=16_384;
+#[derive(Clone,Copy)]
+struct SharedThreshold(usize);
+impl Default for SharedThreshold {
+    fn default()->Self {
+        let n=std::env::var("TIDE_SHARED_AOI").ok().map(|v|v.parse::<usize>()
+            .expect("TIDE_SHARED_AOI integer")).unwrap_or(0);
+        assert!(n==0||(2..=64).contains(&n),"TIDE_SHARED_AOI must be 0 or 2..=64");
+        Self(n)
+    }
+}
+#[inline]
+fn position_key(x:f32,y:f32)->u64 {
+    ((x.to_bits() as u64)<<32)|y.to_bits() as u64
+}
+
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -669,6 +707,8 @@ pub struct Grid {
     membership: MembershipMode,
     word_fast:WordFast,
     cell_bounds: CellBounds,
+    shared_threshold:SharedThreshold,
+    shared:SharedGeometry,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
     keys: Vec<u32>,
@@ -692,6 +732,9 @@ impl Grid {
         }, self.membership.name())
     }
 
+    pub(crate) fn shared_threshold(&self)->usize {self.shared_threshold.0}
+    #[cfg(test)]
+    pub(crate) fn force_shared(&mut self,n:usize){self.shared_threshold=SharedThreshold(n);self.shared.tick=None;}
     pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
     pub(crate) fn prefetch_distance(&self)->usize {self.gather_prefetch.0}
     pub(crate) fn parallel_threshold(&self)->usize{self.snapshot_parallel.0}
@@ -733,11 +776,13 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_cell_bounds(&mut self,on:bool) {
         self.cell_bounds=if on {CellBounds::On}else{CellBounds::Off};
+        self.shared.tick=None;
     }
     #[cfg(test)]
     pub(crate) fn force_membership(&mut self, name: &str) -> bool {
         if let Some(mode) = MembershipMode::select(name) {
             self.membership = mode;
+            self.shared.tick=None;
             true
         } else { false }
     }
@@ -854,6 +899,7 @@ impl Grid {
     }
     pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
         debug_assert_eq!(players.len(),cold.len());
+        self.shared.tick=None;
         let mut packed_active=false;
         if matches!(self.record_mode,GridRecord::Packed) {
             self.packed.clear();
@@ -965,6 +1011,19 @@ impl Grid {
 
 fn cell(v: f32) -> u32 {
     ((v / 25.) as u32).min(SIDE as u32 - 1)
+}
+
+// Interleave the two nine-bit cell coordinates. No loss of precision in
+// the ordering key, and no effect on authoritative positions or visibility.
+#[inline]
+pub(crate) fn spatial_order(x:f32,y:f32)->u32 {
+    fn spread(mut n:u32)->u32 {
+        n=(n|(n<<8))&0x00ff00ff;
+        n=(n|(n<<4))&0x0f0f0f0f;
+        n=(n|(n<<2))&0x33333333;
+        (n|(n<<1))&0x55555555
+    }
+    spread(cell(x))|(spread(cell(y))<<1)
 }
 
 // One set is owned by exactly one stable subject phase. Dividing an ID by
@@ -1312,29 +1371,53 @@ pub struct View {
     pub runs: Vec<std::ops::Range<usize>>,
     pub tail: Vec<u8>,
 }
-impl View {
-    pub(crate) fn build(
-        &mut self,
-        p: &Player,
-        cold:&[Option<PlayerCold>],
-        grid: &Grid,
-        tick: u32,
-    ) -> usize {
-        self.runs.clear();
-        self.tail.clear();
-        self.due_next.clear();
-        self.left.clear();
+impl Grid {
+    pub(crate) fn prepare_shared(&mut self,tick:u32) {
+        let threshold=self.shared_threshold.0;
+        if threshold==0{return;}
+        let mut cache=std::mem::take(&mut self.shared);
+        cache.tick=None;cache.counts.clear();cache.plans.clear();cache.blocks.clear();
+        for (&x,&y) in self.xs.iter().zip(&self.ys) {
+            *cache.counts.entry(position_key(x,y)).or_insert(0)+=1;
+        }
+        // Stable snapshot order selects which groups get the bounded
+        // cache. Uncached groups use the exact same streaming scan.
+        for (&x,&y) in self.xs.iter().zip(&self.ys) {
+            let key=position_key(x,y);
+            if cache.counts.remove(&key).unwrap_or(0)<threshold{continue;}
+            if cache.plans.len()>=MAX_SHARED_PLANS||cache.blocks.len()>=MAX_SHARED_BLOCKS{break;}
+            let start=cache.blocks.len();
+            let mut overflow=false;
+            let candidates=self.scan_geometry(x,y,tick,|block|{
+                if cache.blocks.len()<MAX_SHARED_BLOCKS {cache.blocks.push(block);}
+                else{overflow=true;}
+            });
+            if overflow{cache.blocks.truncate(start);break;}
+            cache.plans.insert(key,GeometryPlan{start,end:cache.blocks.len(),candidates});
+        }
+        cache.counts.clear();
+        cache.tick=Some(tick);self.shared=cache;
+    }
+    #[inline]
+    fn shared_geometry(&self,x:f32,y:f32,tick:u32)->Option<(usize,&[GeometryBlock])> {
+        if self.shared_threshold.0==0||self.shared.tick!=Some(tick){return None;}
+        let plan=self.shared.plans.get(&position_key(x,y))?;
+        Some((plan.candidates,&self.shared.blocks[plan.start..plan.end]))
+    }
+    // One geometry iterator is shared by cached and uncached viewers.
+    // It yields only nonempty masks, in original phase/row/block order.
+    #[inline]
+    fn scan_geometry(&self,px:f32,py:f32,tick:u32,mut visit:impl FnMut(GeometryBlock))->usize {
         let mut candidates = 0;
         let due = tick as usize % PHASES;
-        let bounded=grid.cell_bounds.enabled();
-        let (cx,cy)=if bounded {(cell(p.x) as usize,cell(p.y) as usize)}else{(0,0)};
-        let near=Window::new(p.x,p.y,50.);
-        let far=Window::new(p.x,p.y,155.);
+        let bounded=self.cell_bounds.enabled();
+        let (cx,cy)=if bounded {(cell(px) as usize,cell(py) as usize)}else{(0,0)};
+        let near=Window::new(px,py,50.);
+        let far=Window::new(px,py,155.);
         for phase in 0..PHASES {
             let is_due = phase == due;
             let Window{lo,hi,ly,hy,radius_sq}=if is_due {far}else{near};
-            let known = &mut self.known[phase];
-            for row in grid.scan_rows(phase,ly,hy) {
+            for row in self.scan_rows(phase,ly,hy) {
                 let y=row%SIDE;
                 let mut full=None;
                 let (a,b)=if bounded {
@@ -1348,9 +1431,9 @@ impl View {
                         let (lo,hi)=(lo.max(left),hi.min(right));
                         if lo>hi {continue;}
                         full=full_columns(cx,band.full);
-                        grid.range(row,lo,hi)
-                    } else {grid.range(row,lo,hi)}
-                } else {grid.range(row,lo,hi)};
+                        self.range(row,lo,hi)
+                    } else {self.range(row,lo,hi)}
+                } else {self.range(row,lo,hi)};
                 candidates += b - a;
                 let mut spans=[(a,b,false),(b,b,false),(b,b,false)];
                 let mut span_count=1;
@@ -1358,12 +1441,12 @@ impl View {
                 // a second prefix lookup. Do not split them.
                 if b-a>=LANES {
                     if let Some((left,right))=full {
-                        let first=grid.keys[a] as usize%SIDE;
-                        let last=grid.keys[b-1] as usize%SIDE;
+                        let first=self.keys[a] as usize%SIDE;
+                        let last=self.keys[b-1] as usize%SIDE;
                         if first>=left && last<=right {
                             spans[0].2=true;
                         } else if first<=right && last>=left {
-                            let (fa,fb)=grid.range(row,left,right);
+                            let (fa,fb)=self.range(row,left,right);
                             let fa=fa.clamp(a,b);
                             let fb=fb.clamp(fa,b);
                             if fa<fb {
@@ -1378,10 +1461,10 @@ impl View {
                 let mut base = start;
                 while base < stop {
                     let mut use_group=false;
-                    let width=if grid.membership==MembershipMode::Word {
+                    let width=if self.membership==MembershipMode::Word {
                         LANES-base%LANES
-                    } else if grid.membership==MembershipMode::WordRuns {
-                        let group=grid.word_runs[base];
+                    } else if self.membership==MembershipMode::WordRuns {
+                        let group=self.word_runs[base];
                         use_group=group.len as usize>=WORD_RUN_MIN && group.len as usize<=stop-base;
                         if use_group {group.len as usize}else{group.fallback as usize}
                     } else {LANES};
@@ -1390,69 +1473,102 @@ impl View {
                         let bits=all_lanes(end_at-base);
                         (bits,bits)
                     } else {
-                        grid.kernel.masks(
-                            &grid.xs[base..end_at], &grid.ys[base..end_at],
-                            p.x, p.y, radius_sq,
+                        self.kernel.masks(
+                            &self.xs[base..end_at], &self.ys[base..end_at],
+                            px, py, radius_sq,
                         )
                     };
-                    if outer != 0 {
-                        if grid.membership == MembershipMode::Lanes {
-                            // Original per-lane construction, retained for A/B.
-                            let mut remaining = outer;
-                            while remaining != 0 {
-                                let lane = remaining.trailing_zeros() as usize;
-                                let bit = 1u16 << lane;
-                                remaining &= remaining - 1;
-                                let i = base + lane;
-                                let id = grid.ids[i];
-                                if id == p.id { continue; }
-                                let fresh = if is_due {
-                                    let fresh = !known.contains(id);
-                                    if fresh && entry & bit == 0 { continue; }
-                                    self.due_next.insert(id);
-                                    fresh
-                                } else { known.insert(id) };
-                                if fresh {
-                                    grid.append_info(cold,i,&mut self.events);
-                                }
-                                append_run(&mut self.runs,i,i+1);
-                            }
-                        } else {
-                            // All word blocks were checked at grid rebuild. Word
-                            // mode is constructible only after detecting BMI2.
-                            #[cfg(target_arch = "x86_64")]
-                            let (visible,mut fresh) = if use_group {
-                                unsafe {word_dispatch(grid.word_fast.0,grid.word_runs[base].block(),end_at-base,p.id,phase,
-                                    outer,entry,is_due,known,&mut self.due_next)}
-                            } else if grid.membership == MembershipMode::Word &&
-                                base % LANES == 0 && end_at - base == LANES &&
-                                grid.word_blocks[base / LANES].bits != 0
-                            {
-                                unsafe {word_dispatch(grid.word_fast.0,grid.word_blocks[base/LANES],end_at-base,p.id,phase,
-                                    outer,entry,is_due,known,&mut self.due_next)}
-                            } else {
-                                portable_membership(grid.membership==MembershipMode::Grouped,
-                                    &grid.ids[base..end_at],p.id,outer,entry,
-                                    is_due,known,&mut self.due_next)
-                            };
-                            #[cfg(not(target_arch = "x86_64"))]
-                            let (visible,mut fresh) = portable_membership(grid.membership==MembershipMode::Grouped,
-                                &grid.ids[base..end_at],p.id,outer,entry,
-                                is_due,known,&mut self.due_next);
-                            while fresh != 0 {
-                                let lane = fresh.trailing_zeros() as usize;
-                                fresh &= fresh - 1;
-                                let i = base + lane;
-                                grid.append_info(cold,i,&mut self.events);
-                            }
-                            append_mask(&mut self.runs,base,visible);
-                        }
+                    if outer!=0 {
+                        visit(GeometryBlock{base,len:(end_at-base) as u8,phase:phase as u8,outer,entry,use_group});
                     }
                     base = end_at;
                 }
                 }
             }
         }
+        candidates
+    }
+}
+
+impl View {
+    #[inline]
+    fn apply_geometry(&mut self,self_id:u32,cold:&[Option<PlayerCold>],grid:&Grid,
+                      tick:u32,block:GeometryBlock) {
+        let GeometryBlock{base,len,phase,outer,entry,use_group}=block;
+        let phase=phase as usize;
+        let end_at=base+len as usize;
+        let is_due=phase==tick as usize%PHASES;
+        let known=&mut self.known[phase];
+        if grid.membership == MembershipMode::Lanes {
+            // Original per-lane construction, retained for A/B.
+            let mut remaining = outer;
+            while remaining != 0 {
+                let lane = remaining.trailing_zeros() as usize;
+                let bit = 1u16 << lane;
+                remaining &= remaining - 1;
+                let i = base + lane;
+                let id = grid.ids[i];
+                if id == self_id { continue; }
+                let fresh = if is_due {
+                    let fresh = !known.contains(id);
+                    if fresh && entry & bit == 0 { continue; }
+                    self.due_next.insert(id);
+                    fresh
+                } else { known.insert(id) };
+                if fresh {
+                    grid.append_info(cold,i,&mut self.events);
+                }
+                append_run(&mut self.runs,i,i+1);
+            }
+        } else {
+            // All word blocks were checked at grid rebuild. Word
+            // mode is constructible only after detecting BMI2.
+            #[cfg(target_arch = "x86_64")]
+            let (visible,mut fresh) = if use_group {
+                unsafe {word_dispatch(grid.word_fast.0,grid.word_runs[base].block(),end_at-base,self_id,phase,
+                    outer,entry,is_due,known,&mut self.due_next)}
+            } else if grid.membership == MembershipMode::Word &&
+                base % LANES == 0 && end_at - base == LANES &&
+                grid.word_blocks[base / LANES].bits != 0
+            {
+                unsafe {word_dispatch(grid.word_fast.0,grid.word_blocks[base/LANES],end_at-base,self_id,phase,
+                    outer,entry,is_due,known,&mut self.due_next)}
+            } else {
+                portable_membership(grid.membership==MembershipMode::Grouped,
+                    &grid.ids[base..end_at],self_id,outer,entry,
+                    is_due,known,&mut self.due_next)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let (visible,mut fresh) = portable_membership(grid.membership==MembershipMode::Grouped,
+                &grid.ids[base..end_at],self_id,outer,entry,
+                is_due,known,&mut self.due_next);
+            while fresh != 0 {
+                let lane = fresh.trailing_zeros() as usize;
+                fresh &= fresh - 1;
+                let i = base + lane;
+                grid.append_info(cold,i,&mut self.events);
+            }
+            append_mask(&mut self.runs,base,visible);
+        }
+    }
+    pub(crate) fn build(
+        &mut self,
+        p: &Player,
+        cold:&[Option<PlayerCold>],
+        grid: &Grid,
+        tick: u32,
+    ) -> usize {
+        self.runs.clear();
+        self.tail.clear();
+        self.due_next.clear();
+        self.left.clear();
+        let due=tick as usize%PHASES;
+        let candidates=if let Some((candidates,blocks))=grid.shared_geometry(p.x,p.y,tick) {
+            for &block in blocks {self.apply_geometry(p.id,cold,grid,tick,block);}
+            candidates
+        }else{
+            grid.scan_geometry(p.x,p.y,tick,|block|self.apply_geometry(p.id,cold,grid,tick,block))
+        };
         self.known[due].departures(&self.due_next, due, &mut self.left);
         std::mem::swap(&mut self.known[due], &mut self.due_next);
         for ids in self.left.chunks(300) {

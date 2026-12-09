@@ -241,12 +241,12 @@ fn step_cached_tile(tile:&mut crate::movement::MoveTile,rows:&mut[Option<Player>
 // Weighted splits preserve contiguous ownership and require no unsafe
 // aliasing, job queue locks or per-viewer task allocation.
 #[derive(Clone,Copy,Debug)]
-enum FanoutMode { Rayon, Fine, Weighted }
+enum FanoutMode { Rayon, Fine, Weighted, Spatial }
 impl Default for FanoutMode {
     fn default()->Self {
         match std::env::var("TIDE_FANOUT").as_deref().unwrap_or("rayon") {
-            "rayon"=>Self::Rayon,"fine"=>Self::Fine,"weighted"=>Self::Weighted,
-            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine or weighted"),
+            "rayon"=>Self::Rayon,"fine"=>Self::Fine,"weighted"=>Self::Weighted,"spatial"=>Self::Spatial,
+            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine, weighted or spatial"),
         }
     }
 }
@@ -271,6 +271,21 @@ where F:Fn(usize,&mut View)->(u64,usize)+Sync {
         ||weighted_fanout(right,&prefix[split..],base+split,target,process),
     );
     add_totals(a,b)
+}
+
+// Sort disjoint mutable viewer references, not the authoritative rows.
+// Morton order groups adjacent spatial cells (even across subject phases)
+// into nearby Rayon tasks. Each live viewer has exactly one reference;
+// no raw-pointer permutation, mutex or per-viewer allocation.
+fn spatial_fanout<F>(players:&[Option<Player>],views:&mut[View],process:&F)->(u64,usize)
+where F:Fn(usize,&mut View)->(u64,usize)+Sync {
+    debug_assert_eq!(players.len(),views.len());
+    let mut order:Vec<_>=views.iter_mut().zip(players).enumerate().filter_map(|(slot,(v,p))|{
+        let p=p.as_ref()?;
+        Some((crate::view::spatial_order(p.x,p.y),slot,v))
+    }).collect();
+    order.par_sort_unstable_by_key(|(key,slot,_)|(*key,*slot));
+    order.into_par_iter().with_min_len(8).map(|(_,slot,v)|process(slot,v)).reduce(||(0,0),add_totals)
 }
 
 pub struct World {
@@ -318,7 +333,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -704,6 +719,7 @@ impl World {
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
             FanoutMode::Fine=>self.views.par_iter_mut().with_max_len(32).enumerate()
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
+            FanoutMode::Spatial=>spatial_fanout(players,&mut self.views,&process),
             FanoutMode::Weighted=>{
                 self.fanout_prefix.clear();
                 self.fanout_prefix.push(0);
@@ -739,6 +755,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         w.simulate();
         let sim_done = Instant::now();
         w.grid.rebuild(&w.players,&w.cold);
+        w.grid.prepare_shared(w.tick);
         let grid_done = Instant::now();
         let (b, c) = w.fanout(&stats);
         let fan_done = Instant::now();
@@ -803,6 +820,76 @@ mod tests {
         assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),vec![2]);
         assert!(w.grid.chat_near(&w.players,1,5000.,5000.,0).is_empty());
     }
+    #[test]
+    fn shared_exact_geometry_preserves_individual_membership_and_self_exclusion() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for id in 0..160u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+            let p=w.players[id as usize].as_mut().unwrap();
+            p.x=5000.+(id%7) as f32*25.;p.y=5000.+(id%3) as f32*20.;
+            p.layer=(id%4) as u8;
+        }
+        for mode in ["lanes","mask","grouped","word","word-runs"] {
+            if !w.grid.force_membership(mode){continue;}
+            for bounds in [false,true] {
+                w.grid.force_cell_bounds(bounds);
+                let mut exact:Vec<_>=(0..12).map(|_|View::default()).collect();
+                let mut cached:Vec<_>=(0..12).map(|_|View::default()).collect();
+                for tick in 0..12u32 {
+                    // Distinct earlier histories; then exact coincident
+                    // positions, movement, one adjacent float and churn.
+                    for (i,p) in w.players.iter_mut().enumerate().take(12) {
+                        let p=p.as_mut().unwrap();
+                        p.x=if tick<4{5000.+i as f32*15.}else if i==11{
+                            f32::from_bits(5000f32.to_bits()+1)
+                        }else{5000.};
+                        p.y=if tick<4{5000.+(i%3) as f32*25.}else{5000.};
+                    }
+                    w.grid.force_shared(0);
+                    w.grid.rebuild(&w.players,&w.cold);
+                    let mut counts=[0usize;12];
+                    for i in 0..12 {
+                        exact[i].events.clear();
+                        counts[i]=exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    }
+                    w.grid.force_shared(2);w.grid.prepare_shared(tick);
+                    for i in 0..12 {
+                        cached[i].events.clear();
+                        let n=cached[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                        assert_eq!(n,counts[i]);
+                        assert_eq!(cached[i].events,exact[i].events,"mode={mode} bounds={bounds} tick={tick} viewer={i}");
+                        assert_eq!(cached[i].runs,exact[i].runs);
+                        assert_eq!(cached[i].tail,exact[i].tail);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_fanout_visits_each_live_slot_once_after_churn() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for id in 0..123u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+            let p=w.players[id as usize].as_mut().unwrap();
+            p.x=((id*7919)%10001) as f32;p.y=((id*5171)%10001) as f32;
+        }
+        for conn in (0..123u32).step_by(3){w.event(NetEv::Close{conn});}
+        for conn in 1000..1019u32{w.join(conn,peer.clone(),format!("Test{conn}"));}
+        let total=spatial_fanout(&w.players,&mut w.views,&|slot,v|{
+            assert_eq!(v.work_hint,0);
+            v.work_hint=slot as u64+1;(1,slot)
+        });
+        let mut expect=(0,0);
+        for (slot,(p,v)) in w.players.iter().zip(&w.views).enumerate(){
+            if p.is_some(){assert_eq!(v.work_hint,slot as u64+1);expect.0+=1;expect.1+=slot;}
+            else{assert_eq!(v.work_hint,0);}
+        }
+        assert_eq!(total,expect);
+    }
+
     #[test]
     fn cell_bands_preserve_visibility_events_and_hysteresis() {
         let mut w=World::new(42,TerrainMap::open());

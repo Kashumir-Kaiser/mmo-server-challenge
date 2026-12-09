@@ -19,7 +19,7 @@ ROOT = ENTRY.parents[1]
 DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_CELL_BOUNDS": "off",
-           "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon",
+           "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon", "TIDE_SHARED_AOI": "0",
            "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_RX_IDLE_INDEX": "off", "TIDE_RX_BATCH_CLOCK": "off", "TIDE_RX_READY_ONLY": "off", "TIDE_GRID_PARALLEL": "0", "TIDE_WORD_FAST": "off"}
 PROFILES = {
     "default": {},
@@ -115,6 +115,11 @@ PROFILES = {
     "sim-persistent-parallel": {"TIDE_SIM_ITER": "persistent-parallel"},
     "fanout-fine": {"TIDE_FANOUT": "fine"},
     "fanout-weighted": {"TIDE_FANOUT": "weighted"},
+    "fanout-spatial": {"TIDE_FANOUT": "spatial"},
+    "shared-aoi-2": {"TIDE_SHARED_AOI": "2"},
+    "shared-aoi-4": {"TIDE_SHARED_AOI": "4"},
+    "shared-aoi-8": {"TIDE_SHARED_AOI": "8"},
+    "shared-aoi-spatial": {"TIDE_SHARED_AOI": "4", "TIDE_FANOUT": "spatial", "TIDE_GRID_LOOKUP": "bitmap", "TIDE_CELL_BOUNDS": "on"},
     "core-combined": {"TIDE_SIM_ITER": "adaptive", "TIDE_FANOUT": "weighted",
                       "TIDE_GRID_RECORD": "incremental", "TIDE_INFO_CACHE": "on", "TIDE_CELL_BOUNDS": "on"},
     "membership-lanes": {"TIDE_MEMBERSHIP": "lanes"},
