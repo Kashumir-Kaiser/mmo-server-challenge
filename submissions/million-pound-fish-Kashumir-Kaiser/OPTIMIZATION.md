@@ -204,6 +204,10 @@ python3 tools/bolt.py --pgo-profile /absolute/path/to/matching/merged.profdata -
 
 BOLT training, rewriting and evaluation are deferred to the cloud. Rebuild with the same settings as the PGO profile when combining the two.
 
+## V1 continuation: lazy quest progress storage
+
+- Structural optimization: untouched quest books hold an optional pointer, active mask and unlock/permit counters instead of an inline 48-entry progress array. An immutable default array supplies snapshot/prerequisite/completion reads, and successful accept/claim or explicit developer/test mutation allocates private progress. Invalid interactions and catch/gear events with no active quests do not allocate. Active quest credit keeps the existing bitset iteration and mutation logic, including repeat generations/cooldowns. No quest/reward/availability change. For accounts with no quest progress this removes 48 progress records from their account row (the original 12-byte Progress layout implies 576 bytes before alignment; actual size depends on compiler); progressed accounts pay one separate allocation and pointer indirection. Compare this commit to its parent for structural A/B. Source regression covers shared read defaults, rejected interaction, isolated mutation and reset; native tests deferred.
+
 ## Validation
 
 Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.
