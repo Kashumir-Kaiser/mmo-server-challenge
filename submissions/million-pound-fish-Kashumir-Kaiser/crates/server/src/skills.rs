@@ -108,6 +108,8 @@ pub fn learned(book:&crate::quest::Book,p:&crate::progression::Record)->u32{
     }
     mask
 }
+// A combo requires the original technique's native quality gate too.
+pub fn combo_quality(id:u8,quality:u16)->bool{quality>0&&definition(id).is_some_and(|s|quality>=s.quality)}
 pub fn is_crew_score(id:u8)->bool{definition(id).is_some_and(|s|s.effect==Effect::CrewScore)}
 pub fn check_context(id:u8,advanced:bool,opening:bool)->Result<(),&'static str>{
     let s=definition(id).ok_or("Unknown technique.")?;
