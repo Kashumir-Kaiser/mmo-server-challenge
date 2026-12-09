@@ -1,3 +1,4 @@
+import {duelPresentation} from './duel-ui.js';
 // Presentation only. The server independently validates all check logs.
 import { sequence, needle, quality, checkLimit, MEMORY_HIDE_TICK, MEMORY_INPUT_TICK } from "./check.js";
 import {fishName,speciesById} from "./fish-visuals.js";
@@ -43,6 +44,7 @@ export function crewRows(members,me,nameFor){
   return [...members].sort((a,b)=>b[2]-a[2]).map(([id,role,score])=>({id,name:id===me?"You":nameFor(id),role:["","Owner","Helper","Intruder"][role]||"Angler",score,share:total?score/total:0,self:id===me}));
 }
 export function resultPresentation(m,me,nameFor){
+  if(m.type==='duel_result')return duelPresentation(m,nameFor);
   if(m.type==="ended")return {tone:m.text.includes("snapped")?"loss":"neutral",title:m.text.includes("snapped")?"Line snapped":"Line ended",detail:m.text,weight:null,score:null};
   const win=m.winner===me;
   return {tone:win?"win":"share",title:win?(m.weight===1000000?"LEGEND LANDED":roamerBySpecies(m.species)?"GIANT LANDED":"Catch secured"):"Catch landed",detail:win?"Added to your creel":nameFor(m.winner)+" landed it · "+m.cash.toLocaleString()+" coins for you",weight:m.weight,score:m.score};
@@ -78,17 +80,17 @@ export function createFishingUI($,drawPortrait){
     hud.classList.toggle("legend",boss);
     const rule=$("fight-boss-rule");rule.hidden=!regional&&!roamer;rule.textContent=roamer?.phases[m.phase]?.description??bossPhase(m)?.description??'';
     const species=speciesById(m.species);
-    $("fight-title").textContent=species?.name??(boss?"Million-Pound Fish":"Fish on the line");
+    $("fight-title").textContent=m.duel?"Precision duel":species?.name??(boss?"Million-Pound Fish":"Fish on the line");
     hud.dataset.rarity=species?.rarity??"";
-    $("fight-weight").textContent=m.weight.toLocaleString()+" lb";
-    $("fight-pulls").textContent=m.combat?m.remaining+" stamina":m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
+    $("fight-weight").textContent=m.duel?"Equal tackle":m.weight.toLocaleString()+" lb";
+    $("fight-pulls").textContent=m.duel?"Round "+(5-m.remaining)+" / 4":m.combat?m.remaining+" stamina":m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
     $("fight-phases").hidden=!boss;
     phases.forEach((p,i)=>{p.textContent=roamer?.phases[i].name??regional?.phases[i].name??['Sounding','Crosscurrent','Final ascent'][i];p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
     const rows=crewRows(m.members,me,nameFor).map(r=>{
       const row=document.createElement("li");
       row.className="crew-card";row.dataset.role=r.role.toLowerCase();
       const label=document.createElement("span"),score=document.createElement("b"),bar=document.createElement("i");
-      label.textContent=r.name+" · "+r.role;score.textContent=r.score.toLocaleString();
+      label.textContent=r.name+" · "+(m.duel?"Duelist":r.role);score.textContent=r.score.toLocaleString();
       row.title=label.textContent+" · "+score.textContent+" contribution points";
       bar.style.width=(r.share*100)+"%";bar.setAttribute("aria-hidden","true");
       row.append(label,score,bar);return row;
