@@ -3150,6 +3150,57 @@ mod tests {
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="association_board"&&v["request"]==7&&v["rows"][1]==json!([1,2,0,0,0,1])));
     }
     #[test]
+    fn trades_require_dual_current_consent_and_settle_both_wallets_once(){
+        let mut g=Fishery::default();let mut rng=SplitMix64(445);let at=dock();
+        for id in 1..=3{
+            g.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=g.tokens[&id].clone();let a=g.accounts.get_mut(&key).unwrap();
+            a.first_fish=FirstFish::Complete;a.cash=100;a.material=10;a.bag_revision=7;
+            a.bag=vec![(10000,2200,18),(100*id,10*id,id as u8)];
+        }
+        let keys=[g.tokens[&1].clone(),g.tokens[&2].clone()];
+        g.act(1,at,Some(Place{x:at.x+41.,..at}),Action::TradeInvite{target:2,request:1},0,false,&mut rng);
+        assert!(g.trades.current(1,0).is_none());
+        g.act(1,at,Some(at),Action::TradeInvite{target:2,request:2},100,false,&mut rng);
+        let trade=g.trades.current(1,100).unwrap().id;
+        g.act(1,at,Some(at),Action::TradeAnswer{target:2,trade,revision:1,accept:true,request:3},120,false,&mut rng);
+        assert!(!g.trades.current(1,120).unwrap().accepted);
+        g.act(2,at,Some(at),Action::TradeAnswer{target:1,trade,revision:1,accept:true,request:1},121,false,&mut rng);
+        let offer=|target,revision,coins,materials,index,request|Action::TradeOffer{target,trade,revision,coins,materials,fish:Some(crate::trade::Selection{revision:7,index}),request};
+        g.act(1,at,Some(at),offer(2,2,10,2,1,4),140,false,&mut rng);assert_eq!(g.trades.current(1,140).unwrap().revision,2);
+        g.act(1,at,Some(at),offer(2,2,10,2,0,5),160,false,&mut rng);
+        g.act(2,at,Some(at),offer(1,3,30,3,0,2),161,false,&mut rng);
+        g.act(1,at,Some(at),Action::TradeConfirm{target:2,trade,revision:4,request:6},180,false,&mut rng);
+        assert_eq!(g.accounts[&keys[0]].cash,100);
+        g.act(2,at,Some(at),offer(1,4,20,3,0,3),181,false,&mut rng);
+        assert_eq!(g.trades.current(1,181).unwrap().confirmed,[false;2]);
+        g.act(1,at,Some(at),Action::TradeConfirm{target:2,trade,revision:4,request:7},200,false,&mut rng);
+        assert_eq!(g.trades.current(1,200).unwrap().confirmed,[false;2]);
+        g.act(1,at,Some(at),Action::TradeConfirm{target:2,trade,revision:5,request:8},220,false,&mut rng);
+        g.act(2,at,Some(at),Action::TradeConfirm{target:1,trade,revision:5,request:4},221,false,&mut rng);
+        assert!(g.trades.current(1,221).is_none());
+        let a=&g.accounts[&keys[0]];let b=&g.accounts[&keys[1]];
+        assert_eq!((a.cash,b.cash,a.material,b.material,a.bag_revision,b.bag_revision),(110,90,11,9,8,8));
+        assert_eq!(a.bag,vec![(10000,2200,18),(200,20,2)]);assert_eq!(b.bag,vec![(10000,2200,18),(100,10,1)]);
+        assert_eq!((a.progression.xp,b.progression.xp),(0,0));assert_eq!((a.species_seen,b.species_seen),(0,0));
+        g.act(2,at,Some(at),Action::TradeConfirm{target:1,trade,revision:5,request:5},241,false,&mut rng);
+        assert_eq!(g.accounts[&keys[0]].cash,110);
+        g.act(1,at,Some(at),Action::TradeInvite{target:2,request:9},300,false,&mut rng);
+        let trade=g.trades.current(1,300).unwrap().id;
+        g.act(2,at,Some(at),Action::TradeAnswer{target:1,trade,revision:1,accept:true,request:6},301,false,&mut rng);
+        g.act(1,at,Some(at),Action::TradeOffer{target:2,trade,revision:2,coins:10,materials:0,fish:Some(crate::trade::Selection{revision:8,index:0}),request:10},320,false,&mut rng);
+        g.act(1,at,Some(at),Action::TradeConfirm{target:2,trade,revision:3,request:11},340,false,&mut rng);
+        g.accounts.get_mut(&keys[0]).unwrap().bag_revision=9;
+        g.act(2,at,Some(at),Action::TradeConfirm{target:1,trade,revision:3,request:7},341,false,&mut rng);
+        assert!(g.trades.current(1,341).is_none());assert_eq!(g.accounts[&keys[0]].cash,110);
+        g.act(1,at,Some(at),Action::TradeInvite{target:2,request:12},400,false,&mut rng);
+        assert!(g.trades.current(2,400).is_some());g.disconnect(1);
+        assert!(g.trades.current(2,400).is_none());
+        g.act(9,at,None,Action::Resume{token:Some(keys[0].clone())},401,false,&mut rng);
+        g.act(9,at,Some(at),Action::TradeInvite{target:2,request:13},402,false,&mut rng);
+        assert!(g.trades.current(9,402).is_none());assert_eq!(g.accounts[&keys[0]].cash,110);
+    }
+    #[test]
     fn crew_contract_charter_signatures_phases_and_claims_are_authoritative(){
         let mut game=Fishery::default();let mut rng=SplitMix64(444);
         let b=crate::bosses::definition(1).unwrap();let(x,y)=crate::bosses::position(b);
