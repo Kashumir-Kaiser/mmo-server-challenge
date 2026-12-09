@@ -68,7 +68,8 @@ GROUPS = {
         for k,storage in [("mask","dense"),("grouped","dense"),("grouped","adaptive")]
     ],
     "cell-bounds": [{"TIDE_CELL_BOUNDS": k} for k in ("off","on","subcell")],
-    "mem-storage": [{"TIDE_MEM_STORAGE": k} for k in ("dense","indexed","adaptive","window")],
+    "mem-storage": [{"TIDE_MEM_STORAGE": k} for k in ("dense","indexed","adaptive","window","tagged")],
+    "mem-departures": [{"TIDE_MEM_DEPARTURES": k} for k in ("reference","direct")],
     "word-fast": [{"TIDE_MEMBERSHIP": "word-runs","TIDE_WORD_FAST": k} for k in ("off","on")],
     "word-run-layout": [{"TIDE_MEMBERSHIP": "word-runs","TIDE_GRID_RECORD": "incremental","TIDE_GRID_LIVE": "on","TIDE_GRID_INCREMENTAL": "reuse","TIDE_GRID_LOOKUP": "persistent","TIDE_GRID_DIRTY_ROWS": "on","TIDE_WORD_RUN_LAYOUT": k} for k in ("flat","rows")],
     "movement": [

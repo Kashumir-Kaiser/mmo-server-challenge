@@ -2071,23 +2071,26 @@ const DENSE_WORDS:usize=DENSE_IDS as usize/PHASES/64;
 const SMALL_WORDS:usize=8;
 const ADAPTIVE_WORDS:usize=96;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum WordLayout { Dense, Indexed, Adaptive, Window }
+enum WordLayout { Dense, Indexed, Adaptive, Window, Tagged }
 impl WordLayout {
     fn configured()->Self {
         static MODE:std::sync::OnceLock<WordLayout>=std::sync::OnceLock::new();
         *MODE.get_or_init(||match std::env::var("TIDE_MEM_STORAGE").as_deref().unwrap_or("dense") {
-            "dense"=>Self::Dense,"indexed"=>Self::Indexed,"adaptive"=>Self::Adaptive,"window"=>Self::Window,
-            value=>panic!("unknown TIDE_MEM_STORAGE={value}; use dense, indexed, adaptive or window"),
+            "dense"=>Self::Dense,"indexed"=>Self::Indexed,"adaptive"=>Self::Adaptive,"window"=>Self::Window,"tagged"=>Self::Tagged,
+            value=>panic!("unknown TIDE_MEM_STORAGE={value}; use dense, indexed, adaptive, window or tagged"),
         })
     }
     fn name(self)->&'static str {
-        match self {Self::Dense=>"dense",Self::Indexed=>"indexed",Self::Adaptive=>"adaptive",Self::Window=>"window"}
+        match self {Self::Dense=>"dense",Self::Indexed=>"indexed",Self::Adaptive=>"adaptive",Self::Window=>"window",Self::Tagged=>"tagged"}
     }
 }
 
 struct Membership {
     // Dense: indexed by word number. Indexed: packed in the same
     // insertion order as active_words, with a one-based directory.
+    // Tagged: absolute word storage, directory bytes are generation
+    // tags, first_word holds the nonzero current generation (1..255).
+    // Inactive words may retain stale bits but are never observable.
     bits:Vec<u64>,
     active_words:Vec<u16>,
     sparse:HashSet<u32>,
@@ -2100,7 +2103,7 @@ impl Default for Membership {
 }
 impl Membership {
     fn new(layout:WordLayout)->Self {
-        Self{bits:Vec::new(),active_words:Vec::new(),sparse:HashSet::new(),directory:None,layout,first_word:0}
+        Self{bits:Vec::new(),active_words:Vec::new(),sparse:HashSet::new(),directory:None,layout,first_word:u16::from(layout==WordLayout::Tagged)}
     }
     #[inline]
     fn dense_location(id:u32)->(usize,u64) {
@@ -2121,6 +2124,8 @@ impl Membership {
     fn word(&self,word:usize)->u64 {
         if self.layout==WordLayout::Dense {
             self.bits.get(word).copied().unwrap_or(0)
+        }else if self.layout==WordLayout::Tagged {
+            if self.directory.as_ref().is_some_and(|tags|tags[word]==self.first_word as u8){self.bits[word]}else{0}
         }else if self.layout==WordLayout::Window {
             word.checked_sub(self.first_word as usize).and_then(|i|self.bits.get(i)).copied().unwrap_or(0)
         }else{
@@ -2175,8 +2180,26 @@ impl Membership {
         bits&!old
     }
     #[inline]
+    fn insert_tagged(&mut self,word:usize,bits:u64)->u64{
+        debug_assert!(word<DENSE_WORDS&&bits!=0);
+        let tags=self.directory.get_or_insert_with(||Box::new([0;DENSE_WORDS]));
+        let generation=self.first_word as u8;
+        debug_assert_ne!(generation,0);
+        if tags[word]==generation{
+            let old=self.bits[word];
+            self.bits[word]=old|bits;
+            bits&!old
+        }else{
+            if word>=self.bits.len(){self.bits.resize(word+1,0);}
+            self.active_words.push(word as u16);
+            self.bits[word]=bits;tags[word]=generation;
+            bits
+        }
+    }
+    #[inline]
     fn insert_word(&mut self,word:usize,bits:u64)->u64 {
         if bits==0{return 0;}
+        if self.layout==WordLayout::Tagged{return self.insert_tagged(word,bits);}
         if self.layout==WordLayout::Window{return self.insert_window(word,bits);}
         if self.layout!=WordLayout::Dense {
             if let Some(i)=self.packed_slot(word) {
@@ -2211,6 +2234,16 @@ impl Membership {
     fn clear(&mut self) {
         if self.layout==WordLayout::Dense {
             for &word in &self.active_words{self.bits[word as usize]=0;}
+        }else if self.layout==WordLayout::Tagged {
+            // A generation is advanced only after nonempty dense use.
+            // Before reusing a tag value, invalidate every old tag.
+            // Keep the allocation and its old payload bytes untouched.
+            if !self.active_words.is_empty(){
+                if self.first_word==u8::MAX as u16{
+                    self.directory.as_mut().expect("tagged membership").fill(0);
+                    self.first_word=1;
+                }else{self.first_word+=1;}
+            }
         }else if self.layout==WordLayout::Window {
             self.bits.clear();self.first_word=0;
         }else{
@@ -2222,15 +2255,86 @@ impl Membership {
         self.active_words.clear();self.sparse.clear();
     }
     fn departures(&self,next:&Self,phase:usize,out:&mut Vec<u32>) {
-        for &word in &self.active_words {
-            let word=word as usize;
-            let mut left=self.word(word)&!next.word(word);
-            while left!=0 {
-                let bit=left.trailing_zeros() as usize;left&=left-1;
-                out.push(((word*64+bit)*PHASES+phase) as u32);
+        static DIRECT:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let direct=*DIRECT.get_or_init(||match std::env::var("TIDE_MEM_DEPARTURES").as_deref().unwrap_or("reference"){
+            "reference"=>false,"direct"=>true,
+            v=>panic!("unknown TIDE_MEM_DEPARTURES={v}; use reference or direct"),
+        });
+        self.departures_with(next,phase,out,direct);
+    }
+    #[inline]
+    fn emit_left(word:usize,mut left:u64,phase:usize,out:&mut Vec<u32>){
+        while left!=0{
+            let bit=left.trailing_zeros() as usize;left&=left-1;
+            out.push(((word*64+bit)*PHASES+phase) as u32);
+        }
+    }
+    fn departures_with(&self,next:&Self,phase:usize,out:&mut Vec<u32>,direct:bool){
+        if direct{
+            // Hoist the next set's storage selection out of the
+            // active-word walk. The tagged directory is read only when
+            // allocated, and an inactive tag never reveals stale bits.
+            match next.layout{
+                WordLayout::Dense=>self.departures_words(phase,out,|w|next.bits.get(w).copied().unwrap_or(0)),
+                WordLayout::Tagged=>{
+                    if let Some(tags)=next.directory.as_deref(){
+                        let generation=next.first_word as u8;
+                        self.departures_words(phase,out,|w|if tags[w]==generation{next.bits[w]}else{0});
+                    }else{self.departures_words(phase,out,|_|0);}
+                }
+                WordLayout::Window=>{
+                    let first=next.first_word as usize;
+                    self.departures_words(phase,out,|w|w.checked_sub(first).and_then(|i|next.bits.get(i)).copied().unwrap_or(0));
+                }
+                WordLayout::Indexed|WordLayout::Adaptive=>{
+                    if let Some(dir)=next.directory.as_deref(){
+                        self.departures_words(phase,out,|w|{
+                            let slot=dir[w] as usize;
+                            if slot==0{0}else{next.bits[slot-1]}
+                        });
+                    }else if next.active_words.is_empty(){
+                        self.departures_words(phase,out,|_|0);
+                    }else{
+                        self.departures_words(phase,out,|w|next.packed_slot(w).map_or(0,|i|next.bits[i]));
+                    }
+                }
+            }
+        }else{
+            for &word in &self.active_words{
+                let word=word as usize;
+                Self::emit_left(word,self.word(word)&!next.word(word),phase,out);
             }
         }
+        // Preserve the original sparse set traversal and exact order.
         out.extend(self.sparse.difference(&next.sparse).copied());
+    }
+    #[inline]
+    fn departures_words(&self,phase:usize,out:&mut Vec<u32>,next_word:impl Fn(usize)->u64){
+        // Old active_words lists only live, nonzero words. Dense and
+        // tagged old words can be read directly, without rechecking
+        // their validity. Packed old words are already in this order.
+        match self.layout{
+            WordLayout::Dense|WordLayout::Tagged=>{
+                for &word in &self.active_words{
+                    let w=word as usize;
+                    Self::emit_left(w,self.bits[w]&!next_word(w),phase,out);
+                }
+            }
+            WordLayout::Window=>{
+                let first=self.first_word as usize;
+                for &word in &self.active_words{
+                    let w=word as usize;
+                    Self::emit_left(w,self.bits[w-first]&!next_word(w),phase,out);
+                }
+            }
+            WordLayout::Indexed|WordLayout::Adaptive=>{
+                debug_assert_eq!(self.active_words.len(),self.bits.len());
+                for (&word,&bits) in self.active_words.iter().zip(&self.bits){
+                    let w=word as usize;
+                    Self::emit_left(w,bits&!next_word(w),phase,out);
+                }
+            }
+        }
     }
 }
 
@@ -3006,7 +3110,7 @@ mod tests {
     #[test]
     fn grouped_membership_matches_lanes_with_mixed_words_and_sparse_ids() {
         let mut rng=tide::rng::SplitMix64(1804);
-        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window] {
+        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window,WordLayout::Tagged] {
             for trial in 0..4096 {
                 let phase=trial%PHASES;
                 let n=1+rng.below(LANES as u32) as usize;
@@ -3277,6 +3381,68 @@ mod tests {
     }
 
     #[test]
+    fn tagged_membership_invalidates_stale_words_across_generation_wrap(){
+        let mut set=Membership::new(WordLayout::Tagged);
+        let mut reference=Membership::new(WordLayout::Dense);
+        let mut rng=tide::rng::SplitMix64(9207);
+        for tick in 0..1024usize{
+            // Many generations and both low/high words; ensure a word
+            // from before wrap cannot be resurrected when not inserted.
+            let words=[0,255,(tick*73)%256,(tick*31+17)%256];
+            for &word in &words{
+                let bits=1u64<<rng.below(64);
+                assert_eq!(set.insert_word(word,bits),reference.insert_word(word,bits));
+                assert_eq!(set.insert_word(word,bits|1),reference.insert_word(word,bits|1));
+            }
+            assert_eq!(set.active_words,reference.active_words);
+            for word in 0..DENSE_WORDS{assert_eq!(set.word(word),reference.word(word));}
+            let old=set.bits.clone();
+            set.clear();reference.clear();
+            assert_eq!(set.bits,old); // no payload zeroing even on tag wrap
+            for word in 0..DENSE_WORDS{assert_eq!(set.word(word),0);}
+            assert!((1..=255).contains(&set.first_word));
+            if tick%7==0{let gen=set.first_word;set.clear();assert_eq!(gen,set.first_word);}
+        }
+    }
+
+    #[test]
+    fn direct_departures_match_original_order_for_every_pair_of_layouts(){
+        let layouts=[WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window,WordLayout::Tagged];
+        let mut rng=tide::rng::SplitMix64(7169);
+        for old_layout in layouts{
+            for next_layout in layouts{
+                let mut old=Membership::new(old_layout);
+                let mut next=Membership::new(next_layout);
+                let mut a=Vec::new();let mut b=Vec::new();
+                for trial in 0..300{
+                    old.clear();next.clear();
+                    let phase=trial%PHASES;
+                    let count=if trial%11==0{DENSE_WORDS}else{rng.below(40) as usize};
+                    for i in 0..count{
+                        let w=if count==DENSE_WORDS{(i*73+trial)%DENSE_WORDS}else{rng.below(DENSE_WORDS as u32) as usize};
+                        let bits=(1u64<<rng.below(64))|(1u64<<rng.below(64));
+                        old.insert_word(w,bits);
+                        if i%3!=0{next.insert_word(w,bits&!(1u64<<rng.below(64)));}
+                        if i%5==0{next.insert_word(w,1u64<<rng.below(64));}
+                    }
+                    for i in 0..17u32{
+                        let id=DENSE_IDS+i*4+phase as u32;
+                        if i%3!=0{old.insert(id);}
+                        if i%4!=0{next.insert(id);}
+                    }
+                    a.clear();b.clear();
+                    // Compare on the same hash sets: identical sparse
+                    // iteration order, not independently randomized sets.
+                    old.departures_with(&next,phase,&mut a,false);
+                    old.departures_with(&next,phase,&mut b,true);
+                    assert_eq!(a,b,"trial={trial}");
+                    std::mem::swap(&mut old,&mut next);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn row_local_word_runs_match_flat_clipped_spans_after_dirty_updates(){
         let mut rng=tide::rng::SplitMix64(714);
         let mut data=Vec::<(u32,u32)>::new();
@@ -3467,7 +3633,7 @@ mod tests {
 
     #[test]
     fn indexed_membership_promotes_and_clears_without_losing_identity() {
-        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window] {
+        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window,WordLayout::Tagged] {
             let mut set=Membership::new(layout);
             let mut control=Membership::new(WordLayout::Dense);
             let mut rng=tide::rng::SplitMix64(734);
