@@ -2811,6 +2811,191 @@ mod tests {
         assert_eq!(game.accounts[&token].material, 1);
     }
 
+    // Acceptance driver: all checks go through Action::Check and verify_live.
+    // We supply authoritative locations directly at the worker boundary, so
+    // this tests gameplay/economy, not physical travel or browser interaction.
+    fn acceptance_log(kind:u8,seed:u16)->Vec<[u16;2]>{
+        match kind{
+            0=>vec![[(3u16..=66).find(|&t|(3*t+seed)%64==32).unwrap(),0]],
+            2=>(0..3).map(|i|[26+i as u16,(seed/[1,9,81][i])%9]).collect(),
+            3=>{
+                let n=usize::from(seed);
+                let template=FLOW_TEMPLATES[n%FLOW_TEMPLATES.len()];
+                let symmetry=(n/FLOW_TEMPLATES.len())%8;
+                template[2..].iter().enumerate().map(|(i,&cell)|{
+                    let(mut x,mut y)=(u16::from(cell%4),u16::from(cell/4));
+                    if symmetry&4!=0{x=3-x;}
+                    for _ in 0..(symmetry&3){(x,y)=(3-y,x);}
+                    [3+i as u16,y*4+x]
+                }).collect()
+            },
+            4=>rhythm_targets(seed).to_vec(),
+            _=>panic!("unexpected check kind {kind}"),
+        }
+    }
+    fn acceptance_solo_catch(game:&mut Fishery,id:u32,at:Place,action:Action,skill:u8,tick:&mut u32,rng:&mut SplitMix64)->(u32,u32,u8){
+        use crate::combat::{Attack,Tactic};
+        let key=game.tokens[&id].clone();
+        let before=game.accounts[&key].bag.len();
+        game.out.clear();
+        game.act(id,at,None,action,*tick,false,rng);
+        assert_eq!(game.role(id),1,"cast rejected: {:?}",game.out);
+        let fish={
+            let f=&game.fights[&id];
+            (f.weight,f.value,f.species)
+        };
+        let mut rounds=0;
+        while game.fights.contains_key(&id){
+            rounds+=1;
+            assert!(rounds<=300,"solo catch stalled for species {}",fish.2);
+            let (round,kind,seed,start,attack,line,advanced)={
+                let f=&game.fights[&id];
+                (f.round,f.kind,f.seed,f.start,f.attack,f.members[0].combat,f.combat.is_some())
+            };
+            let tactic=match attack{
+                Attack::Surge|Attack::DragonCrush|Attack::Siphon=>Tactic::Brace,
+                Attack::Dive|Attack::Lightning|Attack::Mirror|Attack::StormRend|Attack::AbyssalDrag|Attack::Rend=>Tactic::Release,
+                Attack::FinalCast if line.endurance>=30&&line.tension<=62=>Tactic::Reel,
+                Attack::FinalCast=>Tactic::Release,
+                _ if line.endurance<20||line.tension>=70=>Tactic::Release,
+                _=>Tactic::Reel,
+            };
+            if advanced{
+                game.act(id,at,None,Action::Tactic{round,tactic},start-1,false,rng);
+            }
+            if rounds==1&&skill!=0{
+                assert_ne!(tactic,Tactic::Release);
+                game.act(id,at,None,Action::UseSkill{round,skill},start-1,false,rng);
+                assert_eq!(game.fights[&id].members[0].skills.armed,skill);
+            }
+            let log=acceptance_log(kind,seed);
+            let elapsed=u32::from(log.last().unwrap()[0]);
+            assert!(verify_live(kind,seed,&log,elapsed).is_some_and(|(_,quality)|quality>=125));
+            *tick=start+elapsed;
+            game.act(id,at,None,Action::Check{round,log},*tick,false,rng);
+        }
+        *tick+=1;
+        assert_eq!(game.role(id),0);
+        assert!(game.deadlines.is_empty());
+        let g=&game.accounts[&key];
+        assert_eq!(g.bag.len(),before+1,"solo catch failed for species {}",fish.2);
+        assert_eq!(g.bag.last(),Some(&fish));
+        assert!(game.out.iter().any(|(who,v)|*who==id&&v["type"]=="payout"&&v["winner"]==id&&v["xp"].as_u64().unwrap_or(0)>0));
+        if skill!=0{
+            assert!(game.out.iter().any(|(who,v)|*who==id&&v["type"]=="skill_result"&&v["skill"]==skill&&v["applied"]==true));
+        }
+        fish
+    }
+    #[test]
+    fn fresh_solo_angler_can_earn_all_twenty_school_chapters_and_guardian_permits(){
+        let mut game=Fishery::default();
+        let mut rng=SplitMix64(20261209);
+        let mut tick=0u32;
+        let starter=dock();
+        let head=Place{x:9437.5,y:7712.5,..starter};
+        game.act(1,head,None,Action::Resume{token:None},tick,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        assert!(!game.boat(1));assert_eq!(game.accounts[&key].cash,0);
+        game.act(1,head,None,Action::FirstFish{turn_in:false},tick,false,&mut rng);
+        acceptance_solo_catch(&mut game,1,starter,Action::Cast,0,&mut tick,&mut rng);
+        game.act(1,head,None,Action::FirstFish{turn_in:true},tick,false,&mut rng);
+        assert!(game.boat(1));
+        // Fund the level-three rod and line through genuine starter catches.
+        // No inventory, quest, XP, equipment or reward fields are seeded.
+        assert!(starter.shop());
+        for _ in 0..100{
+            let g=&game.accounts[&key];
+            if g.cash>=100&&g.material>=10{break;}
+            if g.bag.is_empty(){
+                acceptance_solo_catch(&mut game,1,starter,Action::Cast,0,&mut tick,&mut rng);
+            }
+            let g=&game.accounts[&key];
+            let revision=g.bag_revision;
+            let action=if g.cash<100{Action::Sell{revision,index:0}}else{Action::Harvest{revision,index:0}};
+            game.act(1,starter,None,action,tick,false,&mut rng);
+            tick+=1;
+        }
+        assert!(game.accounts[&key].cash>=100&&game.accounts[&key].material>=10);
+        for part in ["blank","blank","line","line"]{
+            game.act(1,starter,None,Action::Craft{part:part.into()},tick,false,&mut rng);
+            assert!(game.accounts[&key].craft.is_some());
+            tick+=100;
+            game.act(1,starter,None,Action::Claim,tick,false,&mut rng);
+            assert!(game.accounts[&key].craft.is_none());
+            tick+=1;
+        }
+        assert_eq!((game.accounts[&key].blank,game.accounts[&key].line),(2,2));
+        assert!(game.deep(1));
+        for region in 1..=4u8{
+            let(x,y)=crate::quest::position(crate::quest::definition(region).unwrap());
+            let master=Place{x,y,layer:3,still:true};
+            let(x,y,layer)=crate::harbor::arrival(region).unwrap();
+            let pier=Place{x,y,layer,still:true};
+            let island=&crate::harbor::islands()[(region-1) as usize];
+            let shop=Place{x:(island.cx as f32+6.5)*25.,y:(island.cy as f32-1.5)*25.,layer:3,still:true};
+            let chapters=[region,region+4,region+8,region+16,region+20];
+            let bit=1u8<<(region-1);
+            for (chapter,&quest) in chapters.iter().enumerate(){
+                let index=(quest-1) as usize;
+                let q=crate::quest::quest(quest).unwrap();
+                let g=&game.accounts[&key];
+                assert_eq!(g.master_quests.snapshot(g.quest_gear())[index][0],1,"quest {quest}");
+                if chapter==0{
+                    game.act(1,master,None,Action::MasterQuest{quest:chapters[4],cycle:0,turn_in:false},tick,false,&mut rng);
+                    let g=&game.accounts[&key];
+                    assert_eq!(g.master_quests.snapshot(g.quest_gear())[(chapters[4]-1) as usize][0],0);
+                }
+                game.act(1,master,None,Action::MasterQuest{quest,cycle:0,turn_in:false},tick,false,&mut rng);
+                let skill=if chapter==3{region+8}else{0};
+                if skill!=0{
+                    game.act(1,master,None,Action::EquipSkill{slot:0,skill},tick,false,&mut rng);
+                    assert_eq!(game.accounts[&key].skill_loadout.slots()[0],skill);
+                }
+                for _ in 0..200{
+                    let g=&game.accounts[&key];
+                    if g.master_quests.snapshot(g.quest_gear())[index][0]==3{break;}
+                    acceptance_solo_catch(&mut game,1,pier,Action::Cast,skill,&mut tick,&mut rng);
+                    // Jade's cooperation curriculum has genuine solo and
+                    // local harvest alternatives. Use the newest catch only.
+                    let revision=game.accounts[&key].bag_revision;
+                    let action=if region==3{Action::Harvest{revision,index:0}}else{Action::Sell{revision,index:0}};
+                    game.act(1,shop,None,action,tick,false,&mut rng);
+                    tick+=1;
+                }
+                let g=&game.accounts[&key];
+                assert_eq!(g.master_quests.snapshot(g.quest_gear())[index][0],3,"solo quest {quest} did not become ready");
+                let before=(g.cash,g.material,g.regional_parts[(region-1) as usize]);
+                game.act(1,master,None,Action::MasterQuest{quest,cycle:0,turn_in:true},tick,false,&mut rng);
+                game.act(1,master,None,Action::MasterQuest{quest,cycle:0,turn_in:true},tick+1,false,&mut rng);
+                tick+=2;
+                let g=&game.accounts[&key];
+                assert!(g.master_quests.completed(quest));
+                assert_eq!((g.cash,g.material,g.regional_parts[(region-1) as usize]),(before.0+q.coins,before.1+q.materials,before.2+q.parts));
+                assert_eq!(g.master_quests.permits()&bit,if chapter==4{bit}else{0});
+            }
+            let g=&game.accounts[&key];
+            assert_eq!(g.learned_skills()&((1u32<<(region-1))|(1u32<<(region+3))|(1u32<<(region+7))),((1u32<<(region-1))|(1u32<<(region+3))|(1u32<<(region+7))));
+        }
+        assert_eq!(game.accounts[&key].master_quests.permits(),15);
+        assert_eq!(game.accounts[&key].learned_skills()&0xfff,0xfff);
+        assert_eq!(game.accounts[&key].progression.shares,0);
+        // Use the actual earned permits, not test-granted permits.
+        for boss in 1..=4{
+            let b=crate::bosses::definition(boss).unwrap();
+            let(x,y)=crate::bosses::position(b);
+            let at=Place{x,y,layer:1,still:true};
+            acceptance_solo_catch(&mut game,1,at,Action::CastBoss{boss},0,&mut tick,&mut rng);
+            assert_ne!(game.accounts[&key].bosses.cleared()&crate::bosses::bit(b),0);
+        }
+        game.disconnect(1);
+        game.act(2,head,None,Action::Resume{token:Some(key.clone())},tick,false,&mut rng);
+        let g=&game.accounts[&key];
+        assert_eq!(g.master_quests.permits(),15);
+        assert_eq!(g.bosses.cleared(),15);
+        assert_eq!(g.tackle.refinement_snapshot().1,[1;4]);
+        assert_eq!(g.learned_skills()&0xfff,0xfff);
+        assert_eq!(g.progression.shares,0);
+    }
     #[test]
     fn master_quest_uses_real_catch_events_and_reconnects(){
         let mut game=Fishery::default();let mut rng=SplitMix64(77);
