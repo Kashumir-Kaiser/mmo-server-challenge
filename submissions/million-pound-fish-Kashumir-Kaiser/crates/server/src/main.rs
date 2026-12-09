@@ -15,7 +15,8 @@
 //!   TIDE_CELL_BOUNDS off (default), on (cell bands), or subcell (tighter 5-unit bands)
 //!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region
 //!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, simd-parallel, persistent, or persistent-parallel
-//!   TIDE_FANOUT rayon (default), fine, weighted, or spatial (Morton order)
+//!   TIDE_FANOUT rayon (default), fine, weighted, spatial, affine, or affine-balanced
+//!   TIDE_FAN_TILE affine viewer tile size 16/32/64/128/256 (default 64)
 //!   TIDE_WORLD_INDEX hash (default), paged, or flat (exact tagged slot directories)
 //!   TIDE_GRID_LIVE off (default) or on (cached sorted live-slot gathering)
 //!   TIDE_SHARED_AOI 0 (default) or 2..64 bit-identical viewers per shared geometry plan

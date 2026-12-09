@@ -1468,6 +1468,19 @@ impl Tx {
     }
 }
 
+/// Flush only the current producer. Affine broadcast calls this on each
+/// actual Rayon worker before the joined fan-out completes.
+pub(crate) fn flush_current_worker(stats:&NetStats) {
+    TX.with(|tx|tx.borrow_mut().flush_all(stats));
+}
+/// All pool producers have already flushed. Preserve the caller flush
+/// and completion barrier for asynchronous SPSC rings, without a second
+/// all-worker broadcast. No change to the channel-based sender path.
+pub(crate) fn finish_affine_tick(stats:&NetStats) {
+    flush_current_worker(stats);
+    drain_rings();
+}
+
 /// Send what's batched on every fan-out worker (call after the fan-out).
 /// The calling thread too: a small fan-out (a few players) runs on it, not on
 /// the pool, and its batch would otherwise wait until BATCH clients piled up.

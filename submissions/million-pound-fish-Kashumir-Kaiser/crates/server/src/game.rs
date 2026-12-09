@@ -241,12 +241,13 @@ fn step_cached_tile(tile:&mut crate::movement::MoveTile,rows:&mut[Option<Player>
 // Weighted splits preserve contiguous ownership and require no unsafe
 // aliasing, job queue locks or per-viewer task allocation.
 #[derive(Clone,Copy,Debug)]
-enum FanoutMode { Rayon, Fine, Weighted, Spatial }
+enum FanoutMode { Rayon, Fine, Weighted, Spatial, Affine, AffineBalanced }
 impl Default for FanoutMode {
     fn default()->Self {
         match std::env::var("TIDE_FANOUT").as_deref().unwrap_or("rayon") {
             "rayon"=>Self::Rayon,"fine"=>Self::Fine,"weighted"=>Self::Weighted,"spatial"=>Self::Spatial,
-            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine, weighted or spatial"),
+            "affine"=>Self::Affine,"affine-balanced"=>Self::AffineBalanced,
+            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine, weighted, spatial, affine or affine-balanced"),
         }
     }
 }
@@ -286,6 +287,100 @@ where F:Fn(usize,&mut View)->(u64,usize)+Sync {
     }).collect();
     order.par_sort_unstable_by_key(|(key,slot,_)|(*key,*slot));
     order.into_par_iter().with_min_len(8).map(|(_,slot,v)|process(slot,v)).reduce(||(0,0),add_totals)
+}
+
+// Persistent tile ownership uses the existing Rayon threads (and their
+// already configured CPU affinity and UDP TX thread-local state).
+// Fixed-size tiles do not move when the authoritative slot array grows.
+struct AffinePlan {
+    tile:usize,
+    workers:usize,
+    owners:Vec<usize>,
+    weights:Vec<(u64,usize)>,
+    loads:Vec<u64>,
+    proposed:Vec<usize>,
+}
+impl Default for AffinePlan {
+    fn default()->Self {
+        let tile=std::env::var("TIDE_FAN_TILE").ok().map(|v|v.parse::<usize>()
+            .expect("TIDE_FAN_TILE integer")).unwrap_or(64);
+        assert!(matches!(tile,16|32|64|128|256),"TIDE_FAN_TILE must be 16,32,64,128 or 256");
+        Self::new(tile)
+    }
+}
+impl AffinePlan {
+    fn new(tile:usize)->Self {
+        Self{tile,workers:0,owners:Vec::new(),weights:Vec::new(),loads:Vec::new(),proposed:Vec::new()}
+    }
+    fn prepare(&mut self,n:usize,workers:usize) {
+        assert!(workers>0);
+        if self.workers!=workers {self.owners.clear();self.workers=workers;}
+        let count=n.div_ceil(self.tile);
+        self.owners.truncate(count);
+        self.owners.extend((self.owners.len()..count).map(|tile|tile%workers));
+    }
+    fn rebalance(&mut self,mut weight:impl FnMut(usize)->u64)->bool {
+        let workers=self.workers;
+        if workers<2||self.owners.len()<2{return false;}
+        self.loads.resize(workers,0);self.loads.fill(0);
+        self.weights.clear();
+        for (i,&owner) in self.owners.iter().enumerate() {
+            let cost=weight(i);
+            self.weights.push((cost,i));
+            self.loads[owner]=self.loads[owner].saturating_add(cost);
+        }
+        let old=self.loads.iter().copied().max().unwrap_or(0);
+        let total=self.loads.iter().copied().fold(0u64,u64::saturating_add);
+        let ideal=total.div_ceil(workers as u64);
+        // Avoid unnecessary migration of cache-hot viewers. Consider a
+        // reassignment only when the estimated maximum is >125% of ideal.
+        if old<=ideal.saturating_add(ideal/4){return false;}
+        self.weights.sort_unstable_by(|a,b|b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.proposed.resize(self.owners.len(),0);
+        self.loads.fill(0);
+        for &(cost,tile) in &self.weights {
+            let previous=self.owners[tile];
+            let mut best=previous;
+            for i in 0..workers {
+                if self.loads[i]<self.loads[best]{best=i;}
+            }
+            self.proposed[tile]=best;
+            self.loads[best]=self.loads[best].saturating_add(cost);
+        }
+        let new=self.loads.iter().copied().max().unwrap_or(0);
+        // Require at least 12.5% predicted improvement (rounded down).
+        // Estimates are not promises of actual wall-clock improvement.
+        if new<old&&old-new>=old.div_ceil(8) {
+            std::mem::swap(&mut self.owners,&mut self.proposed);true
+        }else{false}
+    }
+}
+fn affine_fanout<F,G>(views:&mut[View],plan:&AffinePlan,process:&F,finish:&G)->(u64,usize)
+where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync {
+    debug_assert_eq!(plan.workers,rayon::current_num_threads());
+    debug_assert_eq!(plan.owners.len(),views.len().div_ceil(plan.tile));
+    // These borrows are disjoint by construction. The per-worker queue
+    // is a scoped allocation, not a shared per-viewer scheduler. One
+    // lock acquisition per worker takes its whole job list. The actual
+    // worker index from broadcast (not a stealable Rayon job index)
+    // determines ownership. Nothing escapes the synchronous broadcast.
+    let mut jobs:Vec<std::sync::Mutex<Vec<(usize,&mut[View])>>>=(0..plan.workers)
+        .map(|_|std::sync::Mutex::new(Vec::new())).collect();
+    for (tile,chunk) in views.chunks_mut(plan.tile).enumerate() {
+        jobs[plan.owners[tile]].get_mut().unwrap().push((tile*plan.tile,chunk));
+    }
+    rayon::broadcast(|ctx|{
+        let local=std::mem::take(&mut *jobs[ctx.index()].lock().unwrap());
+        let mut totals=(0,0);
+        for (base,chunk) in local {
+            for (i,view) in chunk.iter_mut().enumerate() {
+                totals=add_totals(totals,process(base+i,view));
+            }
+        }
+        // Flush this worker's own TLS now, even when it had no viewers.
+        finish();
+        totals
+    }).into_iter().fold((0,0),add_totals)
 }
 
 // Simulation-owned full identity directories. The UDP cookie is never
@@ -496,6 +591,7 @@ pub struct World {
     live_slots:Option<LiveSlots>,
     fanout_mode: FanoutMode,
     fanout_prefix: Vec<u64>,
+    affine_plan:AffinePlan,
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
@@ -563,6 +659,7 @@ impl World {
             live_slots:LiveSlots::configured(),
             fanout_mode,
             fanout_prefix:Vec::new(),
+            affine_plan:AffinePlan::default(),
             big,
             grid,
             fish: Worker::new(
@@ -906,7 +1003,7 @@ impl World {
                     }
                 };
                 v.events.clear();
-                if matches!(mode,FanoutMode::Weighted) {
+                if matches!(mode,FanoutMode::Weighted|FanoutMode::AffineBalanced) {
                     // Previous candidate and byte counts approximate the
                     // distance/membership and encoding workload. New viewers
                     // retain a nonzero base cost until their first build.
@@ -920,6 +1017,20 @@ impl World {
             FanoutMode::Fine=>self.views.par_iter_mut().with_max_len(32).enumerate()
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
             FanoutMode::Spatial=>spatial_fanout(players,&mut self.views,&process),
+            FanoutMode::Affine|FanoutMode::AffineBalanced=>{
+                self.affine_plan.prepare(self.views.len(),rayon::current_num_threads());
+                if matches!(mode,FanoutMode::AffineBalanced)&&tick%32==0 {
+                    let tile=self.affine_plan.tile;
+                    let views=&self.views;
+                    self.affine_plan.rebalance(|i|{
+                        let start=i*tile;let end=(start+tile).min(views.len());
+                        players[start..end].iter().zip(&views[start..end])
+                            .map(|(p,v)|if p.is_some(){v.work_hint.max(64)}else{1})
+                            .fold(0u64,u64::saturating_add)
+                    });
+                }
+                affine_fanout(&mut self.views,&self.affine_plan,&process,&||crate::udp::flush_current_worker(stats))
+            }
             FanoutMode::Weighted=>{
                 self.fanout_prefix.clear();
                 self.fanout_prefix.push(0);
@@ -933,7 +1044,9 @@ impl World {
                 weighted_fanout(&mut self.views,&self.fanout_prefix,0,target,&process)
             }
         };
-        crate::udp::flush_workers(stats);
+        if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced) {
+            crate::udp::finish_affine_tick(stats);
+        }else{crate::udp::flush_workers(stats);}
         self.broadcast.clear();
         totals
     }
@@ -1338,6 +1451,52 @@ mod tests {
         let c=w.cold[0].as_ref().unwrap();
         assert_eq!((&*c.name,c.use_total,c.last_use,c.chat_attempt),("Second",0,None,None));
         assert_eq!(w.players.len(),w.cold.len());
+    }
+
+    #[test]
+    fn affine_fanout_uses_exact_worker_ownership_and_visits_every_slot() {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        for workers in [1,2,4,8] {
+            let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+            pool.install(||{
+                let mut plan=AffinePlan::new(16);
+                let mut views:Vec<View>=Vec::new();
+                for n in [0usize,1,15,16,17,129,513,1025] {
+                    let old=plan.owners.clone();
+                    views.resize_with(n,View::default);
+                    plan.prepare(n,workers);
+                    assert_eq!(&plan.owners[..old.len()],old.as_slice());
+                    for v in &mut views{v.work_hint=0;}
+                    let finishes:Vec<_>=(0..workers).map(|_|AtomicUsize::new(0)).collect();
+                    let sum=affine_fanout(&mut views,&plan,&|slot,v|{
+                        assert_eq!(rayon::current_thread_index(),Some(plan.owners[slot/16]));
+                        assert_eq!(v.work_hint,0);
+                        v.work_hint=slot as u64+1;(slot as u64,1)
+                    },&||{
+                        finishes[rayon::current_thread_index().unwrap()].fetch_add(1,Ordering::Relaxed);
+                    });
+                    assert_eq!(sum,(n as u64*(n as u64).saturating_sub(1)/2,n));
+                    for (i,v) in views.iter().enumerate(){assert_eq!(v.work_hint,i as u64+1);}
+                    assert!(finishes.iter().all(|f|f.load(Ordering::Relaxed)==1));
+                }
+            });
+        }
+    }
+    #[test]
+    fn affine_balance_keeps_owners_unless_predicted_load_improves() {
+        let mut plan=AffinePlan::new(16);
+        plan.prepare(16*16,4);
+        let before=plan.owners.clone();
+        assert!(!plan.rebalance(|_|100));
+        assert_eq!(plan.owners,before);
+        let cost=|i:usize|if i%4==0{10000}else{100};
+        assert!(plan.rebalance(cost));
+        let mut a=[0u64;4];let mut b=[0u64;4];
+        for i in 0..16{a[before[i]]+=cost(i);b[plan.owners[i]]+=cost(i);}
+        assert!(b.into_iter().max().unwrap()<a.into_iter().max().unwrap());
+        let balanced=plan.owners.clone();
+        assert!(!plan.rebalance(cost));
+        assert_eq!(plan.owners,balanced);
     }
 
     #[test]
