@@ -2223,6 +2223,27 @@ impl Membership {
         let (word,bit)=Self::dense_location(id);
         self.insert_word(word,bit)!=0
     }
+    // Hot path for mask membership when both sets use the default dense
+    // layout. Keep the same first-touch order as insert_word so departure
+    // ordering and active_words clearing remain unchanged.
+    #[inline]
+    fn insert_dense(&mut self,id:u32)->bool {
+        debug_assert_eq!(self.layout,WordLayout::Dense);
+        debug_assert!(id<DENSE_IDS);
+        let (word,bit)=Self::dense_location(id);
+        self.insert_dense_word(word,bit)!=0
+    }
+    #[inline]
+    fn insert_dense_word(&mut self,word:usize,bits:u64)->u64 {
+        debug_assert_eq!(self.layout,WordLayout::Dense);
+        debug_assert!(word<DENSE_WORDS);
+        if bits==0{return 0;}
+        if word>=self.bits.len(){self.bits.resize(word+1,0);}
+        let old=self.bits[word];
+        if old==0{self.active_words.push(word as u16);}
+        self.bits[word]=old|bits;
+        bits&!old
+    }
     // Preserve active-word insertion order, including across promotion.
     // This maintains the order of emitted dense S_LEAVE identities.
     #[cold]
@@ -2305,11 +2326,7 @@ impl Membership {
                 return bits;
             }
         }
-        if word>=self.bits.len(){self.bits.resize(word+1,0);}
-        let old=self.bits[word];
-        if old==0{self.active_words.push(word as u16);}
-        self.bits[word]=old|bits;
-        bits&!old
+        self.insert_dense_word(word,bits)
     }
     fn clear(&mut self) {
         if self.layout==WordLayout::Dense {
@@ -2455,9 +2472,25 @@ fn append_mask(runs: &mut Vec<std::ops::Range<usize>>, base: usize, mask: u16) {
 
 #[inline]
 fn lane_membership(
-    ids: &[u32], self_id: u32, mut outer: u16, entry: u16,
+    ids: &[u32], self_id: u32, outer: u16, entry: u16,
     due: bool, known: &mut Membership, next: &mut Membership,
 ) -> (u16,u16) {
+    lane_membership_inner::<false>(ids,self_id,outer,entry,due,known,next)
+}
+
+#[inline]
+fn dense_mask_membership(
+    ids:&[u32],self_id:u32,outer:u16,entry:u16,due:bool,
+    known:&mut Membership,next:&mut Membership,
+)->(u16,u16) {
+    lane_membership_inner::<true>(ids,self_id,outer,entry,due,known,next)
+}
+
+#[inline]
+fn lane_membership_inner<const DENSE:bool>(
+    ids:&[u32],self_id:u32,mut outer:u16,entry:u16,due:bool,
+    known:&mut Membership,next:&mut Membership,
+)->(u16,u16) {
     let (mut visible,mut fresh) = (0,0);
     while outer != 0 {
         let lane = outer.trailing_zeros() as usize;
@@ -2465,12 +2498,27 @@ fn lane_membership(
         outer &= outer - 1;
         let id = ids[lane];
         if id == self_id { continue; }
-        let new = if due {
-            let new = !known.contains(id);
-            if new && entry & bit == 0 { continue; }
+        let new=if id>=DENSE_IDS {
+            if due {
+                let new=!known.sparse.contains(&id);
+                if new&&entry&bit==0{continue;}
+                next.sparse.insert(id);
+                new
+            }else{known.sparse.insert(id)}
+        }else if DENSE {
+            let(word,dense_bit)=Membership::dense_location(id);
+            if due {
+                let new=known.bits.get(word).copied().unwrap_or(0)&dense_bit==0;
+                if new&&entry&bit==0{continue;}
+                next.insert_dense(id);
+                new
+            }else{known.insert_dense(id)}
+        }else if due {
+            let new=!known.contains(id);
+            if new&&entry&bit==0{continue;}
             next.insert(id);
             new
-        } else { known.insert(id) };
+        }else{known.insert(id)};
         visible |= bit;
         if new { fresh |= bit; }
     }
@@ -2541,6 +2589,8 @@ fn portable_membership(grouped:bool,ids:&[u32],self_id:u32,outer:u16,entry:u16,
     if grouped {
         if due{grouped_membership::<true>(ids,self_id,outer,entry,known,next)}
         else{grouped_membership::<false>(ids,self_id,outer,entry,known,next)}
+    }else if known.layout==WordLayout::Dense && next.layout==WordLayout::Dense {
+        dense_mask_membership(ids,self_id,outer,entry,due,known,next)
     }else{lane_membership(ids,self_id,outer,entry,due,known,next)}
 }
 
@@ -3252,6 +3302,44 @@ mod tests {
                 assert_eq!(a.sparse,b.sparse);
                 assert_eq!(an.sparse,bn.sparse);
             }
+        }
+    }
+
+    #[test]
+    fn dense_mask_membership_matches_lane_order_and_state() {
+        let mut rng=tide::rng::SplitMix64(73021);
+        for trial in 0..4096 {
+            let phase=trial%PHASES;
+            let n=1+rng.below(LANES as u32) as usize;
+            let mut ids=Vec::new();
+            for i in 0..n {
+                let id=if i%7==6{DENSE_IDS+rng.below(1024)*4+phase as u32}
+                    else{rng.below(256)*256+rng.below(64)*4+phase as u32};
+                ids.push(id);
+            }
+            let mut expected_known=Membership::new(WordLayout::Dense);
+            let mut actual_known=Membership::new(WordLayout::Dense);
+            let mut expected_next=Membership::new(WordLayout::Dense);
+            let mut actual_next=Membership::new(WordLayout::Dense);
+            for &id in &ids {
+                if rng.below(2)==0{expected_known.insert(id);actual_known.insert(id);}
+                if rng.below(4)==0{expected_next.insert(id);actual_next.insert(id);}
+            }
+            let outer=if trial%4==0{all_lanes(n)}else{all_lanes(n)&rng.below(65536) as u16};
+            let due=trial%2==0;
+            let entry=if due{outer&rng.below(65536) as u16}else{outer};
+            let self_id=if trial%3==0{ids[rng.below(n as u32) as usize]}else{u32::MAX};
+            let expected=lane_membership(&ids,self_id,outer,entry,due,
+                &mut expected_known,&mut expected_next);
+            let actual=dense_mask_membership(&ids,self_id,outer,entry,due,
+                &mut actual_known,&mut actual_next);
+            assert_eq!(actual,expected);
+            assert_eq!(actual_known.bits,expected_known.bits);
+            assert_eq!(actual_known.active_words,expected_known.active_words);
+            assert_eq!(actual_known.sparse,expected_known.sparse);
+            assert_eq!(actual_next.bits,expected_next.bits);
+            assert_eq!(actual_next.active_words,expected_next.active_words);
+            assert_eq!(actual_next.sparse,expected_next.sparse);
         }
     }
 
