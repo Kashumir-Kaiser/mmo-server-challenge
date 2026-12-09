@@ -35,6 +35,7 @@ sha = ev.get("sha", os.environ.get("SHA", "?"))[:7]
 score = int(ev.get("score", 0) or 0)
 ramp = load("ramp.json")
 
+title = "AWS screening" if ev.get("screening") == "1" else "Official benchmark"
 L = []
 reasons = {
     "install_failed": "`install.sh` failed",
@@ -48,9 +49,9 @@ reasons = {
     "driver_error": "the benchmark itself broke (infrastructure problem, not your entry)",
 }
 if status == "done":
-    L.append(f"## Official benchmark: **{score:,} players**")
+    L.append(f"## {title}: **{score:,} players**")
 else:
-    L.append("## Official benchmark: no score")
+    L.append(f"## {title}: no score")
     L.append(f"Stopped because {reasons.get(status, status)}.")
 L.append("")
 L.append(f"Commit `{sha}` · server AWS `c6in.2xlarge`, load generator `c6in.8xlarge` · "

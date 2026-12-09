@@ -5346,7 +5346,7 @@ mod tests {
         assert_eq!(g.tackle.refinement_snapshot(),(3,[0;4]));assert_eq!(g.tackle.success(130,false,100,3),(100,4));
         game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},12,false,&mut rng);
         assert_eq!(game.accounts[&key].tackle.snapshot(5),(1,[1,0,0,0],6,5));
-        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="inventory"&&v["refine"]==json!([3,[0;4]])));
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="inventory"&&v["refine"]==json!([3,[0,0,0,0]])));
     }
     #[test]
     fn components_are_market_bound_and_survive_reconnect(){
@@ -7090,7 +7090,8 @@ mod tests {
         game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
         {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=4;g.blank=4;g.line=4;g.cash=2000;g.material=50;}
-        game.act(1,dock(),None,Action::BuySkiffItem{item:2,revision:0},1,false,&mut rng);
+        let pier=Place{x:9812.5,..dock()};assert!(pier.dock());assert!(!pier.shop());
+        game.act(1,pier,None,Action::BuySkiffItem{item:2,revision:0},1,false,&mut rng);
         assert_eq!(game.accounts[&key].cash,2000);
         game.act(1,shop,None,Action::BuySkiffItem{item:2,revision:0},2,false,&mut rng);
         game.act(1,shop,None,Action::BuySkiffItem{item:2,revision:0},3,false,&mut rng);
@@ -7867,7 +7868,7 @@ mod tests {
         assert!(serde_json::to_vec(extension).unwrap().len()+3<=tide::udp::REL_MAX);
         let mut frame=game.out.last().unwrap().1.clone();
         assert_eq!(frame["school_quests"].as_array().unwrap().len(),crate::quest::BASE_COUNT);
-        frame["count"]=json!(u64::MAX);frame["kit"]=json!([65535,[13,14,15,16],u32::MAX,8]);frame["refine"]=json!([0x00ff_ffff,[99;4]]);
+        frame["count"]=json!(u64::MAX);frame["kit"]=json!([65535,[13,14,15,16],u32::MAX,8]);frame["refine"]=json!([0x00ff_ffff,[99,99,99,99]]);
         let bytes=serde_json::to_vec(&frame).unwrap().len()+3;
         assert!(bytes<=tide::udp::REL_MAX,"inventory frame {bytes} exceeds REL_MAX");
     }

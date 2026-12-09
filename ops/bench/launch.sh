@@ -65,7 +65,8 @@ python3 - "$HERE/drive.sh" "$KEYDIR/params.json" <<PY
 import base64, json, sys
 b64 = base64.b64encode(open(sys.argv[1], 'rb').read()).decode()
 env = dict(SERVER_IP="$SERVER_IP", REPO_URL="$REPO_URL", SHA="$SHA", BASE_SHA="$BASE_SHA",
-           ENTRY="$ENTRY", BUCKET="$BENCH_BUCKET", RUN="$RUN")
+           ENTRY="$ENTRY", BUCKET="$BENCH_BUCKET", RUN="$RUN",
+           BENCH_SCREENING="${BENCH_SCREENING:-false}")
 exports = " ".join(f"{k}='{v}'" for k, v in env.items())
 json.dump({"commands": [f"echo {b64} | base64 -d > /root/drive.sh", f"env {exports} bash /root/drive.sh"],
            "executionTimeout": ["19800"]}, open(sys.argv[2], "w"))

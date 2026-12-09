@@ -32,7 +32,7 @@ ev "entry=$ENTRY"
 # ---- load generator: tools, tide-bot from the base branch, tuning
 log "setting up the load generator"
 export DEBIAN_FRONTEND=noninteractive HOME=/root
-apt-get update -qq && apt-get install -y -qq build-essential git pkg-config >/dev/null
+apt-get update -qq && apt-get install -y -qq build-essential git jq pkg-config >/dev/null
 command -v aws >/dev/null || snap install aws-cli --classic >/dev/null
 if ! command -v cargo >/dev/null; then
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null
@@ -115,12 +115,19 @@ rc=$(bot check --mode check --count 200 --secs 120); stop_server check
 ev "check_rc=$rc"
 [ "$rc" -eq 0 ] || finish not_conformant
 
-# ramp: one rerun if the load generator stalls (void)
+# Ramp: one rerun if the load generator stalls (void).
+ramp_args=(--start 1000 --step 1000 --step-secs 60 --window 45 --half 500)
+hold_args=()
+if [[ ${BENCH_SCREENING:-false} == true ]]; then
+  ramp_args=(--start 1000 --step 1000 --step-secs 45 --window 25 --half 0 --max 20000)
+  hold_args=(--step-secs 45)
+  ev "screening=1"
+fi
 score_of() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['score'])" "$1" 2>/dev/null || echo 0; }
 for attempt in 1 2; do
   log "ramp (attempt $attempt)"
   start_server ramp || { stop_server ramp; finish no_udp_bind; }
-  rc=$(bot ramp --mode ramp --start 1000 --step 1000 --step-secs 60 --window 45 --half 500 --out "$W/out/ramp.json")
+  rc=$(bot ramp --mode ramp "${ramp_args[@]}" --out "$W/out/ramp.json")
   stop_server ramp
   ev "ramp_rc=$rc"
   [ "$rc" -eq 3 ] || break
@@ -128,6 +135,10 @@ done
 upload
 RAMP=$(score_of "$W/out/ramp.json")
 ev "ramp_score=$RAMP"
+if [[ ${BENCH_SCREENING:-false} == true ]]; then
+  jq -e '.void == false and .valid == true' "$W/out/ramp.json" >/dev/null || finish screening_inconclusive
+  if [ "$RAMP" -lt 10000 ]; then finish screening_below_10000; fi
+fi
 [ "$RAMP" -gt 0 ] || finish done
 
 # 5-minute holds from the ramp's best, stepping down 1,000 until one passes
@@ -136,7 +147,7 @@ while [ "$n" -gt 0 ]; do
   for attempt in 1 2; do
     log "hold at $n (attempt $attempt)"
     start_server "hold$n" || { stop_server "hold$n"; finish no_udp_bind; }
-    rc=$(bot "hold$n" --mode hold --count "$n" --secs 300 --out "$W/out/hold$n.json")
+    rc=$(bot "hold$n" --mode hold --count "$n" --secs 300 "${hold_args[@]}" --out "$W/out/hold$n.json")
     stop_server "hold$n"
     ev "hold_rc=$n:$rc"
     [ "$rc" -eq 3 ] || break

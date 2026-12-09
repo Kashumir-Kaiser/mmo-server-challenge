@@ -2874,7 +2874,9 @@ impl DirtySockets {
         if sock<64{self.0&=!(1u64<<sock);}
     }
     #[inline]
-    fn take(&mut self)->Self{Self(std::mem::take(&mut self.0))}
+    fn take_marked(&mut self) -> Self {
+        Self(std::mem::take(&mut self.0))
+    }
 }
 impl Iterator for DirtySockets {
     type Item=usize;
@@ -3231,7 +3233,9 @@ impl Tx {
         if tuning().dirty_flush&&self.queues.len()<=64{
             debug_assert_eq!(self.dirty.0,self.queues.iter().enumerate()
                 .filter(|(_,q)|!q.is_empty()).fold(0u64,|mask,(i,_)|mask|(1u64<<i)));
-            for sock in self.dirty.take(){self.flush_one(sock,stats);}
+            for sock in self.dirty.take_marked() {
+                self.flush_one(sock, stats);
+            }
         }else{
             for s in 0..self.queues.len() {
                 self.flush_one(s, stats);
@@ -3618,8 +3622,8 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 // EAGAIN and other errors keep the original drop policy.
                 if MIXED&&matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
                     let row=q[done].as_ref();
-                    if let Some(bytes)=row.buf.materialize_scatter() {
-                        let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(bytes),row.segment_count());
+                    if let Some(payload)=row.buf.materialize_scatter() {
+                        let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
                         // Contiguous retry cannot require any scatter
                         // descriptors and cannot reborrow the TLS vector.
                         let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()));
@@ -5011,7 +5015,7 @@ mod packing_tests {
                 assert_eq!(DirtySockets(dirty.0).collect::<Vec<_>>(),
                     reference.iter().copied().filter(|&i|i<64).collect::<Vec<_>>());
                 if step%97==0{
-                    let selected=if ports<=64{dirty.take().collect::<Vec<_>>()}else{reference.clone()};
+                    let selected=if ports<=64{dirty.take_marked().collect::<Vec<_>>()}else{reference.clone()};
                     assert_eq!(selected,reference);
                     for i in selected{counts[i]=0;dirty.clear(i);}
                     assert_eq!(dirty.0,0);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local, reproducible A/B holds; does not run or alter the official workflow."""
+"""Run reproducible local A/B ramps and holds with the unmodified referee."""
 import argparse
 import csv
 import datetime as dt
@@ -533,11 +533,27 @@ def run_case(args, profile, seed, out):
         scmd += ["--workers", str(args.workers)]
     if args.senders is not None:
         scmd += ["--senders", str(args.senders)]
+    mode = getattr(args, "mode", "hold")
+    step_secs = getattr(args, "step_secs", None)
+    if step_secs is None:
+        step_secs = 45 if mode == "ramp" else 60
     bcmd = [str(args.bot), "--host", "127.0.0.1", "--port", str(args.port),
             "--ports", "16", "--seed", str(seed), "--bot-seed", str(bot_seed),
-            "--transport", "udp", "--terrain", str(args.terrain), "--mode", "hold",
-            "--count", str(args.count), "--secs", str(args.secs),
-            "--warmup", args.warmup, "--out", str(out / "referee.json")]
+            "--transport", "udp", "--terrain", str(args.terrain), "--mode", mode,
+            "--out", str(out / "referee.json")]
+    if mode == "ramp":
+        bcmd += ["--start", str(args.ramp_start),
+                 "--step", str(args.ramp_step),
+                 "--step-secs", str(step_secs),
+                 "--window", str(args.judgment_window),
+                 "--max", str(args.count), "--half", "0"]
+        run_seconds = ((args.count - args.ramp_start) // args.ramp_step + 1) * step_secs
+    else:
+        bcmd += ["--count", str(args.count), "--secs", str(args.secs),
+                 "--warmup", args.warmup]
+        if args.warmup == "ramp":
+            bcmd += ["--step-secs", str(step_secs)]
+        run_seconds = args.secs + (args.count // 1000 + 2) * step_secs
     if args.bot_threads is not None:
         bcmd += ["--threads", str(args.bot_threads)]
     if args.server_cpus:
@@ -552,7 +568,12 @@ def run_case(args, profile, seed, out):
         "allocator_preload_sha256": digest(preload) if preload is not None else None,
     }, indent=2) + "\n")
     row = {"profile": profile, "seed": seed, "count": args.count,
-           "seconds": args.secs, "warmup": args.warmup}
+           "mode": mode, "seconds": args.secs if mode == "hold" else run_seconds,
+           "warmup": args.warmup if mode == "hold" else None,
+           "step_seconds": step_secs}
+    if mode == "ramp":
+        row.update(start=args.ramp_start, step=args.ramp_step,
+                   judgment_window=args.judgment_window)
     code = None
     preflight(args.port)
     with (out / "server.log").open("w") as server_log:
@@ -563,8 +584,7 @@ def run_case(args, profile, seed, out):
                 row["status"] = "startup-failed"
             else:
                 with (out / "bot.log").open("w") as bot_log:
-                    # Official-style ramp warmup is one minute per 1000 bots.
-                    timeout = args.secs + (args.count // 1000 + 2) * 60 + 180
+                    timeout = run_seconds + 180
                     try:
                         bot_env = os.environ.copy()
                         bot_env.pop("LD_PRELOAD", None)
@@ -592,6 +612,13 @@ def run_case(args, profile, seed, out):
             row["status"] = "bad-report"
     row.setdefault("status", classify(report, code, args.count))
     row["score"] = report.get("score")
+    row["valid"] = report.get("valid")
+    row["void"] = code == 3 or bool(report.get("void"))
+    # Retire a path only after a valid ramp establishes a below-floor ceiling.
+    row["stopped_below_10k"] = bool(mode == "ramp" and args.count >= 10000 and
+                                    report.get("valid") is True and
+                                    row["status"] == "fail" and
+                                    isinstance(row.get("score"), int) and row["score"] < 10000)
     row["odds_conclusive"] = report.get("odds_conclusive")
     row["bytes_per_player_s"] = report.get("bytes_per_player_s")
     steps = report.get("steps", [])
@@ -601,8 +628,10 @@ def run_case(args, profile, seed, out):
                   "visibility", "missed", "drops"):
             row[k] = step.get(k)
         row["failures"] = "; ".join(step.get("failures", []))
+    stage_count = steps[-1]["players"] if mode == "ramp" and steps else args.count
+    stage_seconds = args.judgment_window if mode == "ramp" else args.secs
     row.update(stage_summary((out / "server.log").read_text(errors="replace"),
-                             args.count, args.secs))
+                             stage_count, stage_seconds))
     (out / "summary.json").write_text(json.dumps(row, indent=2) + "\n")
     return row
 
@@ -659,6 +688,14 @@ def main():
     p.add_argument("--count", type=positive, default=2000)
     p.add_argument("--secs", type=positive, default=300)
     p.add_argument("--warmup", choices=["ramp", "instant"], default="ramp")
+    p.add_argument("--mode", choices=["hold", "ramp"], default="hold",
+                   help="opt into a stepped capacity screen; default remains hold")
+    p.add_argument("--step-secs", type=positive,
+                   help="seconds per ramp step (default: 45 in ramp mode, 60 for hold warmup)")
+    p.add_argument("--ramp-start", type=positive, default=1000)
+    p.add_argument("--ramp-step", type=positive, default=1000)
+    p.add_argument("--judgment-window", type=positive, default=25,
+                   help="ramp judgment seconds; must be shorter than --step-secs")
     p.add_argument("--port", type=positive, default=7300)
     p.add_argument("--workers", type=positive)
     p.add_argument("--senders", type=int)
@@ -714,6 +751,13 @@ def main():
             args.senders = cfg["senders"]
     if args.port > 65520 or (args.senders is not None and args.senders < 0):
         p.error("port must leave room for 16 sockets; senders cannot be negative")
+    effective_step_secs = args.step_secs or (45 if args.mode == "ramp" else 60)
+    if args.mode == "ramp" and args.judgment_window >= effective_step_secs:
+        p.error("--judgment-window must be shorter than --step-secs")
+    if args.mode == "ramp" and args.count < args.ramp_start:
+        p.error("--count must be at least --ramp-start")
+    if args.mode == "ramp" and (args.count - args.ramp_start) % args.ramp_step:
+        p.error("--count must land on a configured ramp step")
     if len(set(args.seeds)) != len(args.seeds) or len(set(args.profiles)) != len(args.profiles):
         p.error("seeds and profiles must be unique within a run")
     if any(s >= 1 << 64 for s in args.seeds):
@@ -737,11 +781,14 @@ def main():
     print("LOCAL comparison only: server and load generator share this machine.")
     print(f"Results: {args.out}", flush=True)
     rows = []
+    stopped_profiles = set()
     for i, seed in enumerate(args.seeds):
         # Reverse the order on alternating seeds to reduce systematic bias.
         profiles = args.profiles if i % 2 == 0 else args.profiles[::-1]
         for profile in profiles:
-            print(f"{profile}, seed={seed}: starting fresh hold", flush=True)
+            if profile in stopped_profiles:
+                continue
+            print(f"{profile}, seed={seed}: starting fresh {args.mode}", flush=True)
             row = run_case(args, profile, seed, args.out / f"{seed}-{profile}")
             rows.append(row)
             fields = list(dict.fromkeys(k for r in rows for k in r))
@@ -752,6 +799,9 @@ def main():
             print(f"{profile}, seed={seed}: {row['status']}; "
                   f"score={row.get('score')}, p99={row.get('tick_p99')} ms",
                   flush=True)
+            if row["stopped_below_10k"]:
+                stopped_profiles.add(profile)
+                print(f"{profile}: stopped below 10,000 bots", flush=True)
             time.sleep(2)
     return 0 if all(r["status"] == "pass" for r in rows) else 1
 
