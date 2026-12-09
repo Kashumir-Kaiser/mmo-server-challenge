@@ -44,6 +44,7 @@
 //!   TIDE_TX_QUEUE 0 (unbounded, default) or positive batches per sender
 //!   TIDE_TX_SIZE_CLASSES off (default) or on (capacity-aware local recycling)
 //!   TIDE_TX_RING 0 (default) or power-of-two 2..1024 slots per producer/sender
+//!   TIDE_TX_RING_CACHE off (default) or on (endpoint-local cursors, refresh at capacity boundaries)
 //!   TIDE_TX_DIRECT_PACK off (default) or on (direct initialized frame writes)
 //!   TIDE_TX_PLANNED_PACK off (default) or on (preplanned quiet-reliable snapshots)
 //!   TIDE_REL_ACK_FAST off (default) or on (split-reliable frontier fast paths)
@@ -57,6 +58,7 @@
 //!   TIDE_TX_IOV_REUSE off (default) or on (sender-local fragment descriptor scratch)
 //!   TIDE_TX_SHARED_GSO off (default) or on (one read-only UDP_SEGMENT control per sendmmsg)
 //!   TIDE_TX_BATCH_CLASSIFY off (default) or on (single pass scatter batch classification)
+//!   TIDE_TX_CONTIG_SEND off (default) or on (specialized contiguous-only sendmmsg)
 //!   TIDE_TX_SCATTER_COMPACT off (default) or on (deferred segment headers, narrow checked ranges)
 //!   TIDE_TX_SCATTER_POOL off (default) or on (reuse compact boxes with sharded TX pools)
 //!   TIDE_NET_STATS_BATCH off (default) or on (owner-local traffic diagnostics)

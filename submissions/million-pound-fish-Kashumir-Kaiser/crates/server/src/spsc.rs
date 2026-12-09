@@ -33,42 +33,72 @@ impl<T> Drop for Shared<T> {
     }
 }
 
-pub struct Producer<T> { shared:Arc<Shared<T>> }
-pub struct Consumer<T> { shared:Arc<Shared<T>> }
+// Optional endpoint-local cursors. A cached peer cursor is an acquired
+// frontier, never a speculative value. It may underestimate available
+// space/work, so refresh it before reporting Full/Empty.
+pub struct Producer<T> {
+    shared:Arc<Shared<T>>,cached:bool,next:usize,peer_read:usize,
+}
+pub struct Consumer<T> {
+    shared:Arc<Shared<T>>,cached:bool,next:usize,peer_written:usize,
+}
 // A progress handle has no slot access.
 pub struct Progress<T> { shared:Arc<Shared<T>> }
 pub enum PushError<T> { Full(T), Closed(T) }
 
+#[cfg(test)]
 pub fn channel<T:Send>(capacity:usize)->(Producer<T>,Consumer<T>,Progress<T>) {
+    channel_mode(capacity,false)
+}
+pub fn channel_mode<T:Send>(capacity:usize,cached:bool)->(Producer<T>,Consumer<T>,Progress<T>) {
     assert!(capacity.is_power_of_two()&&(2..=1024).contains(&capacity));
     let shared=Arc::new(Shared{
         read:Cursor(AtomicUsize::new(0)),written:Cursor(AtomicUsize::new(0)),
         completed:Cursor(AtomicUsize::new(0)),closed:AtomicBool::new(false),
         mask:capacity-1,slots:(0..capacity).map(|_|UnsafeCell::new(MaybeUninit::uninit())).collect(),
     });
-    (Producer{shared:shared.clone()},Consumer{shared:shared.clone()},Progress{shared})
+    (Producer{shared:shared.clone(),cached,next:0,peer_read:0},
+     Consumer{shared:shared.clone(),cached,next:0,peer_written:0},
+     Progress{shared})
 }
 impl<T> Producer<T> {
     pub fn try_push(&mut self,item:T)->Result<(),PushError<T>> {
         let s=&self.shared;
         if s.closed.load(Ordering::Acquire){return Err(PushError::Closed(item));}
-        let w=s.written.0.load(Ordering::Relaxed);
-        let r=s.read.0.load(Ordering::Acquire);
+        let w=if self.cached{self.next}else{s.written.0.load(Ordering::Relaxed)};
+        let r=if self.cached{
+            if w.wrapping_sub(self.peer_read)>s.mask{
+                self.peer_read=s.read.0.load(Ordering::Acquire);
+            }
+            self.peer_read
+        }else{s.read.0.load(Ordering::Acquire)};
         if w.wrapping_sub(r)>s.mask{return Err(PushError::Full(item));}
-        // SAFETY: ring not full; consumer released this slot before reuse.
+        // SAFETY: ring not full relative to the last acquired read
+        // frontier. The consumer released every reusable slot before
+        // that frontier; a stale read frontier only restricts capacity.
         unsafe {(*s.slots[w&s.mask].get()).write(item);}
-        s.written.0.store(w.wrapping_add(1),Ordering::Release);
+        let next=w.wrapping_add(1);
+        if self.cached{self.next=next;}
+        s.written.0.store(next,Ordering::Release);
         Ok(())
     }
 }
 impl<T> Consumer<T> {
     pub fn consume(&mut self,process:impl FnOnce(T))->bool {
         let s=&self.shared;
-        let r=s.read.0.load(Ordering::Relaxed);
-        if r==s.written.0.load(Ordering::Acquire){return false;}
-        // SAFETY: producer published this initialized slot; unique reader.
+        let r=if self.cached{self.next}else{s.read.0.load(Ordering::Relaxed)};
+        let w=if self.cached{
+            if r==self.peer_written{
+                self.peer_written=s.written.0.load(Ordering::Acquire);
+            }
+            self.peer_written
+        }else{s.written.0.load(Ordering::Acquire)};
+        if r==w{return false;}
+        // SAFETY: acquired publication covers every slot before w;
+        // consumer never advances past that frontier, and is unique.
         let item=unsafe {(*s.slots[r&s.mask].get()).assume_init_read()};
         let next=r.wrapping_add(1);
+        if self.cached{self.next=next;}
         s.read.0.store(next,Ordering::Release);
         // Mark completed only after send/recycle. A panic still leaves
         // the slot correctly consumed and Drop marks the receiver closed.
@@ -91,6 +121,63 @@ impl<T> Progress<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_cursors_preserve_wrap_full_empty_and_completion(){
+        for cached in [false,true]{
+            for capacity in [2,8,32,128]{
+                let (mut p,mut c,progress)=channel_mode(capacity,cached);
+                // Start just below usize::MAX to exercise actual cursor
+                // wrap as well as physical ring wrap.
+                let start=usize::MAX-3;
+                let shared=&p.shared;
+                shared.read.0.store(start,Ordering::Relaxed);
+                shared.written.0.store(start,Ordering::Relaxed);
+                shared.completed.0.store(start,Ordering::Relaxed);
+                p.next=start;p.peer_read=start;c.next=start;c.peer_written=start;
+                assert!(progress.drained());
+                for turn in 0..64{
+                    for j in 0..capacity{assert!(p.try_push(turn*capacity+j).is_ok());}
+                    assert!(matches!(p.try_push(usize::MAX),Err(PushError::Full(usize::MAX))));
+                    for j in 0..capacity{
+                        assert!(c.consume(|x|{
+                            assert_eq!(x,turn*capacity+j);
+                            assert!(!progress.drained(),"completion must follow processing");
+                        }));
+                    }
+                    assert!(!c.consume(|_|panic!("unexpected item")));
+                    assert!(progress.drained());
+                }
+                drop(c);
+                assert!(matches!(p.try_push(42),Err(PushError::Closed(42))));
+            }
+        }
+    }
+
+    #[test]
+    fn cached_cursors_preserve_concurrent_fifo_and_completion(){
+        for cached in [false,true]{
+            let (mut p,mut c,progress)=channel_mode(8,cached);
+            std::thread::scope(|scope|{
+                scope.spawn(move||{
+                    for seq in 0..20000usize{
+                        let mut item=seq;
+                        loop{
+                            match p.try_push(item){
+                                Ok(())=>break,
+                                Err(PushError::Full(v))=>{item=v;std::thread::yield_now();}
+                                Err(PushError::Closed(_))=>panic!("consumer closed early"),
+                            }
+                        }
+                    }
+                });
+                for expected in 0..20000usize{
+                    while !c.consume(|actual|assert_eq!(actual,expected)){std::thread::yield_now();}
+                }
+                assert!(progress.drained());
+            });
+        }
+    }
+
     #[test]
     fn bounded_ring_wraparound_and_completion() {
         let (mut p,mut c,progress)=channel(8);

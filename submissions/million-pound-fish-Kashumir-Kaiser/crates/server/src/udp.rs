@@ -48,6 +48,7 @@ struct UdpTuning {
     send_queue:usize,
     size_classes:bool,
     ring_capacity:usize,
+    ring_cache:bool,
     direct_pack:bool,
     planned_pack:bool,
     queued_scatter:bool,
@@ -55,6 +56,7 @@ struct UdpTuning {
     iov_reuse:bool,
     shared_gso:bool,
     batch_classify:bool,
+    contiguous_send:bool,
     compact_scatter:bool,
     compact_pool:bool,
     ack_fast:bool,
@@ -122,6 +124,8 @@ impl UdpTuning {
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
             batch_classify:flag("TIDE_TX_BATCH_CLASSIFY"),
+            contiguous_send:flag("TIDE_TX_CONTIG_SEND"),
+            ring_cache:flag("TIDE_TX_RING_CACHE"),
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
             compact_pool:flag("TIDE_TX_SCATTER_POOL"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
@@ -1051,7 +1055,7 @@ pub fn start(
                 let mut rxs=Vec::with_capacity(producers);
                 let mut progress=Vec::with_capacity(producers);
                 for _ in 0..producers {
-                    let (tx,rx,p)=spsc::channel(ring);
+                    let (tx,rx,p)=spsc::channel_mode(ring,tuning().ring_cache);
                     txs.push(tx);rxs.push(rx);progress.push(p);
                 }
                 let wake=Arc::new(OnceLock::new());
@@ -2281,6 +2285,9 @@ impl BatchKinds{
 fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let cfg=tuning();
     let kinds=cfg.batch_classify.then(||BatchKinds::count(q));
+    if cfg.contiguous_send&&!kinds.map_or_else(||q.iter().any(|o|o.buf.is_scatter()),|k|k.scatter!=0){
+        return send_contiguous_chunk(sock,q,cfg.shared_gso);
+    }
     if cfg.iov_reuse&&kinds.map_or_else(||q.iter().any(|o|o.buf.is_scatter()),|k|k.scatter!=0){
         return SCATTER_IOVS.with(|scratch|{
             if let Ok(mut scratch)=scratch.try_borrow_mut(){
@@ -2297,7 +2304,20 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     send_chunk_with(sock,q,&mut ScatterScratch::default(),cfg.shared_gso,kinds)
 }
 #[cfg(target_os="linux")]
+fn send_contiguous_chunk(sock:&UdpSocket,q:&[Out],shared_gso:bool)->(usize,usize){
+    debug_assert!(q.iter().all(|o|!o.buf.is_scatter()));
+    send_chunk_mode::<false>(sock,q,&mut ScatterScratch::default(),shared_gso,None)
+}
+#[cfg(target_os="linux")]
 fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_gso:bool,kinds:Option<BatchKinds>)->(usize,usize) {
+    send_chunk_mode::<true>(sock,q,scratch,shared_gso,kinds)
+}
+// Compile the same descriptor construction, kernel accounting and
+// retry loop twice. MIXED=false has no scatter scratch preparation,
+// header/range traversal, fragment branch or scatter-error retry.
+#[cfg(target_os="linux")]
+fn send_chunk_mode<const MIXED:bool>(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,
+                                    shared_gso:bool,kinds:Option<BatchKinds>)->(usize,usize) {
     use std::{mem::{size_of, MaybeUninit}, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -2317,14 +2337,18 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
     // The normal contiguous batch keeps its original stack iovecs. For
     // queued scatter, build all fragment descriptors before taking any
     // pointers into the scratch vector, so no later push can move them.
-    let scatter_count=kinds.map_or_else(||q.iter().filter(|o|o.buf.is_scatter()).count(),|k|k.scatter);
+    let scatter_count=if MIXED{
+        kinds.map_or_else(||q.iter().filter(|o|o.buf.is_scatter()).count(),|k|k.scatter)
+    }else{0};
     let ScatterScratch{fragments,headers}=scratch;
-    debug_assert!(fragments.is_empty()&&headers.is_empty());
-    fragments.reserve(scatter_count*scatter::MAX_IOVS);
+    if MIXED{
+        debug_assert!(fragments.is_empty()&&headers.is_empty());
+        fragments.reserve(scatter_count*scatter::MAX_IOVS);
+    }
     // Construct all deferred header arrays BEFORE any fragment pointer
     // refers to them. Reserve at most BATCH plans. No growth or mutation
     // of headers occurs during descriptor construction or the syscall.
-    if scatter_count!=0 {
+    if MIXED&&scatter_count!=0 {
         let count=kinds.map_or_else(||q.iter().filter(|o|matches!(&o.buf,PacketBuf::ScatterCompact(_))).count(),|k|k.compact);
         headers.reserve(count);
         for o in q {
@@ -2333,7 +2357,7 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
     }
     let mut header_iter=headers.iter();
     let mut fragment_ranges=[(0usize,0usize);BATCH];
-    if scatter_count!=0 {
+    if MIXED&&scatter_count!=0 {
         for (i,o) in q.iter().enumerate() {
             let start=fragments.len();
             let emit=|part:&[u8]|fragments.push(libc::iovec{
@@ -2383,8 +2407,8 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
         };
         (addr.cast::<libc::c_void>(),addr_len as libc::socklen_t)
         };
-        let (first,len)=fragment_ranges[i];
-        let (iov,iov_len)=if len!=0 {
+        let (iov,iov_len)=if MIXED&&fragment_ranges[i].1!=0 {
+            let (first,len)=fragment_ranges[i];
             // Initialized, immovable descriptor range. The underlying
             // records, header and tail are owned by q for this syscall.
             (fragments[first..first+len].as_mut_ptr(),len)
@@ -2446,7 +2470,7 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
                 // failing message. On a layout-specific kernel rejection,
                 // retry only that scatter message as contiguous bytes.
                 // EAGAIN and other errors keep the original drop policy.
-                if matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
+                if MIXED&&matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
                     if let Some(bytes)=q[done].buf.materialize_scatter() {
                         let owned=Out{sock:q[done].sock,addr:q[done].addr,
                             buf:PacketBuf::Own(bytes),segs:q[done].segs};
@@ -2480,13 +2504,15 @@ mod send_batch_tests {
         }).collect();
         assert_eq!(send_batch(&tx, &[]), (0, 0));
         let expected_bytes = q.iter().map(|o| o.buf.bytes().len()).sum();
-        for classify in [false,true]{
-            if classify{
+        for mode in 0..3{
+            if mode!=0{
                 for chunk in q.chunks(BATCH){
                     let kinds=BatchKinds::count(chunk);
                     assert_eq!(kinds,BatchKinds::default());
-                    assert_eq!(send_chunk_with(&tx,chunk,&mut ScatterScratch::default(),true,Some(kinds)),
-                        (0,chunk.iter().map(|o|o.buf.bytes().len()).sum()));
+                    let actual=if mode==1{
+                        send_chunk_with(&tx,chunk,&mut ScatterScratch::default(),true,Some(kinds))
+                    }else{send_contiguous_chunk(&tx,chunk,true)};
+                    assert_eq!(actual,(0,chunk.iter().map(|o|o.buf.bytes().len()).sum()));
                 }
             }else{assert_eq!(send_batch(&tx,&q),(0,expected_bytes));}
             let mut buf=[0;128];
@@ -2501,7 +2527,7 @@ mod send_batch_tests {
     fn shared_gso_control_matches_independent_control_on_loopback(){
         // Some CI kernels do not support UDP_SEGMENT. Probe the
         // reference first; if it succeeds, require byte-for-byte parity.
-        fn attempt(shared:bool)->Option<Vec<Vec<u8>>>{
+        fn attempt(shared:bool,contiguous:bool)->Option<Vec<Vec<u8>>>{
             let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
             let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
             rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -2511,7 +2537,10 @@ mod send_batch_tests {
                 let segs=bytes.len().div_ceil(DGRAM_MAX);
                 Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(bytes),segs}
             }).collect();
-            let (drops,bytes)=send_chunk_with(&tx,&q,&mut ScatterScratch::default(),shared,shared.then(||BatchKinds::count(&q)));
+            let (drops,bytes)=if contiguous{
+                send_contiguous_chunk(&tx,&q,shared)
+            }else{send_chunk_with(&tx,&q,&mut ScatterScratch::default(),shared,shared.then(||BatchKinds::count(&q)))};
+
             if drops!=0{return None;}
             assert_eq!(bytes,q.iter().map(|o|o.buf.bytes().len()).sum::<usize>());
             let expected:Vec<_>=q.iter().flat_map(|o|o.buf.bytes().chunks(DGRAM_MAX)).map(|b|b.to_vec()).collect();
@@ -2523,7 +2552,11 @@ mod send_batch_tests {
             }
             Some(result)
         }
-        if let Some(reference)=attempt(false){assert_eq!(attempt(true),Some(reference));}
+        if let Some(reference)=attempt(false,false){
+            for (shared,contiguous) in [(true,false),(false,true),(true,true)]{
+                assert_eq!(attempt(shared,contiguous),Some(reference.clone()));
+            }
+        }
     }
 
     #[cfg(feature="udp-native-address")]

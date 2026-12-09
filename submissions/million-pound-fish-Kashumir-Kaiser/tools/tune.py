@@ -37,6 +37,8 @@ GROUPS = {
     "rx-adaptive": [{"TIDE_RX_ADAPTIVE": k,"TIDE_RX_WIDTH": str(n)} for n in (16,32,64) for k in ("off","on")],
     "tx-shared-gso": [{"TIDE_TX_SHARED_GSO": k} for k in ("off","on")],
     "tx-batch-classify": [{"TIDE_TX_BATCH_CLASSIFY": k} for k in ("off","on")],
+    "tx-contiguous": [{"TIDE_TX_CONTIG_SEND": c,"TIDE_TX_SHARED_GSO": g} for c in ("off","on") for g in ("off","on")],
+    "tx-ring-cache": [{"TIDE_TX_RING": str(n),"TIDE_TX_RING_CACHE": k,"senders": 2} for n in (8,32,128) for k in ("off","on")],
     "rx-buffer-layout": [{"TIDE_RX_BUFFER_LAYOUT": k} for k in ("full","split-1536","split-2048")],
     "rx-fast-data": [{"TIDE_RX_FAST_DATA": d,"TIDE_RX_FAST_FRAME": f} for d in ("off","on") for f in ("off","on")],
     "world-index": [{"TIDE_WORLD_INDEX": k} for k in ("hash","paged","flat")],
