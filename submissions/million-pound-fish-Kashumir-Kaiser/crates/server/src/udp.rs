@@ -49,6 +49,8 @@ struct UdpTuning {
     size_classes:bool,
     ring_capacity:usize,
     direct_pack:bool,
+    planned_pack:bool,
+    ack_fast:bool,
     scatter:bool,
     batch_stats:bool,
     resend_hint:bool,
@@ -92,6 +94,8 @@ impl UdpTuning {
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
+            planned_pack:flag("TIDE_TX_PLANNED_PACK"),
+            ack_fast:flag("TIDE_REL_ACK_FAST"),
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
             resend_hint:flag("TIDE_TX_RESEND_HINT"),
@@ -338,12 +342,32 @@ impl ReliableMailbox {
         published_next:AtomicU32::new(1),
     }}
     #[inline]
-    fn acknowledge(&self,ack:u32) {
+    fn acknowledge(&self,ack:u32,fast:bool) {
+        // The cumulative ACK never decreases. If the incoming sequence
+        // is already covered, no later sender publication can make it
+        // advance. In this case skip the acquire of the TX frontier.
+        let observed=if fast {
+            let old=self.peer_ack.load(Ordering::Relaxed);
+            if ack<=old{return;}
+            Some(old)
+        }else{None};
         // Never retain an ACK for messages not yet assigned/published.
         // A malformed high ACK cannot suppress future reliable messages.
         let ack=ack.min(self.published_next.load(Ordering::Acquire));
-        if ack>self.peer_ack.load(Ordering::Relaxed) {
+        let old=observed.unwrap_or_else(||self.peer_ack.load(Ordering::Relaxed));
+        if ack>old {
+            // Retain the original atomic max, even though normal RX has
+            // a single owner. A stale observed value cannot regress ACK.
             self.peer_ack.fetch_max(ack,Ordering::Release);
+        }
+    }
+    #[inline]
+    fn publish_next(&self,next:u32,fast:bool) {
+        // The session mutex serializes TX publication. Only the numeric
+        // frontier is shared: no reliable payload is accessed through
+        // it. A repeated value needs no second release store.
+        if !fast||self.published_next.load(Ordering::Relaxed)!=next {
+            self.published_next.store(next,Ordering::Release);
         }
     }
 }
@@ -1064,7 +1088,7 @@ impl IoThread {
                 let mut ok = l.bytes <= MAX_BYTES_PER_TICK;
                 let mut count = 0u32;
                 if let Some(rx)=l.rx.as_mut() {
-                    l.s.mailbox.acknowledge(data.ack);
+                    l.s.mailbox.acknowledge(data.ack,tuning().ack_fast);
                     // ACK-only DATA never touches the session mutex or
                     // the send-owned reliable queue.
                     if data.rel.len()!=0 {
@@ -1806,6 +1830,88 @@ impl Packer {
         debug_assert!(next.is_none());
     }
 
+    // For a quiet reliable lane, all STATE segment boundaries are
+    // known before copying any records. Build final headers directly,
+    // reserve once, and append only the exact bytes and padding needed.
+    // This is deliberately an owned path: asynchronous senders must
+    // never borrow the mutable next-tick spatial snapshot.
+    fn planned_state_tail(&mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
+                          tick:u32,count:usize,tail:&[u8])->Option<usize> {
+        const HEAD:usize=DATA_HDR+9;
+        const FIT:usize=(DGRAM_MAX-HEAD)/13;
+        // Small snapshots and every reliable prefix retain the existing
+        // packer. Restrict the tail to the ordinary single TICK_END frame.
+        if self.segs!=1||self.start!=0||self.n!=0||self.buf.len()!=DATA_HDR
+            ||count<=FIT||tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR
+            ||tail[2]!=tide::proto::S_TICK_END
+            ||2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){
+            return None;
+        }
+        let state_segs=count.div_ceil(FIT);
+        let last_count=count-(state_segs-1)*FIT;
+        let last_len=HEAD+13*last_count;
+        let separate=tail.len()>DGRAM_MAX-last_len;
+        let segs=state_segs.checked_add(usize::from(separate))?;
+        // Keep the original fallback for extreme segment counts, rather
+        // than changing the established u8 wire fields or output policy.
+        if segs>u8::MAX as usize{return None;}
+        let final_len=if separate{DATA_HDR+tail.len()}else{last_len+tail.len()};
+        let total=(segs-1).checked_mul(DGRAM_MAX)?.checked_add(final_len)?;
+        let mut h=[0u8;HEAD];
+        h[..DATA_HDR].copy_from_slice(&self.header);
+        h[NSEG_AT]=segs as u8;
+        h[DATA_HDR..DATA_HDR+2].copy_from_slice(&((7+13*FIT) as u16).to_le_bytes());
+        h[DATA_HDR+2]=tide::proto::S_STATE;
+        h[DATA_HDR+3..DATA_HDR+7].copy_from_slice(&tick.to_le_bytes());
+        h[DATA_HDR+7..HEAD].copy_from_slice(&(FIT as u16).to_le_bytes());
+        self.buf.clear();
+        self.buf.reserve(total);
+        let mut spans=runs.iter().cloned().filter(|r|!r.is_empty());
+        let mut next=spans.next();
+        let mut remaining=count;
+        for seg in 0..state_segs {
+            let n=remaining.min(FIT);
+            h[17]=seg as u8;
+            // All complete segments use the same header except index;
+            // patch the length/count only on the last partial segment.
+            if n!=FIT {
+                h[DATA_HDR..DATA_HDR+2].copy_from_slice(&((7+13*n) as u16).to_le_bytes());
+                h[DATA_HDR+7..HEAD].copy_from_slice(&(n as u16).to_le_bytes());
+            }
+            self.buf.extend_from_slice(&h);
+            let mut left=n;
+            while left!=0 {
+                let run=next.as_mut().expect("visibility run count");
+                let k=left.min(run.len());
+                self.buf.extend_from_slice(records[run.start..run.start+k].as_flattened());
+                run.start+=k;left-=k;
+                if run.is_empty(){next=spans.next();}
+            }
+            remaining-=n;
+            if seg+1<segs{self.buf.resize((seg+1)*DGRAM_MAX,0);}
+        }
+        debug_assert!(remaining==0&&next.is_none());
+        if separate {
+            h[17]=state_segs as u8;
+            self.buf.extend_from_slice(&h[..DATA_HDR]);
+        }
+        self.buf.extend_from_slice(tail);
+        debug_assert_eq!(self.buf.len(),total);
+        Some(segs)
+    }
+
+    fn finish_tick(mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
+                   tick:u32,count:usize,tail:&[u8],direct:bool,planned:bool)->(Vec<u8>,usize) {
+        if planned {
+            if let Some(segs)=self.planned_state_tail(records,runs,tick,count,tail) {
+                return (self.buf,segs);
+            }
+        }
+        self.state_counted(records,runs,tick,count,direct);
+        self.unrel(tail);
+        self.finish()
+    }
+
     fn finish(mut self) -> (Vec<u8>, usize) {
         set_nrel(&mut self.buf, self.nrel_at, self.n);
         // now we know how many datagrams this tick took
@@ -1870,7 +1976,7 @@ pub fn send_tick(
     if options.scatter&&async_senders()==0&&st.out.iter().skip(skip).all(|m|
         m.sent_tick!=NEVER&&tick.wrapping_sub(m.sent_tick)<RESEND_TICKS) {
         if let Some(plan)=scatter::Plan::new(hdr,state_count,runs,unrel) {
-            if split{s.mailbox.published_next.store(st.next_seq,Ordering::Release);}
+            if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
             if options.resend_hint {
                 // If scatter had to inspect any old entries, conservatively
                 // invalidate the hint; the next owned scan rebuilds it.
@@ -1888,10 +1994,8 @@ pub fn send_tick(
             return TX.with(|tx|{
                 let tx=&mut *tx.borrow_mut();
                 let need=if options.size_classes{plan.total}else{0};
-                let mut pk=Packer::new(tx.buf(s.sock,need),hdr);
-                pk.state_counted(records,runs,tick,state_count,options.direct_pack);
-                pk.unrel(unrel);
-                let (buf,segs)=pk.finish();
+                let pk=Packer::new(tx.buf(s.sock,need),hdr);
+                let (buf,segs)=pk.finish_tick(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack);
                 let total=buf.len() as u64;
                 // Plan::new admits at most MAX_SEGS.
                 debug_assert!(segs<=MAX_SEGS);
@@ -1929,20 +2033,16 @@ pub fn send_tick(
             // Publish only after assigning the prefix and copying every
             // due message. Valid ACKs can refer to this frontier once
             // any datagram of the tick reaches the peer.
-            s.mailbox.published_next.store(st.next_seq,Ordering::Release);
+            s.mailbox.publish_next(st.next_seq,options.ack_fast);
         }
         // All reliable bytes and sequence/ack state are now copied into
         // the owned packer. STATE and tail use immutable tick data only.
         // In the experimental path RX can progress during the large copy.
         let (buf,segs)=if options.early_unlock {
             drop(st);
-            pk.state_counted(records,runs,tick,state_count,options.direct_pack);
-            pk.unrel(unrel);
-            pk.finish()
+            pk.finish_tick(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack)
         }else{
-            pk.state_counted(records,runs,tick,state_count,options.direct_pack);
-            pk.unrel(unrel);
-            let packed=pk.finish();
+            let packed=pk.finish_tick(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack);
             drop(st);
             packed
         };
@@ -2082,6 +2182,70 @@ mod packing_tests {
             pk.buf[at + 7..at + 9].copy_from_slice(&(count as u16).to_le_bytes());
         }
 
+    }
+
+    #[test]
+    fn fast_ack_frontiers_match_reference_with_duplicate_high_and_stale_acks(){
+        let a=ReliableMailbox::new();let b=ReliableMailbox::new();
+        let mut rng=tide::rng::SplitMix64(291);
+        let mut published=1u32;let mut expected=1u32;
+        for i in 0..100000 {
+            if i%3==0 {published=published.saturating_add(rng.below(8));}
+            a.publish_next(published,false);b.publish_next(published,true);
+            let ack=match i%7{
+                0=>0,1=>expected,2=>expected.saturating_sub(1),
+                3=>u32::MAX,4=>published,_=>rng.below(published.saturating_add(32)),
+            };
+            a.acknowledge(ack,false);b.acknowledge(ack,true);
+            expected=expected.max(ack.min(published));
+            assert_eq!(a.peer_ack.load(Ordering::Acquire),expected);
+            assert_eq!(b.peer_ack.load(Ordering::Acquire),expected);
+            assert_eq!(b.published_next.load(Ordering::Acquire),published);
+        }
+        b.publish_next(u32::MAX,true);b.acknowledge(u32::MAX,true);
+        assert_eq!(b.peer_ack.load(Ordering::Acquire),u32::MAX);
+        b.acknowledge(1,true);
+        assert_eq!(b.peer_ack.load(Ordering::Acquire),u32::MAX);
+    }
+
+    #[test]
+    fn planned_owned_packer_matches_reference_and_preserves_fallbacks(){
+        use tide::proto::{begin,end,S_TICK_END,S_INFO,Put};
+        const FIT:usize=(DGRAM_MAX-DATA_HDR-9)/13;
+        let records:Vec<[u8;13]>=(0..(256*FIT+500)).map(|i|
+            std::array::from_fn(|j|(i.wrapping_mul(17).wrapping_add(j*31)%251) as u8)).collect();
+        let hdr=(u32::MAX,231,8765,9000);
+        let mut tail=Vec::new();
+        let at=begin(&mut tail,S_TICK_END);
+        tail.u32(hdr.2).u32(7).f32(1.).f32(2.).u8(0).u8(0);
+        end(&mut tail,at);
+        for n in [0,1,FIT-1,FIT,FIT+1,2*FIT-1,2*FIT,2*FIT+1,MAX_SEGS*FIT,MAX_SEGS*FIT+1,254*FIT,255*FIT,256*FIT]{
+            for fragmented in [false,true]{
+                let runs=if fragmented {
+                    let mut runs=Vec::new();let mut start=0;let mut left=n;
+                    while left>0{
+                        let k=(1+start%31).min(left);
+                        runs.push(start..start+k);runs.push(start+k..start+k);
+                        start+=k;left-=k;
+                    }
+                    runs
+                }else{vec![0..n]};
+                for reliable in [false,true]{
+                    for tail_kind in [0,1,2]{
+                        let mut extra=tail.clone();
+                        if tail_kind==1{extra.extend_from_slice(&tail);}
+                        else if tail_kind==2{extra[2]=S_INFO;}
+                        let mut old=Packer::new(Vec::new(),hdr);
+                        let mut new=Packer::new(Vec::with_capacity(19),hdr);
+                        if reliable{old.rel(1,&[1,0,S_INFO]);new.rel(1,&[1,0,S_INFO]);}
+                        let (expected,segs)=old.finish_tick(&records,&runs,hdr.2,n,&extra,false,false);
+                        let (actual,got)=new.finish_tick(&records,&runs,hdr.2,n,&extra,true,true);
+                        assert_eq!(got,segs);
+                        assert_eq!(actual,expected,"n={n} reliable={reliable} fragmented={fragmented} tail={tail_kind}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -98,6 +98,8 @@ GROUPS = {
         for direct,pool,scatter in [("off","off","off"),("on","off","off"),
                                     ("on","on","off"),("off","on","on")]
     ],
+    "planned-pack": [{"TIDE_TX_PLANNED_PACK": k} for k in ("off","on")],
+    "ack-fast": [{"TIDE_REL_ACK_FAST": k,"TIDE_UDP_SPLIT_RELIABLE": "on"} for k in ("off","on")],
     "queues": [
         {"TIDE_TX_QUEUE": q,"TIDE_TX_RING": ring,"TIDE_TX_SHARDED_POOL": pool}
         for q,ring,pool in [("0","0","off"),("0","0","on"),("32","0","on"),

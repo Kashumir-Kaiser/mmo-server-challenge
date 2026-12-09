@@ -34,6 +34,8 @@
 //!   TIDE_TX_SIZE_CLASSES off (default) or on (capacity-aware local recycling)
 //!   TIDE_TX_RING 0 (default) or power-of-two 2..1024 slots per producer/sender
 //!   TIDE_TX_DIRECT_PACK off (default) or on (direct initialized frame writes)
+//!   TIDE_TX_PLANNED_PACK off (default) or on (preplanned quiet-reliable snapshots)
+//!   TIDE_REL_ACK_FAST off (default) or on (split-reliable frontier fast paths)
 //!   TIDE_TX_SCATTER off (default) or on (Linux inline dense snapshots)
 //!   TIDE_NET_STATS_BATCH off (default) or on (owner-local traffic diagnostics)
 //!   TIDE_TX_RESEND_HINT off (default) or on (skip quiet reliable prefixes)
