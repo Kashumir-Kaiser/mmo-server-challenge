@@ -2070,18 +2070,20 @@ pub(crate) fn spatial_order(x:f32,y:f32)->u32 {
 const DENSE_WORDS:usize=DENSE_IDS as usize/PHASES/64;
 const SMALL_WORDS:usize=8;
 const ADAPTIVE_WORDS:usize=96;
+const RANK_WORDS:usize=DENSE_WORDS.div_ceil(64);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum WordLayout { Dense, Indexed, Adaptive, Window, Tagged }
+enum WordLayout { Dense, Indexed, Adaptive, Window, Tagged, Ranked, RankedAdaptive }
 impl WordLayout {
     fn configured()->Self {
         static MODE:std::sync::OnceLock<WordLayout>=std::sync::OnceLock::new();
         *MODE.get_or_init(||match std::env::var("TIDE_MEM_STORAGE").as_deref().unwrap_or("dense") {
             "dense"=>Self::Dense,"indexed"=>Self::Indexed,"adaptive"=>Self::Adaptive,"window"=>Self::Window,"tagged"=>Self::Tagged,
-            value=>panic!("unknown TIDE_MEM_STORAGE={value}; use dense, indexed, adaptive, window or tagged"),
+            "ranked"=>Self::Ranked,"ranked-adaptive"=>Self::RankedAdaptive,
+            value=>panic!("unknown TIDE_MEM_STORAGE={value}; use dense, indexed, adaptive, window, tagged, ranked or ranked-adaptive"),
         })
     }
     fn name(self)->&'static str {
-        match self {Self::Dense=>"dense",Self::Indexed=>"indexed",Self::Adaptive=>"adaptive",Self::Window=>"window",Self::Tagged=>"tagged"}
+        match self {Self::Dense=>"dense",Self::Indexed=>"indexed",Self::Adaptive=>"adaptive",Self::Window=>"window",Self::Tagged=>"tagged",Self::Ranked=>"ranked",Self::RankedAdaptive=>"ranked-adaptive"}
     }
 }
 
@@ -2091,6 +2093,9 @@ struct Membership {
     // Tagged: absolute word storage, directory bytes are generation
     // tags, first_word holds the nonzero current generation (1..255).
     // Inactive words may retain stale bits but are never observable.
+    // Ranked: a lazy four-u64 occupancy prefix followed by nonzero
+    // words in ascending absolute-word order. active_words still
+    // stores first-insertion order for exact departures.
     bits:Vec<u64>,
     active_words:Vec<u16>,
     sparse:HashSet<u32>,
@@ -2120,10 +2125,70 @@ impl Membership {
             self.active_words.iter().position(|&w|w as usize==word)
         }
     }
+    // The first RANK_WORDS u64s represent occupancy, not payload.
+    // The rank of a word is the number of occupied words below it.
+    // No directory allocation or per-entry key is required.
+    #[inline]
+    fn ranked_index(bits:&[u64],word:usize)->(usize,bool){
+        debug_assert!(bits.len()>=RANK_WORDS&&word<DENSE_WORDS);
+        let block=word/64;
+        let bit=1u64<<(word%64);
+        let mask=bits[block];
+        let mut rank=(mask&(bit-1)).count_ones() as usize;
+        for &previous in &bits[..block]{rank+=previous.count_ones() as usize;}
+        (RANK_WORDS+rank,mask&bit!=0)
+    }
+    #[inline]
+    fn ranked_word(bits:&[u64],word:usize)->u64{
+        if bits.is_empty(){return 0;}
+        let (index,present)=Self::ranked_index(bits,word);
+        if present{bits[index]}else{0}
+    }
+    #[cold]
+    fn promote_ranked(&mut self){
+        let mut dense=vec![0;DENSE_WORDS];
+        let mut index=RANK_WORDS;
+        // Ascending occupancy iteration consumes each packed word
+        // once. Do not reorder the separate active-word list.
+        for block in 0..RANK_WORDS{
+            let mut mask=self.bits[block];
+            while mask!=0{
+                let w=block*64+mask.trailing_zeros() as usize;
+                mask&=mask-1;
+                dense[w]=self.bits[index];index+=1;
+            }
+        }
+        debug_assert_eq!(index,self.bits.len());
+        self.bits=dense;
+        self.layout=WordLayout::Dense;
+    }
+    #[inline]
+    fn insert_ranked(&mut self,word:usize,bits:u64)->u64{
+        debug_assert!(word<DENSE_WORDS&&bits!=0);
+        if self.bits.is_empty(){self.bits.resize(RANK_WORDS,0);}
+        let (index,present)=Self::ranked_index(&self.bits,word);
+        if present{
+            let old=self.bits[index];self.bits[index]=old|bits;return bits&!old;
+        }
+        if self.layout==WordLayout::RankedAdaptive&&self.active_words.len()>=ADAPTIVE_WORDS{
+            self.promote_ranked();
+            self.bits[word]=bits;self.active_words.push(word as u16);
+            return bits;
+        }
+        // Inserting an absent word preserves sorted payload rank and
+        // records its original first-insertion order independently.
+        // Reserve before publishing the occupancy bit.
+        self.bits.insert(index,bits);
+        self.bits[word/64]|=1u64<<(word%64);
+        self.active_words.push(word as u16);
+        bits
+    }
     #[inline]
     fn word(&self,word:usize)->u64 {
         if self.layout==WordLayout::Dense {
             self.bits.get(word).copied().unwrap_or(0)
+        }else if matches!(self.layout,WordLayout::Ranked|WordLayout::RankedAdaptive){
+            Self::ranked_word(&self.bits,word)
         }else if self.layout==WordLayout::Tagged {
             if self.directory.as_ref().is_some_and(|tags|tags[word]==self.first_word as u8){self.bits[word]}else{0}
         }else if self.layout==WordLayout::Window {
@@ -2199,6 +2264,7 @@ impl Membership {
     #[inline]
     fn insert_word(&mut self,word:usize,bits:u64)->u64 {
         if bits==0{return 0;}
+        if matches!(self.layout,WordLayout::Ranked|WordLayout::RankedAdaptive){return self.insert_ranked(word,bits);}
         if self.layout==WordLayout::Tagged{return self.insert_tagged(word,bits);}
         if self.layout==WordLayout::Window{return self.insert_window(word,bits);}
         if self.layout!=WordLayout::Dense {
@@ -2244,6 +2310,8 @@ impl Membership {
                     self.first_word=1;
                 }else{self.first_word+=1;}
             }
+        }else if matches!(self.layout,WordLayout::Ranked|WordLayout::RankedAdaptive){
+            self.bits.clear();
         }else if self.layout==WordLayout::Window {
             self.bits.clear();self.first_word=0;
         }else{
@@ -2276,6 +2344,10 @@ impl Membership {
             // allocated, and an inactive tag never reveals stale bits.
             match next.layout{
                 WordLayout::Dense=>self.departures_words(phase,out,|w|next.bits.get(w).copied().unwrap_or(0)),
+                WordLayout::Ranked|WordLayout::RankedAdaptive=>{
+                    if next.bits.is_empty(){self.departures_words(phase,out,|_|0);}
+                    else{self.departures_words(phase,out,|w|Self::ranked_word(&next.bits,w));}
+                }
                 WordLayout::Tagged=>{
                     if let Some(tags)=next.directory.as_deref(){
                         let generation=next.first_word as u8;
@@ -2325,6 +2397,14 @@ impl Membership {
                 for &word in &self.active_words{
                     let w=word as usize;
                     Self::emit_left(w,self.bits[w-first]&!next_word(w),phase,out);
+                }
+            }
+            WordLayout::Ranked|WordLayout::RankedAdaptive=>{
+                for &word in &self.active_words{
+                    let w=word as usize;
+                    let (index,present)=Self::ranked_index(&self.bits,w);
+                    debug_assert!(present);
+                    Self::emit_left(w,self.bits[index]&!next_word(w),phase,out);
                 }
             }
             WordLayout::Indexed|WordLayout::Adaptive=>{
@@ -3110,7 +3190,7 @@ mod tests {
     #[test]
     fn grouped_membership_matches_lanes_with_mixed_words_and_sparse_ids() {
         let mut rng=tide::rng::SplitMix64(1804);
-        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window,WordLayout::Tagged] {
+        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window,WordLayout::Tagged,WordLayout::Ranked,WordLayout::RankedAdaptive] {
             for trial in 0..4096 {
                 let phase=trial%PHASES;
                 let n=1+rng.below(LANES as u32) as usize;
@@ -3381,6 +3461,54 @@ mod tests {
     }
 
     #[test]
+    fn ranked_membership_uses_exact_bitmap_rank_and_preserves_insertion_order(){
+        for layout in [WordLayout::Ranked,WordLayout::RankedAdaptive]{
+            let mut set=Membership::new(layout);
+            let mut reference=Membership::new(WordLayout::Dense);
+            assert!(set.bits.is_empty()&&set.directory.is_none());
+            for (i,word) in (0..DENSE_WORDS).map(|i|(255+i*73)%DENSE_WORDS).enumerate(){
+                let bits=(1u64<<(i%64))|1;
+                assert_eq!(set.insert_word(word,bits),reference.insert_word(word,bits));
+                assert_eq!(set.insert_word(word,bits),0);
+                if i%7==0{assert_eq!(set.insert_word(word,u64::MAX),reference.insert_word(word,u64::MAX));}
+                for w in 0..DENSE_WORDS{assert_eq!(set.word(w),reference.word(w));}
+                assert_eq!(set.active_words,reference.active_words);
+                assert!(set.directory.is_none());
+                if matches!(set.layout,WordLayout::Ranked|WordLayout::RankedAdaptive){
+                    assert_eq!(set.bits.len(),RANK_WORDS+i+1);
+                    assert_eq!(set.bits[..RANK_WORDS].iter().map(|b|b.count_ones()).sum::<u32>() as usize,i+1);
+                    let mut index=RANK_WORDS;
+                    for w in 0..DENSE_WORDS{
+                        let value=reference.word(w);
+                        if value!=0{assert_eq!(set.bits[index],value);index+=1;}
+                    }
+                    assert_eq!(index,set.bits.len());
+                }else{
+                    assert_eq!(layout,WordLayout::RankedAdaptive);
+                    assert!(i>=ADAPTIVE_WORDS);
+                    assert_eq!(set.bits.len(),DENSE_WORDS);
+                }
+            }
+            assert_eq!(set.layout,if layout==WordLayout::RankedAdaptive{WordLayout::Dense}else{layout});
+            let mut next=Membership::new(WordLayout::Ranked);
+            for w in (0..DENSE_WORDS).rev().step_by(5){next.insert_word(w,0x5555555555555555);}
+            let (mut a,mut b)=(Vec::new(),Vec::new());
+            set.departures_with(&next,3,&mut a,true);
+            reference.departures_with(&next,3,&mut b,false);
+            assert_eq!(a,b);
+            let capacity=set.bits.capacity();
+            set.clear();reference.clear();
+            assert_eq!(set.bits.capacity(),capacity);
+            for word in 0..DENSE_WORDS{assert_eq!(set.word(word),0);}
+            for word in [255,0,63,64,127,128,191,192]{
+                assert_eq!(set.insert_word(word,7),reference.insert_word(word,7));
+            }
+            assert_eq!(set.active_words,reference.active_words);
+            for word in 0..DENSE_WORDS{assert_eq!(set.word(word),reference.word(word));}
+        }
+    }
+
+    #[test]
     fn tagged_membership_invalidates_stale_words_across_generation_wrap(){
         let mut set=Membership::new(WordLayout::Tagged);
         let mut reference=Membership::new(WordLayout::Dense);
@@ -3407,7 +3535,7 @@ mod tests {
 
     #[test]
     fn direct_departures_match_original_order_for_every_pair_of_layouts(){
-        let layouts=[WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window,WordLayout::Tagged];
+        let layouts=[WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window,WordLayout::Tagged,WordLayout::Ranked,WordLayout::RankedAdaptive];
         let mut rng=tide::rng::SplitMix64(7169);
         for old_layout in layouts{
             for next_layout in layouts{
@@ -3633,7 +3761,7 @@ mod tests {
 
     #[test]
     fn indexed_membership_promotes_and_clears_without_losing_identity() {
-        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window,WordLayout::Tagged] {
+        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive,WordLayout::Window,WordLayout::Tagged,WordLayout::Ranked,WordLayout::RankedAdaptive] {
             let mut set=Membership::new(layout);
             let mut control=Membership::new(WordLayout::Dense);
             let mut rng=tide::rng::SplitMix64(734);
@@ -3696,7 +3824,8 @@ mod tests {
                     "phase={phase}, tick={tick}");
                 std::mem::swap(&mut old, &mut next);
                 reference = expected;
-                assert!(old.bits.len() <= DENSE_IDS as usize / PHASES / 64);
+                let header=if matches!(old.layout,WordLayout::Ranked|WordLayout::RankedAdaptive){RANK_WORDS}else{0};
+                assert!(old.bits.len() <= DENSE_WORDS+header);
                 assert!(old.active_words.len() <= old.bits.len());
             }
         }
