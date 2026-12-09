@@ -2994,7 +2994,7 @@ mod tests {
         for id in 0..4096 {
             let p = Place {
                 x: rng.below(10001) as f32, y: rng.below(10001) as f32,
-                layer: rng.below(3) as u8, still: true,
+                layer: rng.below(4) as u8, still: true,
             };
             index.insert(id, p);
             all.push((id, p));
@@ -3005,7 +3005,7 @@ mod tests {
                 Place { x: p.x + (rng.below(161) as f32 - 80.), ..p }
             } else {
                 Place { x: rng.below(10001) as f32, y: rng.below(10001) as f32,
-                    layer: rng.below(3) as u8, still: true }
+                    layer: rng.below(4) as u8, still: true }
             };
             assert_eq!(index.occupied(p), all.iter().any(|&(_, q)| p.near(q)));
             if i % 8 == 0 && all.len() > 1 {
@@ -3020,6 +3020,29 @@ mod tests {
         assert!(index.occupied(Place { x: p.x + 40., ..p }));
         assert!(!index.occupied(Place { x: p.x + 40.01, ..p }));
         assert!(!index.occupied(Place { layer: 2, ..p }));
+    }
+
+    #[test]
+    fn cast_bins_cover_inclusive_radius_across_every_cell_boundary() {
+        // Valid world bounds and four movement layers. Include the nearest
+        // representable f32 positions immediately around each 64-unit edge.
+        for k in 1..=156 {
+            let edge=(k*64) as f32;
+            let below=f32::from_bits(edge.to_bits()-1);
+            let above=f32::from_bits(edge.to_bits()+1);
+            for x in [below,edge,above] {
+                for y in [below,edge,above] {
+                    let a=Place{x,y,layer:3,still:true};
+                    let mut index=CastIndex::default();index.insert(1,a);
+                    for dx in [-40.,-39.999,0.,39.999,40.,40.001] {
+                        for dy in [-40.,-39.999,0.,39.999,40.,40.001] {
+                            let b=Place{x:(x+dx).clamp(0.,10000.),y:(y+dy).clamp(0.,10000.),..a};
+                            assert_eq!(index.occupied(b),a.near(b));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Check every secondary index against the authoritative map at stable
@@ -3094,6 +3117,27 @@ mod tests {
         let f=g.fixture_species(1,1);f.remaining=1;f.combat=None;f.members[0].answer=Some((10,150));
         g.resolve(1,expires+20,&mut rng);
         assert!(g.fights.is_empty());assert_fight_indexes(&g);
+    }
+
+    #[test]
+    fn species_counts_and_multi_owner_invitations_survive_single_owner_removal() {
+        let mut g=Fishery::default();let mut rng=SplitMix64(19);
+        let a=dock();let b=Place{x:a.x+60.,..a};let center=Place{x:a.x+30.,..a};
+        g.act(1,a,None,Action::Cast,0,false,&mut rng);
+        g.act(2,b,None,Action::Cast,0,false,&mut rng);
+        g.act(9,center,None,Action::Resume{token:None},0,false,&mut rng);
+        g.fixture_species(1,1);g.fixture_species(2,1);
+        assert_eq!(g.active_species.0[1],2);
+        for (id,p) in [(1,a),(2,b)] {
+            g.act(id,p,Some(center),Action::Invite{target:9},1,false,&mut rng);
+        }
+        assert_eq!(g.invited_by[&9].len(),2);assert_fight_indexes(&g);
+        g.leave(1);
+        assert_eq!(g.active_species.0[1],1);assert!(!g.casts.occupied(a));
+        assert!(g.casts.occupied(b));assert_eq!(g.invited_by[&9].len(),1);
+        assert_fight_indexes(&g);
+        g.disconnect(9);assert!(g.invited_by.is_empty());assert_fight_indexes(&g);
+        g.leave(2);assert_fight_indexes(&g);assert!(!g.active_species.contains(1));
     }
 
     #[test]
@@ -4555,6 +4599,7 @@ mod tests {
         g.act(3,at,Some(at),answer(1,o.nonce,true),102,false,&mut rng);assert!(g.fights.is_empty());
         g.act(2,at,Some(at),answer(1,o.nonce,true),103,false,&mut rng);
         assert_eq!((g.role(1),g.role(2)),(1,3));assert!(g.fights[&1].duel);
+        assert_fight_indexes(&g);
         let line=g.fights[&1].line;
         g.act(3,at,None,Action::JoinAccess{target:1,line,role:3},104,false,&mut rng);assert_eq!(g.role(3),0);
         g.act(1,at,Some(at),Action::Invite{target:3},105,false,&mut rng);assert!(g.fights[&1].invites.is_empty());
@@ -4583,6 +4628,7 @@ mod tests {
             }
         }
         assert_eq!(kinds,vec![0,2,3,4]);assert!(g.fights.is_empty());assert_eq!((g.role(1),g.role(2)),(0,0));
+        assert_fight_indexes(&g);
         for id in [1,2]{let a=&g.accounts[&g.tokens[&id]];assert!(a.bag.is_empty());assert_eq!((a.cash,a.material,a.progression.xp,a.progression.catches),(0,0,0,0));}
         assert_eq!(g.accounts[&g.tokens[&1]].duel.row(),[1,0,0,0,1303]);
         assert_eq!(g.accounts[&g.tokens[&2]].duel.row(),[0,1,0,0,1303]);
@@ -4594,6 +4640,7 @@ mod tests {
         g.act(9,at,Some(at),invite(2),1400,false,&mut rng);let o=g.duels.current(2,1400).unwrap();
         g.act(2,at,Some(at),answer(9,o.nonce,true),1401,false,&mut rng);
         g.disconnect(2);assert!(g.fights.is_empty());assert_eq!(g.role(9),0);assert_eq!(g.accounts[&key].duel.row(),[1,0,0,1,2601]);
+        assert_fight_indexes(&g);
         assert!(g.out.iter().any(|(id,v)|*id==9&&v["type"]=="duel_result"&&v["outcome"]=="incomplete"));
     }
     #[test]
