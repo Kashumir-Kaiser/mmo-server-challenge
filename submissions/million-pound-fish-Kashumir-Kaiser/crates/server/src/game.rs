@@ -436,6 +436,52 @@ impl SlotIndex {
     }
 }
 
+// Rebuild the sorted active-slot list only when a join/close changes
+// occupancy. On steady ticks the list is already available; on churn
+// enumerate one bitmap word per 64 slots instead of reading cold holes.
+#[derive(Default)]
+struct LiveSlots {
+    words:Vec<u64>,
+    slots:Vec<usize>,
+    dirty:bool,
+}
+impl LiveSlots {
+    fn configured()->Option<Self> {
+        match std::env::var("TIDE_GRID_LIVE").as_deref().unwrap_or("off") {
+            "off"=>None,"on"=>Some(Self::default()),
+            value=>panic!("unknown TIDE_GRID_LIVE={value}; use off or on"),
+        }
+    }
+    fn set(&mut self,slot:usize,on:bool) {
+        let word=slot/64;let bit=1u64<<(slot%64);
+        if word>=self.words.len() {
+            if !on{return;}
+            self.words.resize(word+1,0);
+        }
+        let old=self.words[word];
+        let new=if on{old|bit}else{old&!bit};
+        if old==new{return;}
+        self.words[word]=new;self.dirty=true;
+        if !on&&word+1==self.words.len() {
+            while self.words.last()==Some(&0){self.words.pop();}
+        }
+    }
+    fn sorted(&mut self)->&[usize] {
+        if self.dirty {
+            self.slots.clear();
+            for (word,&bits) in self.words.iter().enumerate() {
+                let mut remaining=bits;
+                while remaining!=0 {
+                    self.slots.push(word*64+remaining.trailing_zeros() as usize);
+                    remaining&=remaining-1;
+                }
+            }
+            self.dirty=false;
+        }
+        &self.slots
+    }
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
@@ -447,6 +493,7 @@ pub struct World {
     simd_movement:bool,
     motion_tiles:MotionTiles,
     movers: Movers,
+    live_slots:Option<LiveSlots>,
     fanout_mode: FanoutMode,
     fanout_prefix: Vec<u64>,
     big: HotspotPath,
@@ -513,6 +560,7 @@ impl World {
             simd_movement,
             motion_tiles:MotionTiles::default(),
             movers:Movers::default(),
+            live_slots:LiveSlots::configured(),
             fanout_mode,
             fanout_prefix:Vec::new(),
             big,
@@ -556,6 +604,7 @@ impl World {
         });
         self.conn.insert(conn, slot);
         self.ids.insert(id, slot);
+        if let Some(live)=self.live_slots.as_mut(){live.set(slot,true);}
         let out = &mut self.views[slot].events;
         let i = begin(out, S_WELCOME);
         out.u32(id).u32(self.tick).f32(x).f32(y).str(&name);
@@ -598,6 +647,7 @@ impl World {
                     self.ids.remove(&p.id);
                     self.fish.inputs.push(Input::Disconnect(p.id));
                     self.views[slot] = View::default();
+                    if let Some(live)=self.live_slots.as_mut(){live.set(slot,false);}
                     self.free.push(slot);
                 }
             }
@@ -904,7 +954,8 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         let input_done = Instant::now();
         w.simulate();
         let sim_done = Instant::now();
-        w.grid.rebuild(&w.players,&w.cold);
+        if let Some(live)=w.live_slots.as_mut(){w.grid.rebuild_live(&w.players,&w.cold,live.sorted());}
+        else{w.grid.rebuild(&w.players,&w.cold);}
         w.grid.prepare_shared(w.tick);
         let grid_done = Instant::now();
         let (b, c) = w.fanout(&stats);
@@ -953,6 +1004,51 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
 mod tests {
     use super::*;
     use crate::net::ConnShared;
+    #[test]
+    fn live_slots_cache_is_sorted_and_tracks_join_close_and_reuse() {
+        let mut live=LiveSlots::default();
+        for slot in [8193,65,64,0,63,255,1] {live.set(slot,true);}
+        assert_eq!(live.sorted(),&[0,1,63,64,65,255,8193]);
+        assert!(!live.dirty);
+        live.set(65,true);live.set(2,false);
+        assert!(!live.dirty);
+        live.set(8193,false);live.set(64,false);
+        assert_eq!(live.words.len(),4);
+        assert_eq!(live.sorted(),&[0,1,63,65,255]);
+        live.set(64,true);assert_eq!(live.sorted(),&[0,1,63,64,65,255]);
+    }
+    #[test]
+    fn live_grid_gather_matches_scan_across_record_modes_and_churn() {
+        let mut w=World::new(42,TerrainMap::open());
+        w.live_slots=Some(LiveSlots::default());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for conn in 1..=200u32 {w.join(conn,peer.clone(),format!("Test{conn}"));}
+        let mut scan:Vec<Grid>=(0..4).map(|_|Grid::default()).collect();
+        let mut indexed:Vec<Grid>=(0..4).map(|_|Grid::default()).collect();
+        for (i,mode) in ["full","compact","packed","incremental"].into_iter().enumerate(){
+            scan[i].force_record(mode);indexed[i].force_record(mode);
+            scan[i].force_hierarchical();indexed[i].force_hierarchical();
+        }
+        for tick in 0..12u32 {
+            if tick==0 {for conn in (1..=200u32).step_by(2){w.event(NetEv::Close{conn});}}
+            else if tick%2==1{w.join(1000+tick,peer.clone(),format!("New{tick}"));}
+            else{w.event(NetEv::Close{conn:tick});}
+            for p in w.players.iter_mut().flatten() {
+                p.x=5000.+(p.id%11) as f32*7.+tick as f32;
+                p.y=5000.+(p.id%9) as f32*5.;
+            }
+            if tick==9 {if let Some(p)=w.players.iter_mut().flatten().next(){p.id=1<<24;}}
+            let slots=w.live_slots.as_mut().unwrap().sorted();
+            let expected:Vec<_>=w.players.iter().enumerate().filter_map(|(i,p)|p.as_ref().map(|_|i)).collect();
+            assert_eq!(slots,expected.as_slice());
+            for (a,b) in scan.iter_mut().zip(&mut indexed) {
+                a.rebuild(&w.players,&w.cold);
+                b.rebuild_live(&w.players,&w.cold,slots);
+                assert_eq!(a.wire,b.wire);
+            }
+        }
+    }
+
     #[test]
     fn world_indexes_match_hash_under_collisions_replacement_and_churn() {
         for mode in [WorldIndexMode::Paged,WorldIndexMode::Flat] {

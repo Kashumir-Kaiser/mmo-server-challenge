@@ -227,7 +227,8 @@ struct IncrementalScratch {
     seen: Vec<bool>,
 }
 impl IncrementalScratch {
-    fn rebuild(&mut self, records:&mut Vec<CompactRecord>, players:&[Option<Player>]) {
+    fn rebuild<'a>(&mut self, records:&mut Vec<CompactRecord>, players:&'a[Option<Player>],
+                   live:impl Iterator<Item=(usize,&'a Player)>) {
         self.retained.clear();self.moved.clear();
         self.seen.resize(players.len(),false);
         self.seen.fill(false);
@@ -239,10 +240,8 @@ impl IncrementalScratch {
             if old.key==new.key {self.retained.push(new);}
             else {self.moved.push(new);}
         }
-        for (slot,p) in players.iter().enumerate() {
-            if !self.seen[slot] {
-                if let Some(p)=p {self.moved.push(CompactRecord::new(slot,p));}
-            }
+        for (slot,p) in live {
+            if !self.seen[slot] {self.moved.push(CompactRecord::new(slot,p));}
         }
         // The retained subsequence is already sorted. With no moved
         // or newly joined records, the merge is an identity (or simply
@@ -1120,6 +1119,17 @@ impl Grid {
         }
     }
     pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
+        self.rebuild_rows(players,cold,players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))));
+    }
+    pub(crate) fn rebuild_live(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>],slots:&[usize]) {
+        debug_assert!(slots.windows(2).all(|w|w[0]<w[1]));
+        debug_assert_eq!(slots.len(),players.iter().flatten().count());
+        self.rebuild_rows(players,cold,slots.iter().map(|&i|(i,players[i].as_ref().expect("live grid slot"))));
+    }
+    // Monomorphize the normal scan and live-slot iteration independently.
+    // Both enumerate in ascending slot order, preserving stable tie order.
+    fn rebuild_rows<'a>(&mut self,players:&'a[Option<Player>],cold:&[Option<PlayerCold>],
+                       live:impl Iterator<Item=(usize,&'a Player)>+Clone) {
         debug_assert_eq!(players.len(),cold.len());
         self.shared.tick=None;
         if matches!(self.lookup,GridLookup::Persistent){self.persistent.capture(&mut self.keys,&mut self.rows);}
@@ -1127,7 +1137,7 @@ impl Grid {
         if matches!(self.record_mode,GridRecord::Packed) {
             self.packed.clear();
             packed_active=true;
-            for (slot,p) in players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))) {
+            for (slot,p) in live.clone() {
                 if let Some(word)=pack_record(CompactRecord::new(slot,p)) {
                     self.packed.push(word);
                 } else {
@@ -1153,7 +1163,7 @@ impl Grid {
         match self.record_mode {
             GridRecord::Full=>{
                 self.records.clear();
-                for (slot,p) in players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))) {
+                for (slot,p) in live.clone() {
                     let r=CompactRecord::new(slot,p);
                     self.records.push(Record{key:r.key,slot,id:r.id,x:p.x,y:p.y,flags:p.flags()});
                 }
@@ -1169,7 +1179,7 @@ impl Grid {
             GridRecord::Packed if packed_active=>{},
             GridRecord::Compact|GridRecord::Packed=>{
                 self.compact.clear();
-                for (slot,p) in players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))) {
+                for (slot,p) in live.clone() {
                     self.compact.push(CompactRecord::new(slot,p));
                 }
                 match self.sort {
@@ -1181,7 +1191,7 @@ impl Grid {
                     GridSort::Hierarchical=>hierarchical_sort(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                 }
             }
-            GridRecord::Incremental=>self.incremental.rebuild(&mut self.compact,players),
+            GridRecord::Incremental=>self.incremental.rebuild(&mut self.compact,players,live),
         }
         let n=match self.record_mode {
             GridRecord::Full=>self.records.len(),

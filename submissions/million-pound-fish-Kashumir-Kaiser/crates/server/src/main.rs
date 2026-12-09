@@ -16,6 +16,7 @@
 //!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, simd-parallel, persistent, or persistent-parallel
 //!   TIDE_FANOUT rayon (default), fine, weighted, or spatial (Morton order)
 //!   TIDE_WORLD_INDEX hash (default), paged, or flat (exact tagged slot directories)
+//!   TIDE_GRID_LIVE off (default) or on (cached sorted live-slot gathering)
 //!   TIDE_SHARED_AOI 0 (default) or 2..64 bit-identical viewers per shared geometry plan
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
 //!   TIDE_RX_WIDTH 1..64 (default 16), Linux recvmmsg slots
