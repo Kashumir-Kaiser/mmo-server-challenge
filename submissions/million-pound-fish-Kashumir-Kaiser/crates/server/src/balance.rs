@@ -30,9 +30,26 @@ fn tuning() -> &'static Balance {
 pub fn upgrade(level: u8) -> Option<&'static Upgrade> {
     tuning().upgrades.get(level as usize)
 }
-pub fn rod_pulls(blank: u8, quality: u16) -> u32 {
-    if quality == 0 { return 0; }
-    tuning().rod_quality[..=usize::from(blank.min(4))].iter().filter(|&&q| quality >= q).count() as u32
+pub(crate) fn tables_enabled()->bool {
+    static MODE:OnceLock<bool>=OnceLock::new();
+    *MODE.get_or_init(||match std::env::var("TIDE_FISH_TABLES").as_deref().unwrap_or("off") {
+        "off"=>false,"on"=>true,
+        v=>panic!("unknown TIDE_FISH_TABLES={v}; use off or on"),
+    })
+}
+fn rod_formula(blank:u8,quality:u16)->u32 {
+    if quality==0{return 0;}
+    tuning().rod_quality[..=usize::from(blank.min(4))].iter().filter(|&&q|quality>=q).count() as u32
+}
+fn rod_table()->&'static [[u8;151];5] {
+    static TABLE:OnceLock<[[u8;151];5]>=OnceLock::new();
+    TABLE.get_or_init(||std::array::from_fn(|b|std::array::from_fn(|q|rod_formula(b as u8,q as u16) as u8)))
+}
+pub fn rod_pulls(blank:u8,quality:u16)->u32 {
+    if tables_enabled(){
+        // All validated quality thresholds are <=150.
+        u32::from(rod_table()[usize::from(blank.min(4))][usize::from(quality.min(150))])
+    }else{rod_formula(blank,quality)}
 }
 pub fn open_pulls(weight: u32) -> u32 {
     3 + weight.saturating_sub(10) / tuning().shoal_weight_step
@@ -50,6 +67,14 @@ pub fn leviathan_pulls(phase: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rod_table_matches_every_quality_including_saturation() {
+        for b in [0u8,1,2,3,4,5,255] {
+            for q in 0..=u16::MAX {
+                assert_eq!(u32::from(rod_table()[usize::from(b.min(4))][usize::from(q.min(150))]),rod_formula(b,q));
+            }
+        }
+    }
     #[test]
     fn pricing_quality_and_weight_progression() {
         assert_eq!((upgrade(0).unwrap().materials, upgrade(0).unwrap().coins), (1, 0));

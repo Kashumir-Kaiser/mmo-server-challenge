@@ -128,6 +128,79 @@ pub fn select_ecology(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait
 }
 pub fn mutation_eligible(layer:u8,regional_shoal:bool,rank:u8,blank:u8)->bool{layer==1&&regional_shoal&&rank>=3&&blank>=2}
 fn sale_value(s:&Species,weight:u32)->u32{if s.mutation_of.is_some(){500+weight/8}else if s.depth_band.is_some()||s.secret{(100+weight/8)*s.price/100}else{(10+weight/4)*s.price/100}}
+// Exact results indexed by existing draws. Tables are immutable and
+// derived from validated catalogs; formulas remain as control/fallback.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct WeightResult {value:u32,pulls:u32}
+fn weight_result(s:&Species,weight:u32)->WeightResult {
+    WeightResult{value:sale_value(s,weight),pulls:crate::balance::regional_pulls(s.pulls,s.min,s.max,weight)}
+}
+fn open_result(defs:&[Species;COUNT],roll:u32,limit:u32)->Catch {
+    let weight=10+roll;
+    let mut percentile=roll*100/limit;
+    let mut chosen=&defs[3];
+    for s in &defs[..4] {
+        if percentile<s.chance{chosen=s;break;}
+        percentile-=s.chance;
+    }
+    Catch{species:chosen.id,weight,value:10+weight/4,pulls:crate::balance::open_pulls(weight)}
+}
+const WEIGHT_TABLE_BUDGET:usize=1<<20;
+const MAX_WEIGHT_SPAN:usize=16384;
+struct CatchTables {
+    open:[Box<[Catch]>;2],
+    weights:[Option<Box<[WeightResult]>>;COUNT],
+    source:[usize;COUNT],
+}
+impl CatchTables {
+    fn new()->Self {
+        let defs=catalog();
+        let open=[400u32,4000].map(|limit|{
+            (0..limit).map(|roll|open_result(defs,roll,limit)).collect::<Vec<_>>().into_boxed_slice()
+        });
+        let mut weights:[Option<Box<[WeightResult]>>;COUNT]=std::array::from_fn(|_|None);
+        let mut source:[usize;COUNT]=std::array::from_fn(|i|i);
+        let mut bytes=0usize;
+        for (i,s) in defs.iter().enumerate() {
+            if let Some(parent)=s.parent.and_then(|p|p.checked_sub(1)).map(usize::from).filter(|&p|p<i) {
+                let p=&defs[parent];
+                if (s.min,s.max,s.pulls,s.price,s.mutation_of.is_some(),s.depth_band.is_some(),s.secret)==
+                   (p.min,p.max,p.pulls,p.price,p.mutation_of.is_some(),p.depth_band.is_some(),p.secret) {
+                    source[i]=source[parent];continue;
+                }
+            }
+            let span=u64::from(s.max)-u64::from(s.min)+1;
+            if span>MAX_WEIGHT_SPAN as u64 {continue;}
+            let count=span as usize;
+            let size=count*std::mem::size_of::<WeightResult>();
+            if size>WEIGHT_TABLE_BUDGET.saturating_sub(bytes){continue;}
+            weights[i]=Some((s.min..=s.max).map(|w|weight_result(s,w)).collect::<Vec<_>>().into_boxed_slice());
+            bytes+=size;
+        }
+        Self{open,weights,source}
+    }
+    #[inline]
+    fn reward(&self,s:&Species,weight:u32)->WeightResult {
+        let i=self.source[usize::from(s.id-1)];
+        if let Some(value)=self.weights[i].as_ref()
+            .and_then(|table|weight.checked_sub(s.min).and_then(|w|table.get(w as usize))) {
+            *value
+        }else{weight_result(s,weight)}
+    }
+}
+fn catch_tables()->&'static CatchTables {
+    static TABLE:OnceLock<CatchTables>=OnceLock::new();
+    TABLE.get_or_init(CatchTables::new)
+}
+#[inline]
+fn regional_result(s:&Species,weight:u32)->Catch {
+    let r=if crate::balance::tables_enabled(){catch_tables().reward(s,weight)}else{weight_result(s,weight)};
+    Catch{species:s.id,weight,value:r.value,pulls:r.pulls}
+}
+pub(crate) fn warm_tables() {
+    if crate::balance::tables_enabled(){let _=catch_tables();let _=crate::balance::rod_pulls(0,1);}
+}
+
 #[cfg(test)]
 pub fn select_cast(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:crate::supplies::Bias,tide:Option<u8>,mutations:bool,rng:&mut SplitMix64)->Catch{
     select_conditioned(region,shoal,boss,rare_bonus,bait,tide,mutations,0,rng)
@@ -161,19 +234,14 @@ pub fn select_field(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:c
         let mutation=mutations&&shoal&&band==2&&width>=6&&roll-lower<2;
         let chosen=&defs[if let Some(id)=exclusive{(id-1) as usize}else if mutation{TIDE_COUNT+(r as usize-1)*2+(roll-lower) as usize}else if variant{BASE_COUNT+(r as usize-1)*3+band}else{start+band}];
         let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
-        return Catch{species:chosen.id,weight,value:sale_value(chosen,weight),pulls:crate::balance::regional_pulls(chosen.pulls,chosen.min,chosen.max,weight)};
+        return regional_result(chosen,weight);
     }
     // Preserve the old uniform starter/open-water weight, cash and RNG draw.
     // Partition that single draw into four named species by percentile.
     let limit=if shoal{4000}else{400};
-    let roll=rng.below(limit);let weight=10+roll;
-    let mut percentile=roll*100/limit;
-    let mut chosen=&defs[3];
-    for s in &defs[..4]{
-        if percentile<s.chance{chosen=s;break;}
-        percentile-=s.chance;
-    }
-    Catch{species:chosen.id,weight,value:10+weight/4,pulls:crate::balance::open_pulls(weight)}
+    let roll=rng.below(limit);
+    if crate::balance::tables_enabled(){catch_tables().open[usize::from(shoal)][roll as usize]}
+    else{open_result(defs,roll,limit)}
 }
 // Match the existing bathymetry using exact integer thresholds. No new map
 // masks, periodic simulation, floating-point boundary disagreement or fish entities.
@@ -226,7 +294,7 @@ pub fn select_depth_conditioned(zone:u8,luck:u32,bait:crate::supplies::Bias,envi
     let index=if rng.below(100)>=100-rare{1}else{0};
     let s=definition(band.species[index])?;
     let weight=s.min+rng.below(s.max-s.min+1);
-    Some(Catch{species:s.id,weight,value:sale_value(s,weight),pulls:crate::balance::regional_pulls(s.pulls,s.min,s.max,weight)})
+    Some(regional_result(s,weight))
 }
 #[cfg(feature="devtools")]
 pub(crate) fn dev_sample(id:u8)->Option<(u32,u32,u8)>{
@@ -254,6 +322,20 @@ pub fn blueprint(id:u8)->u8{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn exact_tables_match_every_catalog_weight_and_open_roll() {
+        let tables=CatchTables::new();let defs=catalog();
+        for (i,limit) in [400u32,4000].into_iter().enumerate() {
+            for roll in 0..limit {assert_eq!(tables.open[i][roll as usize],open_result(defs,roll,limit));}
+        }
+        let mut total=0usize;
+        for (i,s) in defs.iter().enumerate() {
+            if let Some(table)=&tables.weights[i] {total+=table.len()*std::mem::size_of::<WeightResult>();}
+            for w in s.min..=s.max {assert_eq!(tables.reward(s,w),weight_result(s,w),"species {} weight {w}",s.id);}
+        }
+        assert!(total<=WEIGHT_TABLE_BUDGET);
+        for i in BASE_COUNT..TIDE_COUNT {assert_eq!(tables.source[i],usize::from(defs[i].parent.unwrap()-1));}
+    }
     #[test]
     fn tide_variants_keep_old_economy_and_rng(){
         use crate::supplies::Bias;

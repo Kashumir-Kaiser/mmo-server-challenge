@@ -61,6 +61,7 @@ GROUPS = {
     "fish": [{"TIDE_FISH_RECYCLE": k,"TIDE_FISH_SESSIONS": s}
              for k in ("off","on") for s in ("hash","paged")],
     "rank": [{"TIDE_RANK_BOARD": k} for k in ("sort","top")],
+    "fish-tables": [{"TIDE_FISH_TABLES": k} for k in ("off","on")],
     "packing": [
         {"TIDE_TX_DIRECT_PACK": direct,"TIDE_TX_SIZE_CLASSES": pool,"TIDE_TX_SCATTER": scatter}
         for direct,pool,scatter in [("off","off","off"),("on","off","off"),

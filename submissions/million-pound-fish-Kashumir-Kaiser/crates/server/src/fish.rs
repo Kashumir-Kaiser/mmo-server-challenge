@@ -3394,6 +3394,7 @@ impl Worker {
             .name("fishery".into())
             .spawn(move || {
                 crate::affinity::pin(crate::affinity::Role::Fish,0);
+                crate::species::warm_tables();
                 let mut game = Fishery::default();
                 #[cfg(feature="devtools")]
                 {game.dev_mode=crate::dev::enabled();}
