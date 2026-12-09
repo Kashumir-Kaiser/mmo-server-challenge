@@ -626,10 +626,11 @@ impl Fishery {
             .iter()
             .map(|m| [m.id, m.role as u32, m.score])
             .collect();
-        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"access":f.access,"line":f.line,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
+        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
         for m in &f.members {
             let g=&self.accounts[&self.tokens[&m.id]];
             let mut personal=msg.clone();
+            if f.access!=Access::Public{personal["access"]=json!(f.access);personal["line"]=json!(f.line);}
             if f.combat.is_some(){personal["combat"]=Self::combat_snapshot(f,m,g);}
             self.out.push((m.id,personal));
             if g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0{self.out.push((m.id,Self::skill_snapshot(f.round,m,g)));}
