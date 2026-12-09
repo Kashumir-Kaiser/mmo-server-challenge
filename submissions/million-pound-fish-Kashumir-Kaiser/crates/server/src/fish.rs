@@ -4354,6 +4354,200 @@ mod tests {
         assert_eq!(game.accounts[&key].voyages.rows(36020)[0],(0,false));
         assert_eq!(game.accounts[&key].cash,90);
     }
+    // Complete a private two-person fight through the actual verifier.
+    // Neither the phase stamina nor contribution scores are overwritten.
+    fn acceptance_private_crew(game:&mut Fishery,at:Place,action:Action,combo:bool,tick:&mut u32,rng:&mut SplitMix64)->(u32,u32,u8){
+        use crate::combat::{Attack,Tactic};
+        let a=game.tokens[&1].clone();let b=game.tokens[&2].clone();
+        let counts=(game.accounts[&a].bag.len(),game.accounts[&b].bag.len());
+        game.out.clear();
+        game.act(1,at,None,action,*tick,false,rng);
+        assert_eq!(game.role(1),1,"crew cast failed: {:?}",game.out);
+        let f=&game.fights[&1];
+        let (line,fish)=(f.line,(f.weight,f.value,f.species));
+        game.act(2,at,None,Action::JoinAccess{target:1,line,role:2},*tick+1,false,rng);
+        assert_eq!(game.role(2),2);
+        let mut rounds=0;
+        while game.fights.contains_key(&1){
+            rounds+=1;assert!(rounds<=300,"crew stalled: species {}",fish.2);
+            let (round,kind,seed,start,attack,advanced,lines)={
+                let f=&game.fights[&1];
+                assert_eq!(f.members.len(),2,"crew lost a line");
+                (f.round,f.kind,f.seed,f.start,f.attack,f.combat.is_some(),[f.members[0].combat,f.members[1].combat])
+            };
+            for (i,line) in lines.into_iter().enumerate(){
+                let id=i as u32+1;
+                let tactic=match attack{
+                    Attack::Surge|Attack::DragonCrush|Attack::Siphon=>Tactic::Brace,
+                    Attack::Dive|Attack::Lightning|Attack::Mirror|Attack::StormRend|Attack::AbyssalDrag|Attack::Rend=>Tactic::Release,
+                    Attack::FinalCast if line.endurance>=30&&line.tension<=62=>Tactic::Reel,
+                    Attack::FinalCast=>Tactic::Release,
+                    _ if line.endurance<20||line.tension>=70=>Tactic::Release,
+                    _=>Tactic::Reel,
+                };
+                if advanced{game.act(id,at,None,Action::Tactic{round,tactic},start-1,false,rng);}
+                if rounds==1&&combo{
+                    assert_eq!(tactic,Tactic::Reel);
+                    let skill=if id==1{1}else{3};
+                    game.act(id,at,None,Action::UseSkill{round,skill},start-1,false,rng);
+                    assert_eq!(game.fights[&1].members[i].skills.armed,skill);
+                }
+            }
+            let log=acceptance_log(kind,seed);
+            *tick=start+u32::from(log.last().unwrap()[0]);
+            for id in 1..=2{
+                game.act(id,at,None,Action::Check{round,log:log.clone()},*tick,false,rng);
+                game.act(id,at,None,Action::Check{round,log:log.clone()},*tick,false,rng);
+            }
+        }
+        *tick+=1;
+        assert!(game.roles.is_empty()&&game.deadlines.is_empty());
+        assert_eq!(game.accounts[&a].bag.len(),counts.0+1);
+        assert_eq!(game.accounts[&a].bag.last(),Some(&fish));
+        assert_eq!(game.accounts[&b].bag.len(),counts.1);
+        for id in 1..=2{
+            let payouts:Vec<_>=game.out.iter().filter(|(who,v)|*who==id&&v["type"]=="payout").collect();
+            assert_eq!(payouts.len(),1);
+            assert_eq!(payouts[0].1["winner"],1);
+            assert!(payouts[0].1["xp"].as_u64().unwrap()>0);
+        }
+        assert_eq!(game.out.iter().any(|(_,v)|v["type"]=="crew_result"),combo);
+        fish
+    }
+    #[test]
+    fn all_legendary_charters_guild_tiers_and_crew_ladder_settle_together(){
+        use crate::{ranking::Category,crew_contract};
+        let mut game=Fishery::default();let mut rng=SplitMix64(20261211);
+        let dock=dock();
+        for id in 1..=2{
+            game.act(id,dock,None,Action::Resume{token:None},0,false,&mut rng);
+            let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
+            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            g.progression.rank=7;g.progression.school_xp=[150;4];
+            for boss in 1..=4{g.master_quests.test_grant_permit(boss);}
+            let skill=if id==1{1}else{3};
+            g.master_quests.test_complete(skill);
+            let learned=g.learned_skills();g.skill_loadout.equip(0,skill,learned).unwrap();
+        }
+        let keys=[game.tokens[&1].clone(),game.tokens[&2].clone()];
+        game.act(1,dock,None,Action::PartyCreate{request:1},1,false,&mut rng);
+        game.act(1,dock,Some(dock),Action::PartyInvite{party:1,revision:1,target:2,request:2},2,false,&mut rng);
+        game.act(2,dock,None,Action::PartyAnswer{party:1,nonce:1,accept:true,request:3},3,false,&mut rng);
+        game.act(1,dock,None,Action::GuildCreate{name:"Four Seas Crew".into(),request:1},4,false,&mut rng);
+        game.act(1,dock,Some(dock),Action::GuildInvite{guild:1,revision:1,target:2,request:2},24,false,&mut rng);
+        game.act(2,dock,None,Action::GuildAnswer{guild:1,nonce:1,accept:true,request:3},25,false,&mut rng);
+        for key in &keys{
+            assert_eq!(game.parties.identity(key),Some((1,2)));
+            assert_eq!(game.guilds.identity(key),Some((1,2)));
+        }
+        game.act(1,dock,None,Action::RankingEnroll{season:0,category:Category::Crew,request:1,name:"Four Seas Crew".into()},30,false,&mut rng);
+        assert_eq!(game.rankings.board(&keys[0],Category::Crew,30).enrolled,1);
+        let mut tick=100u32;
+        let mut mask=0u16;
+        let mut catches=0u32;
+        let mut team_weight=0u32;
+        let mut guild_xp=0u32;
+        let mut previous=0u32;
+        for contract in 1..=crew_contract::COUNT as u8{
+            let d=crew_contract::definition(contract).unwrap();
+            game.act(1,dock,None,Action::ContractPublish{party:1,revision:2,previous,contract,request:u32::from(contract)},tick,false,&mut rng);
+            let c=game.live_charter(&keys[0]).unwrap();
+            assert_eq!(c.contract,contract);previous=c.nonce;
+            game.act(2,dock,None,Action::ContractSign{party:1,revision:2,nonce:c.nonce,accept:true,request:u32::from(contract)},tick+1,false,&mut rng);
+            tick+=2;
+            assert!(game.contract_start(&keys[0],d.species).is_some());
+            let (at,boss,species,window)=match d.species{
+                18..=21=>{
+                    let boss=d.species-17;
+                    let(x,y)=crate::bosses::position(crate::bosses::definition(boss).unwrap());
+                    (Place{x,y,layer:1,still:true},Some(boss),None,None)
+                }
+                50..=53=>{
+                    let h=crate::roamers::by_species(d.species).unwrap();
+                    let (when,s)=(tick..tick+4800).find_map(|t|crate::roamers::sighting(h,t).map(|s|(t,s))).unwrap();
+                    tick=when;
+                    (Place{x:s.x,y:s.y,layer:1,still:true},None,Some(d.species),Some(s.window))
+                }
+                17=>(Place{x:1050.,y:1050.,layer:2,still:true},None,None,None),
+                _=>unreachable!(),
+            };
+            let cast=||Action::CastAccess{mode:Access::Private,boss,species,window};
+            if d.species==17{
+                // A genuine completed Leviathan without a combo still pays
+                // ordinary rewards, but cannot complete its signed charter.
+                let fish=acceptance_private_crew(&mut game,at,cast(),false,&mut tick,&mut rng);
+                assert_eq!(fish.2,17);
+                for key in &keys{assert_eq!(game.accounts[key].contracts.masks(),[mask,0]);}
+                catches+=1;team_weight+=fish.0;guild_xp+=70;
+            }
+            let fish=acceptance_private_crew(&mut game,at,cast(),d.combo,&mut tick,&mut rng);
+            assert_eq!(fish.2,d.species);
+            catches+=1;team_weight+=fish.0;
+            guild_xp+=35+(fish.0/1000).min(35);
+            mask|=1u16<<(contract-1);
+            for key in &keys{
+                assert_eq!(game.accounts[key].contracts.masks(),[mask,0]);
+                let row=game.rankings.board(key,Category::Crew,tick).own.unwrap();
+                assert_eq!((row.score,u32::from(row.count)),(team_weight,catches));
+                assert_eq!(game.accounts[key].ranking_career.crew,catches);
+            }
+            assert_eq!(game.out.iter().filter(|(_,v)|v["type"]=="contract_earned").count(),2);
+            tick+=21;
+        }
+        assert_eq!(mask,511);
+        // The guild has a larger lifetime catch budget than a ranked crew.
+        // Repeat a normal guardian through its real cooldown and verifier.
+        // Only the first thirty landings may increase seasonal team weight.
+        let b=crate::bosses::definition(1).unwrap();let(x,y)=crate::bosses::position(b);
+        let at=Place{x,y,layer:1,still:true};
+        while catches<40{
+            tick+=1801;
+            let fish=acceptance_private_crew(&mut game,at,Action::CastAccess{mode:Access::Private,boss:Some(1),species:None,window:None},false,&mut tick,&mut rng);
+            if catches<30{team_weight+=fish.0;}
+            catches+=1;guild_xp=(guild_xp+35+(fish.0/1000).min(35)).min(1500);
+            assert!(tick<crate::ranking::SEASON_TICKS);
+            for key in &keys{
+                let row=game.rankings.board(key,Category::Crew,tick).own.unwrap();
+                assert_eq!((row.score,u32::from(row.count)),(team_weight,catches.min(30)));
+                assert_eq!(game.accounts[key].ranking_career.crew,catches.min(30));
+                assert_eq!(game.accounts[key].contracts.masks(),[511,0]);
+            }
+        }
+        assert_eq!(guild_xp,1500);
+        for key in &keys{
+            let g=&game.accounts[key];
+            let v=game.guilds.view(key,&g.guild_account,true,None,None);
+            assert_eq!(v["rank"],3);
+            assert_eq!(v["progress"],json!([1500,40,9,1500]));
+        }
+        // Personal claims are independent of the crew owner and survive
+        // reconnect. Replay every contract and every guild milestone.
+        game.disconnect(2);
+        game.act(3,dock,None,Action::Resume{token:Some(keys[1].clone())},tick,false,&mut rng);
+        assert_eq!(game.guilds.identity(&keys[1]),Some((1,2)));
+        assert_eq!(game.parties.identity(&keys[1]),Some((1,2)));
+        for (id,key) in [(1,&keys[0]),(3,&keys[1])]{
+            for contract in 1..=crew_contract::COUNT as u8{
+                let d=crew_contract::definition(contract).unwrap();
+                let g=&game.accounts[key];let before=(g.cash,g.material);
+                tick+=21;game.act(id,dock,None,Action::ContractClaim{contract,request:100},tick,false,&mut rng);
+                tick+=21;game.act(id,dock,None,Action::ContractClaim{contract,request:101},tick,false,&mut rng);
+                let g=&game.accounts[key];
+                assert_eq!((g.cash,g.material),(before.0+d.coins,before.1+d.materials));
+            }
+            assert_eq!(game.accounts[key].contracts.masks(),[0,511]);
+            for (tier,coins,materials) in [(1,200,5),(2,500,12),(3,1200,30)]{
+                let g=&game.accounts[key];let before=(g.cash,g.material);
+                tick+=21;game.act(id,dock,None,Action::GuildClaim{guild:1,revision:1,tier,request:102},tick,false,&mut rng);
+                assert_eq!((game.accounts[key].cash,game.accounts[key].material),before);
+                tick+=21;game.act(id,dock,None,Action::GuildClaim{guild:1,revision:2,tier,request:103},tick,false,&mut rng);
+                tick+=21;game.act(id,dock,None,Action::GuildClaim{guild:1,revision:2,tier,request:104},tick,false,&mut rng);
+                let g=&game.accounts[key];
+                assert_eq!((g.cash,g.material),(before.0+coins,before.1+materials));
+            }
+            assert_eq!(game.guilds.view(key,&game.accounts[key].guild_account,true,None,None)["claimed"],7);
+        }
+    }
     #[test]
     fn guild_expeditions_are_separate_from_parties_and_credit_only_shared_settlement(){
         let mut game=Fishery::default();let mut rng=SplitMix64(1061);let at=dock();
