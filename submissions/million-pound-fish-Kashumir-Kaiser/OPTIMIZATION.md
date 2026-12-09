@@ -11,7 +11,7 @@ This is a bounded pre-benchmark plan, not an objective percentage of all possibl
 - [x] 1. Persistent transmit descriptors: reusable sender-local storage and exact descriptor rearming; preserve stack reference and scatter/native-address/GSO/partial-send semantics. Implemented with stack/rearm/template A/B modes; native validation deferred.
 - [x] 2. Compact sender queue/staging metadata: checked narrow Out metadata and inline four-owner staging Cargo alternatives, with startup layout diagnostics; native validation deferred.
 - [x] 3. Whole-system source audit: reviewed simulation/fan-out, AOI, fish reply flow, RX descriptor rearming, ingress handoff, TX ownership/completion and registry wiring. Added indexed affine dispatch, eligible fish frame ownership transfer and exact spare accounting. Native validation deferred.
-- [ ] 4. Cloud handoff: consolidate interacting runtime/build choices into a manageable staged comparison matrix, document exact commands, controls, measurements, fallback and feature compatibility; source-check registry and handoff.
+- [x] 4. Cloud handoff: consolidate interacting runtime/build choices into a manageable staged comparison matrix, document exact commands, controls, measurements, fallback and feature compatibility; source-check registry and handoff. Implemented staged handoff and saved-config replay; execution deferred.
 
 Packages 1-3 are the remaining optimization/source passes; 4 is the handoff pass. Native compilation, correctness/conformance tests, concurrency validation, official 300-second hold, profiling and selection of winning settings remain separate cloud validation tasks. No further unmeasured optimization is assumed necessary before that measurement phase.
 
@@ -26,6 +26,104 @@ python3 tools/bench.py --help
 ```
 
 The JSON export contains the current defaults, each profile's overrides, build_variants (separate Cargo build recipes for physical layout experiments), and browser_variants (local renderer URL options). Profiles are not all enabled together; merge the chosen overrides with defaults or use the benchmark runner's `--setting KEY=VALUE` options. For sender-dependent experiments use the same explicit `--senders` count for the control and alternative. Example: `python3 tools/bench.py --profiles default tx-queued-scatter --senders 2 --count 2000 --secs 300 --seeds 42 617`. Use `--baseline-server` and `--baseline-profile` for older binary controls. This registry is the authoritative list for later cloud testing; recorded synthetic model checks are not native measurements.
+
+### Cloud handoff: staged search, not a Cartesian product
+
+Start with a clean checkout of optimization. Build the unmodified upstream bot
+from the repository root (cargo build --release --locked -p tide-bot), then
+enter this submission. Keep all output directories distinct. Run
+`cargo build --release --locked -p tide-server` for the initial control.
+Native compilation and all following commands are for the cloud operator;
+none were executed in this handoff.
+
+1. Establish a passing default population with the official check and a
+   local 300 s hold: `python3 tools/bench.py --profiles default --count 2000 --secs 300 --seeds 42 617 --out results/cloud/control`.
+   2000 is only a starting point. Increase near the observed ceiling; if the
+   generator voids, address generator capacity rather than treating it as a
+   server failure. The local runner shares the server host and is not an
+   official score; use separate load generation in the official workflow.
+2. Use the following ordered search families. Each row is a separate tuner
+   invocation; carry the prior winner into the next row with --config.
+   Budgets are suggested maximum distinct configurations per pass; the
+   coordinate search can exhaust a budget before reaching later groups.
+
+| Pass | --groups | --max-configs |
+|---|---|---:|
+| 1 | threads io rx-index rx-adaptive | 24 |
+| 2 | grid grid-lookup grid-incremental grid-dirty-rows | 32 |
+| 3 | aoi cell-bounds aoi-batch membership mem-storage shared-aoi group-aoi | 48 |
+| 4 | movement fanout fanout-affine-jobs | 24 |
+| 5 | packing planned-pack reliable ack-owner ack-clear | 24 |
+| 6 | queues queued-scatter scatter-compact tx-desc tx-ring-fused-wake tx-ring-group-send tx-recycle-reverse | 48 |
+| 7 | fish fish-deadlines fish-members account-keys progress-rows fish-event-move | 24 |
+
+Example, after selecting a useful fixed screening load:
+
+```sh
+N=2000
+python3 tools/tune.py --count "$N" --secs 90 --seeds 42 --final-seeds 617 2027 --groups threads io rx-index rx-adaptive --max-configs 24 --out results/cloud/pass1
+python3 tools/tune.py --config results/cloud/pass1/selected.json --count "$N" --secs 90 --seeds 42 --final-seeds 617 2027 --groups grid grid-lookup grid-incremental grid-dirty-rows --max-configs 32 --out results/cloud/pass2
+python3 tools/bench.py --config results/cloud/pass2/selected.json --profiles default --count "$N" --secs 300 --seeds 84 9182 --out results/cloud/replay2
+```
+
+The saved JSON includes all registry keys and worker/sender counts. Both
+tools accept selected.json, exploratory-best.json or a bare config object
+with settings/workers/senders. Explicit profile overrides and --setting
+win over the saved runtime settings; explicit --workers/--senders win over
+saved counts. The tuner normalizes dependencies, while bench replays exact
+settings (server-side compatibility rules still apply). A registry mismatch
+is rejected rather than silently inventing defaults. The baseline without
+--baseline-profile uses its own runtime defaults; --baseline-profile default
+applies the saved anchor to both binaries for an identical-setting A/B.
+
+The 90-second stage is a screen, never a scored hold. The tuner ranks only
+valid full-population passes on every selected seed, then worst-seed jitter,
+bytes and input p99. It is greedy and can miss interacting optima. Repeat
+promising families in reverse order or compare combined profiles. Keep a
+previous passing config if the new pass fails or regresses on fresh seeds.
+Reuse 42/617/2027 only for exploration and selection, not final confirmation.
+Use fresh independent seeds and official ramp/300-second holds for final
+capacity; report invalid/void separately. Compare peak RSS, CPU/softirq,
+context switches, allocation/cache behavior, actual drops, p99 latency,
+visibility and wire bytes, not only tuner rank.
+
+3. Compare physical layouts after selecting a runtime anchor. Build each
+   BUILD_VARIANTS recipe with its own CARGO_TARGET_DIR (see registry export).
+   Use the same selected.json, workers, senders, load, seeds and binary
+   compiler settings. Example:
+
+```sh
+CARGO_TARGET_DIR=target/ab-udp-ref cargo build --release --locked -p tide-server
+CARGO_TARGET_DIR=target/ab-udp-compact-tx cargo build --release --locked -p tide-server --features udp-compact-out,udp-inline-stage
+python3 tools/bench.py --config results/cloud/pass2/selected.json --profiles baseline default --baseline-profile default --baseline-server target/ab-udp-ref/release/tide-server --server target/ab-udp-compact-tx/release/tide-server --count "$N" --secs 300 --seeds 84 9182 --out results/cloud/layout
+```
+
+   For sender layouts use a selected config with positive senders; choose
+   ring publication staging for inline-stage, split reliable with queue
+   SoA for reliable SIMD, and appropriate recycle paths for class/reverse
+   features. Check actual startup diagnostics and effective modes. Explicit
+   AVX512/assembly requires supported ISA; do not force unsupported
+   instructions. Test feature combinations and devtools correctness separately.
+   Never use devtools binaries for performance comparison.
+4. Use build_matrix.py --list, pgo.py --help and bolt.py --help for compiler,
+   training and post-link experiments. Compare the exact same runtime
+   settings by replaying candidate binaries with bench.py --config and
+   --baseline-profile default; training and final seeds must differ.
+   Profile before selecting additional C/assembly or other language work.
+   Browser query variants are independent and evaluated at identical viewport,
+   DPR, world and actor load. Keep default graphics and gameplay semantics.
+5. Validate the winning settings on the actual official host with the
+   unmodified referee, fresh seeds, official ramp and 300-second hold. Re-run
+   release and feature regressions including reconnect, multiplayer,
+   transaction, fishing, movement and UDP concurrency. Keep a known-passing
+   binary and config for rollback. Do not deploy selected.env as official
+   defaults until changes are reviewed and validated with only PORT and
+   HOTSPOT_SEED provided by the organizer.
+
+All four bounded implementation packages are now complete in source.
+Native compilation, tests, profiling and capacity remain unverified.
+The staged matrix is a deliberately bounded engineering choice, not a
+measured optimum or exhaustive search.
 
 ### Build-time A/B: account row layout
 
