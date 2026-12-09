@@ -142,6 +142,11 @@ impl Book{
         self.incoming.insert(target.to_owned(),id);notify.extend(p.online());notify.push(target_connection);
         self.changed();Ok(notify)
     }
+    pub fn inviter(&self,key:&str,id:u32,nonce:u32)->Option<u32>{
+        if self.incoming.get(key).copied()!=Some(id){return None;}
+        let i=self.parties.get(&id)?.pending.as_ref()?;
+        if i.key==key&&i.nonce==nonce{Some(i.from)}else{None}
+    }
     pub fn answer(&mut self,key:&str,connection:u32,id:u32,nonce:u32,accept:bool,tick:u32)->Change{
         if self.incoming.get(key).copied()!=Some(id){return Err("No matching party invitation.");}
         let p=self.parties.get(&id).ok_or("Party no longer exists.")?;
