@@ -17,25 +17,32 @@ use tide::{
     rng::SplitMix64,
 };
 
+// Compact authoritative movement/visibility row: no heap pointers or
+// transport handles. Order wide fields first to keep the hot stride small.
+#[repr(C)]
 pub struct Player {
-    pub id: u32,
-    pub name: String,
-    pub x: f32,
-    pub y: f32,
-    pub layer: u8,
-    pub seq: u32,
-    role: u8,
-    armed: bool,
-    dir: (f32, f32),
-    shared: Peer,
-    use_total: u64,
-    last_use: Option<u32>,
-    chat_attempt:Option<u32>,
-    boat: bool,
-    deep: bool,
-    ferry: bool,
+    pub id:u32,
+    pub x:f32,
+    pub y:f32,
+    pub seq:u32,
+    dir:(f32,f32),
+    pub layer:u8,
+    role:u8,
+    armed:bool,
+    boat:bool,
+    deep:bool,
+    ferry:bool,
     #[cfg(feature="devtools")]
     dev_speed:u8,
+}
+// Identity and interaction state stays outside the movement scan stride.
+// Parallel slot ownership introduces no additional per-player allocation.
+pub(crate) struct PlayerCold {
+    pub(crate) name:String,
+    shared:Peer,
+    use_total:u64,
+    last_use:Option<u32>,
+    chat_attempt:Option<u32>,
 }
 impl Player {
     pub fn flags(&self) -> u8 {
@@ -167,6 +174,7 @@ pub struct World {
     fish: Worker,
     chat_ingress:crate::chat::Ingress,
     players: Vec<Option<Player>>,
+    cold:Vec<Option<PlayerCold>>,
     views: Vec<View>,
     free: Vec<usize>,
     next_id: u32,
@@ -197,7 +205,7 @@ impl World {
         let specialized_movement = crate::movement::configured();
         let sim_iteration=SimIteration::default();
         let fanout_mode=FanoutMode::default();
-        eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?}");
+        eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
         eprintln!("movement={}", if specialized_movement { "specialized" } else { "reference" });
         Self {
             tick: 0,
@@ -223,6 +231,7 @@ impl World {
             ),
             chat_ingress:Default::default(),
             players: vec![],
+            cold:vec![],
             views: vec![],
             free: vec![],
             next_id: 1,
@@ -246,6 +255,7 @@ impl World {
         let (x,y) = crate::harbor::spawn(self.rng.below(crate::harbor::spawn_count() as u32) as usize);
         let slot = self.free.pop().unwrap_or_else(|| {
             self.players.push(None);
+            self.cold.push(None);
             self.views.push(View::default());
             self.players.len() - 1
         });
@@ -256,9 +266,10 @@ impl World {
         out.u32(id).u32(self.tick).f32(x).f32(y).str(&name);
         end(out, i);
         hotspot(out, self.tick, &self.big);
+        debug_assert!(self.players[slot].is_none()&&self.cold[slot].is_none());
+        self.cold[slot]=Some(PlayerCold{name,shared:peer,use_total:0,last_use:None,chat_attempt:None});
         self.players[slot] = Some(Player {
             id,
-            name,
             x,
             y,
             layer: 0,
@@ -266,10 +277,6 @@ impl World {
             role: 0,
             armed: false,
             dir: (0., 0.),
-            shared: peer,
-            use_total: 0,
-            last_use: None,
-            chat_attempt:None,
             boat: false,
             deep: false,
             ferry: false,
@@ -287,6 +294,7 @@ impl World {
                 if let Some(slot) = self.conn.remove(&conn) {
                     self.movers.remove(slot);
                     let p = self.players[slot].take().unwrap();
+                    self.cold[slot].take().expect("live cold row");
                     self.ids.remove(&p.id);
                     self.fish.inputs.push(Input::Disconnect(p.id));
                     self.views[slot] = View::default();
@@ -321,16 +329,17 @@ impl World {
                 }
             }
             CMsg::Use { seq } => {
-                if p.last_use
+                let c=self.cold[slot].as_mut().unwrap();
+                if c.last_use
                     .is_some_and(|last| self.tick - last < core().use_.cooldown_ticks)
                 {
                     return reject(out, C_USE, 15);
                 }
-                p.last_use = Some(self.tick);
+                c.last_use = Some(self.tick);
                 let idx = core().roll(self.rng.f64());
-                p.use_total += core().use_.outcomes[idx].reward;
+                c.use_total += core().use_.outcomes[idx].reward;
                 let i = begin(out, S_RESULT);
-                out.u32(seq).u16(idx as u16).u64(p.use_total);
+                out.u32(seq).u16(idx as u16).u64(c.use_total);
                 end(out, i);
             }
             CMsg::Layer { layer, .. } => {
@@ -353,12 +362,12 @@ impl World {
                 let Some(mut action) = crate::fish::command(&bytes) else {
                     return;
                 };
-                if let crate::fish::Action::RankingEnroll{name,..}=&mut action{*name=p.name.clone();}
+                if let crate::fish::Action::RankingEnroll{name,..}=&mut action{*name=self.cold[slot].as_ref().unwrap().name.clone();}
                 if let crate::fish::Action::Chat{channel,party,request,text}=action{
                     // Per-connection and per-tick admission before any
                     // spatial query or worker allocation. Floods are dropped.
-                    if !self.chat_ingress.allow(&mut p.chat_attempt,self.tick){return;}
-                    let name=p.name.clone();
+                    if !self.chat_ingress.allow(&mut self.cold[slot].as_mut().unwrap().chat_attempt,self.tick){return;}
+                    let name=self.cold[slot].as_ref().unwrap().name.clone();
                     let nearby=if channel==crate::chat::Channel::Local{
                         self.grid.chat_near(&self.players,id,place.x,place.y,place.layer)
                     }else{Vec::new()};
@@ -409,7 +418,7 @@ impl World {
                     p.armed = true
                 }
                 if let crate::fish::Action::SafetyIgnore{target,name,..}=&mut action{
-                    *name=self.ids.get(target).and_then(|&s|self.players[s].as_ref()).map(|p|p.name.clone()).unwrap_or_default();
+                    *name=self.ids.get(target).and_then(|&s|self.cold[s].as_ref()).map(|c|c.name.clone()).unwrap_or_default();
                 }
                 let target = action
                     .target()
@@ -484,13 +493,15 @@ impl World {
         let chunks = crate::udp::chunk_broadcast(&self.broadcast);
         let broadcast = &self.broadcast;
         let players = &self.players;
+        let cold=&self.cold;
         let grid = &self.grid;
         let tick = self.tick;
         let mode=self.fanout_mode;
         let process=|i:usize,v:&mut View|->(u64,usize) {
                 let Some(p)=players[i].as_ref()else{return (0,0);};
-                let candidates = v.build(p, players, grid, tick);
-                let bytes = match &p.shared {
+                let candidates = v.build(p, cold, grid, tick);
+                let peer=&cold[i].as_ref().expect("live cold row").shared;
+                let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
                         &v.events,
@@ -518,7 +529,7 @@ impl World {
                         buf.extend_from_slice(&v.tail);
                         let n = buf.len();
                         if o.bytes > crate::net::MAX_BACKLOG {
-                            p.shared.kill()
+                            peer.kill()
                         } else {
                             o.push_own(buf)
                         }
@@ -573,7 +584,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         let input_done = Instant::now();
         w.simulate();
         let sim_done = Instant::now();
-        w.grid.rebuild(&w.players);
+        w.grid.rebuild(&w.players,&w.cold);
         let grid_done = Instant::now();
         let (b, c) = w.fanout(&stats);
         let fan_done = Instant::now();
@@ -628,7 +639,7 @@ mod tests {
             w.join(id,Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()})),format!("Test{id}"));
             let p=w.players[(id-1) as usize].as_mut().unwrap();p.x=1000.+id as f32;p.y=1000.;p.layer=0;
         }
-        w.grid.rebuild(&w.players);
+        w.grid.rebuild(&w.players,&w.cold);
         assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,0),(2..=25).collect::<Vec<_>>());
         w.players[1].as_mut().unwrap().layer=1;
         w.players[2].as_mut().unwrap().x=1101.01;
@@ -664,13 +675,13 @@ mod tests {
                     if i<256 {p.x=4990.+(i%20) as f32;p.y=4990.+(i/20) as f32;}
                     else if i%7==0 {p.x=4800.+rng.below(40001) as f32/100.;}
                 }
-                w.grid.rebuild(&w.players);
+                w.grid.rebuild(&w.players,&w.cold);
                 exact.events.clear();bounded.events.clear();
                 let viewer=w.players[0].as_ref().unwrap();
                 w.grid.force_cell_bounds(false);
-                let a=exact.build(viewer,&w.players,&w.grid,tick);
+                let a=exact.build(viewer,&w.cold,&w.grid,tick);
                 w.grid.force_cell_bounds(true);
-                let b=bounded.build(viewer,&w.players,&w.grid,tick);
+                let b=bounded.build(viewer,&w.cold,&w.grid,tick);
                 assert!(b<=a);rejected+=a-b;
                 assert_eq!(exact.runs,bounded.runs,"mode={mode} tick={tick}");
                 assert_eq!(exact.events,bounded.events,"mode={mode} tick={tick}");
@@ -696,14 +707,14 @@ mod tests {
                 p.x=5000.-spread as f32/2.+rng.below(spread*100+1) as f32/100.;
                 p.y=5000.-spread as f32/2.+rng.below(spread*100+1) as f32/100.;
             }
-            w.grid.rebuild(&w.players);
+            w.grid.rebuild(&w.players,&w.cold);
             for enabled in [false,true,true,false] {
                 w.grid.force_cell_bounds(enabled);
                 let mut views:Vec<View>=(0..128).map(|_|View::default()).collect();
                 // Warm the visibility sets before timing steady state.
                 for tick in 0..8 {
                     for (i,v) in views.iter_mut().enumerate() {
-                        v.events.clear();v.build(w.players[i].as_ref().unwrap(),&w.players,&w.grid,tick);
+                        v.events.clear();v.build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
                     }
                 }
                 let mut candidates=0usize;let mut emitted=0usize;
@@ -711,7 +722,7 @@ mod tests {
                 for tick in 8..72 {
                     for (i,v) in views.iter_mut().enumerate() {
                         v.events.clear();
-                        candidates+=v.build(w.players[i].as_ref().unwrap(),&w.players,&w.grid,tick);
+                        candidates+=v.build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
                         emitted+=v.runs.iter().map(|r|r.len()).sum::<usize>();
                         std::hint::black_box((&v.events,&v.runs,&v.tail));
                     }
@@ -741,11 +752,28 @@ mod tests {
             }
             let mut expected=Vec::new();
             for grid in [&mut baseline,&mut compact,&mut incremental] {
-                grid.rebuild(&w.players);
+                grid.rebuild(&w.players,&w.cold);
                 let mut actual=grid.wire.clone();actual.sort_unstable();
                 if expected.is_empty(){expected=actual;}else{assert_eq!(actual,expected);}
             }
         }
+    }
+
+    #[test]
+    fn cold_slots_reset_with_new_identity_and_preserve_hot_size() {
+        assert_eq!(std::mem::size_of::<Player>(),32);
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        w.join(1,peer.clone(),"First".into());
+        w.cold[0].as_mut().unwrap().use_total=987;
+        w.cold[0].as_mut().unwrap().last_use=Some(12);
+        w.cold[0].as_mut().unwrap().chat_attempt=Some(11);
+        w.event(NetEv::Close{conn:1});
+        assert!(w.players[0].is_none()&&w.cold[0].is_none());
+        w.join(2,peer,"Second".into());
+        let c=w.cold[0].as_ref().unwrap();
+        assert_eq!((&*c.name,c.use_total,c.last_use,c.chat_attempt),("Second",0,None,None));
+        assert_eq!(w.players.len(),w.cold.len());
     }
 
     #[test]
@@ -818,10 +846,10 @@ mod tests {
             if reuse {
                 p.id = 6;
             }
-            w.grid.rebuild(&w.players);
+            w.grid.rebuild(&w.players,&w.cold);
             let v = &mut w.views[0];
             v.events.clear();
-            v.build(w.players[0].as_ref().unwrap(), &w.players, &w.grid, tick);
+            v.build(w.players[0].as_ref().unwrap(), &w.cold, &w.grid, tick);
             let mut ops = vec![];
             for_each_frame(&v.events, |op, _| {
                 ops.push(op);
@@ -866,11 +894,11 @@ mod packing_benchmark {
         let viewer = world.players[0].as_mut().unwrap();
         viewer.x = 5000.;
         viewer.y = 5000.;
-        world.grid.rebuild(&world.players);
+        world.grid.rebuild(&world.players,&world.cold);
         let view = &mut world.views[0];
         let checks = view.build(
             world.players[0].as_ref().unwrap(),
-            &world.players,
+            &world.cold,
             &world.grid,
             0,
         );

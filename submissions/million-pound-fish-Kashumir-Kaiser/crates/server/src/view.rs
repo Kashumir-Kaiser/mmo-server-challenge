@@ -1,5 +1,5 @@
 //! Stable subject phases and cache-friendly visibility snapshots.
-use crate::{game::Player, kernels::{Dispatch, LANES}};
+use crate::{game::{Player,PlayerCold}, kernels::{Dispatch, LANES}};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use tide::proto::*;
@@ -462,14 +462,14 @@ impl Grid {
         self.info_cache=if on {InfoCache::On}else{InfoCache::Off};
     }
     #[inline]
-    fn append_info(&self,players:&[Option<Player>],i:usize,out:&mut Vec<u8>) {
+    fn append_info(&self,cold:&[Option<PlayerCold>],i:usize,out:&mut Vec<u8>) {
         let slot=self.slots[i];
         if self.info_cache.enabled() {
             debug_assert_eq!(self.info[slot].id,self.ids[i]);
             self.info[slot].append(out);
         } else {
             let at=begin(out,S_INFO);
-            out.u32(self.ids[i]).str(&players[slot].as_ref().unwrap().name);
+            out.u32(self.ids[i]).str(&cold[slot].as_ref().unwrap().name);
             end(out,at);
         }
     }
@@ -523,7 +523,7 @@ impl Grid {
         found.into_iter().take(LOCAL_LIMIT).map(|(_,id)|id).collect()
     }
     #[inline]
-    fn snapshot_record(&mut self,p:Record,players:&[Option<Player>]) {
+    fn snapshot_record(&mut self,p:Record,cold:&[Option<PlayerCold>]) {
         self.keys.push(p.key);
         self.xs.push(p.x);self.ys.push(p.y);
         self.ids.push(p.id);self.slots.push(p.slot);
@@ -535,11 +535,12 @@ impl Grid {
         if self.info_cache.enabled() {
             let info=&mut self.info[p.slot];
             if info.id!=p.id || info.len==0 {
-                info.refresh(p.id,&players[p.slot].as_ref().unwrap().name);
+                info.refresh(p.id,&cold[p.slot].as_ref().unwrap().name);
             }
         }
     }
-    pub fn rebuild(&mut self, players: &[Option<Player>]) {
+    pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
+        debug_assert_eq!(players.len(),cold.len());
         match self.record_mode {
             GridRecord::Full=>{
                 self.records.clear();
@@ -577,13 +578,13 @@ impl Grid {
             GridRecord::Full=>{
                 for i in 0..self.records.len() {
                     let p=self.records[i];
-                    self.snapshot_record(p,players);
+                    self.snapshot_record(p,cold);
                 }
             }
             _=>{
                 for i in 0..self.compact.len() {
                     let r=self.compact[i];let p=players[r.slot].as_ref().unwrap();
-                    self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()},players);
+                    self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()},cold);
                 }
             }
         }
@@ -766,10 +767,10 @@ pub struct View {
     pub tail: Vec<u8>,
 }
 impl View {
-    pub fn build(
+    pub(crate) fn build(
         &mut self,
         p: &Player,
-        players: &[Option<Player>],
+        cold:&[Option<PlayerCold>],
         grid: &Grid,
         tick: u32,
     ) -> usize {
@@ -866,7 +867,7 @@ impl View {
                                     fresh
                                 } else { known.insert(id) };
                                 if fresh {
-                                    grid.append_info(players,i,&mut self.events);
+                                    grid.append_info(cold,i,&mut self.events);
                                 }
                                 append_run(&mut self.runs,i,i+1);
                             }
@@ -894,7 +895,7 @@ impl View {
                                 let lane = fresh.trailing_zeros() as usize;
                                 fresh &= fresh - 1;
                                 let i = base + lane;
-                                grid.append_info(players,i,&mut self.events);
+                                grid.append_info(cold,i,&mut self.events);
                             }
                             append_mask(&mut self.runs,base,visible);
                         }
