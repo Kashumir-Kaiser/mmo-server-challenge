@@ -389,6 +389,152 @@ impl<T:Copy> std::ops::Deref for CrewRows<T> {
     }
 }
 
+// An admitted owner plus at most four reservations fits in four
+// pairs. Keep the full map semantics even for hypothetical wider input:
+// promote rather than introducing another gameplay/storage limit.
+fn inline_invites()->bool {
+    static INLINE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *INLINE.get_or_init(||match std::env::var("TIDE_FISH_INVITES").as_deref().unwrap_or("hash") {
+        "hash"=>false,"inline"=>true,
+        v=>panic!("unknown TIDE_FISH_INVITES={v}; use hash or inline"),
+    })
+}
+enum Invitations {
+    Hash(HashMap<u32,u32>),
+    Inline{rows:[(u32,u32);4],len:usize},
+}
+impl Default for Invitations {
+    fn default()->Self{Self::new(inline_invites())}
+}
+impl Invitations {
+    fn new(inline:bool)->Self {
+        if inline{Self::Inline{rows:[(0,0);4],len:0}}else{Self::Hash(HashMap::new())}
+    }
+    fn len(&self)->usize {
+        match self{Self::Hash(m)=>m.len(),Self::Inline{len,..}=>*len}
+    }
+    fn is_empty(&self)->bool{self.len()==0}
+    fn get(&self,key:&u32)->Option<&u32> {
+        match self {
+            Self::Hash(m)=>m.get(key),
+            Self::Inline{rows,len}=>rows[..*len].iter().find(|r|r.0==*key).map(|r|&r.1),
+        }
+    }
+    fn contains_key(&self,key:&u32)->bool{self.get(key).is_some()}
+    fn insert(&mut self,key:u32,value:u32)->Option<u32> {
+        match self {
+            Self::Hash(m)=>m.insert(key,value),
+            Self::Inline{rows,len}=>{
+                if let Some(row)=rows[..*len].iter_mut().find(|r|r.0==key){
+                    return Some(std::mem::replace(&mut row.1,value));
+                }
+                if *len<rows.len(){
+                    rows[*len]=(key,value);*len+=1;return None;
+                }
+                let mut m=HashMap::with_capacity(*len+1);
+                m.extend(rows[..*len].iter().copied());
+                m.insert(key,value);*self=Self::Hash(m);None
+            }
+        }
+    }
+    fn remove(&mut self,key:&u32)->Option<u32> {
+        match self {
+            Self::Hash(m)=>m.remove(key),
+            Self::Inline{rows,len}=>{
+                let i=rows[..*len].iter().position(|r|r.0==*key)?;
+                let value=rows[i].1;
+                rows.copy_within(i+1..*len,i);*len-=1;Some(value)
+            }
+        }
+    }
+    fn retain(&mut self,mut keep:impl FnMut(&u32,&mut u32)->bool) {
+        match self {
+            Self::Hash(m)=>m.retain(keep),
+            Self::Inline{rows,len}=>{
+                let mut write=0;
+                for read in 0..*len {
+                    let (key,mut value)=rows[read];
+                    if keep(&key,&mut value){rows[write]=(key,value);write+=1;}
+                }
+                *len=write;
+            }
+        }
+    }
+    fn iter(&self)->impl Iterator<Item=(&u32,&u32)> {
+        let (map,rows):(Option<&HashMap<u32,u32>>,&[(u32,u32)])=match self {
+            Self::Hash(m)=>(Some(m),&[]),
+            Self::Inline{rows,len}=>(None,&rows[..*len]),
+        };
+        map.into_iter().flat_map(|m|m.iter()).chain(rows.iter().map(|(k,v)|(k,v)))
+    }
+    fn keys(&self)->impl Iterator<Item=&u32>{self.iter().map(|(k,_)|k)}
+    fn values(&self)->impl Iterator<Item=&u32>{self.iter().map(|(_,v)|v)}
+}
+#[cfg(test)]
+impl std::ops::Index<&u32> for Invitations {
+    type Output=u32;
+    fn index(&self,key:&u32)->&u32{self.get(key).expect("invitation")}
+}
+
+// A recipient can have any number of distinct inviting owners. The
+// common singleton needs no second hash allocation. Promote when a
+// second distinct owner arrives; equality is set equality, not order.
+#[derive(Debug)]
+enum InviteOwners {
+    One(Option<u32>),
+    Hash(HashSet<u32>),
+}
+impl Default for InviteOwners {
+    fn default()->Self{Self::new(inline_invites())}
+}
+impl InviteOwners {
+    fn new(inline:bool)->Self {
+        if inline{Self::One(None)}else{Self::Hash(HashSet::new())}
+    }
+    fn len(&self)->usize {
+        match self{Self::One(id)=>usize::from(id.is_some()),Self::Hash(m)=>m.len()}
+    }
+    fn is_empty(&self)->bool{self.len()==0}
+    fn contains(&self,id:&u32)->bool {
+        match self{Self::One(one)=>one.as_ref()==Some(id),Self::Hash(m)=>m.contains(id)}
+    }
+    fn insert(&mut self,id:u32)->bool {
+        match self {
+            Self::Hash(m)=>m.insert(id),
+            Self::One(None)=>{*self=Self::One(Some(id));true}
+            Self::One(Some(old)) if *old==id=>false,
+            Self::One(Some(old))=>{
+                let m=HashSet::from([*old,id]);*self=Self::Hash(m);true
+            }
+        }
+    }
+    fn remove(&mut self,id:&u32)->bool {
+        match self {
+            Self::Hash(m)=>m.remove(id),
+            Self::One(one)=>{
+                if one.as_ref()==Some(id){*one=None;true}else{false}
+            }
+        }
+    }
+    fn into_owners(self)->impl Iterator<Item=u32> {
+        let (one,m)=match self {
+            Self::One(one)=>(one,None),
+            Self::Hash(m)=>(None,Some(m)),
+        };
+        one.into_iter().chain(m.into_iter().flatten())
+    }
+}
+impl PartialEq for InviteOwners {
+    fn eq(&self,other:&Self)->bool {
+        if self.len()!=other.len(){return false;}
+        match self {
+            Self::One(one)=>one.as_ref().map_or(true,|id|other.contains(id)),
+            Self::Hash(m)=>m.iter().all(|id|other.contains(id)),
+        }
+    }
+}
+impl Eq for InviteOwners {}
+
 struct Fight {
     owner: u32,
     line:u64,
@@ -406,7 +552,7 @@ struct Fight {
     prestige:Option<u8>,
     place: Place,
     members: Members,
-    invites: HashMap<u32,u32>,
+    invites: Invitations,
     departed: DepartedAccounts,
     weight: u32,
     value: u32,
@@ -491,7 +637,7 @@ impl ActiveSpecies {
     #[inline] fn remove(&mut self, species: u8) { self.0[species as usize] -= 1; }
 }
 
-type ReverseInvites = HashMap<u32, HashSet<u32>>;
+type ReverseInvites = HashMap<u32, InviteOwners>;
 fn unindex_invite(reverse: &mut ReverseInvites, target: u32, owner: u32) {
     if let Some(owners) = reverse.get_mut(&target) {
         owners.remove(&owner);
@@ -739,16 +885,68 @@ impl CrewPlan {
     fn as_slice(&self) -> &[[u32;2]] { &self.rows[..self.len] }
 }
 
+// The server emits exactly 32 lowercase ASCII hex characters. This
+// canonical encoding is a bijection with [u8;16]. Do not normalize
+// uppercase, malformed or arbitrary fixture keys: retain exact string
+// equality in a disjoint fallback map. Both maps keep the default
+// randomized hasher, including for untrusted resume requests.
+fn raw_account_token(key:&str)->Option<[u8;16]> {
+    #[inline]
+    fn nibble(c:u8)->Option<u8> {
+        match c {b'0'..=b'9'=>Some(c-b'0'),b'a'..=b'f'=>Some(c-b'a'+10),_=>None}
+    }
+    let bytes=key.as_bytes();
+    if bytes.len()!=32{return None;}
+    let mut out=[0u8;16];
+    for (o,pair) in out.iter_mut().zip(bytes.chunks_exact(2)){
+        *o=(nibble(pair[0])?<<4)|nibble(pair[1])?;
+    }
+    Some(out)
+}
+enum AccountIndex {
+    Text(HashMap<String,usize>),
+    Raw{canonical:HashMap<[u8;16],usize>,other:HashMap<String,usize>},
+}
+impl Default for AccountIndex {
+    fn default()->Self {
+        match std::env::var("TIDE_ACCOUNT_KEYS").as_deref().unwrap_or("text"){
+            "text"=>Self::new(false),"raw"=>Self::new(true),
+            v=>panic!("unknown TIDE_ACCOUNT_KEYS={v}; use text or raw"),
+        }
+    }
+}
+impl AccountIndex {
+    fn new(raw:bool)->Self {
+        if raw{Self::Raw{canonical:HashMap::new(),other:HashMap::new()}}else{Self::Text(HashMap::new())}
+    }
+    fn get(&self,key:&str)->Option<usize> {
+        match self {
+            Self::Text(m)=>m.get(key).copied(),
+            Self::Raw{canonical,other}=>match raw_account_token(key){
+                Some(raw)=>canonical.get(&raw).copied(),None=>other.get(key).copied(),
+            },
+        }
+    }
+    fn insert(&mut self,key:String,slot:usize)->Option<usize> {
+        match self {
+            Self::Text(m)=>m.insert(key,slot),
+            Self::Raw{canonical,other}=>match raw_account_token(&key){
+                Some(raw)=>canonical.insert(raw,slot),None=>other.insert(key,slot),
+            },
+        }
+    }
+}
+
 // Tokens remain the persistent identity for social systems. Sessions cache
 // a stable integer slot, avoiding a second string hash on hot gear access.
 #[derive(Default)]
 struct Accounts {
-    by_token: HashMap<String, usize>,
+    by_token: AccountIndex,
     rows: Vec<Gear>,
     online: Vec<bool>,
 }
 impl Accounts {
-    fn slot(&self, key: &str) -> Option<usize> { self.by_token.get(key).copied() }
+    fn slot(&self, key: &str) -> Option<usize> { self.by_token.get(key) }
     fn insert(&mut self, key: String, gear: Gear) -> usize {
         let slot = self.rows.len();
         assert!(self.by_token.insert(key,slot).is_none(), "duplicate account token");
@@ -1464,18 +1662,25 @@ impl Fishery {
         let boat=g.first_fish==FirstFish::Complete;
         (id,role,boat,boat&&g.blank>0,g.ferry_ticket.is_some())
     }
-    fn ignored_pair(&self,a:u32,b:u32)->bool{
-        let (Some(ka),Some(kb))=(self.tokens.get(&a),self.tokens.get(&b))else{return true;};
-        self.accounts[ka].safety.ignores(kb)||self.accounts[kb].safety.ignores(ka)
+    // Both live session entries already carry the append-only account
+    // row. Only the original token strings are used for ignore matching;
+    // there is no reason to hash those strings again to fetch Gear.
+    fn allowed_target(&self,from:u32,to:u32)->Option<&crate::social_safety::Safety>{
+        let a=self.tokens.entry(&from)?;
+        let b=self.tokens.entry(&to)?;
+        let sa=&self.accounts.rows[a.slot].safety;
+        let sb=&self.accounts.rows[b.slot].safety;
+        if sa.ignores(&b.token)||sb.ignores(&a.token){None}else{Some(sb)}
     }
+    fn ignored_pair(&self,a:u32,b:u32)->bool{self.allowed_target(a,b).is_none()}
     fn permits_invite(&self,from:u32,to:u32)->bool{
-        !self.ignored_pair(from,to)&&self.tokens.get(&to).is_some_and(|k|self.accounts[k].safety.invites)
+        self.allowed_target(from,to).is_some_and(|s|s.invites)
     }
     fn can_invite(&self,from:u32,to:u32,tick:u32)->bool{
-        self.permits_invite(from,to)&&self.tokens.get(&to).is_some_and(|k|self.accounts[k].safety.can_receive(tick))
+        self.allowed_target(from,to).is_some_and(|s|s.invites&&s.can_receive(tick))
     }
     fn received_invite(&mut self,to:u32,tick:u32){
-        if let Some(k)=self.tokens.get(&to){self.accounts.get_mut(k).unwrap().safety.received(tick);}
+        if let Some(slot)=self.tokens.get_slot(&to){self.accounts.rows[slot].safety.received(tick);}
     }
     fn safety_board(&mut self,id:u32,request:u32,message:Option<&str>){
         let s=&self.accounts.rows[self.tokens.slot(&id)].safety;
@@ -1488,8 +1693,9 @@ impl Fishery {
         use crate::chat::Channel;
         let crate::chat::Submission{sender,name,channel,party,request,text,nearby}=msg;
         // Chat must never implicitly create a new fishing account.
-        let Some(key)=self.tokens.get(&sender)else{return;};
-        if !self.accounts.get_mut(key).expect("chat account").chat.send(tick){
+        let Some(session)=self.tokens.entry(&sender)else{return;};
+        let key=&session.token;
+        if !self.accounts.rows[session.slot].chat.send(tick){
             return self.chat_reject(sender,request,"Wait two seconds between messages.");
         }
         let clean=match crate::chat::text(&text){Ok(s)=>s,Err(reason)=>return self.chat_reject(sender,request,reason)};
@@ -1510,8 +1716,8 @@ impl Fishery {
         for id in recipients{
             if id==sender||self.ignored_pair(sender,id){continue;}
             if !self.chat_budget.available(tick){break;}
-            let Some(key)=self.tokens.get(&id)else{continue;};
-            let g=self.accounts.get_mut(key).expect("chat recipient");
+            let Some(slot)=self.tokens.get_slot(&id)else{continue;};
+            let g=&mut self.accounts.rows[slot];
             if channel==Channel::Local&&!g.safety.local_chat{continue;}
             if !g.chat.receive(tick){continue;}
             self.out.push((id,event.clone()));self.chat_budget.delivered();delivered+=1;
@@ -1521,8 +1727,8 @@ impl Fishery {
         self.out.push((sender,echo));
     }
     fn duel_board(&mut self,id:u32,request:Option<u32>,tick:u32,reason:Option<&str>){
-        if let Some(key)=self.tokens.get(&id){
-            let g=&self.accounts[key];
+        if let Some(slot)=self.tokens.get_slot(&id){
+            let g=&self.accounts.rows[slot];
             self.out.push((id,json!({"type":"duel_board","request":request,"reason":reason,"offer":self.duels.current(id,tick),"record":g.duel.row(),"licensed":g.first_fish==FirstFish::Complete})));
         }
     }
@@ -1532,8 +1738,8 @@ impl Fishery {
         }
     }
     fn duel_ready(&self,id:u32,place:Place,tick:u32)->bool{
-        self.tokens.get(&id).is_some_and(|key|{
-            let g=&self.accounts[key];
+        self.tokens.get_slot(&id).is_some_and(|slot|{
+            let g=&self.accounts.rows[slot];
             g.first_fish==FirstFish::Complete&&g.ferry_ticket.is_none()&&g.duel.ready(tick)
                 &&!self.roles.contains_key(&id)&&place.still&&(place.layer==1||place.dock())
         })
@@ -1574,7 +1780,7 @@ impl Fishery {
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
         let f=Fight{owner,line:self.next_round+1,cast_tick:tick,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,guild:None,prestige:None,place,members,
-            invites:HashMap::new(),departed:DepartedAccounts::default(),weight:120,value:0,species:1,region:None,roamer_window:None,
+            invites:Invitations::default(),departed:DepartedAccounts::default(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
         self.round(f,tick,rng);
@@ -1593,9 +1799,9 @@ impl Fishery {
         }
     }
     fn guild_state(&mut self,id:u32,request:Option<u32>,message:Option<&str>){
-        if let Some(key)=self.tokens.get(&id){
-            let g=&self.accounts[key];
-            self.out.push((id,self.guilds.view(key,&g.guild_account,g.first_fish==FirstFish::Complete,request,message)));
+        if let Some(session)=self.tokens.entry(&id){
+            let g=&self.accounts.rows[session.slot];
+            self.out.push((id,self.guilds.view(&session.token,&g.guild_account,g.first_fish==FirstFish::Complete,request,message)));
         }
     }
     fn guild_updates(&mut self,mut recipients:Vec<u32>,except:Option<u32>){
@@ -1683,8 +1889,8 @@ impl Fishery {
         crate::trade::Wallet{cash:g.cash,materials:g.material,revision:g.bag_revision,bag:&g.bag}
     }
     fn trade_state(&mut self,id:u32,request:Option<u32>,tick:u32,message:Option<&str>){
-        if let Some(key)=self.tokens.get(&id){
-            let g=&self.accounts[key];
+        if let Some(slot)=self.tokens.get_slot(&id){
+            let g=&self.accounts.rows[slot];
             self.out.push((id,json!({"type":"trade_state","request":request,"serial":self.trades.serial,"licensed":g.first_fish==FirstFish::Complete,
                 "coins":g.cash.min(u64::from(crate::trade::MAX_COINS)),"materials":g.material.min(crate::trade::MAX_MATERIALS),
                 "session":self.trades.current(id,tick),"message":message})));
@@ -1701,8 +1907,8 @@ impl Fishery {
         }
     }
     fn trade_ready(&self,id:u32,p:Place)->bool{
-        p.still&&matches!(p.layer,0|3)&&!self.roles.contains_key(&id)&&self.tokens.get(&id).is_some_and(|k|{
-            let g=&self.accounts[k];g.first_fish==FirstFish::Complete&&g.ferry_ticket.is_none()
+        p.still&&matches!(p.layer,0|3)&&!self.roles.contains_key(&id)&&self.tokens.get_slot(&id).is_some_and(|slot|{
+            let g=&self.accounts.rows[slot];g.first_fish==FirstFish::Complete&&g.ferry_ticket.is_none()
         })
     }
     fn trade_pair(&self,id:u32,p:Place,target:u32,other:Option<Place>)->bool{
@@ -2938,7 +3144,7 @@ impl Fishery {
                         combat:self.accounts.rows[self.tokens.slot(&id)].combat_line(place.layer),
                         recovery:crate::supplies::Uses::with_bonus(self.accounts.rows[self.tokens.slot(&id)].skiff.effects(place.layer).recovery),
                     },inline_members()),
-                    invites: HashMap::new(),
+                    invites: Invitations::default(),
                     departed: DepartedAccounts::default(),
                     weight:fish.weight,
                     value:fish.value,
@@ -3631,7 +3837,7 @@ impl Fishery {
             self.guild_updates(affected,None);
         }
         if let Some(owners) = self.invited_by.remove(&id) {
-            for owner in owners {
+            for owner in owners.into_owners() {
                 if let Some(f) = self.fights.get_mut(&owner) { f.invites.remove(&id); }
             }
         }
@@ -3781,6 +3987,106 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inline_invitations_match_hash_through_expiry_promotion_and_replacement() {
+        let mut rng=SplitMix64(617);
+        for n in [4u32,5,32] {
+            let mut reference=HashMap::new();
+            let mut invites=Invitations::new(true);
+            for step in 0..12000u32 {
+                let id=rng.below(n);
+                let end=if step%31==0{u32::MAX}else{rng.below(1024)};
+                match step%5 {
+                    0|1=>assert_eq!(invites.insert(id,end),reference.insert(id,end)),
+                    2=>assert_eq!(invites.remove(&id),reference.remove(&id)),
+                    3=>{
+                        let keep=|_:&u32,v:&mut u32|{*v=v.saturating_add(1);*v>end};
+                        invites.retain(keep);reference.retain(keep);
+                    }
+                    _=>assert_eq!(invites.get(&id),reference.get(&id)),
+                }
+                assert_eq!(invites.len(),reference.len());
+                assert_eq!(invites.iter().map(|(&k,&v)|(k,v)).collect::<HashMap<_,_>>(),reference);
+            }
+        }
+        let mut invites=Invitations::new(true);
+        for id in [0,u32::MAX,17,31]{invites.insert(id,id);}
+        assert!(matches!(&invites,Invitations::Inline{len:4,..}));
+        invites.insert(99,1);
+        assert!(matches!(&invites,Invitations::Hash(_)));
+        assert_eq!(invites.remove(&u32::MAX),Some(u32::MAX));
+        assert_eq!(invites[&0],0);
+    }
+
+    #[test]
+    fn singleton_inviting_owners_match_hash_sets() {
+        let mut compact=InviteOwners::new(true);
+        let mut reference=InviteOwners::new(false);
+        for owner in [0,0,u32::MAX,13,13,9] {
+            assert_eq!(compact.insert(owner),reference.insert(owner));
+            assert_eq!(compact,reference);
+        }
+        for owner in [0,9,17,13] {
+            assert_eq!(compact.remove(&owner),reference.remove(&owner));
+            assert_eq!(compact,reference);
+        }
+        assert_eq!(compact.into_owners().collect::<Vec<_>>(),vec![u32::MAX]);
+        assert_eq!(reference.into_owners().collect::<Vec<_>>(),vec![u32::MAX]);
+    }
+
+    #[test]
+    fn raw_account_keys_are_exact_lowercase_and_support_arbitrary_tokens() {
+        let mut raw=AccountIndex::new(true);let mut text=AccountIndex::new(false);
+        let mut rng=SplitMix64(851);
+        let mut keys=Vec::new();
+        for _ in 0..4096 {
+            let bytes=std::array::from_fn(|_|rng.below(256) as u8);
+            let token=encode_token(bytes);
+            assert_eq!(raw_account_token(&token),Some(bytes));
+            keys.push(token);
+        }
+        keys.extend(["0".repeat(32),"f".repeat(32),"F".repeat(32),"g".repeat(32),
+            "a".repeat(31),"a".repeat(33),"é".repeat(16),"".into(),"fixture-1".into()]);
+        for (i,key) in keys.iter().enumerate() {
+            assert_eq!(raw.insert(key.clone(),i),text.insert(key.clone(),i));
+        }
+        for (i,key) in keys.iter().enumerate() {
+            assert_eq!(raw.get(key),text.get(key));
+            assert_eq!(raw.get(&key.to_uppercase()),text.get(&key.to_uppercase()));
+            assert_eq!(raw.insert(key.clone(),i+10000),text.insert(key.clone(),i+10000));
+        }
+        assert_eq!(raw_account_token(&"F".repeat(32)),None);
+        assert_eq!(raw_account_token(&"é".repeat(16)),None);
+        for key in keys{assert_eq!(raw.get(&key),text.get(&key));}
+    }
+
+    #[test]
+    fn raw_account_resume_and_inline_invites_keep_secondary_indexes_exact() {
+        let mut g=Fishery::default();let mut rng=SplitMix64(19);
+        g.accounts.by_token=AccountIndex::new(true);
+        let at=dock();
+        g.act(1,at,None,Action::Cast,0,false,&mut rng);
+        g.fights.get_mut(&1).unwrap().invites=Invitations::new(true);
+        for id in 2..=4{
+            g.act(id,at,None,Action::Resume{token:None},1,false,&mut rng);
+            g.invited_by.insert(id,InviteOwners::new(true));
+            g.act(1,at,Some(at),Action::Invite{target:id},2,false,&mut rng);
+        }
+        assert_eq!(g.fights[&1].invites.len(),3);
+        assert_fight_indexes(&g);
+        let key=g.tokens[&2].clone();let slot=g.tokens.slot(&2);
+        g.disconnect(2);
+        assert!(!g.fights[&1].invites.contains_key(&2));assert_fight_indexes(&g);
+        g.act(5,at,None,Action::Resume{token:Some(key.clone())},3,false,&mut rng);
+        assert_eq!(g.tokens.slot(&5),slot);
+        assert_eq!(g.tokens[&5],key);
+        let line=g.fights[&1].line;
+        g.act(3,at,None,Action::DeclineHelper{owner:1,line},4,false,&mut rng);
+        assert!(!g.fights[&1].invites.contains_key(&3));assert_fight_indexes(&g);
+        g.leave(1);
+        assert!(g.invited_by.is_empty());assert_fight_indexes(&g);
+    }
+
     #[test]
     fn inline_member_storage_keeps_order_and_mutable_state_through_promotion() {
         fn member(id:u32)->Member {

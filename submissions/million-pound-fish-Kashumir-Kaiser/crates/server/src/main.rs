@@ -42,6 +42,8 @@
 //!   TIDE_FISH_MEMBERS vec (default) or inline (solo member storage)
 //!   TIDE_FISH_DEPARTED tokens (default) or slots (stable account identities)
 //!   TIDE_FISH_CREW_SCRATCH vec (default) or stack (bounded participant snapshots)
+//!   TIDE_FISH_INVITES hash (default) or inline (reservation and reverse-owner storage)
+//!   TIDE_ACCOUNT_KEYS text (default) or raw (exact canonical 128-bit tokens)
 //!   TIDE_RANK_BOARD sort (default) or top (borrowed exact top ten)
 //!   TIDE_FISH_TABLES off (default) or on (exact catalog-derived lookup tables)
 //!   TIDE_REL_BODY vec (default), inline, or slab (inline plus shared chunks)
