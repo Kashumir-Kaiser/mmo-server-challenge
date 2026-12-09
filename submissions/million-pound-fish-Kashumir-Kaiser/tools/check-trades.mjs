@@ -31,8 +31,8 @@ assert(u.receive(board(null,{serial:5,session:{...accepted,revision:4,offers:[a,
 now=4400;near=false;assert(!u.confirm());near=true;$('trade-coins').value='11';assert(!u.confirm());$('trade-coins').value='10';assert(u.confirm());
 assert.deepEqual(sent.at(-1),{op:'trade_confirm',request:5,target:20,trade:4,revision:4});
 assert(u.receive(board(5,{serial:6,session:{...accepted,revision:4,offers:[a,b],confirmed:[true,false]}}),5));
-now=5500;assert(!u.confirm());assert(u.receive(board(null,{serial:7,session:{...accepted,revision:5,offers:[a,{...b,coins:20}]}}),6));
-assert.equal($('trade-own-confirmed').textContent,'Not confirmed');assert(u.confirm());
+now=5500;assert(!u.confirm());assert($('trade-coins').disabled);assert($('trade-materials').disabled);assert($('trade-fish').disabled);assert(!u.load(0));assert(!u.pick('none'));assert($('trade-publish').textContent.includes('Reopen offer'));assert(u.receive(board(null,{serial:7,session:{...accepted,revision:5,offers:[a,{...b,coins:20}]}}),6));
+assert.equal($('trade-own-confirmed').textContent,'Not confirmed');assert(!$('trade-coins').disabled);assert(u.confirm());
 assert(u.receive(board(6,{serial:9,message:'Trade completed. Both offers transferred.'}),7));assert($('trade-active').hidden);assert(!u.confirm());
 assert(u.receive(board(null,{serial:10,session:session({id:5,players:[20,10],expires:800})}),8));assert.deepEqual(notices,[20]);
 now=6600;assert(u.answer(true));assert.deepEqual(sent.at(-1),{op:'trade_answer',request:7,target:20,trade:5,revision:1,accept:true});
@@ -40,4 +40,10 @@ assert(u.receive(board(7,{serial:11,session:{...accepted,id:5,players:[20,10]}})
 now=7700;near=false;assert(u.cancel());assert.deepEqual(sent.at(-1),{op:'trade_cancel',request:8,target:20,trade:5});
 assert(u.receive(board(8,{serial:12}),10));now=8800;assert(u.refresh());now=16801;u.tick(10);assert(!u.canInvite(20));assert($('trade-feedback').textContent.includes('No confirmation'));
 u.close();u.reset();assert.equal(sent.length,9);
+// Reopening a confirmed offer explicitly republishes the identical server offer,
+// not an unconfirmed local draft, and waits for the new revision.
+now=20000;near=true;u.open(0);assert(u.receive(board(10,{serial:20,session:{...accepted,revision:4,offers:[a,b],confirmed:[true,false]}}),0));
+now=21100;$('trade-coins').value='999';assert(u.publish());
+assert.deepEqual(sent.at(-1),{op:'trade_offer',request:11,target:20,trade:4,revision:4,coins:10,materials:2,fish:{revision:7,index:0}});
+assert(u.receive(board(11,{serial:21,session:{...accepted,revision:5,offers:[a,b]}}),1));assert(!$('trade-coins').disabled);assert.equal($('trade-coins').value,'10');
 console.log('Trading limits, exact offers, creel revisions, dual consent, stale rejection and request handling passed.');
