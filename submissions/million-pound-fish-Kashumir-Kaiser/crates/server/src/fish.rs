@@ -58,6 +58,9 @@ pub enum Action {
     SetStance { revision:u32, school:u8 },
     MarketBag { page: usize, request: u32 },
     VillageBoard { region:u8, request:u32 },
+    FestivalBoard { region:u8, request:u32 },
+    FestivalActivity { region:u8, window:u32, claim:bool, request:u32 },
+    FestivalDeal { region:u8, window:u32, revision:u32, request:u32 },
     AssociationBoard { region:u8, request:u32 },
     TavernBoard { inn:u8, request:u32 },
     SpecialistWork { site:u8, service:crate::specialist::Service, target:u8, revision:u32, request:u32 },
@@ -144,6 +147,7 @@ struct Gear {
     association:crate::association::Book,
     tavern:crate::tavern::Book,
     legendary:crate::legendary::Book,
+    festivals:crate::festival::Book,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -512,6 +516,11 @@ impl Fishery {
     fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing(),"rival":g.association.rival_row(region,tick)})));
+    }
+    fn festival_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
+        let Some(s)=crate::festival::schedule(region,tick)else{return;};
+        let g=&self.accounts[&self.tokens[&id]];
+        self.out.push((id,json!({"type":"festival_board","region":region,"request":request,"window":s.window,"active":s.active,"row":g.festivals.row(region,tick),"standing":g.village.standing()[region as usize]})));
     }
     fn village_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let book=&self.accounts[&self.tokens[&id]].village;let window=crate::village::window(tick);
@@ -910,6 +919,39 @@ impl Fishery {
                 if exchange{self.supplies(id);}
                 self.association_board(id,region,request,tick);
                 match result{Ok(message)=>self.notice(id,&format!("Association: {message}")),Err(reason)=>self.notice(id,&format!("Association: {reason}"))}
+            }
+            Action::FestivalBoard{region,request}|Action::FestivalActivity{region,request,..}|Action::FestivalDeal{region,request,..}=>{
+                let actual=if place.shop(){Some(crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0))}else{None};
+                if region>=5||actual!=Some(region){return self.notice(id,"Festival: Visit the correct regional market.");}
+                if matches!(&action,Action::FestivalBoard{..}){self.festival_board(id,region,request,tick);return;}
+                if !place.still||self.roles.contains_key(&id){return self.notice(id,"Festival: Stand still at the market outside fishing.");}
+                let deal=matches!(&action,Action::FestivalDeal{..});
+                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let license=g.first_fish==FirstFish::Complete;
+                let result=(||->Result<&'static str,&'static str>{
+                    match action{
+                        Action::FestivalActivity{window,claim,..}=>{
+                            if claim{
+                                g.festivals.claim(region,window,tick,license,&mut g.cash,&mut g.material)?;
+                                Ok("Festival reward claimed. Your participation has been recorded.")
+                            }else{
+                                g.festivals.join(region,window,tick,license)?;
+                                Ok("Festival activity accepted. Catch qualifying local fish before the deadline.")
+                            }
+                        }
+                        Action::FestivalDeal{window,revision,..}=>{
+                            let d=g.festivals.prepare_deal(region,window,tick,license,g.village.standing()[region as usize],g.progression.rank,g.cash)?;
+                            g.supplies.association_pack(d.item,d.quantity,revision,g.progression.rank)?;
+                            g.cash-=d.coins;g.festivals.complete_deal(region,window);
+                            Ok("Traveling merchant pack purchased.")
+                        }
+                        _=>unreachable!()
+                    }
+                })();
+                if deal{self.supplies(id);}
+                if result.is_ok(){self.inventory(id);}
+                self.festival_board(id,region,request,tick);
+                match result{Ok(message)=>self.notice(id,&format!("Festival: {message}")),Err(reason)=>self.notice(id,&format!("Festival: {reason}"))}
             }
             Action::VillageBoard{region,request}=>{
                 // Reads need no stationary check, so opening the shop can
@@ -1600,6 +1642,7 @@ impl Fishery {
                 g.association.credit_rival(credit,tick);
                 g.tavern.credit_favor(credit,u32::from(m.misses));
                 g.legendary.credit(credit,m.applied_skills);
+                g.festivals.credit(credit,m.misses,tick);
                 let xp=g.progression.credit(credit);
                 let learned=g.learned_skills();
                 let mastered_before=g.progression.mastered_mask(m.applied_skills);
@@ -2478,6 +2521,37 @@ mod tests {
         game.disconnect(1);game.act(2,shop,None,Action::Resume{token:Some(key)},12115,false,&mut rng);
         game.act(2,shop,None,Action::AssociationBoard{region:1,request:7},12116,false,&mut rng);
         assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="association_board"&&v["request"]==7&&v["rows"][1]==json!([1,2,0,0,0,1])));
+    }
+    #[test]
+    fn festival_reward_and_merchant_pack_are_region_and_revision_safe(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(434);
+        let i=&crate::harbor::islands()[0];let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
+        game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);let key=game.tokens[&1].clone();
+        let join=||Action::FestivalActivity{region:1,window:0,claim:false,request:1};
+        game.act(1,shop,None,join(),1,false,&mut rng);assert_eq!(game.accounts[&key].festivals.row(1,1)[0],0);
+        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=2;g.cash=500;
+            let (_,o)=crate::village::offer(4).unwrap();
+            for w in 0..3{let d=g.village.prepare(1,o,true,w,w*6000,(300,85,crate::village::target(1,o,w)),0,0).unwrap();g.village.complete(1,o,w,&d);}
+        }
+        game.act(1,shop,None,Action::FestivalActivity{region:2,window:0,claim:false,request:2},2,false,&mut rng);
+        assert_eq!(game.accounts[&key].festivals.row(2,2)[0],0);
+        game.act(1,shop,None,join(),3,false,&mut rng);
+        let e=crate::progression::Credit{species:6,weight:1000,role:1,score:150,total:150,won:true,owner_won:true,discovery:false};
+        {let g=game.accounts.get_mut(&key).unwrap();g.festivals.credit(e,0,4);g.festivals.credit(e,1,5);}
+        assert_eq!(game.accounts[&key].festivals.row(1,5),[2,2000,0,0]);
+        let deal=|revision|Action::FestivalDeal{region:1,window:0,revision,request:3};
+        game.act(1,shop,None,deal(99),6,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,500);assert_eq!(game.accounts[&key].festivals.row(1,6)[2],0);
+        game.act(1,shop,None,deal(0),7,false,&mut rng);game.act(1,shop,None,deal(1),8,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.supplies.snapshot().stock[1]),(455,2));assert_eq!(g.festivals.row(1,8)[2],1);
+        game.disconnect(1);game.act(2,shop,None,Action::Resume{token:Some(key.clone())},9,false,&mut rng);
+        game.act(2,shop,None,Action::FestivalBoard{region:1,request:4},10,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="festival_board"&&v["row"]==json!([2,2000,1,0])));
+        let claim=||Action::FestivalActivity{region:1,window:0,claim:true,request:5};
+        game.act(2,Place{still:false,..shop},None,claim(),13200,false,&mut rng);
+        assert_eq!(game.accounts[&key].festivals.row(1,13200)[0],2);
+        game.act(2,shop,None,claim(),13201,false,&mut rng);game.act(2,shop,None,claim(),13202,false,&mut rng);
+        let g=&game.accounts[&key];assert_eq!((g.cash,g.material),(520,2));assert_eq!(g.festivals.row(1,13202),[3,2000,1,1]);
     }
     #[test]
     fn village_delivery_consumes_only_one_selected_catch_and_survives_resume(){
