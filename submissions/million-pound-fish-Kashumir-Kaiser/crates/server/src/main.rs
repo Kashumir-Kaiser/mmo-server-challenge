@@ -51,6 +51,8 @@
 //!   TIDE_TX_DIRTY_FLUSH off (default) or on (exact nonempty socket mask up to 64 ports)
 //!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)
 //!   TIDE_TX_RECYCLE_STAGE off (default) or on (extract recycle ownership before sharded pool lock)
+//!   TIDE_TX_SHARED_CLASSES off (default) or on (classified shared cache with sharded + size classes)
+//!   TIDE_TX_CLASS_REFILL 1..32 (default 8), max direct classified buffers per refill
 //!   TIDE_TX_BATCH_CACHE 0 (default) or 1..16 empty batches per producer refill
 //!   TIDE_TX_LAZY_QUEUE off (default) or on (defer async replacement until next packet)
 //!   TIDE_TX_DIRECT_PACK off (default) or on (direct initialized frame writes)

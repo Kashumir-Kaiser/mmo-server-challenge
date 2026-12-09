@@ -55,6 +55,8 @@ struct UdpTuning {
     dirty_flush:bool,
     recycle_try:bool,
     recycle_stage:bool,
+    shared_classes:bool,
+    class_refill:usize,
     batch_cache:usize,
     lazy_queue:bool,
     direct_pack:bool,
@@ -140,6 +142,8 @@ impl UdpTuning {
             dirty_flush:flag("TIDE_TX_DIRTY_FLUSH"),
             recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
             recycle_stage:flag("TIDE_TX_RECYCLE_STAGE"),
+            shared_classes:flag("TIDE_TX_SHARED_CLASSES"),
+            class_refill:integer("TIDE_TX_CLASS_REFILL",8,1,BATCH),
             batch_cache:integer("TIDE_TX_BATCH_CACHE",0,0,16),
             lazy_queue:flag("TIDE_TX_LAZY_QUEUE"),
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
@@ -1102,8 +1106,17 @@ impl PreparedRecycle {
     }
 }
 
+// Physical capacity classes, not payload lengths. Keep the original
+// shared count/byte budgets across all classes. Only allocate the
+// extra directory when the capacity-aware shared experiment is active.
+#[derive(Default)]
+struct SharedClasses {
+    bins:[Vec<Vec<u8>>;CLASS_COUNT],
+    count:usize,
+}
 struct RecyclePool {
     buffers:Vec<Vec<u8>>,
+    classes:Option<Box<SharedClasses>>,
     batches:Vec<Vec<Out>>,
     #[cfg(target_os="linux")]
     compact:Vec<Box<scatter::CompactPlan>>,
@@ -1111,10 +1124,32 @@ struct RecyclePool {
     limit:usize,
 }
 impl RecyclePool {
-    fn new(limit:usize)->Self {
-        Self{buffers:Vec::new(),batches:Vec::new(),bytes:0,limit,
+    #[cfg(test)]
+    fn new(limit:usize)->Self{Self::with_classes(limit,false)}
+
+    fn with_classes(limit:usize,classes:bool)->Self {
+        Self{buffers:Vec::new(),classes:classes.then(||Box::new(SharedClasses::default())),
+            batches:Vec::new(),bytes:0,limit,
             #[cfg(target_os="linux")]
             compact:Vec::new()}
+    }
+    #[inline]
+    fn can_keep(&self,cap:usize)->bool{
+        if cap>self.limit.saturating_sub(self.bytes){return false;}
+        if let Some(classes)=&self.classes{
+            classes.count<4096&&SizePool::capacity_class(cap).is_some()
+        }else{self.buffers.len()<4096}
+    }
+    #[inline]
+    fn keep_buffer(&mut self,buf:Vec<u8>){
+        let cap=buf.capacity();
+        debug_assert!(self.can_keep(cap));
+        self.bytes+=cap;
+        if let Some(classes)=self.classes.as_mut(){
+            let i=SizePool::capacity_class(cap).expect("admitted shared class");
+            classes.bins[i].push(buf);
+            classes.count+=1;
+        }else{self.buffers.push(buf);}
     }
     fn give(&mut self,mut batch:Vec<Out>) {
         for out in batch.drain(..) {
@@ -1128,9 +1163,7 @@ impl RecyclePool {
             };
             if let Some(buf)=buf.recycle() {
                 let cap=buf.capacity();
-                if self.buffers.len()<4096 && cap<=self.limit.saturating_sub(self.bytes) {
-                    self.bytes+=cap;self.buffers.push(buf);
-                }
+                if self.can_keep(cap){self.keep_buffer(buf);}
             }
         }
         if self.batches.len()<MAX_RECYCLED_BATCHES && batch.capacity()<=2*BATCH {
@@ -1143,10 +1176,7 @@ impl RecyclePool {
         for slot in &mut prepared.buffers[..prepared.buffer_count]{
             if let Some(buf)=slot.as_ref(){
                 let cap=buf.capacity();
-                if self.buffers.len()<4096&&cap<=self.limit.saturating_sub(self.bytes){
-                    self.bytes+=cap;
-                    self.buffers.push(slot.take().unwrap());
-                }
+                if self.can_keep(cap){self.keep_buffer(slot.take().unwrap());}
             }
         }
         #[cfg(target_os="linux")]
@@ -1172,11 +1202,49 @@ impl RecyclePool {
         local.reverse();
     }
     fn refill(&mut self,local:&mut Vec<Vec<u8>>) {
-        for _ in 0..BATCH {
-            let Some(buf)=self.buffers.pop()else{break;};
-            self.bytes-=buf.capacity();
-            local.push(buf);
+        // Compatibility path; classified pools normally feed SizePool
+        // directly. If used here, drain a bounded number of buffers.
+        if let Some(classes)=self.classes.as_mut(){
+            let mut left=BATCH;
+            for bin in &mut classes.bins{
+                while left!=0{
+                    let Some(buf)=bin.pop()else{break;};
+                    self.bytes-=buf.capacity();classes.count-=1;
+                    local.push(buf);left-=1;
+                }
+                if left==0{break;}
+            }
+        }else{
+            for _ in 0..BATCH {
+                let Some(buf)=self.buffers.pop()else{break;};
+                self.bytes-=buf.capacity();
+                local.push(buf);
+            }
         }
+    }
+
+    // Caller reserved the local descriptor slots before taking this
+    // lock. Transfer only the requested two eligible classes, and
+    // never remove an allocation that the local budget cannot admit.
+    fn refill_sizes(&mut self,local:&mut SizePool,need:usize,limit:usize)->usize{
+        let Some(i)=SizePool::request_class(need)else{return 0;};
+        let Some(classes)=self.classes.as_mut()else{return 0;};
+        let mut moved=0;
+        for j in i..=(i+1).min(CLASS_COUNT-1){
+            while moved<limit&&local.bins[j].len()<CLASS_LIMIT{
+                let Some(buf)=classes.bins[j].last()else{break;};
+                let cap=buf.capacity();
+                if cap>LOCAL_CLASS_BUDGET.saturating_sub(local.bytes){break;}
+                debug_assert_eq!(SizePool::capacity_class(cap),Some(j));
+                debug_assert!(local.bins[j].len()<local.bins[j].capacity());
+                let buf=classes.bins[j].pop().unwrap();
+                self.bytes-=cap;classes.count-=1;
+                local.bytes+=cap;local.bins[j].push(buf);
+                moved+=1;
+            }
+            if moved==limit{break;}
+        }
+        moved
     }
     #[cfg(target_os="linux")]
     fn keep_compact(&mut self,mut plan:Box<scatter::CompactPlan>){
@@ -1219,7 +1287,8 @@ pub fn start(
             "TIDE_RX_GRO=on requires Linux batched receive");
     if senders > 0 {
         if tuning().sharded_pool {
-            let pools=(0..senders).map(|_|Mutex::new(RecyclePool::new(RECYCLE_BUDGET/senders))).collect();
+            let classified=tuning().shared_classes&&tuning().size_classes;
+            let pools=(0..senders).map(|_|Mutex::new(RecyclePool::with_classes(RECYCLE_BUDGET/senders,classified))).collect();
             RECYCLE.set(pools).map_err(|_|std::io::Error::other("udp recycle pools already started"))?;
         }
         let ring=tuning().ring_capacity;
@@ -2228,8 +2297,22 @@ impl SizePool {
         let need=need.max(1<<CLASS_MIN_LOG);
         if need>1<<CLASS_MAX_LOG {need}else{need.next_power_of_two()}
     }
+    #[inline]
+    fn request_class(need:usize)->Option<usize>{
+        Self::capacity_class(Self::rounded(need))
+    }
+    // Reserve descriptor capacity outside the shared mutex. No packet
+    // allocations are made here; bins still obey the existing limits.
+    fn prepare_refill(&mut self,need:usize,limit:usize)->bool{
+        let Some(i)=Self::request_class(need)else{return false;};
+        for j in i..=(i+1).min(CLASS_COUNT-1){
+            let free=CLASS_LIMIT-self.bins[j].len();
+            self.bins[j].reserve(limit.min(free));
+        }
+        true
+    }
     fn take(&mut self,need:usize)->Option<Vec<u8>> {
-        let i=Self::capacity_class(Self::rounded(need))?;
+        let i=Self::request_class(need)?;
         for j in i..=(i+1).min(CLASS_COUNT-1) {
             if let Some(mut buf)=self.bins[j].pop() {
                 self.bytes-=buf.capacity();buf.clear();return Some(buf);
@@ -2306,12 +2389,21 @@ impl Tx {
         }
     }
     fn buf(&mut self,sock:usize,need:usize)->Vec<u8> {
-        if tuning().size_classes {
+        let cfg=tuning();
+        if cfg.size_classes {
             if let Some(buf)=self.sizes.take(need){return buf;}
-            self.refill(sock);
-            // Drain the existing returned-buffer scratch into the bounded
-            // class pool without losing the scratch vector's allocation.
-            for buf in self.pool.drain(..){self.sizes.give(buf);}
+            if let Some(pool)=recycle_pool(sock).filter(|_|cfg.shared_classes){
+                if self.sizes.prepare_refill(need,cfg.class_refill){
+                    if let Ok(mut pool)=pool.try_lock(){
+                        pool.refill_sizes(&mut self.sizes,need,cfg.class_refill);
+                    }
+                }
+            }else{
+                self.refill(sock);
+                // Reference: classify arbitrary returned buffers
+                // outside the shared lock, into the local cache.
+                for buf in self.pool.drain(..){self.sizes.give(buf);}
+            }
             return self.sizes.take(need)
                 .unwrap_or_else(||Vec::with_capacity(SizePool::rounded(need)));
         }
@@ -4088,6 +4180,70 @@ mod packing_tests {
         let prepared=PreparedRecycle::new(q,false);
         assert_eq!(prepared.buffer_count,1);
         assert_eq!(prepared.buffers[0].as_ref().unwrap().as_ptr(),ptr);
+    }
+
+    #[test]
+    fn shared_class_refill_only_moves_eligible_capacity_and_keeps_budgets(){
+        let mut pool=RecyclePool::with_classes(64<<20,true);
+        let mut expected_bytes=0;
+        for cap in [512usize,2048,3072,4096,6144,8192,16384,524288,524289]{
+            for _ in 0..4{
+                let buf=Vec::with_capacity(cap);
+                if pool.can_keep(buf.capacity()){
+                    expected_bytes+=buf.capacity();
+                    pool.keep_buffer(buf);
+                }
+            }
+        }
+        assert_eq!(pool.bytes,expected_bytes);
+        assert_eq!(pool.classes.as_ref().unwrap().count,28);
+        assert!(pool.buffers.is_empty());
+        let mut local=SizePool::default();
+        for (need,limit) in [(4095,1),(8192,8),(2000,32),(524288,4)]{
+            let i=SizePool::request_class(need).unwrap();
+            assert!(local.prepare_refill(need,limit));
+            let shared_before=pool.bytes;let local_before=local.bytes;
+            let before=pool.classes.as_ref().unwrap().count;
+            let counts:[usize;CLASS_COUNT]=std::array::from_fn(|j|local.bins[j].len());
+            let moved=pool.refill_sizes(&mut local,need,limit);
+            assert!(moved<=limit);
+            assert_eq!(pool.classes.as_ref().unwrap().count,before-moved);
+            assert_eq!(shared_before-pool.bytes,local.bytes-local_before);
+            for j in 0..CLASS_COUNT{
+                if j!=i&&j!=(i+1).min(CLASS_COUNT-1){assert_eq!(local.bins[j].len(),counts[j]);}
+                assert!(local.bins[j].len()<=CLASS_LIMIT);
+                for buf in &local.bins[j]{assert_eq!(SizePool::capacity_class(buf.capacity()),Some(j));}
+            }
+            assert!(local.bytes<=LOCAL_CLASS_BUDGET);
+            if let Some(buf)=local.take(need){assert!(buf.capacity()>=need);assert!(buf.is_empty());}
+        }
+        let bytes=pool.bytes;
+        assert!(!local.prepare_refill(524289,8));
+        assert_eq!(pool.refill_sizes(&mut local,524289,8),0);
+        assert_eq!(pool.bytes,bytes);
+        assert_eq!(pool.bytes,pool.classes.as_ref().unwrap().bins.iter().flatten().map(Vec::capacity).sum::<usize>());
+        assert_eq!(local.bytes,local.bins.iter().flatten().map(Vec::capacity).sum::<usize>());
+    }
+
+    #[test]
+    fn shared_class_staging_and_rejected_capacity_are_exact(){
+        let addr="127.0.0.1:7000".parse().unwrap();
+        let mut pool=RecyclePool::with_classes(8192,true);
+        let mut q=Vec::with_capacity(BATCH);
+        for cap in [1024,2048,4096,8192,2048]{
+            q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(cap)),segs:1});
+        }
+        let mut prepared=PreparedRecycle::new(q,false);
+        pool.accept_prepared(&mut prepared);
+        assert_eq!(pool.bytes,8192);
+        assert_eq!(pool.classes.as_ref().unwrap().count,3);
+        assert_eq!(prepared.buffers.iter().flatten().map(Vec::capacity).collect::<Vec<_>>(),vec![1024,8192]);
+        let mut local=SizePool::default();
+        assert!(local.prepare_refill(2048,8));
+        assert_eq!(pool.refill_sizes(&mut local,2048,8),3);
+        assert_eq!(pool.bytes,0);assert_eq!(pool.classes.as_ref().unwrap().count,0);
+        assert_eq!(local.bytes,8192);
+        assert_eq!(local.take(2048).unwrap().capacity(),2048);
     }
 
     #[test]
