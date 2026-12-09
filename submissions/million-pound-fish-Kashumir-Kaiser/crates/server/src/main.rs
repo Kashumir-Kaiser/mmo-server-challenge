@@ -33,6 +33,7 @@ mod association;
 mod tavern;
 mod specialist;
 mod legendary;
+mod festival;
 mod equipment;
 mod tackle;
 mod supplies;
