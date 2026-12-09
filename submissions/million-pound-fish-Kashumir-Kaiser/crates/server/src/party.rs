@@ -37,6 +37,11 @@ impl Book{
     pub fn identity(&self,key:&str)->Option<(u32,u32)>{
         let id=self.id(key)?;Some((id,self.parties.get(&id)?.revision))
     }
+    pub fn charter_roster(&self,key:&str)->Option<(&str,Vec<&str>)>{
+        let p=self.parties.get(&self.id(key)?)?;
+        let leader=p.members.iter().find(|m|m.seat==p.leader)?;
+        Some((leader.key.as_str(),p.members.iter().map(|m|m.key.as_str()).collect()))
+    }
     pub fn ranking_roster(&self,key:&str)->Option<(u32,u32,Vec<String>)>{
         let id=self.id(key)?;let p=self.parties.get(&id)?;
         if !p.leader(key)||p.members.len()<2{return None;}
