@@ -51,6 +51,7 @@ struct UdpTuning {
     direct_pack:bool,
     scatter:bool,
     batch_stats:bool,
+    resend_hint:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -66,6 +67,7 @@ impl UdpTuning {
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
+            resend_hint:flag("TIDE_TX_RESEND_HINT"),
             ring_capacity:std::env::var("TIDE_TX_RING").ok().map(|v|v.parse::<usize>()
                 .expect("TIDE_TX_RING integer")).unwrap_or(0),
             send_queue:std::env::var("TIDE_TX_QUEUE").ok().map(|v|v.parse::<usize>()
@@ -160,12 +162,31 @@ impl RxReliable {
     }
 }
 
+// Earliest possible resend deadline for the prefix that existed at
+// the end of the previous send. ACK removal can only make this bound
+// conservative (too early). Newly appended messages never use it.
+#[derive(Default)]
+struct ResendHint { at:u32, wait:u32 }
+impl ResendHint {
+    #[inline]
+    fn remaining(&self,tick:u32)->u32 {
+        self.wait.saturating_sub(tick.wrapping_sub(self.at))
+    }
+    #[inline]
+    fn record(&mut self,tick:u32,wait:u32) {
+        self.at=tick;
+        // Preserve the original NEVER sentinel at u32::MAX.
+        self.wait=if tick==NEVER{0}else{wait};
+    }
+}
+
 #[derive(Default)]
 pub struct SessState {
     out: VecDeque<RelOut>,
     next_seq: u32,
     out_bytes: usize,
     rx: RxReliable,
+    resend:ResendHint,
 }
 impl SessState {
     fn acknowledge(&mut self,ack:u32) {
@@ -1478,6 +1499,10 @@ pub fn send_tick(
     let state_count:usize=runs.iter().map(|r|r.len()).sum();
     let mut st=s.st.lock().unwrap();
     if split {st.acknowledge(s.mailbox.peer_ack.load(Ordering::Acquire));}
+    let old_len=st.out.len();
+    let remaining=if options.resend_hint{st.resend.remaining(tick)}else{0};
+    let skip=if remaining>0{old_len}else{0};
+    let mut next_wait=if skip>0{remaining}else{RESEND_TICKS};
     let add = |st: &mut SessState, body: Body| {
         st.out_bytes += body.bytes().len();
         let seq = st.next_seq;
@@ -1495,6 +1520,7 @@ pub fn send_tick(
     split_frames(rel, |c| add(&mut st, Body::Own(c.to_vec())));
     if st.out_bytes > MAX_BACKLOG {
         // the client stopped acking: drop it
+        st.resend.wait=0;
         stats.slow_kicks.fetch_add(1, Ordering::Relaxed);
         s.kill.store(true, Ordering::Relaxed);
         return 0;
@@ -1502,10 +1528,16 @@ pub fn send_tick(
     let recv_next=if split{s.mailbox.recv_next.load(Ordering::Acquire)}else{st.rx.next};
     let hdr=(s.id,recv_next,tick,st.next_seq);
     #[cfg(target_os="linux")]
-    if options.scatter&&async_senders()==0&&st.out.iter().all(|m|
+    if options.scatter&&async_senders()==0&&st.out.iter().skip(skip).all(|m|
         m.sent_tick!=NEVER&&tick.wrapping_sub(m.sent_tick)<RESEND_TICKS) {
         if let Some(plan)=scatter::Plan::new(hdr,state_count,runs,unrel) {
             if split{s.mailbox.published_next.store(st.next_seq,Ordering::Release);}
+            if options.resend_hint {
+                // If scatter had to inspect any old entries, conservatively
+                // invalidate the hint; the next owned scan rebuilds it.
+                let wait=if skip==st.out.len(){next_wait}else{0};
+                st.resend.record(tick,wait);
+            }
             drop(st);
             // Borrow grid records only during sendmsg. The normal owned
             // queue remains the fallback for syscall errors, and is the
@@ -1541,13 +1573,19 @@ pub fn send_tick(
                 .saturating_add(st.out_bytes.min(4*DGRAM_MAX))
         }else{0};
         let mut pk=Packer::new(tx.buf(s.sock,need),hdr);
-        for m in st.out.iter_mut() {
-            if m.sent_tick != NEVER && tick.wrapping_sub(m.sent_tick) < RESEND_TICKS {
+        // VecDeque's exact-size iterator skips the acknowledged/quiet
+        // prefix without traversing it. Preserve original sequence order
+        // for every message due now, including the newly appended suffix.
+        for m in st.out.iter_mut().skip(skip) {
+            let age=tick.wrapping_sub(m.sent_tick);
+            if m.sent_tick!=NEVER&&age<RESEND_TICKS {
+                if options.resend_hint {next_wait=next_wait.min(RESEND_TICKS-age);}
                 continue;
             }
-            pk.rel(m.seq, m.body.bytes());
-            m.sent_tick = tick;
+            pk.rel(m.seq,m.body.bytes());
+            m.sent_tick=tick;
         }
+        if options.resend_hint{st.resend.record(tick,next_wait);}
         if split {
             // Publish only after assigning the prefix and copying every
             // due message. Valid ACKs can refer to this frontier once
@@ -1772,6 +1810,46 @@ mod packing_tests {
         let mut local=Vec::new();pool.refill(&mut local);
         assert_eq!(local.len(),2);assert_eq!(pool.bytes,0);
         assert!(pool.buffers.is_empty());
+    }
+
+    #[test]
+    fn resend_hint_skips_only_not_due_prefix() {
+        // Model queue mutation, varying tick gaps, ACKs and newly assigned
+        // messages using the production deadline arithmetic.
+        let mut original:VecDeque<(u32,u32)>=VecDeque::new();
+        let mut indexed=original.clone();
+        let mut hint=ResendHint::default();
+        let mut rng=tide::rng::SplitMix64(745);
+        let mut tick=u32::MAX-30;
+        let mut seq=1u32;
+        for _ in 0..20_000 {
+            tick=tick.wrapping_add(rng.below(8));
+            let remove=(rng.below(12) as usize).min(original.len());
+            original.drain(..remove);indexed.drain(..remove);
+            let rem=hint.remaining(tick);
+            let skip=if rem>0{indexed.len()}else{0};
+            let mut wait=if skip>0{rem}else{RESEND_TICKS};
+            for _ in 0..rng.below(12) {
+                original.push_back((seq,NEVER));indexed.push_back((seq,NEVER));seq+=1;
+            }
+            let mut expected=Vec::new();
+            for (seq,sent) in &mut original {
+                if *sent==NEVER||tick.wrapping_sub(*sent)>=RESEND_TICKS {
+                    expected.push(*seq);*sent=tick;
+                }
+            }
+            let mut actual=Vec::new();
+            for (seq,sent) in indexed.iter_mut().skip(skip) {
+                let age=tick.wrapping_sub(*sent);
+                if *sent!=NEVER&&age<RESEND_TICKS {
+                    wait=wait.min(RESEND_TICKS-age);continue;
+                }
+                actual.push(*seq);*sent=tick;
+            }
+            hint.record(tick,wait);
+            assert_eq!(actual,expected);
+            assert_eq!(indexed,original);
+        }
     }
 
     #[test]
