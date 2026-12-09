@@ -389,7 +389,9 @@ pub struct FishOut {
 }
 impl FishOut {
     fn emit(&mut self, id: u32, message: impl serde::Serialize) {
-        let bytes = fish_frame(&message);
+        self.emit_frame(id, fish_frame(&message));
+    }
+    fn emit_frame(&mut self, id: u32, bytes: Vec<u8>) {
         #[cfg(not(test))]
         self.frames.push((id, bytes));
         #[cfg(test)]
@@ -1408,9 +1410,19 @@ impl Fishery {
         let boss=crate::bosses::by_species(f.species).map_or(0,|b|b.id);
         let plan=Self::crew_plan(f);
         let restricted=f.access!=Access::Public;
-        for m in &f.members {
+        // Only share an encoded frame when every optional field is common.
+        // Skill messages remain recipient-specific and interleaved as before.
+        let share=f.members.len()>1 && plan.is_none() && f.contract.is_none()
+            && f.mastery_phases.is_none() && f.combat.is_none();
+        let mut common:Option<Vec<u8>>=None;
+        for (i,m) in f.members.iter().enumerate() {
             let g=&self.accounts[&self.tokens[&m.id]];
-            self.out.emit(m.id, FightMessage {
+            if common.is_some() {
+                let bytes=if i+1==f.members.len() { common.take().unwrap() }
+                    else { common.as_ref().unwrap().clone() };
+                self.out.emit_frame(m.id,bytes);
+            } else {
+                let message=FightMessage {
                 tag:"fight",owner:f.owner,members,round:f.round,seed:f.seed,kind:f.kind,
                 phase:f.phase,start:f.start,end:f.end,remaining:f.remaining,weight:f.weight,
                 species:f.species,boss,
@@ -1420,12 +1432,61 @@ impl Fishery {
                 contract_run:f.contract.as_ref().map(|run|(run.charter.contract,m.contract_phases,run.combo)),
                 mastery_run:if m.id==f.owner {f.mastery_phases.map(|phases|(phases,f.members.len()==1&&f.departed.is_empty()&&m.misses==0))} else {None},
                 combat:f.combat.is_some().then(||Self::combat_snapshot(f,m,g)),
-            });
+                };
+                if share {
+                    let bytes=fish_frame(&message);
+                    self.out.emit_frame(m.id,bytes.clone());
+                    common=Some(bytes);
+                } else {
+                    self.out.emit(m.id,message);
+                }
+            }
             if !f.duel&&(g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0){
                 self.out.emit(m.id,Self::skill_snapshot(f.round,m,g));
             }
         }
     }
+    #[cfg(test)]
+    fn legacy_skill_snapshot(round:u64,m:&Member,g:&Gear)->Value{
+        json!({"type":"skill_state","round":round,"focus":m.skills.focus,"ready":m.skills.ready,"armed":m.skills.armed,"evolved":m.skills.armed_evolved,"streak":m.skills.streak,"ward":m.skills.ward,"last_applied":m.skills.last_applied,"damage":m.breaks,"misses":m.misses,"damage_limit":g.line_limit()})
+    }
+    #[cfg(test)]
+    fn legacy_combat_snapshot(f:&Fight,m:&Member,g:&Gear)->Value{
+        json!({"stamina":f.remaining,"stamina_max":f.phase_max.max(f.remaining),
+            "intensity":f.combat.map_or(0,|p|p.intensity),"attack":f.attack,"line":m.combat,
+            "damage":m.breaks,"damage_limit":g.line_limit(),"recovery":[m.recovery.total,u8::from(m.recovery.this_round)],"recovery_limit":m.recovery.limit()})
+    }
+    #[cfg(test)]
+    fn legacy_crew_plan(f:&Fight)->Option<Vec<[u32;2]>>{
+        if f.duel||!f.members.iter().any(|m|m.role==2)||!f.members.iter().any(|m|m.role!=3&&m.skills.armed!=0){return None;}
+        Some(f.members.iter().filter(|m|m.role!=3).map(|m|[m.id,u32::from(m.skills.armed)]).collect())
+    }
+    #[cfg(test)]
+    fn legacy_broadcast(&self, f: &Fight) -> Vec<(u32, Value)> {
+        let mut out = Vec::new();
+        let ranks: Vec<_> = f
+            .members
+            .iter()
+            .map(|m| [m.id, m.role as u32, m.score])
+            .collect();
+        let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
+        let plan=Self::legacy_crew_plan(f);
+        for m in &f.members {
+            let g=&self.accounts[&self.tokens[&m.id]];
+            let mut personal=msg.clone();
+            if m.role!=3{if let Some(plan)=&plan{personal["crew_plan"]=json!(plan);}}
+            if f.access!=Access::Public{personal["access"]=json!(f.access);personal["line"]=json!(f.line);}
+            if f.duel{personal["duel"]=json!(true);}
+            if f.ascended{personal["ascended"]=json!(true);}
+            if let Some(run)=&f.contract{personal["contract_run"]=json!([run.charter.contract,m.contract_phases,run.combo]);}
+            if m.id==f.owner{if let Some(phases)=f.mastery_phases{personal["mastery_run"]=json!([phases,f.members.len()==1&&f.departed.is_empty()&&m.misses==0]);}}
+            if f.combat.is_some(){personal["combat"]=Self::legacy_combat_snapshot(f,m,g);}
+            out.push((m.id,personal));
+            if !f.duel&&(g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0){out.push((m.id,Self::legacy_skill_snapshot(f.round,m,g)));}
+        }
+        out
+    }
+
     fn round(&mut self, mut f: Fight, tick: u32, rng: &mut SplitMix64) {
         if f.round == 0 { self.register_fight(&f); }
         self.next_round += 1;
@@ -3181,6 +3242,45 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_broadcast_matches_v1_personal_payloads_and_order() {
+        let mut game=Fishery::default();let mut rng=SplitMix64(92);let at=dock();
+        game.act(1,at,None,Action::Cast,0,false,&mut rng);
+        for id in 2..=3 {
+            game.act(id,at,None,Action::Resume{token:None},1,false,&mut rng);
+        }
+        game.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
+        game.act(2,at,None,Action::Join{target:1},3,false,&mut rng);
+        game.act(3,at,None,Action::Join{target:1},3,false,&mut rng);
+        let mut f=game.fights.remove(&1).unwrap();
+        assert_eq!(f.members.len(),3);
+        for state in 0..16u8 {
+            f.combat=if state&1!=0 {crate::combat::Profile::for_species(crate::species::LEVIATHAN)} else {None};
+            f.access=if state&2!=0 {Access::Private}else{Access::Public};
+            f.mastery_phases=(state&4!=0).then_some(2);
+            f.members[0].skills.armed=if state&8!=0{1}else{0};
+            f.members[1].skills.armed=if state&8!=0{2}else{0};
+            f.ascended=state&1!=0;
+            f.members[0].combat.tension=12;
+            f.members[1].combat.tension=31;
+            game.accounts.get_mut(&game.tokens[&2]).unwrap().progression.attributes[0]=1;
+            let expected=game.legacy_broadcast(&f);
+            game.out.clear();
+            game.broadcast(&f);
+            assert_eq!(game.out.as_slice(),expected.as_slice());
+            let frames=game.out.take_frames();
+            assert_eq!(frames.len(),expected.len());
+            for ((id,bytes),(expected_id,value)) in frames.into_iter().zip(expected) {
+                assert_eq!(id,expected_id);
+                assert_eq!(bytes[2],0xb1);
+                assert_eq!(serde_json::from_slice::<Value>(&bytes[3..]).unwrap(),value);
+                assert!(bytes.len()<=tide::udp::REL_MAX);
+            }
+        }
+        game.fights.insert(1,f);
+        assert_fight_indexes(&game);
+    }
+
     #[test]
     fn typed_inventory_and_bag_match_v1_json_schema() {
         let mut game=Fishery::default();let mut rng=SplitMix64(81);let at=dock();
