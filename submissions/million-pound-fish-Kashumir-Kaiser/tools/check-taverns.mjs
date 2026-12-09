@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {INNS,INN_CHAPTERS,innPosition,innNear,innWindow,validInnBoard,chartState,mealState,innRumor,innReport,surveyTarget,createTavernUI} from '../web/tavern-ui.js';
+import {INNS,INN_CHAPTERS,RELATIONSHIPS,favorState,innPosition,innNear,innWindow,validInnBoard,chartState,mealState,innRumor,innReport,surveyTarget,createTavernUI} from '../web/tavern-ui.js';
 import {FIELD_GROUNDS,fieldMarkers} from '../web/field-ui.js';
 import {supplyById} from '../web/supplies-ui.js';
 import town from '../web/starter-town.json' with {type:'json'};
 import islands from '../web/central-islands.json' with {type:'json'};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trimEnd().split('\n').slice(2);
 const m={boat:true,cash:500,kit:[0,[],0,8]},stock={stock:Array(10).fill(0),bait:0,revision:7};
-const board=(inn,request,window=0,other={})=>({inn,request,window,standing:3,charts:0,grounds:0,served:false,...other});
-assert.equal(INNS.length,7);assert.equal(INN_CHAPTERS.length,5);
+const board=(inn,request,window=0,other={})=>({inn,request,window,standing:3,charts:0,grounds:0,served:false,favor:[0,7,0,0],...other});
+assert.equal(INNS.length,7);assert.equal(INN_CHAPTERS.length,5);assert.equal(RELATIONSHIPS.length,4);
+const species=JSON.parse(readFileSync(new URL('../web/species.json',import.meta.url),'utf8'));
+assert.equal(INNS.flatMap(d=>d.favors).length,21);assert.equal(new Set(INNS.flatMap(d=>d.favors.map(f=>f.title))).size,21);
 assert.equal(new Set(INNS.map(d=>d.actor)).size,7);
 assert.deepEqual([0,5999,6000,12000].map(innWindow),[0,0,1,2]);
 for(const d of INNS){
@@ -17,6 +19,19 @@ for(const d of INNS){
  assert.equal(innNear(p.x,p.y,d.layer),d);assert.equal(innNear(p.x+45,p.y,d.layer),null);assert.equal(innNear(p.x,p.y,1),null);
  if(d.layer===0){assert(town.actors.some(a=>a.id===d.actor&&a.job===2&&a.path.length===1&&a.path[0].every((v,i)=>v===d.cell[i])));}
  else{const i=islands[d.region-1];assert(i.roads.some(([x,y])=>x+i.cx===d.cell[0]&&y+i.cy===d.cell[1]));assert(i.plots.some(([x,y,j])=>x+i.cx===d.cell[0]&&y+i.cy===d.cell[1]-1&&j===2));}
+ for(const [stage,f] of d.favors.entries()){
+  const fish=species.find(s=>s.id===f.species);assert.equal(fish.region,d.region);assert(f.weight>=fish.min&&f.weight<=fish.max);
+  assert.equal(f.standing,[0,3,8][stage]);assert(f.goal>=1&&f.goal<=3&&f.max_misses<=3&&f.brief&&f.complete);
+  const unlocked=board(d.id,1,0,{favor:[stage,7,0,0],standing:f.standing});assert(favorState(d,unlocked,m).ready);
+  if(f.standing)assert(!favorState(d,{...unlocked,standing:f.standing-1},m).ready);
+  assert(!favorState(d,unlocked,{boat:false}).ready);
+  assert(!favorState(d,{...unlocked,favor:[stage,(d.id+1)%7,0,1]},m).ready);
+  const active={...unlocked,favor:[stage,d.id,0,1]};assert(!favorState(d,active,m).ready);assert(favorState(d,active,m).abandon);
+  const done={...active,favor:[stage,d.id,f.goal,1]};assert(favorState(d,done,m).ready);assert.equal(favorState(d,done,m).action,'claim');
+  assert(!validInnBoard({...done,favor:[stage,d.id,f.goal+1,1]}));
+ }
+ assert(!favorState(d,{...b,favor:[3,7,0,5]},m).ready);
+ assert(!validInnBoard({...b,favor:[3,d.id,0,5]}));assert(!validInnBoard({...b,favor:[0,7,1,5]}));
  assert(validInnBoard(b));assert(!validInnBoard({...b,served:1}));assert(!validInnBoard({...b,charts:16}));
  assert.equal(new Set([0,6000,12000].map(t=>innRumor(d,t))).size,3);assert(innReport(d,0).length>0);
  assert(item&&item.kind!=='bait'&&c.meal.coins<c.meal.quantity*item.coins&&c.meal.rank===item.min_rank);
@@ -43,4 +58,14 @@ assert(ui.buyMeal());assert(!ui.buyMeal());assert.deepEqual(actions.at(-1),{op:'
 assert(ui.supplies({...stock,revision:8}));assert(!ui.supplies(stock));assert(ui.receive(board(3,3,0,{charts:1,served:true})));assert(!ui.buyMeal());
 ui.tick(6000);assert.deepEqual(actions.at(-1),{op:'tavern_board',inn:3,request:4});now=8001;ui.tick(6000);assert($('inn-feedback').textContent.includes('No confirmation'));assert(!ui.buyMeal());
 ui.setGrounds(1);assert(ui.target().label.includes('Discovered'));ui.close();ui.tick(12000);assert.equal(actions.length,4);ui.reset();assert.equal(ui.charts(),0);assert.equal(ui.target(),null);
-console.log('Seven inn locations, regional rumor rotation, chart and meal gates, survey isolation and stale transactions passed.');
+ui.open(INNS[3],m,12000);assert(ui.receive(board(3,5,2)));assert(ui.favor());assert(!ui.favor());
+assert.deepEqual(actions.at(-1),{op:'inn_favor',inn:3,request:6,stage:0,revision:0,action:'accept'});
+assert(ui.receive(board(3,6,2,{favor:[0,3,0,1]})));assert(!ui.favor());
+assert(ui.favor(true));assert.deepEqual(actions.at(-1),{op:'inn_favor',inn:3,request:7,stage:0,revision:1,action:'abandon'});
+assert(ui.receive(board(3,7,2,{favor:[0,7,0,2]})));assert(ui.favor());
+assert(ui.receive(board(3,8,2,{favor:[0,3,0,3]})));assert(ui.refresh());
+assert(ui.receive(board(3,9,2,{favor:[0,3,2,3]})));assert(ui.favor());
+assert.deepEqual(actions.at(-1),{op:'inn_favor',inn:3,request:10,stage:0,revision:3,action:'claim'});
+assert(ui.receive(board(3,10,2,{favor:[1,7,0,4]})));assert($('inn-friendship').textContent.includes('Acquaintance'));
+assert($('inn-favor-memory').textContent.length>0);ui.close();
+console.log('Seven inns, rumors, survey and provision gates, 21 personal favors, friendship progression and stale transactions passed.');
