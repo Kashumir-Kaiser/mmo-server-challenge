@@ -57,6 +57,7 @@ struct UdpTuning {
     recycle_stage:bool,
     shared_classes:bool,
     recycle_affine:bool,
+    recycle_reverse:usize,
     class_refill:usize,
     batch_cache:usize,
     lazy_queue:bool,
@@ -145,6 +146,7 @@ impl UdpTuning {
             recycle_stage:flag("TIDE_TX_RECYCLE_STAGE"),
             shared_classes:flag("TIDE_TX_SHARED_CLASSES"),
             recycle_affine:flag("TIDE_TX_RECYCLE_AFFINE"),
+            recycle_reverse:integer("TIDE_TX_RECYCLE_REVERSE",0,0,32),
             class_refill:integer("TIDE_TX_CLASS_REFILL",8,1,BATCH),
             batch_cache:integer("TIDE_TX_BATCH_CACHE",0,0,16),
             lazy_queue:flag("TIDE_TX_LAZY_QUEUE"),
@@ -938,8 +940,15 @@ impl RingWake {
     #[inline]
     fn disarm(&self){self.armed.swap(false,Ordering::AcqRel);}
 }
+// The optional reverse receiver is claimed together with its unique
+// forward producer. Lane identity cannot be mismatched by claim order.
+struct RingEndpoint {
+    index:usize,
+    outgoing:Producer<SendBatch>,
+    returned:Option<Consumer<PreparedRecycle>>,
+}
 struct RingSender {
-    available:Mutex<Vec<(usize,Producer<SendBatch>)>>,
+    available:Mutex<Vec<RingEndpoint>>,
     progress:Vec<Progress<SendBatch>>,
     wake:Arc<RingWake>,
 }
@@ -962,11 +971,34 @@ fn recycle_with<T>(lock:&Mutex<T>,nonblocking:bool,f:impl FnOnce(&mut T))->bool{
     }
 }
 
-fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta,preferred:Option<&Mutex<RecyclePool>>) {
+// Return traffic is allocation caching only. Never wait for space
+// or notify a sleeping world worker: on Full/Closed, drop the record.
+struct ReverseSender {
+    tx:Producer<PreparedRecycle>,
+    budget:usize,
+}
+impl ReverseSender {
+    fn offer(&mut self,q:SendBatch,compact_pool:bool,classified:bool)->bool{
+        if q.len()>BATCH{return false;}
+        let mut record=PreparedRecycle::new(q,compact_pool);
+        if !record.limit_retained(self.budget,classified){return false;}
+        self.tx.try_push(record).is_ok()
+    }
+}
+
+fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta,
+                  preferred:Option<&Mutex<RecyclePool>>,returned:Option<&mut ReverseSender>) {
     let sock=q[0].sock;
     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
     delta.sent(st,bytes,dropped);
     let cfg=tuning();
+    if let Some(returned)=returned{
+        // Every syscall and accounting operation is already complete.
+        // The forward completion frontier is published by the caller
+        // only after this nonblocking ownership transfer returns.
+        returned.offer(q,cfg.compact_pool,cfg.size_classes);
+        return;
+    }
     let nonblocking=cfg.recycle_try;
     if let Some(pool)=preferred.or_else(||recycle_pool(sock)) {
         if cfg.recycle_stage&&q.len()<=BATCH{
@@ -988,7 +1020,8 @@ fn complete_batch(mut q:SendBatch,st:&NetStats,delta:&mut TrafficDelta,preferred
     }
 }
 
-fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetStats>,sender:usize) {
+fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetStats>,
+               sender:usize,mut returns:Option<Vec<ReverseSender>>) {
     let _=wake.thread.set(std::thread::current());
     let mut delta=TrafficDelta::default();
     let cfg=tuning();
@@ -997,12 +1030,13 @@ fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetS
         let mut did_work=false;
         for (index,lane) in lanes.iter_mut().enumerate() {
             let preferred=pools.and_then(|group|group.get(index));
+            let mut returned=returns.as_mut().and_then(|group|group.get_mut(index));
             // Same bounded four-batch service, in the same lane order.
             if cfg.ring_completion_burst{
-                did_work|=lane.consume_burst(4,|q|complete_batch(q,&st,&mut delta,preferred))!=0;
+                did_work|=lane.consume_burst(4,|q|complete_batch(q,&st,&mut delta,preferred,returned.as_deref_mut()))!=0;
             }else{
                 for _ in 0..4 {
-                    if !lane.consume(|q|complete_batch(q,&st,&mut delta,preferred)){break;}
+                    if !lane.consume(|q|complete_batch(q,&st,&mut delta,preferred,returned.as_deref_mut())){break;}
                     did_work=true;
                 }
             }
@@ -1107,6 +1141,46 @@ impl PreparedRecycle {
         }
         result.batch=Some(batch);
         result
+    }
+    // Bound all retained heap capacity per return slot, including the
+    // empty Out vector and fixed-size plan boxes. Plan reset and
+    // Arc::into_inner above ensure no retained external snapshot owner.
+    // The fixed-size record and ring cursor storage are separate.
+    fn limit_retained(&mut self,mut remaining:usize,classified:bool)->bool{
+        let mut any=false;
+        if let Some(batch)=self.batch.as_ref(){
+            let cost=batch.capacity().saturating_mul(std::mem::size_of::<Out>());
+            if batch.capacity()<=2*BATCH&&cost!=0&&cost<=remaining{
+                remaining-=cost;any=true;
+            }else{self.batch=None;}
+        }
+        for slot in &mut self.buffers[..self.buffer_count]{
+            if let Some(buf)=slot.as_ref(){
+                let cap=buf.capacity();
+                if cap!=0&&cap<=remaining&&(!classified||SizePool::capacity_class(cap).is_some()){
+                    remaining-=cap;any=true;
+                }else{*slot=None;}
+            }
+        }
+        #[cfg(target_os="linux")]
+        for slot in &mut self.compact[..self.compact_count]{
+            let cost=std::mem::size_of::<scatter::CompactPlan>();
+            if slot.is_some(){
+                if cost<=remaining{remaining-=cost;any=true;}
+                else{*slot=None;}
+            }
+        }
+        let _=remaining;
+        any
+    }
+
+    #[cfg(test)]
+    fn retained_capacity(&self)->usize{
+        let total=self.batch.as_ref().map_or(0,|q|q.capacity()*std::mem::size_of::<Out>())
+            +self.buffers.iter().flatten().map(Vec::capacity).sum::<usize>();
+        #[cfg(target_os="linux")]
+        let total=total+self.compact.iter().flatten().count()*std::mem::size_of::<scatter::CompactPlan>();
+        total
     }
 }
 
@@ -1324,8 +1398,9 @@ pub fn start(
     if senders > 0 {
         let cfg=tuning();
         let ring=cfg.ring_capacity;
-        let affine=cfg.recycle_affine&&cfg.sharded_pool&&ring!=0;
-        if cfg.sharded_pool&&!affine {
+        let reverse=cfg.recycle_reverse!=0&&cfg.sharded_pool&&ring!=0;
+        let affine=cfg.recycle_affine&&cfg.sharded_pool&&ring!=0&&!reverse;
+        if cfg.sharded_pool&&!affine&&!reverse {
             let classified=cfg.shared_classes&&cfg.size_classes;
             let pools=(0..senders).map(|_|Mutex::new(RecyclePool::with_classes(RECYCLE_BUDGET/senders,classified))).collect();
             RECYCLE.set(pools).map_err(|_|std::io::Error::other("udp recycle pools already started"))?;
@@ -1335,6 +1410,17 @@ pub fn start(
                 "TIDE_TX_RING must be 0 or a power of two in 2..=1024");
             // Global Rayon workers plus the simulation/calling thread.
             let producers=rayon::current_num_threads()+1;
+            let return_budget=if reverse{
+                let depth=cfg.recycle_reverse;
+                assert!(depth.is_power_of_two()&&(2..=32).contains(&depth),
+                    "TIDE_TX_RECYCLE_REVERSE must be 0 or a power of two in 2..=32");
+                let slots=senders.checked_mul(producers).and_then(|n|n.checked_mul(depth))
+                    .expect("reverse recycle slot count");
+                let limit=RECYCLE_BUDGET/slots;
+                eprintln!("udp reverse recycle slots={} retained_bytes_per_slot={} record_bytes={}",
+                    slots,limit,std::mem::size_of::<PreparedRecycle>());
+                limit
+            }else{0};
             if affine{
                 let count=senders.checked_mul(producers).expect("recycle lane count");
                 let limit=RECYCLE_BUDGET/count;
@@ -1349,16 +1435,24 @@ pub fn start(
                 let mut txs=Vec::with_capacity(producers);
                 let mut rxs=Vec::with_capacity(producers);
                 let mut progress=Vec::with_capacity(producers);
+                let mut returns=reverse.then(||Vec::with_capacity(producers));
                 for lane in 0..producers {
                     let (tx,rx,p)=spsc::channel_mode(ring,cfg.ring_cache);
-                    txs.push((lane,tx));rxs.push(rx);progress.push(p);
+                    let returned=if let Some(returns)=returns.as_mut(){
+                        // Separate bounded queue in the opposite direction;
+                        // only the sender owns its producer endpoint.
+                        let (back,front,_)=spsc::channel_mode(cfg.recycle_reverse,cfg.ring_cache);
+                        returns.push(ReverseSender{tx:back,budget:return_budget});
+                        Some(front)
+                    }else{None};
+                    txs.push(RingEndpoint{index:lane,outgoing:tx,returned});rxs.push(rx);progress.push(p);
                 }
                 let wake=Arc::new(RingWake::default());
                 groups.push(RingSender{available:Mutex::new(txs),progress,wake:wake.clone()});
                 let st=stats.clone();
                 std::thread::Builder::new().name(format!("udp-ring-{i}")).spawn(move||{
                     crate::affinity::pin(crate::affinity::Role::Send,i);
-                    ring_worker(rxs,wake,st,i);
+                    ring_worker(rxs,wake,st,i,returns);
                 })?;
             }
             RING_SENDERS.set(groups).map_err(|_|std::io::Error::other("udp rings already started"))?;
@@ -1372,11 +1466,11 @@ pub fn start(
                     crate::affinity::pin(crate::affinity::Role::Send,i);
                     let mut delta=TrafficDelta::default();
                     while let Ok(q)=rx.recv() {
-                        complete_batch(q,&st,&mut delta,None);
+                        complete_batch(q,&st,&mut delta,None,None);
                         if tuning().batch_stats {
                             // Drain only already queued work, never wait for
                             // extra batches just to amortize diagnostics.
-                            for q in rx.try_iter().take(7) {complete_batch(q,&st,&mut delta,None);}
+                            for q in rx.try_iter().take(7) {complete_batch(q,&st,&mut delta,None,None);}
                         }
                         delta.publish(&st);
                     }
@@ -2451,7 +2545,7 @@ struct Tx {
     sizes: SizePool,
     #[cfg(target_os="linux")]
     compact:Vec<Box<scatter::CompactPlan>>,
-    rings:Vec<Option<(usize,Producer<SendBatch>)>>,
+    rings:Vec<Option<RingEndpoint>>,
     traffic:TrafficDelta,
 }
 
@@ -2477,14 +2571,49 @@ impl Tx {
             let senders=RING_SENDERS.get()?;
             let index=sock%senders.len();
             self.claim_ring(index,&senders[index]);
-            let lane=self.rings[index].as_ref()?.0;
+            let lane=self.rings[index].as_ref()?.index;
             return pools.get(index)?.get(lane);
         }
         recycle_pool(sock)
     }
 
+    // Absorb only a bounded burst on an actual allocation/cache miss.
+    // No return-side completion is required by the forward tick barrier.
+    // Take the receiver temporarily to permit moving owners into self;
+    // this TLS Tx cannot be reentered by the callbacks.
+    fn drain_return(&mut self,sock:usize)->bool{
+        let cfg=tuning();
+        if cfg.recycle_reverse==0||!cfg.sharded_pool{return false;}
+        let Some(senders)=RING_SENDERS.get()else{return false;};
+        let index=sock%senders.len();
+        self.claim_ring(index,&senders[index]);
+        if let Some(mut rx)=self.rings[index].as_mut().and_then(|endpoint|endpoint.returned.take()){
+            rx.consume_burst(4,|record|self.accept_return(record,cfg.size_classes,cfg.batch_cache.max(1)));
+            self.rings[index].as_mut().unwrap().returned=Some(rx);
+        }
+        // Even if no endpoint was available, use local allocation
+        // fallback rather than touching a global return pool.
+        true
+    }
+
+    fn accept_return(&mut self,record:PreparedRecycle,classified:bool,batches:usize){
+        for buf in record.buffers.into_iter().take(record.buffer_count).flatten(){
+            if classified{self.sizes.give(buf);}
+            else if self.pool.len()<256{self.pool.push(buf);}
+        }
+        #[cfg(target_os="linux")]
+        for plan in record.compact.into_iter().take(record.compact_count).flatten(){
+            if self.compact.len()<BATCH{self.compact.push(plan);}
+        }
+        if let Some(batch)=record.batch{
+            debug_assert!(batch.is_empty()&&batch.capacity()<=2*BATCH);
+            if self.empty_batches.len()<batches{self.empty_batches.push(batch);}
+        }
+    }
+
     fn refill(&mut self,sock:usize) {
         if async_senders()==0{return;}
+        if self.drain_return(sock){return;}
         if let Some(pool)=self.pool_for(sock) {
             if let Ok(mut pool)=pool.try_lock(){pool.refill(&mut self.pool);}
         }else{
@@ -2503,7 +2632,9 @@ impl Tx {
             let rounded=SizePool::rounded(need);
             let class=SizePool::capacity_class(rounded);
             if let Some(buf)=class.and_then(|i|self.sizes.take_class(i)){return buf;}
-            if let Some(pool)=self.pool_for(sock).filter(|_|cfg.shared_classes){
+            if self.drain_return(sock){
+                // Returned owners entered the local size classes directly.
+            }else if let Some(pool)=self.pool_for(sock).filter(|_|cfg.shared_classes){
                 if let Some(i)=class{
                     self.sizes.prepare_refill_class(i,cfg.class_refill);
                     if let Ok(mut pool)=pool.try_lock(){
@@ -2530,7 +2661,7 @@ impl Tx {
     #[cfg(target_os="linux")]
     fn compact_plan(&mut self,sock:usize)->Box<scatter::CompactPlan>{
         if tuning().compact_pool {
-            if self.compact.is_empty(){
+            if self.compact.is_empty()&&!self.drain_return(sock){
                 if let Some(pool)=self.pool_for(sock){
                     if let Ok(mut pool)=pool.try_lock(){pool.refill_compact(&mut self.compact);}
                 }
@@ -2540,7 +2671,13 @@ impl Tx {
         Box::default()
     }
     fn replacement_batch(&mut self,sock:usize)->Vec<Out>{
-        let limit=tuning().batch_cache;
+        let cfg=tuning();
+        if cfg.recycle_reverse!=0&&cfg.sharded_pool&&RING_SENDERS.get().is_some(){
+            if let Some(batch)=self.empty_batches.pop(){return batch;}
+            self.drain_return(sock);
+            return self.empty_batches.pop().unwrap_or_else(||Vec::with_capacity(BATCH));
+        }
+        let limit=cfg.batch_cache;
         if limit==0{
             return self.pool_for(sock)
                 .and_then(|pool|pool.try_lock().ok().and_then(|mut pool|pool.batch()))
@@ -2574,10 +2711,10 @@ impl Tx {
     }
     fn enqueue_ring(&mut self,index:usize,s:&RingSender,mut q:SendBatch)->Result<(),SendBatch> {
         self.claim_ring(index,s);
-        let Some((_,lane))=self.rings[index].as_mut()else{return Err(q);};
+        let Some(endpoint)=self.rings[index].as_mut()else{return Err(q);};
         let mut spins=0;
         loop {
-            match lane.try_push(q) {
+            match endpoint.outgoing.try_push(q) {
                 Ok(())=>{
                     s.wake.notify(tuning().ring_wake_gate);
                     return Ok(());
@@ -4328,6 +4465,75 @@ mod packing_tests {
         assert_eq!(shared.count,0);
         #[cfg(feature="udp-class-bitmap")]
         assert_eq!(shared.occupied,0);
+    }
+
+    #[test]
+    fn reverse_recycling_bounds_capacity_and_returns_original_owners(){
+        let addr="127.0.0.1:7000".parse().unwrap();
+        fn batch(addr:SocketAddr)->Vec<Out>{
+            let mut q=Vec::with_capacity(BATCH);
+            for cap in [2048,4096,8192,524289]{
+                q.push(Out{sock:0,addr:test_send_address(addr),
+                    buf:PacketBuf::Own(Vec::with_capacity(cap)),segs:1});
+            }
+            q
+        }
+        let mut q=batch(addr);
+        let q_ptr=q.as_ptr();
+        let buf_ptr=q[0].buf.bytes().as_ptr();
+        // Make byte-slice pointers refer to actual nonempty storage.
+        if let PacketBuf::Own(v)=&mut q[0].buf{v.push(7);}
+        let mut record=PreparedRecycle::new(q,false);
+        let batch_cost=BATCH*std::mem::size_of::<Out>();
+        assert!(record.limit_retained(batch_cost+2048+4096,true));
+        assert_eq!(record.retained_capacity(),batch_cost+2048+4096);
+        assert_eq!(record.batch.as_ref().unwrap().as_ptr(),q_ptr);
+        assert_eq!(record.buffers[0].as_ref().unwrap().as_ptr(),buf_ptr);
+        assert!(record.buffers[2].is_none()&&record.buffers[3].is_none());
+        let (back,mut front,_)=spsc::channel_mode(2,true);
+        let mut returned=ReverseSender{tx:back,budget:batch_cost+8192};
+        assert!(returned.tx.try_push(record).is_ok());
+        assert!(returned.offer(batch(addr),false,true));
+        // Optional return loss on full is safe; both existing records
+        // remain accessible and no forward payload is involved.
+        assert!(!returned.offer(batch(addr),false,true));
+        let mut local=Tx::default();
+        assert_eq!(front.consume_burst(4,|r|{
+            assert!(r.retained_capacity()<=batch_cost+8192);
+            local.accept_return(r,true,2);
+        }),2);
+        assert!(local.sizes.bytes<=LOCAL_CLASS_BUDGET);
+        assert_eq!(local.empty_batches.len(),2);
+        assert_eq!(local.empty_batches[0].as_ptr(),q_ptr);
+        assert!(local.sizes.bins.iter().flatten().any(|v|v.as_ptr()==buf_ptr));
+        assert!(!front.has_work());
+        drop(front);
+        assert!(!returned.offer(batch(addr),false,true));
+        let mut record=PreparedRecycle::new(batch(addr),false);
+        assert!(!record.limit_retained(0,true));
+        assert_eq!(record.retained_capacity(),0);
+    }
+
+    #[test]
+    fn reverse_return_respects_local_cache_limits(){
+        let addr="127.0.0.1:7000".parse().unwrap();
+        for classified in [false,true]{
+            let mut local=Tx::default();
+            for _ in 0..300{
+                let mut q=Vec::with_capacity(BATCH);
+                q.push(Out{sock:0,addr:test_send_address(addr),
+                    buf:PacketBuf::Own(Vec::with_capacity(2048)),segs:1});
+                let mut record=PreparedRecycle::new(q,false);
+                assert!(record.limit_retained(1<<20,classified));
+                local.accept_return(record,classified,4);
+            }
+            assert_eq!(local.empty_batches.len(),4);
+            if classified{
+                assert!(local.pool.is_empty());
+                assert_eq!(local.sizes.bins[0].len(),CLASS_LIMIT);
+                assert_eq!(local.sizes.bytes,CLASS_LIMIT*2048);
+            }else{assert_eq!(local.pool.len(),256);}
+        }
     }
 
     #[test]

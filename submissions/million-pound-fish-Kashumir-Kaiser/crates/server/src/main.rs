@@ -54,6 +54,7 @@
 //!   TIDE_TX_RECYCLE_STAGE off (default) or on (extract recycle ownership before sharded pool lock)
 //!   TIDE_TX_SHARED_CLASSES off (default) or on (classified shared cache with sharded + size classes)
 //!   TIDE_TX_RECYCLE_AFFINE off (default) or on (per producer/sender lane recycle pools with sharded SPSC)
+//!   TIDE_TX_RECYCLE_REVERSE 0 (default) or power-of-two 2..32 reverse return slots per lane; requires sharded SPSC
 //!   TIDE_TX_CLASS_REFILL 1..32 (default 8), max direct classified buffers per refill
 //!   TIDE_TX_BATCH_CACHE 0 (default) or 1..16 empty batches per producer refill
 //!   TIDE_TX_LAZY_QUEUE off (default) or on (defer async replacement until next packet)
