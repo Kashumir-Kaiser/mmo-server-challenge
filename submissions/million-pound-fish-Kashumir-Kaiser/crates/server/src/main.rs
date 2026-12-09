@@ -40,6 +40,7 @@ mod chat;
 mod duel;
 mod tournament;
 mod ranking;
+mod crew;
 mod equipment;
 mod tackle;
 mod supplies;
