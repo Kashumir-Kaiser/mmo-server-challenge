@@ -86,7 +86,7 @@ pub(crate) fn publish_events(dst:&mut Vec<NetEv>,src:&mut Vec<NetEv>,swap:bool) 
 
 pub(crate) enum Inbox {
     Flat(Vec<NetEv>),
-    Batches{limit:usize,pending:Vec<Vec<NetEv>>,spare:Vec<Vec<NetEv>>},
+    Batches{limit:usize,pending:Vec<Vec<NetEv>>,spare:Vec<Vec<NetEv>>,spare_events:usize},
 }
 impl Inbox {
     fn configured()->Self {
@@ -104,17 +104,18 @@ impl Inbox {
         if limit==0{Self::Flat(Vec::new())}
         else{
             assert!((2..=MAX_INBOX_BATCHES).contains(&limit));
-            Self::Batches{limit,pending:Vec::with_capacity(limit),spare:Vec::new()}
+            Self::Batches{limit,pending:Vec::with_capacity(limit),spare:Vec::new(),spare_events:0}
         }
     }
     pub(crate) fn publish(&mut self,src:&mut Vec<NetEv>,swap:bool) {
         if src.is_empty(){return;}
         match self {
             Self::Flat(dst)=>publish_events(dst,src,swap),
-            Self::Batches{limit,pending,spare}=>{
+            Self::Batches{limit,pending,spare,spare_events}=>{
                 if pending.len()<*limit {
                     let empty=spare.pop().unwrap_or_default();
                     debug_assert!(empty.is_empty());
+                    *spare_events-=empty.capacity();
                     pending.push(std::mem::replace(src,empty));
                 }else{
                     pending.last_mut().expect("nonzero batch limit").append(src);
@@ -132,17 +133,21 @@ impl Inbox {
                 debug_assert!(batches.is_empty());
                 std::mem::swap(dst,flat);
             }
-            Self::Batches{limit,pending,spare}=>{
-                let mut retained:usize=spare.iter().map(Vec::capacity).sum();
+            Self::Batches{limit,pending,spare,spare_events}=>{
+                // Retained capacity is updated exactly on every pop
+                // and accepted push. Avoid rescanning all spare Vec
+                // descriptors under the ingress mutex every tick.
+                debug_assert_eq!(*spare_events,spare.iter().map(Vec::capacity).sum::<usize>());
                 for batch in batches.drain(..) {
                     debug_assert!(batch.is_empty());
                     let cap=batch.capacity();
                     if cap!=0&&cap<=MAX_INBOX_SPARE_BATCH
-                        &&spare.len()<*limit&&retained+cap<=MAX_INBOX_SPARE_EVENTS {
-                        retained+=cap;
+                        &&spare.len()<*limit&&cap<=MAX_INBOX_SPARE_EVENTS-*spare_events {
+                        *spare_events+=cap;
                         spare.push(batch);
                     }
                 }
+                debug_assert_eq!(*spare_events,spare.iter().map(Vec::capacity).sum::<usize>());
                 std::mem::swap(pending,batches);
             }
         }
@@ -557,14 +562,45 @@ mod inbox_tests {
                 drain(&mut flat,&mut actual);
                 for batch in &mut batches{drain(batch,&mut actual);}
                 assert_eq!(actual,(start..next).collect::<Vec<_>>());
-                if let Inbox::Batches{pending,spare,..}=&inbox {
+                if let Inbox::Batches{pending,spare,spare_events,..}=&inbox {
                     assert!(pending.is_empty());
                     assert!(spare.len()<=limit);
-                    assert!(spare.iter().map(Vec::capacity).sum::<usize>()<=MAX_INBOX_SPARE_EVENTS);
+                    assert_eq!(*spare_events,spare.iter().map(Vec::capacity).sum::<usize>());
+                    assert!(*spare_events<=MAX_INBOX_SPARE_EVENTS);
                 }
             }
         }
     }
+    #[test]
+    fn inbox_spare_accounting_rejects_oversize_and_debits_exact_pop(){
+        let mut inbox=Inbox::new(64);
+        let mut flat=Vec::new();
+        let mut returned:Vec<Vec<NetEv>>=(0..12).map(|_|Vec::with_capacity(MAX_INBOX_SPARE_BATCH)).collect();
+        returned.push(Vec::with_capacity(MAX_INBOX_SPARE_BATCH+1));
+        returned.push(Vec::new());
+        inbox.take(&mut flat,&mut returned);
+        let capacity=match &inbox{
+            Inbox::Batches{spare,spare_events,..}=>{
+                assert_eq!(*spare_events,spare.iter().map(Vec::capacity).sum::<usize>());
+                assert!(*spare_events<=MAX_INBOX_SPARE_EVENTS);
+                assert!(spare.iter().all(|v|v.capacity()<=MAX_INBOX_SPARE_BATCH));
+                *spare_events
+            }
+            _=>unreachable!(),
+        };
+        let mut src=Vec::new();add(&mut src,1,1);
+        inbox.publish(&mut src,false);
+        let cap=src.capacity();
+        if let Inbox::Batches{spare,spare_events,..}=&inbox{
+            assert_eq!(*spare_events,capacity-cap);
+            assert_eq!(*spare_events,spare.iter().map(Vec::capacity).sum::<usize>());
+        }
+        inbox.take(&mut flat,&mut returned);
+        let mut actual=Vec::new();
+        for batch in &mut returned{drain(batch,&mut actual);}
+        assert_eq!(actual,vec![1]);
+    }
+
     #[test]
     fn batches_transfer_allocations_before_saturation_and_recycle(){
         let mut inbox=Inbox::new(2);

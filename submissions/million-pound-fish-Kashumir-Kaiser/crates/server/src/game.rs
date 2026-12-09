@@ -292,8 +292,20 @@ where F:Fn(usize,&mut View)->(u64,usize)+Sync {
 // Persistent tile ownership uses the existing Rayon threads (and their
 // already configured CPU affinity and UDP TX thread-local state).
 // Fixed-size tiles do not move when the authoritative slot array grows.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum AffineJobs{Borrowed,Indexed}
+impl AffineJobs{
+    fn configured()->Self{
+        match std::env::var("TIDE_FAN_AFFINE_JOBS").as_deref().unwrap_or("borrowed"){
+            "borrowed"=>Self::Borrowed,"indexed"=>Self::Indexed,
+            v=>panic!("unknown TIDE_FAN_AFFINE_JOBS={v}; use borrowed or indexed"),
+        }
+    }
+}
+
 struct AffinePlan {
     tile:usize,
+    jobs:AffineJobs,
     workers:usize,
     owners:Vec<usize>,
     weights:Vec<(u64,usize)>,
@@ -305,12 +317,15 @@ impl Default for AffinePlan {
         let tile=std::env::var("TIDE_FAN_TILE").ok().map(|v|v.parse::<usize>()
             .expect("TIDE_FAN_TILE integer")).unwrap_or(64);
         assert!(matches!(tile,16|32|64|128|256),"TIDE_FAN_TILE must be 16,32,64,128 or 256");
-        Self::new(tile)
+        Self::with_jobs(tile,AffineJobs::configured())
     }
 }
 impl AffinePlan {
-    fn new(tile:usize)->Self {
-        Self{tile,workers:0,owners:Vec::new(),weights:Vec::new(),loads:Vec::new(),proposed:Vec::new()}
+    #[cfg(test)]
+    fn new(tile:usize)->Self{Self::with_jobs(tile,AffineJobs::Borrowed)}
+    fn with_jobs(tile:usize,jobs:AffineJobs)->Self {
+        assert!(tile!=0);
+        Self{tile,jobs,workers:0,owners:Vec::new(),weights:Vec::new(),loads:Vec::new(),proposed:Vec::new()}
     }
     fn prepare(&mut self,n:usize,workers:usize) {
         assert!(workers>0);
@@ -355,8 +370,69 @@ impl AffinePlan {
         }else{false}
     }
 }
+// The indexed path avoids constructing worker-local vectors of mutable
+// slice borrows each tick. Each Rayon broadcast index occurs exactly
+// once and the immutable owner directory assigns each tile to exactly
+// one index. Keep the exclusive input borrow live across the broadcast.
+// The wrapper exposes no safe method returning mutable references.
+struct AffineTiles<'a>{
+    ptr:*mut View,
+    len:usize,
+    _borrow:std::marker::PhantomData<&'a mut [View]>,
+}
+// SAFETY: the only access operation is unsafe visit(), whose caller
+// partitions the source slice into disjoint, exclusively assigned tiles.
+// View: Send is statically required by construction.
+unsafe impl Sync for AffineTiles<'_>{}
+impl<'a> AffineTiles<'a>{
+    fn new(views:&'a mut [View])->Self{
+        fn require_send<T:Send>(){}
+        require_send::<View>();
+        Self{ptr:views.as_mut_ptr(),len:views.len(),_borrow:std::marker::PhantomData}
+    }
+    // SAFETY requirement: this tile is owned by the invoking broadcast
+    // worker, no other thread accesses its indices, and no tile borrow
+    // survives this call. The bounds check precedes raw pointer access.
+    unsafe fn visit<F>(&self,base:usize,tile:usize,process:&F)->(u64,usize)
+    where F:Fn(usize,&mut View)->(u64,usize)+Sync{
+        assert!(base<self.len);
+        let len=(self.len-base).min(tile);
+        let chunk=unsafe{std::slice::from_raw_parts_mut(self.ptr.add(base),len)};
+        let mut totals=(0,0);
+        for (i,view) in chunk.iter_mut().enumerate(){
+            totals=add_totals(totals,process(base+i,view));
+        }
+        totals
+    }
+}
+
+fn affine_fanout_indexed<F,G>(views:&mut[View],plan:&AffinePlan,process:&F,finish:&G)->(u64,usize)
+where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync{
+    assert_eq!(plan.workers,rayon::current_num_threads());
+    assert_eq!(plan.owners.len(),views.len().div_ceil(plan.tile));
+    debug_assert!(plan.owners.iter().all(|&owner|owner<plan.workers));
+    let tiles=AffineTiles::new(views);
+    // Synchronous join; no references to the source can escape.
+    // Scanning the owner directory costs W*T cheap integer comparisons
+    // instead of allocating and locking W job vectors. No duplicated
+    // tile-index schedule can go stale after churn or rebalance.
+    rayon::broadcast(|ctx|{
+        let mut totals=(0,0);
+        for (tile,&owner) in plan.owners.iter().enumerate(){
+            if owner!=ctx.index(){continue;}
+            // SAFETY: unique ctx.index for this broadcast, unique tile
+            // index in enumerate, disjoint tile*size ranges. The
+            // source slice stays exclusively borrowed until join.
+            totals=add_totals(totals,unsafe{tiles.visit(tile*plan.tile,plan.tile,process)});
+        }
+        finish();
+        totals
+    }).into_iter().fold((0,0),add_totals)
+}
+
 fn affine_fanout<F,G>(views:&mut[View],plan:&AffinePlan,process:&F,finish:&G)->(u64,usize)
 where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync {
+    if plan.jobs==AffineJobs::Indexed{return affine_fanout_indexed(views,plan,process,finish);}
     debug_assert_eq!(plan.workers,rayon::current_num_threads());
     debug_assert_eq!(plan.owners.len(),views.len().div_ceil(plan.tile));
     // These borrows are disjoint by construction. The per-worker queue
@@ -595,6 +671,7 @@ pub struct World {
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
+    fish_event_move:bool,
     chat_ingress:crate::chat::Ingress,
     players: Vec<Option<Player>>,
     cold:Vec<Option<PlayerCold>>,
@@ -606,6 +683,18 @@ pub struct World {
     ids: SlotIndex,
     broadcast: Vec<u8>,
 }
+// The reply frame is already encoded and ordered. Move its allocation
+// only into an empty event stream; never overwrite prior reliable events.
+// Return the empty old view allocation through the existing reply pool.
+#[inline]
+fn append_fish_frame(dst:&mut Vec<u8>,src:&mut Vec<u8>,move_owner:bool){
+    if move_owner&&dst.is_empty()&&src.len()>=128&&src.capacity()<=src.len().saturating_mul(2){
+        std::mem::swap(dst,src);
+    }else{
+        dst.extend_from_slice(src);
+    }
+}
+
 fn hotspot(out: &mut Vec<u8>, tick: u32, path: &HotspotPath) {
     let i = begin(out, S_HOTSPOT);
     out.u32(tick)
@@ -636,6 +725,12 @@ impl World {
             &&crate::movement::avx2_available()&&(!sim_iteration.persistent()||persistent_allowed);
         if sim_iteration.simd()&&!simd_movement {eprintln!("SIMD movement unavailable, incompatible movement mode, or persistent dev overrides; using scalar traversal");}
         let fanout_mode=FanoutMode::default();
+        let affine_plan=AffinePlan::default();
+        let fish_event_move=match std::env::var("TIDE_FISH_EVENT_MOVE").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_FISH_EVENT_MOVE={v}; use off or on"),
+        };
+        eprintln!("affine jobs={:?} fish_event_move={}",affine_plan.jobs,fish_event_move);
         let world_index=WorldIndexMode::configured();
         eprintln!("world identity index={world_index:?}");
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
@@ -659,7 +754,7 @@ impl World {
             live_slots:LiveSlots::configured(),
             fanout_mode,
             fanout_prefix:Vec::new(),
-            affine_plan:AffinePlan::default(),
+            affine_plan,
             big,
             grid,
             fish: Worker::new(
@@ -668,6 +763,7 @@ impl World {
                     .unwrap()
                     .as_nanos() as u64,
             ),
+            fish_event_move,
             chat_ingress:Default::default(),
             players: vec![],
             cold:vec![],
@@ -935,10 +1031,10 @@ impl World {
             self.big.seek((self.tick / 1200) as u64, &self.map);
             hotspot(&mut self.broadcast, self.tick, &self.big)
         }
-        while let Some(reply) = self.fish.reply() {
-            for (id,frame) in &reply.frames {
+        while let Some(mut reply) = self.fish.reply() {
+            for (id,frame) in &mut reply.frames {
                 if let Some(slot)=self.ids.get(id) {
-                    self.views[slot].events.extend_from_slice(frame);
+                    append_fish_frame(&mut self.views[slot].events,frame,self.fish_event_move);
                 }
             }
             for &(id,role,boat,deep,ferry) in &reply.players {
@@ -1625,6 +1721,74 @@ mod tests {
         let c=w.cold[0].as_ref().unwrap();
         assert_eq!((&*c.name,c.use_total,c.last_use,c.chat_attempt),("Second",0,None,None));
         assert_eq!(w.players.len(),w.cold.len());
+    }
+
+    #[test]
+    fn fish_frame_move_preserves_prior_events_order_and_allocation_identity(){
+        for move_owner in [false,true]{
+            let mut dst=Vec::with_capacity(64);
+            let spare=dst.as_ptr();
+            let mut src=vec![17u8;256];
+            let payload=src.as_ptr();
+            append_fish_frame(&mut dst,&mut src,move_owner);
+            assert_eq!(dst,vec![17;256]);
+            if move_owner{
+                assert_eq!(dst.as_ptr(),payload);
+                assert_eq!(src.as_ptr(),spare);
+                assert!(src.is_empty());
+            }else{assert_eq!(src.len(),256);}
+            let mut second=vec![19;512];
+            append_fish_frame(&mut dst,&mut second,move_owner);
+            assert_eq!(second.len(),512);
+            assert_eq!(&dst[..256],&[17;256]);
+            assert_eq!(&dst[256..],&[19;512]);
+            dst.clear();
+            let mut small=vec![2;127];append_fish_frame(&mut dst,&mut small,move_owner);
+            assert_eq!(small.len(),127);
+            dst.clear();
+            let mut oversized=Vec::with_capacity(4096);oversized.resize(128,3);
+            append_fish_frame(&mut dst,&mut oversized,move_owner);
+            assert_eq!(oversized.len(),128);
+            assert_eq!(&dst[..],&[3;128]);
+        }
+    }
+
+    #[test]
+    fn indexed_affine_matches_borrowed_after_shrink_growth_and_rebalance(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        for workers in [1,2,4,8]{
+            let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+            pool.install(||{
+                let mut plan=AffinePlan::with_jobs(16,AffineJobs::Indexed);
+                let mut a:Vec<View>=Vec::new();
+                let mut b:Vec<View>=Vec::new();
+                for n in [0usize,1,16,17,513,23,0,129,1025,37]{
+                    a.resize_with(n,View::default);b.resize_with(n,View::default);
+                    plan.prepare(n,workers);
+                    plan.rebalance(|i|if i%workers==0{10000}else{1});
+                    let finish_a:Vec<_>=(0..workers).map(|_|AtomicUsize::new(0)).collect();
+                    let finish_b:Vec<_>=(0..workers).map(|_|AtomicUsize::new(0)).collect();
+                    let process=|slot:usize,v:&mut View|{
+                        assert_eq!(rayon::current_thread_index(),Some(plan.owners[slot/16]));
+                        v.work_hint=v.work_hint.wrapping_add(slot as u64+1);
+                        (v.work_hint,1)
+                    };
+                    let actual=affine_fanout_indexed(&mut a,&plan,&process,&||{
+                        finish_a[rayon::current_thread_index().unwrap()].fetch_add(1,Ordering::Relaxed);
+                    });
+                    // Use the exact same ownership directory with the
+                    // safe borrowed reference implementation.
+                    let mut reference=AffinePlan::new(16);
+                    reference.workers=workers;reference.owners=plan.owners.clone();
+                    let expected=affine_fanout(&mut b,&reference,&process,&||{
+                        finish_b[rayon::current_thread_index().unwrap()].fetch_add(1,Ordering::Relaxed);
+                    });
+                    assert_eq!(actual,expected);assert_eq!(actual.1,n);
+                    assert!(a.iter().zip(&b).all(|(a,b)|a.work_hint==b.work_hint));
+                    assert!(finish_a.iter().chain(&finish_b).all(|f|f.load(Ordering::Relaxed)==1));
+                }
+            });
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@
 //!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, simd-parallel, persistent, or persistent-parallel
 //!   TIDE_FANOUT rayon (default), fine, weighted, spatial, affine, or affine-balanced
 //!   TIDE_FAN_TILE affine viewer tile size 16/32/64/128/256 (default 64)
+//!   TIDE_FAN_AFFINE_JOBS borrowed (default) or indexed (allocation-free disjoint tile dispatch)
 //!   TIDE_WORLD_INDEX hash (default), paged, or flat (exact tagged slot directories)
 //!   TIDE_GRID_LIVE off (default) or on (cached sorted live-slot gathering)
 //!   TIDE_GRID_INCREMENTAL reference (default), lazy, or reuse (incremental record mode)
@@ -91,6 +92,7 @@
 //!   TIDE_NET_STATS_BATCH off (default) or on (owner-local traffic diagnostics)
 //!   TIDE_TX_RESEND_HINT off (default) or on (skip quiet reliable prefixes)
 //!   TIDE_FISH_RECYCLE off (default) or on (reuse fishery reply storage)
+//!   TIDE_FISH_EVENT_MOVE off (default) or on (swap eligible fish reply into an empty view event stream)
 //!   TIDE_FISH_SESSIONS hash (default) or paged (direct account session directory)
 //!   TIDE_FISH_DEADLINES tree (default), bucket, or wheel (exact tick/round order)
 //!   TIDE_FISH_MEMBERS vec (default) or inline (solo member storage)

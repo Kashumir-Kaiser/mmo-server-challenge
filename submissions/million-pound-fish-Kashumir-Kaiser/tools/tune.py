@@ -115,6 +115,8 @@ GROUPS = {
     ],
     "fanout": [{"TIDE_FANOUT": k} for k in ("rayon","fine","weighted","spatial","affine","affine-balanced")],
     "fanout-affine": [{"TIDE_FANOUT": k,"TIDE_FAN_TILE": str(n)} for k in ("affine","affine-balanced") for n in (32,64,128,256)],
+    "fanout-affine-jobs": [{"TIDE_FANOUT": k,"TIDE_FAN_AFFINE_JOBS": j} for k in ("affine","affine-balanced") for j in ("borrowed","indexed")],
+    "fish-event-move": [{"TIDE_FISH_EVENT_MOVE": m,"TIDE_FISH_RECYCLE": r} for m in ("off","on") for r in ("off","on")],
     "shared-aoi": [{"TIDE_SHARED_AOI": str(n)} for n in (0,2,4,8)],
     "group-aoi": [{"TIDE_GROUP_AOI": str(n)} for n in (0,2,4,8)],
     "aoi-batch": [{"TIDE_AOI_BATCH": str(n)} for n in (0,32,64)],
@@ -207,6 +209,8 @@ def normalize(cfg):
         s["TIDE_TX_SHARED_CLASSES"] = "off"
         s["TIDE_TX_RECYCLE_STAGE"] = "off"
         s["TIDE_TX_RECYCLE_TRY"] = "off"
+    if s["TIDE_FANOUT"] not in ("affine","affine-balanced"):
+        s["TIDE_FAN_AFFINE_JOBS"] = "borrowed"
     if s["TIDE_GRID_RECORD"] != "incremental":
         s["TIDE_GRID_INCREMENTAL"] = "reference"
     if s["TIDE_GRID_INCREMENTAL"] != "reuse" or s["TIDE_GRID_LOOKUP"] != "persistent":
