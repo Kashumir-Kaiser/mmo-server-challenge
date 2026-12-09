@@ -111,16 +111,20 @@ impl SimIteration {
 }
 
 #[inline]
-fn step_player(p:&mut Player,map:&TerrainMap,specialized:bool) {
+fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
+               table:&crate::movement::AxisTable,cache:&mut u32) {
     #[cfg(feature="devtools")]
     if crate::dev::enabled() && p.dev_speed>1 && !p.ferry {
         (p.x,p.y)=crate::dev::step(map,p.x,p.y,p.dir,p.layer,p.dev_speed);
+        *cache=crate::movement::NO_CELL;
         return;
     }
-    (p.x,p.y)=if specialized {
-        crate::movement::step(map,p.x,p.y,p.dir.0,p.dir.1,p.layer)
-    }else{
-        step_terrain(map,p.x,p.y,p.dir.0,p.dir.1,p.layer)
+    use crate::movement::Movement;
+    (p.x,p.y)=match movement {
+        Movement::Reference=>step_terrain(map,p.x,p.y,p.dir.0,p.dir.1,p.layer),
+        Movement::Specialized=>crate::movement::step(map,p.x,p.y,p.dir.0,p.dir.1,p.layer),
+        Movement::Table|Movement::Cached=>crate::movement::step_indexed(
+            map,table,cache,movement.cached(),p.x,p.y,p.dir.0,p.dir.1,p.layer),
     };
 }
 
@@ -164,7 +168,9 @@ pub struct World {
     tick: u32,
     rng: SplitMix64,
     map: TerrainMap,
-    specialized_movement: bool,
+    movement:crate::movement::Movement,
+    axis_table:crate::movement::AxisTable,
+    terrain_cache:Vec<u32>,
     sim_iteration: SimIteration,
     movers: Movers,
     fanout_mode: FanoutMode,
@@ -202,11 +208,11 @@ impl World {
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
         eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name());
-        let specialized_movement = crate::movement::configured();
+        let movement=crate::movement::configured();
         let sim_iteration=SimIteration::default();
         let fanout_mode=FanoutMode::default();
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
-        eprintln!("movement={}", if specialized_movement { "specialized" } else { "reference" });
+        eprintln!("movement={}",movement.name());
         Self {
             tick: 0,
             rng: SplitMix64(
@@ -216,7 +222,9 @@ impl World {
                     .as_nanos() as u64,
             ),
             map,
-            specialized_movement,
+            movement,
+            axis_table:crate::movement::AxisTable::new(),
+            terrain_cache:Vec::new(),
             sim_iteration,
             movers:Movers::default(),
             fanout_mode,
@@ -256,6 +264,7 @@ impl World {
         let slot = self.free.pop().unwrap_or_else(|| {
             self.players.push(None);
             self.cold.push(None);
+            self.terrain_cache.push(crate::movement::NO_CELL);
             self.views.push(View::default());
             self.players.len() - 1
         });
@@ -267,6 +276,7 @@ impl World {
         end(out, i);
         hotspot(out, self.tick, &self.big);
         debug_assert!(self.players[slot].is_none()&&self.cold[slot].is_none());
+        self.terrain_cache[slot]=crate::movement::NO_CELL;
         self.cold[slot]=Some(PlayerCold{name,shared:peer,use_total:0,last_use:None,chat_attempt:None});
         self.players[slot] = Some(Player {
             id,
@@ -446,24 +456,30 @@ impl World {
             })
         }
         let map=&self.map;
-        let specialized=self.specialized_movement;
+        let movement=self.movement;
+        let table=&self.axis_table;
         if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()) {
             for &slot in &self.movers.dense {
                 let p=self.players[slot].as_mut().expect("active movement slot");
                 debug_assert_ne!(p.dir,(0.,0.));
-                step_player(p,map,specialized);
+                step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
             }
         }else if matches!(self.sim_iteration,SimIteration::Parallel) {
             // All moves read only immutable terrain; no player can affect
             // another's step. The worker reply phase remains sequential.
-            self.players.par_iter_mut().with_min_len(256).for_each(|p|{
+            self.players.par_iter_mut().zip(self.terrain_cache.par_iter_mut()).with_min_len(256).for_each(|(p,cache)|{
                 if let Some(p)=p {
-                    if p.dir!=(0.,0.){step_player(p,map,specialized);}
+                    if p.dir!=(0.,0.){step_player(p,map,movement,table,cache);}
                 }
             });
+        }else if movement.cached() {
+            for (p,cache) in self.players.iter_mut().zip(&mut self.terrain_cache) {
+                if let Some(p)=p {if p.dir!=(0.,0.){step_player(p,map,movement,table,cache);}}
+            }
         }else{
+            let mut unused=crate::movement::NO_CELL;
             for p in self.players.iter_mut().flatten() {
-                if p.dir!=(0.,0.){step_player(p,map,specialized);}
+                if p.dir!=(0.,0.){step_player(p,map,movement,table,&mut unused);}
             }
         }
         if self.tick > 0 && self.tick % 1200 == 0 {
