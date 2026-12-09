@@ -348,12 +348,13 @@ fn binary_range(keys: &[u32], rows: &[usize], row: usize, lo: usize, hi: usize) 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MembershipMode { Lanes, Mask, Word, WordRuns }
+enum MembershipMode { Lanes, Mask, Grouped, Word, WordRuns }
 impl MembershipMode {
     fn select(name: &str) -> Option<Self> {
         match name {
             "lanes" => Some(Self::Lanes),
             "mask" => Some(Self::Mask),
+            "grouped" => Some(Self::Grouped),
             "word" | "word-runs" => {
                 #[cfg(target_arch = "x86_64")]
                 if std::is_x86_feature_detected!("bmi2") {
@@ -365,14 +366,14 @@ impl MembershipMode {
         }
     }
     fn name(self) -> &'static str {
-        match self { Self::Lanes=>"lanes",Self::Mask=>"mask",Self::Word=>"word",Self::WordRuns=>"word-runs" }
+        match self { Self::Lanes=>"lanes",Self::Mask=>"mask",Self::Grouped=>"grouped",Self::Word=>"word",Self::WordRuns=>"word-runs" }
     }
     fn ordered(self)->bool {matches!(self,Self::Word|Self::WordRuns)}
 }
 impl Default for MembershipMode {
     fn default() -> Self {
         let name = std::env::var("TIDE_MEMBERSHIP").unwrap_or_else(|_| "mask".into());
-        Self::select(&name).unwrap_or_else(|| panic!("unsupported TIDE_MEMBERSHIP={name}; use lanes, mask, word or word-runs (BMI2)"))
+        Self::select(&name).unwrap_or_else(|| panic!("unsupported TIDE_MEMBERSHIP={name}; use lanes, mask, grouped, word or word-runs (BMI2)"))
     }
 }
 
@@ -1015,6 +1016,73 @@ fn lane_membership(
     (visible,fresh)
 }
 
+// Portable grouped lane membership. A maximal consecutive run of accepted
+// dense identities in one membership word needs one old-word read and one
+// OR update, regardless of its lane order. Unlike PDEP/PEXT, this does not
+// need ascending IDs or BMI2. Preserve first-visit order of active words.
+// Sparse identities retain the exact original hash-set path.
+#[inline]
+fn grouped_membership<const DUE:bool>(
+    ids:&[u32],self_id:u32,mut outer:u16,entry:u16,
+    known:&mut Membership,next:&mut Membership,
+)->(u16,u16) {
+    let mut visible=0u16;
+    let mut fresh=0u16;
+    let mut word=usize::MAX;
+    let mut old=0u64;
+    let mut pending=0u64;
+    while outer!=0 {
+        let lane=outer.trailing_zeros() as usize;
+        let lane_bit=1u16<<lane;
+        outer&=outer-1;
+        let id=ids[lane];
+        if id==self_id{continue;}
+        if id>=DENSE_IDS {
+            // Sparse insertion cannot alias a dense word; retain the
+            // normal sparse operation and its original event ordering.
+            let new=if DUE {
+                let new=!known.contains(id);
+                if new&&entry&lane_bit==0{continue;}
+                next.insert(id);new
+            }else{known.insert(id)};
+            visible|=lane_bit;
+            if new{fresh|=lane_bit;}
+            continue;
+        }
+        let (w,bit)=Membership::dense_location(id);
+        if w!=word {
+            if pending!=0 {
+                if DUE{next.insert_word(word,pending);}
+                else{known.insert_word(word,pending);}
+            }
+            word=w;
+            old=known.word(w);
+            pending=0;
+        }
+        // During a due scan, freshness is defined by the unchanged old
+        // set. Otherwise include earlier insertions in the same run.
+        let new=if DUE{old&bit==0}else{(old|pending)&bit==0};
+        if DUE&&new&&entry&lane_bit==0{continue;}
+        pending|=bit;
+        visible|=lane_bit;
+        if new{fresh|=lane_bit;}
+    }
+    if pending!=0 {
+        if DUE{next.insert_word(word,pending);}
+        else{known.insert_word(word,pending);}
+    }
+    (visible,fresh)
+}
+
+#[inline]
+fn portable_membership(grouped:bool,ids:&[u32],self_id:u32,outer:u16,entry:u16,
+                       due:bool,known:&mut Membership,next:&mut Membership)->(u16,u16) {
+    if grouped {
+        if due{grouped_membership::<true>(ids,self_id,outer,entry,known,next)}
+        else{grouped_membership::<false>(ids,self_id,outer,entry,known,next)}
+    }else{lane_membership(ids,self_id,outer,entry,due,known,next)}
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
 unsafe fn word_membership(
@@ -1222,11 +1290,13 @@ impl View {
                                 unsafe {word_dispatch(grid.word_fast.0,grid.word_blocks[base/LANES],end_at-base,p.id,phase,
                                     outer,entry,is_due,known,&mut self.due_next)}
                             } else {
-                                lane_membership(&grid.ids[base..end_at],p.id,outer,entry,
+                                portable_membership(grid.membership==MembershipMode::Grouped,
+                                    &grid.ids[base..end_at],p.id,outer,entry,
                                     is_due,known,&mut self.due_next)
                             };
                             #[cfg(not(target_arch = "x86_64"))]
-                            let (visible,mut fresh) = lane_membership(&grid.ids[base..end_at],p.id,outer,entry,
+                            let (visible,mut fresh) = portable_membership(grid.membership==MembershipMode::Grouped,
+                                &grid.ids[base..end_at],p.id,outer,entry,
                                 is_due,known,&mut self.due_next);
                             while fresh != 0 {
                                 let lane = fresh.trailing_zeros() as usize;
@@ -1337,6 +1407,50 @@ mod tests {
                 if mask & (1u16 << i) != 0 { append_run(&mut expected,7+i,8+i); }
             }
             assert_eq!(actual,expected,"mask={mask}");
+        }
+    }
+
+    #[test]
+    fn grouped_membership_matches_lanes_with_mixed_words_and_sparse_ids() {
+        let mut rng=tide::rng::SplitMix64(1804);
+        for layout in [WordLayout::Dense,WordLayout::Indexed,WordLayout::Adaptive] {
+            for trial in 0..4096 {
+                let phase=trial%PHASES;
+                let n=1+rng.below(LANES as u32) as usize;
+                let base_word=rng.below(256);
+                // Mix unordered same-word runs, other words, sparse IDs,
+                // and repeated words separated by other candidates.
+                let mut ids=Vec::new();
+                for i in 0..n {
+                    let word=if i%5<3{base_word}else{rng.below(256)};
+                    let id=if i%7==6{DENSE_IDS+rng.below(1024)*4+phase as u32}
+                        else{word*256+rng.below(64)*4+phase as u32};
+                    ids.push(id);
+                }
+                let mut a=Membership::new(layout);
+                let mut b=Membership::new(layout);
+                let mut an=Membership::new(layout);
+                let mut bn=Membership::new(layout);
+                for &id in &ids {
+                    if rng.below(2)==0{a.insert(id);b.insert(id);}
+                    if rng.below(4)==0{an.insert(id);bn.insert(id);}
+                }
+                let outer=if trial%4==0{all_lanes(n)}else{all_lanes(n)&rng.below(65536) as u16};
+                let due=trial%2==0;
+                let entry=if due{outer&rng.below(65536) as u16}else{outer};
+                let self_id=if trial%3==0{ids[rng.below(n as u32) as usize]}else{u32::MAX};
+                let expected=lane_membership(&ids,self_id,outer,entry,due,&mut a,&mut an);
+                let actual=portable_membership(true,&ids,self_id,outer,entry,due,&mut b,&mut bn);
+                assert_eq!(actual,expected);
+                for w in 0..DENSE_WORDS {
+                    assert_eq!(a.word(w),b.word(w));
+                    assert_eq!(an.word(w),bn.word(w));
+                }
+                assert_eq!(a.active_words,b.active_words);
+                assert_eq!(an.active_words,bn.active_words);
+                assert_eq!(a.sparse,b.sparse);
+                assert_eq!(an.sparse,bn.sparse);
+            }
         }
     }
 
