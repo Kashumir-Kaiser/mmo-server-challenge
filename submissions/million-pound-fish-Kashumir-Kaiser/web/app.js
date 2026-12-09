@@ -6,7 +6,7 @@ import {FIELD_GROUNDS,migrationView,migrationLabel,fieldHint,fieldMarkers,paintF
 import { landingDuration } from "./boss-art.js";
 import {createFerryNavigator,ferryDistance} from './ferry-route.js';
 import {DEV_LOCATIONS,canDevJump,canDevPreset} from './dev-ui.js';
-import {BOSSES,bossById,bossNear,bossPosition,bossAvailability,bossPermitted,bossCleared,bossPhase} from './boss-catalog.js';
+import {BOSSES,bossById,bossNear,bossPosition,bossAvailability,bossPermitted,bossCleared,bossPhase,ascendedAvailability} from './boss-catalog.js';
 import { islandIdentity } from "./coastal-art.js";
 import { villagePlace } from "./village-ground.js";
 import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFootprints } from "./character-art.js";
@@ -442,7 +442,7 @@ function game(m) {
   if(m.type==='tavern_board')tavernUI.receive(m);
   if(m.type==='specialist_result')specialistUI.receive(m);
   if(m.type==='legendary_board')legendaryUI.receive(m);
-  if(m.type==='legendary_titles')legendaryUI.titles(m.titles);
+  if(m.type==='legendary_titles')legendaryUI.titles(m.titles,m.ascended??0);
   if(m.type==='tavern_intel'&&tavernUI.intel(m.charts))mapAt=-Infinity;
   if (m.type === 'progression') {progressionUI.receive(m.record);skillUI.receiveProgression(m.record);if(panel==='skills')skillUI.renderTree();}
   if(m.type==='supplies'){suppliesUI.receive(m.record);spiritUI.receiveSupplies(m.record);associationUI.supplies(m.record);festivalUI.supplies(m.record);starterUI.supplies(m.record);tavernUI.supplies(m.record);specialistUI.supplies(m.record);}
@@ -664,15 +664,15 @@ function castStatus(){
   const moving=!!ferryRide||Number(keys.has("d"))!==Number(keys.has("a"))||Number(keys.has("s"))!==Number(keys.has("w"));
   return castAvailability(x,y,layer,moving);
 }
-function startCast(bossId=0,hunt=null){
+function startCast(bossId=0,hunt=null,ascended=false){
   if(!me||sock?.readyState!==1||panel||ferryRide)return;
   if(fight){act("leave");return;}
   if(castRequest.pending())return;
   const status=castStatus();
   if(status!=="ready"){note(castNotice[status]);return;}
-  if(bossId){const b=bossNear(x,y,layer);if(b?.id!==bossId||!bossAvailability(inventory,b,tick).ready)return;}
+  if(bossId){const b=bossNear(x,y,layer);if(b?.id!==bossId||!(ascended?ascendedAvailability(inventory,b,tick,progressionUI.record(),legendaryUI.titleMask()):bossAvailability(inventory,b,tick)).ready)return;}
   if(hunt){const s=roamerNear(x,y,layer,tick);if(s?.hunt.species!==hunt.hunt.species||s.window!==hunt.window||!roamerGate(s.hunt,inventory,progressionUI.record()).ready)return;}
-  const command=castCommand(encounterUI.mode(),bossId,hunt);if(!command)return;
+  const command=ascended?{op:'cast_ascended',args:{boss:bossId,mode:encounterUI.mode()}}:castCommand(encounterUI.mode(),bossId,hunt);if(!command)return;
   if(!castRequest.begin(performance.now()))return;
   closeTalk();
   // Send immediately; selected access applies to this cast only.
@@ -689,6 +689,9 @@ function updateCastControls(){
   const challenge=$("boss-challenge"),b=bossNear(x,y,layer),gate=bossAvailability(inventory,b,tick,status!=="ready");
   challenge.hidden=!b||!!fight;challenge.disabled=!me||pending||!!fight||!gate.ready;
   if(b){const name=gate.seconds?"Challenge · "+gate.seconds+"s":bossPermitted(inventory,b)?"Challenge boss":"Boss permit required";if(challenge.textContent!==name)challenge.textContent=name;challenge.title=b.name+" · "+gate.reason;}
+  const asc=$('ascended-challenge'),ascGate=ascendedAvailability(inventory,b,tick,progressionUI.record(),legendaryUI.titleMask(),status!=='ready');
+  asc.hidden=!b||!!fight||!bossCleared(inventory,b);asc.disabled=!me||pending||!!fight||!ascGate.ready;
+  if(b){const label=ascGate.ready?'Ascended challenge':ascGate.reason;if(asc.textContent!==label)asc.textContent=label;asc.title=b.ascended.name+' · '+ascGate.reason;}
   const huntButton=$("roamer-challenge"),s=roamerNear(x,y,layer,tick),huntGate=roamerGate(s?.hunt,inventory,progressionUI.record());
   huntButton.hidden=!s||!!fight;huntButton.disabled=!me||pending||!!fight||status!=="ready"||!huntGate.ready;
   if(s){const name=huntGate.ready?"Hunt giant fish":huntGate.reason;if(huntButton.textContent!==name)huntButton.textContent=name;huntButton.title=s.hunt.name+" · "+huntGate.reason;}
@@ -699,6 +702,7 @@ function updateCastControls(){
 }
 $("cast").onclick = ()=>startCast();
 $("boss-challenge").onclick=()=>{const b=bossNear(x,y,layer);if(b)startCast(b.id);};
+$('ascended-challenge').onclick=()=>{const b=bossNear(x,y,layer);if(b)startCast(b.id,null,true);};
 $("roamer-challenge").onclick=()=>{const s=roamerNear(x,y,layer,tick);if(s)startCast(0,s);};
 const huntTrack=$("roamer-track");
 for(const h of ROAMERS){const option=document.createElement("option");option.value=String(h.species);option.textContent=h.name;huntTrack.append(option);}

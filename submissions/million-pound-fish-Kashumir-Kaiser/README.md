@@ -379,6 +379,19 @@ Return to the correct guest to claim the second seal, an original recognition ti
 
 Five phases: Awakening, Abyssal Descent, Ocean's Wrath, Primordial Frenzy and Final Cast. Abyssal Drag requires Release at quality 100+; failure adds 18 tension and costs 28 endurance. The final two phases attack every other round. The owner must counter Final Cast with Reel, quality 120+, positive pulls, no exhaustion, at least 20 endurance and at most 70 tension after the pull. Otherwise depleted stamina remains at one. Surviving contribution ranking and normal relic rewards remain unchanged. The Leviathan crew charter requires all five phases. No new rank gate, RNG draws or periodic tick work. Initial balance is provisional until live tests.
 
+## Ascended Guardians (Stage 9.4)
+
+Four optional advanced rematches reuse the original regional challenge waters, permits, fishing line, and cooldown. Every entrant must have the skiff license, cleared that guardian, claimed its legendary mastery seal, reached Fishing Emperor (rank 7), and upgraded both rod and line to level 5. Select Ascended challenge near the normal marker; public, competitive and private access remain available. Normal challenges are unchanged.
+
+| Form | Stamina | First-clear coins | Regional parts | Title |
+| --- | --- | --- | --- | --- |
+| Heaven-Piercing Dragon Carp | 30/38/46 | 480 | 10 | Dragon Ascendant |
+| Celestial Twin-Soul Koi | 34/42/50 | 540 | 12 | Mirror Ascendant |
+| Imperial Jadeback Guardian | 38/46/56 | 600 | 14 | Jade Ascendant |
+| World-Rending Thunderjaw | 42/52/60 | 680 | 16 | Thunder Ascendant |
+
+All four use intensity 4 and their own signature attack cycles every other round. Their phase quality thresholds are 115/120/125; weaker hits remove at most one stamina. The third phase has extra miss damage and one extra pull for sufficiently precise hits. Normal Jade paired-hit bonuses remain. Successful owner victories pay a one-time account reward to the productive owner and qualifying surviving invited helpers with at least 5% contribution; intruders receive no ascended title or bonus. The fish retains its normal species ID, weight, sale value and material yield. Repeat victories pay normal loot only; no additional rank XP or repeatable ascended bonus. A compact four-bit title mask is delivered with the existing legendary title message on reconnect and first clear. Boss reset in developer mode also resets the ascended record. No new world instances or per-tick work. Initial budgets and rewards are provisional design choices.
+
 ## Regional tide contracts
 
 After completing each guest's first story quest, speak to the guest to accept a repeatable commission: The Solar Forge Order (Dragonhook), The Two Reflections (Yin-Yang), The Turning-Tide Expedition (Jade Current), or The Ghostfin Wager (Stormfang). These jobs require exact tide specimens, rather than ordinary members of their families. They combine verified wins, weight/score/clean-check requirements and market harvesting; the objectives name the required tide. The compass selects the soonest relevant tide when guiding an active contract. Rare specimens are easier to find at the corresponding regional shoal. Rewards are 75–125 coins, 3–5 ordinary materials and 2–3 regional parts; each contract has a three-minute cooldown after claim. All four are optional and do not gate main-story progress or change selection odds. The existing quest cycle, proximity checks and account persistence apply. The four additional rows are delivered in a small reliable `tide_contracts` frame immediately before the unchanged 44-row inventory frame, with no periodic traffic. The journal combines the two snapshots and excludes repeatable jobs from guest story completion totals.

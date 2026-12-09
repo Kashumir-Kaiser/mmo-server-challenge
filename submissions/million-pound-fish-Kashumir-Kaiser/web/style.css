@@ -411,6 +411,7 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .school-quest-group{margin:8px 0;border:1px solid #49676b;padding:6px 8px;background:#203b40;}
 .school-quest-group summary{cursor:pointer;font-size:.9em;font-weight:600;color:#dccb9d;}
 
+#ascended-challenge:not(:disabled){background:#6d3d69;color:#ffe5bd;border-color:#e7b0dc;}
 #boss-challenge:not(:disabled){background:#755233;color:#ffe0a1;border-color:#d1a46d;}
 #fight-boss-rule{font-size:10px;line-height:1.3;color:#f1cf9a;margin:6px 0 2px;}
 .species-card[data-rarity=Boss] small{color:#f2c98b;}

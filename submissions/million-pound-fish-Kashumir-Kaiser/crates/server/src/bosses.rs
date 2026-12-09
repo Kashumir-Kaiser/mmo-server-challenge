@@ -19,6 +19,11 @@ impl Phase {
     }
 }
 #[derive(Debug,Deserialize)]
+pub struct Ascended{
+    pub rank:u8,pub blank:u8,pub line:u8,pub coins:u64,pub parts:u32,
+    pub phases:[Phase;3],
+}
+#[derive(Debug,Deserialize)]
 pub struct Boss {
     pub id:u8,
     pub species:u8,
@@ -30,6 +35,7 @@ pub struct Boss {
     pub first_coins:u64,
     pub first_parts:u32,
     pub phases:[Phase;3],
+    pub ascended:Ascended,
 }
 fn catalog()->&'static [Boss;4]{
     static TABLE:OnceLock<[Boss;4]>=OnceLock::new();
@@ -42,6 +48,8 @@ fn catalog()->&'static [Boss;4]{
             assert_eq!(s.pulls,b.phases[0].pulls);
             assert!(b.radius>0.&&b.radius<=75.&&b.cooldown>0);
             for p in &b.phases{assert!(p.pulls>0&&p.quality<=150&&p.weak_cap>0&&p.bonus<=2&&p.miss_damage<=1&&p.crew_bonus<=2);}
+            let a=&b.ascended;assert_eq!((a.rank,a.blank,a.line),(7,4,4));assert!(a.coins>0&&a.coins<=680&&a.parts>0&&a.parts<=16);
+            for (p,normal) in a.phases.iter().zip(&b.phases){assert!(p.pulls>normal.pulls&&p.pulls<=60&&(115..=125).contains(&p.quality)&&p.weak_cap==1&&p.bonus<=1&&p.miss_damage<=1&&p.crew_bonus<=2);}
         }
         defs
     })
@@ -56,12 +64,26 @@ pub fn near(b:&Boss,x:f32,y:f32,layer:u8)->bool{
     let (px,py)=position(b);layer==1&&(x-px).hypot(y-py)<=b.radius
 }
 pub fn bit(b:&Boss)->u8{1u8<<(b.id-1)}
+pub fn phase(b:&Boss,phase:u8,ascended:bool)->&Phase{if ascended{&b.ascended.phases[phase as usize]}else{&b.phases[phase as usize]}}
 
 #[derive(Default)]
-pub struct Record{cleared:u8,ready:[u32;4]}
+pub struct Record{cleared:u8,ready:[u32;4],ascended:u8}
 impl Record{
     pub fn cleared(&self)->u8{self.cleared}
     pub fn ready(&self)->[u32;4]{self.ready}
+    pub fn ascended(&self)->u8{self.ascended}
+    pub fn can_ascend(&self,b:&Boss,license:bool,rank:u8,blank:u8,line:u8,titles:u8)->Result<(),&'static str>{
+        if !license{return Err("Earn the skiff license first.");}
+        if self.cleared&bit(b)==0||titles&(bit(b)<<4)==0{return Err("Claim this guardian's legendary mastery seal first.");}
+        let a=&b.ascended;
+        if rank<a.rank||blank<a.blank||line<a.line{return Err("Reach Fishing Emperor with a fully upgraded rod and line.");}
+        Ok(())
+    }
+    pub fn award_ascended(&mut self,b:&Boss,cash:&mut u64,parts:&mut u32)->bool{
+        let bit=bit(b);if self.ascended&bit!=0{return false;}
+        let (Some(c),Some(p))=(cash.checked_add(b.ascended.coins),parts.checked_add(b.ascended.parts))else{return false;};
+        *cash=c;*parts=p;self.ascended|=bit;true
+    }
     pub fn can_attempt(&self,b:&Boss,permits:u8,tick:u32)->Result<(),&'static str>{
         if permits&bit(b)==0{return Err("Complete the school's five main chapters first.");}
         if tick<self.ready[(b.id-1) as usize]{return Err("Your challenge is on cooldown.");}
@@ -91,6 +113,22 @@ mod tests{
             for p in &b.phases{assert_eq!(p.effective_pulls(0,5),0);if p.quality>1{assert_eq!(p.effective_pulls(p.quality-1,8),p.weak_cap);}assert_eq!(p.effective_pulls(150,5),5+p.bonus);}
         }
         assert!(by_species(17).is_none());assert!(definition(0).is_none());assert!(definition(5).is_none());
+    }
+    #[test]
+    fn ascended_gates_phases_and_once_only_rewards(){
+        for b in catalog(){
+            let mut r=Record::default();let seal=bit(b)<<4;
+            assert!(r.can_ascend(b,true,7,4,4,seal).is_err());r.clear(b);
+            assert!(r.can_ascend(b,true,7,4,4,seal).is_ok());
+            for (license,rank,blank,line,titles) in [(false,7,4,4,seal),(true,6,4,4,seal),(true,7,3,4,seal),(true,7,4,3,seal),(true,7,4,4,bit(b))]{
+                assert!(r.can_ascend(b,license,rank,blank,line,titles).is_err());
+            }
+            for i in 0..3{assert!(phase(b,i,true).pulls>phase(b,i,false).pulls);assert_eq!(phase(b,i,true).effective_pulls(114,5),1);}
+            let(mut cash,mut parts)=(0,0);let mut full=u32::MAX;
+            assert!(!r.award_ascended(b,&mut cash,&mut full));assert_eq!(r.ascended(),0);assert_eq!(cash,0);
+            assert!(r.award_ascended(b,&mut cash,&mut parts));assert_eq!(r.ascended(),bit(b));
+            assert!(!r.award_ascended(b,&mut cash,&mut parts));assert_eq!((cash,parts),(b.ascended.coins,b.ascended.parts));
+        }
     }
     #[test]
     fn permit_cooldown_and_one_time_clear(){

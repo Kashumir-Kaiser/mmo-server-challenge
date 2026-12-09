@@ -4,6 +4,7 @@ import species from './species.json' with {type:'json'};
 import skills from './skills.json' with {type:'json'};
 import {roamerBySpecies,roamerRequirement} from './roamer-ui.js';
 import {ATTACKS} from './combat-ui.js';
+import bosses from './bosses.json' with {type:'json'};
 export const TRIALS=trials;
 const U32=0xffffffff;
 const integer=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
@@ -34,10 +35,11 @@ export function trialView(t,board){
   reward:t.title+' · '+t.coins+' coins · '+t.materials+' materials · '+t.parts+' regional parts'};
 }
 export function createLegendaryUI($,send,clock=()=>performance.now()){
- let active=null,board=null,request=0,pending=null,mask=0,stamp='';
+ let active=null,board=null,request=0,pending=null,mask=0,ascendedMask=0,stamp='';
  function render(){
   $('legendary-card').hidden=!active;
   $('legendary-titles').textContent=earnedTitles(mask).join(' · ')||'None yet';
+  $('ascended-titles').textContent=bosses.filter(b=>ascendedMask&(1<<(b.id-1))).map(b=>b.ascended.title).join(' · ')||'None yet';
   if(!active)return;
   const v=trialView(active,board),key=JSON.stringify([active.guest,v,!!pending]);
   if(key===stamp)return;stamp=key;
@@ -64,8 +66,8 @@ export function createLegendaryUI($,send,clock=()=>performance.now()){
   if(!active||!pending||!validTrialBoard(m)||m.guest!==active.guest||m.request!==pending.request)return false;
   board=m;pending=null;$('legendary-feedback').textContent='Guest records updated.';render();return true;
  }
- function titles(m){
-  if(!validTitles(m))return false;mask=m;render();return true;
+ function titles(m,ascended=0){
+  if(!validTitles(m)||!integer(ascended,15))return false;mask=m;ascendedMask=ascended;render();return true;
  }
  function notice(msg){
   if(!active||!msg.startsWith('Legendary trial:'))return;
@@ -81,5 +83,5 @@ export function createLegendaryUI($,send,clock=()=>performance.now()){
   }
  }
  $('legendary-action').onclick=interact;$('legendary-refresh').onclick=refresh;
- return {open,close,refresh,interact,receive,titles,notice,tick,reset(){mask=0;close();}};
+ return {open,close,refresh,interact,receive,titles,titleMask:()=>mask,notice,tick,reset(){mask=0;ascendedMask=0;close();}};
 }

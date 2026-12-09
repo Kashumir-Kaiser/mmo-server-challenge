@@ -21,4 +21,10 @@ export function bossAvailability(inv,b,tick,moving=false){
   if(moving)return {ready:false,reason:'Stop moving to challenge',seconds:0};
   return {ready:true,reason:'Ready to challenge',seconds:0};
 }
-export function bossPhase(m){return bossBySpecies(m?.species)?.phases[m?.phase]??null;}
+export function bossPhase(m){const b=bossBySpecies(m?.species);return (m?.ascended?b?.ascended.phases:b?.phases)?.[m?.phase]??null;}
+export function ascendedAvailability(inv,b,tick,record,titles,moving=false){
+ const base=bossAvailability(inv,b,tick,moving);if(!base.ready)return base;
+ if(!bossCleared(inv,b)||!(titles&(1<<(b.id+3))))return {ready:false,reason:'Claim the regional mastery seal',seconds:0};
+ const a=b.ascended;if((record?.rank??0)<a.rank||(inv?.blank??0)<a.blank||(inv?.line??0)<a.line)return {ready:false,reason:'Fishing Emperor · max rod and line required',seconds:0};
+ return {ready:true,reason:a.name,seconds:0};
+}

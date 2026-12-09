@@ -44,7 +44,48 @@
         "crew_bonus": 0,
         "description": "Quality 120+ removes one extra pull; weaker hits remove at most one."
       }
-    ]
+    ],
+    "ascended": {
+      "name": "Heaven-Piercing Dragon Carp",
+      "title": "Dragon Ascendant",
+      "rank": 7,
+      "blank": 4,
+      "line": 4,
+      "coins": 480,
+      "parts": 10,
+      "phases": [
+        {
+          "name": "Awakened Iron Scales",
+          "pulls": 30,
+          "quality": 115,
+          "weak_cap": 1,
+          "bonus": 0,
+          "miss_damage": 0,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 115+ required for full pull power; weaker hits remove at most one."
+        },
+        {
+          "name": "Ascendant Dragon's Fury",
+          "pulls": 38,
+          "quality": 120,
+          "weak_cap": 1,
+          "bonus": 0,
+          "miss_damage": 1,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 120+ required for full pull power; weaker hits remove at most one."
+        },
+        {
+          "name": "Transcendent Heavenward Leap",
+          "pulls": 46,
+          "quality": 125,
+          "weak_cap": 1,
+          "bonus": 1,
+          "miss_damage": 1,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 125+ required for full pull power; weaker hits remove at most one. Misses cause extra line damage; quality 125+ adds a pull."
+        }
+      ]
+    }
   },
   {
     "id": 2,
@@ -91,7 +132,48 @@
         "crew_bonus": 0,
         "description": "Quality 120+ removes one extra pull; weaker hits remove at most one."
       }
-    ]
+    ],
+    "ascended": {
+      "name": "Celestial Twin-Soul Koi",
+      "title": "Mirror Ascendant",
+      "rank": 7,
+      "blank": 4,
+      "line": 4,
+      "coins": 540,
+      "parts": 12,
+      "phases": [
+        {
+          "name": "Awakened Still Reflection",
+          "pulls": 34,
+          "quality": 115,
+          "weak_cap": 1,
+          "bonus": 0,
+          "miss_damage": 0,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 115+ required for full pull power; weaker hits remove at most one."
+        },
+        {
+          "name": "Ascendant Opposing Currents",
+          "pulls": 42,
+          "quality": 120,
+          "weak_cap": 1,
+          "bonus": 0,
+          "miss_damage": 0,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 120+ required for full pull power; weaker hits remove at most one."
+        },
+        {
+          "name": "Transcendent United Souls",
+          "pulls": 50,
+          "quality": 125,
+          "weak_cap": 1,
+          "bonus": 1,
+          "miss_damage": 1,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 125+ required for full pull power; weaker hits remove at most one. Misses cause extra line damage; quality 125+ adds a pull."
+        }
+      ]
+    }
   },
   {
     "id": 3,
@@ -138,7 +220,48 @@
         "crew_bonus": 2,
         "description": "Quality 105+ removes one extra pull. Allied paired hits grant two more once per round."
       }
-    ]
+    ],
+    "ascended": {
+      "name": "Imperial Jadeback Guardian",
+      "title": "Jade Ascendant",
+      "rank": 7,
+      "blank": 4,
+      "line": 4,
+      "coins": 600,
+      "parts": 14,
+      "phases": [
+        {
+          "name": "Awakened Ancient Shell",
+          "pulls": 38,
+          "quality": 115,
+          "weak_cap": 1,
+          "bonus": 0,
+          "miss_damage": 0,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 115+ required for full pull power; weaker hits remove at most one."
+        },
+        {
+          "name": "Ascendant Tidal Formation",
+          "pulls": 46,
+          "quality": 120,
+          "weak_cap": 1,
+          "bonus": 0,
+          "miss_damage": 0,
+          "crew_bonus": 2,
+          "description": "Attacks every other round. Quality 120+ required for full pull power; weaker hits remove at most one. Owner/helper paired hits remove two extra pulls once per round."
+        },
+        {
+          "name": "Transcendent Guardian's Resolve",
+          "pulls": 56,
+          "quality": 125,
+          "weak_cap": 1,
+          "bonus": 1,
+          "miss_damage": 1,
+          "crew_bonus": 2,
+          "description": "Attacks every other round. Quality 125+ required for full pull power; weaker hits remove at most one. Misses cause extra line damage; quality 125+ adds a pull. Owner/helper paired hits remove two extra pulls once per round."
+        }
+      ]
+    }
   },
   {
     "id": 4,
@@ -185,6 +308,47 @@
         "crew_bonus": 0,
         "description": "Quality 120+ adds two pulls; weaker hits remove at most one. Misses inflict one extra damage, even through a basic guard."
       }
-    ]
+    ],
+    "ascended": {
+      "name": "World-Rending Thunderjaw",
+      "title": "Thunder Ascendant",
+      "rank": 7,
+      "blank": 4,
+      "line": 4,
+      "coins": 680,
+      "parts": 16,
+      "phases": [
+        {
+          "name": "Awakened Hunting Wake",
+          "pulls": 42,
+          "quality": 115,
+          "weak_cap": 1,
+          "bonus": 0,
+          "miss_damage": 0,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 115+ required for full pull power; weaker hits remove at most one."
+        },
+        {
+          "name": "Ascendant Lightning Charge",
+          "pulls": 52,
+          "quality": 120,
+          "weak_cap": 1,
+          "bonus": 0,
+          "miss_damage": 1,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 120+ required for full pull power; weaker hits remove at most one."
+        },
+        {
+          "name": "Transcendent Stormfang Frenzy",
+          "pulls": 60,
+          "quality": 125,
+          "weak_cap": 1,
+          "bonus": 1,
+          "miss_damage": 1,
+          "crew_bonus": 0,
+          "description": "Attacks every other round. Quality 125+ required for full pull power; weaker hits remove at most one. Misses cause extra line damage; quality 125+ adds a pull."
+        }
+      ]
+    }
   }
 ]

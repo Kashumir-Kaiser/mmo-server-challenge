@@ -46,8 +46,9 @@ impl Profile {
     }
     // No RNG calls: check seeds, catch weights and competition randomness
     // remain unchanged. A counter is always followed by a steady round.
-    pub fn attack(self,phase:u8,turn:u32)->Attack{
-        let interval=if self.species==crate::species::LEVIATHAN&&phase>=3{2}else{3};
+    pub fn attack(self,phase:u8,turn:u32)->Attack{self.attack_variant(phase,turn,false)}
+    pub fn attack_variant(self,phase:u8,turn:u32,ascended:bool)->Attack{
+        let interval=if ascended||self.species==crate::species::LEVIATHAN&&phase>=3{2}else{3};
         let offset=if interval==2{1}else if self.intensity>=3{2}else{1};
         if turn%interval!=offset{return Attack::Steady;}
         let def=catalog().profiles.iter().find(|p|p.species==self.species).unwrap();
@@ -267,7 +268,7 @@ mod tests{
     fn every_regional_phase_starts_its_own_signature_attack_cycle(){
         for (species,signature) in [(18,Attack::DragonCrush),(19,Attack::Mirror),(20,Attack::Bulwark),(21,Attack::StormRend)]{
             let p=Profile::for_species(species).unwrap();
-            for phase in 0..3{assert_eq!(p.attack(phase,2),signature);}
+            for phase in 0..3{assert_eq!(p.attack(phase,2),signature);assert_eq!(p.attack_variant(phase,1,true),signature);assert_eq!(p.attack_variant(phase,2,true),Attack::Steady);}
         }
     }
     #[test]

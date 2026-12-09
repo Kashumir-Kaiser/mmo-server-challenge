@@ -49,6 +49,7 @@ pub enum Action {
     Resume { token: Option<String> },
     Cast,
     CastBoss { boss:u8 },
+    CastAscended { boss:u8, mode:Access },
     CastRoamer { species:u8, window:u32 },
     CastAccess { mode:Access, boss:Option<u8>, species:Option<u8>, window:Option<u32> },
     Invite { target: u32 },
@@ -238,6 +239,7 @@ struct Fight {
     contract:Option<crate::crew_contract::Run>,
     // Solo expedition proof: Some only when the owner accepted mastery before casting.
     mastery_phases:Option<u8>,
+    ascended:bool,
     party:Option<u32>,
     place: Place,
     members: Vec<Member>,
@@ -335,6 +337,9 @@ impl Gear {
         line.tension=line.tension.saturating_sub(self.skiff.effects(layer).tension);line
     }
     fn learned_skills(&self)->u32{crate::skills::learned(&self.master_quests,&self.progression)}
+    fn ascended_gate(&self,b:&crate::bosses::Boss)->Result<(),&'static str>{
+        self.bosses.can_ascend(b,self.first_fish==FirstFish::Complete,self.progression.rank,self.blank,self.line,self.legendary.titles())
+    }
     fn legendary_gate(&self,t:&crate::legendary::Trial)->crate::legendary::Gate{
         crate::legendary::Gate{license:self.first_fish==FirstFish::Complete,prior:self.master_quests.completed(t.prerequisite),grounds:self.secret_grounds,rank:self.progression.rank,learned:self.learned_skills()}
     }
@@ -630,7 +635,7 @@ impl Fishery {
             self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
-        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,party:None,place,members,
+        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,place,members,
             invites:HashMap::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
@@ -687,8 +692,8 @@ impl Fishery {
         self.out.push((id,json!({"type":"relics","record":record})));
     }
     fn legendary_titles(&mut self,id:u32){
-        let titles=self.accounts[&self.tokens[&id]].legendary.titles();
-        self.out.push((id,json!({"type":"legendary_titles","titles":titles})));
+        let g=&self.accounts[&self.tokens[&id]];
+        self.out.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended()})));
     }
     fn legendary_board(&mut self,id:u32,t:&crate::legendary::Trial,request:u32){
         let g=&self.accounts[&self.tokens[&id]];
@@ -920,6 +925,7 @@ impl Fishery {
             if m.role!=3{if let Some(plan)=&plan{personal["crew_plan"]=json!(plan);}}
             if f.access!=Access::Public{personal["access"]=json!(f.access);personal["line"]=json!(f.line);}
             if f.duel{personal["duel"]=json!(true);}
+            if f.ascended{personal["ascended"]=json!(true);}
             if let Some(run)=&f.contract{personal["contract_run"]=json!([run.charter.contract,m.contract_phases,run.combo]);}
             if m.id==f.owner{if let Some(phases)=f.mastery_phases{personal["mastery_run"]=json!([phases,f.members.len()==1&&f.departed.is_empty()&&m.misses==0]);}}
             if f.combat.is_some(){personal["combat"]=Self::combat_snapshot(f,m,g);}
@@ -935,7 +941,7 @@ impl Fishery {
             f.kind = gear.next_check(rng);
         }
         f.seed = rng.below(match f.kind { 0 => 64, 2 => 729, 3 | 4 => 65536, _ => unreachable!("retired check kind") }) as u16;
-        f.attack=f.combat.map_or(crate::combat::Attack::Steady,|p|p.attack(f.phase,f.combat_turn));
+        f.attack=f.combat.map_or(crate::combat::Attack::Steady,|p|if f.ascended{p.attack_variant(f.phase,f.combat_turn,true)}else{p.attack(f.phase,f.combat_turn)});
         f.combat_turn=f.combat_turn.saturating_add(1);
         f.start = tick + 8;
         f.end = f.start + check_limit(f.kind) as u32 + 4;
@@ -1123,7 +1129,7 @@ impl Fishery {
                 let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                 if matches!(preset,Preset::Bosses){
                     g.bosses=crate::bosses::Record::default();
-                    self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
+                    self.inventory(id);self.legendary_titles(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
                 let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);let trade_rate=g.trade_rate;let safety=std::mem::take(&mut g.safety);
@@ -1624,10 +1630,12 @@ impl Fishery {
                 self.inventory(id);
                 self.notice(id,if cancel{"Ferry: Ticket discarded."}else{"Ferry: Arrived at your destination."});
             }
-            cast @ (Action::Cast | Action::CastBoss{..} | Action::CastRoamer{..} | Action::CastAccess{..}) => {
+            cast @ (Action::Cast | Action::CastBoss{..} | Action::CastAscended{..} | Action::CastRoamer{..} | Action::CastAccess{..}) => {
+                let ascended=matches!(&cast,Action::CastAscended{..});
                 let (access,requested,hunt)=match cast{
                     Action::Cast=>(Access::Public,None,None),
                     Action::CastBoss{boss}=>(Access::Public,Some(boss),None),
+                    Action::CastAscended{boss,mode}=>(mode,Some(boss),None),
                     Action::CastRoamer{species,window}=>(Access::Public,None,Some((species,window))),
                     Action::CastAccess{mode,boss,species,window}=>match (boss,species,window){
                         (None,None,None)=>(mode,None,None),
@@ -1679,8 +1687,9 @@ impl Fishery {
                     if let Err(reason)=g.bosses.can_attempt(b,g.master_quests.permits(),tick){
                         return self.notice(id,&format!("Boss challenge: {reason}"));
                     }
+                    if ascended{if let Err(reason)=g.ascended_gate(b){return self.notice(id,&format!("Boss challenge: {reason}"));}}
                     g.bosses.begin(b,tick);
-                    crate::species::Catch{species:b.species,weight:b.weight,value:b.value,pulls:b.phases[0].pulls}
+                    crate::species::Catch{species:b.species,weight:b.weight,value:b.value,pulls:crate::bosses::phase(b,0,ascended).pulls}
                 }else{
                     let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
                     let eligible=if let Some(z)=dive_zone{z!=crate::species::LEVIATHAN_LAIR}else{region.is_some_and(|r|(1..=4).contains(&r))};
@@ -1712,7 +1721,8 @@ impl Fishery {
                     tournament:self.tournaments.start(&self.tokens[&id],fish.species,tick),
                     ranking:self.rankings.start(&self.tokens[&id],party.and_then(|_|self.parties.identity(&self.tokens[&id])),tick),
                     contract:if party.is_some(){self.contract_start(&self.tokens[&id],fish.species)}else{None},
-                    mastery_phases:self.accounts[&self.tokens[&id]].legendary.mastery_target(fish.species).then_some(0),
+                    mastery_phases:(!ascended&&self.accounts[&self.tokens[&id]].legendary.mastery_target(fish.species)).then_some(0),
+                    ascended,
                     place,
                     members: vec![Member {
                         id,
@@ -1737,7 +1747,7 @@ impl Fishery {
                     roamer_window,
                     remaining:fish.pulls,
                     phase_max:fish.pulls,
-                    combat:crate::combat::Profile::for_species(fish.species),
+                    combat:crate::combat::Profile::for_species(fish.species).map(|mut profile|{if ascended{profile.intensity=4;}profile}),
                     combat_turn:0,
                     attack:crate::combat::Attack::Steady,
                     round: 0,
@@ -1807,6 +1817,7 @@ impl Fishery {
                         self.fights.insert(target,f);
                         return self.notice(id,&format!("Boss challenge: {reason}"));
                     }
+                    if f.ascended{if let Err(reason)=g.ascended_gate(b){self.fights.insert(target,f);return self.notice(id,&format!("Boss challenge: {reason}"));}}
                     g.bosses.begin(b,tick);
                 }
                 if let Some(h)=crate::roamers::by_species(f.species){
@@ -2113,7 +2124,7 @@ impl Fishery {
         ranks.sort_by_key(|&i| f.members[i].answer.map_or(u16::MAX, |v| v.0));
         let regional_boss=crate::bosses::by_species(f.species);
         let roamer=crate::roamers::by_species(f.species);
-        let phase=regional_boss.map(|b|&b.phases[f.phase as usize]).or_else(||roamer.map(|h|&h.phases[f.phase as usize]));
+        let phase=regional_boss.map(|b|crate::bosses::phase(b,f.phase,f.ascended)).or_else(||roamer.map(|h|&h.phases[f.phase as usize]));
         let productive=|m:&Member|m.answer.is_some_and(|a|a.1>0)&&(f.combat.is_none()||m.combat.productive());
         let paired_hit=f.members.iter().any(|m|m.id==owner&&productive(m))&&f.members.iter().any(|m|m.role==2&&productive(m));
         let (crew_pct,owner_guard)=f.members.iter().fold((0u32,false),|(bonus,guard),m|{
@@ -2219,7 +2230,7 @@ impl Fishery {
         }
         if f.remaining==0&&(regional_boss.is_some()||roamer.is_some())&&f.phase<2{
             f.phase+=1;
-            let pulls=if let Some(h)=roamer{h.phases[f.phase as usize].pulls}else{regional_boss.unwrap().phases[f.phase as usize].pulls};
+            let pulls=if let Some(h)=roamer{h.phases[f.phase as usize].pulls}else{crate::bosses::phase(regional_boss.unwrap(),f.phase,f.ascended).pulls};
             f.remaining=pulls+(f.members.len()-1) as u32;
             f.phase_max=f.remaining;
             f.combat_turn=0;
@@ -2288,7 +2299,7 @@ impl Fishery {
                     g.cash = g.cash.saturating_add(v);
                     v
                 };
-                let mut first_clear=false;
+                let mut first_clear=false;let mut ascended_clear=false;
                 let mut guardian_core=0;
                 let mut abyssal_essence=false;let mut new_schematics=false;
                 if f.species==crate::species::LEVIATHAN&&(m.score>(if m.role==1{10}else{0}))&&(m.id==winner||(m.role==2&&winner==owner&&m.score as u64*20>=total)){
@@ -2298,6 +2309,10 @@ impl Fishery {
                 if let Some(b)=regional_boss{
                     if m.id==winner||(m.role==2&&winner==owner&&m.score>0&&m.score as u64*20>=total){
                         first_clear=g.bosses.clear(b);
+                        if f.ascended&&winner==owner&&m.role!=3&&m.score>(if m.role==1{10}else{0}){
+                            ascended_clear=g.bosses.award_ascended(b,&mut g.cash,&mut g.regional_parts[(b.id-1) as usize]);
+                            if ascended_clear{cash=cash.saturating_add(b.ascended.coins);}
+                        }
                         if g.tackle.award_core(b.id){guardian_core=b.id;}
                         if first_clear{
                             g.cash=g.cash.saturating_add(b.first_coins);
@@ -2341,10 +2356,11 @@ impl Fishery {
                 let mastery_changed=g.progression.credit_mastery(credit,m.applied_skills,learned);
                 let perfected=if mastery_changed{g.progression.mastered_mask(m.applied_skills)&!mastered_before}else{0};
                 let changed=mastery_changed||before!=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
-                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"xp":xp,"perfected":perfected,"guardian_core":guardian_core,"abyssal_essence":abyssal_essence,"new_schematics":new_schematics})));
+                self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"ascended_clear":ascended_clear,"xp":xp,"perfected":perfected,"guardian_core":guardian_core,"abyssal_essence":abyssal_essence,"new_schematics":new_schematics})));
                 if changed { self.progression(m.id); }
                 self.inventory(m.id);
                 if guardian_core!=0||abyssal_essence{self.relics(m.id);}
+                if ascended_clear{self.legendary_titles(m.id);}
                 if discovery&&f.species>crate::species::BASE_COUNT as u8{self.ecology(m.id);}
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);

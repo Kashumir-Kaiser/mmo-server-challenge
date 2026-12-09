@@ -85,12 +85,12 @@ export function createFishingUI($,drawPortrait){
     mastery.hidden=!Array.isArray(run)||run.length!==2;
     mastery.textContent=mastery.hidden?'':!run[1]?'Solo mastery disqualified for this cast (miss or other angler).': 'Solo mastery · signature counters '+[0,1,2].map(i=>run[0]&(1<<i)?'✓':'○').join(' ')+' · no missed checks';
     const species=speciesById(m.species);
-    $("fight-title").textContent=m.duel?"Precision duel":species?.name??(boss?"Million-Pound Fish":"Fish on the line");
+    $("fight-title").textContent=m.duel?"Precision duel":(m.ascended?regional?.ascended.name:null)??species?.name??(boss?"Million-Pound Fish":"Fish on the line");
     hud.dataset.rarity=species?.rarity??"";
     $("fight-weight").textContent=m.duel?"Equal tackle":m.weight.toLocaleString()+" lb";
     $("fight-pulls").textContent=m.duel?"Round "+(5-m.remaining)+" / 4":m.combat?m.remaining+" stamina":m.remaining+" pull"+(m.remaining===1?"":"s")+" left";
     $("fight-phases").hidden=!boss;
-    const stages=leviathan??roamer?.phases??regional?.phases??[];
+    const stages=leviathan??roamer?.phases??(m.ascended?regional?.ascended.phases:regional?.phases)??[];
     $("fight-phases").dataset.count=String(stages.length);
     phases.forEach((p,i)=>{p.hidden=i>=stages.length;p.textContent=stages[i]?.name??'';p.dataset.phase=i<m.phase?"done":i===m.phase?"current":"next";});
     const rows=crewRows(m.members,me,nameFor).map(r=>{
@@ -137,7 +137,7 @@ export function createFishingUI($,drawPortrait){
     result.dataset.tone=v.tone;
     $("catch-title").textContent=v.title;
     const perfected=perfectedNames(m.perfected);
-    $("catch-detail").textContent=v.detail+(perfected.length?" · Perfected: "+perfected.join(", "):"")+(m.guardian_core?" · Guardian core earned":"")+(m.abyssal_essence?" · Leviathan essence earned":"")+(m.new_schematics?" · Four abyssal schematics recovered!":"")+(m.xp?' · +'+m.xp.toLocaleString()+' XP':'')+(m.first_clear?" · First clear! +"+bossBySpecies(m.species).first_coins+" coins and "+bossBySpecies(m.species).first_parts+" regional parts.":"");
+    $("catch-detail").textContent=v.detail+(perfected.length?" · Perfected: "+perfected.join(", "):"")+(m.guardian_core?" · Guardian core earned":"")+(m.ascended_clear?' · Ascended title earned!':'')+(m.abyssal_essence?" · Leviathan essence earned":"")+(m.new_schematics?" · Four abyssal schematics recovered!":"")+(m.xp?' · +'+m.xp.toLocaleString()+' XP':'')+(m.first_clear?" · First clear! +"+bossBySpecies(m.species).first_coins+" coins and "+bossBySpecies(m.species).first_parts+" regional parts.":"");
     const species=speciesById(m.species);
     $("catch-weight").textContent=v.weight===null?"":(species?species.name+" · ":"")+v.weight.toLocaleString()+" lb";
     result.dataset.rarity=species?.rarity??"";
