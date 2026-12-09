@@ -1085,7 +1085,7 @@ struct RingEndpoint {
     returned:Option<spsc::CacheConsumer<ReturnRecord>>,
     // Lazily allocated, bounded by ring_publish <= 4. Only this
     // endpoint's owner can stage, publish or recover these batches.
-    pending:VecDeque<SendBatch>,
+    pending:spsc::Staging<SendBatch>,
 }
 struct RingSender {
     available:Mutex<Vec<RingEndpoint>>,
@@ -1139,14 +1139,14 @@ impl ReverseSender {
 
 fn complete_batch(q:SendBatch,st:&NetStats,delta:&mut TrafficDelta,
                   preferred:Option<&Mutex<RecyclePool>>,returned:Option<&mut ReverseSender>) {
-    let sock=q[0].sock;
+    let sock=q[0].socket_index();
     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
     delta.sent(st,bytes,dropped);
     recycle_completed(q,preferred,returned);
 }
 
 fn recycle_completed(mut q:SendBatch,preferred:Option<&Mutex<RecyclePool>>,returned:Option<&mut ReverseSender>){
-    let sock=q[0].sock;
+    let sock=q[0].socket_index();
     let cfg=tuning();
     if let Some(returned)=returned{
         // Every syscall and accounting operation is already complete.
@@ -1187,7 +1187,7 @@ fn contiguous_group_end(owners:&[Option<SendBatch>;4],start:usize,count:usize)->
     let mut len=first.len();
     while end<count&&len<BATCH{
         let next=owners[end].as_ref().expect("owned batch");
-        if next.is_empty()||next[0].sock!=first[0].sock||next.len()>BATCH-len{break;}
+        if next.is_empty()||next[0].socket_index()!=first[0].socket_index()||next.len()>BATCH-len{break;}
         len+=next.len();end+=1;
     }
     if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()){
@@ -1205,7 +1205,7 @@ fn send_contiguous_group(sock:&UdpSocket,owners:&[Option<SendBatch>],shared_gso:
     for batch in owners.iter().flatten(){
         debug_assert!(!batch.is_empty());
         for out in batch{
-            debug_assert!(out.sock==first.sock&&!out.buf.is_scatter());
+            debug_assert!(out.socket_index()==first.socket_index()&&!out.buf.is_scatter());
             refs[len]=out;len+=1;
         }
         // Bit i marks the original batch ending with descriptor i.
@@ -1223,7 +1223,7 @@ fn complete_owned_group(mut owners:[Option<SendBatch>;4],count:usize,st:&NetStat
         {
             let end=contiguous_group_end(&owners,start,count);
             if end>start+1{
-                let sock=owners[start].as_ref().unwrap()[0].sock;
+                let sock=owners[start].as_ref().unwrap()[0].socket_index();
                 let (dropped,bytes)=send_contiguous_group(&sockets()[sock],&owners[start..end],tuning().shared_gso);
                 delta.sent(st,bytes,dropped);
                 for slot in &mut owners[start..end]{
@@ -1702,8 +1702,10 @@ pub fn start(
         cfg!(feature="udp-class-bitmap"),std::mem::size_of::<SizePool>(),std::mem::size_of::<SharedClasses>());
     #[cfg(target_os="linux")]
     eprintln!("udp tx descriptors mode={:?} bank_bytes={}",tuning().tx_desc,std::mem::size_of::<TxDescriptors>());
-    eprintln!("udp send layout native_address={} address_bytes={} out_bytes={}",
-        cfg!(all(target_os="linux",feature="udp-native-address")),std::mem::size_of::<SendAddress>(),std::mem::size_of::<Out>());
+    eprintln!("udp send layout native_address={} address_bytes={} out_bytes={} compact_out={} socket_bytes={} segment_bytes={} inline_stage={} stage_bytes={} endpoint_bytes={}",
+        cfg!(all(target_os="linux",feature="udp-native-address")),std::mem::size_of::<SendAddress>(),std::mem::size_of::<Out>(),
+        cfg!(feature="udp-compact-out"),std::mem::size_of::<OutSocket>(),std::mem::size_of::<OutSegments>(),
+        cfg!(feature="udp-inline-stage"),std::mem::size_of::<spsc::Staging<SendBatch>>(),std::mem::size_of::<RingEndpoint>());
     eprintln!("udp receive layout lazy_reorder={} local_bytes={} rx_reliable_bytes={} reorder_slot_bytes={} rel_scan_avx2={}",
         cfg!(feature="udp-lazy-reorder"),std::mem::size_of::<Local>(),
         std::mem::size_of::<RxReliable>(),std::mem::size_of::<ReorderSlot>(),tuning().rel_scan_avx2);
@@ -1759,7 +1761,7 @@ pub fn start(
                         returns.push(ReverseSender{tx:back,budget:return_budget});
                         Some(front)
                     }else{None};
-                    txs.push(RingEndpoint{index:lane,outgoing:tx,returned,pending:VecDeque::new()});rxs.push(rx);progress.push(p);
+                    txs.push(RingEndpoint{index:lane,outgoing:tx,returned,pending:spsc::Staging::new()});rxs.push(rx);progress.push(p);
                 }
                 let wake=Arc::new(RingWake{sparse:cfg.ring_sparse&&producers<=64,
                     coalesce:cfg.ring_coalesce,
@@ -2724,12 +2726,38 @@ impl PacketBuf {
     }
 }
 
+// Socket indices originate only from the UDP port Range<u16>;
+// production GSO grouping already admits at most MAX_SEGS (40).
+// Checked conversions guard future producers rather than truncating.
+#[cfg(feature="udp-compact-out")]
+type OutSocket=u16;
+#[cfg(not(feature="udp-compact-out"))]
+type OutSocket=usize;
+#[cfg(feature="udp-compact-out")]
+type OutSegments=u8;
+#[cfg(not(feature="udp-compact-out"))]
+type OutSegments=usize;
+
 struct Out {
-    sock: usize,
-    addr: SendAddress,
-    buf: PacketBuf,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    segs: usize,
+    sock:OutSocket,
+    addr:SendAddress,
+    buf:PacketBuf,
+    #[cfg_attr(not(target_os="linux"),allow(dead_code))]
+    segs:OutSegments,
+}
+impl Out{
+    #[inline]
+    fn new(sock:usize,addr:SendAddress,buf:PacketBuf,segs:usize)->Self{
+        #[cfg(feature="udp-compact-out")]
+        let (sock,segs)=(u16::try_from(sock).expect("UDP socket index"),
+            u8::try_from(segs).expect("UDP segment count"));
+        Self{sock,addr,buf,segs}
+    }
+    #[inline]
+    fn socket_index(&self)->usize{self.sock as usize}
+    #[inline]
+    #[cfg_attr(not(target_os="linux"),allow(dead_code))]
+    fn segment_count(&self)->usize{self.segs as usize}
 }
 
 #[cfg(target_os="linux")]
@@ -3063,6 +3091,7 @@ impl Tx {
         self.empty_batches.pop().unwrap_or_else(||Vec::with_capacity(BATCH))
     }
     fn push(&mut self, sock: usize, out: Out, stats: &NetStats) {
+        debug_assert_eq!(sock,out.socket_index());
         if self.queues.len() <= sock {
             self.queues.resize_with(sock + 1, Vec::new);
         }
@@ -3135,7 +3164,7 @@ impl Tx {
         // install a recycled empty vector in a genuinely vacant slot.
         let mut failed=std::mem::take(&mut endpoint.pending);
         while let Some(mut q)=failed.pop_front(){
-            let sock=q[0].sock;
+            let sock=q[0].socket_index();
             let (dropped,bytes)=send_batch(&sockets()[sock],&q);
             self.traffic.sent(stats,bytes,dropped);
             for o in q.drain(..){
@@ -3531,7 +3560,7 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
         h.msg_controllen=0;
         h.msg_flags=0;
         row.msg_len=0;
-        if o.segs > 1 {
+        if o.segment_count() > 1 {
             // Linux ancillary headers require alignment; u64 backing words
             // supply it on our Linux targets. The initialized storage is
             // large enough for the header and the u16 GSO segment size.
@@ -3590,8 +3619,7 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 if MIXED&&matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
                     let row=q[done].as_ref();
                     if let Some(bytes)=row.buf.materialize_scatter() {
-                        let owned=Out{sock:row.sock,addr:row.addr,
-                            buf:PacketBuf::Own(bytes),segs:row.segs};
+                        let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(bytes),row.segment_count());
                         // Contiguous retry cannot require any scatter
                         // descriptors and cannot reborrow the TLS vector.
                         let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()));
@@ -3605,7 +3633,7 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 // batch. Later original batches still get an attempt.
                 let end=done+(boundaries>>done).trailing_zeros() as usize+1;
                 debug_assert!(end<=q.len());
-                dropped+=q[done..end].iter().map(|o|o.as_ref().segs).sum::<usize>();
+                dropped+=q[done..end].iter().map(|o|o.as_ref().segment_count()).sum::<usize>();
                 done=end;continue;
             }
             break;
@@ -3615,7 +3643,7 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
         }
         done += r as usize;
     }
-    (dropped+q[done..].iter().map(|o| o.as_ref().segs).sum::<usize>(), bytes)
+    (dropped+q[done..].iter().map(|o| o.as_ref().segment_count()).sum::<usize>(), bytes)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -3626,9 +3654,7 @@ mod send_batch_tests {
     fn loopback_batch(tx: UdpSocket, rx: UdpSocket) {
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let addr = rx.local_addr().unwrap();
-        let q: Vec<_> = (0..BATCH + 3).map(|i| Out {
-            sock: 0, addr:test_send_address(addr), buf: PacketBuf::Own(vec![i as u8; 8 + i]), segs: 1,
-        }).collect();
+        let q: Vec<_> = (0..BATCH + 3).map(|i| Out::new(0,test_send_address(addr),PacketBuf::Own(vec![i as u8; 8 + i]),1)).collect();
         assert_eq!(send_batch(&tx, &[]), (0, 0));
         let expected_bytes = q.iter().map(|o| o.buf.bytes().len()).sum();
         for mode in 0..3{
@@ -3651,13 +3677,40 @@ mod send_batch_tests {
     }
 
     #[test]
+    fn packet_metadata_preserves_socket_and_segment_values(){
+        let addr=test_send_address("127.0.0.1:12345".parse().unwrap());
+        for sock in [0usize,1,255,256,32768,u16::MAX as usize]{
+            for segs in [0usize,1,2,MAX_SEGS,64,255]{
+                let out=Out::new(sock,addr,PacketBuf::Own(vec![7]),segs);
+                assert_eq!(out.socket_index(),sock);
+                assert_eq!(out.segment_count(),segs);
+                assert_eq!(out.buf.bytes(),&[7]);
+            }
+        }
+        #[cfg(feature="udp-compact-out")]
+        {
+            assert_eq!(std::mem::size_of::<OutSocket>(),2);
+            assert_eq!(std::mem::size_of::<OutSegments>(),1);
+            assert!(std::panic::catch_unwind(||Out::new(65536,addr,PacketBuf::Own(Vec::new()),1)).is_err());
+            assert!(std::panic::catch_unwind(||Out::new(0,addr,PacketBuf::Own(Vec::new()),256)).is_err());
+            #[allow(dead_code)]
+            struct ReferenceOut{sock:usize,addr:SendAddress,buf:PacketBuf,segs:usize}
+            assert!(std::mem::size_of::<Out>()<=std::mem::size_of::<ReferenceOut>());
+        }
+        #[cfg(not(feature="udp-compact-out"))]
+        {
+            assert_eq!(std::mem::size_of::<OutSocket>(),std::mem::size_of::<usize>());
+            assert_eq!(std::mem::size_of::<OutSegments>(),std::mem::size_of::<usize>());
+        }
+    }
+
+    #[test]
     fn persistent_descriptors_rearm_live_prefix_after_gso_and_width_changes(){
         let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
         let receivers=[UdpSocket::bind("127.0.0.1:0").unwrap(),UdpSocket::bind("127.0.0.1:0").unwrap()];
         for rx in &receivers{rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();}
         let addr=receivers[0].local_addr().unwrap();
-        let probe=[Out{sock:0,addr:test_send_address(addr),
-            buf:PacketBuf::Own(vec![17;DGRAM_MAX+7]),segs:2}];
+        let probe=[Out::new(0,test_send_address(addr),PacketBuf::Own(vec![17;DGRAM_MAX+7]),2)];
         let gso=send_chunk_stack::<false,_>(&tx,&probe,&mut ScatterScratch::default(),false,None,0).0==0;
         let mut recv=[0u8;DGRAM_MAX];
         if gso{
@@ -3684,8 +3737,7 @@ mod send_batch_tests {
                 let q:Vec<_>=(0..n).map(|i|{
                     let addr=receivers[(i+round)%2].local_addr().unwrap();
                     let len=if gso&&(i+round)%3==0{DGRAM_MAX+11}else{8+i};
-                    Out{sock:0,addr:test_send_address(addr),
-                        buf:PacketBuf::Own(vec![(round+i) as u8;len]),segs:len.div_ceil(DGRAM_MAX)}
+                    Out::new(0,test_send_address(addr),PacketBuf::Own(vec![(round+i) as u8;len]),len.div_ceil(DGRAM_MAX))
                 }).collect();
                 let expected=q.iter().map(|o|o.buf.bytes().len()).sum::<usize>();
                 for reuse in [false,true]{
@@ -3710,7 +3762,7 @@ mod send_batch_tests {
                 for (i,out) in q.iter().enumerate(){
                     let row=unsafe{bank.msgs[i].assume_init_ref()};
                     assert_eq!(row.msg_len as usize,out.buf.bytes().len());
-                    if out.segs==1{
+                    if out.segment_count()==1{
                         assert!(row.msg_hdr.msg_control.is_null());
                         assert_eq!(row.msg_hdr.msg_controllen,0);
                     }else{
@@ -3730,9 +3782,7 @@ mod send_batch_tests {
         let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let addr=rx.local_addr().unwrap();
-        let q:Vec<_>=[8usize,65536,8,8,8].into_iter().enumerate().map(|(i,len)|Out{
-            sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(vec![i as u8;len]),segs:1,
-        }).collect();
+        let q:Vec<_>=[8usize,65536,8,8,8].into_iter().enumerate().map(|(i,len)|Out::new(0,test_send_address(addr),PacketBuf::Own(vec![i as u8;len]),1)).collect();
         let refs:Vec<_>=q.iter().collect();
         let mut bank=TxDescriptors::new(true);
         for template in [false,true]{
@@ -3752,9 +3802,7 @@ mod send_batch_tests {
         let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let addr=rx.local_addr().unwrap();
-        let make=|tag:u8,len:usize,sock:usize|Out{
-            sock,addr:test_send_address(addr),buf:PacketBuf::Own(vec![tag;len]),segs:1,
-        };
+        let make=|tag:u8,len:usize,sock:usize|Out::new(sock,test_send_address(addr),PacketBuf::Own(vec![tag;len]),1);
         // Datagram > maximum UDP payload fails. The rest of that
         // original batch is dropped, but the next batch is attempted.
         let owners=[Some(vec![make(1,8,0),make(2,65536,0),make(3,8,0)]),
@@ -3794,7 +3842,7 @@ mod send_batch_tests {
             let payloads=[vec![11;DGRAM_MAX+33],vec![22;17],vec![33;2*DGRAM_MAX+9],vec![44;DGRAM_MAX]];
             let q:Vec<_>=payloads.into_iter().map(|bytes|{
                 let segs=bytes.len().div_ceil(DGRAM_MAX);
-                Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(bytes),segs}
+                Out::new(0,test_send_address(addr),PacketBuf::Own(bytes),segs)
             }).collect();
             let (drops,bytes)=if contiguous{
                 send_contiguous_chunk(&tx,&q,shared)
@@ -4263,7 +4311,7 @@ pub fn send_tick(
                         let plan=scatter::Plan::from_layout(hdr,layout);
                         PacketBuf::Scatter(Box::new(scatter::OwnedPlan::new(plan,snapshot,runs,unrel)))
                     };
-                    tx.push(s.sock,Out{sock:s.sock,addr:s.send_address(),buf,segs:layout.segs},stats);
+                    tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
                 });
                 return layout.total as u64;
             }
@@ -4282,7 +4330,7 @@ pub fn send_tick(
                 let total=buf.len() as u64;
                 // Plan::new admits at most MAX_SEGS.
                 debug_assert!(segs<=MAX_SEGS);
-                tx.push(s.sock,Out{sock:s.sock,addr:s.send_address(),buf:PacketBuf::Own(buf),segs},stats);
+                tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),segs),stats);
                 total
             });
         }
@@ -4325,12 +4373,7 @@ pub fn send_tick(
         if segs <= MAX_SEGS {
             tx.push(
                 s.sock,
-                Out {
-                    sock: s.sock,
-                    addr: s.send_address(),
-                    buf: PacketBuf::Own(buf),
-                    segs,
-                },
+                Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),segs),
                 stats,
             );
         } else {
@@ -4341,11 +4384,7 @@ pub fn send_tick(
             for start in (0..bytes.len()).step_by(stride) {
                 let end = (start + stride).min(bytes.len());
                 let segs = (end - start).div_ceil(DGRAM_MAX);
-                tx.push(s.sock, Out {
-                    sock: s.sock, addr: s.send_address(),
-                    buf: PacketBuf::Shared { bytes: bytes.clone(), range: start..end },
-                    segs,
-                }, stats);
+                tx.push(s.sock, Out::new(s.sock,s.send_address(),PacketBuf::Shared { bytes: bytes.clone(), range: start..end },segs), stats);
             }
             // If all chunks were sent inline before the loop finished,
             // the producer may be the last owner rather than the sender.
@@ -5225,7 +5264,7 @@ mod packing_tests {
         fn batch(addr:SocketAddr,sizes:&[usize])->Vec<Out>{
             let mut q=Vec::with_capacity(BATCH);
             for &size in sizes{
-                q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(size)),segs:1});
+                q.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(size)),1));
             }
             q
         }
@@ -5259,8 +5298,7 @@ mod packing_tests {
         let mut q=Vec::with_capacity(BATCH);
         let data=Arc::new(vec![0u8;2048]);let ptr=data.as_ptr();
         for start in [0,1024]{
-            q.push(Out{sock:0,addr:test_send_address(addr),
-                buf:PacketBuf::Shared{bytes:data.clone(),range:start..start+1024},segs:1});
+            q.push(Out::new(0,test_send_address(addr),PacketBuf::Shared{bytes:data.clone(),range:start..start+1024},1));
         }
         drop(data);
         let prepared=PreparedRecycle::new(q,false);
@@ -5316,8 +5354,7 @@ mod packing_tests {
         fn batch(addr:SocketAddr)->Vec<Out>{
             let mut q=Vec::with_capacity(BATCH);
             for cap in [2048,4096,8192,524289]{
-                q.push(Out{sock:0,addr:test_send_address(addr),
-                    buf:PacketBuf::Own(Vec::with_capacity(cap)),segs:1});
+                q.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(cap)),1));
             }
             q
         }
@@ -5364,12 +5401,11 @@ mod packing_tests {
         let shared=Arc::new(vec![7u8;2048]);
         let shared_ptr=shared.as_ptr();
         for start in [0,1024]{
-            q.push(Out{sock:0,addr:test_send_address(addr),
-                buf:PacketBuf::Shared{bytes:shared.clone(),range:start..start+1024},segs:1});
+            q.push(Out::new(0,test_send_address(addr),PacketBuf::Shared{bytes:shared.clone(),range:start..start+1024},1));
         }
         drop(shared);
         for cap in [4096,8192,524289]{
-            q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(cap)),segs:1});
+            q.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(cap)),1));
         }
         let ptr=q.as_ptr();
         let batch_cost=q.capacity()*std::mem::size_of::<Out>();
@@ -5396,7 +5432,7 @@ mod packing_tests {
             let mut returned=ReverseSender{tx:back,budget:1<<20};
             let make=||{
                 let mut q=Vec::with_capacity(BATCH);
-                q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(2048)),segs:1});
+                q.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(2048)),1));
                 q
             };
             let first=make();let ptr=first.as_ptr();
@@ -5420,8 +5456,7 @@ mod packing_tests {
             let mut local=Tx::default();
             for _ in 0..300{
                 let mut q=Vec::with_capacity(BATCH);
-                q.push(Out{sock:0,addr:test_send_address(addr),
-                    buf:PacketBuf::Own(Vec::with_capacity(2048)),segs:1});
+                q.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(2048)),1));
                 let mut record=PreparedRecycle::new(q,false);
                 assert!(record.limit_retained(1<<20,classified));
                 local.accept_return(record,classified,4);
@@ -5452,7 +5487,7 @@ mod packing_tests {
             assert_eq!(lane,expected);
             let mut q=Vec::<Out>::with_capacity(BATCH);
             let addr="127.0.0.1:7000".parse().unwrap();
-            q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(2048)),segs:1});
+            q.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(2048)),1));
             let ptr=q.as_ptr();
             assert!(p.try_push(q).is_ok());
             owners.push((lane,ptr,p));
@@ -5518,7 +5553,7 @@ mod packing_tests {
         let mut pool=RecyclePool::with_classes(8192,true);
         let mut q=Vec::with_capacity(BATCH);
         for cap in [1024,2048,4096,8192,2048]{
-            q.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(cap)),segs:1});
+            q.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(cap)),1));
         }
         let mut prepared=PreparedRecycle::new(q,false);
         pool.accept_prepared(&mut prepared);
@@ -5560,7 +5595,7 @@ mod packing_tests {
         let addr="127.0.0.1:7000".parse().unwrap();
         let mut batch=Vec::with_capacity(BATCH);
         for size in [1024,2048,4096] {
-            batch.push(Out{sock:0,addr:test_send_address(addr),buf:PacketBuf::Own(Vec::with_capacity(size)),segs:1});
+            batch.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(size)),1));
         }
         let ptr=batch.as_ptr();
         pool.give(batch);

@@ -7,7 +7,9 @@
 //!   udp-native-address (pre-encode immutable Linux destination socket addresses),
 //!   udp-class-bitmap (exact local/shared size-class occupancy bitmaps),
 //!   udp-reverse-compact (reuse the emptied packet batch allocation as a return record),
-//!   udp-wake-isolated (128-byte isolation of sender ready and arm words).
+//!   udp-wake-isolated (128-byte isolation of sender ready and arm words),
+//!   udp-compact-out (u16 socket index + u8 segment count in Out),
+//!   udp-inline-stage (four inline publication-staging owners per endpoint).
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
 //!   TIDE_AOI_BATCH 0 (default), 32 or 64 contiguous candidate lanes

@@ -35,6 +35,10 @@ BUILD_VARIANTS = {
     "udp-layout-reverse-compact": {"target_dir": "target/ab-udp-reverse-all", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-mailbox-isolated,udp-queue-soa,udp-lazy-reorder,udp-native-address,udp-class-bitmap,udp-reverse-compact"], "binary": "target/ab-udp-reverse-all/release/tide-server"},
     "udp-wake-isolated": {"target_dir": "target/ab-udp-wake-isolated", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-wake-isolated"], "binary": "target/ab-udp-wake-isolated/release/tide-server"},
     "udp-layout-wake-isolated": {"target_dir": "target/ab-udp-wake-all", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-mailbox-isolated,udp-queue-soa,udp-lazy-reorder,udp-native-address,udp-class-bitmap,udp-reverse-compact,udp-wake-isolated"], "binary": "target/ab-udp-wake-all/release/tide-server"},
+    "udp-compact-out": {"target_dir": "target/ab-udp-compact-out", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-compact-out"], "binary": "target/ab-udp-compact-out/release/tide-server"},
+    "udp-inline-stage": {"target_dir": "target/ab-udp-inline-stage", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-inline-stage"], "binary": "target/ab-udp-inline-stage/release/tide-server"},
+    "udp-compact-tx": {"target_dir": "target/ab-udp-compact-tx", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-compact-out,udp-inline-stage"], "binary": "target/ab-udp-compact-tx/release/tide-server"},
+    "udp-layout-compact-tx": {"target_dir": "target/ab-udp-compact-all", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-mailbox-isolated,udp-queue-soa,udp-lazy-reorder,udp-native-address,udp-class-bitmap,udp-reverse-compact,udp-wake-isolated,udp-compact-out,udp-inline-stage"], "binary": "target/ab-udp-compact-all/release/tide-server"},
 }
 BROWSER_VARIANTS = {
     "render-reference": {"query": "?render=reference", "description": "original renderer"},

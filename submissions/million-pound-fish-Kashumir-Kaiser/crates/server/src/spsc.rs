@@ -70,12 +70,53 @@ pub(crate) fn cache_channel<T:Send>(capacity:usize,cached:bool)->(Producer<T>,Ca
     let (producer,consumer,_)=channel_mode(capacity,cached);
     (producer,CacheConsumer{inner:consumer})
 }
+// Staging never contains more than the configured publication group
+// (<=4). The control lazily allocates a VecDeque; the inline build
+// stores four Option<T> owners directly, with no unsafe slot access.
+#[cfg(not(feature="udp-inline-stage"))]
+pub(crate) type Staging<T>=std::collections::VecDeque<T>;
+
+#[cfg(feature="udp-inline-stage")]
+pub(crate) struct Staging<T>{
+    slots:[Option<T>;4],
+    head:u8,
+    len:u8,
+}
+#[cfg(feature="udp-inline-stage")]
+impl<T> Default for Staging<T>{
+    fn default()->Self{Self::new()}
+}
+#[cfg(feature="udp-inline-stage")]
+impl<T> Staging<T>{
+    pub(crate) fn new()->Self{
+        Self{slots:std::array::from_fn(|_|None),head:0,len:0}
+    }
+    #[inline] pub(crate) fn len(&self)->usize{self.len as usize}
+    #[inline] pub(crate) fn is_empty(&self)->bool{self.len==0}
+    #[inline] pub(crate) fn push_back(&mut self,item:T){
+        assert!(self.len<4,"staging publication group overflow");
+        let slot=((self.head+self.len)&3) as usize;
+        debug_assert!(self.slots[slot].is_none());
+        self.slots[slot]=Some(item);self.len+=1;
+    }
+    #[inline] pub(crate) fn pop_front(&mut self)->Option<T>{
+        if self.len==0{return None;}
+        let item=self.slots[self.head as usize].take().expect("occupied staging slot");
+        self.head=(self.head+1)&3;self.len-=1;
+        Some(item)
+    }
+    #[cfg(test)]
+    fn iter(&self)->impl Iterator<Item=&T>{
+        (0..self.len).map(|i|self.slots[((self.head+i)&3) as usize].as_ref().unwrap())
+    }
+}
+
 impl<T> Producer<T> {
     // Publish a contiguous FIFO prefix of a producer-local staging
     // queue. Closed or full leaves every untransferred owner intact.
     // The only shared write frontier advances after ALL selected slots
     // are initialized. No user callbacks occur between moves/release.
-    pub(crate) fn try_push_prefix(&mut self,pending:&mut std::collections::VecDeque<T>,limit:usize)->Result<usize,()>{
+    pub(crate) fn try_push_prefix(&mut self,pending:&mut Staging<T>,limit:usize)->Result<usize,()>{
         let wanted=pending.len().min(limit);
         if wanted==0{return Ok(0);}
         let s=&self.shared;
@@ -296,8 +337,35 @@ mod tests {
     }
 
     #[test]
+    fn staging_wrap_partial_move_and_drop_once(){
+        use std::sync::atomic::AtomicUsize;
+        struct Owner(usize,Arc<AtomicUsize>);
+        impl Drop for Owner{
+            fn drop(&mut self){self.1.fetch_add(1,Ordering::Relaxed);}
+        }
+        let drops=Arc::new(AtomicUsize::new(0));
+        let mut q=Staging::new();
+        let mut inserted=0;
+        for _ in 0..65{
+            while q.len()<4{q.push_back(Owner(inserted,drops.clone()));inserted+=1;}
+            let a=q.pop_front().unwrap();
+            let b=q.pop_front().unwrap();
+            assert_eq!(a.0+1,b.0);
+            assert_eq!(b.0+1,q.iter().next().unwrap().0);
+            drop(a);drop(b);
+            assert_eq!(q.len(),2);
+        }
+        let mut recovered=std::mem::take(&mut q);
+        assert!(q.is_empty());
+        assert_eq!(recovered.len(),2);
+        drop(recovered.pop_front());
+        assert_eq!(drops.load(Ordering::Relaxed),inserted-1);
+        drop(recovered);
+        assert_eq!(drops.load(Ordering::Relaxed),inserted);
+    }
+
+    #[test]
     fn staged_prefix_publication_preserves_partial_fifo_wrap_and_close(){
-        use std::collections::VecDeque;
         for cached in [false,true]{
             for capacity in [2usize,4,8,32]{
                 let (mut p,mut c,progress)=channel_mode(capacity,cached);
@@ -306,7 +374,8 @@ mod tests {
                 p.shared.written.0.store(start,Ordering::Relaxed);
                 p.shared.completed.0.store(start,Ordering::Relaxed);
                 p.next=start;p.peer_read=start;c.next=start;c.peer_written=start;
-                let mut pending=VecDeque::from([0usize,1,2,3]);
+                let mut pending=Staging::new();
+                for x in 0usize..4{pending.push_back(x);}
                 assert_eq!(progress.published(),start);
                 assert!(progress.drained());
                 let count=p.try_push_prefix(&mut pending,4).unwrap();
@@ -324,7 +393,7 @@ mod tests {
                 }
                 assert_eq!(seen,4);assert!(progress.drained());
                 for x in 0..capacity{assert!(p.try_push(x).is_ok());}
-                pending.extend([8,9,10,11]);
+                for x in [8,9,10,11]{pending.push_back(x);}
                 assert_eq!(p.try_push_prefix(&mut pending,4),Ok(0));
                 assert_eq!(pending.iter().copied().collect::<Vec<_>>(),vec![8,9,10,11]);
                 assert!(c.consume(|x|assert_eq!(x,0)));
@@ -332,7 +401,8 @@ mod tests {
                 assert_eq!(pending.iter().copied().collect::<Vec<_>>(),vec![9,10,11]);
                 drop(c);
                 assert_eq!(p.try_push_prefix(&mut pending,4),Err(()));
-                assert_eq!(pending.into_iter().collect::<Vec<_>>(),vec![9,10,11]);
+                assert_eq!(std::iter::from_fn(||pending.pop_front()).collect::<Vec<_>>(),vec![9,10,11]);
+                assert!(pending.is_empty());
             }
         }
     }
