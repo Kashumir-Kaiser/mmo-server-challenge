@@ -354,6 +354,19 @@ Helper invitations reserve a slot for 30 seconds, and can be explicitly declined
 
 This is the final Stage 8 implementation pass, not a claim of exhaustive exploit resistance or a certified multiplayer playtest. The account token is the identity boundary; alternate accounts can evade an ignore. There is no report review service, global ban list, persistent moderation log or cross-restart account store. Four-invitation window and 16-entry ignore cap are original conservative balance decisions. Existing consensual trade and duel confirmations, tournament claims, ranking and charter records retain their own server-side authorization and settlement rules.
 
+## Regional boss signature techniques (Stage 9.1)
+
+The four school guardians now have distinct, telegraphed signature attacks in every phase, woven into their existing attack cycles. Their three phase budgets, permits, cooldowns, catch weights and loot are unchanged. These are original encounters inspired by technique confrontations in Câu cá vạn cân.
+
+| Guardian | Signature | Verified counter | Failure |
+| --- | --- | --- | --- |
+| Horned Dragon Carp | Dragon Gate Crush | Brace, quality 110+: two additional stamina pulls and a next-round opening | 22 tension and 8 endurance loss |
+| Twin-Soul Koi | Twin-Soul Reflection | Release: next-round opening, no contribution on Release | 4 tension per actual productive pull (max 24); stamina damage capped at one |
+| Jadeback Guardian | Jade Fortress | Non-exhausted Reel, quality 120+: normal damage and opening | Stamina damage capped at one; recovers three stamina once if no surviving angler countered |
+| Thunderjaw Shark | Heaven-Rending Thunder | Release or Brace, quality 120+ for Brace: opening | 20 tension and 12 endurance loss; at 70+ resulting tension, one extra line damage |
+
+Existing attack-tension mitigation, technique costs, contribution and line damage rules still apply. Failed or missing checks cannot counter. The fortress's bounded regeneration occurs after snapped participants are removed, is capped by current phase stamina, and cannot revive a defeated phase. Each attack is deterministic and uses the existing verified check and tactic selection; no new tick work, world scans, RNG draws, movement changes, or extra messages. Solo counters are sufficient and crew cooperation is optional. The server and browser share combat.json, and Rust and browser regression cases cover the signature cycles and counters. Balance still requires a real fresh-account playtest.
+
 ## Regional tide contracts
 
 After completing each guest's first story quest, speak to the guest to accept a repeatable commission: The Solar Forge Order (Dragonhook), The Two Reflections (Yin-Yang), The Turning-Tide Expedition (Jade Current), or The Ghostfin Wager (Stormfang). These jobs require exact tide specimens, rather than ordinary members of their families. They combine verified wins, weight/score/clean-check requirements and market harvesting; the objectives name the required tide. The compass selects the soonest relevant tide when guiding an active contract. Rare specimens are easier to find at the corresponding regional shoal. Rewards are 75–125 coins, 3–5 ordinary materials and 2–3 regional parts; each contract has a three-minute cooldown after claim. All four are optional and do not gate main-story progress or change selection odds. The existing quest cycle, proximity checks and account persistence apply. The four additional rows are delivered in a small reliable `tide_contracts` frame immediately before the unchanged 44-row inventory frame, with no periodic traffic. The journal combines the two snapshots and excludes repeatable jobs from guest story completion totals.

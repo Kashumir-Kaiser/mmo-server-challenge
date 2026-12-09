@@ -39,6 +39,26 @@
       "name": "Mutant regeneration",
       "counter": "Reel (Z), quality 120+",
       "description": "A strong, non-exhausted Reel by any surviving angler prevents the fish recovering 2 stamina. Never revives a finished fish."
+    },
+    "dragon_crush": {
+      "name": "Dragon Gate Crush",
+      "counter": "Brace (X), quality 110+",
+      "description": "Redirect the slam: +2 stamina damage on a productive Brace and an opening next round. Otherwise +22 tension and lose 8 endurance."
+    },
+    "mirror": {
+      "name": "Twin-Soul Reflection",
+      "counter": "Release (C)",
+      "description": "Let both currents pass. Otherwise the fish reflects 4 tension per actual pull (up to 24), and your hit removes at most one stamina."
+    },
+    "bulwark": {
+      "name": "Jade Fortress",
+      "counter": "Reel (Z), quality 120+, not exhausted",
+      "description": "Pierce the shell with a precise Reel. Other hits remove at most one stamina; if no surviving angler counters, the fish recovers 3 stamina once per round, never after defeat."
+    },
+    "storm_rend": {
+      "name": "Heaven-Rending Thunder",
+      "counter": "Release (C) or Brace (X), quality 120+",
+      "description": "Otherwise +20 tension and lose 12 endurance. At 70+ resulting tension, the strike deals one extra line damage; overload remains dangerous."
     }
   },
   "profiles": [
@@ -153,14 +173,15 @@
       "name": "Dragon's wrath",
       "phases": [
         [
-          "armor",
+          "dragon_crush",
+          "armor"
+        ],
+        [
+          "dragon_crush",
           "surge"
         ],
         [
-          "surge"
-        ],
-        [
-          "surge",
+          "dragon_crush",
           "armor",
           "lightning"
         ]
@@ -172,16 +193,16 @@
       "name": "Twin currents",
       "phases": [
         [
-          "dive",
-          "armor"
+          "mirror",
+          "dive"
         ],
         [
-          "dive",
+          "mirror",
           "surge"
         ],
         [
+          "mirror",
           "armor",
-          "dive",
           "lightning"
         ]
       ]
@@ -192,15 +213,17 @@
       "name": "Guardian's bulwark",
       "phases": [
         [
+          "bulwark",
           "armor"
         ],
         [
-          "surge",
-          "dive"
+          "bulwark",
+          "surge"
         ],
         [
+          "bulwark",
           "armor",
-          "surge"
+          "dive"
         ]
       ]
     },
@@ -210,16 +233,16 @@
       "name": "Storm predator",
       "phases": [
         [
-          "lightning",
-          "surge"
+          "storm_rend",
+          "lightning"
         ],
         [
-          "lightning",
+          "storm_rend",
           "dive"
         ],
         [
+          "storm_rend",
           "lightning",
-          "surge",
           "armor"
         ]
       ]

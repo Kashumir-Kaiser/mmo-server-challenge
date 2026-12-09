@@ -9,7 +9,7 @@ pub enum Tactic { #[default] Reel, Brace, Release }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize,Default)]
 #[serde(rename_all="snake_case")]
-pub enum Attack { #[default] Steady, Surge, Dive, Armor, Lightning, Siphon, Rend, Mend }
+pub enum Attack { #[default] Steady, Surge, Dive, Armor, Lightning, Siphon, Rend, Mend, DragonCrush, Mirror, Bulwark, StormRend }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Default)]
 #[serde(rename_all="snake_case")]
 pub enum Reaction { #[default] None, Countered, Pressured, Exposed }
@@ -131,12 +131,23 @@ impl Line {
                 Attack::Lightning=>self.tactic==Tactic::Release||(self.tactic==Tactic::Brace&&quality>=110),
                 Attack::Siphon=>self.tactic==Tactic::Brace&&quality>=110,
                 Attack::Rend=>self.tactic==Tactic::Release||(self.tactic==Tactic::Brace&&quality>=120),
-                Attack::Mend=>self.tactic==Tactic::Reel&&quality>=120&&!self.last_exhausted,
+                Attack::Mend|Attack::Bulwark=>self.tactic==Tactic::Reel&&quality>=120&&!self.last_exhausted,
+                Attack::DragonCrush=>self.tactic==Tactic::Brace&&quality>=110,
+                Attack::Mirror=>self.tactic==Tactic::Release,
+                Attack::StormRend=>self.tactic==Tactic::Release||(self.tactic==Tactic::Brace&&quality>=120),
             };
-            if countered{self.opening=true;self.reaction=Reaction::Countered;}
+            if countered{
+                self.opening=true;self.reaction=Reaction::Countered;
+                // The carp's downward slam can be redirected into the fish.
+                if attack==Attack::DragonCrush&&r.pulls>0{r.pulls=r.pulls.saturating_add(2);}
+            }
             else{
                 let (tension,fatigue)=match attack{
-                    Attack::Steady|Attack::Armor|Attack::Mend=>(0u8,0u8),
+                    Attack::Steady|Attack::Armor|Attack::Mend|Attack::Bulwark=>(0u8,0u8),
+                    Attack::DragonCrush=>(22,8),
+                    // Reflect only actual productive pull effort, before the cap.
+                    Attack::Mirror=>((r.pulls.min(6)*4) as u8,0),
+                    Attack::StormRend=>(20,12),
                     Attack::Surge=>(18,0),Attack::Dive=>(6,12),Attack::Lightning=>(24,8),
                     Attack::Siphon=>(10,24),Attack::Rend=>(8,0),
                 };
@@ -145,8 +156,10 @@ impl Line {
                 let reduction=(if supported{8u8}else{0}).saturating_add(if quality>0{self.attack_relief}else{0});
                 self.tension=self.tension.saturating_add(tension.saturating_sub(reduction));
                 self.endurance=self.endurance.saturating_sub(fatigue);
-                if attack==Attack::Armor{r.pulls=r.pulls.min(1);}
-                if attack==Attack::Rend{r.damage=1;}
+                if matches!(attack,Attack::Armor|Attack::Mirror|Attack::Bulwark){r.pulls=r.pulls.min(1);}
+                // Thunderjaw tears an already strained line even on a hit.
+                // Overload below is a separate, existing damage source.
+                if attack==Attack::Rend||(attack==Attack::StormRend&&self.tension>=70){r.damage=1;}
                 self.reaction=Reaction::Pressured;
             }
         }
@@ -157,8 +170,10 @@ impl Line {
     }
 }
 // One shared recovery per completed round, never per crew member and never a resurrection.
+pub fn heals_stamina(attack:Attack)->bool{matches!(attack,Attack::Mend|Attack::Bulwark)}
 pub fn recover_stamina(attack:Attack,remaining:u32,max:u32,countered:bool)->u32{
-    if attack==Attack::Mend&&remaining>0&&!countered{remaining.saturating_add(2).min(max)}else{remaining}
+    let recovery=match attack{Attack::Mend=>2,Attack::Bulwark=>3,_=>0};
+    if recovery>0&&remaining>0&&!countered{remaining.saturating_add(recovery).min(max)}else{remaining}
 }
 #[derive(Debug,PartialEq,Eq)]
 pub struct Resolution{pub pulls:u32,pub score_pct:u32,pub damage:u8}
@@ -186,6 +201,64 @@ mod tests{
         assert_eq!(recover_stamina(Attack::Mend,0,10,false),0);
         assert_eq!(recover_stamina(Attack::Mend,5,10,true),5);
         assert_eq!(recover_stamina(Attack::Rend,5,10,false),5);
+    }
+    #[test]
+    fn regional_signature_attacks_require_distinct_verified_responses(){
+        let carp=Profile::for_species(18).unwrap();
+        let mut l=Line::new(0);
+        assert_eq!(l.settle_attack(carp,Attack::DragonCrush,120,5,false).pulls,5);
+        assert_eq!((l.tension,l.endurance,l.reaction),(48,83,Reaction::Pressured));
+        let mut l=Line::new(0);l.select(Tactic::Brace);
+        assert_eq!(l.settle_attack(carp,Attack::DragonCrush,110,5,false).pulls,5);
+        assert_eq!((l.tension,l.endurance,l.reaction),(8,100,Reaction::Countered));
+        assert!(l.opening);
+        let mut l=Line::new(0);l.select(Tactic::Brace);
+        l.settle_attack(carp,Attack::DragonCrush,109,5,false);
+        assert_eq!(l.reaction,Reaction::Pressured);
+        let koi=Profile::for_species(19).unwrap();
+        let mut a=Line::new(0);let mut b=a;
+        assert_eq!(a.settle_attack(koi,Attack::Mirror,150,5,false).pulls,1);
+        assert_eq!(b.settle_attack(koi,Attack::Mirror,150,100,false).pulls,1);
+        assert_eq!((a.tension,b.tension),(46,50));
+        let mut l=Line::new(0);l.select(Tactic::Release);
+        let r=l.settle_attack(koi,Attack::Mirror,150,5,false);
+        assert_eq!((r.pulls,r.score_pct,l.reaction),(0,0,Reaction::Countered));
+        let mut l=Line::new(0);l.select(Tactic::Release);
+        l.settle_attack(koi,Attack::Mirror,0,5,false);assert!(!l.opening);
+        let jade=Profile::for_species(20).unwrap();
+        let mut l=Line::new(0);
+        assert_eq!(l.settle_attack(jade,Attack::Bulwark,119,5,false).pulls,1);
+        assert_eq!(l.reaction,Reaction::Pressured);
+        let mut l=Line::new(0);
+        assert_eq!(l.settle_attack(jade,Attack::Bulwark,120,5,false).pulls,5);
+        assert!(l.opening);
+        let mut l=Line::new(0);l.endurance=0;
+        l.settle_attack(jade,Attack::Bulwark,150,5,false);
+        assert_eq!(l.reaction,Reaction::Pressured);
+        assert!(heals_stamina(Attack::Bulwark));
+        assert_eq!(recover_stamina(Attack::Bulwark,5,10,false),8);
+        assert_eq!(recover_stamina(Attack::Bulwark,9,10,false),10);
+        assert_eq!(recover_stamina(Attack::Bulwark,5,10,true),5);
+        assert_eq!(recover_stamina(Attack::Bulwark,0,10,false),0);
+        let shark=Profile::for_species(21).unwrap();
+        let mut l=Line::new(0);l.tension=55;
+        assert_eq!(l.settle_attack(shark,Attack::StormRend,150,5,false).damage,1);
+        assert_eq!((l.tension,l.endurance),(81,79));
+        let mut l=Line::new(0);
+        assert_eq!(l.settle_attack(shark,Attack::StormRend,150,5,false).damage,0);
+        let mut l=Line::new(0);l.tension=90;l.select(Tactic::Release);
+        assert_eq!(l.settle_attack(shark,Attack::StormRend,150,5,false).damage,0);
+        assert!(l.opening);
+        let mut l=Line::new(0);l.tension=90;l.select(Tactic::Release);
+        assert_eq!(l.settle_attack(shark,Attack::StormRend,0,0,false).damage,2);
+        assert!(!l.opening);
+    }
+    #[test]
+    fn every_regional_phase_starts_its_own_signature_attack_cycle(){
+        for (species,signature) in [(18,Attack::DragonCrush),(19,Attack::Mirror),(20,Attack::Bulwark),(21,Attack::StormRend)]{
+            let p=Profile::for_species(species).unwrap();
+            for phase in 0..3{assert_eq!(p.attack(phase,2),signature);}
+        }
     }
     #[test]
     fn mythical_spool_reduces_uncountered_attack_only_on_verified_hit(){
@@ -276,14 +349,15 @@ mod tests{
                         rounds+=1;assert!(rounds<300,"species {species}, blank {blank}");l.next_round();
                         let attack=p.attack(phase,turn);turn+=1;
                         let tactic=match attack{
-                            Attack::Surge=>Tactic::Brace,
-                            Attack::Dive|Attack::Lightning=>Tactic::Release,
+                            Attack::Surge|Attack::DragonCrush=>Tactic::Brace,
+                            Attack::Dive|Attack::Lightning|Attack::Mirror|Attack::StormRend=>Tactic::Release,
+                            Attack::Bulwark if l.endurance>=6+p.intensity&&l.tension<70=>Tactic::Reel,
                             _ if l.endurance<20||l.tension>=70=>Tactic::Release,
                             _=>Tactic::Reel,
                         };l.select(tactic);
                         let r=l.settle_attack(p,attack,quality,pulls,false);
                         assert_eq!(r.damage,0,"species {species}, attack {attack:?}, blank {blank}");
-                        remaining=remaining.saturating_sub(r.pulls);
+                        remaining=recover_stamina(attack,remaining.saturating_sub(r.pulls),rule.map_or_else(||crate::balance::leviathan_pulls(phase),|r|r.pulls),l.reaction==Reaction::Countered);
                     }
                 }
             }

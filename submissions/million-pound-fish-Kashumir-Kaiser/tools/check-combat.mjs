@@ -32,7 +32,10 @@ assert.equal(new Set(COMBAT_PROFILES.map(p=>p.species)).size,37);
 for(const p of COMBAT_PROFILES){assert.equal(p.phases.length,(p.species>=17&&p.species<=21||p.species>=50&&p.species<=53)?3:1);for(const pattern of p.phases){assert(pattern.length>0);for(const attack of pattern){assert(attack!=='steady'&&Object.hasOwn(ATTACKS,attack));}}}
 assert(!validCombat({...snapshot,attack:'unknown'}));
 assert(!validCombat({...snapshot,line:{...snapshot.line,opening:'yes'}}));
-for(const attack of ['surge','dive','armor','lightning','siphon','rend','mend']){
+for(const [species,signature] of [[18,'dragon_crush'],[19,'mirror'],[20,'bulwark'],[21,'storm_rend']]){
+ const p=COMBAT_PROFILES.find(p=>p.species===species);assert(p.phases.every(phase=>phase[0]===signature));
+}
+for(const attack of Object.keys(ATTACKS).filter(a=>a!=='steady')){
   ui.begin({round:100+Object.keys(ATTACKS).indexOf(attack),combat:{...snapshot,attack}});
   assert.equal($('combat-attack').textContent,ATTACKS[attack].name);
   assert($('combat-counter').textContent.includes(ATTACKS[attack].counter));

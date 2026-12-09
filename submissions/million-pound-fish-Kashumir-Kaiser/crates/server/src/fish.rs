@@ -2204,7 +2204,7 @@ impl Fishery {
             self.out.push((m.id, json!({"type":"ended","text":if boss {"The boss snapped your line."} else {"Your line snapped."}})));
             false
         });
-        if f.attack==crate::combat::Attack::Mend{
+        if crate::combat::heals_stamina(f.attack){
             let countered=f.members.iter().any(|m|m.combat.reaction==crate::combat::Reaction::Countered);
             f.remaining=crate::combat::recover_stamina(f.attack,f.remaining,f.phase_max,countered);
         }
