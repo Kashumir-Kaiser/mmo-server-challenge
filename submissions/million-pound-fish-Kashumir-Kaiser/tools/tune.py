@@ -14,7 +14,7 @@ import shlex
 import subprocess
 import sys
 
-from bench import DEFAULT, PROFILES, runtime_setting, positive, digest
+from bench import DEFAULT, PROFILES, runtime_setting, positive, digest, read_tuning_config
 
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
@@ -320,8 +320,9 @@ def main():
     p.add_argument("--max-configs",type=positive,default=30,
                    help="exploratory configuration budget, excluding final holds")
     p.add_argument("--rounds",type=positive,default=1)
-    p.add_argument("--workers",type=positive,default=6)
-    p.add_argument("--senders",type=int,default=0)
+    p.add_argument("--config",type=Path,help="saved configuration from a previous tuning pass")
+    p.add_argument("--workers",type=positive)
+    p.add_argument("--senders",type=int)
     p.add_argument("--port",type=positive,default=7300)
     p.add_argument("--warmup",choices=["ramp","instant"],default="ramp")
     p.add_argument("--bot-threads",type=positive)
@@ -344,6 +345,16 @@ def main():
         return 0
     if not sys.platform.startswith("linux"):
         p.error("use Linux or WSL2")
+    anchor = {"settings": dict(DEFAULT), "workers": 6, "senders": 0}
+    if a.config is not None:
+        try:
+            anchor = read_tuning_config(a.config)
+        except (OSError, ValueError) as e:
+            p.error(f"cannot load --config: {e}")
+    if a.workers is None:
+        a.workers = anchor["workers"]
+    if a.senders is None:
+        a.senders = anchor["senders"]
     if a.port>65520 or a.senders<0 or a.final_secs<300:
         p.error("invalid port, sender count or final hold shorter than 300 seconds")
     if (len(set(a.seeds))!=len(a.seeds) or len(set(a.final_seeds))!=len(a.final_seeds)
@@ -363,7 +374,7 @@ def main():
                             "bot_sha256":digest(a.bot),"terrain_sha256":digest(a.terrain),
                             "allocator_sha256":digest(a.server_preload) if a.server_preload else None,
                             "note":"Fixed-population local search; not official capacity or global optimum"})
-    base=normalize({"settings":{**DEFAULT,**PROFILES[a.start_profile],**dict(a.setting)},
+    base=normalize({"settings":{**anchor["settings"],**PROFILES[a.start_profile],**dict(a.setting)},
                     "workers":a.workers,"senders":a.senders})
     results={}
     def evaluate(cfg,group):
