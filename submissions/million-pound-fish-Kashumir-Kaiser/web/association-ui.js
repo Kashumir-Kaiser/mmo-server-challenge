@@ -4,6 +4,7 @@ import {supplyById,validStock,STOCK_MAX} from './supplies-ui.js';
 export const CHAPTERS=rules.chapters,COMMISSIONS=rules.commissions;
 const U32=0xffffffff,integer=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
 export const associationWindow=tick=>Math.floor(tick/rules.window_ticks);
+export const rivalFor=(region,window)=>CHAPTERS[region]?.rivals[(window%2+region)%2];
 export const associationTitle=earned=>rules.tiers.reduce((name,t)=>earned>=t.required?t.name:name,rules.tiers[0].name);
 export function validAssociation(m){
  return !!m&&integer(m.region,4)&&integer(m.request,U32)&&integer(m.window,associationWindow(U32))&&
@@ -11,7 +12,18 @@ export function validAssociation(m){
  Array.isArray(m.rows)&&m.rows.length===5&&m.rows.every(r=>Array.isArray(r)&&r.length===6&&
  integer(r[0],1)&&integer(r[1],rules.earned_cap)&&integer(r[2],rules.mark_cap)&&r[2]<=r[1]&&
  integer(r[3],COMMISSIONS[0].goal)&&integer(r[4],COMMISSIONS[1].goal)&&integer(r[5],3)&&
- (r[0]===1||r.every(n=>n===0)));
+ (r[0]===1||r.every(n=>n===0)))&&validRival(m);
+}
+export function validRival(m){
+ const r=m.rival,d=rivalFor(m.region,m.window);
+ return !!d&&Array.isArray(r)&&r.length===4&&integer(r[0],3)&&integer(r[1],U32)&&r[2]===d.weight&&integer(r[3],65535)&&
+ (r[0]===0?r[1]===0:r[0]===1?r[1]<=r[2]:r[1]>r[2])&&(r[0]===0||m.rows[m.region][0]===1);
+}
+export function rivalState(board,inventory){
+ if(!board)return {ready:false,reason:'Reading challenge…'};
+ const row=board.rows[board.region],r=board.rival,d=rivalFor(board.region,board.window);
+ const reason=!row[0]?'Join the chapter first':!inventory?.boat?'Skiff license required':r[0]===3?'Record defeated and reward claimed':r[0]===2?(row[2]+d.reward>rules.mark_cap?'Spend some contribution marks first':'Ready to claim'):r[0]===1?'Land a heavier qualifying fish':'Ready to challenge';
+ return {ready:reason==='Ready to claim'||reason==='Ready to challenge',claim:r[0]===2,reason};
 }
 export function joinState(board,inventory){
  if(!board)return {ready:false,reason:'Reading chapter…'};
@@ -60,6 +72,12 @@ export function createAssociationUI($,send,clock=()=>performance.now()){
    button.type='button';button.textContent='Exchange marks';button.disabled=!!pending||!st.ready;button.onclick=()=>exchange(p.id);
    card.append(name,detail,button);return card;
   }));
+  const d=rivalFor(region,board?.window??associationWindow(tick)),r=board?.rival,st=rivalState(board,inventory);
+  $('association-rival-name').textContent=d.name+' · '+d.title;
+  $('association-rival-record').textContent='Record '+d.weight.toLocaleString()+' lb · Your best '+(r?.[1]??0).toLocaleString()+' lb · Lifetime wins '+(r?.[3]??0);
+  $('association-rival-detail').textContent='+'+d.reward+' marks on victory · '+st.reason;
+  $('association-rival-action').textContent=st.claim?'Claim rival victory':r?.[0]===3?'Victory claimed':r?.[0]===1?'Challenge active':'Accept challenge';
+  $('association-rival-action').disabled=!!pending||!st.ready;
   $('association-refresh').disabled=!!pending;
  }
  function ask(op,args={},message='Reading chapter…'){
@@ -70,6 +88,7 @@ export function createAssociationUI($,send,clock=()=>performance.now()){
  function refresh(){if(!active)return false;if(pending){dirty=true;return false;}lastWindow=Math.max(lastWindow,associationWindow(tick));return ask('association_board');}
  function join(){if(!joinState(board,inventory).ready)return false;return ask('join_association',{},'Enrolling…');}
  function claim(kind){const c=COMMISSIONS[kind];if(!c||!commissionState(board,c,inventory).ready)return false;return ask('claim_association',{kind,window:board.window},'Claiming contribution…');}
+ function challenge(){const st=rivalState(board,inventory);if(!st.ready)return false;return ask('rival_challenge',{window:board.window,claim:st.claim},st.claim?'Claiming rival victory…':'Accepting rival challenge…');}
  function exchange(id){const p=CHAPTERS[region]?.packs.find(p=>p.id===id);if(!p||!packState(board,p,inventory,stock).ready)return false;return ask('exchange_association',{pack:id,revision:stock.revision},'Exchanging marks…');}
  function receive(m){
   if(!active||!pending||m?.request!==pending.request||m.region!==region||!validAssociation(m))return false;
@@ -93,8 +112,8 @@ export function createAssociationUI($,send,clock=()=>performance.now()){
  }
  function close(){active=false;board=null;pending=null;dirty=false;stamp='';}
  function open(r,m,t){close();if(!CHAPTERS[r])return;active=true;region=r;inventory=m;tick=t;lastWindow=-1;refresh();update(t);}
- $('association-join').onclick=join;$('association-refresh').onclick=refresh;
- return {open,close,refresh,join,claim,exchange,receive,notice,tick:update,
+ $('association-join').onclick=join;$('association-refresh').onclick=refresh;$('association-rival-action').onclick=challenge;
+ return {open,close,refresh,join,claim,exchange,challenge,receive,notice,tick:update,
   reset(){close();stock=null;inventory=null;},
   inventory(m){inventory=m;render();},
   supplies(s){if(!validStock(s)||stock&&s.revision<stock.revision)return false;stock=s;render();return true;}
