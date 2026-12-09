@@ -3,6 +3,10 @@ name = "tide-server"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+devtools = []
+
 [dependencies]
 tide = { path = "../common" }
 mio = { version = "1", features = ["os-poll", "net"] }
