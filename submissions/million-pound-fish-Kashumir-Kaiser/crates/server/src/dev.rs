@@ -6,7 +6,7 @@ pub fn enabled()->bool{ENABLED.load(Ordering::Relaxed)}
 
 #[derive(Clone,Copy,serde::Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum Preset{Everything,Progression,Fresh,Bosses}
+pub enum Preset{Everything,Progression,Fresh,Bosses,Ascended,Prestige}
 
 // A local player's movement multiplier; ordinary core movement is untouched.
 pub const SPEEDS:[u8;5]=[1,2,4,8,16];

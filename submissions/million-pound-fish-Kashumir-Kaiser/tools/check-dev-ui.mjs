@@ -11,9 +11,13 @@ assert(!canDevJump(255,{boat:true,deep:true}));assert(!canDevJump('1',{boat:true
 for(let layer=0;layer<=3;layer++){
  assert(canDevPreset('everything',layer));
  assert(canDevPreset('bosses',layer));
+ assert(canDevPreset('ascended',layer));
+ assert(canDevPreset('prestige',layer));
+ assert(!canDevPreset('ascended',layer,false));
+ assert(!canDevPreset('prestige',layer,false));
  assert.equal(canDevPreset('fresh',layer),layer===0);
  assert.equal(canDevPreset('progression',layer),layer!==2);
  assert(!canDevPreset('everything',layer,false));
 }
 assert(!canDevPreset('unknown',0));
-console.log('All 14 developer destinations and 4 preset availability gates passed.');
+console.log('All 26 developer destinations and 6 preset availability gates passed.');

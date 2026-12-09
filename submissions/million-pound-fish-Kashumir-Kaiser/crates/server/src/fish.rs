@@ -407,6 +407,31 @@ impl Gear {
         g.dev_supplies();
         g
     }
+    #[cfg(feature="devtools")]
+    fn dev_ascended()->Self{
+        let mut g=Self::dev_everything();
+        g.legendary=crate::legendary::Book::dev_mastered();
+        g
+    }
+    #[cfg(feature="devtools")]
+    fn dev_prestige()->Self{
+        let mut g=Self::dev_ascended();
+        // Seed prerequisites only in the isolated local test build. The
+        // player must still start and complete new prestige cycles normally.
+        for id in 1..=4{
+            let b=crate::bosses::definition(id).expect("dev guardian");
+            assert!(g.bosses.award_ascended(b,&mut g.cash,&mut g.regional_parts[(id-1) as usize]));
+        }
+        let proof=crate::progression::Credit{species:crate::species::LEVIATHAN,weight:1_000_000,role:1,score:150,total:150,won:true,owner_won:true,discovery:false};
+        assert!(g.crown.credit_solo(proof,true));
+        g.crown.claim(&g.progression,g.bosses.ascended(),true,&mut g.cash,&mut g.material,&mut g.regional_parts).expect("dev crown");
+        let learned=g.learned_skills();
+        for id in 1..=crate::mastery_collections::COUNT as u8{
+            g.mastery_collections.claim(id,&g.progression,learned,true,&mut g.cash,&mut g.material,&mut g.regional_parts).expect("dev collection");
+        }
+        g.dev_supplies();
+        g
+    }
     fn can_hunt(&self,h:&crate::roamers::Hunt)->Result<(),&'static str>{
         crate::roamers::can_hunt(h,self.first_fish==FirstFish::Complete,self.progression.rank,self.blank,self.line,self.bosses.cleared(),self.progression.school_tier(h.region))
     }
@@ -1243,6 +1268,8 @@ impl Fishery {
                 let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;let contracts=std::mem::take(&mut g.contracts);let trade_rate=g.trade_rate;let safety=std::mem::take(&mut g.safety);let guild_account=std::mem::take(&mut g.guild_account);
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
+                    Preset::Ascended=>Gear::dev_ascended(),
+                    Preset::Prestige=>Gear::dev_prestige(),
                     Preset::Progression=>Gear::dev_progression(),
                     Preset::Fresh=>Gear::default(),
                     Preset::Bosses=>unreachable!(),
@@ -1252,6 +1279,8 @@ impl Fishery {
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
                 self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
+                    Preset::Ascended=>"Dev: All legendary mastery seals earned; ascended challenges and their rewards are available.",
+                    Preset::Prestige=>"Dev: Sovereign and mastery codices claimed; prestige cycles are available from level zero.",
                     Preset::Progression=>"Dev: Funded skiff account; school quests, gear and discoveries reset.",
                     Preset::Fresh=>"Dev: Fresh player progression restored.",
                     Preset::Bosses=>unreachable!(),
@@ -5305,10 +5334,54 @@ mod tests {
         normal.act(1,dock(),None,Action::DevPreset{preset:Preset::Everything},0,false,&mut rng);
         assert!(!normal.boat(1));assert_eq!(normal.accounts[&normal.tokens[&1]].cash,0);
     }
+    #[cfg(feature="devtools")]
+    #[test]
+    fn dev_endgame_presets_unlock_the_correct_gates_without_preclaiming_the_target(){
+        use crate::dev::Preset;
+        let mut game=Fishery{dev_mode:true,..Fishery::default()};
+        let mut rng=SplitMix64(771);
+        let at=dock();
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        assert_eq!(game.accounts[&key].legendary.titles(),0);
+        game.act(1,at,None,Action::DevPreset{preset:Preset::Ascended},1,false,&mut rng);
+        {
+            let g=&game.accounts[&key];
+            assert_eq!(g.legendary.titles(),255);
+            assert_eq!(g.bosses.ascended(),0);
+            assert_eq!(g.bosses.ready(),[0;4]);
+            for id in 1..=4{assert!(g.ascended_gate(crate::bosses::definition(id).unwrap()).is_ok());}
+            assert_eq!(g.mastery_collections.claimed(),0);
+            assert!(!Fishery::prestige_ready(g));
+        }
+        game.act(1,at,None,Action::DevPreset{preset:Preset::Prestige},2,false,&mut rng);
+        {
+            let g=&game.accounts[&key];
+            assert_eq!(g.legendary.titles(),255);
+            assert_eq!(g.bosses.ascended(),15);
+            assert_eq!(g.crown.mask(&g.progression,15,true),31);
+            assert_eq!(g.mastery_collections.claimed(),127);
+            assert_eq!(g.prestige.snapshot(),(0,false,0,0,0,0,0,0,0));
+            assert!(Fishery::prestige_ready(g));
+            assert_eq!((g.cash,g.material,g.regional_parts),(1_000_000,10_000,[1_000;4]));
+        }
+        game.act(1,at,None,Action::PrestigeStart{generation:0,request:1},3,false,&mut rng);
+        assert_eq!(game.accounts[&key].prestige.ticket(),Some(1));
+        game.act(1,at,None,Action::PrestigeClaim{generation:1,request:2},24,false,&mut rng);
+        assert_eq!(game.accounts[&key].prestige.ticket(),Some(1));
+        game.disconnect(1);
+        game.act(2,at,None,Action::Resume{token:Some(key.clone())},25,false,&mut rng);
+        assert_eq!(game.accounts[&key].prestige.ticket(),Some(1));
+        game.act(2,at,None,Action::DevPreset{preset:Preset::Everything},26,false,&mut rng);
+        assert_eq!(game.accounts[&key].legendary.titles(),0);
+        assert_eq!(game.accounts[&key].prestige.ticket(),None);
+    }
     #[cfg(not(feature="devtools"))]
     #[test]
     fn normal_binary_rejects_developer_operations(){
         assert!(command(br#"{"op":"dev_preset","preset":"everything"}"#).is_none());
+        assert!(command(br#"{"op":"dev_preset","preset":"ascended"}"#).is_none());
+        assert!(command(br#"{"op":"dev_preset","preset":"prestige"}"#).is_none());
         assert!(command(br#"{"op":"dev_jump","destination":1}"#).is_none());
         assert!(command(br#"{"op":"dev_speed","multiplier":16}"#).is_none());
     }

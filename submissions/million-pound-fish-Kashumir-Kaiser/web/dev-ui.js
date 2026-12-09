@@ -21,7 +21,7 @@ export function canDevJump(destination,inventory){
 export function canDevPreset(preset,layer,available=true){
  if(!available)return false;
  switch(preset){
-  case 'everything':case 'bosses':return true;
+  case 'everything':case 'bosses':case 'ascended':case 'prestige':return true;
   case 'fresh':return layer===0;
   case 'progression':return layer!==2;
   default:return false;
