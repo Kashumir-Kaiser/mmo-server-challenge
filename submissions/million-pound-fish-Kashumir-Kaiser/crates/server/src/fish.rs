@@ -545,6 +545,58 @@ impl CrewPlan {
     fn as_slice(&self) -> &[[u32;2]] { &self.rows[..self.len] }
 }
 
+// Tokens remain the persistent identity for social systems. Sessions cache
+// a stable integer slot, avoiding a second string hash on hot gear access.
+#[derive(Default)]
+struct Accounts {
+    by_token: HashMap<String, usize>,
+    rows: Vec<Gear>,
+    online: Vec<bool>,
+}
+impl Accounts {
+    fn slot(&self, key: &str) -> Option<usize> { self.by_token.get(key).copied() }
+    fn insert(&mut self, key: String, gear: Gear) -> usize {
+        let slot = self.rows.len();
+        assert!(self.by_token.insert(key,slot).is_none(), "duplicate account token");
+        self.rows.push(gear);
+        self.online.push(false);
+        slot
+    }
+    fn get<K: AsRef<str> + ?Sized>(&self, key: &K) -> Option<&Gear> {
+        self.slot(key.as_ref()).map(|slot| &self.rows[slot])
+    }
+    fn get_mut<K: AsRef<str> + ?Sized>(&mut self, key: &K) -> Option<&mut Gear> {
+        let slot = self.slot(key.as_ref())?;
+        Some(&mut self.rows[slot])
+    }
+}
+impl<K: AsRef<str> + ?Sized> std::ops::Index<&K> for Accounts {
+    type Output = Gear;
+    fn index(&self, key: &K) -> &Gear { self.get(key).expect("account token") }
+}
+struct SessionKey {
+    token: String,
+    slot: usize,
+}
+#[derive(Default)]
+struct Sessions(HashMap<u32, SessionKey>);
+impl Sessions {
+    fn get(&self, id: &u32) -> Option<&String> { self.0.get(id).map(|s| &s.token) }
+    #[inline]
+    fn get_slot(&self, id: &u32) -> Option<usize> { self.0.get(id).map(|s| s.slot) }
+    #[inline]
+    fn slot(&self, id: &u32) -> usize { self.0[id].slot }
+    fn contains_key(&self, id: &u32) -> bool { self.0.contains_key(id) }
+    fn insert(&mut self, id: u32, token: String, slot: usize) {
+        assert!(self.0.insert(id, SessionKey {token,slot}).is_none(), "duplicate session");
+    }
+    fn remove(&mut self, id: &u32) -> Option<SessionKey> { self.0.remove(id) }
+}
+impl std::ops::Index<&u32> for Sessions {
+    type Output = String;
+    fn index(&self, id: &u32) -> &String { &self.0[id].token }
+}
+
 #[derive(Default)]
 pub struct Fishery {
     fights: HashMap<u32, Fight>,
@@ -558,7 +610,7 @@ pub struct Fishery {
     // Last successfully landed sighting per species; retained across account reconnects.
     roamer_claimed:[Option<u32>;4],
     deadlines: BTreeMap<(u32, u64), u32>,
-    accounts: HashMap<String, Gear>,
+    accounts: Accounts,
     parties:crate::party::Book,
     guilds:crate::guild::Book,
     chat_budget:crate::chat::Budget,
@@ -567,20 +619,13 @@ pub struct Fishery {
     rankings:crate::ranking::Book,
     next_charter:u32,
     trades:crate::trade::Book,
-    tokens: HashMap<u32, String>,
-    online: HashSet<String>,
+    tokens: Sessions,
+    random: Option<std::fs::File>,
     waiting: HashSet<u32>,
     #[cfg(feature="devtools")]
     dev_mode:bool,
 }
 
-fn token() -> String {
-    let mut buf = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .expect("OS random");
-    encode_token(buf)
-}
 // Keep the exact lowercase 32-character token encoding without 16 temporary Strings.
 fn encode_token(raw: [u8; 16]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -955,15 +1000,15 @@ impl Fishery {
         self.roles.get(&id).map_or(0, |m| m.1)
     }
     pub fn boat(&self, id: u32) -> bool {
-        self.tokens.get(&id).and_then(|t| self.accounts.get(t))
+        self.tokens.get_slot(&id).map(|slot| &self.accounts.rows[slot])
             .is_some_and(|g| g.first_fish == FirstFish::Complete)
     }
     pub fn deep(&self, id: u32) -> bool {
-        self.tokens.get(&id).and_then(|t| self.accounts.get(t))
+        self.tokens.get_slot(&id).map(|slot| &self.accounts.rows[slot])
             .is_some_and(|g| g.first_fish == FirstFish::Complete && g.blank > 0)
     }
     pub fn ferry(&self,id:u32)->bool{
-        self.tokens.get(&id).and_then(|t|self.accounts.get(t)).is_some_and(|g|g.ferry_ticket.is_some())
+        self.tokens.get_slot(&id).map(|slot| &self.accounts.rows[slot]).is_some_and(|g|g.ferry_ticket.is_some())
     }
     fn ignored_pair(&self,a:u32,b:u32)->bool{
         let (Some(ka),Some(kb))=(self.tokens.get(&a),self.tokens.get(&b))else{return true;};
@@ -979,7 +1024,7 @@ impl Fishery {
         if let Some(k)=self.tokens.get(&to){self.accounts.get_mut(k).unwrap().safety.received(tick);}
     }
     fn safety_board(&mut self,id:u32,request:u32,message:Option<&str>){
-        let s=&self.accounts[&self.tokens[&id]].safety;
+        let s=&self.accounts.rows[self.tokens.slot(&id)].safety;
         self.out.push((id,json!({"type":"safety_board","request":request,"revision":s.revision,"invites":s.invites,"local_chat":s.local_chat,"ignored":s.ignored,"message":message})));
     }
     fn chat_reject(&mut self,id:u32,request:u32,reason:&str){
@@ -1067,11 +1112,11 @@ impl Fishery {
     fn begin_duel(&mut self,owner:u32,rival:u32,place:Place,tick:u32,rng:&mut SplitMix64){
         let members=[owner,rival].into_iter().enumerate().map(|(i,id)|Member{
             id,role:if i==0{1}else{3},score:0,answer:None,breaks:0,misses:0,guard_used:false,applied_skills:0,contract_phases:0,
-            skills:Default::default(),combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),recovery:crate::supplies::Uses::with_bonus(0),
+            skills:Default::default(),combat:self.accounts.rows[self.tokens.slot(&id)].combat_line(place.layer),recovery:crate::supplies::Uses::with_bonus(0),
         }).collect();
         for (id,role) in [(owner,1),(rival,3)]{
             self.cancel_trade(id,"Trade cancelled by duel.");
-            self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
+            (&mut self.accounts.rows[self.tokens.slot(&id)]).duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
         let f=Fight{owner,line:self.next_round+1,cast_tick:tick,access:Access::Competitive,duel:true,tournament:None,ranking:None,contract:None,mastery_phases:None,ascended:false,party:None,guild:None,prestige:None,place,members,
@@ -1087,7 +1132,7 @@ impl Fishery {
         let a=&f.members[0];let b=&f.members[1];
         let outcomes=if completed{crate::duel::result(a.score,b.score,(crate::duel::ROUNDS as u8).saturating_sub(a.misses),(crate::duel::ROUNDS as u8).saturating_sub(b.misses))}else{[Outcome::Incomplete;2]};
         for (i,m) in f.members.iter().enumerate(){
-            let other=&f.members[1-i];let record=&mut self.accounts.get_mut(&self.tokens[&m.id]).unwrap().duel;
+            let other=&f.members[1-i];let record=&mut (&mut self.accounts.rows[self.tokens.slot(&m.id)]).duel;
             record.finish(outcomes[i]);
             self.roles.remove(&m.id);self.changed.push(m.id);
             self.out.push((m.id,json!({"type":"duel_result","line":f.line,"opponent":other.id,"outcome":outcomes[i],"score":m.score,"opponent_score":other.score,"completed":completed,"record":record.row()})));
@@ -1128,7 +1173,7 @@ impl Fishery {
         self.out.emit(id, NoticeMessage { tag: "notice", text })
     }
     fn inventory(&mut self, id: u32) {
-        let g = &self.accounts[&self.tokens[&id]];
+        let g = &self.accounts.rows[self.tokens.slot(&id)];
         let quests=g.master_quests.snapshot(g.quest_gear());
         // Keep the two messages in the original order and within REL_MAX.
         self.out.emit(id, QuestRows { tag: "tide_contracts", rows: &quests[crate::quest::BASE_COUNT..] });
@@ -1148,39 +1193,39 @@ impl Fishery {
         });
     }
     fn ecology(&mut self,id:u32){
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         self.out.push((id,json!({"type":"ecology","seen":g.ecology_seen,"field_seen":g.field_seen,"grounds":g.secret_grounds})));
     }
     fn skiff(&mut self,id:u32){
-        let record=self.accounts[&self.tokens[&id]].skiff.snapshot();
+        let record=self.accounts.rows[self.tokens.slot(&id)].skiff.snapshot();
         self.out.emit(id,RecordMessage{tag:"skiff",record:record});
     }
     fn relics(&mut self,id:u32){
-        let record=self.accounts[&self.tokens[&id]].tackle.relic_snapshot();
+        let record=self.accounts.rows[self.tokens.slot(&id)].tackle.relic_snapshot();
         self.out.emit(id,RecordMessage{tag:"relics",record:record});
     }
     fn legendary_titles(&mut self,id:u32){
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         self.out.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended(),"career_title":g.career.active(),"mastery_collections":g.mastery_collections.claimed(),"crown":g.crown.mask(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete)})));
     }
     fn legendary_board(&mut self,id:u32,t:&crate::legendary::Trial,request:u32){
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         self.out.push((id,json!({"type":"legendary_board","guest":t.guest,"request":request,"state":g.legendary.state(t,g.legendary_gate(t))})));
     }
     fn tavern_intel(&mut self,id:u32){
-        let charts=self.accounts[&self.tokens[&id]].tavern.charts();
+        let charts=self.accounts.rows[self.tokens.slot(&id)].tavern.charts();
         self.out.push((id,json!({"type":"tavern_intel","charts":charts})));
     }
     fn tavern_board(&mut self,id:u32,d:&crate::tavern::Inn,request:u32,tick:u32){
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         self.out.push((id,json!({"type":"tavern_board","inn":d.id,"request":request,"window":crate::tavern::window(tick),"standing":g.village.standing()[d.region as usize],"charts":g.tavern.charts(),"grounds":g.secret_grounds,"served":g.tavern.served(d.region,tick),"favor":g.tavern.favor_row(d.id)})));
     }
     fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing(),"rival":g.association.rival_row(region,tick)})));
     }
     fn trade_wallet(&self,id:u32)->crate::trade::Wallet<'_>{
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         crate::trade::Wallet{cash:g.cash,materials:g.material,revision:g.bag_revision,bag:&g.bag}
     }
     fn trade_state(&mut self,id:u32,request:Option<u32>,tick:u32,message:Option<&str>){
@@ -1216,7 +1261,7 @@ impl Fishery {
         // Both deltas were checked against the same worker-owned snapshot.
         // The worker is single-threaded; no commands interleave the two writes.
         for (id,d) in s.players.into_iter().zip(deltas){
-            let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+            let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
             if let Some(slot)=d.remove{g.bag.remove(slot);}
             if let Some(item)=d.incoming{g.bag.push(item);}
             g.bag_revision=d.revision;g.cash=d.cash;g.material=d.materials;
@@ -1311,46 +1356,46 @@ impl Fishery {
     }
     fn festival_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let Some(s)=crate::festival::schedule(region,tick)else{return;};
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         self.out.push((id,json!({"type":"festival_board","region":region,"request":request,"window":s.window,"active":s.active,"row":g.festivals.row(region,tick),"standing":g.village.standing()[region as usize]})));
     }
     fn starter_board(&mut self,id:u32,village:u8,request:u32,tick:u32){
-        let g=&self.accounts[&self.tokens[&id]];let w=crate::starter_economy::window(tick);
+        let g=&self.accounts.rows[self.tokens.slot(&id)];let w=crate::starter_economy::window(tick);
         self.out.push((id,json!({"type":"starter_board","village":village,"request":request,"window":w,"row":g.starter.row(village,w)})));
     }
     fn village_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
-        let book=&self.accounts[&self.tokens[&id]].village;let window=crate::village::window(tick);
+        let book=&self.accounts.rows[self.tokens.slot(&id)].village;let window=crate::village::window(tick);
         self.out.push((id,json!({"type":"village_board","region":region,"request":request,"window":window,"standing":book.standing(),"claimed":book.claimed(region,window)})));
     }
     fn voyage_board(&mut self,id:u32,request:u32,tick:u32){
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         self.out.push((id,json!({"type":"voyage_board","request":request,"tick":tick,"licensed":g.first_fish==FirstFish::Complete,"rows":g.voyages.rows(tick)})));
     }
     fn prestige_ready(g:&Gear)->bool{g.first_fish==FirstFish::Complete&&g.crown.mask(&g.progression,g.bosses.ascended(),true)==31&&g.mastery_collections.claimed()==127}
     fn prestige_board(&mut self,id:u32,request:u32,message:Option<&str>){
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         self.out.push((id,json!({"type":"prestige_board","request":request,"qualified":Self::prestige_ready(g),"record":g.prestige.snapshot(),"message":message})));
     }
     fn career_board(&mut self,id:u32,request:u32){
-        let g=&self.accounts[&self.tokens[&id]];
+        let g=&self.accounts.rows[self.tokens.slot(&id)];
         let totals=crate::career::Totals::from_records(&g.records,g.bosses.ascended());
         self.out.push((id,json!({"type":"career_board","request":request,"licensed":g.first_fish==FirstFish::Complete,"progress":g.career.progress(totals),"claimed":g.career.claimed(),"active":g.career.active(),"revision":g.career.revision()})));
     }
     fn atlas_records(&mut self,id:u32,region:u8,request:u32){
         if region>=6{return;}
-        let book=&self.accounts[&self.tokens[&id]].records;
+        let book=&self.accounts.rows[self.tokens.slot(&id)].records;
         self.out.push((id,json!({"type":"atlas_records","region":region,"request":request,"rows":book.rows(region),"counts":book.counts(),"claimed":book.claimed(),"summary":book.summary()})));
     }
     fn spirit(&mut self,id:u32){
-        let record=self.accounts[&self.tokens[&id]].spirit.snapshot();
+        let record=self.accounts.rows[self.tokens.slot(&id)].spirit.snapshot();
         self.out.emit(id,RecordMessage{tag:"spirit",record:record});
     }
     fn supplies(&mut self,id:u32){
-        let stock=self.accounts[&self.tokens[&id]].supplies.snapshot();
+        let stock=self.accounts.rows[self.tokens.slot(&id)].supplies.snapshot();
         self.out.emit(id,RecordMessage{tag:"supplies",record:stock});
     }
     fn progression(&mut self, id: u32) {
-        let p=&self.accounts[&self.tokens[&id]].progression;
+        let p=&self.accounts.rows[self.tokens.slot(&id)].progression;
         self.out.emit(id, RecordMessage { tag: "progression", record: p });
     }
     fn skill_snapshot(round:u64,m:&Member,g:&Gear)->SkillMessage {
@@ -1416,7 +1461,7 @@ impl Fishery {
             && f.mastery_phases.is_none() && f.combat.is_none();
         let mut common:Option<Vec<u8>>=None;
         for (i,m) in f.members.iter().enumerate() {
-            let g=&self.accounts[&self.tokens[&m.id]];
+            let g=&self.accounts.rows[self.tokens.slot(&m.id)];
             if common.is_some() {
                 let bytes=if i+1==f.members.len() { common.take().unwrap() }
                     else { common.as_ref().unwrap().clone() };
@@ -1472,7 +1517,7 @@ impl Fishery {
         let msg = json!({"type":"fight","owner":f.owner,"members":ranks,"round":f.round,"seed":f.seed,"kind":f.kind,"phase":f.phase,"start":f.start,"end":f.end,"remaining":f.remaining,"weight":f.weight,"species":f.species,"boss":crate::bosses::by_species(f.species).map_or(0,|b|b.id)});
         let plan=Self::legacy_crew_plan(f);
         for m in &f.members {
-            let g=&self.accounts[&self.tokens[&m.id]];
+            let g=&self.accounts.rows[self.tokens.slot(&m.id)];
             let mut personal=msg.clone();
             if m.role!=3{if let Some(plan)=&plan{personal["crew_plan"]=json!(plan);}}
             if f.access!=Access::Public{personal["access"]=json!(f.access);personal["line"]=json!(f.line);}
@@ -1492,7 +1537,7 @@ impl Fishery {
         self.next_round += 1;
         f.round = self.next_round;
         if f.duel{f.kind=crate::duel::CHECKS[(crate::duel::ROUNDS-f.remaining) as usize];}else{
-            let gear = self.accounts.get_mut(&self.tokens[&f.owner]).unwrap();
+            let gear = (&mut self.accounts.rows[self.tokens.slot(&f.owner)]);
             f.kind = gear.next_check(rng);
         }
         f.seed = rng.below(match f.kind { 0 => 64, 2 => 729, 3 | 4 => 65536, _ => unreachable!("retired check kind") }) as u16;
@@ -1521,36 +1566,42 @@ impl Fishery {
         // The world handles chat via its separately bounded submission path.
         if matches!(&action,Action::Chat{..}){return;}
         if !self.tokens.contains_key(&id) {
-            if let Action::Resume { token: Some(key) } = &action {
-                if self.online.contains(key) {
+            let requested = match &action {
+                Action::Resume { token: Some(key) } => Some(key),
+                _ => None,
+            };
+            let restored = requested.and_then(|key| self.accounts.slot(key));
+            if requested.is_some() {
+                if restored.is_some_and(|slot| self.accounts.online[slot]) {
                     self.waiting.insert(id);
                     self.out.push((id, json!({"type":"busy"})));
                     return;
                 }
                 self.waiting.remove(&id);
             }
-            if self.waiting.contains(&id) {
-                return;
-            }
+            if self.waiting.contains(&id) { return; }
 
-            let restored = match &action {
-                Action::Resume { token: Some(t) }
-                    if self.accounts.contains_key(t) && !self.online.contains(t) =>
-                {
-                    Some(t.clone())
-                }
-                _ => None,
+            let (key, slot) = if let Some(slot) = restored {
+                (requested.expect("resume token").clone(), slot)
+            } else {
+                // Reuse OS entropy descriptor; never alias a saved account
+                // even in the extremely unlikely event of a token collision.
+                let key = loop {
+                    let mut buf=[0u8;16];
+                    self.random.get_or_insert_with(|| std::fs::File::open("/dev/urandom").expect("OS random"))
+                        .read_exact(&mut buf).expect("OS random");
+                    let key=encode_token(buf);
+                    if self.accounts.slot(&key).is_none() { break key; }
+                };
+                #[cfg(not(feature="devtools"))]
+                let gear=Gear::default();
+                #[cfg(feature="devtools")]
+                let gear=if self.dev_mode {Gear::dev_everything()} else {Gear::default()};
+                let slot=self.accounts.insert(key.clone(),gear);
+                (key,slot)
             };
-            let key = restored.unwrap_or_else(token);
-            #[cfg(not(feature="devtools"))]
-            self.accounts.entry(key.clone()).or_default();
-            #[cfg(feature="devtools")]
-            {
-                let dev_mode=self.dev_mode;
-                self.accounts.entry(key.clone()).or_insert_with(||if dev_mode{Gear::dev_everything()}else{Gear::default()});
-            }
-            self.online.insert(key.clone());
-            self.tokens.insert(id, key.clone());
+            self.accounts.online[slot]=true;
+            self.tokens.insert(id,key.clone(),slot);
             self.out.push((id, json!({"type":"token","token":key})));
             // Only an existing party generates a reconnect push. Solo accounts
             // get their first party snapshot on demand when opening the social UI.
@@ -1586,7 +1637,7 @@ impl Fishery {
             }
             Action::DuelBoard{request}=>self.duel_board(id,Some(request),tick,None),
             Action::DuelInvite{target,request}=>{
-                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.invite(tick){return self.duel_board(id,Some(request),tick,Some("Wait five seconds between duel requests."));}
+                if !(&mut self.accounts.rows[self.tokens.slot(&id)]).duel.invite(tick){return self.duel_board(id,Some(request),tick,Some("Wait five seconds between duel requests."));}
                 if !self.can_invite(id,target,tick)||!self.duel_pair(id,place,target,target_place,tick){return self.duel_board(id,Some(request),tick,Some("Both anglers must accept invitations, be eligible and nearby."));}
                 match self.duels.invite(id,target,tick){
                     Ok(_)=>{self.received_invite(target,tick);self.duel_board(target,None,tick,Some("A nearby angler challenges you."));self.duel_board(id,Some(request),tick,Some("Duel invitation sent."));}
@@ -1611,7 +1662,7 @@ impl Fishery {
             }
             Action::GuildBoard{request}|Action::GuildCreate{request,..}|Action::GuildInvite{request,..}|Action::GuildAnswer{request,..}|Action::GuildManage{request,..}|Action::GuildClaim{request,..}=>{
                 let write=!matches!(&action,Action::GuildBoard{..});
-                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().guild_account.allow(tick,write){
+                if !(&mut self.accounts.rows[self.tokens.slot(&id)]).guild_account.allow(tick,write){
                     return self.guild_state(id,Some(request),Some("Wait one second before another guild request."));
                 }
                 if !write{return self.guild_state(id,Some(request),None);}
@@ -1693,7 +1744,7 @@ impl Fishery {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
                 }
-                let p=&mut self.accounts.get_mut(&self.tokens[&id]).unwrap().progression;
+                let p=&mut (&mut self.accounts.rows[self.tokens.slot(&id)]).progression;
                 if let Err(reason)=p.set_stance(revision,school){
                     self.progression(id);
                     return self.notice(id,&format!("Rank: {reason}"));
@@ -1705,7 +1756,7 @@ impl Fishery {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
                 }
-                let p=&mut self.accounts.get_mut(&self.tokens[&id]).unwrap().progression;
+                let p=&mut (&mut self.accounts.rows[self.tokens.slot(&id)]).progression;
                 if let Err(reason)=p.set_build(revision,attributes,place.shop()||place.village_head()) {
                     self.progression(id);
                     return self.notice(id,&format!("Rank: {reason}"));
@@ -1717,7 +1768,7 @@ impl Fishery {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
                 }
-                let p=&mut self.accounts.get_mut(&self.tokens[&id]).unwrap().progression;
+                let p=&mut (&mut self.accounts.rows[self.tokens.slot(&id)]).progression;
                 if let Err(reason)=p.breakthrough(rank) {
                     return self.notice(id,&format!("Rank: {reason}"));
                 }
@@ -1733,7 +1784,7 @@ impl Fishery {
                 if matches!(preset,Preset::Fresh)&&place.layer!=0{return self.notice(id,"Dev: Jump to Ternhaven before resetting to a new player.");}
                 if matches!(preset,Preset::Progression)&&place.layer==2{return self.notice(id,"Dev: Surface or jump to a harbor before resetting progression.");}
                 self.cancel_trade(id,"Trade cancelled by developer reset.");
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if matches!(preset,Preset::Bosses){
                     g.bosses=crate::bosses::Record::default();
                     self.inventory(id);self.legendary_titles(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
@@ -1765,7 +1816,7 @@ impl Fishery {
                 if !self.dev_mode{return;}
                 // Only the dev simulation path moves the player; this merely
                 // cancels any stale ferry ticket after that validated move.
-                self.accounts.get_mut(&self.tokens[&id]).unwrap().ferry_ticket=None;
+                (&mut self.accounts.rows[self.tokens.slot(&id)]).ferry_ticket=None;
                 self.inventory(id);self.notice(id,"Dev: Arrived at test location.");
             }
             #[cfg(feature="devtools")]
@@ -1774,7 +1825,7 @@ impl Fishery {
                 if !place.village_head() {
                     return self.notice(id, "Speak to a village head on the village green.");
                 }
-                let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g = (&mut self.accounts.rows[self.tokens.slot(&id)]);
                 g.first_fish = match (g.first_fish, turn_in) {
                     (FirstFish::Available, false) if g.landed || !g.bag.is_empty() => FirstFish::Ready,
                     (FirstFish::Available, false) => FirstFish::Active,
@@ -1794,7 +1845,7 @@ impl Fishery {
                 if !place.still||self.roles.contains_key(&id)||!crate::quest::near(m,place.x,place.y,place.layer) {
                     return self.notice(id,"School training: Stand beside the master on foot.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if g.first_fish!=FirstFish::Complete{
                     return self.notice(id,"School training: Earn your skiff license first.");
                 }
@@ -1816,7 +1867,7 @@ impl Fishery {
             }
             Action::ClaimMasteryCollection{collection,request}=>{
                 let result={
-                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                     if !g.mastery_collections.allow(tick){Err("Wait one second before another claim.")}
                     else if !place.still||self.roles.contains_key(&id){Err("Stand still outside a fishing encounter.")}
                     else{
@@ -1825,16 +1876,16 @@ impl Fishery {
                     }
                 };
                 if result.is_ok(){self.inventory(id);self.legendary_titles(id);}
-                let claimed=self.accounts[&self.tokens[&id]].mastery_collections.claimed();
+                let claimed=self.accounts.rows[self.tokens.slot(&id)].mastery_collections.claimed();
                 let (ok,message)=match result{Ok(())=>(true,"Mastery collection seal and reward claimed."),Err(reason)=>(false,reason)};
                 self.out.push((id,json!({"type":"mastery_collection_result","request":request,"collection":collection,"claimed":claimed,"ok":ok,"message":message})));
             }
             Action::PrestigeBoard{request}|Action::PrestigeStart{request,..}|Action::PrestigeClaim{request,..}=>{
                 let write=!matches!(&action,Action::PrestigeBoard{..});
-                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().prestige.allow(tick,write){return self.prestige_board(id,request,Some("Wait one second before another request."));}
+                if !(&mut self.accounts.rows[self.tokens.slot(&id)]).prestige.allow(tick,write){return self.prestige_board(id,request,Some("Wait one second before another request."));}
                 if !write{return self.prestige_board(id,request,None);}
                 if !place.still||self.roles.contains_key(&id){return self.prestige_board(id,request,Some("Stand still outside fishing."));}
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let qualified=Self::prestige_ready(g);
                 let result=match action{
                     Action::PrestigeStart{generation,..}=>g.prestige.start(generation,qualified),
@@ -1848,7 +1899,7 @@ impl Fishery {
                 if !place.still||self.roles.contains_key(&id){
                     self.legendary_titles(id);return self.notice(id,"Crown: Stand still outside a fishing encounter.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let result=g.crown.claim(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete,&mut g.cash,&mut g.material,&mut g.regional_parts);
                 if result.is_ok(){self.inventory(id);}
                 self.legendary_titles(id);
@@ -1860,7 +1911,7 @@ impl Fishery {
                 if !crate::quest::near(m,place.x,place.y,place.layer){return self.notice(id,"Legendary trial: Speak to the correct guest.");}
                 if let Action::LegendaryTrial{state,claim,..}=action{
                     if !place.still||self.roles.contains_key(&id){return self.notice(id,"Legendary trial: Stand still beside the guest outside fishing.");}
-                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();let gate=g.legendary_gate(t);
+                    let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);let gate=g.legendary_gate(t);
                     let result=g.legendary.act(t,gate,state,claim,&mut g.cash,&mut g.material,&mut g.regional_parts[(t.region-1) as usize]);
                     if result.is_ok()&&claim{self.inventory(id);self.legendary_titles(id);}
                     self.legendary_board(id,t,request);
@@ -1872,7 +1923,7 @@ impl Fishery {
                 if !place.still||self.roles.contains_key(&id)||!crate::quest::near(merchant,place.x,place.y,place.layer){
                     return self.notice(id,"Tackle merchant: Stand beside the merchant on foot.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if !g.master_quests.completed(crate::quest::SUPPLY_QUEST){return self.notice(id,"Tackle merchant: Complete Mountain Road Trial first.");}
                 if order!=g.supply_orders{return self.notice(id,"Tackle merchant: Stock order changed. Reopen the shop.");}
                 let Some(next)=g.supply_orders.checked_add(1)else{return self.notice(id,"Tackle merchant: Order limit reached.");};
@@ -1883,7 +1934,7 @@ impl Fishery {
                 self.inventory(id);self.notice(id,"Tackle merchant: Supply pack purchased.");
             }
             Action::Bag { page } => {
-                let bag = &self.accounts[&self.tokens[&id]].bag;
+                let bag = &self.accounts.rows[self.tokens.slot(&id)].bag;
                 let pages = bag.len().div_ceil(8).max(1);
                 let page = page.min(pages - 1);
                 let mut items=[(0u32,0u32,0u8);8];
@@ -1895,12 +1946,12 @@ impl Fishery {
             }
             Action::VoyageBoard{request}|Action::VoyageClaim{request,..}=>{
                 let claim=matches!(&action,Action::VoyageClaim{..});
-                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().voyages.allow(tick,claim){
+                if !(&mut self.accounts.rows[self.tokens.slot(&id)]).voyages.allow(tick,claim){
                     return self.notice(id,"Voyage: Wait a moment before requesting again.");
                 }
                 if let Action::VoyageClaim{slot,window,..}=action{
                     let result=if !place.still||self.roles.contains_key(&id){Err("Stand still outside an encounter.")}else{
-                        let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                        let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                         g.voyages.claim(slot,window,tick,g.first_fish==FirstFish::Complete,&mut g.cash,&mut g.material)
                     };
                     if result.is_ok(){self.inventory(id);}
@@ -1911,12 +1962,12 @@ impl Fishery {
             Action::CareerBoard{request}|Action::CareerClaim{request,..}|Action::CareerEquip{request,..}=>{
                 let write=!matches!(&action,Action::CareerBoard{..});
                 let equip=matches!(&action,Action::CareerEquip{..});
-                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().career.allow(tick,write){
+                if !(&mut self.accounts.rows[self.tokens.slot(&id)]).career.allow(tick,write){
                     return self.notice(id,"Career: Wait one second before another request.");
                 }
                 if !write{return self.career_board(id,request);}
                 let result=if !place.still||self.roles.contains_key(&id){Err("Stand still outside a fishing encounter.")}else{
-                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                     let licensed=g.first_fish==FirstFish::Complete;
                     match action{
                         Action::CareerClaim{achievement,..}=>g.career.claim(achievement,crate::career::Totals::from_records(&g.records,g.bosses.ascended()),licensed,&mut g.cash,&mut g.material),
@@ -1932,7 +1983,7 @@ impl Fishery {
             Action::ClaimCollection{collection,request,region}=>{
                 if region>=6{return self.notice(id,"Atlas: Unknown habitat.");}
                 let result=if !place.still||self.roles.contains_key(&id){Err("Stop and leave your fishing encounter first.")}else{
-                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                     if g.first_fish!=FirstFish::Complete{Err("Earn the skiff license before claiming collections.")}else{g.records.claim(collection,&mut g.cash,&mut g.material)}
                 };
                 if result.is_ok(){self.inventory(id);}
@@ -1951,7 +2002,7 @@ impl Fishery {
                 if let Some(message)=denied{self.out.push((id,json!({"type":"specialist_result","site":site,"request":request,"ok":false,"message":message})));return;}
                 let d=d.unwrap();
                 let result=(||->Result<&'static str,&'static str>{
-                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                     let license=g.first_fish==FirstFish::Complete;
                     if d.kind!=Kind::Rod&&!license{return Err("Earn your skiff license first.");}
                     match service{
@@ -2005,7 +2056,7 @@ impl Fishery {
             Action::BuyChart{inn,request}|Action::BuyInnMeal{inn,request,..}|Action::InnFavor{inn,request,..}=>{
                 let Some(d)=crate::tavern::inn(inn)else{return self.notice(id,"Inn: Unknown tavern.");};
                 if !place.still||self.roles.contains_key(&id)||!crate::tavern::near(d,place.x,place.y,place.layer){return self.notice(id,"Inn: Stand still near the innkeeper outside fishing.");}
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let license=g.first_fish==FirstFish::Complete;
                 let meal=matches!(&action,Action::BuyInnMeal{..});
                 let chart=matches!(&action,Action::BuyChart{..});
@@ -2035,7 +2086,7 @@ impl Fishery {
                 if !place.shop()||!place.still||self.roles.contains_key(&id){return self.notice(id,"Association: Stand still at the chapter market outside fishing.");}
                 let actual=crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0);
                 if region!=actual||region>=5{return self.notice(id,"Association: Visit the correct chapter market.");}
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let exchange=matches!(&action,Action::ExchangeAssociation{..});
                 let result=(||->Result<&'static str,&'static str>{
                     if g.first_fish!=FirstFish::Complete{return Err("Earn the skiff license first.");}
@@ -2066,13 +2117,13 @@ impl Fishery {
                 match action{
                     Action::TradeBoard{..}=>self.trade_state(id,Some(request),tick,None),
                     Action::TradeCreel{page,..}=>{
-                        let g=&self.accounts[&self.tokens[&id]];
+                        let g=&self.accounts.rows[self.tokens.slot(&id)];
                         let pages=g.bag.len().div_ceil(8).max(1);let page=page.min(pages-1);
                         let items=g.bag.iter().rev().skip(page*8).take(8).copied().collect::<Vec<_>>();
                         self.out.push((id,json!({"type":"trade_creel","request":request,"revision":g.bag_revision,"page":page,"pages":pages,"items":items})));
                     }
                     Action::TradeInvite{target,..}=>{
-                        let result=if !self.accounts.get_mut(&self.tokens[&id]).unwrap().trade_rate.invite(tick){Err("Wait five seconds between invitations.")}
+                        let result=if !(&mut self.accounts.rows[self.tokens.slot(&id)]).trade_rate.invite(tick){Err("Wait five seconds between invitations.")}
                         else if !self.can_invite(id,target,tick)||!self.trade_pair(id,place,target,target_place){Err("Both anglers must accept invitations, be licensed and stand nearby on land.")}
                         else{self.expire_trade(target,tick);self.trades.invite(id,target,tick).map(|_|"Trade invitation sent.")};
                         if result.is_ok(){self.received_invite(target,tick);self.trade_state(target,None,tick,Some("A nearby angler wants to trade."));}
@@ -2135,7 +2186,7 @@ impl Fishery {
                     Action::ContractPublish{party,revision,previous,contract,..}=>self.contract_publish(id,party,revision,previous,contract),
                     Action::ContractSign{party,revision,nonce,accept,..}=>self.contract_sign(id,party,revision,nonce,accept),
                     Action::ContractClaim{contract,..}=>{
-                        let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                        let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                         g.contracts.claim(contract,&mut g.cash,&mut g.material).map(|_|"Personal contract reward claimed.")
                     }
                     _=>unreachable!()
@@ -2187,7 +2238,7 @@ impl Fishery {
                 if matches!(&action,Action::FestivalBoard{..}){self.festival_board(id,region,request,tick);return;}
                 if !place.still||self.roles.contains_key(&id){return self.notice(id,"Festival: Stand still at the market outside fishing.");}
                 let deal=matches!(&action,Action::FestivalDeal{..});
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let license=g.first_fish==FirstFish::Complete;
                 let result=(||->Result<&'static str,&'static str>{
                     match action{
@@ -2220,7 +2271,7 @@ impl Fishery {
             }
             Action::StarterDelivery{village,window,introduction,revision,supply_revision,index}=>{
                 if village>=3||place.layer!=0||crate::harbor::starter_market(place.x,place.y)!=Some(village)||!place.still||self.roles.contains_key(&id){return self.notice(id,"Starter market: Stand still at the correct village market outside fishing.");}
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let result=(||->Result<bool,&'static str>{
                     if revision!=g.bag_revision{return Err("Creel changed. Select the catch again.");}
                     let next=g.bag_revision.checked_add(1).ok_or("Transaction limit reached.")?;
@@ -2251,7 +2302,7 @@ impl Fishery {
                 let region=crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0);
                 let Some((home,o))=crate::village::offer(offer)else{return self.notice(id,"Village: Unknown order.");};
                 if home!=region{return self.notice(id,"Village: Deliver to the requesting village market.");}
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let result=(||->Result<(),&'static str>{
                     if revision!=g.bag_revision{return Err("Creel changed. Select the catch again.");}
                     let next=g.bag_revision.checked_add(1).ok_or("Transaction limit reached.")?;
@@ -2266,7 +2317,7 @@ impl Fishery {
                 // Like Bag, this is a bounded read of the player's own creel.
                 // Only mutation needs a stationary market position. This
                 // avoids racing the MOVE-stop packet when opening the shop.
-                let g = &self.accounts[&self.tokens[&id]];
+                let g = &self.accounts.rows[self.tokens.slot(&id)];
                 let pages = g.bag.len().div_ceil(8).max(1);
                 let page = page.min(pages - 1);
                 let items: Vec<_> = g.bag.iter().rev().skip(page * 8).take(8).map(|&(w,v,s)|
@@ -2284,7 +2335,7 @@ impl Fishery {
                     return self.notice(id, "Ferry: Choose a different available ferry destination.");
                 }
                 let fare=crate::harbor::fare(destination);
-                let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g = (&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if g.first_fish != FirstFish::Complete {
                     return self.notice(id, "Ferry: Complete the village first-fish quest before leaving.");
                 }
@@ -2308,7 +2359,7 @@ impl Fishery {
                 self.notice(id, "Ferry: Passage accepted. Follow the physical crossing.");
             }
             Action::FinishTravel { order,cancel } => {
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let Some(destination)=g.ferry_ticket else{return self.inventory(id);};
                 if g.ferry_order!=order{return self.inventory(id);}
                 if !cancel&&(!place.still||place.port()!=Some(destination)||self.roles.contains_key(&id)){
@@ -2361,7 +2412,7 @@ impl Fishery {
                     if s.window!=window||!crate::roamers::near(s,place.x,place.y,place.layer)||region!=Some(h.region){return self.notice(id,"Giant hunt: Follow the current sighting and stop nearby.");}
                     if self.roamer_claimed[(species-50) as usize].is_some_and(|w|w>=window){return self.notice(id,"Giant hunt: This sighting has already been landed. Track the next migration.");}
                     if self.active_species.contains(species){return self.notice(id,"Giant hunt: Another crew has hooked this fish. Join their line or wait.");}
-                    let g=&self.accounts[&self.tokens[&id]];
+                    let g=&self.accounts.rows[self.tokens.slot(&id)];
                     if let Err(reason)=g.can_hunt(h){return self.notice(id,&format!("Giant hunt: {reason}"));}
                     roamer_window=Some(window);
                     crate::species::Catch{species,weight:h.weight,value:h.value,pulls:h.phases[0].pulls}
@@ -2373,7 +2424,7 @@ impl Fishery {
                     if self.active_species.contains(b.species){
                         return self.notice(id,"Boss challenge: Another crew is challenging this boss. Join them or wait.");
                     }
-                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                     if let Err(reason)=g.bosses.can_attempt(b,g.master_quests.permits(),tick){
                         return self.notice(id,&format!("Boss challenge: {reason}"));
                     }
@@ -2381,7 +2432,7 @@ impl Fishery {
                     g.bosses.begin(b,tick);
                     crate::species::Catch{species:b.species,weight:b.weight,value:b.value,pulls:crate::bosses::phase(b,0,ascended).pulls}
                 }else{
-                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                     let eligible=if let Some(z)=dive_zone{z!=crate::species::LEVIATHAN_LAIR}else{region.is_some_and(|r|(1..=4).contains(&r))};
                     let bias=if let Some((item,bias))=g.supplies.take_bait_at(eligible,if dive_zone.is_some(){None}else{region}){bait_spent=item;bias}else{Default::default()};
                     let local_shoal=crate::species::regional_shoal(place.x,place.y,place.layer);
@@ -2410,11 +2461,11 @@ impl Fishery {
                     cast_tick:tick,
                     access,party,duel:false,
                     guild:self.guilds.identity(&self.tokens[&id]),
-                    prestige:self.accounts[&self.tokens[&id]].prestige.ticket(),
+                    prestige:self.accounts.rows[self.tokens.slot(&id)].prestige.ticket(),
                     tournament:self.tournaments.start(&self.tokens[&id],fish.species,tick),
                     ranking:self.rankings.start(&self.tokens[&id],party.and_then(|_|self.parties.identity(&self.tokens[&id])),tick),
                     contract:if party.is_some(){self.contract_start(&self.tokens[&id],fish.species)}else{None},
-                    mastery_phases:(!ascended&&self.accounts[&self.tokens[&id]].legendary.mastery_target(fish.species)).then_some(0),
+                    mastery_phases:(!ascended&&self.accounts.rows[self.tokens.slot(&id)].legendary.mastery_target(fish.species)).then_some(0),
                     ascended,
                     place,
                     members: vec![Member {
@@ -2427,9 +2478,9 @@ impl Fishery {
                         guard_used:false,
                         applied_skills:0,
                         contract_phases:0,
-                        skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(place.layer),..Default::default()},
-                        combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),
-                        recovery:crate::supplies::Uses::with_bonus(self.accounts[&self.tokens[&id]].skiff.effects(place.layer).recovery),
+                        skills:crate::skills::Encounter{focus:self.accounts.rows[self.tokens.slot(&id)].starting_focus(place.layer),..Default::default()},
+                        combat:self.accounts.rows[self.tokens.slot(&id)].combat_line(place.layer),
+                        recovery:crate::supplies::Uses::with_bonus(self.accounts.rows[self.tokens.slot(&id)].skiff.effects(place.layer).recovery),
                     }],
                     invites: HashMap::new(),
                     departed: HashSet::new(),
@@ -2510,7 +2561,7 @@ impl Fishery {
                 }};
                 let regional_boss=crate::bosses::by_species(f.species);
                 if let Some(b)=regional_boss{
-                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                     if let Err(reason)=g.bosses.can_attempt(b,g.master_quests.permits(),tick){
                         self.fights.insert(target,f);
                         return self.notice(id,&format!("Boss challenge: {reason}"));
@@ -2519,7 +2570,7 @@ impl Fishery {
                     g.bosses.begin(b,tick);
                 }
                 if let Some(h)=crate::roamers::by_species(f.species){
-                    if let Err(reason)=self.accounts[&self.tokens[&id]].can_hunt(h){self.fights.insert(target,f);return self.notice(id,&format!("Giant hunt: {reason}"));}
+                    if let Err(reason)=self.accounts.rows[self.tokens.slot(&id)].can_hunt(h){self.fights.insert(target,f);return self.notice(id,&format!("Giant hunt: {reason}"));}
                 }
                 if f.invites.remove(&id).is_some(){unindex_invite(&mut self.invited_by,id,target);}
                 // Any admitted second participant disqualifies this cast, even if they later leave.
@@ -2538,9 +2589,9 @@ impl Fishery {
                         guard_used:false,
                         applied_skills:0,
                         contract_phases:0,
-                        skills:crate::skills::Encounter{focus:self.accounts[&self.tokens[&id]].starting_focus(place.layer),..Default::default()},
-                        combat:self.accounts[&self.tokens[&id]].combat_line(place.layer),
-                        recovery:crate::supplies::Uses::with_bonus(self.accounts[&self.tokens[&id]].skiff.effects(place.layer).recovery),
+                        skills:crate::skills::Encounter{focus:self.accounts.rows[self.tokens.slot(&id)].starting_focus(place.layer),..Default::default()},
+                        combat:self.accounts.rows[self.tokens.slot(&id)].combat_line(place.layer),
+                        recovery:crate::supplies::Uses::with_bonus(self.accounts.rows[self.tokens.slot(&id)].skiff.effects(place.layer).recovery),
                 });
                 self.cancel_duel_offer(id);
                 self.cancel_trade(id,"Trade cancelled by fishing encounter.");
@@ -2571,7 +2622,7 @@ impl Fishery {
             }
             Action::EquipSkill { slot,skill } => {
                 if self.roles.contains_key(&id){return self.notice(id,"Technique: Change your loadout outside fishing encounters.");}
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let learned=g.learned_skills();
                 if let Err(reason)=g.skill_loadout.equip(slot,skill,learned){return self.notice(id,&format!("Technique: {reason}"));}
                 self.inventory(id);
@@ -2588,7 +2639,7 @@ impl Fishery {
                     return self.notice(id,"Combat: Your tactic is already locked for this round.");
                 }
                 let m=f.members.iter().find(|m|m.id==id).unwrap();
-                let g=&self.accounts[&self.tokens[&id]];
+                let g=&self.accounts.rows[self.tokens.slot(&id)];
                 self.out.emit(id,CombatState{tag:"combat_state",round,source:None,combat:Self::combat_snapshot(f,m,g)});
             }
             Action::UseSkill { round,skill } => {
@@ -2600,7 +2651,7 @@ impl Fishery {
                 }
                 let m=f.members.iter_mut().find(|m|m.id==id).unwrap();
                 if m.answer.is_some(){return self.notice(id,"Technique: Prepare before submitting the check.");}
-                let g=&self.accounts[&self.tokens[&id]];
+                let g=&self.accounts.rows[self.tokens.slot(&id)];
                 let learned=g.learned_skills();
                 if let Err(reason)=crate::skills::check_context(skill,f.combat.is_some(),m.combat.opening){
                     return self.notice(id,&format!("Technique: {reason}"));
@@ -2620,7 +2671,7 @@ impl Fishery {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
                     return self.notice(id,"Skiff: Stand still at a market outside a fishing encounter.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if g.ferry_ticket.is_some(){return self.notice(id,"Skiff: Finish or discard your ferry ticket first.");}
                 if let Err(reason)=g.skiff.buy(item,revision,g.first_fish==FirstFish::Complete,g.progression.rank,&mut g.cash,&mut g.material){
                     self.skiff(id);self.inventory(id);return self.notice(id,&format!("Skiff: {reason}"));
@@ -2631,7 +2682,7 @@ impl Fishery {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
                     return self.notice(id,"Skiff: Stand still at a market outside a fishing encounter.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if g.ferry_ticket.is_some(){return self.notice(id,"Skiff: Finish or discard your ferry ticket first.");}
                 if let Err(reason)=g.skiff.equip(slot,item,revision,g.first_fish==FirstFish::Complete){
                     self.skiff(id);return self.notice(id,&format!("Skiff: {reason}"));
@@ -2641,7 +2692,7 @@ impl Fishery {
             Action::CraftSpirit{recipe,revision,target_revision}=>{
                 if !place.shop()||!place.still||self.roles.contains_key(&id){return self.notice(id,"Spirit: Stand still at the home market outside fishing.");}
                 let Some(r)=crate::spirit::recipe(recipe)else{return self.notice(id,"Spirit: Unknown recipe.");};
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let region=crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0);
                 let license=g.first_fish==FirstFish::Complete;
                 let result=(||->Result<(),&'static str>{
@@ -2666,7 +2717,7 @@ impl Fishery {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
                     return self.notice(id,"Supplies: Buy supplies at a market while stationary, outside a fight.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if let Err(reason)=g.supplies.buy(item,quantity,revision,g.first_fish==FirstFish::Complete,g.progression.rank,&mut g.cash){
                     self.supplies(id);return self.notice(id,&format!("Supplies: {reason}"));
                 }
@@ -2674,7 +2725,7 @@ impl Fishery {
             }
             Action::SelectBait { item,revision } => {
                 if !place.still||self.roles.contains_key(&id){return self.notice(id,"Supplies: Stop and leave your line before changing bait.");}
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if let Err(reason)=g.supplies.select(item,revision){
                     self.supplies(id);return self.notice(id,&format!("Supplies: {reason}"));
                 }
@@ -2688,7 +2739,7 @@ impl Fishery {
                 }
                 let m=f.members.iter_mut().find(|m|m.id==id).unwrap();
                 if m.answer.is_some(){return self.notice(id,"Supplies: Recover before submitting your check.");}
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 match g.supplies.recover(item,revision,&mut m.recovery,&mut m.skills.focus,&mut m.combat){
                     Err(reason)=>{self.supplies(id);return self.notice(id,&format!("Supplies: {reason}"));},
                     Ok(amount)=>{
@@ -2703,7 +2754,7 @@ impl Fishery {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
                     return self.notice(id,"Tackle: Stand still at a market outside a fishing encounter.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let a=crate::tackle::Access{license:g.first_fish==FirstFish::Complete,rank:g.progression.rank,blank:g.blank,line:g.line,blueprints:g.blueprints,boss_cleared:g.bosses.cleared(),region:crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0)};
                 if let Err(reason)=g.tackle.forge(component,revision,a,&mut g.cash,&mut g.material,&mut g.regional_parts){
                     self.inventory(id);self.relics(id);return self.notice(id,&format!("Tackle: {reason}"));
@@ -2714,7 +2765,7 @@ impl Fishery {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
                     return self.notice(id,"Tackle: Stand still at a market outside a fishing encounter.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let a=crate::tackle::Access{license:g.first_fish==FirstFish::Complete,rank:g.progression.rank,blank:g.blank,line:g.line,blueprints:g.blueprints,boss_cleared:g.bosses.cleared(),region:crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0)};
                 if let Err(reason)=g.tackle.refine(component,revision,a,&mut g.cash,&mut g.material,&mut g.regional_parts){
                     self.inventory(id);self.relics(id);return self.notice(id,&format!("Tackle: {reason}"));
@@ -2726,7 +2777,7 @@ impl Fishery {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
                     return self.notice(id,"Tackle: Stand still at a market outside a fishing encounter.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if let Err(reason)=g.tackle.equip(slot,component,revision){
                     self.inventory(id);self.relics(id);return self.notice(id,&format!("Tackle: {reason}"));
                 }
@@ -2737,7 +2788,7 @@ impl Fishery {
                 if !place.still||self.roles.contains_key(&id)||crate::quest::shop_region(place.x,place.y,place.layer)!=Some(def.region){
                     return self.notice(id,"Workshop: Forge this fitting at its island market while standing still.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if g.first_fish!=FirstFish::Complete{return self.notice(id,"Workshop: Earn your skiff license first.");}
                 if let Err(reason)=g.fittings.forge(fitting,g.blueprints,g.blank,g.line,&mut g.cash,&mut g.material,&mut g.regional_parts){
                     return self.notice(id,&format!("Workshop: {reason}"));
@@ -2749,7 +2800,7 @@ impl Fishery {
                 if !place.still||!place.shop()||self.roles.contains_key(&id){
                     return self.notice(id,"Workshop: Change fittings at a market when not fishing.");
                 }
-                let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g=(&mut self.accounts.rows[self.tokens.slot(&id)]);
                 if let Err(reason)=g.fittings.equip(fitting){return self.notice(id,&format!("Workshop: {reason}"));}
                 self.inventory(id);self.notice(id,if fitting==0{"Workshop: Fitting removed."}else{"Workshop: Fitting equipped."});
             }
@@ -2757,7 +2808,7 @@ impl Fishery {
                 if !place.shop() || !place.still || self.roles.contains_key(&id) {
                     return self.notice(id, "Market: Stand still at a market outside a fishing encounter.");
                 }
-                let g = self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                let g = (&mut self.accounts.rows[self.tokens.slot(&id)]);
                 let mut spirit_changed=false;
                 match action {
                     Action::Sell { revision, index } | Action::Harvest { revision, index } => {
@@ -2831,7 +2882,7 @@ impl Fishery {
         });
         for (rank, &i) in ranks[..f.members.len()].iter().enumerate() {
             let m = &mut f.members[i];
-            let g = &self.accounts[&self.tokens[&m.id]];
+            let g = &self.accounts.rows[self.tokens.slot(&m.id)];
             let q=m.answer.map_or(0,|a|a.1);
             let armed=m.skills.armed;
             let evolved=m.skills.armed_evolved;
@@ -2908,13 +2959,13 @@ impl Fishery {
         if let Some(p)=phase{if paired_hit{f.remaining=f.remaining.saturating_sub(p.crew_bonus);}}
         // All encounters settle line damage before advancing or paying out.
         let boss = regional_boss.is_some() || roamer.is_some() || f.species == crate::species::LEVIATHAN;
-        if f.members[0].breaks >= self.accounts[&self.tokens[&owner]].line_limit() {
+        if f.members[0].breaks >= self.accounts.rows[self.tokens.slot(&owner)].line_limit() {
             self.finish(f, if boss { "The boss snapped the owner's line." } else { "The owner's line snapped." });
             return;
         }
         let departed = &mut f.departed;
         f.members.retain(|m| {
-            if m.breaks < self.accounts[&self.tokens[&m.id]].line_limit() { return true; }
+            if m.breaks < self.accounts.rows[self.tokens.slot(&m.id)].line_limit() { return true; }
             departed.insert(self.tokens[&m.id].clone());
             self.roles.remove(&m.id);
             self.changed.push(m.id);
@@ -2986,7 +3037,7 @@ impl Fishery {
                 }
             }
             for m in &f.members {
-                let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
+                let g = (&mut self.accounts.rows[self.tokens.slot(&m.id)]);
                 let discovery=m.id==winner&&!(if f.species>=crate::species::FIELD_START{crate::species::field_discovered(g.field_seen,f.species)}else{crate::species::discovered(g.species_seen,g.ecology_seen,f.species)});
                 let mut cash = if m.id == winner {
                     g.bag.push((f.weight, f.value, f.species));
@@ -3118,8 +3169,9 @@ impl Fishery {
     pub fn disconnect(&mut self, id: u32) {
         self.leave(id);
         self.waiting.remove(&id);
-        if let Some(t) = self.tokens.remove(&id) {
-            self.online.remove(&t);
+        if let Some(session) = self.tokens.remove(&id) {
+            self.accounts.online[session.slot]=false;
+            let t=session.token;
             let affected=self.parties.disconnect(&t);
             self.party_updates(affected,None);
             let affected=self.guilds.disconnect(&t);
@@ -3242,6 +3294,42 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_slots_survive_growth_disconnect_and_resume() {
+        let mut game=Fishery::default();let mut rng=SplitMix64(45);let at=dock();
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        let slot=game.tokens.slot(&1);
+        game.accounts.rows[slot].cash=12345;
+        game.accounts.rows[slot].bag.push((50,20,1));
+        for i in 0..1024u32 {
+            let key=format!("fixture-{i}");
+            let index=game.accounts.insert(key.clone(),Gear::default());
+            game.accounts.rows[index].cash=u64::from(i);
+            assert_eq!(game.accounts.slot(&key),Some(index));
+        }
+        assert_eq!(game.accounts[&token].cash,12345);
+        game.act(2,at,None,Action::Resume{token:Some(token.clone())},1,false,&mut rng);
+        assert!(!game.tokens.contains_key(&2));
+        assert!(game.waiting.contains(&2));
+        game.disconnect(1);
+        assert!(!game.accounts.online[slot]);
+        game.act(2,at,None,Action::Resume{token:Some(token.clone())},2,false,&mut rng);
+        assert_eq!(game.tokens.slot(&2),slot);
+        assert_eq!(game.tokens[&2],token);
+        assert!(game.accounts.online[slot]);
+        assert_eq!(game.accounts.rows[slot].cash,12345);
+        assert_eq!(game.accounts.rows[slot].bag,vec![(50,20,1)]);
+        assert!(!game.waiting.contains(&2));
+        game.disconnect(2);
+        assert_eq!(game.accounts.slot(&token),Some(slot));
+        assert!(!game.accounts.online[slot]);
+        game.act(3,at,None,Action::Resume{token:Some("unknown".into())},3,false,&mut rng);
+        assert_ne!(game.tokens.slot(&3),slot);
+        assert_ne!(game.tokens[&3],token);
+        assert_eq!(game.accounts.rows[game.tokens.slot(&3)].cash,0);
+    }
+
     #[test]
     fn typed_broadcast_matches_v1_personal_payloads_and_order() {
         let mut game=Fishery::default();let mut rng=SplitMix64(92);let at=dock();
