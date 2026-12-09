@@ -81,6 +81,8 @@ pub enum Action {
     VillageBoard { region:u8, request:u32 },
     StarterBoard { village:u8, request:u32 },
     StarterDelivery { village:u8, window:u32, introduction:bool, revision:u32, supply_revision:Option<u32>, index:usize },
+    RankingBoard { category:crate::ranking::Category, request:u32 },
+    RankingEnroll { season:u32, category:crate::ranking::Category, request:u32, #[serde(skip_deserializing)] name:String },
     TournamentBoard { region:u8, request:u32 },
     TournamentEntry { region:u8, window:u32, claim:bool, request:u32 },
     FestivalBoard { region:u8, request:u32 },
@@ -176,6 +178,8 @@ struct Gear {
     starter:crate::starter_economy::Book,
     chat:crate::chat::Rate,
     duel:crate::duel::Record,
+    ranking_career:crate::ranking::Career,
+    ranking_read:Option<u32>,
     skiff:crate::skiff::Rig,
     skill_loadout:crate::skills::Loadout,
     bosses:crate::bosses::Record,
@@ -210,6 +214,7 @@ struct Fight {
     access:Access,
     duel:bool,
     tournament:Option<crate::tournament::Run>,
+    ranking:Option<crate::ranking::Ticket>,
     party:Option<u32>,
     place: Place,
     members: Vec<Member>,
@@ -247,6 +252,7 @@ pub struct Fishery {
     chat_budget:crate::chat::Budget,
     duels:crate::duel::Book,
     tournaments:crate::tournament::Book,
+    rankings:crate::ranking::Book,
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
@@ -579,7 +585,7 @@ impl Fishery {
             self.accounts.get_mut(&self.tokens[&id]).unwrap().duel.begin(tick);
             self.roles.insert(id,(owner,role));self.changed.push(id);
         }
-        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,party:None,place,members,
+        let f=Fight{owner,line:self.next_round+1,access:Access::Competitive,duel:true,tournament:None,ranking:None,party:None,place,members,
             invites:HashSet::new(),departed:HashSet::new(),weight:120,value:0,species:1,region:None,roamer_window:None,
             remaining:crate::duel::ROUNDS,phase_max:crate::duel::ROUNDS,combat:None,combat_turn:0,attack:crate::combat::Attack::Steady,
             round:0,seed:0,kind:0,start:0,end:0,phase:0};
@@ -654,6 +660,17 @@ impl Fishery {
     fn association_board(&mut self,id:u32,region:u8,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"association_board","region":region,"request":request,"window":crate::association::window(tick),"rows":g.association.rows(tick),"standing":g.village.standing(),"rival":g.association.rival_row(region,tick)})));
+    }
+    fn ranking_board(&mut self,id:u32,category:crate::ranking::Category,request:u32,tick:u32,message:Option<&str>){
+        let key=&self.tokens[&id];let g=&self.accounts[key];
+        let identity=self.parties.identity(key);
+        let team_status=self.rankings.team_status(key,identity,tick);
+        let team_ready=if category==crate::ranking::Category::Crew&&team_status==0{
+            self.parties.ranking_roster(key).is_some_and(|(_,_,roster)|roster.iter().all(|k|self.accounts.get(k).is_some_and(|a|a.first_fish==FirstFish::Complete)))
+        }else{false};
+        self.out.push((id,json!({"type":"ranking_board","request":request,"season":crate::ranking::season(tick),"category":category,
+            "eligible":g.first_fish==FirstFish::Complete,"team_status":team_status,"team_ready":team_ready,"career":g.ranking_career.row(),
+            "board":self.rankings.board(key,category,tick),"message":message})));
     }
     fn tournament_board(&mut self,id:u32,region:u8,request:u32,tick:u32,message:Option<&str>){
         let key=&self.tokens[&id];let g=&self.accounts[key];let (window,phase,_)=crate::tournament::schedule(region,tick);
@@ -919,14 +936,14 @@ impl Fishery {
                     self.inventory(id);return self.notice(id,"Dev: First-clear records and boss cooldowns reset.");
                 }
                 let (ferry_order,supply_orders,bag_revision,build_revision,kit_revision,supplies_revision,skiff_revision)=(g.ferry_order,g.supply_orders,g.bag_revision,g.progression.build_revision,g.tackle.revision,g.supplies.revision,g.skiff.revision);
-                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;
+                let spirit_revision=g.spirit.revision;let chat=g.chat;let duel=g.duel;let ranking_career=g.ranking_career;let ranking_read=g.ranking_read;
                 *g=match preset{
                     Preset::Everything=>Gear::dev_everything(),
                     Preset::Progression=>Gear::dev_progression(),
                     Preset::Fresh=>Gear::default(),
                     Preset::Bosses=>unreachable!(),
                 };
-                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;
+                g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
                 self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
@@ -1156,6 +1173,27 @@ impl Fishery {
                 self.association_board(id,region,request,tick);
                 match result{Ok(message)=>self.notice(id,&format!("Association: {message}")),Err(reason)=>self.notice(id,&format!("Association: {reason}"))}
             }
+            Action::RankingBoard{category,request}|Action::RankingEnroll{category,request,..}=>{
+                let key=&self.tokens[&id];let g=self.accounts.get_mut(key).unwrap();
+                // Drop excess board requests before doing any ranking sort.
+                if g.ranking_read.is_some_and(|last|tick.saturating_sub(last)<20){return self.notice(id,"Ranking: Wait one second before refreshing.");}
+                g.ranking_read=Some(tick);let licensed=g.first_fish==FirstFish::Complete;
+                let message=match action{
+                    Action::RankingEnroll{season,category,name,..}=>{
+                        let result=if !place.still||self.roles.contains_key(&id){Err("Stop fishing and stand still before registering.")}
+                        else if category==crate::ranking::Category::Crew{
+                            match self.parties.ranking_roster(key){
+                                Some((party,rev,roster)) if roster.iter().all(|k|self.accounts.get(k).is_some_and(|a|a.first_fish==FirstFish::Complete))=>
+                                    self.rankings.enroll_team(party,rev,roster,&name,season,tick),
+                                _=>Err("Only the leader of a two-to-five-member licensed party can register a crew."),
+                            }
+                        }else{self.rankings.enroll(key,&name,season,tick,licensed)};
+                        Some(match result{Ok(())=>"Season registration confirmed.",Err(reason)=>reason})
+                    }
+                    _=>None
+                };
+                self.ranking_board(id,category,request,tick,message);
+            }
             Action::TournamentBoard{region,request}|Action::TournamentEntry{region,request,..}=>{
                 let actual=if place.shop(){Some(crate::quest::shop_region(place.x,place.y,place.layer).unwrap_or(0))}else{None};
                 if region>=5||actual!=Some(region){return self.notice(id,"Tournament: Visit the correct regional market.");}
@@ -1166,7 +1204,7 @@ impl Fishery {
                 let Action::TournamentEntry{window,claim,..}=action else{unreachable!()};
                 let eligible=g.first_fish==FirstFish::Complete&&g.association.member(region);
                 let result=if claim{
-                    self.tournaments.claim(key,region,window,tick,&mut g.cash,&mut g.material).map(|_|"Tournament prize claimed.")
+                    self.tournaments.claim(key,region,window,tick,&mut g.cash,&mut g.material).map(|rank|{g.ranking_career.podium();self.rankings.podium(key,rank,tick);"Tournament prize claimed."})
                 }else{
                     self.tournaments.join(key,region,window,tick,eligible).map(|_|"Enrolled. Cast after the competition opens.")
                 };
@@ -1397,6 +1435,7 @@ impl Fishery {
                     line:self.next_round+1,
                     access,party,duel:false,
                     tournament:self.tournaments.start(&self.tokens[&id],fish.species,tick),
+                    ranking:self.rankings.start(&self.tokens[&id],party.and_then(|_|self.parties.identity(&self.tokens[&id])),tick),
                     place,
                     members: vec![Member {
                         id,
@@ -1489,6 +1528,7 @@ impl Fishery {
                 f.invites.remove(&id);
                 // Any admitted second participant disqualifies this cast, even if they later leave.
                 f.tournament=None;
+                if let Some(t)=&mut f.ranking{t.solo=false;}
                 f.remaining += 1;
                 f.phase_max=f.phase_max.saturating_add(1);
                 f.members.push(Member {
@@ -1896,6 +1936,16 @@ impl Fishery {
                 .id;
             let total = f.members.iter().map(|m| m.score as u64).sum::<u64>().max(1);
             let region=f.region;
+            let mut ranked_solo=false;let mut ranked_crew=false;
+            if let Some(ticket)=f.ranking{
+                if winner==owner&&f.members[0].score>10&&f.departed.is_empty(){
+                    if f.members.len()==1{ranked_solo=self.rankings.solo_credit(&self.tokens[&owner],ticket,f.line,f.species,f.weight,tick);}
+                    else if f.access==Access::Private&&f.members.iter().skip(1).all(|m|m.role==2&&m.score>0&&u64::from(m.score)*20>=total){
+                        let members=f.members.iter().map(|m|self.tokens[&m.id].as_str()).collect::<Vec<_>>();
+                        ranked_crew=self.rankings.team_credit(ticket,self.parties.identity(&self.tokens[&owner]),&members,f.line,f.species,f.weight,tick);
+                    }
+                }
+            }
             for m in &f.members {
                 let g = self.accounts.get_mut(&self.tokens[&m.id]).unwrap();
                 let discovery=m.id==winner&&!(if f.species>=crate::species::FIELD_START{crate::species::field_discovered(g.field_seen,f.species)}else{crate::species::discovered(g.species_seen,g.ecology_seen,f.species)});
@@ -1951,6 +2001,8 @@ impl Fishery {
                     species:f.species,weight:f.weight,role:m.role,score:m.score,total,
                     won:m.id==winner,owner_won:winner==owner,discovery,
                 };
+                if ranked_solo&&m.id==owner{g.ranking_career.solo(f.weight);}
+                if ranked_crew{g.ranking_career.crew();}
                 g.records.credit(credit);
                 g.association.credit(credit);
                 g.association.credit_rival(credit,tick);
