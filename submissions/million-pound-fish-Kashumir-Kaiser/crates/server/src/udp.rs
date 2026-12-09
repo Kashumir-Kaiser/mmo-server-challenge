@@ -73,6 +73,7 @@ struct UdpTuning {
     ready_only:bool,
     fast_frame:bool,
     inbox_swap:bool,
+    reorder_hint:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -100,6 +101,7 @@ impl UdpTuning {
             ready_only:flag("TIDE_RX_READY_ONLY"),
             fast_frame:flag("TIDE_RX_FAST_FRAME"),
             inbox_swap:flag("TIDE_RX_INBOX_SWAP"),
+            reorder_hint:flag("TIDE_RX_REORDER_HINT"),
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
@@ -264,6 +266,13 @@ impl Reorder {
         }
     }
     #[inline]
+    fn lowest(&self)->Option<u32> {
+        match self {
+            Self::Tree(tree)=>tree.first_key_value().map(|(&seq,_)|seq),
+            Self::Flat(items)=>items.last().map(|(seq,_)|*seq),
+        }
+    }
+    #[inline]
     fn remove(&mut self,seq:u32)->Option<Body> {
         match self {
             Self::Tree(tree)=>tree.remove(&seq),
@@ -285,21 +294,35 @@ impl Reorder {
 struct RxReliable {
     next:u32,
     ooo:Reorder,
+    // Exact minimum of accepted out-of-order keys in hint mode. Updated
+    // only on reorder mutations, not on the common in-order arrival.
+    next_pending:Option<u32>,
 }
 impl RxReliable {
-    fn new()->Self {Self{next:1,ooo:Reorder::new(tuning().flat_reorder)}}
+    fn new()->Self {Self{next:1,ooo:Reorder::new(tuning().flat_reorder),next_pending:None}}
     fn receive(&mut self,rel:ReliableIter<'_>,conn:u32,inbox:&mut Vec<NetEv>,count:&mut u32)->bool {
+        let cfg=tuning();
+        self.receive_mode(rel,conn,inbox,count,cfg.fast_frame,cfg.reorder_hint,cfg.rel_body)
+    }
+    fn receive_mode(&mut self,rel:ReliableIter<'_>,conn:u32,inbox:&mut Vec<NetEv>,count:&mut u32,
+                    fast_frame:bool,hint:bool,mode:BodyMode)->bool {
         let mut ok=true;
         for (seq,body) in rel {
             if seq<self.next {continue;}
             if seq>self.next {
-                self.ooo.insert(seq,body,tuning().rel_body);
+                self.ooo.insert(seq,body,mode);
+                if hint{self.next_pending=self.ooo.lowest();}
                 continue;
             }
-            ok&=deliver(body,conn,inbox,count);
+            ok&=deliver_mode(body,conn,inbox,count,fast_frame);
             self.next+=1;
-            while let Some(body)=self.ooo.remove(self.next) {
-                ok&=deliver(body.bytes(),conn,inbox,count);
+            // If the minimum is strictly greater than the expected
+            // sequence, or the buffer is empty, that key cannot exist.
+            // A smaller minimum is not grounds to skip the exact lookup.
+            while !hint||self.next_pending.is_some_and(|min|min<=self.next) {
+                let Some(body)=self.ooo.remove(self.next)else{break;};
+                if hint{self.next_pending=self.ooo.lowest();}
+                ok&=deliver_mode(body.bytes(),conn,inbox,count,fast_frame);
                 self.next+=1;
             }
         }
@@ -1011,7 +1034,7 @@ impl IoThread {
     fn publish(&mut self) {
         self.traffic.publish(&self.stats);
         if !self.inbox.is_empty() {
-            publish_events(&mut *self.h.inbox.lock().unwrap(),&mut self.inbox,tuning().inbox_swap);
+            self.h.inbox.lock().unwrap().publish(&mut self.inbox,tuning().inbox_swap);
         }
     }
     fn run(mut self,mut poll:Poll) {
@@ -1228,7 +1251,7 @@ fn run_group(mut ports:Vec<IoThread>,mut poll:Poll,h:Arc<IoHandle>) {
         // Append all port-local ordered events under one inbox lock.
         if ports.iter().any(|p|!p.inbox.is_empty()) {
             let mut inbox=h.inbox.lock().unwrap();
-            for port in &mut ports {publish_events(&mut *inbox,&mut port.inbox,cfg.inbox_swap);}
+            for port in &mut ports {inbox.publish(&mut port.inbox,cfg.inbox_swap);}
         }
     }
 }
@@ -1300,20 +1323,7 @@ fn parse_client_data(d: &[u8]) -> Option<ClientData<'_>> {
     })
 }
 
-// Preserve the mutex-defined publication order, but move an entire
-// allocation rather than copying its events when the destination is empty.
-fn publish_events(dst:&mut Vec<NetEv>,src:&mut Vec<NetEv>,swap:bool) {
-    if src.is_empty(){return;}
-    if swap&&dst.is_empty(){std::mem::swap(dst,src);}
-    else{dst.append(src);}
-}
-
 /// Parse a reliable message's frames into game messages. False on garbage.
-#[inline]
-fn deliver(body:&[u8],conn:u32,inbox:&mut Vec<NetEv>,count:&mut u32)->bool {
-    deliver_mode(body,conn,inbox,count,tuning().fast_frame)
-}
-
 #[inline]
 fn deliver_mode(body:&[u8],conn:u32,inbox:&mut Vec<NetEv>,count:&mut u32,fast:bool)->bool {
     if fast&&body.len()>=3&&le16(body)+2==body.len() {
@@ -2332,6 +2342,44 @@ mod client_data_tests {
     use super::*;
 
     #[test]
+    fn reliable_minimum_hint_preserves_order_limits_duplicates_and_errors(){
+        use tide::proto::put_client;
+        // Same reliable iterator used by production, with one or more
+        // frames per DATA. Force gaps, a full reorder buffer, duplicates,
+        // malformed bodies and finally release all accepted messages.
+        for flat in [false,true] {
+            let mut a=RxReliable{next:1,ooo:Reorder::new(flat),next_pending:None};
+            let mut b=RxReliable{next:1,ooo:Reorder::new(flat),next_pending:None};
+            let mut ia=Vec::new();let mut ib=Vec::new();
+            let(mut ca,mut cb)=(0,0);
+            let mut seqs=vec![1,3,3,7,5,2,4,6,7];
+            seqs.extend((10..=100).rev());
+            seqs.extend(8..=100);
+            seqs.extend([101,103,102,102,104,105]);
+            for (i,group) in seqs.chunks(4).enumerate() {
+                let mut data=Vec::new();
+                for (j,&seq) in group.iter().enumerate() {
+                    let mut body=Vec::new();
+                    if seq==103{body.extend_from_slice(&[0,0]);}
+                    else{put_client(&mut body,&CMsg::Use{seq:seq*16+(j as u32)});}
+                    put_rel(&mut data,seq,&body);
+                }
+                let rel=||ReliableIter{bytes:&data,left:group.len()};
+                let x=a.receive_mode(rel(),51,&mut ia,&mut ca,false,false,BodyMode::Inline);
+                let y=b.receive_mode(rel(),51,&mut ib,&mut cb,false,true,BodyMode::Inline);
+                assert_eq!((x,a.next,ca),(y,b.next,cb),"group {i}");
+                assert_eq!(b.next_pending,b.ooo.lowest());
+                assert_eq!(a.ooo.lowest(),b.ooo.lowest());
+                let serialize=|events:&mut Vec<NetEv>|events.drain(..).map(|ev|match ev {
+                    NetEv::Msg{conn,msg}=>{let mut v=Vec::new();put_client(&mut v,&msg);(conn,v)}
+                    _=>panic!("unexpected event"),
+                }).collect::<Vec<_>>();
+                assert_eq!(serialize(&mut ia),serialize(&mut ib));
+            }
+        }
+    }
+
+    #[test]
     fn exact_single_frame_delivery_matches_reference() {
         use tide::proto::{put_client,C_MOVE,C_USE,C_LAYER};
         fn run(body:&[u8],fast:bool)->(bool,u32,Vec<(u32,Vec<u8>)>) {
@@ -2374,6 +2422,7 @@ mod client_data_tests {
 
     #[test]
     fn event_buffer_swap_preserves_publish_order_and_transfers_allocation() {
+        use crate::net::publish_events;
         fn event(conn:u32)->NetEv{NetEv::Close{conn}}
         fn ids(events:&[NetEv])->Vec<u32>{events.iter().map(|e|match e {
             NetEv::Close{conn}=>*conn,_=>panic!("unexpected event"),

@@ -1058,13 +1058,17 @@ fn micros(d: Duration) -> u64 { d.as_micros() as u64 }
 pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     let mut deadline = Instant::now();
     let mut scratch = Vec::new();
+    let mut inbox_batches:Vec<Vec<Vec<NetEv>>>=(0..ios.len()).map(|_|Vec::new()).collect();
     let mut samples = Vec::<[u64; 7]>::with_capacity(100);
     let (mut candidates, mut bytes) = (0, 0);
     while !crate::training::requested() {
         let start = Instant::now();
-        for io in &ios {
-            std::mem::swap(&mut *io.inbox.lock().unwrap(), &mut scratch);
+        for (io,batches) in ios.iter().zip(&mut inbox_batches) {
+            io.inbox.lock().unwrap().take(&mut scratch,batches);
             for ev in scratch.drain(..) { w.event(ev) }
+            for batch in batches.iter_mut(){
+                for ev in batch.drain(..){w.event(ev);}
+            }
         }
         let input_done = Instant::now();
         w.simulate();

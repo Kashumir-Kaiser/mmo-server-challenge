@@ -40,6 +40,8 @@ GROUPS = {
     "rx-idle": [{"TIDE_RX_IDLE_INDEX": k} for k in ("off","on")],
     "rx-clock": [{"TIDE_RX_BATCH_CLOCK": k} for k in ("off","on")],
     "rx-ingress": [{"TIDE_RX_FAST_FRAME": f, "TIDE_RX_INBOX_SWAP": s} for f in ("off","on") for s in ("off","on")],
+    "rx-inbox-batches": [{"TIDE_RX_INBOX_BATCHES": str(n)} for n in (0,8,32,64)],
+    "rx-reorder-hint": [{"TIDE_RX_REORDER_HINT": h,"TIDE_RX_FLAT_REORDER": f} for h in ("off","on") for f in ("off","on")],
     "rx-ready": [{"TIDE_UDP_IO": "4","TIDE_RX_READY_ONLY": k} for k in ("off","on")],
     "rx-gro": [{"TIDE_RX_GRO": k} for k in ("off","on")],
     "socket-buffers": [{"TIDE_UDP_RCVBUF": str(m<<20),"TIDE_UDP_SNDBUF": str(m<<20)} for m in (4,16,32,64)],

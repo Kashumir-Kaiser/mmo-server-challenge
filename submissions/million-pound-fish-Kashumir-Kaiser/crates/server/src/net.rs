@@ -72,8 +72,85 @@ pub enum NetEv {
     Close { conn: u32 },
 }
 
+// A bounded number of owned batches, not a bounded number of events.
+// On saturation append to the final batch rather than drop or reorder.
+const MAX_INBOX_BATCHES:usize=64;
+const MAX_INBOX_SPARE_EVENTS:usize=32768;
+const MAX_INBOX_SPARE_BATCH:usize=8192;
+
+pub(crate) fn publish_events(dst:&mut Vec<NetEv>,src:&mut Vec<NetEv>,swap:bool) {
+    if src.is_empty(){return;}
+    if swap&&dst.is_empty(){std::mem::swap(dst,src);}
+    else{dst.append(src);}
+}
+
+pub(crate) enum Inbox {
+    Flat(Vec<NetEv>),
+    Batches{limit:usize,pending:Vec<Vec<NetEv>>,spare:Vec<Vec<NetEv>>},
+}
+impl Inbox {
+    fn configured()->Self {
+        static LIMIT:std::sync::OnceLock<usize>=std::sync::OnceLock::new();
+        let limit=*LIMIT.get_or_init(||{
+            let v=std::env::var("TIDE_RX_INBOX_BATCHES").as_deref().unwrap_or("0")
+                .parse::<usize>().expect("TIDE_RX_INBOX_BATCHES integer");
+            assert!(v==0||(2..=MAX_INBOX_BATCHES).contains(&v),
+                "TIDE_RX_INBOX_BATCHES must be 0 or 2..=64");
+            v
+        });
+        Self::new(limit)
+    }
+    fn new(limit:usize)->Self {
+        if limit==0{Self::Flat(Vec::new())}
+        else{
+            assert!((2..=MAX_INBOX_BATCHES).contains(&limit));
+            Self::Batches{limit,pending:Vec::with_capacity(limit),spare:Vec::new()}
+        }
+    }
+    pub(crate) fn publish(&mut self,src:&mut Vec<NetEv>,swap:bool) {
+        if src.is_empty(){return;}
+        match self {
+            Self::Flat(dst)=>publish_events(dst,src,swap),
+            Self::Batches{limit,pending,spare}=>{
+                if pending.len()<*limit {
+                    let empty=spare.pop().unwrap_or_default();
+                    debug_assert!(empty.is_empty());
+                    pending.push(std::mem::replace(src,empty));
+                }else{
+                    pending.last_mut().expect("nonzero batch limit").append(src);
+                }
+            }
+        }
+    }
+    // The world returns drained vectors from its preceding tick under
+    // the same lock used to take the current tick. No additional lock,
+    // no extra publication boundary, and no work on live event payloads.
+    pub(crate) fn take(&mut self,flat:&mut Vec<NetEv>,batches:&mut Vec<Vec<NetEv>>) {
+        debug_assert!(flat.is_empty());
+        match self {
+            Self::Flat(dst)=>{
+                debug_assert!(batches.is_empty());
+                std::mem::swap(dst,flat);
+            }
+            Self::Batches{limit,pending,spare}=>{
+                let mut retained:usize=spare.iter().map(Vec::capacity).sum();
+                for batch in batches.drain(..) {
+                    debug_assert!(batch.is_empty());
+                    let cap=batch.capacity();
+                    if cap!=0&&cap<=MAX_INBOX_SPARE_BATCH
+                        &&spare.len()<*limit&&retained+cap<=MAX_INBOX_SPARE_EVENTS {
+                        retained+=cap;
+                        spare.push(batch);
+                    }
+                }
+                std::mem::swap(pending,batches);
+            }
+        }
+    }
+}
+
 pub struct IoHandle {
-    pub inbox: Mutex<Vec<NetEv>>,
+    pub(crate) inbox: Mutex<Inbox>,
     newconns: Mutex<Vec<TcpStream>>,
     flush: AtomicBool,
     waker: Waker,
@@ -82,7 +159,7 @@ pub struct IoHandle {
 impl IoHandle {
     pub(crate) fn new(waker: Waker) -> Self {
         IoHandle {
-            inbox: Mutex::new(Vec::new()),
+            inbox: Mutex::new(Inbox::configured()),
             newconns: Mutex::new(Vec::new()),
             flush: AtomicBool::new(false),
             waker,
@@ -144,7 +221,7 @@ pub fn start(
         let poll = Poll::new()?;
         let waker = Waker::new(poll.registry(), WAKER)?;
         handles.push(Arc::new(IoHandle {
-            inbox: Mutex::new(Vec::new()),
+            inbox: Mutex::new(Inbox::configured()),
             newconns: Mutex::new(Vec::new()),
             flush: AtomicBool::new(false),
             waker,
@@ -316,7 +393,7 @@ fn io_loop(mut poll: Poll, h: Arc<IoHandle>, stats: Arc<NetStats>) {
             }
         }
         if !local_inbox.is_empty() {
-            h.inbox.lock().unwrap().append(&mut local_inbox);
+            h.inbox.lock().unwrap().publish(&mut local_inbox,false);
         }
     }
 }
@@ -441,4 +518,67 @@ fn flush_conn(c: &mut IoConn, stats: &NetStats) -> bool {
         return false;
     }
     true
+}
+
+
+#[cfg(test)]
+mod inbox_tests {
+    use super::*;
+    fn add(src:&mut Vec<NetEv>,start:u32,n:u32){
+        src.extend((start..start+n).map(|conn|NetEv::Close{conn}));
+    }
+    fn drain(src:&mut Vec<NetEv>,out:&mut Vec<u32>){
+        for e in src.drain(..) {
+            match e{NetEv::Close{conn}=>out.push(conn),_=>panic!("unexpected event")}
+        }
+    }
+    #[test]
+    fn owned_inbox_batches_preserve_all_events_and_order_across_ticks(){
+        for limit in [0,2,8,32,64] {
+            let mut inbox=Inbox::new(limit);
+            let mut sources=[Vec::new(),Vec::new(),Vec::new()];
+            let mut flat=Vec::new();
+            let mut batches=Vec::new();
+            let mut next=0u32;
+            for tick in 0..20u32 {
+                let start=next;
+                // Includes empty ticks and many more publications than
+                // the cap. Mixed producers retain mutex acquisition order.
+                for j in 0..if tick%4==0{0}else{100} {
+                    let n=(j*17+tick)%11;
+                    let src=&mut sources[j as usize%3];
+                    add(src,next,n);next+=n;
+                    inbox.publish(src,j%2==0);
+                    assert!(src.is_empty());
+                }
+                inbox.take(&mut flat,&mut batches);
+                assert!(batches.len()<=limit);
+                let mut actual=Vec::new();
+                drain(&mut flat,&mut actual);
+                for batch in &mut batches{drain(batch,&mut actual);}
+                assert_eq!(actual,(start..next).collect::<Vec<_>>());
+                if let Inbox::Batches{pending,spare,..}=&inbox {
+                    assert!(pending.is_empty());
+                    assert!(spare.len()<=limit);
+                    assert!(spare.iter().map(Vec::capacity).sum::<usize>()<=MAX_INBOX_SPARE_EVENTS);
+                }
+            }
+        }
+    }
+    #[test]
+    fn batches_transfer_allocations_before_saturation_and_recycle(){
+        let mut inbox=Inbox::new(2);
+        let mut a=Vec::with_capacity(16);
+        let mut b=Vec::with_capacity(32);
+        add(&mut a,1,1);add(&mut b,2,1);
+        let (pa,pb)=(a.as_ptr(),b.as_ptr());
+        inbox.publish(&mut a,false);inbox.publish(&mut b,false);
+        let mut flat=Vec::new();let mut batches=Vec::new();
+        inbox.take(&mut flat,&mut batches);
+        assert_eq!(batches[0].as_ptr(),pa);assert_eq!(batches[1].as_ptr(),pb);
+        for batch in &mut batches{batch.clear();}
+        inbox.take(&mut flat,&mut batches);
+        add(&mut a,3,1);inbox.publish(&mut a,false);
+        assert_eq!(a.as_ptr(),pb);
+    }
 }

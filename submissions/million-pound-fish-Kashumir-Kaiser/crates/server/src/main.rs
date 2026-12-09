@@ -68,6 +68,8 @@
 //!   TIDE_RX_READY_ONLY off (default) or on (grouped socket readiness)
 //!   TIDE_RX_FAST_FRAME off (default) or on (exact single-frame core decoding)
 //!   TIDE_RX_INBOX_SWAP off (default) or on (transfer event vectors into empty tick inboxes)
+//!   TIDE_RX_INBOX_BATCHES 0 (default flat), or 2..64 owned batches per IO inbox
+//!   TIDE_RX_REORDER_HINT off (default) or on (exact minimum pending reliable key)
 //!   TIDE_UDP_RCVBUF / TIDE_UDP_SNDBUF requested bytes (64 KiB..128 MiB, default 32 MiB)
 //!   TIDE_UDP_BUSY_POLL Linux SO_BUSY_POLL microseconds (0..100, default 0)
 //!   TIDE_RX_BUDGET grouped receiver datagrams per port/pass (64..8192, default 256)
