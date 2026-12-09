@@ -1,6 +1,6 @@
 //! Session-persistent, bounded parties. Account tokens never cross the party wire.
 //! No periodic scans, movement changes, or implicit encounter membership.
-use std::collections::HashMap;
+use std::{collections::HashMap,sync::Arc};
 use serde::Deserialize;
 use serde_json::{json,Value};
 
@@ -12,21 +12,21 @@ const INVITE_GAP:u32=100;
 #[serde(rename_all="snake_case")]
 pub enum Manage{Leave,Kick,Transfer,Disband}
 #[derive(Debug)]
-struct Member{key:String,seat:u32,online:Option<u32>}
+struct Member{key:Arc<str>,seat:u32,online:Option<u32>}
 #[derive(Debug)]
-struct Invitation{key:String,target:u32,from:u32,nonce:u32,expires:u32}
+struct Invitation{key:Arc<str>,target:u32,from:u32,nonce:u32,expires:u32}
 #[derive(Debug)]
 struct Party{revision:u32,leader:u32,next_seat:u32,members:Vec<Member>,pending:Option<Invitation>,next_invite_at:u32}
 impl Party{
     fn online(&self)->Vec<u32>{self.members.iter().filter_map(|m|m.online).collect()}
-    fn member(&self,key:&str)->Option<&Member>{self.members.iter().find(|m|m.key==key)}
+    fn member(&self,key:&str)->Option<&Member>{self.members.iter().find(|m|m.key.as_ref()==key)}
     fn leader(&self,key:&str)->bool{self.member(key).is_some_and(|m|m.seat==self.leader)}
 }
 #[derive(Default)]
 pub struct Book{
     parties:HashMap<u32,Party>,
-    membership:HashMap<String,u32>,
-    incoming:HashMap<String,u32>,
+    membership:HashMap<Arc<str>,u32>,
+    incoming:HashMap<Arc<str>,u32>,
     next_party:u32,
     next_invite:u32,
     serial:u64,
@@ -46,12 +46,12 @@ impl Book{
     pub fn charter_roster(&self,key:&str)->Option<(&str,Vec<&str>)>{
         let p=self.parties.get(&self.id(key)?)?;
         let leader=p.members.iter().find(|m|m.seat==p.leader)?;
-        Some((leader.key.as_str(),p.members.iter().map(|m|m.key.as_str()).collect()))
+        Some((leader.key.as_ref(),p.members.iter().map(|m|m.key.as_ref()).collect()))
     }
     pub fn ranking_roster(&self,key:&str)->Option<(u32,u32,Vec<String>)>{
         let id=self.id(key)?;let p=self.parties.get(&id)?;
         if !p.leader(key)||p.members.len()<2{return None;}
-        Some((id,p.revision,p.members.iter().map(|m|m.key.clone()).collect()))
+        Some((id,p.revision,p.members.iter().map(|m|m.key.to_string()).collect()))
     }
     pub fn contains(&self,id:u32,key:&str)->bool{self.id(key)==Some(id)}
     pub fn online_members(&self,id:u32,key:&str)->Option<Vec<u32>>{
@@ -86,7 +86,7 @@ impl Book{
     pub fn connect(&mut self,key:&str,connection:u32)->Vec<u32>{
         let Some(id)=self.membership.get(key).copied()else{return vec![];};
         let p=self.parties.get_mut(&id).expect("party index");
-        let m=p.members.iter_mut().find(|m|m.key==key).expect("party member");
+        let m=p.members.iter_mut().find(|m|m.key.as_ref()==key).expect("party member");
         if m.online==Some(connection){return vec![];}
         m.online=Some(connection);
         let notify=p.online();self.changed();notify
@@ -96,7 +96,7 @@ impl Book{
         if let Some(id)=self.incoming.get(key).copied(){self.clear(id,&mut notify);}
         if let Some(id)=self.membership.get(key).copied(){
             let p=self.parties.get_mut(&id).expect("party index");
-            let m=p.members.iter_mut().find(|m|m.key==key).expect("party member");
+            let m=p.members.iter_mut().find(|m|m.key.as_ref()==key).expect("party member");
             let leader=m.seat==p.leader;m.online=None;
             notify.extend(p.online());
             if leader{self.clear(id,&mut notify);}
@@ -115,8 +115,9 @@ impl Book{
         }
         let id=self.next_party.checked_add(1).ok_or("Party ID limit reached.")?;
         self.next_party=id;
-        self.parties.insert(id,Party{revision:1,leader:1,next_seat:2,members:vec![Member{key:key.to_owned(),seat:1,online:Some(connection)}],pending:None,next_invite_at:0});
-        self.membership.insert(key.to_owned(),id);self.changed();Ok(notify)
+        let key:Arc<str>=Arc::from(key);
+        self.parties.insert(id,Party{revision:1,leader:1,next_seat:2,members:vec![Member{key:key.clone(),seat:1,online:Some(connection)}],pending:None,next_invite_at:0});
+        self.membership.insert(key,id);self.changed();Ok(notify)
     }
     fn checked(&self,key:&str,id:u32,revision:u32,leader:bool)->Result<&Party,&'static str>{
         if self.membership.get(key).copied()!=Some(id){return Err("You are not in that party.");}
@@ -143,30 +144,34 @@ impl Book{
         if let Some(other)=self.incoming.get(target).copied(){self.clear(other,&mut notify);}
         self.next_invite=nonce;
         let p=self.parties.get_mut(&id).unwrap();
-        p.pending=Some(Invitation{key:target.to_owned(),target:target_connection,from,nonce,expires});
+        let target:Arc<str>=Arc::from(target);
+        p.pending=Some(Invitation{key:target.clone(),target:target_connection,from,nonce,expires});
         p.next_invite_at=tick.saturating_add(INVITE_GAP);
-        self.incoming.insert(target.to_owned(),id);notify.extend(p.online());notify.push(target_connection);
+        self.incoming.insert(target,id);notify.extend(p.online());notify.push(target_connection);
         self.changed();Ok(notify)
     }
     pub fn inviter(&self,key:&str,id:u32,nonce:u32)->Option<u32>{
         if self.incoming.get(key).copied()!=Some(id){return None;}
         let i=self.parties.get(&id)?.pending.as_ref()?;
-        if i.key==key&&i.nonce==nonce{Some(i.from)}else{None}
+        if i.key.as_ref()==key&&i.nonce==nonce{Some(i.from)}else{None}
     }
     pub fn answer(&mut self,key:&str,connection:u32,id:u32,nonce:u32,accept:bool,tick:u32)->Change{
         if self.incoming.get(key).copied()!=Some(id){return Err("No matching party invitation.");}
         let p=self.parties.get(&id).ok_or("Party no longer exists.")?;
-        let i=p.pending.as_ref().filter(|i|i.key==key&&i.target==connection&&i.nonce==nonce).ok_or("Invitation changed.")?;
+        let i=p.pending.as_ref().filter(|i|i.key.as_ref()==key&&i.target==connection&&i.nonce==nonce).ok_or("Invitation changed.")?;
         if accept&&(tick>=i.expires||self.membership.contains_key(key)||p.members.len()>=self.capacity()){return Err("Invitation expired or party unavailable.");}
         let mut notify=vec![connection];
         if !accept{self.clear(id,&mut notify);self.changed();return Ok(notify);}
         let next=p.revision.checked_add(1).ok_or("Party revision limit reached.")?;
         let seat=p.next_seat;
         let next_seat=seat.checked_add(1).ok_or("Party member ID limit reached.")?;
+        // Retain the already-validated invitation identity. Both new
+        // membership references use that allocation; no token is copied.
+        let key=i.key.clone();
         self.clear(id,&mut notify);
         let p=self.parties.get_mut(&id).unwrap();
-        p.members.push(Member{key:key.to_owned(),seat,online:Some(connection)});p.next_seat=next_seat;p.revision=next;
-        self.membership.insert(key.to_owned(),id);notify.extend(p.online());self.changed();Ok(notify)
+        p.members.push(Member{key:key.clone(),seat,online:Some(connection)});p.next_seat=next_seat;p.revision=next;
+        self.membership.insert(key,id);notify.extend(p.online());self.changed();Ok(notify)
     }
     pub fn manage(&mut self,key:&str,id:u32,revision:u32,op:Manage,seat:Option<u32>)->Change{
         let p=self.checked(key,id,revision,!matches!(op,Manage::Leave))?;
@@ -205,6 +210,22 @@ impl Book{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn roster_and_indexes_share_invitation_identity_without_leaking_tokens() {
+        let mut b=Book::default();
+        b.create("private-a",1,0).unwrap();
+        assert!(Arc::ptr_eq(&b.parties[&1].members[0].key,b.membership.get_key_value("private-a").unwrap().0));
+        b.invite("private-a",1,1,"private-b",2,1,0).unwrap();
+        let invited=b.parties[&1].pending.as_ref().unwrap().key.clone();
+        assert!(Arc::ptr_eq(&invited,b.incoming.get_key_value("private-b").unwrap().0));
+        b.answer("private-b",2,1,1,true,1).unwrap();
+        assert!(b.incoming.is_empty());
+        assert!(Arc::ptr_eq(&invited,&b.parties[&1].members[1].key));
+        assert!(Arc::ptr_eq(&invited,b.membership.get_key_value("private-b").unwrap().0));
+        assert!(!b.view("private-b",None,None).to_string().contains("private-"));
+        b.manage("private-a",1,2,Manage::Disband,None).unwrap();
+        assert_eq!(Arc::strong_count(&invited),1);
+    }
     #[test]
     fn parties_are_account_bound_bounded_and_replay_safe(){
         let mut b=Book::default();

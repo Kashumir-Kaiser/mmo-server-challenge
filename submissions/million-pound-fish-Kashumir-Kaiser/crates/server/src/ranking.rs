@@ -1,6 +1,6 @@
 //! Opt-in season rankings, driven only by settled catches and claimed podiums.
 //! No unbounded player scan, token disclosure, scheduler or economic rewards.
-use std::collections::HashMap;
+use std::{collections::HashMap,sync::Arc};
 use serde::{Deserialize,Serialize};
 pub const SEASON_TICKS:u32=crate::tournament::CYCLE*6;
 pub const SOLO_CAP:usize=256;
@@ -20,11 +20,11 @@ impl Career{
 }
 #[derive(Default)]
 struct Solo{id:u32,name:String,best:u32,weight:u32,catches:u8,points:u32,podiums:u8,last_line:u64}
-struct Team{id:u32,name:String,revision:u32,roster:Vec<String>,weight:u32,lines:Vec<u64>}
+struct Team{id:u32,name:String,revision:u32,roster:Vec<Arc<str>>,weight:u32,lines:Vec<u64>}
 #[derive(Clone,Copy,Debug)]
 pub struct Ticket{season:u32,pub solo:bool,team:Option<(u32,u32)>}
 #[derive(Default)]
-pub struct Book{season:Option<u32>,solo:HashMap<String,Solo>,teams:HashMap<u32,Team>,team_by_account:HashMap<String,u32>}
+pub struct Book{season:Option<u32>,solo:HashMap<String,Solo>,teams:HashMap<u32,Team>,team_by_account:HashMap<Arc<str>,u32>}
 #[derive(Clone,Serialize)]
 pub struct Row{pub id:u32,pub name:String,pub rank:u16,pub score:u32,pub count:u8}
 #[derive(Serialize)]
@@ -113,8 +113,9 @@ impl Book{
         self.reset_if_needed(tick);
         if self.teams.contains_key(&id){return Err("Party already registered. Roster changes cannot reset a seasonal entry.");}
         if self.teams.len()>=TEAM_CAP{return Err("Team ranking is full this season.");}
-        if roster.iter().any(|k|self.team_by_account.contains_key(k)){return Err("A member already belongs to a ranked team this season.");}
+        if roster.iter().any(|k|self.team_by_account.contains_key(k.as_str())){return Err("A member already belongs to a ranked team this season.");}
         for (i,k) in roster.iter().enumerate(){if roster[..i].contains(k){return Err("Invalid team roster.");}}
+        let roster:Vec<Arc<str>>=roster.into_iter().map(Arc::<str>::from).collect();
         for k in &roster{self.team_by_account.insert(k.clone(),id);}
         self.teams.insert(id,Team{id,name:clean_name(name),revision,roster,weight:0,lines:Vec::new()});Ok(())
     }
@@ -141,7 +142,7 @@ impl Book{
         if t.season!=season(tick)||!self.current(tick)||!valid_catch(species,w)||members.len()<2||members.len()>5||t.team!=live{return false;}
         let Some((id,rev))=t.team else{return false;};
         let Some(r)=self.teams.get_mut(&id)else{return false;};
-        if r.revision!=rev||r.lines.len()>=CATCH_CAP||r.lines.contains(&line)||members.iter().any(|k|!r.roster.iter().any(|s|s==*k)){return false;}
+        if r.revision!=rev||r.lines.len()>=CATCH_CAP||r.lines.contains(&line)||members.iter().any(|k|!r.roster.iter().any(|s|s.as_ref()==*k)){return false;}
         for (i,k) in members.iter().enumerate(){if members[..i].contains(k){return false;}}
         r.lines.push(line);r.weight=r.weight.saturating_add(w);true
     }
@@ -194,13 +195,13 @@ mod tests{
         }
         for i in 0..TEAM_CAP {
             let id=500+i as u32;
-            let key=format!("team-member-{id}");
+            let key:Arc<str>=Arc::from(format!("team-member-{id}"));
             b.team_by_account.insert(key.clone(),id);
             b.teams.insert(id,Team{id,name:format!("Team{id}"),revision:1,roster:vec![key],
                 weight:((id*7)%15)*100,lines:vec![1; i%30]});
         }
         for category in [Category::Biggest,Category::Weight,Category::Circuit,Category::Crew] {
-            for key in b.solo.keys().chain(b.team_by_account.keys()).map(String::as_str).chain(["missing"]) {
+            for key in b.solo.keys().map(String::as_str).chain(b.team_by_account.keys().map(|k|k.as_ref())).chain(["missing"]) {
                 let a=serde_json::to_value(b.board_sorted(key,category,0)).unwrap();
                 let z=serde_json::to_value(b.board_top(key,category,0)).unwrap();
                 assert_eq!(a,z,"{category:?}, {key}");

@@ -36,12 +36,42 @@ impl Account{
         *last=Some(tick);true
     }
 }
-struct Guild{name:String,xp:u32,catches:u32,legends:u16,contributions:HashMap<u32,u32>}
+// Seats are stable, nonzero, monotonically assigned IDs, not positions.
+// At most CAP current seats may have contributions. Store exact IDs and
+// capped XP in parallel fixed arrays: 48 payload bytes at CAP=8.
+#[derive(Default)]
+struct Contributions {
+    seats:[u32;CAP],
+    xp:[u16;CAP],
+}
+impl Contributions {
+    fn get(&self,seat:u32)->u32 {
+        self.seats.iter().position(|&s|s==seat&&s!=0).map_or(0,|i|u32::from(self.xp[i]))
+    }
+    fn add(&mut self,seat:u32,xp:u32)->bool {
+        assert_ne!(seat,0);
+        let i=self.seats.iter().position(|&s|s==seat).or_else(||self.seats.iter().position(|&s|s==0))
+            .expect("guild contributions bounded by live roster");
+        self.seats[i]=seat;
+        let next=(u32::from(self.xp[i]).saturating_add(xp).min(XP_CAP)) as u16;
+        let changed=self.xp[i]!=next;
+        self.xp[i]=next;changed
+    }
+    fn retain(&mut self,seats:&[u32]) {
+        for i in 0..CAP {
+            if self.seats[i]!=0&&!seats.contains(&self.seats[i]) {
+                self.seats[i]=0;self.xp[i]=0;
+            }
+        }
+    }
+}
+const _:()=assert!(XP_CAP<=u16::MAX as u32);
+struct Guild{name:String,xp:u32,catches:u32,legends:u16,contributions:Contributions}
 impl Guild{
-    fn new(name:String)->Self{Self{name,xp:0,catches:0,legends:0,contributions:HashMap::new()}}
+    fn new(name:String)->Self{Self{name,xp:0,catches:0,legends:0,contributions:Contributions::default()}}
     fn qualifies(&self,t:&Tier)->bool{self.xp>=t.xp&&self.catches>=t.catches&&self.legends.count_ones()>=u32::from(t.legends)}
     fn rank(&self)->u8{rules().tiers.iter().take_while(|t|self.qualifies(t)).count() as u8}
-    fn contribution(&self,seat:u32)->u32{self.contributions.get(&seat).copied().unwrap_or(0)}
+    fn contribution(&self,seat:u32)->u32{self.contributions.get(seat)}
 }
 pub struct Book{roster:crate::party::Book,guilds:HashMap<u32,Guild>,serial:u64}
 impl Default for Book{
@@ -76,7 +106,7 @@ impl Book{
     pub fn manage(&mut self,key:&str,guild:u32,revision:u32,op:Manage,seat:Option<u32>)->Change{
         let n=self.roster.manage(key,guild,revision,op,seat)?;
         if let Some(seats)=self.roster.seats(guild){
-            self.guilds.get_mut(&guild).expect("guild record").contributions.retain(|seat,_|seats.contains(seat));
+            self.guilds.get_mut(&guild).expect("guild record").contributions.retain(&seats);
         }else{self.guilds.remove(&guild);}
         self.bump();Ok(n)
     }
@@ -102,8 +132,7 @@ impl Book{
         g.catches=g.catches.saturating_add(1).min(CATCH_CAP);g.legends|=bit;
         let mut changed=before!=(g.xp,g.catches,g.legends);
         for &seat in &seats[..members.len()]{
-            let c=g.contributions.entry(seat).or_default();let next=c.saturating_add(xp).min(XP_CAP);
-            changed|=next!=*c;*c=next;
+            changed|=g.contributions.add(seat,xp);
         }
         if changed{self.bump();}true
     }
@@ -143,6 +172,19 @@ impl Book{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn fixed_contributions_keep_exact_seats_and_reset_removed_slots() {
+        let mut c=Contributions::default();
+        for seat in 1..=CAP as u32 {assert!(c.add(seat,seat*11));}
+        assert_eq!(c.get(0),0);assert_eq!(c.get(999),0);
+        c.retain(&[1,3,5,7]);
+        for seat in [2,4,6,8]{assert_eq!(c.get(seat),0);}
+        for seat in [100,200,300,u32::MAX] {
+            assert!(c.add(seat,u32::MAX));assert_eq!(c.get(seat),XP_CAP);
+            assert!(!c.add(seat,1));
+        }
+        assert_eq!(c.get(3),33);
+    }
     fn member(key:&str,role:u8,score:u32)->Participant<'_>{Participant{key,role,score,licensed:true}}
     fn pair(b:&mut Book){b.create("private-a",1,"Tide Crew".into(),0).unwrap();b.invite("private-a",1,1,"private-b",2,1,1).unwrap();b.answer("private-b",2,1,1,true,2).unwrap();}
     #[test]
