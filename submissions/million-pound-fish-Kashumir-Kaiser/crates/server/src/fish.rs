@@ -42,6 +42,11 @@ pub enum Action {
     CastBoss { boss:u8 },
     CastRoamer { species:u8, window:u32 },
     Invite { target: u32 },
+    PartyBoard { request:u32 },
+    PartyCreate { request:u32 },
+    PartyInvite { party:u32, revision:u32, target:u32, request:u32 },
+    PartyAnswer { party:u32, nonce:u32, accept:bool, request:u32 },
+    PartyManage { party:u32, revision:u32, operation:crate::party::Manage, seat:Option<u32>, request:u32 },
     Join { target: u32 },
     Leave,
     Check { round: u64, log: Vec<[u16; 2]> },
@@ -107,7 +112,7 @@ pub fn command(bytes: &[u8]) -> Option<Action> {
 impl Action {
     pub fn target(&self) -> Option<u32> {
         match self {
-            Self::Invite { target } | Self::Join { target } => Some(*target),
+            Self::Invite { target } | Self::Join { target } | Self::PartyInvite { target,.. } => Some(*target),
             _ => None,
         }
     }
@@ -213,6 +218,7 @@ pub struct Fishery {
     roamer_claimed:[Option<u32>;4],
     deadlines: BTreeMap<(u32, u64), u32>,
     accounts: HashMap<String, Gear>,
+    parties:crate::party::Book,
     tokens: HashMap<u32, String>,
     online: HashSet<String>,
     waiting: HashSet<u32>,
@@ -477,6 +483,21 @@ impl Fishery {
     pub fn ferry(&self,id:u32)->bool{
         self.tokens.get(&id).and_then(|t|self.accounts.get(t)).is_some_and(|g|g.ferry_ticket.is_some())
     }
+    fn party_state(&mut self,id:u32,request:Option<u32>,message:Option<&str>){
+        if let Some(key)=self.tokens.get(&id){
+            self.out.push((id,self.parties.view(key,request,message)));
+        }
+    }
+    fn party_updates(&mut self,mut recipients:Vec<u32>,except:Option<u32>){
+        recipients.sort_unstable();recipients.dedup();
+        for id in recipients{if Some(id)!=except{self.party_state(id,None,None);}}
+    }
+    fn party_result(&mut self,id:u32,request:u32,result:Result<Vec<u32>,&'static str>,message:&'static str){
+        match result{
+            Ok(recipients)=>{self.party_updates(recipients,Some(id));self.party_state(id,Some(request),Some(message));}
+            Err(reason)=>self.party_state(id,Some(request),Some(reason)),
+        }
+    }
     fn notice(&mut self, id: u32, text: &str) {
         self.out.push((id, json!({"type":"notice","text":text})))
     }
@@ -633,6 +654,10 @@ impl Fishery {
             self.online.insert(key.clone());
             self.tokens.insert(id, key.clone());
             self.out.push((id, json!({"type":"token","token":key})));
+            // Only an existing party generates a reconnect push. Solo accounts
+            // get their first party snapshot on demand when opening the social UI.
+            let affected=self.parties.connect(&self.tokens[&id],id);
+            self.party_updates(affected,None);
             #[cfg(feature="devtools")]
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
             if !matches!(action, Action::Resume { .. }) {
@@ -642,6 +667,32 @@ impl Fishery {
         }
         match action {
             Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id); }
+            Action::PartyBoard{request}=>self.party_state(id,Some(request),None),
+            Action::PartyCreate{request}=>{
+                let result=self.parties.create(&self.tokens[&id],id,tick);
+                self.party_result(id,request,result,"Party formed.");
+            }
+            Action::PartyInvite{party,revision,target,request}=>{
+                let result=if target==id||!target_place.is_some_and(|p|p.near(place)){
+                    Err("Invite an angler within 40 world units on the same layer.")
+                }else if let Some(key)=self.tokens.get(&target){
+                    self.parties.invite(&self.tokens[&id],party,revision,key,target,id,tick)
+                }else{Err("That angler has not connected to the fishing server.")};
+                self.party_result(id,request,result,"Party invitation sent.");
+            }
+            Action::PartyAnswer{party,nonce,accept,request}=>{
+                let result=self.parties.answer(&self.tokens[&id],id,party,nonce,accept,tick);
+                self.party_result(id,request,result,if accept{"Joined the party."}else{"Invitation declined."});
+            }
+            Action::PartyManage{party,revision,operation,seat,request}=>{
+                let result=self.parties.manage(&self.tokens[&id],party,revision,operation,seat);
+                self.party_result(id,request,result,match operation{
+                    crate::party::Manage::Leave=>"Left the party.",
+                    crate::party::Manage::Kick=>"Member removed.",
+                    crate::party::Manage::Transfer=>"Leadership transferred.",
+                    crate::party::Manage::Disband=>"Party disbanded.",
+                });
+            }
             Action::SetStance { revision, school } => {
                 if !place.still || self.roles.contains_key(&id) {
                     return self.notice(id,"Rank: Stand still outside a fishing encounter.");
@@ -1723,6 +1774,8 @@ impl Fishery {
         self.waiting.remove(&id);
         if let Some(t) = self.tokens.remove(&id) {
             self.online.remove(&t);
+            let affected=self.parties.disconnect(&t);
+            self.party_updates(affected,None);
         }
         for f in self.fights.values_mut() {
             f.invites.remove(&id);
@@ -2584,6 +2637,38 @@ mod tests {
         assert_eq!(game.accounts[&key].festivals.row(1,13200)[0],2);
         game.act(2,shop,None,claim(),13201,false,&mut rng);game.act(2,shop,None,claim(),13202,false,&mut rng);
         let g=&game.accounts[&key];assert_eq!((g.cash,g.material),(520,2));assert_eq!(g.festivals.row(1,13202),[3,2000,1,1]);
+    }
+    #[test]
+    fn party_actions_check_proximity_and_restore_stable_members_on_resume(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(436);let at=dock();
+        for id in [1,2,3]{game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);}
+        let key=game.tokens[&2].clone();
+        game.act(1,at,None,Action::PartyCreate{request:1},1,false,&mut rng);
+        let invite=||Action::PartyInvite{party:1,revision:1,target:2,request:2};
+        game.act(1,at,Some(Place{x:at.x+41.,..at}),invite(),2,false,&mut rng);
+        assert_eq!(game.parties.view(&key,None,None)["incoming"],Value::Null);
+        game.act(1,at,Some(Place{layer:3,..at}),invite(),3,false,&mut rng);
+        assert_eq!(game.parties.view(&key,None,None)["incoming"],Value::Null);
+        game.act(1,at,Some(at),invite(),4,false,&mut rng);
+        assert_eq!(game.parties.view(&key,None,None)["incoming"]["nonce"],1);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="party_state"&&v["incoming"]["nonce"]==1));
+        game.act(3,at,None,Action::PartyAnswer{party:1,nonce:1,accept:true,request:3},5,false,&mut rng);
+        assert_eq!(game.parties.view(&game.tokens[&3],None,None)["party"],0);
+        game.act(2,at,None,Action::PartyAnswer{party:1,nonce:1,accept:true,request:4},6,false,&mut rng);
+        assert_eq!(game.parties.view(&key,None,None)["self_seat"],2);
+        assert_eq!(game.role(1),0);assert_eq!(game.role(2),0);
+        game.disconnect(2);
+        assert_eq!(game.parties.view(&game.tokens[&1],None,None)["members"][1],json!([2,null]));
+        game.act(9,at,None,Action::Resume{token:Some(key.clone())},7,false,&mut rng);
+        assert_eq!(game.parties.view(&key,None,None)["members"][1],json!([2,9]));
+        assert!(game.out.iter().any(|(id,v)|*id==9&&v["type"]=="party_state"&&v["self_seat"]==2));
+        game.act(9,at,None,Action::PartyManage{party:1,revision:2,operation:crate::party::Manage::Kick,seat:Some(1),request:5},8,false,&mut rng);
+        assert_eq!(game.parties.view(&key,None,None)["party"],1);
+        game.act(1,at,None,Action::PartyManage{party:1,revision:2,operation:crate::party::Manage::Transfer,seat:Some(2),request:6},9,false,&mut rng);
+        game.act(9,at,None,Action::PartyManage{party:1,revision:3,operation:crate::party::Manage::Disband,seat:None,request:7},10,false,&mut rng);
+        assert_eq!(game.parties.view(&key,None,None)["party"],0);
+        assert!(game.out.iter().any(|(id,v)|*id==1&&v["type"]=="party_state"&&v["party"]==0));
+        assert!(!game.out.iter().any(|(_,v)|v["type"]=="party_state"&&v.to_string().contains(&key)));
     }
     #[test]
     fn starter_markets_isolate_local_deliveries_and_atomic_bait_barter(){
