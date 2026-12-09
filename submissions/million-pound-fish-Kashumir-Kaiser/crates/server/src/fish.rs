@@ -2919,6 +2919,8 @@ mod tests {
         assert_eq!(game.rankings.board(&key,Category::Crew,33).enrolled,0);
         game.act(1,at,None,Action::RankingEnroll{season:0,category:Category::Crew,request:2,name:"Fisher One".into()},34,false,&mut rng);
         assert_eq!(game.rankings.board(&key,Category::Crew,34).enrolled,1);
+        game.act(1,at,None,Action::RankingBoard{category:Category::Crew,request:99},35,false,&mut rng);
+        assert!(!game.out.iter().any(|(id,v)|*id==1&&v["type"]=="ranking_board"&&v["request"]==99));
         game.act(1,at,None,Action::CastAccess{mode:Access::Private,boss:None,species:None,window:None},40,false,&mut rng);
         let line=game.fights[&1].line;
         game.act(2,at,None,Action::JoinAccess{target:1,line,role:2},41,false,&mut rng);
@@ -2939,6 +2941,8 @@ mod tests {
         assert!(!game.out.iter().any(|(_,v)|v["type"]=="ranking_board"&&v.to_string().contains(&key)));
         assert_eq!(game.rankings.board(&key,Category::Crew,crate::ranking::SEASON_TICKS).enrolled,0);
         assert_eq!(game.accounts[&key].ranking_career.row(),[1,200,1,0]);
+        let action:Action=serde_json::from_value(json!({"op":"ranking_enroll","season":0,"category":"biggest","request":1,"name":"Fake Champion"})).unwrap();
+        assert!(matches!(action,Action::RankingEnroll{name,..} if name.is_empty()));
     }
     #[test]
     fn tournament_market_and_cast_qualification_survive_reconnect(){
@@ -2952,6 +2956,7 @@ mod tests {
             game.act(id,shop,None,Action::TournamentEntry{region:0,window:0,claim:false,request:1},1,false,&mut rng);
         }
         let key=game.tokens[&1].clone();assert_eq!(game.tournaments.board(&key,0,1).entrants,3);
+        game.act(1,shop,None,Action::RankingEnroll{season:0,category:crate::ranking::Category::Circuit,request:1,name:"Champion".into()},2,false,&mut rng);
         game.act(1,at,None,Action::Cast,5999,false,&mut rng);
         assert!(game.fights[&1].tournament.is_none());game.leave(1);
         for id in 1..=3{
@@ -2977,6 +2982,9 @@ mod tests {
         for request in 2..4{game.act(9,shop,None,Action::TournamentEntry{region:0,window:0,claim:true,request},24001,false,&mut rng);}
         assert_eq!((game.accounts[&key].cash,game.accounts[&key].material),(before.0+120,before.1+4));
         assert!(game.tournaments.board(&key,0,24002).personal.unwrap().claimed);
+        assert_eq!(game.accounts[&key].ranking_career.podiums,1);
+        let circuit=game.rankings.board(&key,crate::ranking::Category::Circuit,24002).own.unwrap();
+        assert_eq!((circuit.score,circuit.count,circuit.rank),(3,1,1));
     }
     #[test]
     fn festival_reward_and_merchant_pack_are_region_and_revision_safe(){
