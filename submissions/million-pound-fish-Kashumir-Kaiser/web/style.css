@@ -503,3 +503,6 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 
 /* Voyage board: bounded progress and clear rollover times. */
 .voyage-card{margin:6px 0 10px}.voyage-card p{margin:4px 0;font-size:.83em}.voyage-card progress{width:100%;height:8px;accent-color:#d7b776;margin:5px 0}.voyage-card small{display:block;color:#d5d1b1}.voyage-card button{margin-top:6px}#voyage-feedback{font-size:.82em;color:#dfcca3}
+
+/* Career distinctions */
+.career-card{margin:6px 0 10px}.career-card p{margin:4px 0;font-size:.83em}.career-card progress{width:100%;height:8px;accent-color:#d7b776;margin:5px 0}.career-card small{display:block;color:#d5d1b1}.career-card button{margin-top:6px}#career-feedback{font-size:.82em;color:#dfcca3}#career-hud-title:not([hidden]){display:block;color:#f2d594;font-size:.8em;font-weight:700}

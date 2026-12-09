@@ -118,6 +118,9 @@ pub enum Action {
     ExchangeAssociation { region:u8, pack:u8, revision:u32, request:u32 },
     DeliverVillage { offer:u8, window:u32, revision:u32, index:usize },
     AtlasRecords { region:u8, request:u32 },
+    CareerBoard { request:u32 },
+    CareerClaim { achievement:u8, request:u32 },
+    CareerEquip { title:u8, revision:u32, request:u32 },
     VoyageBoard { request:u32 },
     VoyageClaim { slot:u8, window:u32, request:u32 },
     ClaimCollection { collection:u8, request:u32, region:u8 },
@@ -191,6 +194,7 @@ struct Gear {
     supplies:crate::supplies::Stock,
     spirit:crate::spirit::Stock,
     records:crate::records::Book,
+    career:crate::career::Book,
     voyages:crate::voyages::Book,
     village:crate::village::Book,
     association:crate::association::Book,
@@ -699,7 +703,7 @@ impl Fishery {
     }
     fn legendary_titles(&mut self,id:u32){
         let g=&self.accounts[&self.tokens[&id]];
-        self.out.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended(),"crown":g.crown.mask(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete)})));
+        self.out.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended(),"career_title":g.career.active(),"crown":g.crown.mask(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete)})));
     }
     fn legendary_board(&mut self,id:u32,t:&crate::legendary::Trial,request:u32){
         let g=&self.accounts[&self.tokens[&id]];
@@ -863,6 +867,11 @@ impl Fishery {
     fn voyage_board(&mut self,id:u32,request:u32,tick:u32){
         let g=&self.accounts[&self.tokens[&id]];
         self.out.push((id,json!({"type":"voyage_board","request":request,"tick":tick,"licensed":g.first_fish==FirstFish::Complete,"rows":g.voyages.rows(tick)})));
+    }
+    fn career_board(&mut self,id:u32,request:u32){
+        let g=&self.accounts[&self.tokens[&id]];
+        let totals=crate::career::Totals::from_records(&g.records,g.bosses.ascended());
+        self.out.push((id,json!({"type":"career_board","request":request,"licensed":g.first_fish==FirstFish::Complete,"progress":g.career.progress(totals),"claimed":g.career.claimed(),"active":g.career.active(),"revision":g.career.revision()})));
     }
     fn atlas_records(&mut self,id:u32,region:u8,request:u32){
         if region>=6{return;}
@@ -1273,6 +1282,26 @@ impl Fishery {
                     self.voyage_board(id,request,tick);
                     match result{Ok(())=>self.notice(id,"Voyage: Contract reward claimed."),Err(reason)=>self.notice(id,&format!("Voyage: {reason}"))}
                 }else{self.voyage_board(id,request,tick);}
+            }
+            Action::CareerBoard{request}|Action::CareerClaim{request,..}|Action::CareerEquip{request,..}=>{
+                let write=!matches!(&action,Action::CareerBoard{..});
+                let equip=matches!(&action,Action::CareerEquip{..});
+                if !self.accounts.get_mut(&self.tokens[&id]).unwrap().career.allow(tick,write){
+                    return self.notice(id,"Career: Wait one second before another request.");
+                }
+                if !write{return self.career_board(id,request);}
+                let result=if !place.still||self.roles.contains_key(&id){Err("Stand still outside a fishing encounter.")}else{
+                    let g=self.accounts.get_mut(&self.tokens[&id]).unwrap();
+                    let licensed=g.first_fish==FirstFish::Complete;
+                    match action{
+                        Action::CareerClaim{achievement,..}=>g.career.claim(achievement,crate::career::Totals::from_records(&g.records,g.bosses.ascended()),licensed,&mut g.cash,&mut g.material),
+                        Action::CareerEquip{title,revision,..}=>g.career.equip(title,revision,licensed),
+                        _=>unreachable!(),
+                    }
+                };
+                if result.is_ok(){if equip{self.legendary_titles(id);}else{self.inventory(id);}}
+                self.career_board(id,request);
+                match result{Ok(())=>self.notice(id,"Career: Distinction updated."),Err(reason)=>self.notice(id,&format!("Career: {reason}"))}
             }
             Action::AtlasRecords{region,request}=>self.atlas_records(id,region,request),
             Action::ClaimCollection{collection,request,region}=>{
@@ -2302,6 +2331,8 @@ impl Fishery {
             let total = f.members.iter().map(|m| m.score as u64).sum::<u64>().max(1);
             let region=f.region;
             let contract=self.contract_qualified(&f,winner);
+            let solo=f.members.len()==1&&f.departed.is_empty();
+            let qualified_crew=boss&&winner==owner&&f.members[0].score>10&&f.members.iter().skip(1).any(|m|m.role==2&&m.score>0&&u64::from(m.score)*20>=total);
             let mut ranked_solo=false;let mut ranked_crew=false;
             if let Some(ticket)=f.ranking{
                 if winner==owner&&f.members[0].score>10&&f.departed.is_empty(){
@@ -2377,6 +2408,7 @@ impl Fishery {
                 if ranked_crew{g.ranking_career.crew();}
                 let solo_crown=g.crown.credit_solo(credit,f.members.len()==1&&f.departed.is_empty());
                 g.records.credit(credit);
+                g.career.credit(credit,m.misses,solo,qualified_crew);
                 if g.first_fish==FirstFish::Complete{g.voyages.credit(credit,m.misses,f.cast_tick,tick);}
                 g.association.credit(credit);
                 g.association.credit_rival(credit,tick);
@@ -3870,6 +3902,34 @@ mod tests {
         game.resolve(2,36020,&mut rng);
         assert_eq!(game.accounts[&key].voyages.rows(36020)[0],(0,false));
         assert_eq!(game.accounts[&key].cash,90);
+    }
+    #[test]
+    fn career_titles_claim_once_and_restore_with_the_account(){
+        let mut game=Fishery::default();let mut rng=SplitMix64(1027);let at=dock();
+        game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();game.accounts.get_mut(&key).unwrap().first_fish=FirstFish::Complete;
+        game.act(1,at,None,Action::CareerClaim{achievement:1,request:1},1,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,0);
+        for i in 0..10{
+            let tick=40+i*30;game.act(1,at,None,Action::Cast,tick,false,&mut rng);
+            {let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));}
+            game.resolve(1,tick+20,&mut rng);
+        }
+        {let g=&game.accounts[&key];let progress=g.career.progress(crate::career::Totals::from_records(&g.records,g.bosses.ascended()));assert_eq!((progress[0],progress[8]),(10,10));}
+        game.act(1,Place{still:false,..at},None,Action::CareerClaim{achievement:1,request:2},400,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,0);
+        game.act(1,at,None,Action::CareerClaim{achievement:1,request:3},420,false,&mut rng);
+        game.act(1,at,None,Action::CareerClaim{achievement:1,request:4},440,false,&mut rng);
+        assert_eq!(game.accounts[&key].cash,60);
+        game.act(1,at,None,Action::CareerEquip{title:1,revision:0,request:5},460,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==1&&v["type"]=="legendary_titles"&&v["career_title"]==1));
+        game.act(1,at,None,Action::CareerEquip{title:0,revision:0,request:6},480,false,&mut rng);
+        assert_eq!(game.accounts[&key].career.active(),1);
+        game.disconnect(1);game.act(2,at,None,Action::Resume{token:Some(key.clone())},500,false,&mut rng);
+        assert!(game.out.iter().any(|(id,v)|*id==2&&v["type"]=="legendary_titles"&&v["career_title"]==1));
+        game.act(2,at,None,Action::CareerBoard{request:7},501,false,&mut rng);
+        let msg=&game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="career_board").unwrap().1;
+        assert_eq!(msg["claimed"],1);assert_eq!(msg["active"],1);assert_eq!(msg["revision"],1);
     }
     #[test]
     fn atlas_records_follow_settlement_not_creel_and_rewards_are_one_time(){
