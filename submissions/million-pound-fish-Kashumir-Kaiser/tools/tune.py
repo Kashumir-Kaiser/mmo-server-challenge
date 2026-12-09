@@ -111,6 +111,9 @@ GROUPS = {
     "scatter-reuse": [{"TIDE_TX_QUEUED_SCATTER": "on","TIDE_TX_SNAPSHOT_MOVE": move,"TIDE_TX_IOV_REUSE": iov,"senders": n} for n in (1,2) for move,iov in (("off","off"),("on","off"),("off","on"),("on","on"))],
     "scatter-compact": [{"TIDE_TX_QUEUED_SCATTER": "on","TIDE_TX_SCATTER_COMPACT": compact,"TIDE_TX_SCATTER_POOL": pool,"TIDE_TX_SHARDED_POOL": "on","senders": n} for n in (1,2,4) for compact,pool in (("off","off"),("on","off"),("on","on"))],
     "ack-fast": [{"TIDE_REL_ACK_FAST": k,"TIDE_UDP_SPLIT_RELIABLE": "on"} for k in ("off","on")],
+    "ack-owner": [{"TIDE_REL_ACK_OWNER": k,"TIDE_REL_ACK_FAST": f,"TIDE_UDP_SPLIT_RELIABLE": "on"} for k in ("off","on") for f in ("off","on")],
+    "ack-clear": [{"TIDE_REL_ACK_CLEAR": k} for k in ("off","on")],
+    "quiet-pack": [{"TIDE_TX_SINGLE_PACK": s,"TIDE_TX_PLANNED_PACK": p} for s in ("off","on") for p in ("off","on")],
     "queues": [
         {"TIDE_TX_QUEUE": q,"TIDE_TX_RING": ring,"TIDE_TX_SHARDED_POOL": pool}
         for q,ring,pool in [("0","0","off"),("0","0","on"),("32","0","on"),

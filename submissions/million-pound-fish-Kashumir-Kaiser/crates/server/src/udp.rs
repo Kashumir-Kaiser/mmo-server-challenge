@@ -74,6 +74,9 @@ struct UdpTuning {
     fast_frame:bool,
     inbox_swap:bool,
     reorder_hint:bool,
+    ack_owner:bool,
+    ack_clear:bool,
+    single_pack:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -112,6 +115,9 @@ impl UdpTuning {
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
             compact_pool:flag("TIDE_TX_SCATTER_POOL"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
+            ack_owner:flag("TIDE_REL_ACK_OWNER"),
+            ack_clear:flag("TIDE_REL_ACK_CLEAR"),
+            single_pack:flag("TIDE_TX_SINGLE_PACK"),
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
             resend_hint:flag("TIDE_TX_RESEND_HINT"),
@@ -358,6 +364,23 @@ pub struct SessState {
 }
 impl SessState {
     fn acknowledge(&mut self,ack:u32) {
+        self.acknowledge_mode(ack,tuning().ack_clear);
+    }
+    fn acknowledge_mode(&mut self,ack:u32,clear:bool) {
+        // Entries are assigned consecutively by send_tick and only a
+        // prefix can be removed. Check the actual endpoints and length
+        // before using the no-wrap interval proof. For an entire covered
+        // interval, destruction is still required, but reading each body
+        // length and subtracting it is not.
+        if clear&&self.out.len()>=4 {
+            let first=self.out.front().unwrap().seq;
+            let last=self.out.back().unwrap().seq;
+            if last<ack&&last.checked_sub(first).is_some_and(|n|n as usize==self.out.len()-1) {
+                self.out.clear();
+                self.out_bytes=0;
+                return;
+            }
+        }
         while self.out.front().is_some_and(|m|m.seq<ack) {
             let m=self.out.pop_front().unwrap();
             self.out_bytes-=m.body.bytes().len();
@@ -380,6 +403,11 @@ impl ReliableMailbox {
     }}
     #[inline]
     fn acknowledge(&self,ack:u32,fast:bool) {
+        self.acknowledge_mode(ack,fast,tuning().ack_owner);
+    }
+    // Exactly one receive owner per Session calls this; the send side
+    // only loads peer_ack. No other thread writes the ACK frontier.
+    fn acknowledge_mode(&self,ack:u32,fast:bool,owner:bool) {
         // The cumulative ACK never decreases. If the incoming sequence
         // is already covered, no later sender publication can make it
         // advance. In this case skip the acquire of the TX frontier.
@@ -393,9 +421,11 @@ impl ReliableMailbox {
         let ack=ack.min(self.published_next.load(Ordering::Acquire));
         let old=observed.unwrap_or_else(||self.peer_ack.load(Ordering::Relaxed));
         if ack>old {
-            // Retain the original atomic max, even though normal RX has
-            // a single owner. A stale observed value cannot regress ACK.
-            self.peer_ack.fetch_max(ack,Ordering::Release);
+            // The unique receiver is the only writer, so its observed
+            // old value cannot be changed by another writer. Keep the
+            // reference atomic max as an independent A/B alternative.
+            if owner{self.peer_ack.store(ack,Ordering::Release);}
+            else{self.peer_ack.fetch_max(ack,Ordering::Release);}
         }
     }
     #[inline]
@@ -2113,8 +2143,49 @@ impl Packer {
         Some(segs)
     }
 
-    fn finish_tick(mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
+    // Exact final layout when the entire quiet snapshot fits one
+    // datagram. This also covers zero visible STATE records. The
+    // existing general packer handles all reliable or multi-segment
+    // cases and unusual tails.
+    fn single_state_tail(&mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
+                         tick:u32,count:usize,tail:&[u8])->bool {
+        if self.segs!=1||self.start!=0||self.n!=0||self.buf.len()!=DATA_HDR
+            ||tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR
+            ||tail[2]!=tide::proto::S_TICK_END
+            ||2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){
+            return false;
+        }
+        let head=if count==0{0}else{9};
+        let Some(frame)=count.checked_mul(13).and_then(|n|n.checked_add(head))else{return false;};
+        if frame>DGRAM_MAX-DATA_HDR-tail.len(){return false;}
+        self.buf.reserve(frame+tail.len());
+        self.buf[NSEG_AT]=1;
+        // nrel and segment index already zero from Packer::open.
+        if count!=0 {
+            let mut h=[0u8;9];
+            h[..2].copy_from_slice(&((7+13*count) as u16).to_le_bytes());
+            h[2]=tide::proto::S_STATE;
+            h[3..7].copy_from_slice(&tick.to_le_bytes());
+            h[7..9].copy_from_slice(&(count as u16).to_le_bytes());
+            self.buf.extend_from_slice(&h);
+            for run in runs {
+                if !run.is_empty(){self.buf.extend_from_slice(records[run.clone()].as_flattened());}
+            }
+        }
+        self.buf.extend_from_slice(tail);
+        debug_assert_eq!(self.buf.len(),DATA_HDR+frame+tail.len());
+        true
+    }
+
+    fn finish_tick(self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
                    tick:u32,count:usize,tail:&[u8],direct:bool,planned:bool)->(Vec<u8>,usize) {
+        self.finish_tick_mode(records,runs,tick,count,tail,direct,planned,tuning().single_pack)
+    }
+    fn finish_tick_mode(mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
+                   tick:u32,count:usize,tail:&[u8],direct:bool,planned:bool,single:bool)->(Vec<u8>,usize) {
+        if single&&self.single_state_tail(records,runs,tick,count,tail){
+            return (self.buf,1);
+        }
         if planned {
             if let Some(segs)=self.planned_state_tail(records,runs,tick,count,tail) {
                 return (self.buf,segs);
@@ -2170,7 +2241,9 @@ pub fn send_tick(
     // it before acquiring the session lock and reuse it for sizing.
     let state_count:usize=runs.iter().map(|r|r.len()).sum();
     let mut st=s.st.lock().unwrap();
-    if split {st.acknowledge(s.mailbox.peer_ack.load(Ordering::Acquire));}
+    if split&&(!options.ack_owner||!st.out.is_empty()) {
+        st.acknowledge_mode(s.mailbox.peer_ack.load(Ordering::Acquire),options.ack_clear);
+    }
     let old_len=st.out.len();
     let remaining=if options.resend_hint{st.resend.remaining(tick)}else{0};
     let skip=if remaining>0{old_len}else{0};
@@ -2537,26 +2610,93 @@ mod packing_tests {
 
     #[test]
     fn fast_ack_frontiers_match_reference_with_duplicate_high_and_stale_acks(){
-        let a=ReliableMailbox::new();let b=ReliableMailbox::new();
+        let a=ReliableMailbox::new();let b=ReliableMailbox::new();let c=ReliableMailbox::new();
         let mut rng=tide::rng::SplitMix64(291);
         let mut published=1u32;let mut expected=1u32;
         for i in 0..100000 {
             if i%3==0 {published=published.saturating_add(rng.below(8));}
-            a.publish_next(published,false);b.publish_next(published,true);
+            a.publish_next(published,false);b.publish_next(published,true);c.publish_next(published,true);
             let ack=match i%7{
                 0=>0,1=>expected,2=>expected.saturating_sub(1),
                 3=>u32::MAX,4=>published,_=>rng.below(published.saturating_add(32)),
             };
-            a.acknowledge(ack,false);b.acknowledge(ack,true);
+            a.acknowledge_mode(ack,false,false);b.acknowledge_mode(ack,true,false);
+            c.acknowledge_mode(ack,i%2==0,true);
             expected=expected.max(ack.min(published));
             assert_eq!(a.peer_ack.load(Ordering::Acquire),expected);
             assert_eq!(b.peer_ack.load(Ordering::Acquire),expected);
+            assert_eq!(c.peer_ack.load(Ordering::Acquire),expected);
             assert_eq!(b.published_next.load(Ordering::Acquire),published);
         }
-        b.publish_next(u32::MAX,true);b.acknowledge(u32::MAX,true);
-        assert_eq!(b.peer_ack.load(Ordering::Acquire),u32::MAX);
-        b.acknowledge(1,true);
-        assert_eq!(b.peer_ack.load(Ordering::Acquire),u32::MAX);
+        for (mailbox,owner) in [(&b,false),(&c,true)] {
+            mailbox.publish_next(u32::MAX,true);mailbox.acknowledge_mode(u32::MAX,true,owner);
+            assert_eq!(mailbox.peer_ack.load(Ordering::Acquire),u32::MAX);
+            mailbox.acknowledge_mode(1,true,owner);
+            assert_eq!(mailbox.peer_ack.load(Ordering::Acquire),u32::MAX);
+        }
+    }
+
+    #[test]
+    fn whole_ack_clear_matches_prefix_reference(){
+        fn make(first:u32,n:usize,mode:BodyMode)->SessState {
+            let mut st=SessState::default();
+            for i in 0..n {
+                let seq=first.wrapping_add(i as u32);
+                let data=vec![i as u8;(i*17)%65];
+                let body=Body::copy(&data,mode);
+                st.out_bytes+=body.bytes().len();
+                st.out.push_back(RelOut{seq,body,sent_tick:i as u32});
+            }
+            st
+        }
+        for first in [1,100,u32::MAX-20,u32::MAX-2]{
+            for n in [0,1,3,4,16,64] {
+                for mode in [BodyMode::Vector,BodyMode::Inline,BodyMode::Slab] {
+                    let mut a=make(first,n,mode);let mut b=make(first,n,mode);
+                    for ack in [0,first,first.saturating_add(1),first.saturating_add(3),
+                                first.saturating_add(n as u32),u32::MAX,1,5]{
+                        a.acknowledge_mode(ack,false);b.acknowledge_mode(ack,true);
+                        assert_eq!(a.out_bytes,b.out_bytes);
+                        assert_eq!(a.out.len(),b.out.len());
+                        for (x,y) in a.out.iter().zip(&b.out) {
+                            assert_eq!((x.seq,x.sent_tick,x.body.bytes()),(y.seq,y.sent_tick,y.body.bytes()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_single_datagram_packer_matches_reference(){
+        use tide::proto::{begin,end,S_TICK_END,S_INFO,Put};
+        let hdr=(99,123,77,51);
+        let records:Vec<[u8;13]>=(0..300).map(|i|std::array::from_fn(|j|(i*19+j*17) as u8)).collect();
+        let mut tail=Vec::new();
+        let at=begin(&mut tail,S_TICK_END);
+        tail.u32(hdr.2).u32(7).f32(1.).f32(2.).u8(0).u8(0);
+        end(&mut tail,at);
+        for n in 0..=140 {
+            for fragmented in [false,true]{
+                let runs=if fragmented {
+                    (0..n).flat_map(|i|[2*i..2*i+1,2*i+1..2*i+1]).collect::<Vec<_>>()
+                }else{vec![0..n]};
+                for reliable in [false,true]{
+                    for tail_kind in 0..4 {
+                        let mut extra=tail.clone();
+                        if tail_kind==1{extra.extend_from_slice(&tail);}
+                        else if tail_kind==2{extra[2]=S_INFO;}
+                        else if tail_kind==3{extra.clear();}
+                        let mut a=Packer::new(Vec::new(),hdr);
+                        let mut b=Packer::new(Vec::new(),hdr);
+                        if reliable{a.rel(1,&[1,0,S_INFO]);b.rel(1,&[1,0,S_INFO]);}
+                        let expected=a.finish_tick_mode(&records,&runs,hdr.2,n,&extra,false,false,false);
+                        let actual=b.finish_tick_mode(&records,&runs,hdr.2,n,&extra,false,false,true);
+                        assert_eq!(expected,actual,"n={n} fragmented={fragmented} reliable={reliable} tail={tail_kind}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
