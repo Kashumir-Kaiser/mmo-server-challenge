@@ -325,8 +325,9 @@ impl IoThread {
     fn close(&mut self, addr: SocketAddr, say_bye: bool) {
         if let Some(l) = self.sessions.remove(&addr) {
             if say_bye {
-                let mut d = vec![K_BYE];
-                d.extend_from_slice(&l.s.id.to_le_bytes());
+                let mut d = [0u8; 5];
+                d[0] = K_BYE;
+                d[1..].copy_from_slice(&l.s.id.to_le_bytes());
                 self.reply(addr, &d);
             }
             l.s.kill.store(true, Ordering::Relaxed);

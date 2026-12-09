@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {makeJournal,bearingInfo,mapProjection,mapMarker,nearbyInfo,commissionInfo,createHarborUI} from '../web/harbor-ui.js';
+import {makeJournal,bearingInfo,mapProjection,mapMarker,nearbyInfo,commissionInfo,createHarborUI,createMarketUI} from '../web/harbor-ui.js';
 const j=makeJournal(3);
 j.record({type:'payout',winner:1,weight:350,score:42,cash:0},1,'Salthaven',100);
 j.record({type:'payout',winner:2,weight:700,score:20,cash:12},1,'Open water',200);
@@ -14,6 +14,8 @@ for(const [x,y] of [[0,0],[9999,9999],[5000,5000]])for(const overview of [false,
 }
 assert.equal(mapMarker(45,45).outside,false);for(const [x,y] of [[-500,45],[900,45],[45,-800],[45,900],[-700,-800]]){const m=mapMarker(x,y);assert(m.outside&&m.x>=5-1e-8&&m.x<=85+1e-8&&m.y>=5-1e-8&&m.y<=85+1e-8);}
 assert.equal(nearbyInfo({x:40,y:0,flags:4},0,0,0,null,1).action,'join');
+assert.equal(nearbyInfo({x:10,y:0,flags:17},0,0,1,null,1).peerLayer,'Ferry');
+assert.equal(nearbyInfo({x:10,y:0,flags:17},0,0,1,null,1).role,'Angler');
 assert.equal(nearbyInfo({x:41,y:0,flags:4},0,0,0,null,1).action,null);
 assert.equal(nearbyInfo({x:10,y:0,flags:5},0,0,0,null,1).action,null);
 assert.equal(nearbyInfo({x:10,y:0,flags:0},0,0,0,{owner:1},1).action,'invite');
@@ -33,8 +35,30 @@ assert.equal($('items').children.length,3);assert.equal(thumbs,2);assert.equal($
 ui.record({type:'payout',winner:1,weight:1000000,score:90,cash:0},1,'Abyssal basin',300);
 assert.equal($('journal-caught').textContent,'1');assert.equal(thumbs,2);
 ui.inventory({cash:20,material:2,count:1,fish:[350,90],blank:1,line:0,finish:null});
-assert.equal($('cost-blank').textContent,'2 materials · 10 coins');
+assert.equal($('cost-blank').textContent,'4 materials · 50 coins');
+assert.equal($('blank').disabled,true);assert.equal($('line').disabled,false);
 assert.equal($('tier-blank').children[1].dataset.tier,'owned');assert.equal($('tier-blank').children[2].dataset.tier,'next');
 ui.commission({finish:100},50);assert.equal($('commission-bar').style.transform,'scaleX(0.5)');
 ui.reset();assert.equal($('items').children.length,0);assert.equal($('journal-entries').children.length,0);
-console.log('Harbor journal, navigation, crew, commission and UI DOM checks passed.');
+const commands=[],previews=[];
+const market=createMarketUI($,fish=>previews.push(fish),(op,args)=>commands.push({op,...args}));
+market.open();const first=commands.at(-1);assert.equal(first.op,'market_bag');
+assert.equal($('sell').disabled,true);
+market.receive({request:first.request,revision:6,page:0,pages:3,items:[[100,35,1,1,0]]});
+$('market-next').onclick();const second=commands.at(-1);
+market.receive({request:first.request,revision:6,page:0,pages:3,items:[[100,35,1,1,0]]});
+assert.equal($('sell').disabled,true);
+market.receive({request:second.request,revision:6,page:1,pages:3,items:[[100,35,1,1,0],[200,60,1,2,0]]});
+$('market-select').value='1';$('market-select').onchange();
+assert.deepEqual(previews.at(-1),[200,60,1,2,0]);
+$('sell').onclick();assert.deepEqual(commands.at(-1),{op:'sell',revision:6,index:9});
+const sent=commands.length;$('sell').onclick();$('harvest').onclick();assert.equal(commands.length,sent);
+market.refresh();assert.equal($('sell').disabled,true);
+const third=commands.at(-1);market.receive({request:third.request,revision:7,page:1,pages:2,items:[[100,35,1,1,0]]});
+assert.equal($('sell').disabled,true);
+$('market-select').value='0';$('market-select').onchange();$('harvest').onclick();
+assert.deepEqual(commands.at(-1),{op:'harvest',revision:7,index:8});
+market.notice('Market: Creel changed. Select the catch again.');
+assert.equal(commands.at(-1).op,'market_bag');
+market.close();assert.equal($('sell').disabled,true);
+console.log('Harbor journal, navigation, crew, commission and revision-bound market UI checks passed.');

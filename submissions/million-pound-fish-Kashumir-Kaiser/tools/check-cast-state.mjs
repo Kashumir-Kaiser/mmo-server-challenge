@@ -1,12 +1,35 @@
 import assert from 'node:assert/strict';
 import {castAvailability,createCastRequest,CAST_REPLY_LIMIT} from '../web/cast-state.js';
-// Exact parity with server Place::dock's half-open rectangle on all islands.
-for(let iy=0;iy<8;iy++)for(let ix=0;ix<8;ix++){
-  const x=ix*1250,y=iy*1250;
-  for(const [dx,dy] of [[775,600],[812.5,612.5],[899.9,624.9],[912.5,612.5],[924.9,624.9]])assert.equal(castAvailability(x+dx,y+dy,0),'ready');
-  for(const [dx,dy] of [[612.5,612.5],[774.9,612.5],[925,612.5],[912.5,637.5],[800,599.9],[800,625],[812.5,587.5]])assert.equal(castAvailability(x+dx,y+dy,0),'location');
+import {STARTER_TOWN,STARTER_SHORE_FISHING,starterFishingAt,shoreFishingAt,aimShorePose,cellCenter} from '../web/world-layout.js';
+import {readFileSync} from 'node:fs';
+// Exact permission on every terrain cell, including all shoreline directions.
+const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
+const shore=new Map(STARTER_SHORE_FISHING.map(s=>[s[1]*400+s[0],s])),directions=new Set();
+assert.equal(shore.size,STARTER_SHORE_FISHING.length);assert(shore.size>=300);
+let prior=-1;
+for(const [x,y,u,v] of STARTER_SHORE_FISHING){
+ const k=y*400+x;assert(k>prior);prior=k;
+ assert.equal(Math.abs(u)+Math.abs(v),1);directions.add(u+','+v);
+ assert.equal(rows[y][x],'1');
+ for(let i=1;i<=2;i++)assert.equal(rows[y+i*v][x+i*u],'2');
+ for(const [dx,dy] of [[.01,.01],[12.5,12.5],[24.99,24.99]]){
+  const X=x*25+dx,Y=y*25+dy;assert.equal(castAvailability(X,Y,0),'ready');assert.equal(castAvailability(X,Y,0,true),'moving');
+  for(const pose of [{cast:true,extension:1,angle:0},{cast:false,phase:0,extension:1}]){
+   const p=aimShorePose(pose,X,Y);const a=Math.floor((X+p.dx/1.28)/25),b=Math.floor((Y+p.dy/1.28)/25);assert.equal(rows[b][a],'2');
+  }
+ }
 }
-assert.equal(castAvailability(812.5,612.5,0,true),'moving');
+assert.equal(directions.size,4);
+for(let y=0;y<400;y++)for(let x=0;x<400;x++){
+ const d=STARTER_TOWN.docks.find(d=>d.fish&&d.row===y&&x>=d.start&&x<=d.end);
+ const expected=!!d||shore.has(y*400+x),p=cellCenter([x,y]);assert.equal(castAvailability(p.x,p.y,0),expected?'ready':'location');if(expected)assert.equal(rows[y][x],'1');
+}
+for(const d of STARTER_TOWN.docks){
+ assert.equal(castAvailability((d.end+.5)*25,(d.row+1.5)*25,0),'location');
+ assert.equal(castAvailability(d.start*25,d.row*25,0),d.fish?'ready':'location');
+ assert.equal(castAvailability((d.end+1)*25,(d.row+.5)*25,0),'location');
+}
+assert.equal(castAvailability(9712.5,7637.5,0,true),'moving');
 assert.equal(castAvailability(5000,5000,1),'ready');
 assert.equal(castAvailability(5000,5000,2),'ready');
 assert.equal(castAvailability(5000,5000,1,true),'moving');

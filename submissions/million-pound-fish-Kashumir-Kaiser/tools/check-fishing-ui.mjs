@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {sequence,needle,quality,MEMORY_HIDE_TICK,MEMORY_INPUT_TICK} from '../web/check.js';
-import {checkPresentation,crewRows,resultPresentation,createMemoryGate,createFishingUI} from '../web/fishing-ui.js';
+import {checkPresentation,crewRows,resultPresentation,createMemoryGate,createFishingUI,perfectedNames,encounterPresentation} from '../web/fishing-ui.js';
 const view=(kind,t,log=[],sent=false,seed=73)=>checkPresentation({kind,seed},t,log,sent,sequence,needle,quality);
 for(let seed=0;seed<729;seed++){
   const expected=sequence(seed).map(i=>i+1);
@@ -25,7 +25,9 @@ assert.equal(resultPresentation({type:'payout',winner:1,weight:1000000,score:25,
 assert.equal(resultPresentation({type:'payout',winner:2,weight:350,score:25,cash:3},1,String).detail,'2 landed it · 3 coins for you');
 assert.equal(resultPresentation({type:'ended',text:'Your line snapped.'},1,String).tone,'loss');
 assert.equal(resultPresentation({type:'ended',text:'You left the fight.'},1,String).tone,'neutral');
-console.log('Fishing presentation checks passed.');
+assert.deepEqual(perfectedNames(0),[]);
+assert.deepEqual(perfectedNames(0x80000001),['Iron Mountain Stance','Forbidden Severing of the Firmament']);
+console.log('Fishing presentation and perfected reward checks passed.');
 
 assert.equal(MEMORY_HIDE_TICK,20);assert.equal(MEMORY_INPUT_TICK,26);
 const gate=createMemoryGate();
@@ -41,7 +43,7 @@ gate.reset(3);assert(!gate.frame(3,20,true));assert(!gate.frame(3,25,true));asse
 const make=()=>({hidden:false,disabled:false,textContent:'',dataset:{},style:{},classList:{toggle(){},remove(){}},children:[],append(){},replaceChildren(){},setAttribute(){},querySelector(){return make();}});
 const elements=new Map(),find=id=>{if(!elements.has(id))elements.set(id,make());return elements.get(id);};
 find('pads').children=Array.from({length:9},make);
-for(const id of ['check-pattern','check-progress','fight-phases'])find(id).children=Array.from({length:3},make);
+for(const id of ['check-pattern','check-progress','fight-phases'])find(id).children=Array.from({length:id==='fight-phases'?5:3},make);
 const viewUI=createFishingUI(find,()=>{});
 const fight={kind:2,seed:317,round:100,weight:50,remaining:3,phase:0,members:[]};
 const disabled=()=>find('pads').children.every(p=>p.disabled);
@@ -59,4 +61,27 @@ assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(next,25));
 viewUI.update(next,26,[],false);assert(viewUI.memoryInputReady(next,26));
 viewUI.finish();assert(cleared());assert(disabled());assert(!viewUI.memoryInputReady(next,26));
 const retired={...fight,round:102,kind:1};viewUI.begin(retired,1,String,true);viewUI.update(retired,3,[],false);assert(disabled());assert(cleared());assert.equal(find('check').dataset.state,'closed');
+const masteryFight={...fight,species:18,weight:10000,mastery_run:[3,true],round:103};
+viewUI.begin(masteryFight,1,String,true);assert(!find('mastery-run').hidden);assert(find('mastery-run').textContent.includes('✓ ✓ ○'));
+viewUI.begin({...masteryFight,mastery_run:[3,false]},1,String,false);assert(find('mastery-run').textContent.includes('disqualified'));
+viewUI.begin({...fight,round:104},1,String,true);assert(find('mastery-run').hidden);
 console.log('Memory lock: all 729 patterns, premature inputs, stale-frame race, new rounds, submissions and retired-check rejection passed.');
+
+viewUI.begin({...fight,round:105,species:17,weight:1000000,phase:4},1,String,true);assert.equal(find('fight-phases').dataset.count,'5');assert.equal(find('fight-phases').children[4].textContent,'The Final Cast');
+viewUI.begin({...fight,round:106,species:18,weight:10000,phase:2},1,String,true);assert(find('fight-phases').children[3].hidden&&find('fight-phases').children[4].hidden);
+
+// Both status banner and HUD share this model. Every legendary phase must
+// display the matching current catalog name, including phase IV and V.
+for(const [species,weight,ascended,phases] of [[17,1000000,false,5],[18,10000,false,3],[18,10000,true,3],[19,12000,true,3],[20,15000,true,3],[21,18000,true,3],[50,22000,false,3],[51,36000,false,3],[52,120000,false,3],[53,380000,false,3]]){
+ for(let phase=0;phase<phases;phase++){
+  const m={...fight,species,weight,ascended,phase,round:200+phase};
+  const v=encounterPresentation(m);assert(v.boss);assert.equal(v.stages.length,phases);assert(v.phase);assert(v.activity.startsWith(v.phase.name+' · '+v.title));assert(!v.activity.includes('undefined'));
+  viewUI.begin(m,1,String,true);assert.equal(find('fight-title').textContent,v.title);assert.equal(find('fight-boss-rule').textContent,v.phase.description);assert.equal(find('fight-phases').children[phase].textContent,v.phase.name);
+ }
+}
+assert.equal(encounterPresentation({...fight,species:17,weight:1000000,phase:3}).phase.name,'Primordial Frenzy');
+assert.equal(encounterPresentation({...fight,species:17,weight:1000000,phase:4}).phase.name,'The Final Cast');
+assert(!encounterPresentation({...fight,species:17,weight:1000000,phase:99}).activity.includes('undefined'));
+assert(!encounterPresentation({...fight,species:1}).boss);
+assert.equal(encounterPresentation({...fight,duel:true,remaining:4}).activity,'Precision duel · Round 1 / 4');
+console.log('Unified legendary encounter presentation passed.');

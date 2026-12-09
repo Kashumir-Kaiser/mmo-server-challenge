@@ -21,17 +21,59 @@
 //!   --terrain P   core terrain map (docs/CORE.md -> Terrain), default terrain.txt;
 //!                 `none` = the open map. Pass the same file to tide-bot --terrain.
 
-mod affinity;
+#![recursion_limit = "256"]
+
+#[cfg(feature = "devtools")]
+mod dev;
 mod fish;
+mod balance;
+mod progression;
+mod combat;
+mod quest;
+mod species;
+mod conditions;
+mod roamers;
+mod field;
+mod spirit;
+mod records;
+mod career;
+mod prestige;
+mod mastery_collections;
+mod voyages;
+mod village;
+mod association;
+mod tavern;
+mod specialist;
+mod legendary;
+mod festival;
+mod starter_economy;
+mod party;
+mod guild;
+mod chat;
+mod duel;
+mod tournament;
+mod ranking;
+mod crew;
+mod crew_contract;
+mod trade;
+mod social_safety;
+mod equipment;
+mod tackle;
+mod supplies;
+mod skiff;
+mod skills;
+mod bosses;
+mod harbor;
 mod game;
+mod net;
+mod udp;
+mod view;
+mod affinity;
 mod kernels;
 mod movement;
 mod training;
 #[cfg(target_os = "linux")]
 mod rx_batch;
-mod net;
-mod udp;
-mod view;
 
 use std::sync::Arc;
 
@@ -53,6 +95,23 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
     let bind = arg("--bind").unwrap_or_else(|| "0.0.0.0".into());
+    // A developer binary can never accidentally serve public clients or
+    // masquerade as the normal release entrypoint.
+    let requested_dev=std::env::args().any(|a|a=="--dev");
+    #[cfg(feature="devtools")]
+    {
+        if !requested_dev||bind!="127.0.0.1"{
+            eprintln!("The devtools binary requires --dev --bind 127.0.0.1. Use run.sh for competition runs.");
+            std::process::exit(2);
+        }
+        dev::enable();
+        eprintln!("LOCAL DEVELOPMENT MODE: test accounts and debug jumps enabled; do not benchmark this binary.");
+    }
+    #[cfg(not(feature="devtools"))]
+    if requested_dev{
+        eprintln!("Developer commands are not compiled into this binary. Use bash dev.sh.");
+        std::process::exit(2);
+    }
     let port: u16 = arg("--port").and_then(|s| s.parse().ok()).unwrap_or(7000);
     let nports: u16 = arg("--ports").and_then(|s| s.parse().ok()).unwrap_or(16);
     let io: usize = arg("--io")
@@ -119,8 +178,7 @@ fn main() {
     }
     let world = game::World::new(seed, map);
 
-    // Pin only after creating every other worker, so they inherit the full
-    // original allowed CPU set rather than the simulation's single CPU.
+    // Pin only after spawning the other workers.
     affinity::pin(affinity::Role::Sim,0);
     game::run(world, ios, stats);
 }

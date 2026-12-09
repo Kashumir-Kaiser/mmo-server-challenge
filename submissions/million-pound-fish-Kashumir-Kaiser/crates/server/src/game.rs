@@ -30,11 +30,16 @@ pub struct Player {
     shared: Peer,
     use_total: u64,
     last_use: Option<u32>,
+    chat_attempt:Option<u32>,
+    boat: bool,
     deep: bool,
+    ferry: bool,
+    #[cfg(feature="devtools")]
+    dev_speed:u8,
 }
 impl Player {
     pub fn flags(&self) -> u8 {
-        self.layer | self.role << 2
+        self.layer | self.role << 2 | if self.layer==1&&self.ferry&&self.role==0{16}else{0}
     }
     fn place(&self) -> Place {
         Place {
@@ -54,6 +59,7 @@ pub struct World {
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
+    chat_ingress:crate::chat::Ingress,
     players: Vec<Option<Player>>,
     views: Vec<View>,
     free: Vec<usize>,
@@ -102,6 +108,7 @@ impl World {
                     .unwrap()
                     .as_nanos() as u64,
             ),
+            chat_ingress:Default::default(),
             players: vec![],
             views: vec![],
             free: vec![],
@@ -123,8 +130,7 @@ impl World {
         if name.is_empty() || name.len() > 16 {
             name = format!("Angler{id}")
         }
-        let x = (self.rng.below(8) * 1250 + 800) as f32 + 12.5;
-        let y = (self.rng.below(8) * 1250 + 600) as f32 + 12.5;
+        let (x,y) = crate::harbor::spawn(self.rng.below(crate::harbor::spawn_count() as u32) as usize);
         let slot = self.free.pop().unwrap_or_else(|| {
             self.players.push(None);
             self.views.push(View::default());
@@ -150,7 +156,12 @@ impl World {
             shared: peer,
             use_total: 0,
             last_use: None,
+            chat_attempt:None,
+            boat: false,
             deep: false,
+            ferry: false,
+            #[cfg(feature="devtools")]
+            dev_speed:1,
         });
     }
     fn event(&mut self, event: NetEv) {
@@ -188,7 +199,7 @@ impl World {
             CMsg::Move { seq, dx, dy } => {
                 p.dir = unit_dir(dx, dy);
                 p.seq = seq;
-                if p.armed && p.dir != (0., 0.) {
+                if (p.armed||p.role!=0) && p.dir != (0., 0.) {
                     self.fish.inputs.push(Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0
@@ -211,7 +222,7 @@ impl World {
                 if layer >= 4 || !self.map.allowed_at(p.x, p.y, layer) {
                     return reject(out, C_LAYER, 16);
                 }
-                if !self.map.is_free(layer) && !p.deep {
+                if !self.map.is_free(layer) && !(match layer { 1 | 3 => p.boat, 2 => p.deep, _ => false }) {
                     return reject(out, C_LAYER, 17);
                 }
                 if p.layer != layer {
@@ -224,34 +235,64 @@ impl World {
             CMsg::Game(bytes) => {
                 let id = p.id;
                 let place = p.place();
-                let Some(action) = crate::fish::command(&bytes) else {
+                let Some(mut action) = crate::fish::command(&bytes) else {
                     return;
                 };
-                if matches!(action, crate::fish::Action::Travel) {
-                    let message = if !place.captain() || !place.still || p.role != 0 {
-                        "Meet Captain Orin on foot at the end of the pier."
-                    } else if !p.deep {
-                        "Commission and claim your first rod blank before the crossing."
-                    } else {
-                        // The central lake is in the same shared world. Only the
-                        // explicit ferry action moves a player between harbors.
-                        p.x = 5000.;
-                        p.y = 4500.;
-                        p.layer = 1;
-                        p.armed = false;
-                        self.fish.inputs.push(Input::Leave(id));
-                        "Welcome to the central lake. Press V to dive."
+                if let crate::fish::Action::RankingEnroll{name,..}=&mut action{*name=p.name.clone();}
+                if let crate::fish::Action::Chat{channel,party,request,text}=action{
+                    // Per-connection and per-tick admission before any
+                    // spatial query or worker allocation. Floods are dropped.
+                    if !self.chat_ingress.allow(&mut p.chat_attempt,self.tick){return;}
+                    let name=p.name.clone();
+                    let nearby=if channel==crate::chat::Channel::Local{
+                        self.grid.chat_near(&self.players,id,place.x,place.y,place.layer)
+                    }else{Vec::new()};
+                    self.fish.inputs.push(Input::Chat(crate::chat::Submission{sender:id,name,channel,party,request,text,nearby}));
+                    return;
+                }
+                #[cfg(feature="devtools")]
+                if let crate::fish::Action::DevSpeed{multiplier}=&action{
+                    if !crate::dev::enabled(){return;}
+                    if !crate::dev::valid_speed(*multiplier)||p.armed||p.role!=0{
+                        let i=begin(out,0xb1);
+                        serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: Stop fishing and choose a valid speed."})).unwrap();
+                        end(out,i);return;
+                    }
+                    p.dev_speed=*multiplier;
+                    p.dir=(0.,0.);
+                    let i=begin(out,0xb1);
+                    serde_json::to_writer(&mut *out,&serde_json::json!({"type":"dev_speed","multiplier":p.dev_speed})).unwrap();
+                    end(out,i);
+                    return;
+                }
+                #[cfg(feature="devtools")]
+                if let crate::fish::Action::DevJump{destination}=&action {
+                    if !crate::dev::enabled(){return;}
+                    let Some((x,y,layer))=crate::dev::destination(*destination,self.tick) else{
+                        let i=begin(out,0xb1);
+                        serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: No active sighting at this tick, or unknown destination. Check the atlas schedule."})).unwrap();
+                        end(out,i);return;
                     };
-                    let i = begin(out, 0xb1);
-                    serde_json::to_writer(&mut *out, &serde_json::json!({"type":"notice","text":message})).unwrap();
-                    end(out, i);
+                    let allowed=self.map.allowed_at(x,y,layer)&&(self.map.is_free(layer)||match layer{1|3=>p.boat,2=>p.deep,_=>false});
+                    if !allowed{
+                        let i=begin(out,0xb1);
+                        serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: Unlock the required travel layer first."})).unwrap();
+                        end(out,i);return;
+                    }
+                    // This is deliberately compiled out of scored builds.
+                    self.fish.inputs.push(Input::Leave(id));
+                    p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
+                    self.fish.inputs.push(Input::Act(id,p.place(),None,action,false));
                     return;
                 }
                 if matches!(
                     action,
-                    crate::fish::Action::Cast | crate::fish::Action::Join { .. }
+                    crate::fish::Action::Cast | crate::fish::Action::CastBoss { .. } | crate::fish::Action::CastAscended { .. } | crate::fish::Action::CastRoamer { .. } | crate::fish::Action::CastAccess { .. } | crate::fish::Action::Join { .. } | crate::fish::Action::JoinAccess { .. } | crate::fish::Action::DuelInvite { .. } | crate::fish::Action::DuelAnswer { accept:true,.. } | crate::fish::Action::TradeInvite { .. } | crate::fish::Action::TradeAnswer { accept:true,.. }
                 ) {
                     p.armed = true
+                }
+                if let crate::fish::Action::SafetyIgnore{target,name,..}=&mut action{
+                    *name=self.ids.get(target).and_then(|&s|self.players[s].as_ref()).map(|p|p.name.clone()).unwrap_or_default();
                 }
                 let target = action
                     .target()
@@ -278,17 +319,17 @@ impl World {
                 false
             })
         }
-        // Select the implementation once per tick, not once per player.
-        if self.specialized_movement {
-            for p in self.players.iter_mut().flatten() {
-                if p.dir != (0., 0.) {
-                    (p.x, p.y) = crate::movement::step(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
+        for p in self.players.iter_mut().flatten() {
+            if p.dir != (0., 0.) {
+                #[cfg(feature="devtools")]
+                if crate::dev::enabled() && p.dev_speed>1 && !p.ferry{
+                    (p.x,p.y)=crate::dev::step(&self.map,p.x,p.y,p.dir,p.layer,p.dev_speed);
+                    continue;
                 }
-            }
-        } else {
-            for p in self.players.iter_mut().flatten() {
-                if p.dir != (0., 0.) {
-                    (p.x, p.y) = step_terrain(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
+                (p.x, p.y) = if self.specialized_movement {
+                    crate::movement::step(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
+                } else {
+                    step_terrain(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
                 }
             }
         }
@@ -302,13 +343,16 @@ impl World {
                     self.views[slot].events.extend_from_slice(&frame)
                 }
             }
-            for (id, role, deep) in reply.players {
+            for (id, role, boat, deep, ferry) in reply.players {
                 if let Some(&slot) = self.ids.get(&id) {
                     let p = self.players[slot].as_mut().unwrap();
                     p.role = role;
-                    p.deep = deep
+                    p.boat = boat;
+                    p.deep = deep;
+                    p.ferry = ferry
                 }
             }
+            // Extension replies never write player positions or layers.
         }
         self.fish.flush(self.tick);
     }
@@ -369,8 +413,6 @@ impl World {
         totals
     }
 }
-// Stage timing measures actual server work (not client-side tick jitter).
-// Fixed 100-tick windows, with nearest-rank p95 and p99.
 fn micros(d: Duration) -> u64 { d.as_micros() as u64 }
 
 pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
@@ -436,92 +478,22 @@ mod tests {
     use super::*;
     use crate::net::ConnShared;
     #[test]
-    fn visibility_matches_naive_reference_over_movement_and_identity_churn() {
-        for mode in ["lanes","mask","word"] { visibility_reference(mode); }
-    }
-
-    fn visibility_reference(mode: &str) {
-        use std::collections::HashSet;
-        let mut w = World::new(42, TerrainMap::open());
-        if !w.grid.force_membership(mode) { return; }
-        let peer = Peer::Tcp(Arc::new(ConnShared {
-            out: Default::default(), kill: Default::default(),
-        }));
-        for id in 0..260 {
-            w.join(id, peer.clone(), format!("Test{id}"));
+    fn chat_grid_checks_actual_layer_range_and_stale_slots_and_caps_crowds(){
+        let mut w=World::new(42,TerrainMap::open());
+        for id in 1..=32{
+            w.join(id,Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()})),format!("Test{id}"));
+            let p=w.players[(id-1) as usize].as_mut().unwrap();p.x=1000.+id as f32;p.y=1000.;p.layer=0;
         }
-        let viewer = w.players[0].as_mut().unwrap();
-        viewer.x = 5000.;
-        viewer.y = 5000.;
-        let mut rng = SplitMix64(1234);
-        let mut known = HashSet::<u32>::new();
-        for tick in 0..160u32 {
-            for (i, p) in w.players.iter_mut().enumerate().skip(1) {
-                let p = p.as_mut().unwrap();
-                if tick < 4 {
-                    p.x = 5000.;
-                    p.y = 5000.;
-                } else if tick == 4 || rng.below(3) == 0 {
-                    p.x = 5000. + rng.below(351) as f32 - 175.;
-                    p.y = 5000. + rng.below(351) as f32 - 175.;
-                    p.layer = rng.below(4) as u8;
-                }
-                if tick % 7 == 0 && i == 1 + (tick as usize / 7) % 259 {
-                    p.id = 70_000 + tick; // fresh ID, reused slot, sparse path
-                    p.x = 5010.;
-                    p.y = 5000.;
-                }
-            }
-            let due = tick % 4;
-            let mut want_state = HashSet::new();
-            let mut want_info = HashSet::new();
-            let mut want_left = HashSet::new();
-            for p in w.players.iter().skip(1).flatten() {
-                let d = (p.x - 5000.).powi(2) + (p.y - 5000.).powi(2);
-                let was_known = known.contains(&p.id);
-                let radius: f32 = if p.id % 4 == due { 155. } else { 50. };
-                if d <= radius * radius && (was_known || d <= 150. * 150.) {
-                    want_state.insert(p.id);
-                    if known.insert(p.id) { want_info.insert(p.id); }
-                }
-            }
-            known.retain(|id| {
-                if *id % 4 == due && !want_state.contains(id) {
-                    want_left.insert(*id);
-                    false
-                } else { true }
-            });
-            w.grid.rebuild(&w.players);
-            let v = &mut w.views[0];
-            v.events.clear();
-            v.build(w.players[0].as_ref().unwrap(), &w.players, &w.grid, tick);
-            let mut actual_state = HashSet::new();
-            for r in &v.runs {
-                for rec in &w.grid.wire[r.clone()] {
-                    assert!(actual_state.insert(u32::from_le_bytes(rec[..4].try_into().unwrap())));
-                }
-            }
-            let (mut actual_info, mut actual_left) = (HashSet::new(), HashSet::new());
-            for_each_frame(&v.events, |op, body| {
-                let mut rd = Rd::new(body);
-                match op {
-                    S_INFO => { assert!(actual_info.insert(rd.u32().unwrap())); }
-                    S_LEAVE => {
-                        assert_eq!(rd.u32().unwrap(), tick);
-                        for _ in 0..rd.u16().unwrap() {
-                            assert!(actual_left.insert(rd.u32().unwrap()));
-                        }
-                    }
-                    _ => panic!("unexpected opcode {op}"),
-                }
-                true
-            }).unwrap();
-            assert_eq!(actual_state, want_state, "STATE tick {tick}");
-            assert_eq!(actual_info, want_info, "INFO tick {tick}");
-            assert_eq!(actual_left, want_left, "LEAVE tick {tick}");
-        }
+        w.grid.rebuild(&w.players);
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,0),(2..=25).collect::<Vec<_>>());
+        w.players[1].as_mut().unwrap().layer=1;
+        w.players[2].as_mut().unwrap().x=1101.01;
+        w.players[3].as_mut().unwrap().id=99;
+        let list=w.grid.chat_near(&w.players,1,1001.,1000.,0);
+        assert_eq!(list.len(),24);assert!(!list.contains(&2)&&!list.contains(&3)&&!list.contains(&4)&&!list.contains(&99));
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),vec![2]);
+        assert!(w.grid.chat_near(&w.players,1,5000.,5000.,0).is_empty());
     }
-
     #[test]
     fn cross_layer_visibility_and_churn() {
         let mut w = World::new(42, TerrainMap::open());

@@ -229,6 +229,33 @@ impl Grid {
         }
     }
 
+    // Only called on a chat submission. The published grid is from the
+    // previous completed tick; recheck current position, layer and slot ID.
+    // A just-connected or dev-teleported player may not be indexed until
+    // the next rebuild. Bound even pathological crowds before sorting.
+    pub fn chat_near(&self,players:&[Option<Player>],sender:u32,x:f32,y:f32,layer:u8)->Vec<u32>{
+        use crate::chat::{LOCAL_RADIUS as R,LOCAL_LIMIT,CANDIDATE_LIMIT};
+        if self.rows.len()!=1601{return Vec::new();}
+        let mut found=Vec::new();let mut examined=0;
+        'phases:for phase in 0..4{
+            for cy in cell(y-R)..=cell(y+R){
+                let row=phase*400+cy as usize;
+                let items=&self.records[self.rows[row]..self.rows[row+1]];
+                let lo=row as u32*400+cell(x-R);let hi=row as u32*400+cell(x+R);
+                let a=items.partition_point(|r|r.key<lo);let b=items.partition_point(|r|r.key<=hi);
+                for r in &items[a..b]{
+                    if examined>=CANDIDATE_LIMIT{break 'phases;}
+                    examined+=1;
+                    let Some(p)=players.get(r.slot).and_then(Option::as_ref)else{continue;};
+                    if p.id!=r.id||p.id==sender||p.layer!=layer{continue;}
+                    let d=(p.x-x).powi(2)+(p.y-y).powi(2);
+                    if d<=R*R{found.push((d,p.id));}
+                }
+            }
+        }
+        found.sort_unstable_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        found.into_iter().take(LOCAL_LIMIT).map(|(_,id)|id).collect()
+    }
     pub fn rebuild(&mut self, players: &[Option<Player>]) {
         self.records.clear();
         for (slot, p) in players.iter().enumerate().filter_map(|(i,p)| Some((i,p.as_ref()?))) {

@@ -1,14 +1,15 @@
 // Mirror the server's Place::dock and still requirements for immediate
 // feedback. Only the server can accept a cast and create a fight.
+import { starterFishingAt } from './world-layout.js';
+import { centralPier } from './central-islands.js';
 export const CAST_REPLY_LIMIT=8000;
 export function castAvailability(x,y,layer,moving=false){
   if(!Number.isFinite(x)||!Number.isFinite(y))return 'location';
-  const px=x%1250,py=y%1250;
-  if(layer!==1&&layer!==2&&!(layer===0&&px>=775&&px<925&&py>=600&&py<625))return 'location';
+  if(layer!==1&&layer!==2&&!(layer===0&&starterFishingAt(x,y))&&!(layer===3&&centralPier(x,y)))return 'location';
   return moving?'moving':'ready';
 }
 export const castNotice={
-  location:'Cast from a fishing pier, a skiff or underwater in the central lake.',
+  location:'Cast from the shore, a fishing pier, a skiff or underwater in the trench.',
   moving:'Stop moving before casting.'
 };
 export function createCastRequest(){
@@ -17,8 +18,8 @@ export function createCastRequest(){
     begin(now){if(at!==null)return false;at=now;return true;},
     confirm(own){const result=own?at:null;at=null;return result;},
     reject(text){
-      if(at===null||!(text==='Stop at a pier or cast from a boat.'||
-        text==='A line is already in the water here. Select the angler to join.'))return false;
+      if(at===null||!(text==='Stop at a pier or cast from a boat.'||text==='Stop at a shore or pier, or cast from a boat.'||
+        text==='A line is already in the water here. Select the angler to join.'||text.startsWith('Boss challenge:')||text.startsWith('Giant hunt:')||text.startsWith('Dive:')))return false;
       at=null;return true;
     },
     expire(now){if(at!==null&&now-at>=CAST_REPLY_LIMIT){at=null;return true;}return false;},

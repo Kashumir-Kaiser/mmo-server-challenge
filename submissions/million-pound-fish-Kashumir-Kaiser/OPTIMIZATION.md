@@ -1,3 +1,15 @@
+# Gameplay V1 synchronization (2026-12-09)
+
+The `optimization` branch is the performance-development branch. `gameplay` records feature development and `main` remains untouched. This merge starts from the complete gameplay tree at `e8b56fd` (restored by `0f0b277`), retaining the previous optimization history at `054b26d`.
+
+Integrated: Linux batched receive, allocation-free reliable parsing, fixed send descriptors, shared GSO buffers, shorter session-lock ownership, SIMD/SoA AOI, phase membership, direct spatial prefixes, radix experiment, optional thread affinity, specialized movement (preserves developer and ferry logic), per-stage timing, PGO training and benchmark scripts, and formal verification files. The local chat query and current gameplay tests are preserved. The final gameplay fishery and browser files remain authoritative; their earlier optimization changes (including fishery affinity and minigame/rendering kernels) require targeted porting. The original gameplay build script is retained pending build-time review. Old benchmark numbers below are historical and do not measure this merge. No new compilation, proof execution, conformance or hold result is claimed.
+
+## Validation
+
+Run `sh tools/check-release.sh` and `./build.sh`, then the unmodified official conformance and 300-second hold on the actual V1 baseline and this branch. Run differential AOI/movement and UDP tests in both ordinary and devtools builds. Recheck exact chat, reconnect, ferry and combat behavior. Compare multiple independent seeds and measure p99 jitter and bandwidth before selecting defaults.
+
+---
+
 # Optimization branch — phase 1
 
 Baseline: `d961e46` (gameplay and optimization start here). All changes stay

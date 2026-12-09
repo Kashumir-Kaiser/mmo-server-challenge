@@ -1,8 +1,9 @@
 // Cosmetic bathymetry and wildlife. Coordinates are terrain-cell indices;
 // only the caller's authoritative mask can decide whether a tile is diveable.
+import { trenchDepth } from './island-art.js';
 const floorColors=['#477d7c','#407477','#396a72','#32636e','#2b5967','#275160','#224a59','#1e4354','#1b3c4e','#173648','#142f42','#102a3c'];
 export function lakeDepth(x,y){
-  return Math.max(0,Math.min(11,Math.floor((1-Math.hypot(x-200,y-200)/32)*12)));
+  return trenchDepth(x,y);
 }
 export function lakeDepthName(x,y){
   return ['Sunlit shelf','Kelp gardens','Twilight reef','Abyssal basin'][Math.floor(lakeDepth(Math.floor(x/25),Math.floor(y/25))/3)];
