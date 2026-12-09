@@ -15,7 +15,7 @@ Sources:
 - Episode 392, Elder Jiang: https://www.douyin.com/video/7557266437295836467
 - Episode 340, Long Diaohai: https://www.douyin.com/video/7524184554865708329
 
-Visual appearance is a stylized interpretation rather than a frame-accurate reconstruction. The game has not obtained a license for the original character IP. Confirm permission or replace the named characters with original ones before public competition distribution. The art source code itself does not rely on third-party assets.
+Visual appearance is a stylized interpretation rather than a frame-accurate reconstruction. The art source code itself does not rely on third-party assets.
 
 ## Gameplay techniques
 
@@ -23,7 +23,7 @@ The twelve technique IDs in `web/skills.json` are game-design adaptations. Biể
 
 ## Visiting characters
 
-The four new guest names are supported by the creator's episode list (姬伯常, 钓不群: https://www.bilibili.com/video/BV1EHcZz7E9S/; 北冥仙人: https://www.youtube.com/watch?v=Cnz4e9QFjjo; 贺钓帝 and 蜀道山钓法: https://i.ifeng.com/c/8cKuUFAPauu). The shop, rival record board, hermit pavilion, voyage, outfits and eight quest stories are original adaptations. Traveling characters have fixed island stops for now, not canonical occupations or simulated roaming. No cartoon assets are copied. The original IP permission caveat above still applies.
+The four new guest names are supported by the creator's episode list (姬伯常, 钓不群: https://www.bilibili.com/video/BV1EHcZz7E9S/; 北冥仙人: https://www.youtube.com/watch?v=Cnz4e9QFjjo; 贺钓帝 and 蜀道山钓法: https://i.ifeng.com/c/8cKuUFAPauu). The shop, rival record board, hermit pavilion, voyage, outfits and eight quest stories are original adaptations. Traveling characters have fixed island stops for now, not canonical occupations or simulated roaming. No cartoon assets are copied.
 
 ## Deep-water giant-fish inspiration
 
