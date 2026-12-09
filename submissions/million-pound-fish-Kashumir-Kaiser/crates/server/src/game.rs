@@ -280,9 +280,12 @@ impl World {
                 }
                 if matches!(
                     action,
-                    crate::fish::Action::Cast | crate::fish::Action::CastBoss { .. } | crate::fish::Action::CastRoamer { .. } | crate::fish::Action::CastAccess { .. } | crate::fish::Action::Join { .. } | crate::fish::Action::JoinAccess { .. } | crate::fish::Action::DuelInvite { .. } | crate::fish::Action::DuelAnswer { accept:true,.. }
+                    crate::fish::Action::Cast | crate::fish::Action::CastBoss { .. } | crate::fish::Action::CastRoamer { .. } | crate::fish::Action::CastAccess { .. } | crate::fish::Action::Join { .. } | crate::fish::Action::JoinAccess { .. } | crate::fish::Action::DuelInvite { .. } | crate::fish::Action::DuelAnswer { accept:true,.. } | crate::fish::Action::TradeInvite { .. } | crate::fish::Action::TradeAnswer { accept:true,.. }
                 ) {
                     p.armed = true
+                }
+                if let crate::fish::Action::SafetyIgnore{target,name,..}=&mut action{
+                    *name=self.ids.get(target).and_then(|&s|self.players[s].as_ref()).map(|p|p.name.clone()).unwrap_or_default();
                 }
                 let target = action
                     .target()
