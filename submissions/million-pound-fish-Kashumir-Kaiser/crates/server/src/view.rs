@@ -271,7 +271,7 @@ impl IncrementalScratch {
     fn rebuild_lazy<'a>(&mut self,records:&mut Vec<CompactRecord>,
                         players:&'a[Option<Player>],
                         live:impl Iterator<Item=(usize,&'a Player)>+Clone,
-                        live_count:Option<usize>)->bool {
+                        live_count:Option<usize>,mut changes:Option<&mut RowChanges>)->bool {
         let count=live_count.unwrap_or_else(||live.clone().count());
         let mut prefix=0;
         for &old in records.iter(){
@@ -283,14 +283,22 @@ impl IncrementalScratch {
             // No scratch writes, seen clearing or newcomer walk.
             return true;
         }
+        if let Some(changes)=changes.as_deref_mut(){changes.clear();}
         self.retained.clear();self.moved.clear();
         self.retained.extend_from_slice(&records[..prefix]);
         for &old in &records[prefix..] {
-            let Some(p)=players.get(old.slot).and_then(Option::as_ref)else{continue;};
-            if p.id!=old.id{continue;}
+            let Some(p)=players.get(old.slot).and_then(Option::as_ref).filter(|p|p.id==old.id)else{
+                if let Some(changes)=changes.as_deref_mut(){changes.mark(old.key,-1);}
+                continue;
+            };
             let new=CompactRecord::new(old.slot,p);
             if old.key==new.key{self.retained.push(new);}
-            else{self.moved.push(new);}
+            else{
+                if let Some(changes)=changes.as_deref_mut(){
+                    changes.mark(old.key,-1);changes.mark(new.key,1);
+                }
+                self.moved.push(new);
+            }
         }
         let represented=self.retained.len()+self.moved.len();
         debug_assert!(represented<=count);
@@ -301,7 +309,11 @@ impl IncrementalScratch {
             self.seen.resize(players.len(),false);self.seen.fill(false);
             for r in self.retained.iter().chain(&self.moved){self.seen[r.slot]=true;}
             for (slot,p) in live {
-                if !self.seen[slot]{self.moved.push(CompactRecord::new(slot,p));}
+                if !self.seen[slot]{
+                    let new=CompactRecord::new(slot,p);
+                    if let Some(changes)=changes.as_deref_mut(){changes.mark(new.key,1);}
+                    self.moved.push(new);
+                }
             }
         }
         debug_assert_eq!(self.retained.len()+self.moved.len(),count);
@@ -849,6 +861,80 @@ impl PersistentRow {
         self.offsets.push(keys.len());
     }
 }
+// Exact change journal, populated only while reconciling old/new
+// incremental identities. One bit per phase row and a signed net
+// population delta. A same-row column move sets the bit with delta zero.
+const GRID_ROWS:usize=PHASES*SIDE;
+const DIRTY_WORDS:usize=GRID_ROWS.div_ceil(64);
+struct RowChanges {
+    bits:[u64;DIRTY_WORDS],
+    delta:[isize;GRID_ROWS],
+}
+impl Default for RowChanges {
+    fn default()->Self{Self{bits:[0;DIRTY_WORDS],delta:[0;GRID_ROWS]}}
+}
+impl RowChanges {
+    #[inline]
+    fn mark(&mut self,key:u32,delta:isize){
+        let row=key as usize/SIDE;
+        self.bits[row/64]|=1u64<<(row%64);
+        self.delta[row]+=delta;
+    }
+    fn clear(&mut self){
+        // Only reset previously touched deltas; do not clear a large
+        // per-row array on every tick with sparse changes.
+        for (word,mask) in self.bits.iter_mut().enumerate(){
+            let mut bits=std::mem::take(mask);
+            while bits!=0 {
+                let row=word*64+bits.trailing_zeros() as usize;
+                bits&=bits-1;self.delta[row]=0;
+            }
+        }
+    }
+    fn rows(&self)->impl Iterator<Item=usize>+'_ {
+        self.bits.iter().copied().enumerate().flat_map(|(word,mut bits)|{
+            std::iter::from_fn(move||{
+                if bits==0{return None;}
+                let row=word*64+bits.trailing_zeros() as usize;
+                bits&=bits-1;Some(row)
+            })
+        })
+    }
+    // Old prefix end of row r plus all deltas at rows <= r is the
+    // new prefix end. Change only the runs of endpoints with nonzero
+    // accumulated shift. The row directory stays exact even when many
+    // players move within a row or two row deltas cancel.
+    fn apply(&self,rows:&mut[usize],new_len:usize){
+        assert_eq!(rows.len(),GRID_ROWS+1);
+        let mut shift=0isize;let mut from=1;
+        for row in self.rows(){
+            let end=row+1;
+            if shift!=0 {
+                for at in &mut rows[from..end]{
+                    *at=at.checked_add_signed(shift).expect("valid row delta");
+                }
+            }
+            shift+=self.delta[row];from=end;
+        }
+        if shift!=0{
+            for at in &mut rows[from..]{
+                *at=at.checked_add_signed(shift).expect("valid final row delta");
+            }
+        }
+        assert_eq!(rows[GRID_ROWS],new_len);
+        debug_assert!(rows.windows(2).all(|w|w[0]<=w[1]));
+    }
+}
+struct DirtyRows(Option<Box<RowChanges>>);
+impl Default for DirtyRows {
+    fn default()->Self{
+        match std::env::var("TIDE_GRID_DIRTY_ROWS").as_deref().unwrap_or("off"){
+            "off"=>Self(None),"on"=>Self(Some(Box::default())),
+            v=>panic!("unknown TIDE_GRID_DIRTY_ROWS={v}; use off or on"),
+        }
+    }
+}
+
 #[derive(Default)]
 struct PersistentLookup {
     rows:Vec<PersistentRow>,
@@ -893,6 +979,31 @@ impl PersistentLookup {
             }
         }
         self.initialized=true;
+        rebuilt
+    }
+    // The caller has maintained row prefixes from the exact old/new
+    // identity journal. A row with no journal entries has an identical
+    // multiset of column keys, hence identical sorted relative offsets.
+    fn rebuild_changed(&mut self,keys:&[u32],rows:&[usize],changes:&RowChanges)->usize{
+        debug_assert!(self.initialized);
+        debug_assert_eq!(self.rows.len(),GRID_ROWS);
+        let mut rebuilt=0;
+        let mut occupancy_changed=false;
+        for row in changes.rows(){
+            let new=&keys[rows[row]..rows[row+1]];
+            let old_empty=self.rows[row].offsets.last().copied()==Some(0);
+            occupancy_changed|=old_empty!=new.is_empty();
+            self.rows[row].rebuild(row,new);
+            rebuilt+=1;
+        }
+        if occupancy_changed{
+            let mut next=GRID_ROWS as u16;
+            self.next_nonempty[GRID_ROWS]=next;
+            for row in (0..GRID_ROWS).rev(){
+                if rows[row]!=rows[row+1]{next=row as u16;}
+                self.next_nonempty[row]=next;
+            }
+        }
         rebuilt
     }
     #[inline]
@@ -1394,6 +1505,9 @@ pub struct Grid {
     packed_scratch:Vec<u64>,
     incremental: IncrementalScratch,
     incremental_mode:IncrementalMode,
+    dirty_rows:DirtyRows,
+    #[cfg(test)]
+    dirty_publications:usize,
     structural_ready:bool,
     #[cfg(test)]
     structural_reuses:usize,
@@ -1456,6 +1570,11 @@ impl Grid {
     pub(crate) fn force_shared(&mut self,n:usize){self.shared_threshold=SharedThreshold(n);self.shared.tick=None;self.grouped.tick=None;}
     pub(crate) fn record_name(&self)->&'static str {self.record_mode.name()}
     pub(crate) fn incremental_name(&self)->&'static str{self.incremental_mode.name()}
+    pub(crate) fn dirty_rows_name(&self)->&'static str{if self.dirty_rows.0.is_some(){"on"}else{"off"}}
+    #[cfg(test)]
+    pub(crate) fn force_dirty_rows(&mut self,on:bool){self.dirty_rows=DirtyRows(if on{Some(Box::default())}else{None});self.structural_ready=false;}
+    #[cfg(test)]
+    pub(crate) fn dirty_publications(&self)->usize{self.dirty_publications}
     #[cfg(test)]
     pub(crate) fn force_incremental(&mut self,name:&str){
         self.incremental_mode=match name{"reference"=>IncrementalMode::Reference,"lazy"=>IncrementalMode::Lazy,"reuse"=>IncrementalMode::Reuse,_=>panic!("unknown incremental mode")};
@@ -1694,6 +1813,12 @@ impl Grid {
         debug_assert_eq!(players.len(),cold.len());
         self.shared.tick=None;self.grouped.tick=None;
         let mut unchanged=false;
+        // Only a valid, already published incremental/persistent grid
+        // has the exact old prefixes required by the delta journal.
+        let dirty_update=self.dirty_rows.0.is_some()&&self.structural_ready
+            &&self.incremental_mode==IncrementalMode::Reuse
+            &&matches!(self.record_mode,GridRecord::Incremental)
+            &&matches!(self.lookup,GridLookup::Persistent)&&self.persistent.initialized;
         let mut packed_active=false;
         if matches!(self.record_mode,GridRecord::Packed) {
             self.packed.clear();
@@ -1764,7 +1889,8 @@ impl Grid {
                 if self.incremental_mode==IncrementalMode::Reference {
                     self.incremental.rebuild(&mut self.compact,players,live);
                 }else{
-                    unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count);
+                    let changes=if dirty_update{self.dirty_rows.0.as_deref_mut()}else{None};
+                    unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes);
                 }
             }
         }
@@ -1776,7 +1902,7 @@ impl Grid {
         }
         // Capture only if a full structural publication will follow.
         // The previous rows remain valid across every reused tick.
-        if matches!(self.lookup,GridLookup::Persistent){self.persistent.capture(&mut self.keys,&mut self.rows);}
+        if !dirty_update&&matches!(self.lookup,GridLookup::Persistent){self.persistent.capture(&mut self.keys,&mut self.rows);}
         let n=match self.record_mode {
             GridRecord::Full=>self.records.len(),
             GridRecord::Packed if packed_active=>self.packed.len(),
@@ -1815,19 +1941,27 @@ impl Grid {
         } else if self.membership==MembershipMode::WordRuns {
             WordRun::rebuild(&mut self.word_runs,&self.ids,&self.keys);
         }
-        self.rows.clear();
-        let mut at = 0;
-        for row in 0..=PHASES * SIDE {
-            while at < self.keys.len() && self.keys[at] < (row * SIDE) as u32 {
-                at += 1;
+        if dirty_update{
+            let changes=self.dirty_rows.0.as_deref().expect("dirty row journal");
+            changes.apply(&mut self.rows,self.keys.len());
+            self.persistent.rebuild_changed(&self.keys,&self.rows,changes);
+            #[cfg(test)]
+            {self.dirty_publications+=1;}
+        }else{
+            self.rows.clear();
+            let mut at = 0;
+            for row in 0..=PHASES * SIDE {
+                while at < self.keys.len() && self.keys[at] < (row * SIDE) as u32 {
+                    at += 1;
+                }
+                self.rows.push(at);
             }
-            self.rows.push(at);
-        }
-        match self.lookup {
-            GridLookup::Direct=>self.cells.rebuild(&self.keys,&self.rows),
-            GridLookup::Bitmap=>self.bitmap.rebuild(&self.keys,&self.rows),
-            GridLookup::Persistent=>{self.persistent.rebuild(&self.keys,&self.rows);}
-            GridLookup::Binary=>{},
+            match self.lookup {
+                GridLookup::Direct=>self.cells.rebuild(&self.keys,&self.rows),
+                GridLookup::Bitmap=>self.bitmap.rebuild(&self.keys,&self.rows),
+                GridLookup::Persistent=>{self.persistent.rebuild(&self.keys,&self.rows);}
+                GridLookup::Binary=>{},
+            }
         }
         self.structural_ready=matches!(self.record_mode,GridRecord::Incremental);
     }
@@ -3055,6 +3189,51 @@ mod tests {
                         (b.key,b.slot,b.id,b.x.to_bits(),b.y.to_bits(),b.flags));
                 }
                 assert_eq!(records.len(),expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn journal_prefix_deltas_and_persistent_row_ranges_match_full_rebuild(){
+        fn prefixes(keys:&[u32])->Vec<usize>{
+            (0..=GRID_ROWS).map(|row|keys.partition_point(|&key|key<(row*SIDE) as u32)).collect()
+        }
+        let mut rng=tide::rng::SplitMix64(917);
+        let mut keys:Vec<u32>=(0..1800).map(|_|rng.below((GRID_ROWS*SIDE) as u32)).collect();
+        keys.sort_unstable();
+        let mut rows=prefixes(&keys);
+        let mut lookup=PersistentLookup::default();
+        lookup.rebuild(&keys,&rows);
+        let mut changes=RowChanges::default();
+        for tick in 0..500{
+            changes.clear();
+            let count=1+rng.below(12);
+            for i in 0..count{
+                if !keys.is_empty()&&i%3!=1{
+                    let index=rng.below(keys.len() as u32) as usize;
+                    let old=keys.swap_remove(index);changes.mark(old,-1);
+                    if i%3==0{
+                        let new=if tick%2==0{old/SIDE as u32*SIDE as u32+rng.below(SIDE as u32)}
+                            else{rng.below((GRID_ROWS*SIDE) as u32)};
+                        keys.push(new);changes.mark(new,1);
+                    }
+                }else{
+                    let new=if tick%7==0{(GRID_ROWS*SIDE-1) as u32}else{rng.below((GRID_ROWS*SIDE) as u32)};
+                    keys.push(new);changes.mark(new,1);
+                }
+            }
+            keys.sort_unstable();
+            let expected=prefixes(&keys);
+            changes.apply(&mut rows,keys.len());
+            assert_eq!(rows,expected);
+            let count=changes.rows().count();
+            assert_eq!(lookup.rebuild_changed(&keys,&rows,&changes),count);
+            let mut full=PersistentLookup::default();full.rebuild(&keys,&rows);
+            assert_eq!(lookup.next_nonempty,full.next_nonempty);
+            for row in 0..GRID_ROWS{
+                for (lo,hi) in [(0,399),(63,64),(127,128),(255,399),(399,399)]{
+                    assert_eq!(lookup.range(&rows,row,lo,hi),binary_range(&keys,&rows,row,lo,hi));
+                }
             }
         }
     }
