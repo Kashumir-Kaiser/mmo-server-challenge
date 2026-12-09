@@ -38,6 +38,7 @@
 //!   TIDE_TX_RESEND_HINT off (default) or on (skip quiet reliable prefixes)
 //!   TIDE_FISH_RECYCLE off (default) or on (reuse fishery reply storage)
 //!   TIDE_FISH_SESSIONS hash (default) or paged (direct account session directory)
+//!   TIDE_FISH_DEADLINES tree (default), bucket, or wheel (exact tick/round order)
 //!   TIDE_RANK_BOARD sort (default) or top (borrowed exact top ten)
 //!   TIDE_FISH_TABLES off (default) or on (exact catalog-derived lookup tables)
 //!   TIDE_REL_BODY vec (default), inline, or slab (inline plus shared chunks)

@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Read,
 };
 use tide::rng::SplitMix64;
@@ -733,6 +733,176 @@ impl std::ops::Index<&u32> for Sessions {
     fn index(&self,id:&u32)->&String{self.get(id).expect("account session")}
 }
 
+// Preserve the reference total order (absolute deadline tick, round ID).
+// Normal rounds schedule at tick+132 or tick+232. A 256-slot wheel
+// therefore covers the ordinary active horizon, but full tick tags and
+// exact overflow are required for overdue work or arbitrary tick jumps.
+type DeadlineKey=(u32,u64);
+type DeadlineEntry=(u64,Option<u32>);
+const DEADLINE_WHEEL:usize=256;
+const DEADLINE_POOL_COUNT:usize=16;
+const DEADLINE_POOL_CAPACITY:usize=4096;
+
+struct DeadlineBucket {
+    entries:Vec<DeadlineEntry>,
+    head:usize,
+    live:usize,
+}
+impl DeadlineBucket {
+    fn new(entries:Vec<DeadlineEntry>)->Self {
+        debug_assert!(entries.is_empty());
+        Self{entries,head:0,live:0}
+    }
+    #[inline]
+    fn first(&self)->Option<(u64,u32)> {
+        if self.live==0{return None;}
+        let (round,owner)=self.entries[self.head];
+        Some((round,owner.expect("live deadline head")))
+    }
+    fn insert(&mut self,round:u64,owner:u32)->Option<u32> {
+        // Production round IDs increase globally: append is the common
+        // path, with a general ordered insertion/replacement fallback.
+        if self.entries.last().map_or(true,|r|r.0<round) {
+            if self.live==0{self.head=self.entries.len();}
+            self.entries.push((round,Some(owner)));self.live+=1;
+            return None;
+        }
+        match self.entries.binary_search_by_key(&round,|r|r.0) {
+            Ok(i)=>{
+                let old=self.entries[i].1.replace(owner);
+                if old.is_none(){self.live+=1;self.head=self.head.min(i);}
+                old
+            }
+            Err(i)=>{
+                self.entries.insert(i,(round,Some(owner)));
+                self.head=self.head.min(i);self.live+=1;None
+            }
+        }
+    }
+    fn remove(&mut self,round:u64)->Option<u32> {
+        let i=if self.first().is_some_and(|(r,_)|r==round){self.head}
+            else{self.entries.binary_search_by_key(&round,|r|r.0).ok()?};
+        let old=self.entries[i].1.take()?;
+        self.live-=1;
+        if self.live==0 {self.head=self.entries.len();return Some(old);}
+        if i==self.head {
+            while self.entries[self.head].1.is_none(){self.head+=1;}
+        }
+        // Keep at most 2*live+64 logical entries in a nonempty bucket.
+        // Compact geometrically instead of shifting the tail on each
+        // early completion or cancelled encounter. Stable retain.
+        if self.entries.len()>self.live.saturating_mul(2).saturating_add(64) {
+            self.entries.retain(|r|r.1.is_some());self.head=0;
+        }
+        Some(old)
+    }
+}
+struct TimedBucket {tick:u32,bucket:DeadlineBucket}
+struct BucketDeadlines {
+    // Empty in bucket mode. In wheel mode the tree holds only absolute
+    // ticks whose modulo slot is already occupied by a different tick.
+    wheel:Vec<Option<TimedBucket>>,
+    direct_ticks:BTreeSet<u32>,
+    tree:BTreeMap<u32,DeadlineBucket>,
+    pool:Vec<Vec<DeadlineEntry>>,
+}
+impl BucketDeadlines {
+    fn new(wheel:bool)->Self {
+        Self{
+            wheel:if wheel{(0..DEADLINE_WHEEL).map(|_|None).collect()}else{Vec::new()},
+            direct_ticks:BTreeSet::new(),tree:BTreeMap::new(),pool:Vec::new(),
+        }
+    }
+    #[inline]
+    fn slot(tick:u32)->usize {tick as usize&(DEADLINE_WHEEL-1)}
+    fn bucket_mut(&mut self,tick:u32)->Option<&mut DeadlineBucket> {
+        let slot=Self::slot(tick);
+        if let Some(Some(entry))=self.wheel.get_mut(slot) {
+            if entry.tick==tick{return Some(&mut entry.bucket);}
+        }
+        self.tree.get_mut(&tick)
+    }
+    #[inline]
+    fn bucket(&self,tick:u32)->Option<&DeadlineBucket> {
+        if let Some(Some(entry))=self.wheel.get(Self::slot(tick)) {
+            if entry.tick==tick{return Some(&entry.bucket);}
+        }
+        self.tree.get(&tick)
+    }
+    fn first(&self)->Option<(DeadlineKey,u32)> {
+        let tick=match (self.direct_ticks.first().copied(),self.tree.first_key_value().map(|(&t,_)|t)) {
+            (Some(a),Some(b))=>a.min(b),
+            (Some(a),None)|(None,Some(a))=>a,
+            (None,None)=>return None,
+        };
+        let (round,owner)=self.bucket(tick).expect("indexed deadline bucket").first()
+            .expect("nonempty deadline bucket");
+        Some(((tick,round),owner))
+    }
+    fn insert(&mut self,(tick,round):DeadlineKey,owner:u32)->Option<u32> {
+        if let Some(bucket)=self.bucket_mut(tick){return bucket.insert(round,owner);}
+        let mut bucket=DeadlineBucket::new(self.pool.pop().unwrap_or_default());
+        bucket.insert(round,owner);
+        let index=Self::slot(tick);
+        if let Some(slot)=self.wheel.get_mut(index) {
+            if slot.is_none() {
+                *slot=Some(TimedBucket{tick,bucket});
+                debug_assert!(!self.direct_ticks.contains(&tick));
+                self.direct_ticks.insert(tick);
+                return None;
+            }
+        }
+        self.tree.insert(tick,bucket);
+        None
+    }
+    fn remove(&mut self,&(tick,round):&DeadlineKey)->Option<u32> {
+        let bucket=self.bucket_mut(tick)?;
+        let old=bucket.remove(round)?;
+        if bucket.live!=0{return Some(old);}
+        let index=Self::slot(tick);
+        let mut entries=if self.wheel.get(index).and_then(Option::as_ref)
+            .is_some_and(|entry|entry.tick==tick) {
+            self.direct_ticks.remove(&tick);
+            self.wheel[index].take().unwrap().bucket.entries
+        }else{self.tree.remove(&tick).unwrap().entries};
+        if self.pool.len()<DEADLINE_POOL_COUNT&&entries.capacity()<=DEADLINE_POOL_CAPACITY {
+            entries.clear();self.pool.push(entries);
+        }
+        Some(old)
+    }
+}
+enum Deadlines {
+    Tree(BTreeMap<DeadlineKey,u32>),
+    Buckets(BucketDeadlines),
+}
+impl Default for Deadlines {
+    fn default()->Self {
+        match std::env::var("TIDE_FISH_DEADLINES").as_deref().unwrap_or("tree") {
+            "tree"=>Self::Tree(BTreeMap::new()),
+            "bucket"=>Self::Buckets(BucketDeadlines::new(false)),
+            "wheel"=>Self::Buckets(BucketDeadlines::new(true)),
+            value=>panic!("unknown TIDE_FISH_DEADLINES={value}; use tree, bucket or wheel"),
+        }
+    }
+}
+impl Deadlines {
+    #[inline]
+    fn first(&self)->Option<(DeadlineKey,u32)> {
+        match self {
+            Self::Tree(m)=>m.first_key_value().map(|(&key,&owner)|(key,owner)),
+            Self::Buckets(m)=>m.first(),
+        }
+    }
+    fn insert(&mut self,key:DeadlineKey,owner:u32)->Option<u32> {
+        match self{Self::Tree(m)=>m.insert(key,owner),Self::Buckets(m)=>m.insert(key,owner)}
+    }
+    fn remove(&mut self,key:&DeadlineKey)->Option<u32> {
+        match self{Self::Tree(m)=>m.remove(key),Self::Buckets(m)=>m.remove(key)}
+    }
+    #[cfg(test)]
+    fn is_empty(&self)->bool {self.first().is_none()}
+}
+
 #[derive(Default)]
 pub struct Fishery {
     fights: HashMap<u32, Fight>,
@@ -745,7 +915,7 @@ pub struct Fishery {
     next_round: u64,
     // Last successfully landed sighting per species; retained across account reconnects.
     roamer_claimed:[Option<u32>;4],
-    deadlines: BTreeMap<(u32, u64), u32>,
+    deadlines: Deadlines,
     accounts: Accounts,
     parties:crate::party::Book,
     guilds:crate::guild::Book,
@@ -3332,7 +3502,7 @@ impl Fishery {
         }
     }
     pub fn advance(&mut self, tick: u32, rng: &mut SplitMix64) {
-        while let Some((&(end, _), &owner)) = self.deadlines.first_key_value() {
+        while let Some(((end, _), owner)) = self.deadlines.first() {
             if end > tick {
                 break;
             }
@@ -3422,7 +3592,7 @@ impl Worker {
                     changed.clear();
                     game.changed = changed;
                     let frames = game.out.take_frames();
-                    let deadline = game.deadlines.first_key_value().map(|(&(t, _), _)| t);
+                    let deadline = game.deadlines.first().map(|((t, _), _)| t);
                     if results
                         .send(Reply {
                             players,
@@ -3476,6 +3646,98 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deadline_buckets_match_tree_through_collisions_and_cancellation() {
+        for wheel in [false,true] {
+            let mut scheduler=Deadlines::Buckets(BucketDeadlines::new(wheel));
+            let mut reference=BTreeMap::new();
+            let mut rng=SplitMix64(429);
+            let mut history=Vec::new();
+            for i in 0..30000u64 {
+                let tick=match i%7 {
+                    0=>0,1=>256,2=>512,3=>u32::MAX,4=>u32::MAX-256,
+                    _=>100+rng.below(232),
+                };
+                let key=if i%11==0&&!history.is_empty() {
+                    history[rng.below(history.len() as u32) as usize]
+                }else{(tick,i)};
+                match i%5 {
+                    0|1|2=>{
+                        let owner=if i%31==0{u32::MAX}else{i as u32};
+                        assert_eq!(scheduler.insert(key,owner),reference.insert(key,owner));
+                        history.push(key);
+                    }
+                    3=>{
+                        let key=history[rng.below(history.len() as u32) as usize];
+                        assert_eq!(scheduler.remove(&key),reference.remove(&key));
+                    }
+                    _=>{
+                        if let Some((&key,&owner))=reference.first_key_value(){
+                            assert_eq!(scheduler.first(),Some((key,owner)));
+                            assert_eq!(scheduler.remove(&key),reference.remove(&key));
+                        }
+                    }
+                }
+                assert_eq!(scheduler.first(),reference.first_key_value().map(|(&k,&v)|(k,v)));
+            }
+            while let Some((&key,&owner))=reference.first_key_value(){
+                assert_eq!(scheduler.first(),Some((key,owner)));
+                assert_eq!(scheduler.remove(&key),reference.remove(&key));
+                assert_eq!(scheduler.remove(&key),None);
+            }
+            assert!(scheduler.is_empty());
+            if let Deadlines::Buckets(b)=scheduler {
+                assert!(b.direct_ticks.is_empty()&&b.tree.is_empty());
+                assert!(b.wheel.iter().all(Option::is_none));
+                assert!(b.pool.len()<=DEADLINE_POOL_COUNT);
+                assert!(b.pool.iter().all(|p|p.is_empty()&&p.capacity()<=DEADLINE_POOL_CAPACITY));
+            }
+        }
+    }
+
+    #[test]
+    fn deadline_bucket_reclaims_tombstones_and_preserves_old_round_order() {
+        let mut bucket=DeadlineBucket::new(Vec::new());
+        for round in 0..10000u64{bucket.insert(round,round as u32);}
+        for round in (0..10000u64).rev(){
+            if round%1000!=0 {
+                assert_eq!(bucket.remove(round),Some(round as u32));
+                assert!(bucket.entries.len()<=2*bucket.live+64);
+            }
+        }
+        assert_eq!(bucket.first(),Some((0,0)));
+        assert_eq!(bucket.insert(1000,u32::MAX),Some(1000));
+        for round in (0..10000u64).step_by(1000){
+            assert_eq!(bucket.first().unwrap().0,round);
+            assert_eq!(bucket.remove(round),Some(if round==1000{u32::MAX}else{round as u32}));
+        }
+        assert_eq!(bucket.first(),None);
+    }
+
+    #[test]
+    fn fishing_deadline_backends_keep_rounds_and_cancellation_exact() {
+        for wheel in [false,true] {
+            let mut game=Fishery::default();
+            game.deadlines=Deadlines::Buckets(BucketDeadlines::new(wheel));
+            let mut rng=SplitMix64(72);
+            let a=dock();let b=Place{x:a.x+60.,..a};
+            game.act(1,a,None,Action::Cast,0,false,&mut rng);
+            game.act(2,b,None,Action::Cast,0,false,&mut rng);
+            assert_eq!(game.fights.len(),2);
+            let first=game.fights.values().map(|f|((f.end,f.round),f.owner)).min().unwrap();
+            assert_eq!(game.deadlines.first(),Some(first));
+            game.advance(first.0.0-1,&mut rng);
+            assert_eq!(game.deadlines.first(),Some(first));
+            game.advance(first.0.0,&mut rng);
+            assert_fight_indexes(&game);
+            let next=game.fights.values().map(|f|((f.end,f.round),f.owner)).min();
+            assert_eq!(game.deadlines.first(),next);
+            game.leave(1);game.disconnect(2);
+            assert!(game.fights.is_empty()&&game.deadlines.is_empty());
+            assert_fight_indexes(&game);
+        }
+    }
+
     #[test]
     fn fish_reply_pool_reuses_initialized_frames_and_bounds_capacity() {
         let mut pool=FramePool::default();
