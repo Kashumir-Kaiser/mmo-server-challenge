@@ -60,6 +60,7 @@ struct UdpTuning {
     busy_poll:u32,
     rx_budget:usize,
     poll_ms:u64,
+    gro:bool,
 }
 impl UdpTuning {
     fn read()->Self {
@@ -81,6 +82,7 @@ impl UdpTuning {
             busy_poll:integer("TIDE_UDP_BUSY_POLL",0,0,100) as u32,
             rx_budget:integer("TIDE_RX_BUDGET",256,64,8192),
             poll_ms:integer("TIDE_RX_POLL_MS",20,1,20) as u64,
+            gro:flag("TIDE_RX_GRO"),
             sharded_pool:flag("TIDE_TX_SHARDED_POOL"),split_reliable:flag("TIDE_UDP_SPLIT_RELIABLE"),
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
@@ -494,6 +496,8 @@ pub fn start(
     stats: Arc<NetStats>,
 ) -> std::io::Result<Vec<Arc<IoHandle>>> {
     eprintln!("udp tuning {:?}",tuning());
+    assert!(!tuning().gro||cfg!(target_os="linux")&&std::env::var("TIDE_RX_BATCH").as_deref()!=Ok("0"),
+            "TIDE_RX_GRO=on requires Linux batched receive");
     if senders > 0 {
         if tuning().sharded_pool {
             let pools=(0..senders).map(|_|Mutex::new(RecyclePool::new(RECYCLE_BUDGET/senders))).collect();
@@ -620,6 +624,11 @@ fn set_buffers(s:&UdpSocket,port:u16) {
         {
             // Same don't-fragment setting as the original backend.
             set(libc::IPPROTO_IP,libc::IP_MTU_DISCOVER,libc::IP_PMTUDISC_DO,"IP_MTU_DISCOVER");
+            if cfg.gro {
+                // Unsupported kernels report an error and keep ordinary
+                // datagrams. The ancillary-aware receiver works either way.
+                set(crate::rx_batch::SOL_UDP,crate::rx_batch::UDP_GRO,1,"UDP_GRO");
+            }
             if cfg.busy_poll>0 {
                 set(libc::SOL_SOCKET,libc::SO_BUSY_POLL,cfg.busy_poll as libc::c_int,"SO_BUSY_POLL");
                 eprintln!("udp port={port} busy_poll_us={:?}",get(libc::SO_BUSY_POLL));
@@ -824,16 +833,19 @@ impl IoThread {
                         budget=budget.saturating_sub(n);
                         let mut bytes=0u64;
                         for i in 0..n {
-                            if let Some((d,addr))=batch.packet(i) {
-                                bytes+=d.len() as u64;
-                                self.on_datagram(d,addr);
+                            if let Some((packets,addr))=batch.packets(i) {
+                                budget=budget.saturating_sub(packets.len().saturating_sub(1));
+                                for d in packets {
+                                    bytes+=d.len() as u64;
+                                    self.on_datagram(d,addr);
+                                }
                             }
                         }
                         self.traffic.received(&self.stats,bytes);
                         continue;
                     }
                     Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
-                    Err(e) if e.raw_os_error()==Some(libc::ENOSYS)=>{
+                    Err(e) if !tuning().gro&&e.raw_os_error()==Some(libc::ENOSYS)=>{
                         rx.batch=None;
                     }
                     Err(_)=>return false,
@@ -1011,7 +1023,7 @@ impl ReceiveScratch {
             buf:vec![0;65536],
             #[cfg(target_os="linux")]
             batch:if std::env::var("TIDE_RX_BATCH").as_deref()==Ok("0") {None}
-                else{Some(crate::rx_batch::RxBatch::new())},
+                else{Some(crate::rx_batch::RxBatch::new(tuning().gro))},
         }
     }
 }

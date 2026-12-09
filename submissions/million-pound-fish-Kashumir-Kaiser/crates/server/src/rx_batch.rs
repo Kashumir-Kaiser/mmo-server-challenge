@@ -1,5 +1,5 @@
-//! Linux batched UDP receive. No GRO: each completed message is one original
-//! datagram, with its source address, length, and ordering preserved.
+//! Linux batched UDP receive, optionally with UDP_GRO. Split aggregates
+//! using kernel-provided ancillary metadata before protocol processing.
 use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -10,22 +10,28 @@ const BATCH: usize = 16;
 const MAX_BATCH: usize = 64;
 // Match the old 64 KiB recv_from buffer, including malformed/oversized input.
 const SLOT: usize = 65536;
+pub const SOL_UDP:libc::c_int=17;
+pub const UDP_GRO:libc::c_int=104;
+type Control=[usize;8];
+const CONTROL_BYTES:usize=std::mem::size_of::<Control>();
 
 pub struct RxBatch {
     bytes: Vec<u8>,
     addrs: Vec<libc::sockaddr_storage>,
     iovs: Vec<libc::iovec>,
     msgs: Vec<libc::mmsghdr>,
+    control:Vec<Control>,
+    single_msg:bool,
 }
 
 impl RxBatch {
-    pub fn new() -> Self {
+    pub fn new(gro:bool) -> Self {
         let n=std::env::var("TIDE_RX_WIDTH").ok().map(|v|v.parse::<usize>()
             .expect("TIDE_RX_WIDTH integer")).unwrap_or(BATCH);
-        Self::with_width(n)
+        Self::with_width(n,gro)
     }
 
-    fn with_width(n:usize)->Self {
+    fn with_width(n:usize,gro:bool)->Self {
         assert!((1..=MAX_BATCH).contains(&n),"TIDE_RX_WIDTH must be 1..=64");
         Self {
             bytes: vec![0; n * SLOT],
@@ -33,6 +39,8 @@ impl RxBatch {
             addrs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
             iovs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
             msgs: (0..n).map(|_| unsafe { std::mem::zeroed() }).collect(),
+            control:if gro{vec![[0;8];n]}else{Vec::new()},
+            single_msg:false,
         }
     }
 
@@ -50,25 +58,107 @@ impl RxBatch {
             hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
             hdr.msg_iov = &mut self.iovs[i];
             hdr.msg_iovlen = 1;
+            if let Some(control)=self.control.get_mut(i) {
+                hdr.msg_control=control.as_mut_ptr().cast();
+                hdr.msg_controllen=CONTROL_BYTES as _;
+            }
             self.msgs[i] = libc::mmsghdr { msg_hdr: hdr, msg_len: 0 };
         }
         // SAFETY: descriptors and referenced storage remain live, unique and
         // writable until the synchronous syscall completes; no timeout pointer.
-        let n = unsafe {
-            libc::recvmmsg(sock.as_raw_fd(), self.msgs.as_mut_ptr(), n as _,
-                libc::MSG_DONTWAIT, std::ptr::null_mut())
-        };
-        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        if !self.single_msg {
+            let n=unsafe{libc::recvmmsg(sock.as_raw_fd(),self.msgs.as_mut_ptr(),n as _,
+                                      libc::MSG_DONTWAIT,std::ptr::null_mut())};
+            if n>=0{return Ok(n as usize);}
+            let e=io::Error::last_os_error();
+            if self.control.is_empty()||e.raw_os_error()!=Some(libc::ENOSYS){return Err(e);}
+            // GRO must never fall back to recv_from: it would lose the
+            // segmentation metadata. Keep recvmsg with the same buffers.
+            self.single_msg=true;
+        }
+        let m=&mut self.msgs[0];
+        let n=unsafe{libc::recvmsg(sock.as_raw_fd(),&mut m.msg_hdr,libc::MSG_DONTWAIT)};
+        if n<0{Err(io::Error::last_os_error())}else{m.msg_len=n as _;Ok(1)}
     }
 
     // Only indices returned by the most recent receive may be passed here.
-    pub fn packet(&self, i: usize) -> Option<(&[u8], SocketAddr)> {
-        let m = self.msgs.get(i)?;
-        if m.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 { return None; }
-        let len = m.msg_len as usize;
-        if len > SLOT { return None; }
-        let addr = decode_addr(&self.addrs[i], m.msg_hdr.msg_namelen)?;
-        Some((&self.bytes[i * SLOT..i * SLOT + len], addr))
+    pub fn packets(&self,i:usize)->Option<(Datagrams<'_>,SocketAddr)> {
+        let m=self.msgs.get(i)?;
+        let flags=m.msg_hdr.msg_flags;
+        if flags&libc::MSG_TRUNC!=0{return None;}
+        let len=m.msg_len as usize;
+        if len>SLOT{return None;}
+        let addr=decode_addr(&self.addrs[i],m.msg_hdr.msg_namelen)?;
+        let bytes=&self.bytes[i*SLOT..i*SLOT+len];
+        let stride=if let Some(control)=self.control.get(i) {
+            if flags&libc::MSG_CTRUNC!=0{return None;}
+            let n=m.msg_hdr.msg_controllen as usize;
+            if n>CONTROL_BYTES{return None;}
+            // SAFETY: Control consists of initialized machine words.
+            // The kernel wrote at most its supplied capacity.
+            let data=unsafe{std::slice::from_raw_parts(control.as_ptr().cast::<u8>(),n)};
+            gro_stride(data)?
+        }else{None};
+        Datagrams::new(bytes,stride).map(|packets|(packets,addr))
+    }
+}
+
+// Parse ancillary data in native endian; Linux exposes an int segment
+// size, not the u16 used by UDP_SEGMENT send. Accept the exact u16 form
+// too for compatibility. Reject malformed/truncated/duplicate metadata.
+fn gro_stride(data:&[u8])->Option<Option<usize>> {
+    let mut at=0usize;
+    let mut stride=None;
+    let header=unsafe{libc::CMSG_LEN(0)} as usize;
+    let align=std::mem::size_of::<usize>();
+    while at<data.len() {
+        if data.len()-at<header{return None;}
+        // SAFETY: the full header is in bounds; unaligned copy, no
+        // reference to unaligned or kernel-owned memory.
+        let h=unsafe{std::ptr::read_unaligned(data.as_ptr().add(at).cast::<libc::cmsghdr>())};
+        let n=h.cmsg_len as usize;
+        if n<header||n>data.len()-at{return None;}
+        if h.cmsg_level==SOL_UDP&&h.cmsg_type==UDP_GRO {
+            if stride.is_some(){return None;}
+            let value=&data[at+header..at+n];
+            let size=match value.len(){
+                4=>usize::try_from(i32::from_ne_bytes(value.try_into().ok()?)).ok()?,
+                2=>usize::from(u16::from_ne_bytes(value.try_into().ok()?)),
+                _=>return None,
+            };
+            if size==0||size>u16::MAX as usize{return None;}
+            stride=Some(size);
+        }
+        let padded=(n+align-1)&!(align-1);
+        // Last header may omit its padding.
+        if padded>data.len()-at{if n!=data.len()-at{return None;}break;}
+        at+=padded;
+    }
+    Some(stride)
+}
+
+pub struct Datagrams<'a>{rest:Option<&'a[u8]>,stride:usize}
+impl<'a> Datagrams<'a> {
+    fn new(bytes:&'a[u8],stride:Option<usize>)->Option<Self> {
+        let step=match stride{
+            Some(n) if n>0&&n<=bytes.len()=>n,
+            Some(_)=>return None,
+            None=>bytes.len().max(1),
+        };
+        Some(Self{rest:Some(bytes),stride:step})
+    }
+    pub fn len(&self)->usize {
+        self.rest.map_or(0,|b|b.len().div_ceil(self.stride).max(1))
+    }
+}
+impl<'a> Iterator for Datagrams<'a> {
+    type Item=&'a[u8];
+    fn next(&mut self)->Option<Self::Item> {
+        let bytes=self.rest.take()?;
+        if bytes.len()<=self.stride{return Some(bytes);}
+        let (head,tail)=bytes.split_at(self.stride);
+        self.rest=Some(tail);
+        Some(head)
     }
 }
 
@@ -103,6 +193,36 @@ mod tests {
     use std::{net::UdpSocket, time::{Duration, Instant}};
 
     #[test]
+    fn gro_metadata_and_short_final_datagram_preserve_boundaries() {
+        fn control(value:&[u8])->Vec<u8>{
+            let header=unsafe{libc::CMSG_LEN(0)} as usize;
+            let n=header+value.len();
+            let align=std::mem::size_of::<usize>();
+            let mut bytes=vec![0u8;(n+align-1)&!(align-1)];
+            let h=libc::cmsghdr{cmsg_len:n as _,cmsg_level:SOL_UDP,cmsg_type:UDP_GRO};
+            unsafe{std::ptr::write_unaligned(bytes.as_mut_ptr().cast(),h);}
+            bytes[header..n].copy_from_slice(value);
+            bytes
+        }
+        let bytes=vec![37u8;301];
+        for data in [control(&100i32.to_ne_bytes()),control(&100u16.to_ne_bytes())] {
+            assert_eq!(gro_stride(&data),Some(Some(100)));
+            let packets=Datagrams::new(&bytes,gro_stride(&data).unwrap()).unwrap();
+            assert_eq!(packets.len(),4);
+            assert_eq!(packets.map(|p|p.len()).collect::<Vec<_>>(),[100,100,100,1]);
+            let mut twice=data.clone();twice.extend_from_slice(&data);
+            assert!(gro_stride(&twice).is_none());
+        }
+        assert!(gro_stride(&control(&0i32.to_ne_bytes())).is_none());
+        assert!(gro_stride(&control(&(-1i32).to_ne_bytes())).is_none());
+        assert!(gro_stride(&control(&[1])).is_none());
+        assert!(gro_stride(&[1]).is_none());
+        assert!(Datagrams::new(&bytes,Some(302)).is_none());
+        assert_eq!(Datagrams::new(&[],None).unwrap().count(),1);
+        assert_eq!(Datagrams::new(&bytes,None).unwrap().next().unwrap(),bytes);
+    }
+
+    #[test]
     fn loopback_preserves_packet_boundaries_and_addresses() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_nonblocking(true).unwrap();
@@ -112,17 +232,18 @@ mod tests {
             vec![i as u8; match i { 0 => 0, 1 => 1400, 2 => 5000, _ => i * 9 }]
         ).collect();
         for p in &payloads { assert_eq!(tx.send_to(p, rx.local_addr().unwrap()).unwrap(), p.len()); }
-        let mut batch = RxBatch::with_width(BATCH);
+        let mut batch = RxBatch::with_width(BATCH,false);
         let mut at = 0;
         let until = Instant::now() + Duration::from_secs(2);
         while at < payloads.len() {
             assert!(Instant::now() < until, "receive timeout");
             match batch.receive(&rx) {
                 Ok(n) => for i in 0..n {
-                    let (bytes, addr) = batch.packet(i).unwrap();
-                    assert_eq!(addr, source);
-                    assert_eq!(bytes, payloads[at].as_slice());
-                    at += 1;
+                    let (mut packets,addr)=batch.packets(i).unwrap();
+                    assert_eq!(addr,source);
+                    assert_eq!(packets.next().unwrap(),payloads[at].as_slice());
+                    assert!(packets.next().is_none());
+                    at+=1;
                 },
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {
                     std::thread::yield_now();
