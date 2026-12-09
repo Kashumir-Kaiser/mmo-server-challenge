@@ -291,6 +291,116 @@ struct RelOut {
     sent_tick: u32,
 }
 
+// Physical A/B: keep the reference interleaved queue or isolate the
+// 8-byte sequence/timestamp rows from cold payload ownership. Both rings
+// have identical logical indices; only due messages load payload rows.
+#[cfg(feature="udp-queue-soa")]
+#[derive(Clone,Copy)]
+#[repr(C)]
+struct RelMeta {seq:u32,sent_tick:u32}
+
+#[derive(Default)]
+struct RelQueue {
+    #[cfg(not(feature="udp-queue-soa"))]
+    entries:VecDeque<RelOut>,
+    #[cfg(feature="udp-queue-soa")]
+    meta:VecDeque<RelMeta>,
+    #[cfg(feature="udp-queue-soa")]
+    bodies:VecDeque<Body>,
+}
+impl RelQueue {
+    #[inline]
+    fn len(&self)->usize {
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.len()}
+        #[cfg(feature="udp-queue-soa")]
+        {debug_assert_eq!(self.meta.len(),self.bodies.len());self.meta.len()}
+    }
+    #[inline]
+    fn is_empty(&self)->bool{self.len()==0}
+    #[inline]
+    fn front_seq(&self)->Option<u32>{
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.front().map(|m|m.seq)}
+        #[cfg(feature="udp-queue-soa")]
+        {self.meta.front().map(|m|m.seq)}
+    }
+    #[inline]
+    fn back_seq(&self)->Option<u32>{
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.back().map(|m|m.seq)}
+        #[cfg(feature="udp-queue-soa")]
+        {self.meta.back().map(|m|m.seq)}
+    }
+    #[inline]
+    fn push_back(&mut self,m:RelOut){
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.push_back(m);}
+        #[cfg(feature="udp-queue-soa")]
+        {
+            self.meta.push_back(RelMeta{seq:m.seq,sent_tick:m.sent_tick});
+            self.bodies.push_back(m.body);
+            debug_assert_eq!(self.meta.len(),self.bodies.len());
+        }
+    }
+    #[inline]
+    fn pop_front(&mut self)->Option<RelOut>{
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.pop_front()}
+        #[cfg(feature="udp-queue-soa")]
+        {
+            let m=self.meta.pop_front()?;
+            let body=self.bodies.pop_front().expect("reliable queue body");
+            Some(RelOut{seq:m.seq,sent_tick:m.sent_tick,body})
+        }
+    }
+    #[inline]
+    fn clear(&mut self){
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.clear();}
+        #[cfg(feature="udp-queue-soa")]
+        {self.meta.clear();self.bodies.clear();}
+    }
+    #[inline]
+    fn all_quiet(&self,skip:usize,tick:u32)->bool{
+        let quiet=|sent:u32|sent!=NEVER&&tick.wrapping_sub(sent)<RESEND_TICKS;
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.iter().skip(skip).all(|m|quiet(m.sent_tick))}
+        #[cfg(feature="udp-queue-soa")]
+        {self.meta.iter().skip(skip).all(|m|quiet(m.sent_tick))}
+    }
+    #[inline]
+    fn emit_due(&mut self,skip:usize,tick:u32,track:bool,next_wait:&mut u32,
+                mut emit:impl FnMut(u32,&[u8])){
+        #[cfg(not(feature="udp-queue-soa"))]
+        for m in self.entries.iter_mut().skip(skip){
+            let age=tick.wrapping_sub(m.sent_tick);
+            if m.sent_tick!=NEVER&&age<RESEND_TICKS {
+                if track{*next_wait=(*next_wait).min(RESEND_TICKS-age);}
+                continue;
+            }
+            emit(m.seq,m.body.bytes());m.sent_tick=tick;
+        }
+        #[cfg(feature="udp-queue-soa")]
+        for (i,m) in self.meta.iter_mut().enumerate().skip(skip){
+            let age=tick.wrapping_sub(m.sent_tick);
+            if m.sent_tick!=NEVER&&age<RESEND_TICKS {
+                if track{*next_wait=(*next_wait).min(RESEND_TICKS-age);}
+                continue;
+            }
+            emit(m.seq,self.bodies[i].bytes());m.sent_tick=tick;
+        }
+    }
+    #[cfg(test)]
+    fn iter(&self)->impl Iterator<Item=(u32,u32,&Body)>+'_{
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.iter().map(|m|(m.seq,m.sent_tick,&m.body))}
+        #[cfg(feature="udp-queue-soa")]
+        {self.meta.iter().zip(&self.bodies).map(|(m,b)|(m.seq,m.sent_tick,b))}
+    }
+}
+
+
 // The receiver never stores more than 64 out-of-order messages. The
 // optional descending flat array retains its allocation between bursts;
 // releasing the smallest sequence is normally a pop from the end.
@@ -403,7 +513,7 @@ impl ResendHint {
 
 #[derive(Default)]
 pub struct SessState {
-    out: VecDeque<RelOut>,
+    out: RelQueue,
     next_seq: u32,
     out_bytes: usize,
     rx: RxReliable,
@@ -420,15 +530,15 @@ impl SessState {
         // interval, destruction is still required, but reading each body
         // length and subtracting it is not.
         if clear&&self.out.len()>=4 {
-            let first=self.out.front().unwrap().seq;
-            let last=self.out.back().unwrap().seq;
+            let first=self.out.front_seq().unwrap();
+            let last=self.out.back_seq().unwrap();
             if last<ack&&last.checked_sub(first).is_some_and(|n|n as usize==self.out.len()-1) {
                 self.out.clear();
                 self.out_bytes=0;
                 return;
             }
         }
-        while self.out.front().is_some_and(|m|m.seq<ack) {
+        while self.out.front_seq().is_some_and(|seq|seq<ack) {
             let m=self.out.pop_front().unwrap();
             self.out_bytes-=m.body.bytes().len();
         }
@@ -438,15 +548,22 @@ impl SessState {
 // Receive-owned reordering and send-owned reliable backlog exchange only
 // monotonically advancing cumulative sequence frontiers. No payload or
 // mutable container is shared between the two owners in split mode.
-struct ReliableMailbox {
-    peer_ack:AtomicU32,
-    recv_next:AtomicU32,
-    published_next:AtomicU32,
-}
+// Group by exclusive writer. The opt-in alignment places RX and TX
+// frontiers on separate 64-byte lines on the scoring x86-64 target,
+// and isolates them from session lock/identity fields. The unaligned
+// control retains three adjacent u32 atomics.
+#[repr(C)]
+#[cfg_attr(feature="udp-mailbox-isolated",repr(align(64)))]
+struct RxFrontier {peer_ack:AtomicU32,recv_next:AtomicU32}
+#[repr(C)]
+#[cfg_attr(feature="udp-mailbox-isolated",repr(align(64)))]
+struct TxFrontier {published_next:AtomicU32}
+#[repr(C)]
+struct ReliableMailbox {rx:RxFrontier,tx:TxFrontier}
 impl ReliableMailbox {
     fn new()->Self {Self{
-        peer_ack:AtomicU32::new(1),recv_next:AtomicU32::new(1),
-        published_next:AtomicU32::new(1),
+        rx:RxFrontier{peer_ack:AtomicU32::new(1),recv_next:AtomicU32::new(1)},
+        tx:TxFrontier{published_next:AtomicU32::new(1)},
     }}
     #[inline]
     fn acknowledge(&self,ack:u32,fast:bool) {
@@ -459,20 +576,20 @@ impl ReliableMailbox {
         // is already covered, no later sender publication can make it
         // advance. In this case skip the acquire of the TX frontier.
         let observed=if fast {
-            let old=self.peer_ack.load(Ordering::Relaxed);
+            let old=self.rx.peer_ack.load(Ordering::Relaxed);
             if ack<=old{return;}
             Some(old)
         }else{None};
         // Never retain an ACK for messages not yet assigned/published.
         // A malformed high ACK cannot suppress future reliable messages.
-        let ack=ack.min(self.published_next.load(Ordering::Acquire));
-        let old=observed.unwrap_or_else(||self.peer_ack.load(Ordering::Relaxed));
+        let ack=ack.min(self.tx.published_next.load(Ordering::Acquire));
+        let old=observed.unwrap_or_else(||self.rx.peer_ack.load(Ordering::Relaxed));
         if ack>old {
             // The unique receiver is the only writer, so its observed
             // old value cannot be changed by another writer. Keep the
             // reference atomic max as an independent A/B alternative.
-            if owner{self.peer_ack.store(ack,Ordering::Release);}
-            else{self.peer_ack.fetch_max(ack,Ordering::Release);}
+            if owner{self.rx.peer_ack.store(ack,Ordering::Release);}
+            else{self.rx.peer_ack.fetch_max(ack,Ordering::Release);}
         }
     }
     #[inline]
@@ -480,8 +597,8 @@ impl ReliableMailbox {
         // The session mutex serializes TX publication. Only the numeric
         // frontier is shared: no reliable payload is accessed through
         // it. A repeated value needs no second release store.
-        if !fast||self.published_next.load(Ordering::Relaxed)!=next {
-            self.published_next.store(next,Ordering::Release);
+        if !fast||self.tx.published_next.load(Ordering::Relaxed)!=next {
+            self.tx.published_next.store(next,Ordering::Release);
         }
     }
 }
@@ -680,6 +797,12 @@ pub fn start(
     stats: Arc<NetStats>,
 ) -> std::io::Result<Vec<Arc<IoHandle>>> {
     eprintln!("udp tuning {:?}",tuning());
+    eprintln!("udp layout mailbox_isolated={} queue_soa={} session_bytes={} session_align={} mailbox_bytes={} queue_bytes={} metadata_stride={} body_bytes={}",
+        cfg!(feature="udp-mailbox-isolated"),cfg!(feature="udp-queue-soa"),
+        std::mem::size_of::<Session>(),std::mem::align_of::<Session>(),
+        std::mem::size_of::<ReliableMailbox>(),std::mem::size_of::<RelQueue>(),
+        if cfg!(feature="udp-queue-soa"){8}else{std::mem::size_of::<RelOut>()},
+        std::mem::size_of::<Body>());
     assert!(!tuning().gro||cfg!(target_os="linux")&&std::env::var("TIDE_RX_BATCH").as_deref()!=Ok("0"),
             "TIDE_RX_GRO=on requires Linux batched receive");
     if senders > 0 {
@@ -1234,7 +1357,7 @@ impl IoThread {
                         let before=rx.next;
                         ok&=rx.receive(data.rel,conn,&mut self.inbox,&mut count);
                         if rx.next!=before {
-                            l.s.mailbox.recv_next.store(rx.next,Ordering::Release);
+                            l.s.mailbox.rx.recv_next.store(rx.next,Ordering::Release);
                         }
                     }
                 }else{
@@ -2290,7 +2413,7 @@ pub fn send_tick(
     let state_count=state_count_hint.unwrap_or_else(||runs.iter().map(|r|r.len()).sum());
     let mut st=s.st.lock().unwrap();
     if split&&(!options.ack_owner||!st.out.is_empty()) {
-        st.acknowledge_mode(s.mailbox.peer_ack.load(Ordering::Acquire),options.ack_clear);
+        st.acknowledge_mode(s.mailbox.rx.peer_ack.load(Ordering::Acquire),options.ack_clear);
     }
     let old_len=st.out.len();
     let remaining=if options.resend_hint{st.resend.remaining(tick)}else{0};
@@ -2318,14 +2441,13 @@ pub fn send_tick(
         s.request_kill();
         return 0;
     }
-    let recv_next=if split{s.mailbox.recv_next.load(Ordering::Acquire)}else{st.rx.next};
+    let recv_next=if split{s.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
     let hdr=(s.id,recv_next,tick,st.next_seq);
     #[cfg(not(target_os="linux"))]
     let _=queued_snapshot;
     #[cfg(target_os="linux")]
     if (options.scatter&&async_senders()==0||
-        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&st.out.iter().skip(skip).all(|m|
-        m.sent_tick!=NEVER&&tick.wrapping_sub(m.sent_tick)<RESEND_TICKS) {
+        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&st.out.all_quiet(skip,tick) {
         if let Some(layout)=scatter::Layout::new(state_count,runs,unrel) {
             if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
             if options.resend_hint {
@@ -2385,15 +2507,7 @@ pub fn send_tick(
         // VecDeque's exact-size iterator skips the acknowledged/quiet
         // prefix without traversing it. Preserve original sequence order
         // for every message due now, including the newly appended suffix.
-        for m in st.out.iter_mut().skip(skip) {
-            let age=tick.wrapping_sub(m.sent_tick);
-            if m.sent_tick!=NEVER&&age<RESEND_TICKS {
-                if options.resend_hint {next_wait=next_wait.min(RESEND_TICKS-age);}
-                continue;
-            }
-            pk.rel(m.seq,m.body.bytes());
-            m.sent_tick=tick;
-        }
+        st.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,|seq,bytes|pk.rel(seq,bytes));
         if options.resend_hint{st.resend.record(tick,next_wait);}
         if split {
             // Publish only after assigning the prefix and copying every
@@ -2671,16 +2785,16 @@ mod packing_tests {
             a.acknowledge_mode(ack,false,false);b.acknowledge_mode(ack,true,false);
             c.acknowledge_mode(ack,i%2==0,true);
             expected=expected.max(ack.min(published));
-            assert_eq!(a.peer_ack.load(Ordering::Acquire),expected);
-            assert_eq!(b.peer_ack.load(Ordering::Acquire),expected);
-            assert_eq!(c.peer_ack.load(Ordering::Acquire),expected);
-            assert_eq!(b.published_next.load(Ordering::Acquire),published);
+            assert_eq!(a.rx.peer_ack.load(Ordering::Acquire),expected);
+            assert_eq!(b.rx.peer_ack.load(Ordering::Acquire),expected);
+            assert_eq!(c.rx.peer_ack.load(Ordering::Acquire),expected);
+            assert_eq!(b.tx.published_next.load(Ordering::Acquire),published);
         }
         for (mailbox,owner) in [(&b,false),(&c,true)] {
             mailbox.publish_next(u32::MAX,true);mailbox.acknowledge_mode(u32::MAX,true,owner);
-            assert_eq!(mailbox.peer_ack.load(Ordering::Acquire),u32::MAX);
+            assert_eq!(mailbox.rx.peer_ack.load(Ordering::Acquire),u32::MAX);
             mailbox.acknowledge_mode(1,true,owner);
-            assert_eq!(mailbox.peer_ack.load(Ordering::Acquire),u32::MAX);
+            assert_eq!(mailbox.rx.peer_ack.load(Ordering::Acquire),u32::MAX);
         }
     }
 
@@ -2730,6 +2844,62 @@ mod packing_tests {
     }
 
     #[test]
+    fn reliable_layout_keeps_writer_frontiers_separate_when_enabled(){
+        let m=ReliableMailbox::new();
+        let rx=&m.rx as *const RxFrontier as usize;
+        let tx=&m.tx as *const TxFrontier as usize;
+        if cfg!(feature="udp-mailbox-isolated"){
+            assert_eq!(rx%64,0);assert_eq!(tx%64,0);
+            assert!(tx-rx>=64);
+            assert!(std::mem::align_of::<Session>()>=64);
+        }else{
+            assert_eq!(std::mem::size_of::<ReliableMailbox>(),3*std::mem::size_of::<AtomicU32>());
+        }
+        #[cfg(feature="udp-queue-soa")]
+        assert_eq!(std::mem::size_of::<RelMeta>(),8);
+    }
+
+    #[test]
+    fn reliable_queue_layout_matches_reference_under_wrap_and_churn(){
+        let mut q=RelQueue::default();
+        let mut control=VecDeque::<(u32,u32,Vec<u8>)>::new();
+        let mut rng=tide::rng::SplitMix64(413);
+        let mut seq=1u32;
+        for i in 0..2000u32{
+            let tick=if i<1000{i}else{(u32::MAX-500).wrapping_add(i-1000)};
+            for _ in 0..rng.below(6){
+                let data:Vec<u8>=(0..rng.below(90)).map(|_|rng.below(256) as u8).collect();
+                q.push_back(RelOut{seq,body:Body::copy(&data,BodyMode::Inline),sent_tick:NEVER});
+                control.push_back((seq,NEVER,data));seq+=1;
+            }
+            for _ in 0..rng.below(7){
+                let x=q.pop_front();let y=control.pop_front();
+                assert_eq!(x.map(|m|(m.seq,m.sent_tick,m.body.bytes().to_vec())),y);
+            }
+            assert_eq!(q.len(),control.len());
+            assert_eq!(q.front_seq(),control.front().map(|m|m.0));
+            assert_eq!(q.back_seq(),control.back().map(|m|m.0));
+            let skip=(rng.below(16) as usize).min(q.len());
+            let quiet=control.iter().skip(skip).all(|m|m.1!=NEVER&&tick.wrapping_sub(m.1)<RESEND_TICKS);
+            assert_eq!(q.all_quiet(skip,tick),quiet);
+            let track=i%2==0;
+            let (mut expected_wait,mut actual_wait)=(RESEND_TICKS,RESEND_TICKS);
+            let mut expected=Vec::new();let mut actual=Vec::new();
+            for (s,sent,body) in control.iter_mut().skip(skip){
+                let age=tick.wrapping_sub(*sent);
+                if *sent!=NEVER&&age<RESEND_TICKS {
+                    if track{expected_wait=expected_wait.min(RESEND_TICKS-age);}
+                }else{expected.push((*s,body.clone()));*sent=tick;}
+            }
+            q.emit_due(skip,tick,track,&mut actual_wait,|s,b|actual.push((s,b.to_vec())));
+            assert_eq!(actual,expected);assert_eq!(actual_wait,expected_wait);
+            assert_eq!(q.iter().map(|(s,t,b)|(s,t,b.bytes().to_vec())).collect::<Vec<_>>(),
+                control.iter().cloned().collect::<Vec<_>>());
+            if i%17==0{q.clear();control.clear();assert!(q.is_empty());}
+        }
+    }
+
+    #[test]
     fn whole_ack_clear_matches_prefix_reference(){
         fn make(first:u32,n:usize,mode:BodyMode)->SessState {
             let mut st=SessState::default();
@@ -2751,8 +2921,8 @@ mod packing_tests {
                         a.acknowledge_mode(ack,false);b.acknowledge_mode(ack,true);
                         assert_eq!(a.out_bytes,b.out_bytes);
                         assert_eq!(a.out.len(),b.out.len());
-                        for (x,y) in a.out.iter().zip(&b.out) {
-                            assert_eq!((x.seq,x.sent_tick,x.body.bytes()),(y.seq,y.sent_tick,y.body.bytes()));
+                        for ((xs,xt,xb),(ys,yt,yb)) in a.out.iter().zip(b.out.iter()) {
+                            assert_eq!((xs,xt,xb.bytes()),(ys,yt,yb.bytes()));
                         }
                     }
                 }
@@ -2946,11 +3116,11 @@ mod packing_tests {
                 state.out.push_back(RelOut{seq,body,sent_tick:NEVER});
             });
             assert_eq!(state.out.len(),expected.len());
-            for (m,c) in state.out.iter().zip(&expected){assert_eq!(m.body.bytes(),c.as_slice());}
+            for ((_,_,body),c) in state.out.iter().zip(&expected){assert_eq!(body.bytes(),c.as_slice());}
             for i in 0..expected.len() {
                 state.acknowledge(i as u32+2);
                 assert_eq!(state.out_bytes,expected[i+1..].iter().map(Vec::len).sum::<usize>());
-                for (m,c) in state.out.iter().zip(&expected[i+1..]) {assert_eq!(m.body.bytes(),c.as_slice());}
+                for ((_,_,body),c) in state.out.iter().zip(&expected[i+1..]) {assert_eq!(body.bytes(),c.as_slice());}
             }
         }
         for n in 0..=INLINE_BODY+1 {

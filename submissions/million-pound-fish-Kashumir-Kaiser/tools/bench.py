@@ -16,11 +16,15 @@ import time
 
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
-# Physical account layouts require distinct binaries, not runtime flags.
+# Physical account and UDP layouts require distinct binaries, not runtime flags.
 # These are build recipes; compare using --baseline-server/--server.
 BUILD_VARIANTS = {
     "accounts-inline": {"target_dir": "target/ab-inline", "cargo_args": ["build", "--release", "-p", "tide-server"], "binary": "target/ab-inline/release/tide-server"},
     "accounts-compact": {"target_dir": "target/ab-compact", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "compact-accounts"], "binary": "target/ab-compact/release/tide-server"},
+    "udp-layout-reference": {"target_dir": "target/ab-udp-ref", "cargo_args": ["build", "--release", "-p", "tide-server"], "binary": "target/ab-udp-ref/release/tide-server"},
+    "udp-mailbox-isolated": {"target_dir": "target/ab-udp-mailbox", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-mailbox-isolated"], "binary": "target/ab-udp-mailbox/release/tide-server"},
+    "udp-queue-soa": {"target_dir": "target/ab-udp-soa", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-queue-soa"], "binary": "target/ab-udp-soa/release/tide-server"},
+    "udp-layout-combined": {"target_dir": "target/ab-udp-both", "cargo_args": ["build", "--release", "-p", "tide-server", "--features", "udp-mailbox-isolated,udp-queue-soa"], "binary": "target/ab-udp-both/release/tide-server"},
 }
 BROWSER_VARIANTS = {
     "render-reference": {"query": "?render=reference", "description": "original renderer"},

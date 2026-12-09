@@ -1,6 +1,8 @@
 //! Million-Pound Fish challenge server.
 //!
-//! Build alternative: --features compact-accounts (lazy optional account records).
+//! Build alternatives: --features compact-accounts (lazy optional account records),
+//!   udp-mailbox-isolated (64-byte writer-local frontier alignment),
+//!   udp-queue-soa (separate reliable metadata and payload rings).
 //! Env / flags:
 //!   TIDE_AOI      auto (AVX2 if supported), scalar, avx2, avx2-asm, or avx512
 //!   TIDE_AOI_BATCH 0 (default), 32 or 64 contiguous candidate lanes

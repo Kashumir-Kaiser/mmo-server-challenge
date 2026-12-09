@@ -7,6 +7,8 @@ edition.workspace = true
 default = []
 devtools = []
 compact-accounts = []
+udp-mailbox-isolated = []
+udp-queue-soa = []
 
 [dependencies]
 tide = { path = "../common" }
