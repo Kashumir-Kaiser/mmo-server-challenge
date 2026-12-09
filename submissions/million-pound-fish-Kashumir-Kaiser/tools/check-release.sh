@@ -44,7 +44,12 @@ if [ "$server" -eq 1 ]; then
     fi
 fi
 if [ -n "$bridge" ]; then
-    if [ "$failed" -eq 0 ]; then run_check python3 tools/bridge_smoke.py "$bridge";else printf 'Skipping live bridge smoke test because earlier checks failed.\n' >&2;fi
+    if [ "$failed" -eq 0 ]; then
+        run_check python3 tools/bridge_smoke.py "$bridge"
+        run_check python3 tools/bridge_multiplayer.py "$bridge"
+    else
+        printf 'Skipping live bridge smoke tests because earlier checks failed.\n' >&2
+    fi
 fi
 printf '\nAcceptance summary: %s passed, %s failed.\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

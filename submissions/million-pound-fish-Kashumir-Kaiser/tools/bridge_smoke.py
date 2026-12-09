@@ -24,10 +24,21 @@ class Angler:
     async def open(cls, url, token=None):
         player = cls(await connect(url, proxy=None))
         await player.send(1, b'\x05Reeds')
-        await player.until(lambda: player.id)
-        await player.act('resume', token=token)
-        await player.until(lambda: 'inventory' in player.latest)
-        return player
+        await player.until(lambda: player.id and hasattr(player, 'layer'))
+        # The old transport may still be unwinding when a resume arrives.
+        # Retry only on the explicit busy response, never as a fresh account.
+        for _ in range(20):
+            player.latest.pop('busy', None)
+            await player.act('resume', token=token)
+            await player.until(lambda: 'inventory' in player.latest or 'busy' in player.latest)
+            if 'inventory' in player.latest:
+                await player.until(lambda: 'token' in player.latest and 'progression' in player.latest)
+                if token is not None:
+                    assert player.latest['token']['token'] == token
+                return player
+            await asyncio.sleep(.25)
+        await player.close()
+        raise RuntimeError('Account remained online during reconnect')
 
     async def read(self):
         buf = bytearray()
@@ -276,8 +287,12 @@ async def main(url):
             await p.until(lambda: any(m[0] == p.id and m[1] == 2 for m in p.latest.get('fight', {}).get('members', [])))
         await party[-1].act('join', target=owner.id)
         await party[-1].until(lambda: 'full' in party[-1].latest.get('notice', {}).get('text', ''))
+        for p in [owner,helper,thief,*party[:2]]:
+            p.latest.pop('ended', None)
         await owner.core(2, 'ff', 1., 0.)
-        await owner.until(lambda: 'ended' in owner.latest)
+        await asyncio.gather(*(p.until(lambda: 'ended' in p.latest) for p in [owner,helper,thief,*party[:2]]))
+        await owner.core(2, 'ff', 0., 0.)
+        await physical_ferry(owner,(9712.5,7637.5,0))
         print('Helper protected owner, faster thief won, full party defended, movement cancelled, duplicate checks paid once.', flush=True)
         # An interrupted owner encounter must not settle or reward either account.
         for p in (owner, helper):
@@ -297,6 +312,8 @@ async def main(url):
         await owner.close()
         players.remove(owner)
         await helper.until(lambda: 'ended' in helper.latest)
+        await helper.act('resume', token=None)
+        await helper.until(lambda: 'inventory' in helper.latest and 'progression' in helper.latest)
         assert 'payout' not in helper.latest
         assert helper.latest['progression']['record'] == helper_record
         assert helper.latest['inventory']['count'] == helper_count
