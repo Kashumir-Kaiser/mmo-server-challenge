@@ -44,12 +44,13 @@ GROUPS = {
     "grid": [
         {"TIDE_GRID_RECORD": record, "TIDE_GRID_SORT": sort}
         for record,sort in [("full","comparison"),("compact","radix"),
-                            ("packed","comparison"),("packed","radix"),("packed","radix-fused"),("packed","hierarchical"),
+                            ("packed","comparison"),("packed","radix"),("packed","radix-fused"),("packed","hierarchical"),("packed","radix-parallel"),("packed","hierarchical-parallel"),
                             ("incremental","comparison")]
     ],
     "grid-lookup": [{"TIDE_GRID_LOOKUP": k} for k in ("direct","binary","bitmap","persistent")],
     "prefetch": [{"TIDE_GRID_PREFETCH": str(n)} for n in (0,4,8,16,32)],
     "grid-publish": [{"TIDE_GRID_PARALLEL": str(n)} for n in (0,1024,4096,8192)],
+    "grid-parallel-sort": [{"TIDE_GRID_SORT": k,"TIDE_GRID_SORT_MIN": str(n),"TIDE_GRID_RECORD": "packed"} for k in ("radix-parallel","hierarchical-parallel") for n in (1024,4096,8192)],
     "aoi": [
         {"TIDE_AOI": k, "TIDE_CELL_BOUNDS": bounds}
         for k,bounds in [("avx2","off"),("avx2","on"),("avx2-asm","off"),

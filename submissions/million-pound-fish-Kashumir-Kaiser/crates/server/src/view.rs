@@ -307,6 +307,8 @@ enum GridSort {
     Radix,
     RadixFused,
     Hierarchical,
+    RadixParallel,
+    HierarchicalParallel,
 }
 
 impl Default for GridSort {
@@ -316,7 +318,9 @@ impl Default for GridSort {
             "radix" => Self::Radix,
             "radix-fused" => Self::RadixFused,
             "hierarchical" => Self::Hierarchical,
-            value => panic!("unknown TIDE_GRID_SORT={value}; use comparison, radix, radix-fused or hierarchical"),
+            "radix-parallel" => Self::RadixParallel,
+            "hierarchical-parallel" => Self::HierarchicalParallel,
+            value => panic!("unknown TIDE_GRID_SORT={value}; use comparison, radix, radix-fused, hierarchical, radix-parallel or hierarchical-parallel"),
         }
     }
 }
@@ -443,6 +447,182 @@ fn hierarchical_sort<T:Copy>(records:&mut[T],scratch:&mut Vec<T>,key:impl Fn(T)-
         start=end;
     }
     debug_assert_eq!(start,n);
+}
+
+// A parallel stable counting pass uses the original contiguous input
+// chunk order, regardless of which Rayon worker executes each chunk.
+// H[c,d] is the count for chunk c, digit d. Its write interval starts at
+// sum_{e<d} sum_j H[j,e] + sum_{j<c} H[j,d]. These intervals partition
+// exactly [0,n), so neither scheduling nor collisions can change order.
+struct ScatterTarget<T> {
+    ptr:*mut T,
+    len:usize,
+}
+ // SAFETY: only the private counting pass creates this target. Its
+ // exclusive destination borrow outlives the synchronous parallel join;
+ // the computed chunk/digit intervals are pairwise disjoint. T:Send
+ // permits transferring Copy values into those intervals.
+unsafe impl<T:Send> Sync for ScatterTarget<T> {}
+impl<T:Copy> ScatterTarget<T> {
+    #[inline]
+    unsafe fn write(&self,at:usize,value:T) {
+        debug_assert!(at<self.len);
+        // SAFETY: caller owns the unique assigned position within the
+        // initialized destination slice. Copy types have no destructor.
+        unsafe{self.ptr.add(at).write(value);}
+    }
+}
+fn parallel_counting_pass<T:Copy+Send+Sync,const BINS:usize>(
+    src:&[T],dst:&mut[T],hist:&mut Vec<[usize;BINS]>,ends:&mut[usize;BINS],
+    chunk_len:usize,digit:impl Fn(T)->usize+Copy+Send+Sync,
+)->bool {
+    assert_eq!(src.len(),dst.len());
+    debug_assert!(chunk_len>0);
+    if src.is_empty(){ends.fill(0);return false;}
+    hist.resize(src.len().div_ceil(chunk_len),[0;BINS]);
+    hist.par_iter_mut().zip(src.par_chunks(chunk_len)).for_each(|(h,chunk)|{
+        h.fill(0);
+        for &r in chunk {h[digit(r)]+=1;}
+    });
+    let mut at=0;
+    let mut occupied=0;
+    for d in 0..BINS {
+        let start=at;
+        for h in hist.iter_mut(){
+            let count=h[d];h[d]=at;at+=count;
+        }
+        ends[d]=at;
+        occupied+=usize::from(at!=start);
+    }
+    assert_eq!(at,src.len());
+    if occupied<=1{return false;} // identity permutation, dst untouched
+    let target=ScatterTarget{ptr:dst.as_mut_ptr(),len:dst.len()};
+    hist.par_iter_mut().zip(src.par_chunks(chunk_len)).for_each(|(h,chunk)|{
+        for &r in chunk {
+            let d=digit(r);
+            let at=h[d];h[d]+=1;
+            // SAFETY: the histogram was computed from this same immutable
+            // chunk with the same pure digit function. Prefix-assigned
+            // intervals are disjoint. Each cursor advances exactly its
+            // count, so the address is initialized, in bounds and unique.
+            unsafe{target.write(at,r);}
+        }
+    });
+    true
+}
+struct ParallelSortScratch {
+    radix:Vec<[usize;1024]>,
+    rows:Vec<[usize;PHASES*SIDE]>,
+    min:usize,
+}
+impl Default for ParallelSortScratch {
+    fn default()->Self {
+        let min=std::env::var("TIDE_GRID_SORT_MIN").ok().map(|v|v.parse::<usize>()
+            .expect("TIDE_GRID_SORT_MIN integer")).unwrap_or(4096);
+        assert!((1..=1_048_576).contains(&min),"TIDE_GRID_SORT_MIN must be 1..=1048576");
+        Self{radix:Vec::new(),rows:Vec::new(),min}
+    }
+}
+impl ParallelSortScratch {
+    #[inline]
+    fn chunk_len(&self,n:usize)->Option<usize> {
+        let workers=rayon::current_num_threads().min(n.div_ceil(512));
+        if n<self.min||workers<2{None}else{Some(n.div_ceil(workers))}
+    }
+    fn radix<T:Copy+Send+Sync>(&mut self,records:&mut[T],scratch:&mut Vec<T>,
+                              key:impl Fn(T)->u32+Copy+Send+Sync) {
+        let Some(chunk)=self.chunk_len(records.len())else{
+            radix_sort_fused(records,scratch,key);return;
+        };
+        scratch.resize(records.len(),records[0]);
+        let mut ends=[0usize;1024];
+        let low=parallel_counting_pass(records,scratch,&mut self.radix,&mut ends,chunk,
+            |r|(key(r)&1023) as usize);
+        if low {
+            let high=parallel_counting_pass(scratch,records,&mut self.radix,&mut ends,chunk,
+                |r|(key(r)>>10) as usize);
+            if !high{records.copy_from_slice(scratch);}
+        }else{
+            let high=parallel_counting_pass(records,scratch,&mut self.radix,&mut ends,chunk,
+                |r|(key(r)>>10) as usize);
+            if high{records.copy_from_slice(scratch);}
+        }
+    }
+    fn hierarchical<T:Copy+Send+Sync>(&mut self,records:&mut[T],scratch:&mut Vec<T>,
+                                     key:impl Fn(T)->u32+Copy+Send+Sync) {
+        let Some(chunk)=self.chunk_len(records.len())else{
+            hierarchical_sort(records,scratch,key);return;
+        };
+        // The sorted fast path also avoids histogram and scatter work.
+        if records.windows(2).all(|w|key(w[0])<=key(w[1])){return;}
+        scratch.resize(records.len(),records[0]);
+        let mut ends=[0usize;PHASES*SIDE];
+        let changed=parallel_counting_pass(records,scratch,&mut self.rows,&mut ends,chunk,
+            |r|key(r) as usize/SIDE);
+        if !changed {
+            // All records are in a single row. Parallel row subdivision
+            // cannot help, but the sequential column sort is linear.
+            hierarchical_sort(records,scratch,key);return;
+        }
+        // Use safe disjoint row slices after the parallel row scatter.
+        // Balance by population, not by the number of grid rows.
+        sort_row_ranges(scratch,records,&ends,0,0,chunk,key);
+    }
+}
+// ends are absolute exclusive offsets. The slice pair is exactly
+// [base,ends.last()], and first_row is the first row represented by ends.
+fn sort_row_ranges<T:Copy+Send+Sync>(
+    src:&[T],dst:&mut[T],ends:&[usize],base:usize,first_row:usize,target:usize,
+    key:impl Fn(T)->u32+Copy+Send+Sync,
+) {
+    debug_assert_eq!(src.len(),dst.len());
+    debug_assert_eq!(ends.last().copied().unwrap_or(base)-base,src.len());
+    if src.is_empty(){return;}
+    if ends.len()>1&&src.len()>target {
+        let mid=base+src.len()/2;
+        let split=ends.partition_point(|&end|end<mid).saturating_add(1).clamp(1,ends.len()-1);
+        let cut=ends[split-1]-base;
+        if cut>0&&cut<src.len() {
+            let (a,b)=src.split_at(cut);let (x,y)=dst.split_at_mut(cut);
+            rayon::join(
+                ||sort_row_ranges(a,x,&ends[..split],base,first_row,target,key),
+                ||sort_row_ranges(b,y,&ends[split..],base+cut,first_row+split,target,key),
+            );
+            return;
+        }
+    }
+    let mut cols=[0usize;SIDE];
+    let mut start=0;
+    for (row,&end) in ends.iter().enumerate(){
+        let end=end-base;
+        if start==end{continue;}
+        let a=&src[start..end];let b=&mut dst[start..end];
+        if a.windows(2).all(|w|key(w[0])<=key(w[1])) {
+            b.copy_from_slice(a);
+        }else if a.len()<=16 {
+            b.copy_from_slice(a);
+            for i in 1..b.len(){
+                let r=b[i];let k=key(r);let mut j=i;
+                while j>0&&key(b[j-1])>k {b[j]=b[j-1];j-=1;}
+                b[j]=r;
+            }
+        }else{
+            let row_key=(first_row+row)*SIDE;
+            let (mut lo,mut hi)=(SIDE-1,0);
+            for &r in a {
+                let col=key(r) as usize-row_key;
+                cols[col]+=1;lo=lo.min(col);hi=hi.max(col);
+            }
+            let mut at=0;
+            for count in &mut cols[lo..=hi]{let n=*count;*count=at;at+=n;}
+            for &r in a{
+                let col=key(r) as usize-row_key;
+                b[cols[col]]=r;cols[col]+=1;
+            }
+            cols[lo..=hi].fill(0);
+        }
+        start=end;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -899,6 +1079,7 @@ pub struct Grid {
     // Sort scratch (cold to the viewer scan).
     records: Vec<Record>,
     radix_scratch: Vec<Record>,
+    parallel_sort:ParallelSortScratch,
     compact: Vec<CompactRecord>,
     compact_scratch: Vec<CompactRecord>,
     packed:Vec<u64>,
@@ -937,6 +1118,8 @@ impl Grid {
             GridSort::Radix => "radix",
             GridSort::RadixFused => "radix-fused",
             GridSort::Hierarchical => "hierarchical",
+            GridSort::RadixParallel => "radix-parallel",
+            GridSort::HierarchicalParallel => "hierarchical-parallel",
         }, match self.lookup {
             GridLookup::Binary => "binary",
             GridLookup::Direct => "direct",
@@ -1156,6 +1339,10 @@ impl Grid {
                         radix_sort_fused(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
                     GridSort::Hierarchical if !self.membership.ordered()=>
                         hierarchical_sort(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
+                    GridSort::RadixParallel if !self.membership.ordered()=>
+                        self.parallel_sort.radix(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
+                    GridSort::HierarchicalParallel if !self.membership.ordered()=>
+                        self.parallel_sort.hierarchical(&mut self.packed,&mut self.packed_scratch,|w|(w>>PACK_KEY_SHIFT) as u32),
                     _=>self.packed.par_sort_unstable(),
                 }
             }
@@ -1174,6 +1361,8 @@ impl Grid {
                     GridSort::Radix=>radix_sort(&mut self.records,&mut self.radix_scratch),
                     GridSort::RadixFused=>radix_sort_fused(&mut self.records,&mut self.radix_scratch,|p|p.key),
                     GridSort::Hierarchical=>hierarchical_sort(&mut self.records,&mut self.radix_scratch,|p|p.key),
+                    GridSort::RadixParallel=>self.parallel_sort.radix(&mut self.records,&mut self.radix_scratch,|p|p.key),
+                    GridSort::HierarchicalParallel=>self.parallel_sort.hierarchical(&mut self.records,&mut self.radix_scratch,|p|p.key),
                 }
             }
             GridRecord::Packed if packed_active=>{},
@@ -1189,6 +1378,8 @@ impl Grid {
                     GridSort::Radix=>radix_sort_by_key(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                     GridSort::RadixFused=>radix_sort_fused(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                     GridSort::Hierarchical=>hierarchical_sort(&mut self.compact,&mut self.compact_scratch,|p|p.key),
+                    GridSort::RadixParallel=>self.parallel_sort.radix(&mut self.compact,&mut self.compact_scratch,|p|p.key),
+                    GridSort::HierarchicalParallel=>self.parallel_sort.hierarchical(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                 }
             }
             GridRecord::Incremental=>self.incremental.rebuild(&mut self.compact,players,live),
@@ -2178,6 +2369,64 @@ mod tests {
                 }
                 assert_eq!(records.len(), expected.len());
             }
+        }
+    }
+
+    #[test]
+    fn parallel_counting_pass_preserves_stable_chunk_order_and_constant_digit() {
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(||{
+            let mut hist=Vec::new();let mut ends=[0usize;16];
+            for n in [0,1,17,1023,4097]{
+                for chunk in [1,7,128,1024]{
+                    for constant in [false,true]{
+                        let input:Vec<_>=(0..n).map(|i|(if constant{7}else{(i*37+i/7)%16},i)).collect();
+                        let mut output=vec![(usize::MAX,usize::MAX);n];
+                        let changed=parallel_counting_pass(&input,&mut output,&mut hist,&mut ends,chunk,|r|r.0);
+                        let mut expected=input.clone();expected.sort_by_key(|r|r.0);
+                        if changed{assert_eq!(output,expected);}
+                        else{assert!(output.iter().all(|&r|r==(usize::MAX,usize::MAX)));assert_eq!(input,expected);}
+                        for d in 0..16{assert_eq!(ends[d],input.iter().filter(|r|r.0<=d).count());}
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn parallel_spatial_sorts_match_stable_reference_across_workers() {
+        for workers in [1,2,4,8]{
+            let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+            pool.install(||{
+                let mut parallel=ParallelSortScratch{radix:Vec::new(),rows:Vec::new(),min:1};
+                let mut scratch=Vec::new();
+                for n in [0,1,1023,1025,4097,16384]{
+                    for mode in 0..7{
+                        let mut initial=random_records(n,mode==0);
+                        for (i,r) in initial.iter_mut().enumerate(){
+                            r.key=match mode{
+                                1=>((i*7919%625) as u32)<<10|7,
+                                2=>300*1024+(i*7919%1024) as u32,
+                                3=>639999,
+                                4=>400*200+(i*37%400) as u32,
+                                5=>if i%19==0{0}else{639999-(i%400) as u32},
+                                _=>r.key,
+                            };
+                        }
+                        let mut expected=initial.clone();expected.sort_by_key(|r|r.key);
+                        for hierarchical in [false,true]{
+                            let mut records=initial.clone();
+                            if hierarchical{parallel.hierarchical(&mut records,&mut scratch,|r|r.key);}
+                            else{parallel.radix(&mut records,&mut scratch,|r|r.key);}
+                            assert_eq!(records.len(),expected.len());
+                            for (a,b) in records.iter().zip(&expected){
+                                assert_eq!((a.key,a.slot,a.id,a.x.to_bits(),a.y.to_bits(),a.flags),
+                                    (b.key,b.slot,b.id,b.x.to_bits(),b.y.to_bits(),b.flags));
+                            }
+                        }
+                    }
+                }
+            });
         }
     }
 

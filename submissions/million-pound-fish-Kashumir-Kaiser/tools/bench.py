@@ -16,7 +16,7 @@ import time
 
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
-DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison",
+DEFAULT = {"TIDE_AOI": "auto", "TIDE_GRID_SORT": "comparison", "TIDE_GRID_SORT_MIN": "4096",
            "TIDE_GRID_LOOKUP": "direct", "TIDE_MOVEMENT": "specialized",
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon", "TIDE_WORLD_INDEX": "hash", "TIDE_GRID_LIVE": "off", "TIDE_SHARED_AOI": "0",
@@ -32,6 +32,11 @@ PROFILES = {
     "radix-fused": {"TIDE_GRID_SORT": "radix-fused"},
     "grid-hierarchical": {"TIDE_GRID_SORT": "hierarchical"},
     "grid-packed-hierarchical": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_SORT": "hierarchical"},
+    "grid-radix-parallel": {"TIDE_GRID_SORT": "radix-parallel"},
+    "grid-hierarchical-parallel": {"TIDE_GRID_SORT": "hierarchical-parallel"},
+    "grid-packed-radix-parallel": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_SORT": "radix-parallel"},
+    "grid-packed-hierarchical-parallel": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_SORT": "hierarchical-parallel"},
+    "grid-packed-parallel-all": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_SORT": "radix-parallel", "TIDE_GRID_PARALLEL": "4096", "TIDE_GRID_LOOKUP": "persistent"},
     "grid-persistent": {"TIDE_GRID_LOOKUP": "persistent"},
     "grid-incremental-persistent": {"TIDE_GRID_RECORD": "incremental", "TIDE_GRID_LOOKUP": "persistent"},
     "grid-hierarchical-persistent": {"TIDE_GRID_RECORD": "packed", "TIDE_GRID_SORT": "hierarchical", "TIDE_GRID_LOOKUP": "persistent"},
