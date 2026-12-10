@@ -2805,6 +2805,7 @@ impl SizePool {
         let need=need.max(1<<CLASS_MIN_LOG);
         if need>1<<CLASS_MAX_LOG {need}else{need.next_power_of_two()}
     }
+    #[cfg(test)]
     #[inline]
     fn request_class(need:usize)->Option<usize>{
         Self::capacity_class(Self::rounded(need))
@@ -4077,7 +4078,7 @@ impl Packer {
                     written+=bytes.len();
                 }else{self.buf.extend_from_slice(bytes);}
                 run.start+=n;left-=n;
-                if run.is_empty(){next=spans.next();}
+                if std::ops::Range::is_empty(run){next=spans.next();}
             }
             if DIRECT {
                 // All frame bytes are initialized; expose them exactly
@@ -4145,7 +4146,7 @@ impl Packer {
                 let k=left.min(run.len());
                 self.buf.extend_from_slice(records[run.start..run.start+k].as_flattened());
                 run.start+=k;left-=k;
-                if run.is_empty(){next=spans.next();}
+                if std::ops::Range::is_empty(run){next=spans.next();}
             }
             remaining-=n;
             if seg+1<segs{self.buf.resize((seg+1)*DGRAM_MAX,0);}

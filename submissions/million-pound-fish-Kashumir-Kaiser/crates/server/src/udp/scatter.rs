@@ -48,6 +48,7 @@ pub(super) struct Plan {
     pub(super) total:usize,
 }
 impl Plan {
+    #[cfg(test)]
     pub(super) fn new(hdr:(u32,u32,u32,u32),count:usize,
                       runs:&[Range<usize>],tail:&[u8])->Option<Self> {
         Some(Self::from_layout(hdr,Layout::new(count,runs,tail)?))
@@ -90,7 +91,7 @@ impl Plan {
                 let n=left.min(span.len());
                 emit(records[span.start..span.start+n].as_flattened());
                 span.start+=n;left-=n;
-                if span.is_empty(){run=spans.next();}
+                if std::ops::Range::is_empty(span){run=spans.next();}
             }
             if i+1==self.segs {
                 emit(tail);
@@ -192,6 +193,7 @@ impl OwnedPlan {
         Self{plan,records:Arc::clone(records),runs:owned_runs,
             run_count:runs.len(),tail:owned_tail,tail_len:tail.len()}
     }
+    #[cfg(test)]
     pub(super) fn segs(&self)->usize{self.plan.segs}
     pub(super) fn total(&self)->usize{self.plan.total}
     pub(super) fn parts<'a>(&'a self,emit:impl FnMut(&'a[u8])){
