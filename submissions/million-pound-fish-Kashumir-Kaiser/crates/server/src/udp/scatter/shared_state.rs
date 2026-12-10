@@ -45,12 +45,19 @@ impl Default for ReuseMode{
     }
 }
 
-#[derive(Clone,Copy,Default,PartialEq,Eq)]
+#[derive(Clone,Copy,Default,Eq)]
 struct BlockKey{
     spans:[(u32,u32);MAX_SPANS],
     used:usize,
     count:usize,
     hash:u64,
+}
+impl PartialEq for BlockKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.count == other.count && self.used == other.used
+            && self.spans[..self.used] == other.spans[..other.used]
+    }
 }
 impl BlockKey{
     #[inline]
@@ -114,13 +121,13 @@ impl FrameBlock{
     fn payload_matches(&self,key:&BlockKey,records:&[[u8;RECORD]])->bool{
         if self.len!=STATE_HEADER+RECORD*key.count{return false;}
         let mut at=STATE_HEADER;
-        let mut equal=true;
-        key.parts(records,|part|{
-            let end=at+part.len();
-            equal&=&self.bytes[at..end]==part;
-            at=end;
-        });
-        equal&&at==self.len
+        for &(start, stop) in &key.spans[..key.used] {
+            let part = records[start as usize..stop as usize].as_flattened();
+            let end = at + part.len();
+            if &self.bytes[at..end] != part { return false; }
+            at = end;
+        }
+        at == self.len
     }
 }
 struct Entry{key:BlockKey,body:Option<Arc<FrameBlock>>,checked:u64}
