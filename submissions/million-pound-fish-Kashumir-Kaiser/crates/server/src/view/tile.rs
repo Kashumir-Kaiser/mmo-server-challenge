@@ -17,6 +17,16 @@ impl Default for TileThreshold {
     }
 }
 
+pub(super) struct BulkMode(pub(super) bool);
+impl Default for BulkMode {
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_BULK").as_deref().unwrap_or("steady"){
+            "steady"=>false,"partial"=>true,
+            v=>panic!("unknown TIDE_TILE_BULK={v}; use steady or partial"),
+        })
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Class { Outside, Full, Shell, Mixed }
 
@@ -46,7 +56,7 @@ fn classify(s:ViewerExtent,v:ViewerExtent,r2:f32)->Class {
 }
 
 #[derive(Clone,Copy)]
-struct TileWord {word:u16,bits:u64}
+struct TileWord {word:u16,first:u32,bits:u64}
 
 #[derive(Clone,Copy)]
 struct SubjectTile {
@@ -73,9 +83,27 @@ pub(super) struct TileCache {
     subjects:Vec<SubjectTile>,
     row_tiles:Vec<usize>,
     words:Vec<TileWord>,
+    dense_rows:Vec<u32>,
 }
 impl TileCache {
     pub(super) fn invalidate(&mut self){self.tick=None;}
+
+    // Stable IDs are not slots. Only live snapshot rows are read,
+    // either from the current tile's bitmap or with identity validation.
+    fn rebuild_dense_rows(&mut self,grid:&Grid){
+        self.dense_rows.resize(DENSE_IDS as usize,NO_PLAN);
+        for (row,&id) in grid.ids.iter().enumerate(){
+            if id<DENSE_IDS{self.dense_rows[id as usize]=row as u32;}
+        }
+    }
+    #[inline]
+    fn word_rows(&self,phase:usize,word:usize,mut bits:u64,mut emit:impl FnMut(u32)){
+        while bits!=0{
+            let bit=bits.trailing_zeros() as usize;
+            bits&=bits-1;
+            emit(self.dense_rows[(word*64+bit)*PHASES+phase]);
+        }
+    }
 
     // One subject tile per occupied phase/cell. Each tile points into
     // the existing ordered grid, so there is no second STATE encoding.
@@ -86,6 +114,7 @@ impl TileCache {
         self.words.clear();
         let mut masks=[0u64;DENSE_WORDS];
         let mut touched=[0u16;DENSE_WORDS];
+        let mut first=[0u32;DENSE_WORDS];
         let mut start=0;
         while start<grid.keys.len(){
             let key=grid.keys[start];
@@ -99,17 +128,17 @@ impl TileCache {
             if end-start>=MIN_BULK_ROWS {
                 let mut n=0;
                 let mut dense=true;
-                for &id in &grid.ids[start..end] {
+                for (offset,&id) in grid.ids[start..end].iter().enumerate() {
                     if id>=DENSE_IDS{dense=false;break;}
                     let (w,bit)=Membership::dense_location(id);
-                    if masks[w]==0{touched[n]=w as u16;n+=1;}
+                    if masks[w]==0{touched[n]=w as u16;n+=1;first[w]=(start+offset) as u32;}
                     masks[w]|=bit;
                 }
                 // Only store summaries when at least two subject records
                 // amortize each word. Scattered IDs use the normal path.
                 if dense&&n*2<=end-start {
                     for &w in &touched[..n] {
-                        self.words.push(TileWord{word:w,bits:masks[w as usize]});
+                        self.words.push(TileWord{word:w,first:first[w as usize],bits:masks[w as usize]});
                     }
                 }
                 for &w in &touched[..n]{masks[w as usize]=0;}
@@ -131,6 +160,9 @@ fn viewer_cell(x:f32,y:f32)->u32 {cell(y)*SIDE as u32+cell(x)}
 
 impl Grid {
     pub(crate) fn tile_threshold(&self)->usize{self.tile_threshold.0}
+    pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
+    #[cfg(test)]
+    pub(crate) fn force_tile_bulk(&mut self,on:bool){self.tile_bulk=BulkMode(on);self.tiles.invalidate();}
     #[cfg(test)]
     pub(crate) fn force_tile_aoi(&mut self,n:usize){self.tile_threshold=TileThreshold(n);self.tiles.invalidate();}
     #[cfg(test)]
@@ -154,6 +186,7 @@ impl Grid {
             c.groups.clear();c.tick=Some(tick);self.tiles=c;return;
         }
         c.rebuild_subjects(self);
+        if self.tile_bulk.0{c.rebuild_dense_rows(self);}
         c.directory.resize(SIDE*SIDE,NO_PLAN);
         c.directory.fill(NO_PLAN);
         let due=tick as usize%PHASES;
@@ -236,6 +269,91 @@ impl View {
         true
     }
 
+    // Full tiles enumerate only fresh INFO records. A retention shell
+    // enumerates the smaller of accepted/rejected rows. Publish words
+    // in first-accepted-row order so LEAVE ordering stays identical.
+    // The minority is bounded; larger sets use the original lane path.
+    #[inline]
+    fn bulk_partial<const COUNT:bool>(&mut self,t:SubjectTile,phase:usize,class:Class,
+                                      cold:&[Option<PlayerCold>],grid:&Grid,due:usize)->bool{
+        if t.word_start==t.word_end||class==Class::Mixed{return false;}
+        let known=&self.known[phase];
+        if known.layout!=WordLayout::Dense||self.due_next.layout!=WordLayout::Dense{return false;}
+        let words=&grid.tiles.words[t.word_start..t.word_end];
+        let n=t.end-t.start;
+        let mut present=0usize;
+        for w in words{
+            present+=(known.bits.get(w.word as usize).copied().unwrap_or(0)&w.bits).count_ones() as usize;
+        }
+        let missing=n-present;
+        debug_assert!(self.left.is_empty());
+        let limit=64usize.min(n/4);
+        if class==Class::Full{
+            if missing>limit{return false;}
+            if missing!=0{
+                for w in words{
+                    let fresh=w.bits&!known.bits.get(w.word as usize).copied().unwrap_or(0);
+                    grid.tiles.word_rows(phase,w.word as usize,fresh,|r|self.left.push(r));
+                }
+                self.left.sort_unstable();
+                for &r in &self.left{grid.append_info(cold,r as usize,&mut self.events);}
+                self.left.clear();
+            }
+            if phase==due{
+                for w in words{self.due_next.insert_dense_word(w.word as usize,w.bits);}
+            }else if missing!=0{
+                for w in words{self.known[phase].insert_dense_word(w.word as usize,w.bits);}
+            }
+            append_run(&mut self.runs,t.start,t.end);
+            if COUNT{self.state_count+=n;}
+            return true;
+        }
+        debug_assert!(class==Class::Shell&&phase==due);
+        if present==0{return true;}
+        if missing==0{
+            for w in words{self.due_next.insert_dense_word(w.word as usize,w.bits);}
+            append_run(&mut self.runs,t.start,t.end);
+            if COUNT{self.state_count+=n;}
+            return true;
+        }
+        if present.min(missing)>limit{return false;}
+        let holes=missing<present;
+        // Bounded stack scratch. No per-tile allocation.
+        let mut pending=[TileWord{word:0,first:0,bits:0};DENSE_WORDS];
+        let mut used=0;
+        for w in words{
+            let word=w.word as usize;
+            let live=known.bits.get(word).copied().unwrap_or(0)&w.bits;
+            let selected=if holes{w.bits&!live}else{live};
+            grid.tiles.word_rows(phase,word,selected,|r|self.left.push(r));
+            if live==0{continue;}
+            let first_bit=Membership::dense_location(grid.ids[w.first as usize]).1;
+            let first=if live&first_bit!=0{w.first}else{
+                let mut first=u32::MAX;
+                grid.tiles.word_rows(phase,word,live,|r|first=first.min(r));
+                first
+            };
+            pending[used]=TileWord{word:w.word,first,bits:live};used+=1;
+        }
+        pending[..used].sort_unstable_by_key(|w|w.first);
+        for w in &pending[..used]{self.due_next.insert_dense_word(w.word as usize,w.bits);}
+        self.left.sort_unstable();
+        if holes{
+            let mut start=t.start;
+            for &r in &self.left{
+                let r=r as usize;
+                if start<r{append_run(&mut self.runs,start,r);}
+                start=r+1;
+            }
+            if start<t.end{append_run(&mut self.runs,start,t.end);}
+        }else{
+            for &r in &self.left{let r=r as usize;append_run(&mut self.runs,r,r+1);}
+        }
+        self.left.clear();
+        if COUNT{self.state_count+=present;}
+        true
+    }
+
     pub(super) fn apply_tiles<const COUNT:bool>(&mut self,p:&Player,cold:&[Option<PlayerCold>],
                                                grid:&Grid,tick:u32,pairs:&[TilePair]){
         let due=tick as usize%PHASES;
@@ -244,7 +362,12 @@ impl View {
             let t=grid.tiles.subjects[pair.tile as usize];
             let phase=t.key as usize/(SIDE*SIDE);
             let r2=if phase==due{24025.}else{2500.};
-            if t.key!=own_key&&self.bulk_tile::<COUNT>(t,phase,pair.class,grid,due){continue;}
+            if t.key!=own_key{
+                let done=if grid.tile_bulk.0{
+                    self.bulk_partial::<COUNT>(t,phase,pair.class,cold,grid,due)
+                }else{self.bulk_tile::<COUNT>(t,phase,pair.class,grid,due)};
+                if done{continue;}
+            }
             let batch=grid.aoi_batch.0;
             let mut cursor=MaskCursor::new(t.start);
             grid.walk_blocks(t.start,t.end,phase,|mut b|{

@@ -1602,6 +1602,7 @@ pub struct Grid {
     group_threshold:GroupThreshold,
     grouped:GroupGeometry,
     tile_threshold:tile::TileThreshold,
+    tile_bulk:tile::BulkMode,
     tiles:tile::TileCache,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,

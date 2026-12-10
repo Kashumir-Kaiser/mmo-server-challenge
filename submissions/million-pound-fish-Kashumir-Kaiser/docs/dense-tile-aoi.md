@@ -25,3 +25,10 @@ cargo build --release --locked --manifest-path "$entry/Cargo.toml" -p tide-serve
 Run matched conformance, ramp, and 300-second holds at 9k, 10k, 12k, 16k and 20k when the preceding level passes. Compare fanout and grid p99 as well as tick arrival p99, input latency, visibility, missed ticks, and actual bytes/player/s. Log actual CPU model, SMT sibling mapping and network/sender saturation. The new preparation cost belongs in the grid/tick budget; a faster viewer scan alone is not success.
 
 No native compile or official benchmark has been run for this candidate here. Keep the default reference until a matched hold proves the candidate. Symmetric pair evaluation, shared output packet plans and further persistent CPU work remain separate phases.
+
+
+## Partial dense membership A/B
+
+TIDE_TILE_BULK=steady retains the first tile candidate; partial enables bounded minority enumeration. Full tiles with at most min(64, tile_length/4) fresh IDs update membership by word and enumerate just the new INFO records. Partially retained shells enumerate the smaller of accepted and rejected IDs, sorting only that minority to produce ordered STATE runs. Membership words are published in first-accepted-row order to retain exact LEAVE ordering. Dense stable-ID-to-snapshot-row mapping is refreshed once per eligible tick. Own tiles, sparse IDs/layouts and larger minority sets retain the original path. The scratch row vector is reused from departure processing; no extra per-tile heap allocation is introduced.
+
+Compare TIDE_TILE_AOI=8 TIDE_TILE_BULK=steady against partial on the same fresh server configurations. Also retain TIDE_TILE_AOI=0 as the streaming control. The minority thresholds are experimental, not measured optima. Run the tile_ differential tests; no benchmark result is claimed.

@@ -39,6 +39,7 @@
 //!   TIDE_SHARED_AOI 0 (default) or 2..64 bit-identical viewers per shared geometry plan
 //!   TIDE_GROUP_AOI 0 (default) or 2..64 viewers with the same query-window/band key
 //!   TIDE_TILE_AOI 0 (default) or 2..64 viewers per occupied 25-unit cell (exact tile join)
+//!   TIDE_TILE_BULK steady (default) or partial (bounded minority row enumeration)
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
 //!   TIDE_RX_WIDTH 1..64 (default 16), Linux recvmmsg slots
 //!   TIDE_RX_ADAPTIVE off (default) or on (per-socket adaptive submitted batch width)
