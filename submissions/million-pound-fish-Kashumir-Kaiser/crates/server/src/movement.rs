@@ -8,6 +8,21 @@ const STEP: f32 = 5.0;
 const CELL: f32 = 25.0;
 const GRID: usize = 400;
 
+// Exactly representable 9/8. Together with STEP=5 and the bounded
+// binary32 coordinate domain this permits the six-unit/axis envelope.
+// Do not change authoritative normalization; reject only the shortcut.
+const CERT_DIR_LIMIT:f32=1.125;
+#[inline]
+fn certifiable_direction(dir:(f32,f32))->bool{
+    dir.0.abs()<=CERT_DIR_LIMIT&&dir.1.abs()<=CERT_DIR_LIMIT
+}
+#[inline]
+pub(crate) fn collision_direction_changed(cache:&mut u32,dir:(f32,f32)){
+    // Arbitrary turns inside the envelope preserve clearance. A new
+    // direction outside it must discard all outstanding safe steps.
+    if !certifiable_direction(dir){*cache=NO_CELL;}
+}
+
 #[derive(Clone,Copy,Debug)]
 pub enum Movement { Reference, Specialized, Table, Cached, Region, Certified }
 impl Movement {
@@ -181,8 +196,19 @@ impl AxisTable {
                 if cell(f32::from_bits(mid))>=c {hi=mid;}else{lo=mid+1;}
             }
             *bound=f32::from_bits(lo);
+            // Validate the threshold producer, not just its consumer.
+            // Positive finite binary32 division is monotone. These two
+            // adjacent witnesses pin the exact transition; the padded
+            // nominal interval is used by collision and AOI certificates.
+            assert!(lo>0);
+            assert_eq!(cell(*bound),c);
+            assert_eq!(cell(f32::from_bits(lo-1)),c-1);
+            let nominal=c as f32*CELL;
+            assert!(*bound>=nominal-1.&&*bound<=nominal);
         }
         lower[GRID]=f32::INFINITY; // the clamped final cell includes SIZE
+        assert!(lower.windows(2).all(|w|w[0]<w[1]));
+        assert_eq!(cell(0.),0);assert_eq!(cell(SIZE),GRID-1);
         Self{lower,regions:None,clearance:None}
     }
     pub fn for_map(map:&TerrainMap,mode:Movement)->Self {
@@ -200,6 +226,8 @@ impl AxisTable {
     // step is strictly inside the relevant boundary.
     #[inline]
     pub(crate) fn spatial_horizon(&self,key:u32,x:f32,y:f32,dir:(f32,f32))->u32{
+        if !certifiable_direction(dir){return 0;}
+        debug_assert!(x.is_finite()&&y.is_finite()&&(0. ..=SIZE).contains(&x)&&(0. ..=SIZE).contains(&y));
         let col=key as usize%GRID;let row=key as usize/GRID;
         let gap=|v:f32,c:usize,d:f32|->f64{
             if d>0.&&c+1<GRID{f64::from(self.lower[c+1])-f64::from(v)}
@@ -293,18 +321,25 @@ pub fn step_region(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
 
 // The existing u32 terrain-cache slot is repurposed: upper bits hold
 // the layer, lower 16 hold remaining collision-free movement steps.
-// All callers must use authoritative normalized directions, immutable
-// terrain and reset the cache on a discontinuous position/speed change.
+// All callers must use authoritative directions, immutable terrain,
+// notify collision_direction_changed before changing direction and
+// reset the cache on discontinuous position/layer/speed changes.
 // Skipping idle ticks is conservative; only an executed step spends one.
 #[inline]
 pub fn step_certified(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
                       x:f32,y:f32,dx:f32,dy:f32,layer:u8)->(f32,f32){
     let tag=u32::from(layer)<<16;
     if *cache>>16==u32::from(layer)&&(*cache&0xffff)!=0{
+        debug_assert!(certifiable_direction((dx,dy)),"missed collision direction invalidation");
         *cache-=1;
         return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
     }
-    let safe=table.clearance.as_ref().map_or(0,|c|c.safe_steps(x,y,layer));
+    // Certify only finite, bounded inputs. The exact original path is
+    // still used for exceptional directions; never clamp the command.
+    let safe=if certifiable_direction((dx,dy))&&
+        (0. ..=SIZE).contains(&x)&&(0. ..=SIZE).contains(&y){
+        table.clearance.as_ref().map_or(0,|c|c.safe_steps(x,y,layer))
+    }else{0};
     if safe!=0{
         *cache=tag|(safe-1);
         return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
@@ -405,6 +440,75 @@ pub unsafe fn step_tile(map:&TerrainMap,input:&MoveTile)->[(f32,f32);MOVE_LANES]
 mod tests {
     use super::*;
     use tide::{core::{step_terrain, unit_dir}, rng::SplitMix64};
+
+    fn check_binary32_coordinate(table:&AxisTable,bits:u32){
+        let x=f32::from_bits(bits);
+        let c=cell(x);
+        assert_eq!(table.locate(x),c);
+        assert!(x>=table.lower[c]&&x<table.lower[c+1]);
+        assert!(f64::from(x)>=c as f64*25.-1.);
+        assert!(f64::from(x)<=(c+1) as f64*25.+1.);
+        let low=(x-CERT_DIR_LIMIT*STEP).clamp(0.,SIZE);
+        let high=(x+CERT_DIR_LIMIT*STEP).clamp(0.,SIZE);
+        assert!(low<=x&&x<=high);
+        assert!(f64::from(x)-f64::from(low)<=6.);
+        assert!(f64::from(high)-f64::from(x)<=6.);
+        assert_eq!((x+0.*STEP).clamp(0.,SIZE),x);
+    }
+
+    #[test]
+    fn native_binary32_sampled(){
+        let table=AxisTable::new();
+        for b in (0..=SIZE.to_bits()).step_by(65537){check_binary32_coordinate(&table,b);}
+        check_binary32_coordinate(&table,SIZE.to_bits());
+        for c in 1..GRID{
+            let b=table.lower[c].to_bits();
+            for x in b-32..=b+32{check_binary32_coordinate(&table,x);}
+        }
+        // Numeric bounds deliberately ignore signed-zero representation.
+        // Actual proposal parity is still checked bitwise below.
+        assert_eq!(cell(-0.),0);
+    }
+
+    #[test]
+    #[ignore = "1.176 billion coordinates; run only in release audit"]
+    fn native_binary32_exhaustive(){
+        let table=AxisTable::new();
+        for b in 0..=SIZE.to_bits(){check_binary32_coordinate(&table,b);}
+    }
+
+    #[test]
+    fn exceptional_direction_invalidates_clearance_and_spatial_certificates(){
+        let map=TerrainMap::open();
+        let table=AxisTable::for_map(&map,Movement::Certified);
+        let mut cache=NO_CELL;
+        let first=step_certified(&map,&table,&mut cache,5000.,5000.,1.,0.,0);
+        assert!(cache&0xffff>0);
+        for dir in [(0.,-1.),(CERT_DIR_LIMIT,0.),(-CERT_DIR_LIMIT,CERT_DIR_LIMIT)]{
+            let old=cache;
+            collision_direction_changed(&mut cache,dir);
+            assert_eq!(cache,old);
+        }
+        let invalid=f32::from_bits(CERT_DIR_LIMIT.to_bits()+1);
+        for dir in [(invalid,0.),(0.,-invalid),(f32::MAX,0.)]{
+            cache=123;
+            collision_direction_changed(&mut cache,dir);
+            assert_eq!(cache,NO_CELL);
+            let actual=step_certified(&map,&table,&mut cache,first.0,first.1,dir.0,dir.1,0);
+            let expected=step_terrain(&map,first.0,first.1,dir.0,dir.1,0);
+            assert_eq!((actual.0.to_bits(),actual.1.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
+            assert_eq!(cache&0xffff,0);
+            let key=(cell(first.1)*GRID+cell(first.0)) as u32;
+            assert_eq!(table.spatial_horizon(key,first.0,first.1,dir),0);
+        }
+        assert!(!certifiable_direction((f32::NAN,0.)));
+        assert!(!certifiable_direction((0.,f32::INFINITY)));
+        let mut rng=SplitMix64(0x4543);
+        for _ in 0..100_000{
+            let dir=unit_dir(f32::from_bits(rng.below(u32::MAX)),f32::from_bits(rng.below(u32::MAX)));
+            assert!(certifiable_direction(dir));
+        }
+    }
 
     #[test]
     fn clearance_horizon_matches_exact_movement_across_turns_layers_and_resets(){

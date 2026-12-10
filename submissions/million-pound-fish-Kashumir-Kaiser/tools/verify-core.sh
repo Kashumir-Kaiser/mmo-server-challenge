@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-(cd verified && lean InteractionSleep.lean)
+(cd verified && lean InteractionSleep.lean && lean NativeBounds.lean)
 (cd verified && lean --run CoreRules.lean) > "$tmp/core_rules.h"
 cmp verified/core_rules.h "$tmp/core_rules.h"
 python3 - "$tmp/core_rules.h" <<'PY'
@@ -27,3 +27,5 @@ PY
 "${CC:-cc}" -O3 -std=c11 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off \
     -I"$tmp" verified/check_generated.c -o "$tmp/check"
 "$tmp/check"
+
+sh tools/verify-native.sh "$@"

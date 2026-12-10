@@ -947,6 +947,9 @@ impl World {
                 let wake=self.sim_iteration.indexed()&&(!self.sim_iteration.sleeping()||changed);
                 if changed{
                     if let Some(spatial)=self.spatial_index.as_mut(){spatial.direction_changed(slot);}
+                    if matches!(self.movement,crate::movement::Movement::Certified){
+                        crate::movement::collision_direction_changed(&mut self.terrain_cache[slot],dir);
+                    }
                 }
                 p.dir=dir;
                 if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}

@@ -384,3 +384,46 @@ bytes, resend boundaries, loss, missing ticks, wrap and handshake
 replacement/expiry, plus conditional integer/list Lean lemmas.
 Native compilation, proof checking and benchmark results remain
 unverified in the editing environment.
+
+
+## Phase 8: native arithmetic refinement audit
+
+A missing premise in the earlier integer proofs was the six-unit
+per-axis bound on actual rounded movement. Keep the original game
+movement exactly; explicitly require abs(dx), abs(dy) <= 9/8 before
+issuing either movement certificate. 9/8 is exactly representable in
+binary32; 5*(9/8)=5.625, leaving 0.375 units of margin. An out-of-range
+direction invalidates an existing clearance certificate at MOVE
+ingress. A direction-independent collision clearance survives ordinary
+turns. Directional spatial horizons invalidate on every turn. Near the
+boundary or outside the certified domain, use the exact original path.
+No additional release-mode per-step direction validation on an active
+clearance countdown; lifecycle hook completeness is still required.
+
+The AxisTable validates the actual rounded-division boundary and its
+previous float for every internal cell, monotone order, and the one-unit
+padding assumption. The existing immutable terrain clearance checker
+still validates all forbidden sources and neighboring labels. The new
+Lean NativeBounds file states the conditional nearest-rounding midpoint
+order, separate multiply/add error bounds, clamp/slide and directional
+invariants, accumulated displacement, and rounded distance monotonicity.
+
+An independent C checker was executed in the editing environment:
+sampled PASS (4,590,042 coordinate checks) and exhaustive PASS
+(1,176,269,681 coordinate checks, including repeated boundary probes;
+399 internal thresholds). This is evidence about the local C execution,
+not proof checking of Lean or execution of the actual Rust server. The
+Rust sampled, exhaustive (ignored by default), and exceptional-direction
+tests are included for the target machine.
+
+    sh tools/verify-native.sh --exhaustive
+    sh tools/verify-core.sh
+    cargo test --release -p tide-server
+    cargo test --release -p tide-server native_binary32_exhaustive -- --ignored
+
+Audit obligations still open: Lean kernel execution; Rust compilation
+and direct arithmetic parity; all optimization combinations including
+loss/churn; catalog completeness and full native compiler/IEEE
+refinement; official valid hold and p99 results. Do not claim complete
+formal verification from the conditional lemmas or independent C run.
+The threshold profile and all A/B defaults remain unchanged.
