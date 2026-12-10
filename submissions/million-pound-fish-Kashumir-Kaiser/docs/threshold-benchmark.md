@@ -68,3 +68,16 @@ If the hold fails validly, step down 1,000 with fresh server each time. If the r
 ## Validation and limitations
 
 No Rust build, conformance, or capacity measurement was executed in the editing environment. All profile flags are present in the existing runtime registry; actual combined behavior must be tested before official submission. Review full referee report, server stage p99, TX drops, CPU occupancy, actual NIC allowance counters and sustained bytes/sec. A local server's fanout p99 alone is not a valid score; deferred TX can shift work between ticks. No predicted or guaranteed 16k result.
+
+
+## Startup correction and conformance shortcut
+
+The initial combined profile incorrectly used TIDE_REL_EVENT_MOVE=on. The Rust mode selector accepts off, single or shared; the corrected value is shared. This is a runtime configuration correction, so an already compiled candidate can run with it without recompilation. The local runner now validates selected enum modes and prints the last 40 server-log lines on startup failure (or positive server exit), and supports the organizer's unscored check mode directly:
+
+~~~sh
+python3 "$entry/tools/bench.py" --mode check --count 200 --secs 120 \
+  --seeds 739538577 --profiles threshold --workers 4 --senders 2 \
+  --bot-threads 4 --setting TIDE_PIN_LAYOUT=off
+~~~
+
+Check uses the unmodified referee's exit status, not a capacity score (the referee intentionally does not produce a scored JSON report for check). If startup still fails, use the displayed server log to diagnose the next issue; a WSL host lacking BMI2 can additionally set TIDE_MEMBERSHIP=mask. The one Rust Range::is_empty qualification removes a future-incompatibility warning on the next build; it does not affect startup.

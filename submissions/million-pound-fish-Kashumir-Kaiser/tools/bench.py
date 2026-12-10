@@ -52,6 +52,25 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_STATE_COUNT": "runs"
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_MEM_DEPARTURES": "reference", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon", "TIDE_FAN_SPATIAL_REBALANCE": "8", "TIDE_FAN_TILE": "64", "TIDE_FAN_AFFINE_JOBS": "borrowed", "TIDE_WORLD_INDEX": "hash", "TIDE_GRID_LIVE": "off", "TIDE_GRID_INCREMENTAL": "reference", "TIDE_GRID_DIRTY_ROWS": "off", "TIDE_WORD_RUN_LAYOUT": "flat", "TIDE_SHARED_AOI": "0", "TIDE_GROUP_AOI": "0", "TIDE_TILE_AOI": "0", "TIDE_TILE_BULK": "steady", "TIDE_TILE_SYMMETRIC": "off", "TIDE_TILE_STATE_ORDER": "reference",
            "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_ADAPTIVE": "off", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_RING_CACHE": "off", "TIDE_TX_RING_WAKE_GATE": "off", "TIDE_TX_RING_COMPLETION_BURST": "off", "TIDE_TX_RING_READ_BURST": "off", "TIDE_TX_RING_SPARSE": "off", "TIDE_TX_RING_COALESCE": "off", "TIDE_TX_RING_FUSED_WAKE": "off", "TIDE_TX_RING_GROUP_SEND": "off", "TIDE_TX_RING_QUANTUM": "4", "TIDE_TX_RING_PUBLISH": "1", "TIDE_TX_RING_RETRY_NOTIFY": "1", "TIDE_TX_RING_DRAIN_ONCE": "off", "TIDE_TX_TICK_BARRIER": "end", "TIDE_TX_DRAIN_WAIT": "reference", "TIDE_PIN_LAYOUT": "off", "TIDE_PIN_SERVICE_CORES": "1", "TIDE_TX_DIRTY_FLUSH": "off", "TIDE_TX_RECYCLE_TRY": "off", "TIDE_TX_RECYCLE_STAGE": "off", "TIDE_TX_SHARED_CLASSES": "off", "TIDE_TX_RECYCLE_AFFINE": "off", "TIDE_TX_RECYCLE_REVERSE": "0", "TIDE_TX_REVERSE_SYNC": "tracked", "TIDE_TX_CLASS_REFILL": "8", "TIDE_TX_BATCH_CACHE": "0", "TIDE_TX_LAZY_QUEUE": "off", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_PLANNED_PACK": "off", "TIDE_TX_SHARED_STATE": "off", "TIDE_REL_ACK_FAST": "off", "TIDE_REL_ACK_OWNER": "off", "TIDE_REL_ACK_CLEAR": "off", "TIDE_REL_SCAN": "scalar", "TIDE_TX_SINGLE_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_TX_QUEUED_SCATTER": "off", "TIDE_TX_SNAPSHOT_MOVE": "off", "TIDE_TX_IOV_REUSE": "off", "TIDE_TX_DESC": "stack", "TIDE_TX_SHARED_GSO": "off", "TIDE_TX_BATCH_CLASSIFY": "off", "TIDE_TX_CONTIG_SEND": "off", "TIDE_TX_SCATTER_COMPACT": "off", "TIDE_TX_SCATTER_POOL": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_REL_EVENT_MOVE": "off", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_EVENT_MOVE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_FISH_DEADLINES": "tree", "TIDE_FISH_MEMBERS": "vec", "TIDE_FISH_DEPARTED": "tokens", "TIDE_FISH_CREW_SCRATCH": "vec", "TIDE_FISH_INVITES": "hash", "TIDE_ACCOUNT_KEYS": "text", "TIDE_PROGRESS_ROWS": "dense", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_RX_DESC_REUSE": "off", "TIDE_RX_BUFFER_LAYOUT": "full", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_RX_IDLE_INDEX": "off", "TIDE_RX_BATCH_CLOCK": "off", "TIDE_RX_READY_ONLY": "off", "TIDE_RX_FAST_FRAME": "off", "TIDE_RX_FAST_DATA": "off", "TIDE_RX_INBOX_SWAP": "off", "TIDE_RX_INBOX_BATCHES": "0", "TIDE_RX_REORDER_HINT": "off", "TIDE_GRID_PARALLEL": "0", "TIDE_WORD_FAST": "off"}
+# These are mode selectors, not boolean toggles. Validate before the
+# server is spawned so a typo cannot waste an entire benchmark attempt.
+MODE_VALUES = {
+    "TIDE_REL_EVENT_MOVE": {"off", "single", "shared"},
+    "TIDE_TX_SHARED_STATE": {"off", "copy", "scatter"},
+    "TIDE_PIN_LAYOUT": {"off", "physical", "split"},
+    "TIDE_TX_DESC": {"stack", "rearm", "template"},
+    "TIDE_TX_TICK_BARRIER": {"end", "pre-fanout"},
+    "TIDE_TX_DRAIN_WAIT": {"reference", "round"},
+    "TIDE_TX_REVERSE_SYNC": {"tracked", "untracked", "burst"},
+    "TIDE_TILE_BULK": {"steady", "partial"},
+    "TIDE_TILE_STATE_ORDER": {"reference", "common-first"},
+    "TIDE_TX_RING_QUANTUM": {"4", "8", "16", "adaptive"},
+}
+
+def validate_mode(key, value):
+    if key in MODE_VALUES and value not in MODE_VALUES[key]:
+        raise ValueError(f"{key}={value}: expected one of {', '.join(sorted(MODE_VALUES[key]))}")
+
 # One source of truth for the deployed candidate. The reference registry
 # remains unchanged; named variants and --setting override the candidate.
 def load_threshold():
@@ -67,6 +86,8 @@ def load_threshold():
     senders = int(pairs.pop("TIDE_SENDERS"))
     if workers < 1 or senders < 0 or not set(pairs) <= set(DEFAULT):
         raise ValueError("invalid threshold registry")
+    for key, value in pairs.items():
+        validate_mode(key, value)
     return pairs, workers, senders
 
 THRESHOLD, THRESHOLD_WORKERS, THRESHOLD_SENDERS = load_threshold()
@@ -604,6 +625,11 @@ def run_case(args, profile, seed, out):
                  "--window", str(args.judgment_window),
                  "--max", str(args.count), "--half", "0"]
         run_seconds = ((args.count - args.ramp_start) // args.ramp_step + 1) * step_secs
+    elif mode == "check":
+        # The unmodified referee exits with the checklist verdict and
+        # deliberately does not emit a scored JSON report in check mode.
+        bcmd += ["--count", str(args.count), "--secs", str(args.secs), "--warmup", "instant"]
+        run_seconds = args.secs + 60
     else:
         bcmd += ["--count", str(args.count), "--secs", str(args.secs),
                  "--warmup", args.warmup]
@@ -624,8 +650,8 @@ def run_case(args, profile, seed, out):
         "allocator_preload_sha256": digest(preload) if preload is not None else None,
     }, indent=2) + "\n")
     row = {"profile": profile, "seed": seed, "count": args.count,
-           "mode": mode, "seconds": args.secs if mode == "hold" else run_seconds,
-           "warmup": args.warmup if mode == "hold" else None,
+           "mode": mode, "seconds": args.secs if mode in ("hold", "check") else run_seconds,
+           "warmup": "instant" if mode == "check" else args.warmup if mode == "hold" else None,
            "step_seconds": step_secs}
     if mode == "ramp":
         row.update(start=args.ramp_start, step=args.ramp_step,
@@ -666,7 +692,10 @@ def run_case(args, profile, seed, out):
             report = json.loads((out / "referee.json").read_text())
         except (ValueError, OSError):
             row["status"] = "bad-report"
-    row.setdefault("status", classify(report, code, args.count))
+    if mode == "check":
+        row.setdefault("status", "pass" if code == 0 else "check-failed")
+    else:
+        row.setdefault("status", classify(report, code, args.count))
     row["score"] = report.get("score")
     row["valid"] = report.get("valid")
     row["void"] = code == 3 or bool(report.get("void"))
@@ -686,8 +715,16 @@ def run_case(args, profile, seed, out):
         row["failures"] = "; ".join(step.get("failures", []))
     stage_count = steps[-1]["players"] if mode == "ramp" and steps else args.count
     stage_seconds = args.judgment_window if mode == "ramp" else args.secs
-    row.update(stage_summary((out / "server.log").read_text(errors="replace"),
-                             stage_count, stage_seconds))
+    server_text = (out / "server.log").read_text(errors="replace")
+    row.update(stage_summary(server_text, stage_count, stage_seconds))
+    if row["status"] == "startup-failed" or (server_exit is not None and server_exit > 0):
+        print(f"Server exit={server_exit}; log: {out / 'server.log'}", flush=True)
+        print("\n".join(server_text.splitlines()[-40:]) or "(empty server log)", flush=True)
+    if row["status"] == "check-failed":
+        log = out / "bot.log"
+        if log.exists():
+            print(f"Referee checklist: {log}", flush=True)
+            print("\n".join(log.read_text(errors="replace").splitlines()[-40:]), flush=True)
     (out / "summary.json").write_text(json.dumps(row, indent=2) + "\n")
     return row
 
@@ -695,6 +732,10 @@ def runtime_setting(value):
     key, sep, val = value.partition("=")
     if not sep or key not in DEFAULT or not val or "\n" in val or "\r" in val:
         raise argparse.ArgumentTypeError("expected a supported TIDE_* KEY=VALUE")
+    try:
+        validate_mode(key, val)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from e
     return key, val
 
 def read_tuning_config(path):
@@ -724,6 +765,13 @@ def positive(s):
 def self_test():
     assert PROFILES["threshold"] == THRESHOLD
     assert THRESHOLD_WORKERS == 4 and THRESHOLD_SENDERS == 2
+    assert THRESHOLD["TIDE_REL_EVENT_MOVE"] == "shared"
+    try:
+        runtime_setting("TIDE_REL_EVENT_MOVE=on")
+    except argparse.ArgumentTypeError:
+        pass
+    else:
+        raise AssertionError("boolean accepted for enum mode")
     s = "tick 100 online 200 fanout p99 101us candidates/tick 300 bytes/player/s 42 tx drops 0 work p95/p99 500/900us input/sim/grid/wake p99 40/50/60/10us schedule_late p99 100us work_overruns 0/100"
     a = stage_summary(s, 200, 300)
     assert a["stage_windows"] == 1 and a["median_window_grid_p99_us"] == 60
@@ -746,8 +794,8 @@ def main():
     p.add_argument("--count", type=positive, default=2000)
     p.add_argument("--secs", type=positive, default=300)
     p.add_argument("--warmup", choices=["ramp", "instant"], default="ramp")
-    p.add_argument("--mode", choices=["hold", "ramp"], default="hold",
-                   help="opt into a stepped capacity screen; default remains hold")
+    p.add_argument("--mode", choices=["hold", "ramp", "check"], default="hold",
+                   help="hold, stepped capacity screen, or unscored referee conformance check")
     p.add_argument("--step-secs", type=positive,
                    help="seconds per ramp step (default: 45 in ramp mode, 60 for hold warmup)")
     p.add_argument("--ramp-start", type=positive, default=1000)

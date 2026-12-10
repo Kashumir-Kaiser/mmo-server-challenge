@@ -146,7 +146,7 @@ impl Cache{
                 let k=left.min(r.len());
                 key.push(r.start,k)?;
                 r.start+=k;left-=k;
-                if r.is_empty(){run=spans.next().cloned();}
+                if std::ops::Range::is_empty(r){run=spans.next().cloned();}
             }
             key.finish();self.keys.push(key);count-=n;
         }
