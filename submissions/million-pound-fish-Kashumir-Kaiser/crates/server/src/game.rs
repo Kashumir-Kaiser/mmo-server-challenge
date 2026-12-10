@@ -17,6 +17,9 @@ use tide::{
     rng::SplitMix64,
 };
 
+mod spatial_workers;
+use spatial_workers::SpatialWorkers;
+
 // Compact authoritative movement/visibility row: no heap pointers or
 // transport handles. Order wide fields first to keep the hot stride small.
 #[repr(C)]
@@ -241,13 +244,14 @@ fn step_cached_tile(tile:&mut crate::movement::MoveTile,rows:&mut[Option<Player>
 // Weighted splits preserve contiguous ownership and require no unsafe
 // aliasing, job queue locks or per-viewer task allocation.
 #[derive(Clone,Copy,Debug)]
-enum FanoutMode { Rayon, Fine, Weighted, Spatial, Affine, AffineBalanced }
+enum FanoutMode { Rayon, Fine, Weighted, Spatial, Affine, AffineBalanced, SpatialOwned }
 impl Default for FanoutMode {
     fn default()->Self {
         match std::env::var("TIDE_FANOUT").as_deref().unwrap_or("rayon") {
             "rayon"=>Self::Rayon,"fine"=>Self::Fine,"weighted"=>Self::Weighted,"spatial"=>Self::Spatial,
             "affine"=>Self::Affine,"affine-balanced"=>Self::AffineBalanced,
-            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine, weighted, spatial, affine or affine-balanced"),
+            "spatial-owned"=>Self::SpatialOwned,
+            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine, weighted, spatial, affine, affine-balanced or spatial-owned"),
         }
     }
 }
@@ -668,6 +672,7 @@ pub struct World {
     fanout_mode: FanoutMode,
     fanout_prefix: Vec<u64>,
     affine_plan:AffinePlan,
+    spatial_workers:SpatialWorkers,
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
@@ -713,7 +718,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} tile_aoi_threshold={} tile_bulk={} tile_symmetric={} tile_state_order={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.tile_threshold(),grid.tile_bulk_name(),grid.tile_sym_name(),grid.tile_state_order_name(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -726,11 +731,12 @@ impl World {
         if sim_iteration.simd()&&!simd_movement {eprintln!("SIMD movement unavailable, incompatible movement mode, or persistent dev overrides; using scalar traversal");}
         let fanout_mode=FanoutMode::default();
         let affine_plan=AffinePlan::default();
+        let spatial_workers=SpatialWorkers::default();
         let fish_event_move=match std::env::var("TIDE_FISH_EVENT_MOVE").as_deref().unwrap_or("off"){
             "off"=>false,"on"=>true,
             v=>panic!("unknown TIDE_FISH_EVENT_MOVE={v}; use off or on"),
         };
-        eprintln!("affine jobs={:?} fish_event_move={}",affine_plan.jobs,fish_event_move);
+        eprintln!("affine jobs={:?} spatial_rebalance={} fish_event_move={}",affine_plan.jobs,spatial_workers.interval(),fish_event_move);
         let world_index=WorldIndexMode::configured();
         eprintln!("world identity index={world_index:?}");
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
@@ -755,6 +761,7 @@ impl World {
             fanout_mode,
             fanout_prefix:Vec::new(),
             affine_plan,
+            spatial_workers,
             big,
             grid,
             fish: Worker::new(
@@ -1052,6 +1059,10 @@ impl World {
         self.fish.flush(self.tick);
     }
     fn fanout(&mut self, stats: &NetStats) -> (u64, usize) {
+        // In the deferred-ring candidate, all previous tick sends must
+        // complete BEFORE publishing any current tick packet. Input,
+        // simulation and immutable grid preparation can overlap them.
+        crate::udp::before_fanout();
         let chunks = crate::udp::chunk_broadcast(&self.broadcast);
         let broadcast = &self.broadcast;
         let players = &self.players;
@@ -1107,6 +1118,13 @@ impl World {
                     // distance/membership and encoding workload. New viewers
                     // retain a nonzero base cost until their first build.
                     v.work_hint=64+candidates as u64+bytes/32;
+                }else if matches!(mode,FanoutMode::SpatialOwned){
+                    let cost=64u64.saturating_add(candidates as u64).saturating_add(bytes/32);
+                    // Smooth over the four subject phases so the range
+                    // boundaries do not chase a single expensive tick.
+                    v.work_hint=if v.work_hint==0{cost}else{
+                        v.work_hint.saturating_mul(3).saturating_add(cost)/4
+                    };
                 }
                 (bytes,candidates)
         };
@@ -1116,6 +1134,10 @@ impl World {
             FanoutMode::Fine=>self.views.par_iter_mut().with_max_len(32).enumerate()
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
             FanoutMode::Spatial=>spatial_fanout(players,&mut self.views,&process),
+            FanoutMode::SpatialOwned=>{
+                self.spatial_workers.prepare(players,&self.views,tick,rayon::current_num_threads());
+                self.spatial_workers.run(&mut self.views,&process,&||crate::udp::flush_current_worker(stats))
+            }
             FanoutMode::Affine|FanoutMode::AffineBalanced=>{
                 self.affine_plan.prepare(self.views.len(),rayon::current_num_threads());
                 if matches!(mode,FanoutMode::AffineBalanced)&&tick%32==0 {
@@ -1143,7 +1165,7 @@ impl World {
                 weighted_fanout(&mut self.views,&self.fanout_prefix,0,target,&process)
             }
         };
-        if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced) {
+        if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned) {
             crate::udp::finish_affine_tick(stats);
         }else{crate::udp::flush_workers(stats);}
         self.broadcast.clear();
@@ -1214,6 +1236,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         deadline += Duration::from_millis(50);
         std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
+    crate::udp::finish_pending_ticks();
 }
 
 #[cfg(test)]

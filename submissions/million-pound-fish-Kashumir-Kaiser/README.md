@@ -140,7 +140,7 @@ The engineering priorities are therefore:
 
 ## Optimization choices
 
-The submission uses a fixed production profile selected for the official eight-vCPU Linux host. [build.sh](build.sh) controls compilation and [run.sh](run.sh) defines the runtime settings. The following inventory describes **every explicit runtime selection and enabled build feature**, as well as the important always-on server and browser improvements. Expected benefits are engineering rationales, not measured speedup claims for the current combination.
+The submission uses a production candidate selected for the official eight-vCPU Linux host. [build.sh](build.sh) retains the native CPU build and compact account/UDP layouts; [run.sh](run.sh) loads [config/threshold.env](config/threshold.env). The following describes the always-on foundations, build features and current deployment choices. Expected benefits are engineering rationales, not measured speedup claims for the current combination.
 
 ### 1. Always-on foundations
 
@@ -183,91 +183,20 @@ The CPU target is detected on the build machine. No approximate floating-point f
 
 ### 3. Runtime optimization profile
 
-Thread counts: **2 UDP receive loops, 4 fan-out workers, 2 asynchronous senders**. The simulation and event-driven gameplay worker share CPU time with these threads. No fixed CPU-number assumptions or hard affinity masks are used.
+The default launcher reads [config/threshold.env](config/threshold.env). It selects four persistent fan-out workers, two grouped UDP receive loops covering all 16 ports, and two bounded asynchronous senders. Simulation and the event-driven gameplay worker remain separate. The optional physical layout detects actual Linux sibling topology rather than assuming CPU numbering; inherited affinity restrictions are respected. Smaller hosts can use portable fallbacks or explicit environment overrides.
 
-#### Spatial indexing, visibility and movement
+| Area | Selected production approach |
+| --- | --- |
+| Dense visibility | Exact occupied tile-pair bounds, fully accepted/rejected tile skipping, partial bulk bitmap membership, and sparse streaming fallback. |
+| SIMD and membership | Supported-instruction dispatch, 64-record batches, BMI2 word-runs where available, and exact mask fallback. |
+| Grid and encoding | Incremental row reuse, persistent lookup, cached INFO frames, and a shared fully visible STATE prefix. |
+| Shared output | Immutable framed STATE bodies and complete shared plans, scatter/gather for full hits and contiguous GSO fallback for partial hits. Client-specific headers, ACKs and TICK_END remain separate. |
+| CPU ownership | Persistent spatial Morton ranges with density-weighted balancing and worker-local transmission flushes. |
+| Bounded overlap | Previous-tick ring transmission can overlap next-tick simulation and grid preparation; completion is required before publishing the next fan-out. |
+| UDP receive | Grouped readiness, reusable descriptors, direct session index, exact fast parsing and split reliable receive/send ownership. |
+| UDP transmit | Bounded SPSC rings, coalesced notifications, round completion waiting, compact reusable scatter descriptors, reverse allocation recycling and exact reliable resend handling. |
 
-| Runtime setting | Selected value | Purpose |
-| --- | --- | --- |
-| `TIDE_UDP_IO` | `2` | Group all 16 UDP sockets into two event loops instead of one thread per port; reduce scheduler pressure. |
-| `TIDE_AOI` | `auto` | Select AVX2 when supported; fall back to the exact scalar kernel. |
-| `TIDE_AOI_BATCH` | `64` | Process up to 64 contiguous position candidates per wide mask operation; amortize dispatch and coordinate broadcasts. |
-| `TIDE_CELL_BOUNDS` | `subcell` | Use conservative 5-unit subcell bounds to reject distant ranges or accept guaranteed-near geometry without changing exact radii. |
-| `TIDE_MEMBERSHIP` | `mask` | Use bit masks and stable player identities for visibility; retain the specialized dense mask path. |
-| `TIDE_MEM_STORAGE` | `dense` | Keep dense membership words for direct indexed access, with the existing sparse fallback for high IDs. |
-| `TIDE_MEM_DEPARTURES` | `direct` | Compare old/new word sets directly by storage layout; preserve LEAVE order and avoid repeated lookups. |
-| `TIDE_STATE_COUNT` | `mask` | Accumulate exact visible counts from accepted masks while building runs; avoid a separate count traversal. |
-| `TIDE_GRID_RECORD` | `packed` | Sort compact 64-bit key/ID/slot records and recover authoritative positions; use the lossless wider fallback when a value cannot fit. |
-| `TIDE_GRID_SORT` | `radix-fused` | Fuse the two 10-bit radix histograms and skip constant digits; avoid comparison sorting on the ordinary packed path. |
-| `TIDE_GRID_LOOKUP` | `direct` | Use direct row/column range offsets to find contiguous spatial candidates. |
-| `TIDE_GRID_PARALLEL` | `4096` | Parallelize eligible spatial snapshot publication above the configured population threshold using the existing worker pool. |
-| `TIDE_GRID_LIVE` | `on` | Cache sorted live-slot indices and rebuild only on occupancy changes; avoid loading vacant player rows. |
-| `TIDE_WORLD_INDEX` | `paged` | Use lazy, tagged pages for connection and player-ID lookup, with full-key overflow handling. |
-| `TIDE_SIM_ITER` | `simd-parallel` | Process movement in parallel SIMD tiles when supported, retaining scalar fallback and exact terrain checks. |
-| `TIDE_MOVEMENT` | `specialized` | Specialize frozen movement constants, reuse cell calculations and preserve the original collision-slide priority. |
-| `TIDE_FANOUT` | `weighted` | Split viewer work using previous-tick candidate and byte counts; improve load balance during crowded snapshots. |
-
-#### UDP receive and input delivery
-
-| Runtime setting | Selected value | Purpose |
-| --- | --- | --- |
-| `TIDE_RX_BATCH` | `1` | Use Linux recvmmsg to receive multiple datagrams per syscall; preserve individual packet boundaries. |
-| `TIDE_RX_WIDTH` | `32` | Allow up to 32 datagrams per receive batch. |
-| `TIDE_RX_ADAPTIVE` | `on` | Adjust requested receive width to observed batch occupancy; avoid excessive setup during sparse traffic. |
-| `TIDE_RX_DESC_REUSE` | `on` | Rearm reusable receive descriptors instead of rebuilding the full descriptor bank every call. |
-| `TIDE_RX_READY_ONLY` | `on` | Visit ready or budget-exhausted sockets first, retaining periodic recovery probes. |
-| `TIDE_RX_INDEX` | `direct` | Use a direct candidate cache and dense receive-local rows; validate full address and cookie, with authoritative lookup on misses. |
-| `TIDE_RX_LAZY_LIMITS` | `on` | Reset rate counters lazily by flush epoch rather than walking every connection. |
-| `TIDE_RX_IDLE_INDEX` | `on` | Schedule exact idle deadlines and identity-checked close notices; avoid periodic full session scans. |
-| `TIDE_RX_FAST_FRAME` | `on` | Specialize validated single-frame MOVE, USE and LAYER decoding; retain the general decoder for other streams. |
-| `TIDE_RX_FAST_DATA` | `on` | Validate and decode a one-message DATA reliable header once; preserve the reference parser for other layouts. |
-| `TIDE_RX_INBOX_SWAP` | `on` | Transfer an event vector allocation when the target tick inbox is empty; otherwise append in order. |
-| `TIDE_RX_REORDER_HINT` | `on` | Cache the minimum pending reliable sequence to skip impossible reorder lookups. |
-| `TIDE_TX_RING` | `32` | Use a bounded 32-batch SPSC ring per producer/sender lane; retain completion synchronization and backpressure. |
-
-#### UDP transmission, scheduling and allocation
-
-| Runtime setting | Selected value | Purpose |
-| --- | --- | --- |
-| `TIDE_TX_RING_CACHE` | `on` | Cache endpoint-local cursors; refresh shared cursors at capacity boundaries. |
-| `TIDE_TX_RING_WAKE_GATE` | `on` | Arm and recheck before sleeping; avoid unnecessary wake notifications. |
-| `TIDE_TX_RING_SPARSE` | `on` | Use a ready-lane bitmap to avoid visiting inactive queues. |
-| `TIDE_TX_RING_COALESCE` | `on` | Notify on a new nonempty ready epoch rather than every publication; retain wake checks. |
-| `TIDE_TX_RING_COMPLETION_BURST` | `on` | Publish completion after bounded groups of processed batches; reduce shared atomic stores. |
-| `TIDE_TX_RING_DRAIN_ONCE` | `on` | Capture fixed published targets after fan-out joins; avoid repeatedly reading unchanged cursors. |
-| `TIDE_TX_DIRTY_FLUSH` | `on` | Flush exactly the dirty socket queues rather than walking every empty socket batch. |
-| `TIDE_TX_SHARDED_POOL` | `on` | Shard asynchronous packet/batch recycling by sender; reduce contention on returned allocations. |
-| `TIDE_TX_SIZE_CLASSES` | `on` | Reuse capacity-classified packet buffers to reduce allocation and growth. |
-| `TIDE_TX_SHARED_CLASSES` | `on` | Classify shared recycled buffers by their actual allocation capacity; preserve byte and count budgets. |
-| `TIDE_TX_BATCH_CACHE` | `8` | Refill up to eight reusable empty batch vectors at a time to amortize pool locking. |
-| `TIDE_TX_LAZY_QUEUE` | `on` | Allocate an async queue replacement only on its next actual push. |
-| `TIDE_TX_DESC` | `template` | Reuse a per-sender descriptor bank and constant GSO control templates; rearm fields for each syscall. |
-| `TIDE_TX_SHARED_GSO` | `on` | Share immutable UDP_SEGMENT control bytes within a sendmmsg batch. |
-| `TIDE_TX_CONTIG_SEND` | `on` | Use the specialized contiguous-buffer sender when eligible; preserve the general fallback. |
-| `TIDE_TX_PLANNED_PACK` | `on` | Precompute eligible multi-segment snapshot sizes and headers; reserve once and avoid final header patching. |
-| `TIDE_TX_SINGLE_PACK` | `on` | Use the exact single-datagram packing path when the snapshot and TICK_END fit. |
-| `TIDE_TX_EARLY_UNLOCK` | `on` | Release the session mutex after reliable data and header state are captured, before packing immutable STATE data. |
-| `TIDE_NET_STATS_BATCH` | `on` | Accumulate actual diagnostic byte/drop counters per owner and publish in batches; the referee's metrics remain independent. |
-| `TIDE_UDP_SPLIT_RELIABLE` | `on` | Separate receive-owned sequencing from send-owned reliable output; reduce shared session-lock contention. |
-
-#### Reliable messages and gameplay state
-
-| Runtime setting | Selected value | Purpose |
-| --- | --- | --- |
-| `TIDE_REL_ACK_FAST` | `on` | Skip duplicate/older ACK work and redundant frontier publication; clamp advancing ACKs as before. |
-| `TIDE_REL_ACK_CLEAR` | `on` | Clear fully acknowledged eligible contiguous queues in one operation; preserve partial-ACK handling. |
-| `TIDE_REL_SCAN` | `auto` | Use AVX2 reliable metadata scanning where supported by the selected layout; fall back to scalar. |
-| `TIDE_REL_BODY` | `inline` | Keep short reliable payloads inline rather than allocating a separate vector. |
-| `TIDE_REL_EVENT_MOVE` | `shared` | Transfer eligible encoded event ownership and share complete chunks without changing frame boundaries. |
-| `TIDE_RX_FLAT_REORDER` | `on` | Use the bounded flat reliable reorder container instead of the tree alternative. |
-| `TIDE_TX_RESEND_HINT` | `on` | Skip known quiet prefixes until their next eligible resend; preserve timing and sequence order. |
-| `TIDE_FISH_SESSIONS` | `paged` | Use a paged session directory to route gameplay requests to stable account slots. |
-| `TIDE_ACCOUNT_KEYS` | `raw` | Decode canonical account tokens into exact raw 128-bit keys; preserve token identity and fallback handling. |
-| `TIDE_PROGRESS_ROWS` | `sparse` | Allocate sparse progression/atlas rows on demand and promote to dense storage when appropriate. |
-| `TIDE_RANK_BOARD` | `top` | Maintain an exact bounded top-ten ranking while scanning borrowed rows; avoid a full sort and unnecessary string copies. |
-| `TIDE_FISH_RECYCLE` | `on` | Reuse bounded encoded reply buffers and reply-vector allocations across gameplay work. |
-| `TIDE_FISH_EVENT_MOVE` | `on` | Move eligible already-encoded fishing frames into empty viewer event buffers. |
-| `TIDE_FISH_TABLES` | `on` | Precompute bounded catalog-derived catch/rod formula results with the same RNG draws and integer arithmetic. |
+All runtime values are listed in the checked-in environment file. The preceding official runtime selection is preserved in [config/previous.env](config/previous.env), available with `TIDE_PROFILE=previous ./run.sh`. This is a rollback of settings on the current binary, not a claim of identical historical performance. Use `TIDE_PROFILE=reference` for unconfigured defaults. Explicit exported settings override the selected profile.
 
 ### 4. Browser optimization
 
@@ -284,13 +213,11 @@ The optional experimental renderer-cache modes are not forced by the production 
 
 ### 5. Deliberately unselected alternatives
 
-The source retains other A/B implementations for future measured tuning, but the production profile does not automatically enable them. These include explicit AVX-512 or assembly-only AOI dispatch, alternative membership layouts, shared/grouped AOI geometry, incremental grid variants, the INFO cache, queued or synchronous scatter/gather, UDP GRO, reverse recycling rings, additional ring wake/group-send variants, single-writer ACK ownership, and other alternative compile-time layouts.
-
-PGO/BOLT training and the Lean/C formal-rule prototype belong to performance development, not this competition build. They are not used to generate the submitted executable. No experimental speedup is represented as established evidence.
+Reciprocal mixed-tile geometry, explicit AVX-512 selection, UDP GRO, busy polling, alternative affinity layouts and other experimental variants remain available in the runtime implementation but are not forced by the production profile. Benchmark tooling, experimental tests, tuning logs, PGO/BOLT training and formal-rule prototypes remain on the development branches and are not part of this submission.
 
 ## Validation
 
-**Official score: not yet established for this submission profile.** The combined runtime and build selection is an engineering candidate, not a proven optimum. The next evidence must come from clean Ubuntu compilation, unmodified referee conformance, a ramp, and a full five-minute hold on the official host.
+**Official score of the preceding release (01488bf): 9,000 sustained players.** The new threshold configuration is an unverified engineering candidate. The optimization-branch release binary compiled successfully on the local Linux/WSL host; the combined local ramp was void because of load-generator overload, so it established no new capacity. The current native-feature build still needs clean compilation, unmodified referee conformance, a ramp and a full five-minute hold on the official host.
 
 A passing ramp alone is not a capacity claim. Evaluate the hold's p95/p99 jitter, missed ticks, input latency, visibility, bandwidth and drop counts together. For further optimization, investigate the stage responsible for tail-latency spikes before promoting another A/B combination. Keep all game rules intact and treat load-generator voids separately from valid server failures.
 

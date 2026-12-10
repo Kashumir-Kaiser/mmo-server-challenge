@@ -5,6 +5,8 @@ use std::collections::{HashMap,HashSet};
 use std::sync::Arc;
 use tide::proto::*;
 
+mod tile;
+
 const SIDE: usize = 400;
 const PHASES: usize = 4;
 // Conservative cell-pair bounds. Authoritative coordinates are finite
@@ -1599,6 +1601,11 @@ pub struct Grid {
     shared:SharedGeometry,
     group_threshold:GroupThreshold,
     grouped:GroupGeometry,
+    tile_threshold:tile::TileThreshold,
+    tile_bulk:tile::BulkMode,
+    tile_symmetric:tile::SymMode,
+    tile_state_order:tile::StateOrder,
+    tiles:tile::TileCache,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
     word_run_layout:WordRunLayout,
@@ -1892,7 +1899,7 @@ impl Grid {
     fn rebuild_rows<'a>(&mut self,players:&'a[Option<Player>],cold:&[Option<PlayerCold>],
                        live:impl Iterator<Item=(usize,&'a Player)>+Clone,live_count:Option<usize>) {
         debug_assert_eq!(players.len(),cold.len());
-        self.shared.tick=None;self.grouped.tick=None;
+        self.shared.tick=None;self.grouped.tick=None;self.tiles.invalidate();
         let mut unchanged=false;
         // Only a valid, already published incremental/persistent grid
         // has the exact old prefixes required by the delta journal.
@@ -2687,6 +2694,7 @@ impl Grid {
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         self.prepare_exact(tick);
         self.prepare_grouped(tick);
+        self.prepare_tiles(tick);
     }
     fn prepare_exact(&mut self,tick:u32) {
         let threshold=self.shared_threshold.0;
@@ -2914,6 +2922,14 @@ impl View {
     #[inline]
     fn apply_geometry<const COUNT:bool>(&mut self,self_id:u32,cold:&[Option<PlayerCold>],grid:&Grid,
                       tick:u32,block:GeometryBlock) {
+        self.apply_geometry_mode::<COUNT,true>(self_id,cold,grid,tick,block);
+    }
+    // Fully accepted shared prefix tiles already have their output
+    // runs published in the viewer-cell plan. Keep original membership
+    // and reliable event processing, but do not rebuild those runs.
+    #[inline]
+    fn apply_geometry_mode<const COUNT:bool,const EMIT:bool>(&mut self,self_id:u32,
+                      cold:&[Option<PlayerCold>],grid:&Grid,tick:u32,block:GeometryBlock) {
         let GeometryBlock{base,len,phase,outer,entry,use_group}=block;
         let phase=phase as usize;
         let end_at=base+len as usize;
@@ -2938,7 +2954,7 @@ impl View {
                 if fresh {
                     grid.append_info(cold,i,&mut self.events);
                 }
-                append_run(&mut self.runs,i,i+1);
+                if EMIT{append_run(&mut self.runs,i,i+1);}
                 if COUNT{self.state_count+=1;}
             }
         } else {
@@ -2969,7 +2985,7 @@ impl View {
                 let i = base + lane;
                 grid.append_info(cold,i,&mut self.events);
             }
-            append_mask(&mut self.runs,base,visible);
+            if EMIT{append_mask(&mut self.runs,base,visible);}
             if COUNT{self.state_count+=visible.count_ones() as usize;}
         }
     }
@@ -2993,6 +3009,9 @@ impl View {
         let due=tick as usize%PHASES;
         let candidates=if let Some((candidates,blocks))=grid.shared_geometry(p.x,p.y,tick) {
             for &block in blocks {self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);}
+            candidates
+        }else if let Some((candidates,pair_start,pairs,common))=grid.tile_geometry(p.x,p.y,tick) {
+            self.apply_tiles::<COUNT>(p,cold,grid,tick,pair_start,pairs,common);
             candidates
         }else if let Some((candidates,blocks))=grid.grouped_geometry(p.x,p.y,tick) {
             for &block in blocks {

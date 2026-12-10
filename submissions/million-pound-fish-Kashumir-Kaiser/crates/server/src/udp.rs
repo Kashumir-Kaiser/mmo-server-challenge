@@ -60,6 +60,8 @@ struct UdpTuning {
     ring_publish:usize,
     ring_retry_notify:usize,
     ring_drain_once:bool,
+    ring_tick_overlap:bool,
+    ring_drain_round:bool,
     dirty_flush:bool,
     recycle_try:bool,
     recycle_stage:bool,
@@ -72,6 +74,8 @@ struct UdpTuning {
     lazy_queue:bool,
     direct_pack:bool,
     planned_pack:bool,
+    #[cfg(target_os="linux")]
+    shared_state:scatter::SharedStateMode,
     queued_scatter:bool,
     snapshot_move:bool,
     iov_reuse:bool,
@@ -141,6 +145,8 @@ impl UdpTuning {
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
             planned_pack:flag("TIDE_TX_PLANNED_PACK"),
+            #[cfg(target_os="linux")]
+            shared_state:scatter::SharedStateMode::configured(),
             queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
@@ -160,6 +166,14 @@ impl UdpTuning {
             ring_publish:integer("TIDE_TX_RING_PUBLISH",1,1,4),
             ring_retry_notify:integer("TIDE_TX_RING_RETRY_NOTIFY",1,1,1024),
             ring_drain_once:flag("TIDE_TX_RING_DRAIN_ONCE"),
+            ring_tick_overlap:match std::env::var("TIDE_TX_TICK_BARRIER").as_deref().unwrap_or("end"){
+                "end"=>false,"pre-fanout"=>true,
+                v=>panic!("unknown TIDE_TX_TICK_BARRIER={v}; use end or pre-fanout"),
+            },
+            ring_drain_round:match std::env::var("TIDE_TX_DRAIN_WAIT").as_deref().unwrap_or("reference"){
+                "reference"=>false,"round"=>true,
+                v=>panic!("unknown TIDE_TX_DRAIN_WAIT={v}; use reference or round"),
+            },
             dirty_flush:flag("TIDE_TX_DIRTY_FLUSH"),
             recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
             recycle_stage:flag("TIDE_TX_RECYCLE_STAGE"),
@@ -1313,12 +1327,61 @@ fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetS
         }
     }
 }
+#[derive(Clone,Copy)]
+struct DrainTarget{sender:usize,lane:usize,target:usize}
+thread_local!{
+    static DRAIN_TARGETS:RefCell<Vec<DrainTarget>>=const{RefCell::new(Vec::new())};
+}
+
+// All targets were captured after joining every producer. Retire only
+// lanes whose actual completion (not read cursor) has reached the target.
+// Notify each still-pending sender once per stalled notification epoch,
+// not once per lane per poll. A short spin avoids a scheduler handoff
+// for a just-finishing syscall; yield thereafter on shared SMT cores.
+fn drain_rounds(pending:&mut Vec<DrainTarget>,
+                completed:impl Fn(DrainTarget)->bool,notify:impl Fn(usize)){
+    let mut stalled=0usize;
+    while !pending.is_empty(){
+        let old=pending.len();
+        pending.retain(|&p|!completed(p));
+        if pending.is_empty(){break;}
+        if pending.len()!=old{stalled=0;}
+        if stalled%64==0{
+            // Capture order is sender-major; retain preserves it.
+            let mut last=None;
+            for p in pending.iter(){
+                if last!=Some(p.sender){notify(p.sender);last=Some(p.sender);}
+            }
+        }
+        if stalled<8{std::hint::spin_loop();}
+        else{std::thread::yield_now();}
+        stalled=stalled.wrapping_add(1);
+    }
+}
+
 fn drain_rings() {
     if let Some(senders)=RING_SENDERS.get() {
         // Fan-out is joined and all worker batches flushed first. A
         // viewer may migrate between producers on the next tick, so wait
         // for completion (not just pop) before publishing that next tick.
         let cfg=tuning();
+        if cfg.ring_drain_round{
+            DRAIN_TARGETS.with(|storage|{
+                let mut pending=storage.borrow_mut();
+                pending.clear();
+                for (sender,s) in senders.iter().enumerate(){
+                    for (lane,p) in s.progress.iter().enumerate(){
+                        let target=p.published();
+                        if !p.completed_through(target){
+                            pending.push(DrainTarget{sender,lane,target});
+                        }
+                    }
+                }
+                drain_rounds(&mut pending,|p|senders[p.sender].progress[p.lane].completed_through(p.target),
+                    |sender|senders[sender].wake.notify(cfg.ring_wake_gate));
+            });
+            return;
+        }
         for s in senders {
             if cfg.ring_drain_once{
                 // No producer can publish after the joined fan-out
@@ -1682,6 +1745,12 @@ fn recycle_pool(sock:usize)->Option<&'static Mutex<RecyclePool>> {
     pools.get(sock%pools.len())
 }
 
+pub(crate) fn io_groups(count:usize)->usize{
+    let groups=std::env::var("TIDE_UDP_IO").ok()
+        .map(|s|s.parse::<usize>().expect("TIDE_UDP_IO integer")).unwrap_or(count);
+    assert!(groups>0&&groups<=count,"TIDE_UDP_IO must be 1..=UDP port count");
+    groups
+}
 pub fn start(
     bind: &str,
     ports: std::ops::Range<u16>,
@@ -1714,6 +1783,7 @@ pub fn start(
     if senders > 0 {
         let cfg=tuning();
         let ring=cfg.ring_capacity;
+        eprintln!("udp tick barrier={} (ring overlap={}) drain_wait={}",if cfg.ring_tick_overlap&&ring!=0{"pre-fanout"}else{"end"},cfg.ring_tick_overlap&&ring!=0,if cfg.ring_drain_round{"round"}else{"reference"});
         let reverse=cfg.recycle_reverse!=0&&cfg.sharded_pool&&ring!=0;
         let affine=cfg.recycle_affine&&cfg.sharded_pool&&ring!=0&&!reverse;
         if cfg.sharded_pool&&!affine&&!reverse {
@@ -1814,9 +1884,7 @@ pub fn start(
         .map_err(|_| std::io::Error::other("udp already started"))?;
     let secret=RandomState::new();
     let count=clones.len();
-    let groups=std::env::var("TIDE_UDP_IO").ok()
-        .map(|s|s.parse::<usize>().expect("TIDE_UDP_IO integer")).unwrap_or(count);
-    assert!(groups>0&&groups<=count,"TIDE_UDP_IO must be 1..=UDP port count");
+    let groups=io_groups(count);
     let mut assignments:Vec<Vec<(usize,UdpSocket)>>=(0..groups).map(|_|Vec::new()).collect();
     for (i,sock) in clones.into_iter().enumerate() {
         assignments[i%groups].push((i,sock));
@@ -2899,6 +2967,8 @@ struct Tx {
     sizes: SizePool,
     #[cfg(target_os="linux")]
     compact:Vec<Box<scatter::CompactPlan>>,
+    #[cfg(target_os="linux")]
+    shared_state:scatter::SharedStateCache,
     rings:Vec<Option<RingEndpoint>>,
     traffic:TrafficDelta,
 }
@@ -3057,6 +3127,20 @@ impl Tx {
         if tuning().size_classes{self.sizes.give(buf);}
         else if self.pool.len()<256{self.pool.push(buf);}
     }
+    // Inline sends previously discarded compact scatter boxes. Reuse
+    // the same producer-local pool as the asynchronous return path.
+    fn recycle_out(&mut self,buf:PacketBuf){
+        #[cfg(target_os="linux")]
+        let buf=match buf{
+            PacketBuf::ScatterCompact(mut plan) if tuning().compact_pool=>{
+                plan.reset();
+                if self.compact.len()<BATCH{self.compact.push(plan);}
+                return;
+            }
+            other=>other,
+        };
+        if let Some(buf)=buf.recycle(){self.recycle(buf);}
+    }
     #[cfg(target_os="linux")]
     fn compact_plan(&mut self,sock:usize)->Box<scatter::CompactPlan>{
         if tuning().compact_pool {
@@ -3171,7 +3255,7 @@ impl Tx {
             let (dropped,bytes)=send_batch(&sockets()[sock],&q);
             self.traffic.sent(stats,bytes,dropped);
             for o in q.drain(..){
-                if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
+                self.recycle_out(o.buf);
             }
             if cfg.lazy_queue&&self.queues[sock].capacity()==0&&q.capacity()<=2*BATCH{
                 self.queues[sock]=q;
@@ -3213,7 +3297,7 @@ impl Tx {
                     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
                     self.traffic.sent(stats,bytes,dropped);
                     for o in q.drain(..) {
-                        if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
+                        self.recycle_out(o.buf);
                     }
                     if tuning().lazy_queue&&q.capacity()<=2*BATCH{
                         self.queues[sock]=q;
@@ -3226,7 +3310,7 @@ impl Tx {
         let (dropped, bytes) = send_batch(&sockets()[sock], &q);
         self.traffic.sent(stats,bytes,dropped);
         for o in q.drain(..) {
-            if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
+            self.recycle_out(o.buf);
         }
         self.queues[sock] = q;
     }
@@ -3253,6 +3337,8 @@ impl Tx {
             }
         }
         self.traffic.publish(stats);
+        #[cfg(target_os="linux")]
+        self.shared_state.end_tick();
     }
 }
 
@@ -3261,12 +3347,29 @@ impl Tx {
 pub(crate) fn flush_current_worker(stats:&NetStats) {
     TX.with(|tx|tx.borrow_mut().flush_all(stats));
 }
-/// All pool producers have already flushed. Preserve the caller flush
-/// and completion barrier for asynchronous SPSC rings, without a second
-/// all-worker broadcast. No change to the channel-based sender path.
+// Only bounded SPSC rings use deferred completion. Channels and
+// synchronous sends keep their existing semantics. In the candidate,
+// tick N's packets can be in flight during tick N+1 preparation, but
+// must complete before ANY N+1 packet is published. Thus migration of
+// a viewer to another producer cannot invert ticks. Out owns all bytes
+// (including shared Arc snapshots); no authoritative row is borrowed.
+#[inline]
+fn overlap_rings()->bool{tuning().ring_tick_overlap&&RING_SENDERS.get().is_some()}
+pub(crate) fn before_fanout(){
+    if overlap_rings(){drain_rings();}
+}
+pub(crate) fn finish_pending_ticks(){
+    if overlap_rings(){drain_rings();}
+}
+fn end_fanout_barrier(){
+    if !overlap_rings(){drain_rings();}
+}
+
+/// All pool producers have already flushed. Avoid a second broadcast.
+/// The caller flush also publishes staged prefixes in the overlap mode.
 pub(crate) fn finish_affine_tick(stats:&NetStats) {
     flush_current_worker(stats);
-    drain_rings();
+    end_fanout_barrier();
 }
 
 /// Send what's batched on every fan-out worker (call after the fan-out).
@@ -3275,7 +3378,7 @@ pub(crate) fn finish_affine_tick(stats:&NetStats) {
 pub fn flush_workers(stats: &NetStats) {
     TX.with(|tx| tx.borrow_mut().flush_all(stats));
     rayon::broadcast(|_| TX.with(|tx| tx.borrow_mut().flush_all(stats)));
-    drain_rings();
+    end_fanout_barrier();
 }
 
 /// Returns (datagrams dropped, bytes sent). Datagrams the kernel won't take
@@ -4293,6 +4396,37 @@ pub fn send_tick(
     let hdr=(s.id,recv_next,tick,st.next_seq);
     #[cfg(not(target_os="linux"))]
     let _=queued_snapshot;
+    #[cfg(target_os="linux")]
+    if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
+        if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
+            if st.out.all_quiet(skip,tick,options.rel_scan_avx2)&&
+                TX.with(|tx|tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count)){
+                if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
+                if options.resend_hint{
+                    let wait=if skip==st.out.len(){next_wait}else{0};
+                    st.resend.record(tick,wait);
+                }
+                drop(st);
+                TX.with(|tx|{
+                    let tx=&mut *tx.borrow_mut();
+                    let shared=if options.shared_state==scatter::SharedStateMode::Scatter{
+                        tx.shared_state.plan()
+                    }else{None};
+                    let buf=if let Some(body)=shared{
+                        let mut plan=tx.compact_plan(s.sock);
+                        plan.fill_shared(hdr,layout,body,unrel);
+                        PacketBuf::ScatterCompact(plan)
+                    }else{
+                        let need=if options.size_classes{layout.total}else{0};
+                        let buf=tx.buf(s.sock,need);
+                        PacketBuf::Own(tx.shared_state.copy_into(buf,hdr,layout,records,unrel))
+                    };
+                    tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
+                });
+                return layout.total as u64;
+            }
+        }
+    }
     #[cfg(target_os="linux")]
     if (options.scatter&&async_senders()==0||
         queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&st.out.all_quiet(skip,tick,options.rel_scan_avx2) {

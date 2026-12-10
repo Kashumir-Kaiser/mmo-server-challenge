@@ -28,7 +28,8 @@
 //!   TIDE_CELL_BOUNDS off (default), on (cell bands), or subcell (tighter 5-unit bands)
 //!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region
 //!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, simd-parallel, persistent, or persistent-parallel
-//!   TIDE_FANOUT rayon (default), fine, weighted, spatial, affine, or affine-balanced
+//!   TIDE_FANOUT rayon (default), fine, weighted, spatial, affine, affine-balanced, or spatial-owned
+//!   TIDE_FAN_SPATIAL_REBALANCE 4/8(default)/16/32 ticks (spatial-owned weighted cut checks)
 //!   TIDE_FAN_TILE affine viewer tile size 16/32/64/128/256 (default 64)
 //!   TIDE_FAN_AFFINE_JOBS borrowed (default) or indexed (allocation-free disjoint tile dispatch)
 //!   TIDE_WORLD_INDEX hash (default), paged, or flat (exact tagged slot directories)
@@ -38,6 +39,10 @@
 //!   TIDE_WORD_RUN_LAYOUT flat (default) or rows (row-relative word-run metadata)
 //!   TIDE_SHARED_AOI 0 (default) or 2..64 bit-identical viewers per shared geometry plan
 //!   TIDE_GROUP_AOI 0 (default) or 2..64 viewers with the same query-window/band key
+//!   TIDE_TILE_AOI 0 (default) or 2..64 viewers per occupied 25-unit cell (exact tile join)
+//!   TIDE_TILE_BULK steady (default) or partial (bounded minority row enumeration)
+//!   TIDE_TILE_SYMMETRIC off (default) or on (bounded reciprocal mixed tile matrices)
+//!   TIDE_TILE_STATE_ORDER reference (default) or common-first (precomputed full-tile STATE prefix)
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
 //!   TIDE_RX_WIDTH 1..64 (default 16), Linux recvmmsg slots
 //!   TIDE_RX_ADAPTIVE off (default) or on (per-socket adaptive submitted batch width)
@@ -62,6 +67,8 @@
 //!   TIDE_TX_RING_PUBLISH 1 (default) or 2..4 (stage and publish bounded batch prefixes)
 //!   TIDE_TX_RING_RETRY_NOTIFY 1..1024 (default 1), notify every N full-ring retries
 //!   TIDE_TX_RING_DRAIN_ONCE off (default) or on (fixed published targets after joined fan-out)
+//!   TIDE_TX_TICK_BARRIER end (default) or pre-fanout (bounded previous-tick ring overlap)
+//!   TIDE_TX_DRAIN_WAIT reference (default) or round (retire completed lanes, coalesce notifications)
 //!   TIDE_TX_DIRTY_FLUSH off (default) or on (exact nonempty socket mask up to 64 ports)
 //!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)
 //!   TIDE_TX_RECYCLE_STAGE off (default) or on (extract recycle ownership before sharded pool lock)
@@ -74,6 +81,7 @@
 //!   TIDE_TX_LAZY_QUEUE off (default) or on (defer async replacement until next packet)
 //!   TIDE_TX_DIRECT_PACK off (default) or on (direct initialized frame writes)
 //!   TIDE_TX_PLANNED_PACK off (default) or on (preplanned quiet-reliable snapshots)
+//!   TIDE_TX_SHARED_STATE off (default), copy, or scatter (worker-local shared framed STATE bodies)
 //!   TIDE_REL_ACK_FAST off (default) or on (split-reliable frontier fast paths)
 //!   TIDE_REL_ACK_OWNER off (default) or on (single-writer release store, skip empty TX ACK read)
 //!   TIDE_REL_ACK_CLEAR off (default) or on (whole covered contiguous reliable queue)
@@ -122,6 +130,8 @@
 //!   TIDE_RX_BUDGET grouped receiver datagrams per port/pass (64..8192, default 256)
 //!   TIDE_RX_POLL_MS idle poll timeout (1..20 ms, default 20)
 //!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)
+//!   TIDE_PIN_LAYOUT off (default), physical (primary-first SMT) or split (reserve whole service cores)
+//!   TIDE_PIN_SERVICE_CORES number of physical core groups reserved in split mode (default 1)
 //!   TIDE_WORKERS / TIDE_SENDERS defaults for --workers / --senders
 //!   HOTSPOT_SEED  u64 seed for the core hotspot path (required by the rules; default 1; FRENZY_SEED also accepted)
 //!   --bind ADDR   default 0.0.0.0
@@ -247,7 +257,8 @@ fn main() {
 
     raise_fd_limit();
     crate::training::init();
-    affinity::init();
+    let io_threads=if udp{udp::io_groups(nports as usize)}else{io};
+    affinity::init(workers,io_threads,if udp{senders}else{0});
     rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .thread_name(|i| format!("fan-{i}"))

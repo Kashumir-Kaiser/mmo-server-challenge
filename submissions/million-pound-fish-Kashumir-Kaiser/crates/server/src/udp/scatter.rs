@@ -5,6 +5,9 @@
 use super::*;
 use std::{mem::size_of,os::fd::AsRawFd,ops::Range,ptr};
 
+pub(super) mod shared_state;
+pub(super) use shared_state::{Cache as SharedStateCache,Mode as SharedStateMode};
+
 const RECORD:usize=13;
 const STATE_HEADER:usize=9;
 const FIT:usize=(DGRAM_MAX-DATA_HDR-STATE_HEADER)/RECORD;
@@ -27,7 +30,11 @@ pub(super) struct Layout {
 }
 impl Layout {
     pub(super) fn new(count:usize,runs:&[Range<usize>],tail:&[u8])->Option<Self>{
-        if count<MIN_RECORDS||count>MAX_SEGS*FIT||runs.len()>MAX_RUNS{return None;}
+        if runs.len()>MAX_RUNS{return None;}
+        Self::for_count(count,tail)
+    }
+    pub(super) fn for_count(count:usize,tail:&[u8])->Option<Self>{
+        if count<MIN_RECORDS||count>MAX_SEGS*FIT{return None;}
         if tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR||
             tail[2]!=tide::proto::S_TICK_END||
             2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return None;}
@@ -75,6 +82,24 @@ impl Plan {
         }
         debug_assert_eq!(remaining,0);
         plan
+    }
+
+    // Shared STATE blocks already contain the complete frame header.
+    // Build only the per-client DATA headers, not duplicate STATE bytes.
+    fn data_only(hdr:(u32,u32,u32,u32),layout:Layout)->Self{
+        let mut result=Self{headers:[[0;DATA_HDR+STATE_HEADER];MAX_SEGS],
+            counts:[0;MAX_SEGS],segs:layout.segs,total:layout.total};
+        let mut base=[0u8;DATA_HDR+STATE_HEADER];
+        let (session,ack,tick,rel_next)=hdr;
+        base[0]=K_DATA;base[1..5].copy_from_slice(&session.to_le_bytes());
+        base[5..9].copy_from_slice(&ack.to_le_bytes());
+        base[9..13].copy_from_slice(&tick.to_le_bytes());
+        base[13..17].copy_from_slice(&rel_next.to_le_bytes());
+        base[NSEG_AT]=layout.segs as u8;
+        for (i,h) in result.headers[..layout.segs].iter_mut().enumerate(){
+            *h=base;h[17]=i as u8;
+        }
+        result
     }
 
     fn parts<'a>(&'a self,records:&'a [[u8;RECORD]],runs:&[Range<usize>],
@@ -215,6 +240,7 @@ pub(super) struct CompactPlan {
     hdr:(u32,u32,u32,u32),
     layout:Layout,
     records:Option<Arc<Vec<[u8;RECORD]>>>,
+    shared:Option<Arc<shared_state::SharedBody>>,
     runs:[(u32,u32);MAX_RUNS],
     run_count:u8,
     tail:[u8;QUEUED_TAIL],
@@ -222,7 +248,7 @@ pub(super) struct CompactPlan {
 }
 impl Default for CompactPlan {
     fn default()->Self{
-        Self{hdr:(0,0,0,0),layout:Layout::default(),records:None,
+        Self{hdr:(0,0,0,0),layout:Layout::default(),records:None,shared:None,
             runs:[(0,0);MAX_RUNS],run_count:0,tail:[0;QUEUED_TAIL],tail_len:0}
     }
 }
@@ -234,7 +260,7 @@ impl CompactPlan {
     pub(super) fn fill(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
                         records:&Arc<Vec<[u8;RECORD]>>,runs:&[Range<usize>],tail:&[u8]){
         assert!(Self::fits(runs,tail));
-        debug_assert!(self.records.is_none());
+        debug_assert!(self.records.is_none()&&self.shared.is_none());
         self.hdr=hdr;self.layout=layout;
         for (dest,run) in self.runs.iter_mut().zip(runs){
             *dest=(u32::try_from(run.start).expect("compact run start"),
@@ -245,13 +271,27 @@ impl CompactPlan {
         self.tail_len=tail.len() as u8;
         self.records=Some(Arc::clone(records));
     }
+    pub(super) fn fill_shared(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
+                              shared:Arc<shared_state::SharedBody>,tail:&[u8]){
+        assert!(tail.len()<=QUEUED_TAIL);
+        debug_assert!(self.records.is_none()&&self.shared.is_none());
+        self.hdr=hdr;self.layout=layout;self.run_count=0;
+        self.tail[..tail.len()].copy_from_slice(tail);self.tail_len=tail.len() as u8;
+        self.shared=Some(shared);
+    }
     // The pool owns no snapshot reference. Logical lengths are reset;
     // stale unused range/tail bytes are never consumed.
     pub(super) fn reset(&mut self){
-        self.records=None;self.run_count=0;self.tail_len=0;
+        self.records=None;self.shared=None;self.run_count=0;self.tail_len=0;
     }
-    pub(super) fn headers(&self)->Plan{Plan::from_layout(self.hdr,self.layout)}
+    pub(super) fn headers(&self)->Plan{
+        if self.shared.is_some(){Plan::data_only(self.hdr,self.layout)}
+        else{Plan::from_layout(self.hdr,self.layout)}
+    }
     pub(super) fn parts<'a>(&'a self,headers:&'a Plan,emit:impl FnMut(&'a[u8])){
+        if let Some(shared)=&self.shared{
+            shared.parts(headers,&self.tail[..self.tail_len as usize],emit);return;
+        }
         let records=self.records.as_ref().expect("live compact scatter");
         let runs:[Range<usize>;MAX_RUNS]=std::array::from_fn(|i|{
             let (start,end)=self.runs[i];start as usize..end as usize

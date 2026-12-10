@@ -1,0 +1,463 @@
+//! Dense spatial join: immutable subject cell extents, viewer-cell plans
+//! and bulk membership on proven accepted tiles. The streaming scanner is
+//! still the sparse/overflow fallback; no coordinate quantization on edges.
+use super::*;
+mod symmetric;
+
+const NO_PLAN:u32=u32::MAX;
+const MAX_PAIRS:usize=1_048_576;
+const MIN_BULK_ROWS:usize=8;
+
+pub(super) struct TileThreshold(pub(super) usize);
+impl Default for TileThreshold {
+    fn default()->Self {
+        let n=std::env::var("TIDE_TILE_AOI").ok().map(|v|v.parse::<usize>()
+            .expect("TIDE_TILE_AOI integer")).unwrap_or(0);
+        assert!(n==0||(2..=64).contains(&n),"TIDE_TILE_AOI must be 0 or 2..=64");
+        Self(n)
+    }
+}
+
+pub(super) struct BulkMode(pub(super) bool);
+impl Default for BulkMode {
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_BULK").as_deref().unwrap_or("steady"){
+            "steady"=>false,"partial"=>true,
+            v=>panic!("unknown TIDE_TILE_BULK={v}; use steady or partial"),
+        })
+    }
+}
+
+pub(super) struct SymMode(pub(super) bool);
+impl Default for SymMode {
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_SYMMETRIC").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TILE_SYMMETRIC={v}; use off or on"),
+        })
+    }
+}
+pub(super) struct StateOrder(pub(super) bool);
+impl Default for StateOrder{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_STATE_ORDER").as_deref().unwrap_or("reference"){
+            "reference"=>false,"common-first"=>true,
+            v=>panic!("unknown TIDE_TILE_STATE_ORDER={v}; use reference or common-first"),
+        })
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Class { Outside, Full, Shell, Mixed }
+
+// Actual occupied bounding boxes are recomputed even on structurally
+// reused grids. All coordinates are authoritative finite f32 values.
+// Extremal rounded differences enclose every rounded subject-viewer
+// subtraction; absolute value, nonnegative squaring and addition are
+// monotone. In particular there is no FMA or approximation of 50/150/155.
+#[inline]
+fn axis_distance(s0:f32,s1:f32,v0:f32,v1:f32)->(f32,f32) {
+    let a=s0-v1;
+    let b=s1-v0;
+    let lo=if a>0.{a}else if b<0.{-b}else{0.};
+    (lo,a.abs().max(b.abs()))
+}
+#[inline]
+fn classify(s:ViewerExtent,v:ViewerExtent,r2:f32)->Class {
+    let (xl,xh)=axis_distance(s.min_x,s.max_x,v.min_x,v.max_x);
+    let (yl,yh)=axis_distance(s.min_y,s.max_y,v.min_y,v.max_y);
+    let lo=xl*xl+yl*yl;
+    let hi=xh*xh+yh*yh;
+    let entry=r2.min(crate::kernels::ENTRY_SQ);
+    if lo>r2{Class::Outside}
+    else if hi<=entry{Class::Full}
+    else if lo>entry&&hi<=r2{Class::Shell}
+    else{Class::Mixed}
+}
+
+#[derive(Clone,Copy)]
+struct TileWord {word:u16,first:u32,bits:u64}
+
+#[derive(Clone,Copy)]
+struct SubjectTile {
+    key:u32,
+    start:usize,
+    end:usize,
+    extent:ViewerExtent,
+    word_start:usize,
+    word_end:usize,
+}
+
+#[derive(Clone,Copy)]
+pub(super) struct TilePair {tile:u32,class:Class}
+#[derive(Clone,Copy)]
+struct TilePlan {range:GeometryPlan,extent:ViewerExtent,common_start:usize,common_end:usize}
+
+#[derive(Default)]
+pub(super) struct TileCache {
+    tick:Option<u32>,
+    groups:HashMap<u32,ViewerExtent>,
+    directory:Vec<u32>,
+    plans:Vec<TilePlan>,
+    pairs:Vec<TilePair>,
+    common_runs:Vec<std::ops::Range<usize>>,
+    subjects:Vec<SubjectTile>,
+    row_tiles:Vec<usize>,
+    words:Vec<TileWord>,
+    dense_rows:Vec<u32>,
+    symmetric:symmetric::SymCache,
+}
+impl TileCache {
+    pub(super) fn invalidate(&mut self){self.tick=None;}
+
+    // Stable IDs are not slots. Only live snapshot rows are read,
+    // either from the current tile's bitmap or with identity validation.
+    fn rebuild_dense_rows(&mut self,grid:&Grid){
+        self.dense_rows.resize(DENSE_IDS as usize,NO_PLAN);
+        for (row,&id) in grid.ids.iter().enumerate(){
+            if id<DENSE_IDS{self.dense_rows[id as usize]=row as u32;}
+        }
+    }
+    #[inline]
+    fn dense_row(&self,id:u32)->usize{self.dense_rows.get(id as usize).copied().unwrap_or(NO_PLAN) as usize}
+    #[inline]
+    fn word_rows(&self,phase:usize,word:usize,mut bits:u64,mut emit:impl FnMut(u32)){
+        while bits!=0{
+            let bit=bits.trailing_zeros() as usize;
+            bits&=bits-1;
+            emit(self.dense_rows[(word*64+bit)*PHASES+phase]);
+        }
+    }
+
+    // One subject tile per occupied phase/cell. Each tile points into
+    // the existing ordered grid, so there is no second STATE encoding.
+    // Word summaries are ordered by first appearance, not word number:
+    // this preserves the reference's first-touch LEAVE ordering.
+    fn rebuild_subjects(&mut self,grid:&Grid) {
+        self.subjects.clear();
+        self.words.clear();
+        let mut masks=[0u64;DENSE_WORDS];
+        let mut touched=[0u16;DENSE_WORDS];
+        let mut first=[0u32;DENSE_WORDS];
+        let mut start=0;
+        while start<grid.keys.len(){
+            let key=grid.keys[start];
+            let mut end=start+1;
+            let mut extent=ViewerExtent::new(grid.xs[start],grid.ys[start]);
+            while end<grid.keys.len()&&grid.keys[end]==key {
+                extent.add(grid.xs[end],grid.ys[end]);
+                end+=1;
+            }
+            let word_start=self.words.len();
+            if end-start>=MIN_BULK_ROWS {
+                let mut n=0;
+                let mut dense=true;
+                for (offset,&id) in grid.ids[start..end].iter().enumerate() {
+                    if id>=DENSE_IDS{dense=false;break;}
+                    let (w,bit)=Membership::dense_location(id);
+                    if masks[w]==0{touched[n]=w as u16;n+=1;first[w]=(start+offset) as u32;}
+                    masks[w]|=bit;
+                }
+                // Only store summaries when at least two subject records
+                // amortize each word. Scattered IDs use the normal path.
+                if dense&&n*2<=end-start {
+                    for &w in &touched[..n] {
+                        self.words.push(TileWord{word:w,first:first[w as usize],bits:masks[w as usize]});
+                    }
+                }
+                for &w in &touched[..n]{masks[w as usize]=0;}
+            }
+            self.subjects.push(SubjectTile{key,start,end,extent,word_start,word_end:self.words.len()});
+            start=end;
+        }
+        self.row_tiles.resize(GRID_ROWS+1,0);
+        let mut at=0;
+        for row in 0..=GRID_ROWS {
+            while at<self.subjects.len()&&(self.subjects[at].key as usize/SIDE)<row{at+=1;}
+            self.row_tiles[row]=at;
+        }
+    }
+}
+
+#[inline]
+fn viewer_cell(x:f32,y:f32)->u32 {cell(y)*SIDE as u32+cell(x)}
+#[inline]
+fn is_common(class:Class,subject_key:u32,viewer_cell:u32)->bool{
+    class==Class::Full&&subject_key%((SIDE*SIDE) as u32)!=viewer_cell
+}
+
+impl Grid {
+    pub(crate) fn tile_threshold(&self)->usize{self.tile_threshold.0}
+    pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
+    pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
+    pub(crate) fn tile_state_order_name(&self)->&'static str{if self.tile_state_order.0{"common-first"}else{"reference"}}
+    pub(super) fn prepare_tiles(&mut self,tick:u32) {
+        let threshold=self.tile_threshold.0;
+        if threshold==0{return;}
+        let mut c=std::mem::take(&mut self.tiles);
+        c.tick=None;
+        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.symmetric.clear();
+        for (&x,&y) in self.xs.iter().zip(&self.ys) {
+            c.groups.entry(viewer_cell(x,y)).and_modify(|e|e.add(x,y))
+                .or_insert_with(||ViewerExtent::new(x,y));
+        }
+        // A wholly sparse world does not pay subject extent/bitmap cost
+        // or allocate the direct directory.
+        if !c.groups.values().any(|e|e.count>=threshold){
+            c.groups.clear();c.tick=Some(tick);self.tiles=c;return;
+        }
+        c.rebuild_subjects(self);
+        if self.tile_bulk.0||self.tile_symmetric.0{c.rebuild_dense_rows(self);}
+        c.directory.resize(SIDE*SIDE,NO_PLAN);
+        c.directory.fill(NO_PLAN);
+        let due=tick as usize%PHASES;
+        // Stable snapshot order, bounded by a fixed pair budget. Union
+        // query windows enclose ALL viewers in the actual occupied cell,
+        // including when their exact rectangular windows differ.
+        for (&x,&y) in self.xs.iter().zip(&self.ys) {
+            let key=viewer_cell(x,y);
+            let Some(extent)=c.groups.remove(&key)else{continue;};
+            if extent.count<threshold{continue;}
+            if c.plans.len()>=MAX_SHARED_PLANS||c.pairs.len()>=MAX_PAIRS{break;}
+            let start=c.pairs.len();
+            let mut candidates=0usize;
+            let mut overflow=false;
+            'phases: for phase in 0..PHASES {
+                let radius=if phase==due{155.}else{50.};
+                let lower=Window::new(extent.min_x,extent.min_y,radius);
+                let upper=Window::new(extent.max_x,extent.max_y,radius);
+                let r2=lower.radius_sq;
+                for row in self.scan_rows(phase,lower.ly,upper.hy) {
+                    let base=c.row_tiles[row];
+                    let tiles=&c.subjects[base..c.row_tiles[row+1]];
+                    let a=tiles.partition_point(|t|t.key as usize%SIDE<lower.lo);
+                    let b=tiles.partition_point(|t|t.key as usize%SIDE<=upper.hi);
+                    for (offset,t) in tiles[a..b].iter().enumerate() {
+                        let class=classify(t.extent,extent,r2);
+                        if class==Class::Outside{continue;}
+                        if c.pairs.len()==MAX_PAIRS{overflow=true;break 'phases;}
+                        candidates+=t.end-t.start;
+                        c.pairs.push(TilePair{tile:(base+a+offset) as u32,class});
+                    }
+                }
+            }
+            if overflow{c.pairs.truncate(start);break;}
+            // Every full, non-own-cell tile is common to ALL viewers
+            // of this plan, regardless of viewer identity or history.
+            // Exclude every phase of the own cell so the prefix is also
+            // identical across the four viewer phases. Merge adjacent
+            // ranges only inside the current plan, never across plans.
+            let common_start=c.common_runs.len();
+            if self.tile_state_order.0{
+                for pair in &c.pairs[start..]{
+                    let t=c.subjects[pair.tile as usize];
+                    if !is_common(pair.class,t.key,key){continue;}
+                    if c.common_runs.len()>common_start{
+                        append_run(&mut c.common_runs,t.start,t.end);
+                    }else{c.common_runs.push(t.start..t.end);}
+                }
+            }
+            c.directory[key as usize]=c.plans.len() as u32;
+            c.plans.push(TilePlan{range:GeometryPlan{start,end:c.pairs.len(),candidates},extent,
+                common_start,common_end:c.common_runs.len()});
+        }
+        c.groups.clear();
+        if self.tile_symmetric.0{
+            let mut symmetric=std::mem::take(&mut c.symmetric);
+            symmetric.rebuild(&c,self,due);
+            c.symmetric=symmetric;
+        }
+        c.tick=Some(tick);self.tiles=c;
+    }
+
+    #[inline]
+    pub(super) fn tile_geometry(&self,x:f32,y:f32,tick:u32)->Option<(usize,usize,&[TilePair],&[std::ops::Range<usize>])>{
+        if self.tile_threshold.0==0||self.tiles.tick!=Some(tick)||self.tiles.plans.is_empty(){return None;}
+        let index=self.tiles.directory[viewer_cell(x,y) as usize] as usize;
+        let plan=self.tiles.plans.get(index)?;
+        if !plan.extent.contains(x,y){return None;}
+        Some((plan.range.candidates,plan.range.start,&self.tiles.pairs[plan.range.start..plan.range.end],
+              &self.tiles.common_runs[plan.common_start..plan.common_end]))
+    }
+}
+
+impl View {
+    // The steady-state dense fast path avoids visiting any subject ID
+    // individually. If a fresh ID exists, use ordinary ordered membership
+    // and INFO emission. If a shell tile has no known IDs, skip all of it.
+    // Exclude the viewer's own cell/phase from bulk handling: this also
+    // avoids changing the order of a first-touch word after self removal.
+    #[inline]
+    fn bulk_tile<const COUNT:bool,const EMIT:bool>(&mut self,t:SubjectTile,phase:usize,
+                                   class:Class,grid:&Grid,due:usize)->bool{
+        if t.word_start==t.word_end||class==Class::Mixed{return false;}
+        let known=&self.known[phase];
+        if known.layout!=WordLayout::Dense||self.due_next.layout!=WordLayout::Dense{return false;}
+        let words=&grid.tiles.words[t.word_start..t.word_end];
+        let mut all=true;
+        let mut any=false;
+        for w in words {
+            let present=known.bits.get(w.word as usize).copied().unwrap_or(0)&w.bits;
+            if present!=w.bits{
+                if class==Class::Full{return false;}
+                all=false;
+            }
+            any|=present!=0;
+        }
+        if !all{return class==Class::Shell&&!any;}
+        if phase==due {
+            for w in words{self.due_next.insert_dense_word(w.word as usize,w.bits);}
+        }
+        if EMIT{append_run(&mut self.runs,t.start,t.end);}
+        if COUNT{self.state_count+=t.end-t.start;}
+        true
+    }
+
+    // Full tiles enumerate only fresh INFO records. A retention shell
+    // enumerates the smaller of accepted/rejected rows. Publish words
+    // in first-accepted-row order so LEAVE ordering stays identical.
+    // The minority is bounded; larger sets use the original lane path.
+    #[inline]
+    fn bulk_partial<const COUNT:bool,const EMIT:bool>(&mut self,t:SubjectTile,phase:usize,class:Class,
+                                      cold:&[Option<PlayerCold>],grid:&Grid,due:usize)->bool{
+        if t.word_start==t.word_end||class==Class::Mixed{return false;}
+        let known=&self.known[phase];
+        if known.layout!=WordLayout::Dense||self.due_next.layout!=WordLayout::Dense{return false;}
+        let words=&grid.tiles.words[t.word_start..t.word_end];
+        let n=t.end-t.start;
+        let mut present=0usize;
+        for w in words{
+            present+=(known.bits.get(w.word as usize).copied().unwrap_or(0)&w.bits).count_ones() as usize;
+        }
+        let missing=n-present;
+        debug_assert!(self.left.is_empty());
+        let limit=64usize.min(n/4);
+        if class==Class::Full{
+            if missing>limit{return false;}
+            if missing!=0{
+                for w in words{
+                    let fresh=w.bits&!known.bits.get(w.word as usize).copied().unwrap_or(0);
+                    grid.tiles.word_rows(phase,w.word as usize,fresh,|r|self.left.push(r));
+                }
+                self.left.sort_unstable();
+                for &r in &self.left{grid.append_info(cold,r as usize,&mut self.events);}
+                self.left.clear();
+            }
+            if phase==due{
+                for w in words{self.due_next.insert_dense_word(w.word as usize,w.bits);}
+            }else if missing!=0{
+                for w in words{self.known[phase].insert_dense_word(w.word as usize,w.bits);}
+            }
+            if EMIT{append_run(&mut self.runs,t.start,t.end);}
+            if COUNT{self.state_count+=n;}
+            return true;
+        }
+        debug_assert!(class==Class::Shell&&phase==due);
+        if present==0{return true;}
+        if missing==0{
+            for w in words{self.due_next.insert_dense_word(w.word as usize,w.bits);}
+            if EMIT{append_run(&mut self.runs,t.start,t.end);}
+            if COUNT{self.state_count+=n;}
+            return true;
+        }
+        if present.min(missing)>limit{return false;}
+        let holes=missing<present;
+        // Bounded stack scratch. No per-tile allocation.
+        let mut pending=[TileWord{word:0,first:0,bits:0};DENSE_WORDS];
+        let mut used=0;
+        for w in words{
+            let word=w.word as usize;
+            let live=known.bits.get(word).copied().unwrap_or(0)&w.bits;
+            let selected=if holes{w.bits&!live}else{live};
+            grid.tiles.word_rows(phase,word,selected,|r|self.left.push(r));
+            if live==0{continue;}
+            let first_bit=Membership::dense_location(grid.ids[w.first as usize]).1;
+            let first=if live&first_bit!=0{w.first}else{
+                let mut first=u32::MAX;
+                grid.tiles.word_rows(phase,word,live,|r|first=first.min(r));
+                first
+            };
+            pending[used]=TileWord{word:w.word,first,bits:live};used+=1;
+        }
+        pending[..used].sort_unstable_by_key(|w|w.first);
+        for w in &pending[..used]{self.due_next.insert_dense_word(w.word as usize,w.bits);}
+        self.left.sort_unstable();
+        if EMIT&&holes{
+            let mut start=t.start;
+            for &r in &self.left{
+                let r=r as usize;
+                if start<r{append_run(&mut self.runs,start,r);}
+                start=r+1;
+            }
+            if start<t.end{append_run(&mut self.runs,start,t.end);}
+        }else if EMIT{
+            for &r in &self.left{let r=r as usize;append_run(&mut self.runs,r,r+1);}
+        }
+        self.left.clear();
+        if COUNT{self.state_count+=present;}
+        true
+    }
+
+    pub(super) fn apply_tiles<const COUNT:bool>(&mut self,p:&Player,cold:&[Option<PlayerCold>],
+                                               grid:&Grid,tick:u32,pair_start:usize,pairs:&[TilePair],
+                                               common:&[std::ops::Range<usize>]){
+        if common.is_empty(){
+            self.apply_tiles_mode::<COUNT,false>(p,cold,grid,tick,pair_start,pairs);
+        }else{
+            // One ordered run-list copy instead of reconstructing the
+            // shared prefix for each viewer. No new per-view allocation.
+            self.runs.extend_from_slice(common);
+            self.apply_tiles_mode::<COUNT,true>(p,cold,grid,tick,pair_start,pairs);
+        }
+    }
+    fn apply_tiles_mode<const COUNT:bool,const COMMON:bool>(&mut self,p:&Player,cold:&[Option<PlayerCold>],
+                                               grid:&Grid,tick:u32,pair_start:usize,pairs:&[TilePair]){
+        let due=tick as usize%PHASES;
+        let vc=viewer_cell(p.x,p.y);
+        let own_key=(p.id%PHASES as u32)*((SIDE*SIDE) as u32)+vc;
+        let viewer_row=if grid.tile_symmetric.0{
+            let r=grid.tiles.dense_row(p.id);
+            if grid.ids.get(r)==Some(&p.id){r}else{usize::MAX}
+        }else{usize::MAX};
+        let viewer_phase=p.id as usize%PHASES;
+        for (offset,pair) in pairs.iter().enumerate() {
+            let t=grid.tiles.subjects[pair.tile as usize];
+            let phase=t.key as usize/(SIDE*SIDE);
+            let r2=if phase==due{24025.}else{2500.};
+            let common=COMMON&&is_common(pair.class,t.key,vc);
+            if t.key!=own_key{
+                let done=if common{
+                    if grid.tile_bulk.0{self.bulk_partial::<COUNT,false>(t,phase,pair.class,cold,grid,due)}
+                    else{self.bulk_tile::<COUNT,false>(t,phase,pair.class,grid,due)}
+                }else if grid.tile_bulk.0{
+                    self.bulk_partial::<COUNT,true>(t,phase,pair.class,cold,grid,due)
+                }else{self.bulk_tile::<COUNT,true>(t,phase,pair.class,grid,due)};
+                if done{continue;}
+            }
+            let shared=if pair.class==Class::Mixed&&viewer_row!=usize::MAX{
+                grid.tiles.symmetric.row(pair_start+offset,viewer_phase,viewer_row)
+            }else{None};
+            let batch=grid.aoi_batch.0;
+            let mut cursor=MaskCursor::new(t.start);
+            grid.walk_blocks(t.start,t.end,phase,|mut b|{
+                match pair.class{
+                    Class::Full=>{let bits=all_lanes(b.len as usize);b.outer=bits;b.entry=bits;}
+                    Class::Shell=>{b.outer=all_lanes(b.len as usize);b.entry=0;}
+                    Class::Mixed=>{
+                        if let Some(row)=shared{
+                            (b.outer,b.entry)=symmetric::slice_masks(row,b.base-t.start,b.len as usize);
+                        }else if batch!=0&&t.end-t.start>LANES{
+                            (b.outer,b.entry)=cursor.take(b.len as usize,t.end,batch,|a,z|
+                                grid.kernel.masks_wide(&grid.xs[a..z],&grid.ys[a..z],p.x,p.y,r2));
+                        }else{grid.classify_block(&mut b,false,p.x,p.y,r2);}
+                    }
+                    Class::Outside=>unreachable!(),
+                }
+                if b.outer!=0{
+                    if common{self.apply_geometry_mode::<COUNT,false>(p.id,cold,grid,tick,b);}
+                    else{self.apply_geometry::<COUNT>(p.id,cold,grid,tick,b);}
+                }
+            });
+        }
+    }
+}
