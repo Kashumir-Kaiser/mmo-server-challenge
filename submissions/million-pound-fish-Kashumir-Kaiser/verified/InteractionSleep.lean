@@ -208,4 +208,29 @@ theorem relative_run_offset (oldBase newBase offset lane : Nat) :
     (oldBase + offset + lane) - oldBase =
       (newBase + offset + lane) - newBase := by omega
 
+-- A wire row is a deterministic function of its encoded fields.
+-- Equality is bitwise at the native interface, including float bits.
+theorem equal_wire_fields {α β : Type} (encode : α → β)
+    (old now : α) (same : old = now) : encode old = encode now := by
+  exact congrArg encode same
+
+-- When all fields of unpatched rows are unchanged, a sparse patch
+-- of the old immutable snapshot represents the entire new snapshot.
+theorem wire_delta_exact {α β : Type} (encode : α → β)
+    (old now : Nat → α) (changed : Nat → Bool)
+    (complete : ∀ i, changed i = false → old i = now i) (i : Nat) :
+    (if changed i then encode (now i) else encode (old i)) =
+      encode (now i) := by
+  cases h : changed i with
+  | false => simp [h, complete i h]
+  | true => simp [h]
+
+-- Header freshness is independent of payload equality. Concatenating
+-- the NEW header with a byte-identical old payload gives exact bytes.
+theorem current_header_shared_payload {α : Type}
+    (header oldPayload newPayload : List α)
+    (equal : oldPayload = newPayload) :
+    header ++ oldPayload = header ++ newPayload := by
+  simp [equal]
+
 end MpfSleep

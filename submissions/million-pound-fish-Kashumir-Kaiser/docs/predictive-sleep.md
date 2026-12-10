@@ -268,3 +268,58 @@ rotation, both STATE orders, and changing wire flags/seq. The added
 Lean lemmas express the membership fixed point and relative offset
 property; native refinement and compilation/proof execution remain
 unverified in the editing environment.
+
+
+## Phase 6: immutable wire rows and persistent shared packet bodies
+
+Two independent A/B settings (threshold defaults unchanged):
+
+- TIDE_WIRE_REUSE=on: on an exact incremental/reuse structural
+  publication, compare authoritative bit-exact x/y and encoded flags
+  against the existing snapshot. IDs/order are guaranteed by structural
+  reuse. Encode and patch changed rows only, and keep the exact same
+  immutable Arc on a fully unchanged snapshot. If a changed snapshot
+  is still owned by queued senders, copy the old rows once into a
+  recycled allocation before patching; never mutate queued bytes.
+  No per-player duplicate encoding cache. Existing info checks remain.
+  Structural changes, parallel snapshot publication or more than
+  max(128, N/4) changed rows use the original full encoder. TICK_END, tick headers and delivery cadence are live.
+- TIDE_TX_SHARED_REUSE=repeat: after successful shared STATE preparation,
+  retain the most recent exact ordered run list (up to 128 runs) and
+  complete shared plan. Repeated identical views in the same snapshot
+  avoid rebuilding block keys, redoing admission and looking up all
+  frame blocks. Different run order, snapshot or count invalidates the
+  repeat path. Works with shared_state copy/scatter; ordinary packet
+  paths remain unchanged.
+- TIDE_TX_SHARED_REUSE=persistent: includes repeat and retains the
+  worker-local bounded block/plan banks across ticks. The existing
+  exact span key is not sufficient by itself: compare cached record
+  payload bytes against current snapshot rows once per resident key
+  per publication. If equal, reuse the old Arc; if not, rebuild that
+  frame under the existing bounded admission budget. Plans are reused
+  only when every currently validated block is the identical Arc.
+  Fresh DATA plus STATE headers are emitted together; skip the old
+  cached STATE header, keeping the same iovec count and GSO padding.
+  The contiguous-copy fallback also writes fresh STATE headers.
+  No cached session ID, ACK, tick, reliable frontier or TICK_END.
+  All queued older plans stay immutable.
+
+The persistent bank retains at most the original 1,024 direct-map
+entries and 128 complete plans per worker, plus one repeated plan.
+Each complete plan references at most MAX_SEGS blocks. Retention can
+increase resident memory (worst-case distinct blocks held by plans
+plus bank), and exact payload comparisons still consume bandwidth
+once per observed block per tick. It is not a wire-traffic reduction.
+Fragmented/over-budget/reliable paths retain original fallbacks.
+
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_WIRE_REUSE=on
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_TX_SHARED_REUSE=repeat
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_TX_SHARED_REUSE=persistent
+
+Compare tick and fanout p99, memory, TX drops, GSO byte parity and
+hotspot transitions. The new tests exercise immutable snapshot
+ownership, changed wire fields, row churn, exact repeated streams,
+changed packet payloads and fresh headers across ticks. Added Lean
+lemmas describe deterministic encoding, sparse patch completeness and
+new-header concatenation with unchanged payload. No native compiler,
+Lean proof execution or benchmark run was available during editing.

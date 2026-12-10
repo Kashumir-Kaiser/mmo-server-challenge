@@ -749,7 +749,7 @@ impl World {
         let world_index=WorldIndexMode::configured();
         eprintln!("world identity index={world_index:?}");
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
-        eprintln!("movement={} tile_preparation={} tile_horizon={} view_reuse={}",movement.name(),grid.tile_preparation_name(),grid.tile_horizon_name(),grid.view_reuse_name());
+        eprintln!("movement={} tile_preparation={} tile_horizon={} view_reuse={} wire_reuse={}",movement.name(),grid.tile_preparation_name(),grid.tile_horizon_name(),grid.view_reuse_name(),grid.wire_reuse_name());
         Self {
             tick: 0,
             rng: SplitMix64(
@@ -1658,6 +1658,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wire_delta_matches_full_refresh_with_flags_movement_and_churn(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=256u32{w.join(i,peer.clone(),format!("W{i}"));}
+        let mut a=Grid::default();let mut b=Grid::default();
+        for g in [&mut a,&mut b]{
+            g.force_record("incremental");g.force_incremental("reuse");
+            g.force_persistent_lookup();g.force_dirty_rows(true);
+            g.force_info_cache(true);g.force_parallel(0);
+            g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(0);
+            assert!(g.force_membership("mask"));
+        }
+        a.force_wire_reuse(false);b.force_wire_reuse(true);
+        let mut old:Vec<(Arc<Vec<[u8;13]>>,Vec<[u8;13]>)>=Vec::new();
+        let mut va=View::default();let mut vb=View::default();
+        for tick in 0..32u32{
+            if tick==11{
+                w.event(NetEv::Close{conn:31});
+                w.join(1000,peer.clone(),"Replacement".into());
+            }
+            if tick==18{w.event(NetEv::Close{conn:40});}
+            for (i,p) in w.players.iter_mut().enumerate(){
+                let Some(p)=p else{continue;};
+                p.x=5001.+(i%7) as f32;
+                p.y=5001.+(i%3) as f32;
+                if tick>=7&&i%5==0{p.x+=0.5;}
+                if tick>=14&&i%7==0{p.x+=25.;}
+                p.layer=if tick>=9{(i%4) as u8}else{0};
+                p.role=if tick>=21&&i%4==0{1}else{0};
+                p.ferry=tick>=23&&i%3==0;
+                p.seq=tick; // seq is not a STATE-record field
+            }
+            a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+            assert_eq!(a.wire.as_slice(),b.wire.as_slice(),"tick={tick}");
+            va.events.clear();vb.events.clear();
+            let viewer=w.players[0].as_ref().unwrap();
+            assert_eq!(va.build(viewer,&w.cold,&a,tick),vb.build(viewer,&w.cold,&b,tick));
+            assert_eq!(va.events,vb.events);assert_eq!(va.runs,vb.runs);assert_eq!(va.tail,vb.tail);
+            let current=b.wire.publish();
+            if tick==1{assert!(Arc::ptr_eq(&old[0].0,&current));}
+            for (snapshot,expected) in &old{
+                assert_eq!(snapshot.as_slice(),expected.as_slice());
+            }
+            if tick%2==0{old.push((current,a.wire.to_vec()));}
+        }
+        assert!(b.wire_quiet_reuses()>0);
     }
 
     #[test]

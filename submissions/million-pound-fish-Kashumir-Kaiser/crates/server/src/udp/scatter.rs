@@ -285,8 +285,9 @@ impl CompactPlan {
         self.records=None;self.shared=None;self.run_count=0;self.tail_len=0;
     }
     pub(super) fn headers(&self)->Plan{
-        if self.shared.is_some(){Plan::data_only(self.hdr,self.layout)}
-        else{Plan::from_layout(self.hdr,self.layout)}
+        if self.shared.as_ref().is_some_and(|body|!body.fresh_headers()){
+            Plan::data_only(self.hdr,self.layout)
+        }else{Plan::from_layout(self.hdr,self.layout)}
     }
     pub(super) fn parts<'a>(&'a self,headers:&'a Plan,emit:impl FnMut(&'a[u8])){
         if let Some(shared)=&self.shared{

@@ -1556,9 +1556,7 @@ impl WireRows {
     fn recover(&mut self,rows:Vec<[u8;13]>) {
         if rows.capacity()>self.rows.capacity(){self.rows=rows;}
     }
-    fn begin_rebuild(&mut self) {
-        // No retirement work on the original Vec-only path.
-        if self.published.is_none()&&self.retired.is_empty(){return;}
+    fn recover_retired(&mut self) {
         let mut i=0;
         while i<self.retired.len() {
             let previous=self.retired.swap_remove(i);
@@ -1573,6 +1571,11 @@ impl WireRows {
                 }
             }
         }
+    }
+    fn begin_rebuild(&mut self) {
+        // No retirement work on the original Vec-only path.
+        if self.published.is_none()&&self.retired.is_empty(){return;}
+        self.recover_retired();
         if let Some(previous)=self.published.take() {
             match Arc::try_unwrap(previous){
                 Ok(rows)=>self.recover(rows),
@@ -1584,6 +1587,37 @@ impl WireRows {
                 }
             }
         }
+    }
+
+    // Caller proves identical ordered identity/layout. If no payload
+    // changed, preserve the entire publication, including its Arc.
+    // Otherwise take exclusive ownership or copy the old bytes once
+    // into a recycled allocation before patching. Queued readers can
+    // never observe mutations of the snapshot they already own.
+    fn patch_rows(&mut self,changed:&[(usize,[u8;13])]){
+        if changed.is_empty(){return;}
+        if let Some(previous)=self.published.take(){
+            self.recover_retired();
+            match Arc::try_unwrap(previous){
+                Ok(rows)=>self.rows=rows,
+                Err(previous)=>{
+                    self.rows.clear();
+                    self.rows.extend_from_slice(previous.as_slice());
+                    if self.retired.len()<RETIRED_WIRE_LIMIT{self.retired.push(previous);}
+                }
+            }
+        }
+        for &(i,bytes) in changed{self.rows[i]=bytes;}
+    }
+}
+
+struct WireReuse(bool);
+impl Default for WireReuse{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_WIRE_REUSE").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_WIRE_REUSE={v}; use off or on"),
+        })
     }
 }
 
@@ -1616,6 +1650,10 @@ pub struct Grid {
     // Changes only when the ordered (key,id,slot) publication changes
     // or is rebuilt without an exact reuse certificate.
     layout_epoch:u64,
+    wire_reuse:WireReuse,
+    wire_changes:Vec<(usize,[u8;13])>,
+    #[cfg(test)]
+    wire_quiet_reuses:usize,
     spatial_epoch:Option<u64>,
     #[cfg(test)]
     event_reuses:usize,
@@ -1681,6 +1719,11 @@ impl Grid {
         }, self.membership.name())
     }
 
+    pub(crate) fn wire_reuse_name(&self)->&'static str{if self.wire_reuse.0{"on"}else{"off"}}
+    #[cfg(test)]
+    pub(crate) fn force_wire_reuse(&mut self,on:bool){self.wire_reuse=WireReuse(on);}
+    #[cfg(test)]
+    pub(crate) fn wire_quiet_reuses(&self)->usize{self.wire_quiet_reuses}
     pub(crate) fn view_reuse_name(&self)->&'static str{self.view_reuse.name()}
     #[cfg(test)]
     pub(crate) fn force_view_reuse(&mut self,on:bool){
@@ -1901,6 +1944,44 @@ impl Grid {
                 });
         }
     }
+    // No separate per-player wire cache. The already published sorted
+    // snapshot contains the last flags, and xs/ys hold the exact last
+    // coordinate bits. Identity equality is certified by layout reuse.
+    // Sequence, names and TICK_END are not fields of a STATE record.
+    fn refresh_wire_delta(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>])->bool{
+        self.wire_changes.clear();
+        // Limit temporary delta storage and work during dense movement.
+        // The original encoder overwrites all coordinates/wire rows on
+        // fallback, so a partially updated scratch coordinate is safe.
+        let limit=(self.compact.len()/4).max(128);
+        let info=self.info_cache.enabled();
+        if info{self.info.resize_with(players.len(),InfoFrame::default);}
+        for (i,&r) in self.compact.iter().enumerate(){
+            let p=players[r.slot].as_ref().expect("unchanged live slot");
+            debug_assert_eq!(p.id,r.id);
+            let flags=p.flags();
+            let position_changed=p.x.to_bits()!=self.xs[i].to_bits()||p.y.to_bits()!=self.ys[i].to_bits();
+            if position_changed||flags!=self.wire[i][12]{
+                self.xs[i]=p.x;self.ys[i]=p.y;
+                self.wire_changes.push((i,encode_state_record(Record{
+                    key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags})));
+                if self.wire_changes.len()>limit{
+                    self.wire_changes.clear();return false;
+                }
+            }
+            if info{
+                let frame=&mut self.info[r.slot];
+                if frame.id!=r.id||frame.len==0{
+                    frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
+                }
+            }
+        }
+        #[cfg(test)]
+        if self.wire_changes.is_empty(){self.wire_quiet_reuses+=1;}
+        self.wire.patch_rows(&self.wire_changes);
+        true
+    }
+
     // Geometry membership is rebuilt every tick from the fresh
     // positions, but structural directories depend only on the sorted
     // (key,id,slot) sequence. The caller has proved that sequence is
@@ -1911,6 +1992,8 @@ impl Grid {
         debug_assert_eq!(self.ids.len(),n);
         debug_assert_eq!(self.slots.len(),n);
         debug_assert_eq!(self.rows.last().copied(),Some(n));
+        if self.wire_reuse.0&&(self.snapshot_parallel.0==0||n<self.snapshot_parallel.0)&&
+            self.refresh_wire_delta(players,cold){return;}
         self.wire.begin_rebuild();
         self.wire.rows.resize(n,[0;13]);
         #[inline]
@@ -3178,6 +3261,28 @@ mod tests {
                 assert_eq!(actual,expected);
             }
         }
+    }
+
+    #[test]
+    fn wire_delta_preserves_unchanged_publication_and_old_queued_bytes(){
+        let mut wire=WireRows::default();
+        wire.rows=(0..512).map(|i|[i as u8;13]).collect();
+        let old=wire.publish();
+        wire.patch_rows(&[]);
+        let same=wire.publish();
+        assert!(Arc::ptr_eq(&old,&same));
+        drop(same);
+        wire.patch_rows(&[(3,[99;13]),(511,[17;13])]);
+        assert_eq!(old[3],[3;13]);assert_eq!(old[511],[255;13]);
+        assert_eq!(wire[3],[99;13]);assert_eq!(wire[511],[17;13]);
+        assert_eq!(wire[4],[4;13]);
+        let next=wire.publish();
+        assert!(!Arc::ptr_eq(&old,&next));
+        drop(old);drop(next);
+        wire.patch_rows(&[(4,[21;13])]);
+        assert_eq!(wire[4],[21;13]);
+        assert_eq!(wire[3],[99;13]);
+        assert!(wire.retired.len()<=RETIRED_WIRE_LIMIT);
     }
 
     #[test]

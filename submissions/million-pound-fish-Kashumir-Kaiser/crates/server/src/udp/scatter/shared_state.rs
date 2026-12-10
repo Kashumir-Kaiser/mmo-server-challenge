@@ -10,6 +10,7 @@ const MAX_NEW_BLOCKS:usize=2048;
 const MAX_NEW_PLANS:usize=256;
 const MAX_SPANS:usize=24;
 const BODY_CAP:usize=DGRAM_MAX-DATA_HDR;
+const MAX_REPEAT_RUNS:usize=128;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(in crate::udp) enum Mode{Off,Copy,Scatter}
@@ -18,6 +19,17 @@ impl Mode{
         match std::env::var("TIDE_TX_SHARED_STATE").as_deref().unwrap_or("off"){
             "off"=>Self::Off,"copy"=>Self::Copy,"scatter"=>Self::Scatter,
             v=>panic!("unknown TIDE_TX_SHARED_STATE={v}; use off, copy or scatter"),
+        }
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ReuseMode{Off,Repeat,Persistent}
+impl Default for ReuseMode{
+    fn default()->Self{
+        match std::env::var("TIDE_TX_SHARED_REUSE").as_deref().unwrap_or("off"){
+            "off"=>Self::Off,"repeat"=>Self::Repeat,"persistent"=>Self::Persistent,
+            v=>panic!("unknown TIDE_TX_SHARED_REUSE={v}; use off, repeat or persistent"),
         }
     }
 }
@@ -84,18 +96,41 @@ impl FrameBlock{
         debug_assert_eq!(block.len,STATE_HEADER+key.count*RECORD);
         block
     }
+
+    // A cached block's header may refer to a previous tick. Validate
+    // ONLY the record bytes, once per exact block key per publication.
+    // No collision-prone signature is sufficient for a cache hit.
+    fn payload_matches(&self,key:&BlockKey,records:&[[u8;RECORD]])->bool{
+        if self.len!=STATE_HEADER+RECORD*key.count{return false;}
+        let mut at=STATE_HEADER;
+        let mut equal=true;
+        key.parts(records,|part|{
+            let end=at+part.len();
+            equal&=&self.bytes[at..end]==part;
+            at=end;
+        });
+        equal&&at==self.len
+    }
 }
-struct Entry{key:BlockKey,body:Option<Arc<FrameBlock>>}
+struct Entry{key:BlockKey,body:Option<Arc<FrameBlock>>,checked:u64}
 
 // Complete packet-body plans are immutable across asynchronous sender
 // lifetimes. Multiple plans may point to the same exact frame block.
-pub(in crate::udp) struct SharedBody{blocks:Vec<Arc<FrameBlock>>}
+pub(in crate::udp) struct SharedBody{blocks:Vec<Arc<FrameBlock>>,fresh_headers:bool}
 impl SharedBody{
+    pub(super) fn fresh_headers(&self)->bool{self.fresh_headers}
     pub(super) fn parts<'a>(&'a self,headers:&'a Plan,tail:&'a[u8],mut emit:impl FnMut(&'a[u8])){
         for i in 0..headers.segs{
-            emit(&headers.headers[i][..DATA_HDR]);
-            if let Some(block)=self.blocks.get(i){
-                emit(if i+1==headers.segs{&block.bytes[..block.len]}else{&block.bytes[..]});
+            let block=self.blocks.get(i);
+            if self.fresh_headers&&block.is_some(){
+                // Current combined DATA/STATE header replaces the old
+                // cached STATE header without adding another iovec.
+                emit(&headers.headers[i][..DATA_HDR+STATE_HEADER]);
+            }else{emit(&headers.headers[i][..DATA_HDR]);}
+            if let Some(block)=block{
+                let start=if self.fresh_headers{STATE_HEADER}else{0};
+                let end=if i+1==headers.segs{block.len}else{BODY_CAP};
+                emit(&block.bytes[start..end]);
             }
             if i+1==headers.segs{emit(tail);}
         }
@@ -111,14 +146,29 @@ pub(in crate::udp) struct Cache{
     keys:Vec<BlockKey>,
     new_blocks:usize,
     new_plans:usize,
+    reuse:ReuseMode,
+    epoch:u64,
+    last_runs:Vec<Range<usize>>,
+    last_count:Option<usize>,
+    last_plan:Option<Arc<SharedBody>>,
+    #[cfg(test)]
+    repeated:usize,
+    #[cfg(test)]
+    persistent_hits:usize,
 }
 impl Cache{
+    fn clear_repeat(&mut self){
+        self.last_count=None;self.last_runs.clear();self.last_plan=None;
+    }
     // Only the producer can mutate this bank. Outstanding plans have
     // their own Arcs, so clearing a tick cannot invalidate queued data.
     pub(in crate::udp) fn end_tick(&mut self){
         if self.stamp.take().is_none(){return;}
-        for entry in &mut self.entries{*entry=None;}
-        for plan in &mut self.plans{*plan=None;}
+        if self.reuse!=ReuseMode::Persistent{
+            for entry in &mut self.entries{*entry=None;}
+            for plan in &mut self.plans{*plan=None;}
+        }
+        self.clear_repeat();
         self.keys.clear();self.new_blocks=0;self.new_plans=0;
     }
     fn begin(&mut self,tick:u32,records:&[[u8;RECORD]]){
@@ -126,6 +176,9 @@ impl Cache{
         if self.stamp==Some(stamp){return;}
         self.end_tick();
         self.stamp=Some(stamp);
+        if self.reuse==ReuseMode::Persistent{
+            self.epoch=self.epoch.checked_add(1).expect("shared payload epoch exhausted");
+        }
         self.entries.resize_with(BLOCK_SLOTS,||None);
         self.plans.resize_with(PLAN_SLOTS,||None);
     }
@@ -156,13 +209,27 @@ impl Cache{
     #[inline]
     fn find(&self,key:&BlockKey)->Option<&Arc<FrameBlock>>{
         let entry=self.entries[key.slot()].as_ref()?;
-        if &entry.key!=key{return None;}
+        if &entry.key!=key||
+            (self.reuse==ReuseMode::Persistent&&entry.checked!=self.epoch){return None;}
         entry.body.as_ref()
     }
     fn observe(&mut self,key:BlockKey,records:&[[u8;RECORD]],tick:u32){
         let slot=&mut self.entries[key.slot()];
         if let Some(entry)=slot.as_mut(){
             if entry.key==key{
+                if self.reuse==ReuseMode::Persistent&&entry.checked!=self.epoch{
+                    if let Some(body)=&entry.body{
+                        if !body.payload_matches(&key,records){
+                            // Outstanding plans own the old block; never
+                            // rewrite it, even if a new tick uses this key.
+                            entry.body=None;
+                        }else{
+                            #[cfg(test)]
+                            {self.persistent_hits+=1;}
+                        }
+                    }
+                    entry.checked=self.epoch;
+                }
                 // Two-hit admission: do not copy cold one-off blocks
                 // merely to populate the cache.
                 if entry.body.is_none()&&self.new_blocks<MAX_NEW_BLOCKS{
@@ -172,11 +239,22 @@ impl Cache{
                 return;
             }
         }
-        *slot=Some(Entry{key,body:None});
+        *slot=Some(Entry{key,body:None,checked:self.epoch});
     }
     pub(in crate::udp) fn prepare(&mut self,records:&[[u8;RECORD]],runs:&[Range<usize>],
                                   tick:u32,count:usize)->bool{
         self.begin(tick,records);
+        if self.reuse!=ReuseMode::Off{
+            // Adjacent viewers frequently share the complete ordered
+            // visibility stream. Reuse only after exact run equality
+            // and a successful preparation in this same publication.
+            if self.last_count==Some(count)&&self.last_runs.as_slice()==runs{
+                #[cfg(test)]
+                {self.repeated+=1;}
+                return true;
+            }
+            self.clear_repeat();
+        }
         if self.make_keys(records.len(),runs,count).is_none(){return false;}
         for i in 0..self.keys.len(){
             let key=self.keys[i];self.observe(key,records,tick);
@@ -184,11 +262,16 @@ impl Cache{
         // Recheck exact keys after observation: another frame of the
         // same view might have evicted a colliding direct-map slot.
         let hits=self.keys.iter().filter(|k|self.find(k).is_some()).count();
-        hits!=0&&hits*2>=self.keys.len()
+        let ready=hits!=0&&hits*2>=self.keys.len();
+        if ready&&self.reuse!=ReuseMode::Off&&runs.len()<=MAX_REPEAT_RUNS{
+            self.last_runs.extend_from_slice(runs);self.last_count=Some(count);
+        }
+        ready
     }
     // A complete plan needs no snapshot Arc, no per-client run copy and
     // only one shared ownership increment on a whole-plan hit.
     pub(in crate::udp) fn plan(&mut self)->Option<Arc<SharedBody>>{
+        if let Some(body)=&self.last_plan{return Some(Arc::clone(body));}
         let mut hash=self.keys.len() as u64;
         for key in &self.keys{
             self.find(key)?;
@@ -200,14 +283,17 @@ impl Cache{
             if entry.hash==hash&&entry.body.blocks.len()==self.keys.len()&&
                 entry.body.blocks.iter().zip(&self.keys).all(|(a,k)|
                     self.find(k).is_some_and(|b|Arc::ptr_eq(a,b))){
-                return Some(Arc::clone(&entry.body));
+                let body=Arc::clone(&entry.body);
+                if self.last_count.is_some(){self.last_plan=Some(Arc::clone(&body));}
+                return Some(body);
             }
         }
         if self.new_plans>=MAX_NEW_PLANS{return None;}
         let blocks=self.keys.iter().map(|k|Arc::clone(self.find(k).expect("resident frame"))).collect();
-        let body=Arc::new(SharedBody{blocks});
+        let body=Arc::new(SharedBody{blocks,fresh_headers:self.reuse==ReuseMode::Persistent});
         self.new_plans+=1;
         self.plans[slot]=Some(PlanEntry{hash,body:Arc::clone(&body)});
+        if self.last_count.is_some(){self.last_plan=Some(Arc::clone(&body));}
         Some(body)
     }
     // Contiguous A/B backend. A partially shared view copies its cached
@@ -228,7 +314,10 @@ impl Cache{
             if let Some(key)=self.keys.get(i){
                 if let Some(block)=self.find(key){
                     let len=if i+1==layout.segs{block.len}else{BODY_CAP};
-                    buf.extend_from_slice(&block.bytes[..len]);
+                    let start=if self.reuse==ReuseMode::Persistent{
+                        buf.extend_from_slice(&key.header(tick));STATE_HEADER
+                    }else{0};
+                    buf.extend_from_slice(&block.bytes[start..len]);
                 }else{
                     buf.extend_from_slice(&key.header(tick));
                     key.parts(records,|part|buf.extend_from_slice(part));
@@ -255,6 +344,78 @@ mod tests{
             runs.iter().map(|r|r.len()).sum(),tail,false,false,false)
     }
     #[test]
+    fn persistent_payloads_keep_fresh_headers_and_old_queued_plans(){
+        let mut records:Vec<[u8;RECORD]>=(0..2000usize).map(|i|
+            std::array::from_fn(|j|((i*11+j*19)%253) as u8)).collect();
+        let runs=[0..2*FIT,3*FIT..4*FIT];
+        let count=3*FIT;
+        let mut cache=Cache{reuse:ReuseMode::Persistent,..Cache::default()};
+        let h=(17,19,42,23);let t=tail(h.2,99);
+        let layout=Layout::for_count(count,&t).unwrap();
+        assert!(!cache.prepare(&records,&runs,h.2,count));
+        assert!(cache.prepare(&records,&runs,h.2,count));
+        let first=cache.plan().expect("complete plan");
+        let old_want=reference(&records,&runs,h,&t).0;
+        let mut old=CompactPlan::default();
+        old.fill_shared(h,layout,first.clone(),&t);
+        assert_eq!(old.materialize(),old_want);
+        assert!(cache.prepare(&records,&runs,h.2,count));
+        assert!(Arc::ptr_eq(&cache.plan().unwrap(),&first));
+        assert_eq!(cache.repeated,1);
+
+        cache.end_tick();
+        let h2=(71,91,43,32);let t2=tail(h2.2,7);
+        assert!(cache.prepare(&records,&runs,h2.2,count));
+        assert_eq!(cache.new_blocks,0);
+        assert_eq!(cache.persistent_hits,3);
+        let second=cache.plan().unwrap();
+        assert!(Arc::ptr_eq(&first,&second));
+        let mut fresh=CompactPlan::default();
+        fresh.fill_shared(h2,layout,second,&t2);
+        assert_eq!(fresh.materialize(),reference(&records,&runs,h2,&t2).0);
+        assert_eq!(cache.copy_into(Vec::new(),h2,layout,&records,&t2),fresh.materialize());
+
+        // Same addresses, count and run keys, different actual bytes.
+        // Only the modified block is replaced.
+        cache.end_tick();
+        records[FIT+1][12]^=0x0f;
+        let h3=(3,4,44,5);let t3=tail(h3.2,6);
+        assert!(cache.prepare(&records,&runs,h3.2,count));
+        assert_eq!(cache.new_blocks,1);
+        let third=cache.plan().unwrap();
+        assert!(!Arc::ptr_eq(&first,&third));
+        assert!(Arc::ptr_eq(&first.blocks[0],&third.blocks[0]));
+        assert!(!Arc::ptr_eq(&first.blocks[1],&third.blocks[1]));
+        assert!(Arc::ptr_eq(&first.blocks[2],&third.blocks[2]));
+        let mut now=CompactPlan::default();
+        now.fill_shared(h3,layout,third,&t3);
+        assert_eq!(now.materialize(),reference(&records,&runs,h3,&t3).0);
+        assert_eq!(old.materialize(),old_want);
+        assert_eq!(cache.copy_into(Vec::new(),h3,layout,&records,&t3),now.materialize());
+    }
+    #[test]
+    fn repeat_path_requires_exact_order_and_current_snapshot(){
+        let records:Vec<[u8;RECORD]>=(0..2000usize).map(|i|[i as u8;RECORD]).collect();
+        let mut cache=Cache{reuse:ReuseMode::Repeat,..Cache::default()};
+        let a=[0..2*FIT,3*FIT..4*FIT];
+        let b=[3*FIT..4*FIT,0..2*FIT];
+        let count=3*FIT;
+        assert!(!cache.prepare(&records,&a,1,count));
+        assert!(cache.prepare(&records,&a,1,count));
+        let first=cache.plan().unwrap();
+        assert!(cache.prepare(&records,&a,1,count));
+        assert_eq!(cache.repeated,1);
+        assert!(Arc::ptr_eq(&first,&cache.plan().unwrap()));
+        assert!(cache.prepare(&records,&b,1,count));
+        assert_eq!(cache.repeated,1);
+        let h=(1,2,1,3);let t=tail(1,4);let layout=Layout::for_count(count,&t).unwrap();
+        assert_eq!(cache.copy_into(Vec::new(),h,layout,&records,&t),reference(&records,&b,h,&t).0);
+        cache.end_tick();
+        assert!(!cache.prepare(&records,&a,2,count));
+        assert_eq!(cache.repeated,1);
+    }
+
+    #[test]
     fn shared_state_frame_copy_and_scatter_preserve_exact_bytes(){
         let records:Vec<[u8;RECORD]>=(0..8000usize).map(|i|
             std::array::from_fn(|j|((i*17+j*31)%251) as u8)).collect();
@@ -267,7 +428,7 @@ mod tests{
                 at+=k+3;left-=k;
             }
             assert!(runs.len()>MAX_RUNS);
-            let mut cache=Cache::default();
+            let mut cache=Cache{reuse:ReuseMode::Off,..Cache::default()};
             let h=(17,19,42,23);let t=tail(h.2,99);
             let layout=Layout::for_count(count,&t).unwrap();
             assert!(!cache.prepare(&records,&runs,h.2,count));
@@ -294,7 +455,7 @@ mod tests{
         let records:Vec<[u8;RECORD]>=(0..2000usize).map(|i|
             std::array::from_fn(|j|((i*11+j*19)%253) as u8)).collect();
         let a=[0..3*FIT];let b=[0..2*FIT,4*FIT..5*FIT];
-        let mut cache=Cache::default();
+        let mut cache=Cache{reuse:ReuseMode::Off,..Cache::default()};
         assert!(!cache.prepare(&records,&a,17,3*FIT));
         assert!(cache.prepare(&records,&a,17,3*FIT));
         let first=cache.new_blocks;
@@ -310,7 +471,7 @@ mod tests{
     fn shared_state_rejects_unbounded_fragmentation_and_bad_counts(){
         let records=vec![[0u8;RECORD];1000];
         let runs:Vec<_>=(0..300).map(|i|2*i..2*i+1).collect();
-        let mut c=Cache::default();
+        let mut c=Cache{reuse:ReuseMode::Off,..Cache::default()};
         assert!(!c.prepare(&records,&runs,1,300));
         assert_eq!(c.new_blocks,0);
         assert!(!c.prepare(&records,&[0..300],1,301));
