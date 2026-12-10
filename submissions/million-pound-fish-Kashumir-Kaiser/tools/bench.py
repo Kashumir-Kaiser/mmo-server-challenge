@@ -52,8 +52,35 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_STATE_COUNT": "runs"
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_MEM_DEPARTURES": "reference", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon", "TIDE_FAN_SPATIAL_REBALANCE": "8", "TIDE_FAN_TILE": "64", "TIDE_FAN_AFFINE_JOBS": "borrowed", "TIDE_WORLD_INDEX": "hash", "TIDE_GRID_LIVE": "off", "TIDE_GRID_INCREMENTAL": "reference", "TIDE_GRID_DIRTY_ROWS": "off", "TIDE_WORD_RUN_LAYOUT": "flat", "TIDE_SHARED_AOI": "0", "TIDE_GROUP_AOI": "0", "TIDE_TILE_AOI": "0", "TIDE_TILE_BULK": "steady", "TIDE_TILE_SYMMETRIC": "off", "TIDE_TILE_STATE_ORDER": "reference",
            "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_ADAPTIVE": "off", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_RING_CACHE": "off", "TIDE_TX_RING_WAKE_GATE": "off", "TIDE_TX_RING_COMPLETION_BURST": "off", "TIDE_TX_RING_READ_BURST": "off", "TIDE_TX_RING_SPARSE": "off", "TIDE_TX_RING_COALESCE": "off", "TIDE_TX_RING_FUSED_WAKE": "off", "TIDE_TX_RING_GROUP_SEND": "off", "TIDE_TX_RING_QUANTUM": "4", "TIDE_TX_RING_PUBLISH": "1", "TIDE_TX_RING_RETRY_NOTIFY": "1", "TIDE_TX_RING_DRAIN_ONCE": "off", "TIDE_TX_TICK_BARRIER": "end", "TIDE_TX_DRAIN_WAIT": "reference", "TIDE_PIN_LAYOUT": "off", "TIDE_PIN_SERVICE_CORES": "1", "TIDE_TX_DIRTY_FLUSH": "off", "TIDE_TX_RECYCLE_TRY": "off", "TIDE_TX_RECYCLE_STAGE": "off", "TIDE_TX_SHARED_CLASSES": "off", "TIDE_TX_RECYCLE_AFFINE": "off", "TIDE_TX_RECYCLE_REVERSE": "0", "TIDE_TX_REVERSE_SYNC": "tracked", "TIDE_TX_CLASS_REFILL": "8", "TIDE_TX_BATCH_CACHE": "0", "TIDE_TX_LAZY_QUEUE": "off", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_PLANNED_PACK": "off", "TIDE_TX_SHARED_STATE": "off", "TIDE_REL_ACK_FAST": "off", "TIDE_REL_ACK_OWNER": "off", "TIDE_REL_ACK_CLEAR": "off", "TIDE_REL_SCAN": "scalar", "TIDE_TX_SINGLE_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_TX_QUEUED_SCATTER": "off", "TIDE_TX_SNAPSHOT_MOVE": "off", "TIDE_TX_IOV_REUSE": "off", "TIDE_TX_DESC": "stack", "TIDE_TX_SHARED_GSO": "off", "TIDE_TX_BATCH_CLASSIFY": "off", "TIDE_TX_CONTIG_SEND": "off", "TIDE_TX_SCATTER_COMPACT": "off", "TIDE_TX_SCATTER_POOL": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_REL_EVENT_MOVE": "off", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_EVENT_MOVE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_FISH_DEADLINES": "tree", "TIDE_FISH_MEMBERS": "vec", "TIDE_FISH_DEPARTED": "tokens", "TIDE_FISH_CREW_SCRATCH": "vec", "TIDE_FISH_INVITES": "hash", "TIDE_ACCOUNT_KEYS": "text", "TIDE_PROGRESS_ROWS": "dense", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_RX_DESC_REUSE": "off", "TIDE_RX_BUFFER_LAYOUT": "full", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_RX_IDLE_INDEX": "off", "TIDE_RX_BATCH_CLOCK": "off", "TIDE_RX_READY_ONLY": "off", "TIDE_RX_FAST_FRAME": "off", "TIDE_RX_FAST_DATA": "off", "TIDE_RX_INBOX_SWAP": "off", "TIDE_RX_INBOX_BATCHES": "0", "TIDE_RX_REORDER_HINT": "off", "TIDE_GRID_PARALLEL": "0", "TIDE_WORD_FAST": "off"}
+# One source of truth for the deployed candidate. The reference registry
+# remains unchanged; named variants and --setting override the candidate.
+def load_threshold():
+    pairs = {}
+    for line in (ENTRY / "config" / "threshold.env").read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or not value or key in pairs:
+            raise ValueError(f"invalid threshold setting: {line}")
+        pairs[key] = value
+    workers = int(pairs.pop("TIDE_WORKERS"))
+    senders = int(pairs.pop("TIDE_SENDERS"))
+    if workers < 1 or senders < 0 or not set(pairs) <= set(DEFAULT):
+        raise ValueError("invalid threshold registry")
+    return pairs, workers, senders
+
+THRESHOLD, THRESHOLD_WORKERS, THRESHOLD_SENDERS = load_threshold()
 PROFILES = {
     "default": {},
+    "threshold": THRESHOLD,
+    "threshold-copy": {**THRESHOLD, "TIDE_TX_SHARED_STATE": "copy", "TIDE_TX_QUEUED_SCATTER": "off"},
+    "threshold-no-shared": {**THRESHOLD, "TIDE_TX_SHARED_STATE": "off", "TIDE_TX_QUEUED_SCATTER": "off"},
+    "threshold-no-tile": {**THRESHOLD, "TIDE_TILE_AOI": "0"},
+    "threshold-symmetric": {**THRESHOLD, "TIDE_TILE_SYMMETRIC": "on"},
+    "threshold-avx512": {**THRESHOLD, "TIDE_AOI": "avx512"},
+    "threshold-unpinned": {**THRESHOLD, "TIDE_PIN_LAYOUT": "off"},
+    "threshold-no-overlap": {**THRESHOLD, "TIDE_TX_TICK_BARRIER": "end"},
+    "threshold-control": {"TIDE_UDP_IO": THRESHOLD["TIDE_UDP_IO"], "TIDE_PIN_LAYOUT": THRESHOLD["TIDE_PIN_LAYOUT"]},
     "scalar": {"TIDE_AOI": "scalar"},
     "avx2": {"TIDE_AOI": "avx2"},
     "avx2-asm": {"TIDE_AOI": "avx2-asm"},
@@ -551,10 +578,17 @@ def run_case(args, profile, seed, out):
     bot_seed = seed ^ 0x5A17C0DE
     scmd = [str(server), "--bind", "127.0.0.1", "--port", str(args.port),
             "--ports", "16", "--terrain", str(args.terrain), "--transport", "udp"]
-    if args.workers is not None:
-        scmd += ["--workers", str(args.workers)]
-    if args.senders is not None:
-        scmd += ["--senders", str(args.senders)]
+    # Threshold profiles reproduce run.sh's eight-vCPU deployment even
+    # though this runner launches the binary directly. Explicit arguments
+    # (or the supplied saved config) still take precedence.
+    threshold = profile.startswith("threshold") or (
+        profile == "baseline" and (args.baseline_profile or "").startswith("threshold"))
+    workers = args.workers if args.workers is not None else THRESHOLD_WORKERS if threshold else None
+    senders = args.senders if args.senders is not None else THRESHOLD_SENDERS if threshold else None
+    if workers is not None:
+        scmd += ["--workers", str(workers)]
+    if senders is not None:
+        scmd += ["--senders", str(senders)]
     mode = getattr(args, "mode", "hold")
     step_secs = getattr(args, "step_secs", None)
     if step_secs is None:
@@ -688,6 +722,8 @@ def positive(s):
     return n
 
 def self_test():
+    assert PROFILES["threshold"] == THRESHOLD
+    assert THRESHOLD_WORKERS == 4 and THRESHOLD_SENDERS == 2
     s = "tick 100 online 200 fanout p99 101us candidates/tick 300 bytes/player/s 42 tx drops 0 work p95/p99 500/900us input/sim/grid/wake p99 40/50/60/10us schedule_late p99 100us work_overruns 0/100"
     a = stage_summary(s, 200, 300)
     assert a["stage_windows"] == 1 and a["median_window_grid_p99_us"] == 60

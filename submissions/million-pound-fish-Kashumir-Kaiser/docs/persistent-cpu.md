@@ -40,3 +40,8 @@ On an 8-vCPU machine reporting four two-thread groups, useful isolated trials ar
 TIDE_TX_DRAIN_WAIT=reference (default) or round. Round captures each frozen published cursor once, stores only pending lanes in a reused simulation-local vector, retires completed lanes, notifies each active sender at most once per notification epoch, spins briefly and yields thereafter. No per-poll wake RMW for every outstanding lane. It still waits for actual completion of every captured target with no early release, time limit or change to queue ownership. Applicable to both end and pre-fanout barrier locations. Compare tx-ring-overlap-control, tx-ring-drain-round, tx-ring-overlap and tx-ring-overlap-round with the same nonzero sender count. Physical layouts can use cpu-physical, cpu-split, cpu-split-two or explicit settings. Test layout and worker/sender counts separately before combining with visibility changes.
 
 Added synthetic topology tests (non-contiguous, partial SMT, invalid reciprocity, oversubscribed service roles) and a round-wait retirement test. Native Rust compilation and target-machine benchmark remain unverified.
+
+
+## Combined deployment candidate
+
+See [threshold-benchmark.md](threshold-benchmark.md) and [../config/threshold.env](../config/threshold.env). The default run.sh now applies the aggressive threshold profile; all isolated reference controls and explicit overrides remain available.
