@@ -8,6 +8,17 @@ const BLOCK_SLOTS:usize=1024;
 const PLAN_SLOTS:usize=128;
 const MAX_NEW_BLOCKS:usize=2048;
 const MAX_NEW_PLANS:usize=256;
+// Per worker and publication. Queued plans own their private blocks.
+const MAX_PRIVATE_BLOCKS: usize = 128;
+#[derive(Debug)]
+struct PartialScatter(bool);
+impl Default for PartialScatter {
+    fn default() -> Self {
+        Self(std::env::var("TIDE_TX_PARTIAL_SCATTER").as_deref() == Ok("1")
+            && Mode::configured() == Mode::Scatter)
+    }
+}
+
 const MAX_SPANS:usize=24;
 const BODY_CAP:usize=DGRAM_MAX-DATA_HDR;
 const MAX_REPEAT_RUNS:usize=128;
@@ -34,12 +45,19 @@ impl Default for ReuseMode{
     }
 }
 
-#[derive(Clone,Copy,Default,PartialEq,Eq)]
+#[derive(Clone,Copy,Default,Eq)]
 struct BlockKey{
     spans:[(u32,u32);MAX_SPANS],
     used:usize,
     count:usize,
     hash:u64,
+}
+impl PartialEq for BlockKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.count == other.count && self.used == other.used
+            && self.spans[..self.used] == other.spans[..other.used]
+    }
 }
 impl BlockKey{
     #[inline]
@@ -103,13 +121,13 @@ impl FrameBlock{
     fn payload_matches(&self,key:&BlockKey,records:&[[u8;RECORD]])->bool{
         if self.len!=STATE_HEADER+RECORD*key.count{return false;}
         let mut at=STATE_HEADER;
-        let mut equal=true;
-        key.parts(records,|part|{
-            let end=at+part.len();
-            equal&=&self.bytes[at..end]==part;
-            at=end;
-        });
-        equal&&at==self.len
+        for &(start, stop) in &key.spans[..key.used] {
+            let part = records[start as usize..stop as usize].as_flattened();
+            let end = at + part.len();
+            if &self.bytes[at..end] != part { return false; }
+            at = end;
+        }
+        at == self.len
     }
 }
 struct Entry{key:BlockKey,body:Option<Arc<FrameBlock>>,checked:u64}
@@ -146,6 +164,8 @@ pub(in crate::udp) struct Cache{
     keys:Vec<BlockKey>,
     new_blocks:usize,
     new_plans:usize,
+    partial: PartialScatter,
+    private_blocks: usize,
     reuse:ReuseMode,
     epoch:u64,
     last_runs:Vec<Range<usize>>,
@@ -169,6 +189,7 @@ impl Cache{
             for plan in &mut self.plans{*plan=None;}
         }
         self.clear_repeat();
+        self.private_blocks=0;
         self.keys.clear();self.new_blocks=0;self.new_plans=0;
     }
     fn begin(&mut self,tick:u32,records:&[[u8;RECORD]]){
@@ -255,6 +276,7 @@ impl Cache{
             }
             self.clear_repeat();
         }
+        self.last_plan = None;
         if self.make_keys(records.len(),runs,count).is_none(){return false;}
         for i in 0..self.keys.len(){
             let key=self.keys[i];self.observe(key,records,tick);
@@ -266,7 +288,28 @@ impl Cache{
         if ready&&self.reuse!=ReuseMode::Off&&runs.len()<=MAX_REPEAT_RUNS{
             self.last_runs.extend_from_slice(runs);self.last_count=Some(count);
         }
+        let missing = self.keys.len() - hits;
+        if self.partial.0 && ready && missing > 0
+            && missing <= MAX_PRIVATE_BLOCKS - self.private_blocks
+            && self.new_plans < MAX_NEW_PLANS
+        {
+            let blocks = self.keys.iter().map(|key| {
+                self.find(key).cloned().unwrap_or_else(|| {
+                    Arc::new(FrameBlock::new(key, records, tick))
+                })
+            }).collect();
+            self.private_blocks += missing;
+            self.new_plans += 1;
+            self.last_plan = Some(Arc::new(SharedBody {
+                blocks,
+                fresh_headers: self.reuse == ReuseMode::Persistent,
+            }));
+        }
         ready
+    }
+    pub(in crate::udp) fn sampled_blocks(&self) -> (usize,usize,usize) {
+        let hits = self.keys.iter().filter(|k| self.find(k).is_some()).count();
+        (hits, self.keys.len(), self.private_blocks)
     }
     // A complete plan needs no snapshot Arc, no per-client run copy and
     // only one shared ownership increment on a whole-plan hit.

@@ -11,20 +11,20 @@ const MAX_RUNS:usize=128; // per due phase, including row splits
 const MAX_CACHE_ID:u32=65_536; // cap allocations independently of churn
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
-pub(super) struct Mode(bool);
+pub(super) enum Mode { Off, Stationary, Partial }
 impl Default for Mode{
     fn default()->Self{
-        Self(match std::env::var("TIDE_VIEW_REUSE").as_deref().unwrap_or("off"){
-            "off"=>false,"stationary"=>true,
-            v=>panic!("unknown TIDE_VIEW_REUSE={v}; use off or stationary"),
-        })
+        match std::env::var("TIDE_VIEW_REUSE").as_deref().unwrap_or("off"){
+            "off"=>Self::Off,"stationary"=>Self::Stationary,"partial"=>Self::Partial,
+            v=>panic!("unknown TIDE_VIEW_REUSE={v}; use off, stationary or partial"),
+        }
     }
 }
 impl Mode{
-    pub(super) fn enabled(self)->bool{self.0}
-    pub(super) fn name(self)->&'static str{if self.0{"stationary"}else{"off"}}
+    pub(super) fn enabled(self)->bool{self != Self::Off}
+    pub(super) fn name(self)->&'static str{match self {Self::Off=>"off",Self::Stationary=>"stationary",Self::Partial=>"partial"}}
     #[cfg(test)]
-    pub(super) fn force(on:bool)->Self{Self(on)}
+    pub(super) fn force(on:bool)->Self{if on {Self::Stationary} else {Self::Off}}
 }
 
 #[inline]
@@ -54,6 +54,10 @@ pub(super) struct Geometry{
     starts:Vec<u32>,
     layout:Option<u64>,
     previous:Vec<GeometryRow>,
+    // Only lane-word starts are read. Keeping indices relative to each cell
+    // avoids a hash lookup and permits exact rebasing after distant churn.
+    word_epochs:Vec<u64>,
+    previous_word_epochs:Vec<u64>,
 }
 impl Geometry{
     pub(super) fn invalidate(&mut self){self.tick=None;}
@@ -75,6 +79,11 @@ impl Geometry{
         // Same cell-key order in both snapshots. Compare the full
         // ordered sequence of stable IDs and bit-exact coordinates,
         // not a hash, count, flag byte, or global sort offset.
+        let partial = grid.view_reuse == Mode::Partial;
+        if partial {
+            std::mem::swap(&mut self.word_epochs, &mut self.previous_word_epochs);
+            self.word_epochs.resize(grid.keys.len(), 0);
+        }
         let old=std::mem::take(&mut self.previous);
         let mut i=0;
         let mut j=0;
@@ -89,7 +98,23 @@ impl Geometry{
             if layout_changed&&bj!=j{
                 self.starts[key as usize]=u32::try_from(bj).unwrap_or(u32::MAX);
             }
-            let same=i-ai==j-bj&&(0..i-ai).all(|n|old[ai+n]==GeometryRow::new(grid,bj+n));
+            let same = if partial {
+                let mut unchanged = i-ai == j-bj;
+                for offset in (0..j-bj).step_by(LANES) {
+                    let width = LANES.min(j-bj-offset);
+                    let old_width = LANES.min((i-ai).saturating_sub(offset));
+                    let equal = old_width == width && (0..width).all(|lane|
+                        old[ai+offset+lane] == GeometryRow::new(grid,bj+offset+lane));
+                    self.word_epochs[bj+offset] = if equal {
+                        self.previous_word_epochs.get(ai+offset).copied()
+                            .filter(|&epoch| epoch != 0).unwrap_or(self.clock)
+                    } else { self.clock };
+                    unchanged &= equal;
+                }
+                unchanged
+            } else {
+                i-ai==j-bj&&(0..i-ai).all(|n|old[ai+n]==GeometryRow::new(grid,bj+n))
+            };
             if !same{self.mark(key);}
         }
         // A conservative global invalidation bounds transition cost:
@@ -117,6 +142,10 @@ impl Geometry{
     fn cell_start(&self,grid:&Grid,key:u32)->Option<usize>{
         let start=*self.starts.get(key as usize)? as usize;
         (grid.keys.get(start)==Some(&key)).then_some(start)
+    }
+    pub(super) fn word_epochs(&self, tick: u32, start: usize, end: usize) -> Option<&[u64]> {
+        if self.tick != Some(tick) { return None; }
+        self.word_epochs.get(start..end)
     }
     fn stamp(&self,p:&Player,tick:u32,common_first:bool)->Option<Stamp>{
         if self.tick!=Some(tick)||p.id>=MAX_CACHE_ID{return None;}
@@ -246,7 +275,7 @@ impl View{
         // Require one completed due refresh for EVERY subject phase.
         if plans.warmed!=(1u8<<PHASES)-1{return None;}
         let plan=&mut plans.phases[tick as usize%PHASES];
-        if !plan.replay(grid,&mut self.runs){return None;}
+        if !measure_view!(self, cached_run_ns, plan.replay(grid,&mut self.runs)){return None;}
         self.state_count=if COUNT{plan.count}else{0};
         #[cfg(test)]
         {self.reuse_hits+=1;}

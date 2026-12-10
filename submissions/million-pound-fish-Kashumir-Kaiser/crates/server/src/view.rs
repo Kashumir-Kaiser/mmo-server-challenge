@@ -5,6 +5,18 @@ use std::collections::{HashMap,HashSet};
 use std::sync::Arc;
 use tide::proto::*;
 
+// The clock is read only for the selected viewer cohort. Borrow the sample
+// after the operation so production code retains its normal field borrows.
+macro_rules! measure_view {
+    ($view:expr, $field:ident, $work:expr) => {{
+        let start = $view.tile_sample.as_ref().map(|_| std::time::Instant::now());
+        let result = $work;
+        if let Some(start) = start {
+            $view.tile_sample.as_mut().unwrap().$field += start.elapsed().as_nanos() as u64;
+        }
+        result
+    }};
+}
 mod tile;
 mod reuse;
 
@@ -2851,7 +2863,19 @@ unsafe fn word_dispatch(fast:bool,block:WordBlock,n:usize,self_id:u32,phase:usiz
 }
 
 #[derive(Default)]
+pub(crate) struct TileSample {
+    pub(crate) geometry_ns: u64,
+    pub(crate) membership_ns: u64,
+    pub(crate) info_ns: u64,
+    pub(crate) leave_ns: u64,
+    pub(crate) run_ns: u64,
+    pub(crate) cached_run_ns: u64,
+    pub(crate) departures_ns: u64,
+    pub(crate) exact_lanes: u64,
+}
+#[derive(Default)]
 pub struct View {
+    pub(crate) tile_sample: Option<Box<TileSample>>,
     pub(crate) work_hint:u64,
     // Single fanout owner; reset with View on every slot replacement.
     pub(crate) quiet_tx:crate::udp::QuietTx,
@@ -2862,9 +2886,22 @@ pub struct View {
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) state_count:usize,
     pub tail: Vec<u8>,
+    partial_masks: Option<Box<tile::PartialMasks>>,
     reuse_plans:Option<Box<reuse::Plans>>,
     #[cfg(test)]
     pub(crate) reuse_hits:usize,
+}
+impl View {
+    pub(crate) fn near_records(&self, p: &Player, grid: &Grid) -> usize {
+        self.runs.iter().flat_map(|r| r.clone()).filter(|&i| {
+            let dx = grid.xs[i] - p.x;
+            let dy = grid.ys[i] - p.y;
+            dx*dx + dy*dy <= 2500.0
+        }).count()
+    }
+    pub(crate) fn partial_counts(&self) -> (u64,u64) {
+        self.partial_masks.as_ref().map_or((0,0), |cache| cache.counts())
+    }
 }
 impl Grid {
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
@@ -3111,6 +3148,7 @@ impl View {
     #[inline]
     fn apply_geometry_mode<const COUNT:bool,const EMIT:bool>(&mut self,self_id:u32,
                       cold:&[Option<PlayerCold>],grid:&Grid,tick:u32,block:GeometryBlock) {
+        measure_view!(self, membership_ns, {
         let GeometryBlock{base,len,phase,outer,entry,use_group}=block;
         let phase=phase as usize;
         let end_at=base+len as usize;
@@ -3133,9 +3171,9 @@ impl View {
                     fresh
                 } else { known.insert(id) };
                 if fresh {
-                    grid.append_info(cold,i,&mut self.events);
+                    measure_view!(self, info_ns, grid.append_info(cold,i,&mut self.events));
                 }
-                if EMIT{append_run(&mut self.runs,i,i+1);}
+                if EMIT{measure_view!(self, run_ns, append_run(&mut self.runs,i,i+1));}
                 if COUNT{self.state_count+=1;}
             }
         } else {
@@ -3164,11 +3202,12 @@ impl View {
                 let lane = fresh.trailing_zeros() as usize;
                 fresh &= fresh - 1;
                 let i = base + lane;
-                grid.append_info(cold,i,&mut self.events);
+                measure_view!(self, info_ns, grid.append_info(cold,i,&mut self.events));
             }
-            if EMIT{append_mask(&mut self.runs,base,visible);}
+            if EMIT{measure_view!(self, run_ns, append_mask(&mut self.runs,base,visible));}
             if COUNT{self.state_count+=visible.count_ones() as usize;}
         }
+        });
     }
     pub(crate) fn build(
         &mut self,
@@ -3213,14 +3252,14 @@ impl View {
         }else{
             grid.scan_geometry(p.x,p.y,tick,|block|self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block))
         };
-        self.known[due].departures(&self.due_next, due, &mut self.left);
+        measure_view!(self, departures_ns, self.known[due].departures(&self.due_next, due, &mut self.left));
         std::mem::swap(&mut self.known[due], &mut self.due_next);
-        for ids in self.left.chunks(300) {
+        measure_view!(self, leave_ns, for ids in self.left.chunks(300) {
             let at = begin(&mut self.events, S_LEAVE);
             self.events.u32(tick).u16(ids.len() as u16);
             for id in ids { self.events.u32(*id); }
             end(&mut self.events, at);
-        }
+        });
         if grid.view_reuse.enabled(){self.reuse_finish::<COUNT>(p,grid,tick,candidates);}
         self.write_tail(p,tick);
         debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
