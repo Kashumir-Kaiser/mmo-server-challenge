@@ -77,6 +77,7 @@
 //!   TIDE_TX_LAZY_QUEUE off (default) or on (defer async replacement until next packet)
 //!   TIDE_TX_DIRECT_PACK off (default) or on (direct initialized frame writes)
 //!   TIDE_TX_PLANNED_PACK off (default) or on (preplanned quiet-reliable snapshots)
+//!   TIDE_TX_SHARED_STATE off (default), copy, or scatter (worker-local shared framed STATE bodies)
 //!   TIDE_REL_ACK_FAST off (default) or on (split-reliable frontier fast paths)
 //!   TIDE_REL_ACK_OWNER off (default) or on (single-writer release store, skip empty TX ACK read)
 //!   TIDE_REL_ACK_CLEAR off (default) or on (whole covered contiguous reliable queue)

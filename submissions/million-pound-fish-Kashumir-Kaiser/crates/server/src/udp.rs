@@ -72,6 +72,8 @@ struct UdpTuning {
     lazy_queue:bool,
     direct_pack:bool,
     planned_pack:bool,
+    #[cfg(target_os="linux")]
+    shared_state:scatter::SharedStateMode,
     queued_scatter:bool,
     snapshot_move:bool,
     iov_reuse:bool,
@@ -141,6 +143,8 @@ impl UdpTuning {
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
             planned_pack:flag("TIDE_TX_PLANNED_PACK"),
+            #[cfg(target_os="linux")]
+            shared_state:scatter::SharedStateMode::configured(),
             queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
@@ -2899,6 +2903,8 @@ struct Tx {
     sizes: SizePool,
     #[cfg(target_os="linux")]
     compact:Vec<Box<scatter::CompactPlan>>,
+    #[cfg(target_os="linux")]
+    shared_state:scatter::SharedStateCache,
     rings:Vec<Option<RingEndpoint>>,
     traffic:TrafficDelta,
 }
@@ -3057,6 +3063,20 @@ impl Tx {
         if tuning().size_classes{self.sizes.give(buf);}
         else if self.pool.len()<256{self.pool.push(buf);}
     }
+    // Inline sends previously discarded compact scatter boxes. Reuse
+    // the same producer-local pool as the asynchronous return path.
+    fn recycle_out(&mut self,buf:PacketBuf){
+        #[cfg(target_os="linux")]
+        let buf=match buf{
+            PacketBuf::ScatterCompact(mut plan) if tuning().compact_pool=>{
+                plan.reset();
+                if self.compact.len()<BATCH{self.compact.push(plan);}
+                return;
+            }
+            other=>other,
+        };
+        if let Some(buf)=buf.recycle(){self.recycle(buf);}
+    }
     #[cfg(target_os="linux")]
     fn compact_plan(&mut self,sock:usize)->Box<scatter::CompactPlan>{
         if tuning().compact_pool {
@@ -3171,7 +3191,7 @@ impl Tx {
             let (dropped,bytes)=send_batch(&sockets()[sock],&q);
             self.traffic.sent(stats,bytes,dropped);
             for o in q.drain(..){
-                if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
+                self.recycle_out(o.buf);
             }
             if cfg.lazy_queue&&self.queues[sock].capacity()==0&&q.capacity()<=2*BATCH{
                 self.queues[sock]=q;
@@ -3213,7 +3233,7 @@ impl Tx {
                     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
                     self.traffic.sent(stats,bytes,dropped);
                     for o in q.drain(..) {
-                        if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
+                        self.recycle_out(o.buf);
                     }
                     if tuning().lazy_queue&&q.capacity()<=2*BATCH{
                         self.queues[sock]=q;
@@ -3226,7 +3246,7 @@ impl Tx {
         let (dropped, bytes) = send_batch(&sockets()[sock], &q);
         self.traffic.sent(stats,bytes,dropped);
         for o in q.drain(..) {
-            if let Some(buf)=o.buf.recycle(){self.recycle(buf);}
+            self.recycle_out(o.buf);
         }
         self.queues[sock] = q;
     }
@@ -3253,6 +3273,8 @@ impl Tx {
             }
         }
         self.traffic.publish(stats);
+        #[cfg(target_os="linux")]
+        self.shared_state.end_tick();
     }
 }
 
@@ -4293,6 +4315,37 @@ pub fn send_tick(
     let hdr=(s.id,recv_next,tick,st.next_seq);
     #[cfg(not(target_os="linux"))]
     let _=queued_snapshot;
+    #[cfg(target_os="linux")]
+    if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
+        if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
+            if st.out.all_quiet(skip,tick,options.rel_scan_avx2)&&
+                TX.with(|tx|tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count)){
+                if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
+                if options.resend_hint{
+                    let wait=if skip==st.out.len(){next_wait}else{0};
+                    st.resend.record(tick,wait);
+                }
+                drop(st);
+                TX.with(|tx|{
+                    let tx=&mut *tx.borrow_mut();
+                    let shared=if options.shared_state==scatter::SharedStateMode::Scatter{
+                        tx.shared_state.plan()
+                    }else{None};
+                    let buf=if let Some(body)=shared{
+                        let mut plan=tx.compact_plan(s.sock);
+                        plan.fill_shared(hdr,layout,body,unrel);
+                        PacketBuf::ScatterCompact(plan)
+                    }else{
+                        let need=if options.size_classes{layout.total}else{0};
+                        let buf=tx.buf(s.sock,need);
+                        PacketBuf::Own(tx.shared_state.copy_into(buf,hdr,layout,records,unrel))
+                    };
+                    tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
+                });
+                return layout.total as u64;
+            }
+        }
+    }
     #[cfg(target_os="linux")]
     if (options.scatter&&async_senders()==0||
         queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&st.out.all_quiet(skip,tick,options.rel_scan_avx2) {
