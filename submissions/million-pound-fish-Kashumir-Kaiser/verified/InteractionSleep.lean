@@ -233,4 +233,37 @@ theorem current_header_shared_payload {α : Type}
     header ++ oldPayload = header ++ newPayload := by
   simp [equal]
 
+-- When a queue is empty there is no sequence that can need an ACK
+-- removal or retransmission. A pure next-sequence read is sufficient.
+theorem empty_queue_no_due {α : Type} (due : α → Bool) :
+    ([] : List α).filter due = [] := by rfl
+
+-- No new reliable events and no changed ACK frontier, combined with a
+-- conservative bound on the earliest resend, imply unchanged queue
+-- membership and no sends. These are the native certificate premises.
+theorem quiet_deadline_no_resend (age elapsed interval : Nat)
+    (quiet : age + elapsed < interval) : ¬ interval ≤ age + elapsed := by omega
+
+theorem same_ack_removal_fixed {α : Type} (seq : α → Nat)
+    (queue : List α) (ack : Nat) :
+    (queue.filter (fun m => decide (ack ≤ seq m))).filter
+      (fun m => decide (ack ≤ seq m)) =
+      queue.filter (fun m => decide (ack ≤ seq m)) := by
+  induction queue with
+  | nil => rfl
+  | cons h t ih =>
+    by_cases kept : ack ≤ seq h
+    · simp [List.filter, kept, ih]
+    · simp [List.filter, kept, ih]
+
+-- The ordered pending index can stop at its first young opening:
+-- all later openings are no older, so none is eligible for expiry.
+theorem later_opening_not_due (first later now limit : Nat)
+    (ordered : first ≤ later) (young : now-first < limit) :
+    now-later < limit := by omega
+
+theorem opening_cutoff_exact (opened now limit : Nat)
+    (positive : 0 < limit) (enough : limit ≤ now) :
+    now-opened ≥ limit ↔ opened ≤ now-limit := by omega
+
 end MpfSleep

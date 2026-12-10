@@ -2853,6 +2853,8 @@ unsafe fn word_dispatch(fast:bool,block:WordBlock,n:usize,self_id:u32,phase:usiz
 #[derive(Default)]
 pub struct View {
     pub(crate) work_hint:u64,
+    // Single fanout owner; reset with View on every slot replacement.
+    pub(crate) quiet_tx:crate::udp::QuietTx,
     known: [Membership; PHASES],
     due_next: Membership,
     left: Vec<u32>,

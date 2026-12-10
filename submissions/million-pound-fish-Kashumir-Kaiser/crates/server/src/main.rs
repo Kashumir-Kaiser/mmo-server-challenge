@@ -106,6 +106,8 @@
 //!   TIDE_TX_SCATTER_POOL off (default) or on (reuse compact boxes with sharded TX pools)
 //!   TIDE_NET_STATS_BATCH off (default) or on (owner-local traffic diagnostics)
 //!   TIDE_TX_RESEND_HINT off (default) or on (skip quiet reliable prefixes)
+//!   TIDE_TX_QUIET off (default), empty, or deadline (split-reliable owner-local queue certificate)
+//!   TIDE_PENDING_EXPIRY scan (default) or indexed (application handshake opening-time index)
 //!   TIDE_FISH_RECYCLE off (default) or on (reuse fishery reply storage)
 //!   TIDE_FISH_EVENT_MOVE off (default) or on (swap eligible fish reply into an empty view event stream)
 //!   TIDE_FISH_SESSIONS hash (default) or paged (direct account session directory)

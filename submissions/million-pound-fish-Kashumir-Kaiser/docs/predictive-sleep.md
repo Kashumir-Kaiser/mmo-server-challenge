@@ -323,3 +323,64 @@ changed packet payloads and fresh headers across ticks. Added Lean
 lemmas describe deterministic encoding, sparse patch completeness and
 new-header concatenation with unchanged payload. No native compiler,
 Lean proof execution or benchmark run was available during editing.
+
+
+## Phase 7: predictive reliable-queue and handshake maintenance
+
+The existing threshold profile already uses TIDE_RX_IDLE_INDEX=on,
+TIDE_RX_LAZY_LIMITS=on and TIDE_TX_RESEND_HINT=on. Do not replace their
+working idle deadlines, receive rate epochs or resend-prefix bound
+with additional per-player timers.
+
+TIDE_TX_QUIET=off (control), empty, or deadline:
+
+- One 16-byte owner-local certificate in each View. Only split-reliable
+  RX is eligible: it never reads/mutates the send-owned SessState.
+  View is exclusively owned throughout fanout, one invocation per
+  live session per tick; slot replacement resets View and certificate.
+  The locked path records the reliable next sequence after publishing
+  the frontier. Empty queue + no new event/broadcast/reliable bytes
+  + consecutive tick implies no ACK removal or resend work at all.
+  Do not lock SessState, read peer_ack, scan the queue, or republish
+  an unchanged reliable frontier. Read the current recv_next for
+  every header and use the original packet paths.
+- Deadline additionally permits a nonempty queue if the existing
+  resend hint certifies the entire prefix and the observed cumulative
+  ACK is identical to the already applied ACK. Decrement the remaining
+  bound only for consecutive ticks. At a reached deadline, a new
+  reliable message, a changed ACK, or a tick gap, invalidate and use
+  the locked reference. This does not postpone ACK cleanup when an
+  ACK advances, retransmission, or new event transmission.
+- No new concurrent mutable access, unsafe code, payload caching or
+  per-session atomic. In split mode the world/fanout is the only
+  SessState writer; the feature depends on that ownership contract.
+  Non-split mode always uses the existing mutex path. Deadline mode
+  also needs the existing resend hint to certify nonempty queues.
+  A quiet hit leaves the old hint conservative; wrap sentinel handling
+  restores the reference at the next nonempty check.
+- The wire header, state count, current snapshot and TICK_END remain
+  live. Scatter, shared, owned and reliable packet paths preserve
+  ordering. The owned allocation-size hint can omit the non-due
+  reliable bytes; this is capacity only, never a packet length limit.
+
+TIDE_PENDING_EXPIRY=scan (control) or indexed:
+one ordered opening timestamp per pending connection, removed on HELLO,
+close or replacement. At the existing 20-tick sweep, expire only the
+prefix opened at least 100 ticks ago. No stale timers accumulate. Expired independent peers are marked in
+opening-time/connection-ID order rather than hash iteration order.
+The index falls back to wrapping age comparison when the world tick
+wraps. Since normal UDP handshakes are short, this is likely a smaller
+gain than reliable quiet bypass; no new expiry cadence is introduced.
+
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_TX_QUIET=empty
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_TX_QUIET=deadline
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_PENDING_EXPIRY=indexed
+
+Check fanout p99 during stationary crowds and ACK/loss/churn-heavy
+intervals. Queue lock removal is not transmission removal. The
+original defaults and threshold settings remain unchanged. Added
+native differential models for ACK changes, actual emitted reliable
+bytes, resend boundaries, loss, missing ticks, wrap and handshake
+replacement/expiry, plus conditional integer/list Lean lemmas.
+Native compilation, proof checking and benchmark results remain
+unverified in the editing environment.

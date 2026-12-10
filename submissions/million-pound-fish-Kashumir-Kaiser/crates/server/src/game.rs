@@ -663,6 +663,63 @@ impl LiveSlots {
     }
 }
 
+// Pending TCP/UDP application handshakes are authoritative in this
+// map. Optionally maintain one ordered opening timestamp per pending
+// conn. Success, close and replacement remove the same entry, not a
+// stale heap record. The original once-per-20-ticks cadence remains.
+struct PendingHandshakes{
+    entries:HashMap<u32,(Peer,u32)>,
+    opened:Option<std::collections::BTreeSet<(u32,u32)>>,
+    last_sweep:Option<u32>,
+}
+impl PendingHandshakes{
+    fn configured()->Self{
+        let indexed=match std::env::var("TIDE_PENDING_EXPIRY").as_deref().unwrap_or("scan"){
+            "scan"=>false,"indexed"=>true,
+            v=>panic!("unknown TIDE_PENDING_EXPIRY={v}; use scan or indexed"),
+        };
+        Self::new(indexed)
+    }
+    fn new(indexed:bool)->Self{
+        Self{entries:HashMap::new(),opened:indexed.then(std::collections::BTreeSet::new),last_sweep:None}
+    }
+    fn insert(&mut self,conn:u32,peer:Peer,tick:u32){
+        let old=self.entries.insert(conn,(peer,tick));
+        if let Some(opened)=self.opened.as_mut(){
+            if let Some((_,at))=old{assert!(opened.remove(&(at,conn)));}
+            assert!(opened.insert((tick,conn)));
+        }
+    }
+    fn remove(&mut self,conn:&u32)->Option<(Peer,u32)>{
+        let entry=self.entries.remove(conn)?;
+        if let Some(opened)=self.opened.as_mut(){assert!(opened.remove(&(entry.1,*conn)));}
+        Some(entry)
+    }
+    fn expire(&mut self,tick:u32){
+        // The ordered index uses the ordinary monotonically increasing
+        // tick domain. At the u32 wrap, switch to the wrapping reference
+        // predicate permanently (never misorder a live opening).
+        if self.last_sweep.is_some_and(|last|tick<last){self.opened=None;}
+        self.last_sweep=Some(tick);
+        if let Some(opened)=self.opened.as_mut(){
+            if let Some(cutoff)=tick.checked_sub(100){
+                while let Some(&(at,conn))=opened.first(){
+                    if at>cutoff{break;}
+                    opened.pop_first();
+                    let (peer,actual)=self.entries.remove(&conn).expect("pending deadline");
+                    debug_assert_eq!(actual,at);
+                    peer.kill();
+                }
+            }
+        }else{
+            self.entries.retain(|_,(peer,at)|{
+                if tick.wrapping_sub(*at)<100{return true;}
+                peer.kill();false
+            });
+        }
+    }
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
@@ -690,7 +747,7 @@ pub struct World {
     views: Vec<View>,
     free: Vec<usize>,
     next_id: u32,
-    pending: HashMap<u32, (Peer, u32)>,
+    pending: PendingHandshakes,
     conn: SlotIndex,
     ids: SlotIndex,
     broadcast: Vec<u8>,
@@ -787,7 +844,7 @@ impl World {
             views: vec![],
             free: vec![],
             next_id: 1,
-            pending: HashMap::new(),
+            pending: PendingHandshakes::configured(),
             conn: SlotIndex::new(world_index),
             ids: SlotIndex::new(world_index),
             broadcast: vec![],
@@ -848,7 +905,7 @@ impl World {
     fn event(&mut self, event: NetEv) {
         match event {
             NetEv::Open { conn, shared } => {
-                self.pending.insert(conn, (shared, self.tick));
+                self.pending.insert(conn,shared,self.tick);
             }
             NetEv::Close { conn } => {
                 self.pending.remove(&conn);
@@ -1020,13 +1077,7 @@ impl World {
     }
     fn simulate(&mut self) {
         if self.tick % 20 == 0 {
-            self.pending.retain(|_, (p, t)| {
-                if self.tick - *t < 100 {
-                    return true;
-                }
-                p.kill();
-                false
-            })
+            self.pending.expire(self.tick);
         }
         let map=&self.map;
         let movement=self.movement;
@@ -1150,6 +1201,7 @@ impl World {
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
+                        &mut v.quiet_tx,
                         &mut v.events,
                         &chunks,
                         &[],
@@ -1323,6 +1375,40 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
 mod tests {
     use super::*;
     use crate::net::ConnShared;
+    #[test]
+    fn pending_deadlines_match_scan_for_replacement_close_and_tick_wrap(){
+        let mut a=PendingHandshakes::new(false);
+        let mut b=PendingHandshakes::new(true);
+        let mut rng=SplitMix64(0x5e44);
+        let mut peers=Vec::new();
+        let mut tick=u32::MAX-1000;
+        for step in 0..2000{
+            tick=tick.wrapping_add(1);
+            for _ in 0..rng.below(8){
+                let conn=rng.below(300);
+                if rng.below(3)==0{
+                    let x=a.remove(&conn);let y=b.remove(&conn);
+                    assert_eq!(x.map(|(_,t)|t),y.map(|(_,t)|t));
+                }else{
+                    let x=Arc::new(ConnShared{out:Default::default(),kill:Default::default()});
+                    let y=Arc::new(ConnShared{out:Default::default(),kill:Default::default()});
+                    a.insert(conn,Peer::Tcp(x.clone()),tick);
+                    b.insert(conn,Peer::Tcp(y.clone()),tick);
+                    peers.push((x,y));
+                }
+            }
+            if tick%20==0{
+                a.expire(tick);b.expire(tick);
+                assert_eq!(a.entries.len(),b.entries.len(),"step={step}");
+                for (conn,(_,at)) in &a.entries{assert_eq!(b.entries.get(conn).map(|e|e.1),Some(*at));}
+                for (x,y) in &peers{
+                    assert_eq!(x.kill.load(Ordering::Relaxed),y.kill.load(Ordering::Relaxed));
+                }
+                if let Some(index)=&b.opened{assert_eq!(index.len(),b.entries.len());}
+            }
+        }
+    }
+
     #[test]
     fn event_spatial_grid_matches_scan_with_turns_boundaries_and_reuse(){
         for mode in [spatial_index::Mode::Event,spatial_index::Mode::Horizon]{
