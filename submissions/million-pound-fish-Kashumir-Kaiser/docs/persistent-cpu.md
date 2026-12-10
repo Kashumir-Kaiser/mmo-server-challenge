@@ -27,3 +27,16 @@ Physical-core placement and further fused kernels are separate follow-ups. No as
 Correctness: cargo test --release --locked --manifest-path submissions/million-pound-fish-Kashumir-Kaiser/Cargo.toml -p tide-server spatial_owned
 
 Added stable radix, unchanged schedule reuse, per-slot uniqueness and worker ownership tests. Native compile and official benchmark not executed here.
+
+
+## SMT-aware CPU placement and round completion barrier
+
+TIDE_PIN_LAYOUT=off (default), physical, or split. Automatic layouts are opt-in and cannot be combined with nonempty manual TIDE_PIN_* CPU lists. Use the inherited sched_getaffinity mask and each allowed CPU's Linux sysfs thread_siblings_list. Intersect and validate reciprocal sibling groups. Never assume CPU IDs are contiguous or that adjacent IDs are physical siblings. If topology is unavailable or inconsistent, fail with an explicit message instead of silently guessing. Guest topology may not reveal actual host placement.
+
+physical: fan CPUs are primary-first across physical core groups, then additional siblings. Service roles use the remaining logical CPUs; if fans consume the entire inherited mask, service roles share fan CPUs. split: reserve the last TIDE_PIN_SERVICE_CORES whole sibling groups (default 1) for simulation, send, receive and fish. Fan workers must fit remaining logical CPUs. Both service modes allocate role CPU lists by currently assigned logical thread counts, with modulo reuse when oversubscribed. Startup logs the actual mask, topology, per-role lists and logical thread occupancy. No scheduling privileges, RT policy, or affinity outside the inherited mask.
+
+On an 8-vCPU machine reporting four two-thread groups, useful isolated trials are 4 fan / 2 receive / 1 send with physical, and 4 or 5 fan / 2 receive / 1 send with split. Also test 4 fan / 2 receive / 1 send with two reserved physical groups; 4 fan is then the maximum. These are test candidates, not claimed best settings. Keep bot CPU allocation and official network rules unchanged. If the actual topology differs, use the actual reported group count rather than these examples.
+
+TIDE_TX_DRAIN_WAIT=reference (default) or round. Round captures each frozen published cursor once, stores only pending lanes in a reused simulation-local vector, retires completed lanes, notifies each active sender at most once per notification epoch, spins briefly and yields thereafter. No per-poll wake RMW for every outstanding lane. It still waits for actual completion of every captured target with no early release, time limit or change to queue ownership. Applicable to both end and pre-fanout barrier locations. Compare tx-ring-overlap-control, tx-ring-drain-round, tx-ring-overlap and tx-ring-overlap-round with the same nonzero sender count. Physical layouts can use cpu-physical, cpu-split, cpu-split-two or explicit settings. Test layout and worker/sender counts separately before combining with visibility changes.
+
+Added synthetic topology tests (non-contiguous, partial SMT, invalid reciprocity, oversubscribed service roles) and a round-wait retirement test. Native Rust compilation and target-machine benchmark remain unverified.

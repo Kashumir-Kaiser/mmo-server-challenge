@@ -61,6 +61,7 @@ struct UdpTuning {
     ring_retry_notify:usize,
     ring_drain_once:bool,
     ring_tick_overlap:bool,
+    ring_drain_round:bool,
     dirty_flush:bool,
     recycle_try:bool,
     recycle_stage:bool,
@@ -168,6 +169,10 @@ impl UdpTuning {
             ring_tick_overlap:match std::env::var("TIDE_TX_TICK_BARRIER").as_deref().unwrap_or("end"){
                 "end"=>false,"pre-fanout"=>true,
                 v=>panic!("unknown TIDE_TX_TICK_BARRIER={v}; use end or pre-fanout"),
+            },
+            ring_drain_round:match std::env::var("TIDE_TX_DRAIN_WAIT").as_deref().unwrap_or("reference"){
+                "reference"=>false,"round"=>true,
+                v=>panic!("unknown TIDE_TX_DRAIN_WAIT={v}; use reference or round"),
             },
             dirty_flush:flag("TIDE_TX_DIRTY_FLUSH"),
             recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
@@ -1322,12 +1327,61 @@ fn ring_worker(mut lanes:Vec<Consumer<SendBatch>>,wake:Arc<RingWake>,st:Arc<NetS
         }
     }
 }
+#[derive(Clone,Copy)]
+struct DrainTarget{sender:usize,lane:usize,target:usize}
+thread_local!{
+    static DRAIN_TARGETS:RefCell<Vec<DrainTarget>>=const{RefCell::new(Vec::new())};
+}
+
+// All targets were captured after joining every producer. Retire only
+// lanes whose actual completion (not read cursor) has reached the target.
+// Notify each still-pending sender once per stalled notification epoch,
+// not once per lane per poll. A short spin avoids a scheduler handoff
+// for a just-finishing syscall; yield thereafter on shared SMT cores.
+fn drain_rounds(pending:&mut Vec<DrainTarget>,
+                completed:impl Fn(DrainTarget)->bool,notify:impl Fn(usize)){
+    let mut stalled=0usize;
+    while !pending.is_empty(){
+        let old=pending.len();
+        pending.retain(|&p|!completed(p));
+        if pending.is_empty(){break;}
+        if pending.len()!=old{stalled=0;}
+        if stalled%64==0{
+            // Capture order is sender-major; retain preserves it.
+            let mut last=None;
+            for p in pending.iter(){
+                if last!=Some(p.sender){notify(p.sender);last=Some(p.sender);}
+            }
+        }
+        if stalled<8{std::hint::spin_loop();}
+        else{std::thread::yield_now();}
+        stalled=stalled.wrapping_add(1);
+    }
+}
+
 fn drain_rings() {
     if let Some(senders)=RING_SENDERS.get() {
         // Fan-out is joined and all worker batches flushed first. A
         // viewer may migrate between producers on the next tick, so wait
         // for completion (not just pop) before publishing that next tick.
         let cfg=tuning();
+        if cfg.ring_drain_round{
+            DRAIN_TARGETS.with(|storage|{
+                let mut pending=storage.borrow_mut();
+                pending.clear();
+                for (sender,s) in senders.iter().enumerate(){
+                    for (lane,p) in s.progress.iter().enumerate(){
+                        let target=p.published();
+                        if !p.completed_through(target){
+                            pending.push(DrainTarget{sender,lane,target});
+                        }
+                    }
+                }
+                drain_rounds(&mut pending,|p|senders[p.sender].progress[p.lane].completed_through(p.target),
+                    |sender|senders[sender].wake.notify(cfg.ring_wake_gate));
+            });
+            return;
+        }
         for s in senders {
             if cfg.ring_drain_once{
                 // No producer can publish after the joined fan-out
@@ -1691,6 +1745,12 @@ fn recycle_pool(sock:usize)->Option<&'static Mutex<RecyclePool>> {
     pools.get(sock%pools.len())
 }
 
+pub(crate) fn io_groups(count:usize)->usize{
+    let groups=std::env::var("TIDE_UDP_IO").ok()
+        .map(|s|s.parse::<usize>().expect("TIDE_UDP_IO integer")).unwrap_or(count);
+    assert!(groups>0&&groups<=count,"TIDE_UDP_IO must be 1..=UDP port count");
+    groups
+}
 pub fn start(
     bind: &str,
     ports: std::ops::Range<u16>,
@@ -1723,7 +1783,7 @@ pub fn start(
     if senders > 0 {
         let cfg=tuning();
         let ring=cfg.ring_capacity;
-        eprintln!("udp tick barrier={} (ring overlap={})",if cfg.ring_tick_overlap&&ring!=0{"pre-fanout"}else{"end"},cfg.ring_tick_overlap&&ring!=0);
+        eprintln!("udp tick barrier={} (ring overlap={}) drain_wait={}",if cfg.ring_tick_overlap&&ring!=0{"pre-fanout"}else{"end"},cfg.ring_tick_overlap&&ring!=0,if cfg.ring_drain_round{"round"}else{"reference"});
         let reverse=cfg.recycle_reverse!=0&&cfg.sharded_pool&&ring!=0;
         let affine=cfg.recycle_affine&&cfg.sharded_pool&&ring!=0&&!reverse;
         if cfg.sharded_pool&&!affine&&!reverse {
@@ -1824,9 +1884,7 @@ pub fn start(
         .map_err(|_| std::io::Error::other("udp already started"))?;
     let secret=RandomState::new();
     let count=clones.len();
-    let groups=std::env::var("TIDE_UDP_IO").ok()
-        .map(|s|s.parse::<usize>().expect("TIDE_UDP_IO integer")).unwrap_or(count);
-    assert!(groups>0&&groups<=count,"TIDE_UDP_IO must be 1..=UDP port count");
+    let groups=io_groups(count);
     let mut assignments:Vec<Vec<(usize,UdpSocket)>>=(0..groups).map(|_|Vec::new()).collect();
     for (i,sock) in clones.into_iter().enumerate() {
         assignments[i%groups].push((i,sock));
@@ -5292,6 +5350,29 @@ mod packing_tests {
         assert!(pairs[7].1.consume(|x|assert_eq!(x,(7,0))));
     }
 
+    #[test]
+    fn round_drain_waits_for_completion_on_every_lane_and_sender(){
+        use std::cell::Cell;
+        // Simulate independently finishing lanes; repeated checks must
+        // retire only those completed through their captured target.
+        let mut pending=vec![
+            DrainTarget{sender:0,lane:0,target:4},
+            DrainTarget{sender:0,lane:1,target:9},
+            DrainTarget{sender:1,lane:0,target:3},
+        ];
+        let polls=Cell::new([0usize;3]);
+        let notifications=Cell::new([0usize;2]);
+        drain_rounds(&mut pending,|p|{
+            let index=if p.sender==0{p.lane}else{2};
+            let mut n=polls.get();n[index]+=1;polls.set(n);
+            n[index]>=p.target
+        },|sender|{
+            let mut n=notifications.get();n[sender]+=1;notifications.set(n);
+        });
+        assert!(pending.is_empty());
+        assert_eq!(polls.get(),[4,9,3]);
+        assert!(notifications.get().into_iter().all(|n|n>=1&&n<9));
+    }
     #[test]
     fn ring_wake_gate_handles_publication_before_and_after_arm(){
         // Deterministic race-order cases plus a two-thread handshake.

@@ -68,6 +68,7 @@
 //!   TIDE_TX_RING_RETRY_NOTIFY 1..1024 (default 1), notify every N full-ring retries
 //!   TIDE_TX_RING_DRAIN_ONCE off (default) or on (fixed published targets after joined fan-out)
 //!   TIDE_TX_TICK_BARRIER end (default) or pre-fanout (bounded previous-tick ring overlap)
+//!   TIDE_TX_DRAIN_WAIT reference (default) or round (retire completed lanes, coalesce notifications)
 //!   TIDE_TX_DIRTY_FLUSH off (default) or on (exact nonempty socket mask up to 64 ports)
 //!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)
 //!   TIDE_TX_RECYCLE_STAGE off (default) or on (extract recycle ownership before sharded pool lock)
@@ -129,6 +130,8 @@
 //!   TIDE_RX_BUDGET grouped receiver datagrams per port/pass (64..8192, default 256)
 //!   TIDE_RX_POLL_MS idle poll timeout (1..20 ms, default 20)
 //!   TIDE_PIN_{FAN,IO,SEND,SIM,FISH} optional Linux CPU lists (default unpinned)
+//!   TIDE_PIN_LAYOUT off (default), physical (primary-first SMT) or split (reserve whole service cores)
+//!   TIDE_PIN_SERVICE_CORES number of physical core groups reserved in split mode (default 1)
 //!   TIDE_WORKERS / TIDE_SENDERS defaults for --workers / --senders
 //!   HOTSPOT_SEED  u64 seed for the core hotspot path (required by the rules; default 1; FRENZY_SEED also accepted)
 //!   --bind ADDR   default 0.0.0.0
@@ -254,7 +257,8 @@ fn main() {
 
     raise_fd_limit();
     crate::training::init();
-    affinity::init();
+    let io_threads=if udp{udp::io_groups(nports as usize)}else{io};
+    affinity::init(workers,io_threads,if udp{senders}else{0});
     rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .thread_name(|i| format!("fan-{i}"))
