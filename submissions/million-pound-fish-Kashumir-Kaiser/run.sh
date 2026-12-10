@@ -3,10 +3,11 @@ set -eu
 cd "$(dirname "$0")"
 
 # The scoring entrypoint uses the same explicit candidate as bench.py.
-# Set TIDE_PROFILE=reference for the previous unconfigured server;
-# any exported TIDE_* value overrides a candidate default.
+# TIDE_PROFILE=previous restores the preceding official runtime settings.
+# TIDE_PROFILE=reference leaves the server unconfigured. Explicit exported
+# TIDE_* values override either profile; all clients use the same path.
 case "${TIDE_PROFILE:-threshold}" in
-    threshold)
+    threshold|previous|production)
         # CI/dev hosts may have a smaller inherited CPU set than the
         # official machine. Do not oversubscribe the fan affinity list
         # or require BMI2 on a portable non-x86 host.
@@ -33,10 +34,10 @@ case "${TIDE_PROFILE:-threshold}" in
                     fi
                     ;;
             esac
-        done < config/threshold.env
+        done < "config/${TIDE_PROFILE:-threshold}.env"
         ;;
     reference) ;;
-    *) echo "Unknown TIDE_PROFILE: $TIDE_PROFILE (use threshold or reference)" >&2; exit 2 ;;
+    *) echo "Unknown TIDE_PROFILE: $TIDE_PROFILE (use threshold, production, previous or reference)" >&2; exit 2 ;;
 esac
 echo "launch profile=${TIDE_PROFILE:-threshold} workers=${TIDE_WORKERS:-auto} senders=${TIDE_SENDERS:-0} io=${TIDE_UDP_IO:-16}" >&2
 exec ./target/release/tide-server --port "${PORT:-7000}" --terrain terrain.txt

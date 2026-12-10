@@ -3,6 +3,7 @@
 use serde::Deserialize;
 use std::sync::OnceLock;
 pub const COUNT:usize=7;
+#[cfg(any(test, feature = "devtools"))]
 const ALL:u8=(1<<COUNT)-1;
 #[derive(Clone,Copy,Debug,Default,Deserialize)]
 #[serde(default)]
