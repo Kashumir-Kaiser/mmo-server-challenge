@@ -27,7 +27,8 @@
 //!   TIDE_MEM_DEPARTURES reference (default) or direct (layout-specialized set difference)
 //!   TIDE_CELL_BOUNDS off (default), on (cell bands), or subcell (tighter 5-unit bands)
 //!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region
-//!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, simd-parallel, persistent, or persistent-parallel
+//!   TIDE_SIM_ITER scan (default), active, adaptive, sleeping, parallel, simd, simd-parallel, persistent, or persistent-parallel
+//!   TIDE_INTERACTION_MAP off (default) or on (build-time conservative static interaction masks)
 //!   TIDE_FANOUT rayon (default), fine, weighted, spatial, affine, affine-balanced, or spatial-owned
 //!   TIDE_FAN_SPATIAL_REBALANCE 4/8(default)/16/32 ticks (spatial-owned weighted cut checks)
 //!   TIDE_FAN_TILE affine viewer tile size 16/32/64/128/256 (default 64)
@@ -190,6 +191,7 @@ mod skiff;
 mod skills;
 mod bosses;
 mod harbor;
+mod interaction_map;
 mod game;
 mod net;
 mod udp;

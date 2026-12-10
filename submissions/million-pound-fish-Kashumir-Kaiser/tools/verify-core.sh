@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+(cd verified && lean InteractionSleep.lean)
 (cd verified && lean --run CoreRules.lean) > "$tmp/core_rules.h"
 cmp verified/core_rules.h "$tmp/core_rules.h"
 python3 - "$tmp/core_rules.h" <<'PY'

@@ -19,3 +19,15 @@ The rectangle acceptance/rejection lemmas establish the squared-distance
 inequalities given valid nonnegative component bounds. They do not prove the
 Rust f32 cell assignment or IEEE-754 monotonicity assumptions; the native
 boundary and end-to-end visibility differential tests cover those separately.
+
+## Static capability and sleeping proofs
+
+`InteractionSleep.lean` models closed-cell overlap, distance-label path
+bounds, conservative wake times and deterministic fixed points. The build
+script generates the 16-bit capability map and capped eight-neighbor distance
+fields directly from the same JSON catalogs as gameplay. It checks the
+zero-source and neighbor-label certificate before writing the artifacts.
+Lean is not invoked during server execution or required to build the server.
+The proofs are integer abstractions; they do not formally refine the native
+f32 code or prove the completeness of all gameplay catalogs. Native boundary
+checks and differential tests remain necessary. Run the same verify script.

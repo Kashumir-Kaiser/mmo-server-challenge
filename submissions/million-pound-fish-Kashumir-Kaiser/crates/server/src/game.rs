@@ -93,26 +93,28 @@ impl Movers {
 }
 
 #[derive(Clone,Copy,Debug)]
-enum SimIteration { Scan, Active, Adaptive, Parallel, Simd, SimdParallel, Persistent, PersistentParallel }
+enum SimIteration { Scan, Active, Adaptive, Sleeping, Parallel, Simd, SimdParallel, Persistent, PersistentParallel }
 impl Default for SimIteration {
     fn default()->Self {
         match std::env::var("TIDE_SIM_ITER").as_deref().unwrap_or("scan") {
             "scan"=>Self::Scan,"active"=>Self::Active,"adaptive"=>Self::Adaptive,
+            "sleeping"=>if cfg!(feature="devtools"){Self::Active}else{Self::Sleeping},
             "parallel"=>Self::Parallel,"simd"=>Self::Simd,"simd-parallel"=>Self::SimdParallel,
             "persistent"=>Self::Persistent,"persistent-parallel"=>Self::PersistentParallel,
-            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive, parallel, simd, simd-parallel, persistent or persistent-parallel"),
+            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive, sleeping, parallel, simd, simd-parallel, persistent or persistent-parallel"),
         }
     }
 }
 impl SimIteration {
-    fn indexed(self)->bool {matches!(self,Self::Active|Self::Adaptive)}
+    fn indexed(self)->bool {matches!(self,Self::Active|Self::Adaptive|Self::Sleeping)}
+    fn sleeping(self)->bool {matches!(self,Self::Sleeping)}
     fn persistent(self)->bool {matches!(self,Self::Persistent|Self::PersistentParallel)}
     fn simd(self)->bool {matches!(self,Self::Simd|Self::SimdParallel)|self.persistent()}
     fn parallel(self)->bool {matches!(self,Self::Parallel|Self::SimdParallel|Self::PersistentParallel)}
     fn use_index(self,active:usize,slots:usize)->bool {
         // A/B heuristic, not a measured crossover: indirect writes win
         // only if they skip enough of the contiguous player scan.
-        matches!(self,Self::Active) ||
+        matches!(self,Self::Active|Self::Sleeping) ||
             matches!(self,Self::Adaptive)&&active<=slots/3
     }
 }
@@ -869,9 +871,14 @@ impl World {
         let out = &mut self.views[slot].events;
         match msg {
             CMsg::Move { seq, dx, dy } => {
-                p.dir = unit_dir(dx, dy);
+                let dir=unit_dir(dx,dy);
+                // The authoritative direction (and seq) remains unchanged by
+                // sleeping. An identical input cannot wake a fixed point.
+                let wake=self.sim_iteration.indexed()&&(!self.sim_iteration.sleeping()||
+                    (dir.0.to_bits(),dir.1.to_bits())!=(p.dir.0.to_bits(),p.dir.1.to_bits()));
+                p.dir=dir;
                 if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
-                if self.sim_iteration.indexed(){self.movers.set(slot,p.dir!=(0.,0.));}
+                if wake{self.movers.set(slot,p.dir!=(0.,0.));}
                 p.seq = seq;
                 if (p.armed||p.role!=0) && p.dir != (0., 0.) {
                     self.fish.inputs.push(Input::Leave(p.id));
@@ -905,6 +912,7 @@ impl World {
                     p.armed = false;
                     p.role = 0;
                     p.layer = layer;
+                    if self.sim_iteration.sleeping(){self.movers.set(slot,p.dir!=(0.,0.));}
                     if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
                 }
             }
@@ -979,8 +987,11 @@ impl World {
                     .and_then(|id| self.ids.get(&id))
                     .and_then(|s| self.players[s].as_ref())
                     .map(Player::place);
-                let shoal =
-                    (place.x - self.big.x as f32).hypot(place.y - self.big.y as f32) <= 200.;
+                // Only an ordinary surface cast reads the global shoal.
+                // Shop, inventory, quest, boss and social commands never do.
+                let shoal = place.layer!=2 && matches!(&action,
+                    crate::fish::Action::Cast | crate::fish::Action::CastAccess{boss:None,species:None,window:None,..})
+                    && (place.x - self.big.x as f32).hypot(place.y - self.big.y as f32) <= 200.;
                 self.fish
                     .inputs
                     .push(Input::Act(id, place, target, action, shoal));
@@ -1002,7 +1013,20 @@ impl World {
         let map=&self.map;
         let movement=self.movement;
         let table=&self.axis_table;
-        if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()) {
+        if self.sim_iteration.sleeping() {
+            // Static terrain and an unchanged normalized direction make an
+            // exact blocked step a fixed point. Do not scan sleeping slots.
+            // A swap removal leaves the next unvisited slot at index i.
+            let mut i=0;
+            while i<self.movers.dense.len(){
+                let slot=self.movers.dense[i];
+                let p=self.players[slot].as_mut().expect("active movement slot");
+                debug_assert_ne!(p.dir,(0.,0.));
+                let old=(p.x.to_bits(),p.y.to_bits());
+                step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
+                if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
+            }
+        }else if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()) {
             for &slot in &self.movers.dense {
                 let p=self.players[slot].as_mut().expect("active movement slot");
                 debug_assert_ne!(p.dir,(0.,0.));
@@ -2142,6 +2166,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(not(feature="devtools"))]
+    #[test]
+    fn sleeping_movers_preserve_fixed_points_and_wake_on_direction_layer_and_reuse() {
+        let mut map=TerrainMap::open();
+        map.cells.fill(3);map.layers=2;map.free=3;map.hot=3;map.open=false;
+        let mut w=World::new(42,map);
+        w.sim_iteration=SimIteration::Sleeping;
+        w.simd_movement=false;
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        w.join(1,peer.clone(),"Sleeper".into());
+        {let p=w.players[0].as_mut().unwrap();p.x=10000.;p.y=5000.;}
+        w.handle(0,CMsg::Move{seq:1,dx:1.,dy:0.});
+        assert_eq!(w.movers.dense.len(),1);
+        w.simulate();
+        assert!(w.movers.dense.is_empty());
+        for seq in 2..20 {
+            w.handle(0,CMsg::Move{seq,dx:1.,dy:0.});
+            w.simulate();
+            let p=w.players[0].as_ref().unwrap();
+            assert_eq!((p.x,p.y,p.dir,p.seq),(10000.,5000.,(1.,0.),seq));
+            assert!(w.movers.dense.is_empty());
+            assert!(!p.place().still);
+        }
+        w.players[0].as_mut().unwrap().boat=true;
+        w.handle(0,CMsg::Layer{seq:20,layer:1});
+        assert_eq!(w.players[0].as_ref().unwrap().layer,1);
+        assert_eq!(w.movers.dense.len(),1);
+        w.simulate();
+        assert!(w.movers.dense.is_empty());
+        w.handle(0,CMsg::Move{seq:21,dx:-1.,dy:0.});
+        w.simulate();
+        assert_eq!(w.players[0].as_ref().unwrap().x,9995.);
+        w.event(NetEv::Close{conn:1});
+        w.join(2,peer,"Replacement".into());
+        assert!(w.movers.dense.is_empty());
+        w.handle(0,CMsg::Move{seq:1,dx:1.,dy:0.});
+        assert_eq!(w.movers.dense.len(),1);
     }
 
     #[test]
