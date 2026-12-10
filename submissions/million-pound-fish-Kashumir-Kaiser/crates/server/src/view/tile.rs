@@ -3,6 +3,7 @@
 //! still the sparse/overflow fallback; no coordinate quantization on edges.
 use super::*;
 mod symmetric;
+mod temporal;
 
 const NO_PLAN:u32=u32::MAX;
 const MAX_PAIRS:usize=1_048_576;
@@ -54,6 +55,24 @@ impl Default for Preparation{
             "reference"=>false,"certified"=>true,
             v=>panic!("unknown TIDE_TILE_PREP={v}; use reference or certified"),
         })
+    }
+}
+
+// Temporal certificates are deliberately independent of tile preparation
+// and do not cache membership, wire bytes, flags, or due-phase cadence.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum HorizonMode{Off,Stationary,Guarded}
+impl Default for HorizonMode{fn default()->Self{Self::configured()}}
+impl HorizonMode{
+    fn enabled(self)->bool{self!=Self::Off}
+    fn name(self)->&'static str{match self{Self::Off=>"off",Self::Stationary=>"stationary",Self::Guarded=>"guarded"}}
+}
+impl HorizonMode{
+    fn configured()->Self{
+        match std::env::var("TIDE_TILE_HORIZON").as_deref().unwrap_or("off"){
+            "off"=>Self::Off,"stationary"=>Self::Stationary,"guarded"=>Self::Guarded,
+            v=>panic!("unknown TIDE_TILE_HORIZON={v}; use off, stationary or guarded"),
+        }
     }
 }
 
@@ -158,6 +177,7 @@ pub(super) struct TileCache {
     words:Vec<TileWord>,
     dense_rows:Vec<u32>,
     symmetric:symmetric::SymCache,
+    temporal:temporal::TemporalCache,
 }
 impl TileCache {
     pub(super) fn invalidate(&mut self){self.tick=None;}
@@ -272,6 +292,14 @@ fn is_common(class:Class,subject_key:u32,viewer_cell:u32)->bool{
 
 impl Grid {
     pub(crate) fn tile_threshold(&self)->usize{self.tile_threshold.0}
+    pub(crate) fn tile_horizon_name(&self)->&'static str{self.tile_horizon.name()}
+    #[cfg(test)]
+    pub(crate) fn force_tile_horizon(&mut self,name:&str){
+        self.tile_horizon=match name{"off"=>HorizonMode::Off,"stationary"=>HorizonMode::Stationary,"guarded"=>HorizonMode::Guarded,_=>panic!("unknown horizon mode")};
+        self.tiles.temporal=temporal::TemporalCache::default();self.tiles.invalidate();
+    }
+    #[cfg(test)]
+    pub(crate) fn tile_horizon_hits(&self)->usize{self.tiles.temporal.hits()}
     pub(crate) fn tile_preparation_name(&self)->&'static str{if self.tile_preparation.0{"certified"}else{"reference"}}
     #[cfg(test)]
     pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
@@ -328,10 +356,11 @@ impl Grid {
                 // later switch in tests must not revive their entries.
                 c.directory.fill(NO_PLAN);
             }
+            c.temporal.clear_refs();
             c.groups.clear();c.tick=Some(tick);self.tiles=c;return;
         }
         if !certified{c.rebuild_subjects(self);}
-        if (self.tile_bulk.0||self.tile_symmetric.0)&&(!certified||!c.dense_valid){c.rebuild_dense_rows(self);}
+        if (self.tile_bulk.0||self.tile_symmetric.0||self.tile_horizon.enabled())&&(!certified||!c.dense_valid){c.rebuild_dense_rows(self);}
         c.directory.resize(SIDE*SIDE,NO_PLAN);
         if !certified{c.directory.fill(NO_PLAN);}
         let due=tick as usize%PHASES;
@@ -387,7 +416,13 @@ impl Grid {
                 common_start,common_end:c.common_runs.len()});
         }
         c.groups.clear();
-        if self.tile_symmetric.0{
+        if self.tile_horizon.enabled(){
+            // Independent A/B modes: avoid building a second mixed
+            // matrix cache on top of temporal certificates.
+            let mut temporal=std::mem::take(&mut c.temporal);
+            temporal.prepare(&c,self,due,self.tile_horizon);
+            c.temporal=temporal;
+        }else if self.tile_symmetric.0{
             let mut symmetric=std::mem::take(&mut c.symmetric);
             symmetric.rebuild(&c,self,due);
             c.symmetric=symmetric;
@@ -398,9 +433,10 @@ impl Grid {
     #[inline]
     pub(super) fn tile_geometry(&self,x:f32,y:f32,tick:u32)->Option<(usize,usize,&[TilePair],&[std::ops::Range<usize>])>{
         if self.tile_threshold.0==0||self.tiles.tick!=Some(tick)||self.tiles.plans.is_empty(){return None;}
-        let index=self.tiles.directory[viewer_cell(x,y) as usize] as usize;
+        let key=viewer_cell(x,y);
+        let index=self.tiles.directory[key as usize] as usize;
         let plan=self.tiles.plans.get(index)?;
-        if !plan.extent.contains(x,y){return None;}
+        if plan.key!=key||!plan.extent.contains(x,y){return None;}
         Some((plan.range.candidates,plan.range.start,&self.tiles.pairs[plan.range.start..plan.range.end],
               &self.tiles.common_runs[plan.common_start..plan.common_end]))
     }
@@ -540,7 +576,7 @@ impl View {
         let due=tick as usize%PHASES;
         let vc=viewer_cell(p.x,p.y);
         let own_key=(p.id%PHASES as u32)*((SIDE*SIDE) as u32)+vc;
-        let viewer_row=if grid.tile_symmetric.0{
+        let viewer_row=if grid.tile_symmetric.0||grid.tile_horizon.enabled(){
             let r=grid.tiles.dense_row(p.id);
             if grid.ids.get(r)==Some(&p.id){r}else{usize::MAX}
         }else{usize::MAX};
@@ -562,6 +598,9 @@ impl View {
             let shared=if pair.class==Class::Mixed&&viewer_row!=usize::MAX{
                 grid.tiles.symmetric.row(pair_start+offset,viewer_phase,viewer_row)
             }else{None};
+            let temporal=if grid.tile_horizon.enabled()&&pair.class==Class::Mixed&&viewer_row!=usize::MAX{
+                grid.tiles.temporal.row(pair_start+offset,viewer_phase,viewer_row)
+            }else{None};
             let batch=grid.aoi_batch.0;
             let mut cursor=MaskCursor::new(t.start);
             grid.walk_blocks(t.start,t.end,phase,|mut b|{
@@ -569,7 +608,14 @@ impl View {
                     Class::Full=>{let bits=all_lanes(b.len as usize);b.outer=bits;b.entry=bits;}
                     Class::Shell=>{b.outer=all_lanes(b.len as usize);b.entry=0;}
                     Class::Mixed=>{
-                        if let Some(row)=shared{
+                        if let Some(row)=temporal{
+                            // The temporal resolver handles every block in
+                            // this tile, including uncertain lanes. Do not
+                            // partially consume the ordinary MaskCursor.
+                            let end=b.base+b.len as usize;
+                            (b.outer,b.entry)=temporal::resolve(row,b.base-t.start,
+                                &grid.xs[b.base..end],&grid.ys[b.base..end],p.x,p.y,r2,grid.kernel);
+                        }else if let Some(row)=shared{
                             (b.outer,b.entry)=symmetric::slice_masks(row,b.base-t.start,b.len as usize);
                         }else if batch!=0&&t.end-t.start>LANES{
                             (b.outer,b.entry)=cursor.take(b.len as usize,t.end,batch,|a,z|

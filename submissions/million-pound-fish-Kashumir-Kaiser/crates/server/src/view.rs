@@ -1609,6 +1609,7 @@ pub struct Grid {
     tile_symmetric:tile::SymMode,
     tile_state_order:tile::StateOrder,
     tile_preparation:tile::Preparation,
+    tile_horizon:tile::HorizonMode,
     tiles:tile::TileCache,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,

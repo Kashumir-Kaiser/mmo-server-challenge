@@ -110,4 +110,41 @@ theorem cell_pair_shell (lo hi actual entry outer : Nat)
     (outsideEntry : entry < lo) (insideKeep : hi ≤ outer) :
     entry < actual ∧ actual ≤ outer := by omega
 
+-- Both endpoints may move arbitrarily inside verified closed
+-- envelopes; relative displacement remains between opposite extrema.
+theorem anchored_axis_difference (s v sl sh vl vh : Int)
+    (subject : sl ≤ s ∧ s ≤ sh) (viewer : vl ≤ v ∧ v ≤ vh) :
+    sl-vh ≤ s-v ∧ s-v ≤ sh-vl := by omega
+
+-- A stable lane is valid at every later snapshot whose endpoints are
+-- still in their original envelopes. No elapsed-time assumption is
+-- required. The native classifier must supply these distance bounds.
+theorem guarded_outside_invariant (lo now outer : Nat)
+    (bounds : lo ≤ now) (cert : outer < lo) : ¬ now ≤ outer := by omega
+
+theorem guarded_full_invariant (hi now entry outer : Nat)
+    (bounds : now ≤ hi) (cert : hi ≤ entry) (radii : entry ≤ outer) :
+    now ≤ entry ∧ now ≤ outer := by omega
+
+theorem guarded_shell_invariant (lo hi now entry outer : Nat)
+    (bounds : lo ≤ now ∧ now ≤ hi) (cert : entry < lo ∧ hi ≤ outer) :
+    ¬ now ≤ entry ∧ now ≤ outer := by omega
+
+-- Stable anchors can survive arbitrary unrelated row-offset changes.
+-- Equality of identities and coordinates, not a global array index,
+-- is the premise for reuse of a deterministic exact lane computation.
+theorem identical_geometry {α β γ : Type} (f : α → β → γ)
+    (oldV nowV : α) (oldS nowS : β)
+    (viewer : oldV = nowV) (subject : oldS = nowS) :
+    f oldV oldS = f nowV nowS := by simp [viewer, subject]
+
+-- A guarded result is used only on certified lanes. An uncertified
+-- lane always takes the current exact computation.
+theorem lane_merge_exact (certified : Bool) (cached exact : Bool)
+    (safe : certified = true → cached = exact) :
+    (if certified then cached else exact) = exact := by
+  cases certified with
+  | false => rfl
+  | true => simpa using safe rfl
+
 end MpfSleep

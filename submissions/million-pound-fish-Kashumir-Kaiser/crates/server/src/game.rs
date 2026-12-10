@@ -744,7 +744,7 @@ impl World {
         let world_index=WorldIndexMode::configured();
         eprintln!("world identity index={world_index:?}");
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
-        eprintln!("movement={} tile_preparation={}",movement.name(),grid.tile_preparation_name());
+        eprintln!("movement={} tile_preparation={} tile_horizon={}",movement.name(),grid.tile_preparation_name(),grid.tile_horizon_name());
         Self {
             tick: 0,
             rng: SplitMix64(
@@ -1550,6 +1550,63 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn temporal_tile_masks_match_reference_across_phases_movement_and_churn(){
+        for mode in ["stationary","guarded"]{
+            let mut w=World::new(42,TerrainMap::open());
+            let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+            for i in 0..256u32{w.join(i+1,peer.clone(),format!("H{i}"));}
+            let mut a=Grid::default();let mut b=Grid::default();
+            for g in [&mut a,&mut b]{
+                g.force_record("incremental");g.force_incremental("reuse");
+                g.force_persistent_lookup();g.force_dirty_rows(true);
+                g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(4);
+                g.force_tile_bulk(true);g.force_tile_state_order(true);
+                g.force_tile_symmetric(false);g.force_tile_preparation(true);
+                g.force_state_count(true);g.force_aoi_batch(64);
+                assert!(g.force_membership("mask"));
+            }
+            a.force_tile_horizon("off");b.force_tile_horizon(mode);
+            let mut va:Vec<_>=(0..32).map(|_|View::default()).collect();
+            let mut vb:Vec<_>=(0..32).map(|_|View::default()).collect();
+            for tick in 0..24u32{
+                if tick==10{
+                    w.event(NetEv::Close{conn:100});
+                    w.join(1000,peer.clone(),"Replacement".into());
+                }
+                for (i,p) in w.players.iter_mut().enumerate(){
+                    let Some(p)=p.as_mut()else{continue;};
+                    let shift=if tick>=14&&i<128{3.}else{0.};
+                    let drift=if mode=="guarded"{(tick%4) as f32/4.}else{0.};
+                    p.x=if i<64{
+                        if (i/4)%2==0{5003.}else{5020.}
+                    }else if i<128{
+                        if (i/4)%2==0{5062.}else{5070.}
+                    }else if i<192{
+                        if (i/4)%2==0{5157.}else{5170.}
+                    }else{8000.+(tick%8) as f32*25.+(i%4) as f32};
+                    if i<192{p.x+=shift+drift;}
+                    p.y=5004.+(i%3) as f32/8.+drift;
+                    p.layer=((i as u32+tick)%4) as u8; // wire changes, geometry does not
+                }
+                a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+                a.prepare_shared(tick);b.prepare_shared(tick);
+                for i in 0..32{
+                    let p=w.players[i].as_ref().unwrap();
+                    va[i].events.clear();vb[i].events.clear();
+                    let ca=va[i].build(p,&w.cold,&a,tick);
+                    let cb=vb[i].build(p,&w.cold,&b,tick);
+                    assert_eq!(ca,cb,"mode={mode} tick={tick} viewer={i}");
+                    assert_eq!(va[i].events,vb[i].events);
+                    assert_eq!(va[i].runs,vb[i].runs);
+                    assert_eq!(va[i].tail,vb[i].tail);
+                    assert_eq!(va[i].state_count,vb[i].state_count);
+                }
+            }
+            assert!(b.tile_horizon_hits()>0,"no cached geometry reused: {mode}");
         }
     }
 

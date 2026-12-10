@@ -105,3 +105,57 @@ tests compare movement bit patterns and tile plans/events/state runs
 across turns, layer changes, structural reuse and slot churn. Run
 tools/verify-core.sh for integer proof checking. No native compiler,
 Lean executable or performance measurement was available during editing.
+
+
+## Phase 3: temporal mixed-tile visibility certificates
+
+TIDE_TILE_HORIZON=off (control), stationary, or guarded.
+
+The official bots stop when they reach their hotspot targets. A global
+layout epoch is too coarse to exploit that quiet geometry: even one
+distant mover may shift sorted row offsets. The temporal cache instead
+checks the ordered stable-ID sequence and per-row authoritative positions
+for each occupied phase/cell. After three snapshots within a certificate,
+eligible mixed-tile pairs can publish persistent packed geometry:
+
+- stationary: bit-identical coordinates; cache exact native masks.
+- guarded: both endpoints stay within one unit per axis of their
+  anchors. Use two-unit-padded closed bounds for each endpoint and the
+  existing monotone rounded-f32 classifier. A definite outside/full/
+  retention-shell result is valid for every position within the guard.
+  Ambiguous lanes are never cached as facts. Up to two uncertain lanes
+  use the exact scalar operations; larger uncertain blocks use the
+  original SIMD kernel. Reject matrices with under 75% certified lanes.
+- The cache is keyed by viewer cell/phase, subject cell/phase and the
+  near/far radius kind, with both anchor versions. Row shifts elsewhere
+  do not invalidate it; local identity changes or movement outside the
+  envelope do. Phase rotation selects the correct radius every tick.
+  Current row offsets are rebound before consumption. This is not a
+  cached visibility membership set: INFO/LEAVE, self exclusion, all
+  STATE and TICK_END packets, hysteresis and current flags remain live.
+
+Bounds: 65,536 anchor rows, 8,192 matrix entries, 131,072 24-byte
+matrix words (3 MiB), 8,192 eligible lookup attempts per preparation,
+131,072 stationary or 32,768 guarded pair-lane evaluations for new
+matrices per preparation. The current reference directory is bounded
+by the existing tile-pair cap. Negative certificates are retained so
+they do not repeatedly consume the build budget. Age-based eviction
+allows both near and far variants to survive the four-tick cycle.
+No per-player pair wake timer or quadratic unbounded cache. If any
+capacity is exceeded, use the ordinary exact path.
+
+When enabled, temporal mode takes priority over reciprocal symmetry;
+measure independently. It is independent of TIDE_TILE_PREP=certified.
+The threshold baseline remains unchanged. Compare identical workloads:
+
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_TILE_HORIZON=stationary
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_TILE_HORIZON=guarded
+
+Also compare hotspot-transition p99, not just quiet steady-state p99.
+The cache trades bounded metadata/anchor checks for fewer exact mixed
+distance calculations; it can lose on rapidly changing or sparse worlds.
+Native differential tests cover guard edges, cross-word slices, identity
+churn, phase rotation, unrelated grid movement and exact output parity.
+Integer Lean lemmas establish the conditional interval and lane merge
+properties, not an executable proof of native IEEE rounding.
+Rust/Lean execution and official benchmark validation remain outstanding.
