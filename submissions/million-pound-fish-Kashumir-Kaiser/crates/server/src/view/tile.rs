@@ -507,7 +507,7 @@ impl View {
         if phase==due {
             for w in words{self.due_next.insert_dense_word(w.word as usize,w.bits);}
         }
-        if EMIT{append_run(&mut self.runs,t.start,t.end);}
+        if EMIT{measure_view!(self, run_ns, append_run(&mut self.runs,t.start,t.end));}
         if COUNT{self.state_count+=t.end-t.start;}
         true
     }
@@ -539,7 +539,7 @@ impl View {
                     grid.tiles.word_rows(phase,w.word as usize,fresh,|r|self.left.push(r));
                 }
                 self.left.sort_unstable();
-                for &r in &self.left{grid.append_info(cold,r as usize,&mut self.events);}
+                measure_view!(self, info_ns, for &r in &self.left{grid.append_info(cold,r as usize,&mut self.events);});
                 self.left.clear();
             }
             if phase==due{
@@ -547,7 +547,7 @@ impl View {
             }else if missing!=0{
                 for w in words{self.known[phase].insert_dense_word(w.word as usize,w.bits);}
             }
-            if EMIT{append_run(&mut self.runs,t.start,t.end);}
+            if EMIT{measure_view!(self, run_ns, append_run(&mut self.runs,t.start,t.end));}
             if COUNT{self.state_count+=n;}
             return true;
         }
@@ -555,7 +555,7 @@ impl View {
         if present==0{return true;}
         if missing==0{
             for w in words{self.due_next.insert_dense_word(w.word as usize,w.bits);}
-            if EMIT{append_run(&mut self.runs,t.start,t.end);}
+            if EMIT{measure_view!(self, run_ns, append_run(&mut self.runs,t.start,t.end));}
             if COUNT{self.state_count+=n;}
             return true;
         }
@@ -581,7 +581,7 @@ impl View {
         pending[..used].sort_unstable_by_key(|w|w.first);
         for w in &pending[..used]{self.due_next.insert_dense_word(w.word as usize,w.bits);}
         self.left.sort_unstable();
-        if EMIT&&holes{
+        measure_view!(self, run_ns, if EMIT&&holes{
             let mut start=t.start;
             for &r in &self.left{
                 let r=r as usize;
@@ -591,7 +591,7 @@ impl View {
             if start<t.end{append_run(&mut self.runs,start,t.end);}
         }else if EMIT{
             for &r in &self.left{let r=r as usize;append_run(&mut self.runs,r,r+1);}
-        }
+        });
         self.left.clear();
         if COUNT{self.state_count+=present;}
         true
@@ -606,7 +606,7 @@ impl View {
         }else{
             // One ordered run-list copy instead of reconstructing the
             // shared prefix for each viewer. No new per-view allocation.
-            self.runs.extend_from_slice(common);
+            measure_view!(self, cached_run_ns, self.runs.extend_from_slice(common));
             if self.tile_sample.is_some() { self.apply_tiles_mode::<COUNT,true,true>(p,cold,grid,tick,pair_start,pairs); }
             else { self.apply_tiles_mode::<COUNT,true,false>(p,cold,grid,tick,pair_start,pairs); }
         }
@@ -689,10 +689,8 @@ impl View {
                 }
                 if let Some(started) = started { self.tile_sample.as_mut().unwrap().geometry_ns += started.elapsed().as_nanos() as u64; }
                 if b.outer!=0{
-                    let apply = PROFILE.then(std::time::Instant::now);
                     if common{self.apply_geometry_mode::<COUNT,false>(p.id,cold,grid,tick,b);}
                     else{self.apply_geometry::<COUNT>(p.id,cold,grid,tick,b);}
-                    if let Some(apply) = apply { self.tile_sample.as_mut().unwrap().membership_ns += apply.elapsed().as_nanos() as u64; }
                 }
             });
         }

@@ -275,7 +275,7 @@ impl View{
         // Require one completed due refresh for EVERY subject phase.
         if plans.warmed!=(1u8<<PHASES)-1{return None;}
         let plan=&mut plans.phases[tick as usize%PHASES];
-        if !plan.replay(grid,&mut self.runs){return None;}
+        if !measure_view!(self, cached_run_ns, plan.replay(grid,&mut self.runs)){return None;}
         self.state_count=if COUNT{plan.count}else{0};
         #[cfg(test)]
         {self.reuse_hits+=1;}

@@ -563,6 +563,111 @@ mod tests{
     }
 
     #[test]
+    fn client_decodes_mixed_plan_after_reliable_gap_and_reverse_delivery() {
+        use tide::proto::{for_each_frame, S_INFO, S_STATE, S_WELCOME};
+        use tide::udp::{ClientConn, K_ACCEPT, K_CHALLENGE, parse_data, put_data_header, put_rel, set_nrel};
+        let mut client = ClientConn::new(9);
+        let mut stream = Vec::new();
+        let mut challenge = vec![K_CHALLENGE];
+        challenge.u64(9).u64(123);
+        client.on_datagram(&challenge, &mut stream);
+        let mut accept = vec![K_ACCEPT];
+        accept.u64(9).u32(55);
+        client.on_datagram(&accept, &mut stream);
+
+        let mut welcome = Vec::new();
+        let at = begin(&mut welcome,S_WELCOME);
+        welcome.u32(1).u32(1).f32(1.).f32(2.).str("Viewer");
+        end(&mut welcome,at);
+        let mut infos = Vec::new();
+        let rows: Vec<[u8; RECORD]> = (0..6*FIT).map(|i| {
+            let mut row = [0; RECORD];
+            row[..4].copy_from_slice(&(i as u32+2).to_le_bytes());
+            row[4..8].copy_from_slice(&(i as f32+0.25).to_le_bytes());
+            row[8..12].copy_from_slice(&(i as f32+0.5).to_le_bytes());
+            row[12]=(i%4) as u8;
+            row
+        }).collect();
+        let seed = [0..3*FIT];
+        let mixed = [0..2*FIT,4*FIT..5*FIT];
+        let expected: Vec<_> = mixed.iter().flat_map(|r| rows[r.clone()].iter().copied()).collect();
+        let mut sequence = 2;
+        let reliable = |seq: u32, body: &[u8]| {
+            let mut d = Vec::new();
+            let h = put_data_header(&mut d,55,1,1,seq+1,0,1);
+            put_rel(&mut d,seq,body);
+            set_nrel(&mut d,h,1);
+            assert!(d.len()<=DGRAM_MAX);
+            d
+        };
+        for group in expected.chunks(32) {
+            let mut chunk = Vec::new();
+            for row in group {
+                let at = begin(&mut chunk,S_INFO);
+                chunk.u32(u32::from_le_bytes(row[..4].try_into().unwrap())).str("Subject");
+                end(&mut chunk,at);
+            }
+            let packet = reliable(sequence,&chunk);
+            client.on_datagram(&packet,&mut stream);
+            client.on_datagram(&packet,&mut stream);
+            infos.extend_from_slice(&chunk);
+            sequence += 1;
+        }
+        assert!(stream.is_empty());
+        client.on_datagram(&reliable(1,&welcome),&mut stream);
+        client.on_datagram(&reliable(1,&welcome),&mut stream);
+        let mut prefix=welcome;
+        prefix.extend_from_slice(&infos);
+        assert_eq!(stream,prefix);
+        stream.clear();
+
+        let hdr=(55,17,9,sequence);
+        let end_frame=tail(9,72);
+        let count=expected.len();
+        let layout=Layout::for_count(count,&end_frame).unwrap();
+        let mut cache=Cache { partial:PartialScatter(true),reuse:ReuseMode::Persistent,..Cache::default() };
+        assert!(!cache.prepare(&rows,&seed,8,count));
+        assert!(cache.prepare(&rows,&seed,8,count));
+        cache.end_tick();
+        assert!(cache.prepare(&rows,&mixed,9,count));
+        let mut queued=CompactPlan::default();
+        queued.fill_shared(hdr,layout,cache.plan().unwrap(),&end_frame);
+        cache.end_tick();
+        drop(rows);
+        let bytes=queued.materialize();
+        let packets:Vec<_>=bytes.chunks(DGRAM_MAX).collect();
+        for (i,packet) in packets.iter().enumerate().rev() {
+            let data=parse_data(packet).unwrap();
+            assert_eq!((data.session,data.ack,data.tick,data.rel_next),hdr);
+            assert_eq!((data.seg as usize,data.nseg as usize),(i,packets.len()));
+            let mut stale=packet.to_vec();
+            stale[1..5].copy_from_slice(&54u32.to_le_bytes());
+            client.on_datagram(&stale,&mut stream);
+            client.on_datagram(packet,&mut stream);
+            client.on_datagram(packet,&mut stream);
+        }
+        let mut records=Vec::new();
+        let mut ends=0;
+        let consumed=for_each_frame(&stream,|op,body|{
+            assert_eq!(ends,0,"frame after TICK_END");
+            match op {
+                S_STATE=>{
+                    assert_eq!(&body[..4],&9u32.to_le_bytes());
+                    let n=u16::from_le_bytes(body[4..6].try_into().unwrap()) as usize;
+                    assert_eq!(body.len(),6+n*RECORD);
+                    records.extend(body[6..].chunks_exact(RECORD).map(|r| <[u8;RECORD]>::try_from(r).unwrap()));
+                }
+                S_TICK_END=>{assert_eq!(body,&end_frame[3..]);ends+=1;}
+                _=>panic!("unexpected frame {op}"),
+            }
+            true
+        }).unwrap();
+        assert_eq!(consumed,stream.len());
+        assert_eq!(ends,1);
+        assert_eq!(records,expected);
+    }
+
+    #[test]
     fn shared_state_rejects_unbounded_fragmentation_and_bad_counts(){
         let records=vec![[0u8;RECORD];1000];
         let runs:Vec<_>=(0..300).map(|i|2*i..2*i+1).collect();

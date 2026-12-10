@@ -323,4 +323,96 @@ theorem sleeping_all_observations {α : Type} (step : α → α) (p : α)
     change step (nextPos step p n) = p
     rw [ih,fixed]
 
+/-- SpatialWorkers publishes cumulative offsets. Adjacent offsets give the
+    sizes consumed here. Repeated cuts consume zero jobs. The final worker
+    owns the remainder, including when there is only one worker. -/
+def distribute {α : Type} : List Nat → List α → List (List α)
+  | [], jobs => [jobs]
+  | width :: widths, jobs => jobs.take width :: distribute widths (jobs.drop width)
+
+theorem flatten_workers {α : Type} (widths : List Nat) (jobs : List α) :
+    (distribute widths jobs).flatten = jobs := by
+  induction widths generalizing jobs with
+  | nil => simp [distribute]
+  | cons w ws ih => simp [distribute, ih]
+
+theorem rebalanced_live_jobs {α : Type} (live old newJobs : List α)
+    (oldCuts newCuts : List Nat) (unique : live.Nodup)
+    (oldOrder : old.Perm live) (newOrder : newJobs.Perm live) :
+    ((distribute oldCuts old).flatten).Perm ((distribute newCuts newJobs).flatten) ∧
+    ((distribute newCuts newJobs).flatten).Nodup := by
+  rw [flatten_workers, flatten_workers]
+  exact ⟨oldOrder.trans newOrder.symm, newOrder.symm.nodup_iff.mp unique⟩
+
+/-- UDP frame prefix in little endian. The length counts the opcode and
+    payload. The suffix can contain another frame or datagram padding. -/
+def lengthPrefix (n : Nat) : List Nat := [n % 256, n / 256 % 256]
+def decodeOne : List Nat → Option (List Nat × List Nat)
+  | lo :: hi :: bytes =>
+    let n := lo + 256 * hi
+    if n = 0 ∨ bytes.length < n then none else some (bytes.take n, bytes.drop n)
+  | _ => none
+
+theorem frame_roundtrip (body rest : List Nat) (nonempty : 0 < body.length)
+    (bounded : body.length < 65536) :
+    decodeOne (lengthPrefix body.length ++ body ++ rest) = some (body,rest) := by
+  have size : body.length % 256 + 256 * (body.length / 256 % 256) = body.length := by omega
+  simp [lengthPrefix, decodeOne, size, Nat.ne_of_gt nonempty]
+
+/-- A decoded reliable prefix must match consecutive sequence numbers.
+    A future sequence stays buffered until its gap closes. The bound is
+    the number of available entries plus the current delivered input. -/
+def drainSeq (buffered : Nat → Bool) : Nat → Nat → List Nat
+  | 0, _ => []
+  | fuel+1, expected =>
+    if buffered expected then expected :: drainSeq buffered fuel (expected+1) else []
+
+def consecutive : Nat → Nat → List Nat
+  | _, 0 => []
+  | start, length+1 => start :: consecutive (start+1) length
+
+theorem consecutive_append (start left right : Nat) :
+    consecutive start left ++ consecutive (start+left) right =
+    consecutive start (left+right) := by
+  induction left generalizing start with
+  | zero => simp [consecutive]
+  | succ n ih =>
+    simp only [Nat.succ_add, consecutive, List.cons_append]
+    have shift : start + (n+1) = start+1+n := by omega
+    rw [shift, ih]
+
+theorem drain_sequence (buffered : Nat → Bool) (fuel expected : Nat) :
+    drainSeq buffered fuel expected =
+      consecutive expected (drainSeq buffered fuel expected).length := by
+  induction fuel generalizing expected with
+  | zero => rfl
+  | succ n ih =>
+    cases h : buffered expected with
+    | false => simp [drainSeq,h,consecutive]
+    | true =>
+      simpa [drainSeq,h,consecutive] using congrArg (List.cons expected) (ih (expected+1))
+
+def receiveTrace : List (Nat × (Nat → Bool)) → Nat → List Nat
+  | [], _ => []
+  | (fuel, available) :: rest, expected =>
+    let delivered := drainSeq available fuel expected
+    delivered ++ receiveTrace rest (expected + delivered.length)
+
+theorem trace_contiguous (steps : List (Nat × (Nat → Bool))) (expected : Nat) :
+    receiveTrace steps expected = consecutive expected (receiveTrace steps expected).length := by
+  induction steps generalizing expected with
+  | nil => rfl
+  | cons step rest ih =>
+    obtain ⟨fuel,available⟩ := step
+    let delivered := drainSeq available fuel expected
+    let later := receiveTrace rest (expected + delivered.length)
+    change delivered ++ later = consecutive expected (delivered ++ later).length
+    calc
+      delivered ++ later =
+          consecutive expected delivered.length ++ consecutive (expected + delivered.length) later.length :=
+        (congrArg (fun xs => xs ++ later) (drain_sequence available fuel expected)).trans
+          (congrArg (fun ys => consecutive expected delivered.length ++ ys) (ih (expected+delivered.length)))
+      _ = consecutive expected (delivered.length + later.length) := consecutive_append .. 
+      _ = consecutive expected (delivered ++ later).length := by rw [List.length_append]
+
 end MpfFanout

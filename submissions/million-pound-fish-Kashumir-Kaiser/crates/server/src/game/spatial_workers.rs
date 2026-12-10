@@ -158,6 +158,17 @@ impl SpatialWorkers{
         assert_eq!(self.workers,rayon::current_num_threads());
         debug_assert_eq!(self.offsets.len(),self.workers+1);
         debug_assert_eq!(self.offsets.last().copied(),Some(self.jobs.len()));
+        #[cfg(debug_assertions)]
+        {
+            // Validate the exact publication consumed by the unsafe visit.
+            assert_eq!(self.offsets.first(), Some(&0));
+            assert!(self.offsets.windows(2).all(|w| w[0] <= w[1]));
+            let mut visited = vec![false; views.len()];
+            for job in &self.jobs {
+                assert!(!std::mem::replace(&mut visited[job.slot], true));
+            }
+            assert!(visited.iter().zip(&self.keys).all(|(&seen,&key)| seen == (key != ABSENT)));
+        }
         let tiles=AffineTiles::new(views);
         rayon::broadcast(|ctx|{
             let worker=ctx.index();

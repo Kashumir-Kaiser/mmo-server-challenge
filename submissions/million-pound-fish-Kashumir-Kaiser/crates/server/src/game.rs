@@ -1199,9 +1199,18 @@ impl World {
         // Sample a rotating slot cohort. The odd period visits all four due phases.
         let sample_tick = profile && self.tick % 101 == 0;
         let sample_origin = sample_tick.then(Instant::now);
-        let counts: [std::sync::atomic::AtomicU64; 12] = Default::default();
+        let counts: [std::sync::atomic::AtomicU64; 15] = Default::default();
         let worker_ns = sample_tick.then(|| (0..=rayon::current_num_threads())
             .map(|_| std::sync::atomic::AtomicU64::new(0)).collect::<Vec<_>>());
+        let finishes = sample_tick.then(|| (0..=rayon::current_num_threads())
+            .map(|_| std::sync::atomic::AtomicU64::new(0)).collect::<Vec<_>>());
+        let mark_finish = || {
+            if let (Some(times), Some(origin)) = (&finishes, sample_origin) {
+                let worker = rayon::current_thread_index().unwrap_or(times.len()-1);
+                times[worker].store(origin.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        };
+        let flush_worker = || { crate::udp::flush_current_worker(stats); mark_finish(); };
         crate::udp::before_fanout();
         let previous_wait = sample_origin.map(|t| t.elapsed());
         let chunks = crate::udp::chunk_broadcast(&self.broadcast);
@@ -1272,7 +1281,7 @@ impl World {
                     }
                     let values = [1, candidates as u64, records, v.runs.len() as u64,
                         after.0 - before.0, after.1 - before.1,
-                        build_ns, send_ns, near, detail.geometry_ns, detail.membership_ns, detail.exact_lanes + after.1 - before.1];
+                        build_ns, send_ns, near, detail.geometry_ns, detail.membership_ns.saturating_sub(detail.info_ns + detail.run_ns) + detail.departures_ns, detail.exact_lanes + after.1 - before.1, detail.info_ns, detail.leave_ns, detail.run_ns + detail.cached_run_ns];
                     for (counter,value) in counts.iter().zip(values) {
                         counter.fetch_add(value, Ordering::Relaxed);
                     }
@@ -1291,6 +1300,7 @@ impl World {
                         v.work_hint.saturating_mul(3).saturating_add(cost)/4
                     };
                 }
+                if sample_tick && !matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned) { mark_finish(); }
                 (bytes,candidates)
         };
         let totals=match mode {
@@ -1305,7 +1315,7 @@ impl World {
                 }else{
                     self.spatial_workers.prepare(players,&self.views,tick,rayon::current_num_threads());
                 }
-                self.spatial_workers.run(&mut self.views,&process,&||crate::udp::flush_current_worker(stats))
+                self.spatial_workers.run(&mut self.views,&process,&flush_worker)
             }
             FanoutMode::Affine|FanoutMode::AffineBalanced=>{
                 self.affine_plan.prepare(self.views.len(),rayon::current_num_threads());
@@ -1319,7 +1329,7 @@ impl World {
                             .fold(0u64,u64::saturating_add)
                     });
                 }
-                affine_fanout(&mut self.views,&self.affine_plan,&process,&||crate::udp::flush_current_worker(stats))
+                affine_fanout(&mut self.views,&self.affine_plan,&process,&flush_worker)
             }
             FanoutMode::Weighted=>{
                 self.fanout_prefix.clear();
@@ -1340,10 +1350,12 @@ impl World {
         }else{crate::udp::flush_workers(stats);}
         if let (Some(wait), Some(flush)) = (previous_wait, flush_start) {
             let flush_us = flush.elapsed().as_micros();
-            let [viewers,candidates,records,runs,hit,miss,build,send,near,geom,member,exact] = counts.map(|c| c.into_inner());
+            let [viewers,candidates,records,runs,hit,miss,build,send,near,geom,member,exact,info,leave,plan] = counts.map(|c| c.into_inner());
             let slowest = worker_ns.as_ref().unwrap().iter().enumerate()
                 .map(|(i,v)| (v.load(Ordering::Relaxed),i)).max().unwrap();
-            eprintln!("fanout_sample tick={tick} viewers={viewers} candidates={candidates} state_records={records} runs={runs} partial_hit_lanes={hit} partial_miss_lanes={miss} view_build_ns_sum={build} send_tick_ns_sum={send} near_records={near} far_only_records={} tile_geometry_ns={geom} tile_membership_emit_ns={member} tile_direct_exact_lanes={exact} busiest_sampled_worker={} busiest_sampled_ns={} previous_wait_us={} flush_call_us={flush_us}",records-near,slowest.1,slowest.0,wait.as_micros());
+            let (last_ns,last_worker) = finishes.as_ref().unwrap().iter().enumerate()
+                .map(|(i,v)| (v.load(Ordering::Relaxed),i)).max().unwrap();
+            eprintln!("fanout_sample tick={tick} viewers={viewers} candidates={candidates} state_records={records} runs={runs} partial_hit_lanes={hit} partial_miss_lanes={miss} view_build_ns_sum={build} send_tick_ns_sum={send} near_records={near} far_only_records={} tile_geometry_ns={geom} membership_ns={member} info_encode_ns={info} leave_encode_ns={leave} state_run_plan_ns={plan} last_worker={last_worker} last_worker_finish_ns={last_ns} tile_direct_exact_lanes={exact} busiest_sampled_worker={} busiest_sampled_ns={} previous_wait_us={} flush_call_us={flush_us}",records-near,slowest.1,slowest.0,wait.as_micros());
         }
         self.broadcast.clear();
         totals
