@@ -47,6 +47,16 @@ impl Default for StateOrder{
     }
 }
 
+pub(super) struct Preparation(pub(super) bool);
+impl Default for Preparation{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_PREP").as_deref().unwrap_or("reference"){
+            "reference"=>false,"certified"=>true,
+            v=>panic!("unknown TIDE_TILE_PREP={v}; use reference or certified"),
+        })
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Class { Outside, Full, Shell, Mixed }
 
@@ -75,6 +85,45 @@ fn classify(s:ViewerExtent,v:ViewerExtent,r2:f32)->Class {
     else{Class::Mixed}
 }
 
+// Integer extrema of two padded 25-unit cells. These are the same
+// interval assumptions as the existing cell bands. A definite answer
+// is invariant under arbitrary movement WITHIN both cells; only mixed
+// pairs need fresh occupied-extents calculations. Two tiny tables cover
+// the near phase and the due phase's entry/retention shell.
+const fn class_table(outer:i32,entry:i32)->[[Class;BAND_DELTA+1];BAND_DELTA+1]{
+    let mut table=[[Class::Mixed;BAND_DELTA+1];BAND_DELTA+1];
+    let mut y=0;
+    while y<=BAND_DELTA{
+        let (yl,yh)=axis_bounds(y as i32);
+        let mut x=0;
+        while x<=BAND_DELTA{
+            let (xl,xh)=axis_bounds(x as i32);
+            let lo=xl*xl+yl*yl;let hi=xh*xh+yh*yh;
+            table[y][x]=if lo>outer{Class::Outside}
+                else if hi<=entry{Class::Full}
+                else if lo>entry&&hi<=outer{Class::Shell}
+                else{Class::Mixed};
+            x+=1;
+        }
+        y+=1;
+    }
+    table
+}
+const NEAR_CLASS:[[Class;BAND_DELTA+1];BAND_DELTA+1]=class_table(2500,2500);
+const FAR_CLASS:[[Class;BAND_DELTA+1];BAND_DELTA+1]=class_table(24025,22500);
+#[inline]
+fn certified_class(subject:u32,viewer:u32,s:ViewerExtent,v:ViewerExtent,r2:f32)->Class{
+    let subject=subject as usize%(SIDE*SIDE);
+    let viewer=viewer as usize;
+    let dx=(subject%SIDE).abs_diff(viewer%SIDE);
+    let dy=(subject/SIDE).abs_diff(viewer/SIDE);
+    if dx<=BAND_DELTA&&dy<=BAND_DELTA{
+        let fixed=if r2==24025.{FAR_CLASS[dy][dx]}else{NEAR_CLASS[dy][dx]};
+        if fixed!=Class::Mixed{return fixed;}
+    }
+    classify(s,v,r2)
+}
+
 #[derive(Clone,Copy)]
 struct TileWord {word:u16,first:u32,bits:u64}
 
@@ -91,12 +140,15 @@ struct SubjectTile {
 #[derive(Clone,Copy)]
 pub(super) struct TilePair {tile:u32,class:Class}
 #[derive(Clone,Copy)]
-struct TilePlan {range:GeometryPlan,extent:ViewerExtent,common_start:usize,common_end:usize}
+struct TilePlan {key:u32,range:GeometryPlan,extent:ViewerExtent,common_start:usize,common_end:usize}
 
 #[derive(Default)]
 pub(super) struct TileCache {
     tick:Option<u32>,
     groups:HashMap<u32,ViewerExtent>,
+    viewer_order:Vec<u32>,
+    layout_epoch:Option<u64>,
+    dense_valid:bool,
     directory:Vec<u32>,
     plans:Vec<TilePlan>,
     pairs:Vec<TilePair>,
@@ -117,6 +169,7 @@ impl TileCache {
         for (row,&id) in grid.ids.iter().enumerate(){
             if id<DENSE_IDS{self.dense_rows[id as usize]=row as u32;}
         }
+        self.dense_valid=true;
     }
     #[inline]
     fn dense_row(&self,id:u32)->usize{self.dense_rows.get(id as usize).copied().unwrap_or(NO_PLAN) as usize}
@@ -134,6 +187,7 @@ impl TileCache {
     // Word summaries are ordered by first appearance, not word number:
     // this preserves the reference's first-touch LEAVE ordering.
     fn rebuild_subjects(&mut self,grid:&Grid) {
+        self.layout_epoch=Some(grid.layout_epoch);self.dense_valid=false;
         self.subjects.clear();
         self.words.clear();
         let mut masks=[0u64;DENSE_WORDS];
@@ -177,6 +231,36 @@ impl TileCache {
             self.row_tiles[row]=at;
         }
     }
+
+    // The grid's exact structural reuse proof covers all row ranges,
+    // phase/cell keys, IDs and slots. Only occupied extents can change.
+    fn refresh_subject_extents(&mut self,grid:&Grid){
+        for t in &mut self.subjects{
+            let mut extent=ViewerExtent::new(grid.xs[t.start],grid.ys[t.start]);
+            for i in t.start+1..t.end{extent.add(grid.xs[i],grid.ys[i]);}
+            t.extent=extent;
+        }
+    }
+
+    // One hash update per occupied phase/cell, not per player. The
+    // first occurrence order matches the stable snapshot's row order.
+    fn group_subjects(&mut self){
+        self.viewer_order.clear();
+        for t in &self.subjects{
+            let key=t.key%(SIDE*SIDE) as u32;
+            match self.groups.entry(key){
+                std::collections::hash_map::Entry::Vacant(e)=>{
+                    e.insert(t.extent);self.viewer_order.push(key);
+                }
+                std::collections::hash_map::Entry::Occupied(mut e)=>{
+                    let g=e.get_mut();let s=t.extent;
+                    g.min_x=g.min_x.min(s.min_x);g.max_x=g.max_x.max(s.max_x);
+                    g.min_y=g.min_y.min(s.min_y);g.max_y=g.max_y.max(s.max_y);
+                    g.count+=s.count;
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -188,6 +272,9 @@ fn is_common(class:Class,subject_key:u32,viewer_cell:u32)->bool{
 
 impl Grid {
     pub(crate) fn tile_threshold(&self)->usize{self.tile_threshold.0}
+    pub(crate) fn tile_preparation_name(&self)->&'static str{if self.tile_preparation.0{"certified"}else{"reference"}}
+    #[cfg(test)]
+    pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
     pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
     pub(crate) fn tile_state_order_name(&self)->&'static str{if self.tile_state_order.0{"common-first"}else{"reference"}}
@@ -215,26 +302,45 @@ impl Grid {
         if threshold==0{return;}
         let mut c=std::mem::take(&mut self.tiles);
         c.tick=None;
-        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.symmetric.clear();
-        for (&x,&y) in self.xs.iter().zip(&self.ys) {
-            c.groups.entry(viewer_cell(x,y)).and_modify(|e|e.add(x,y))
-                .or_insert_with(||ViewerExtent::new(x,y));
+        let certified=self.tile_preparation.0;
+        if certified{
+            // Only published keys can have a non-sentinel directory
+            // entry. Clear those keys, including when the next tick is sparse.
+            for plan in &c.plans{c.directory[plan.key as usize]=NO_PLAN;}
         }
-        // A wholly sparse world does not pay subject extent/bitmap cost
-        // or allocate the direct directory.
+        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.symmetric.clear();
+        if certified{
+            if c.layout_epoch==Some(self.layout_epoch){
+                c.refresh_subject_extents(self);
+            }else{c.rebuild_subjects(self);}
+            c.group_subjects();
+        }else{
+            for (&x,&y) in self.xs.iter().zip(&self.ys) {
+                c.groups.entry(viewer_cell(x,y)).and_modify(|e|e.add(x,y))
+                    .or_insert_with(||ViewerExtent::new(x,y));
+            }
+        }
+        // Reference avoids subject summaries entirely in sparse worlds;
+        // certified amortizes them via tile aggregation and epoch reuse.
         if !c.groups.values().any(|e|e.count>=threshold){
+            if !certified{
+                // Reference sparse preparation discards plan keys; a
+                // later switch in tests must not revive their entries.
+                c.directory.fill(NO_PLAN);
+            }
             c.groups.clear();c.tick=Some(tick);self.tiles=c;return;
         }
-        c.rebuild_subjects(self);
-        if self.tile_bulk.0||self.tile_symmetric.0{c.rebuild_dense_rows(self);}
+        if !certified{c.rebuild_subjects(self);}
+        if (self.tile_bulk.0||self.tile_symmetric.0)&&(!certified||!c.dense_valid){c.rebuild_dense_rows(self);}
         c.directory.resize(SIDE*SIDE,NO_PLAN);
-        c.directory.fill(NO_PLAN);
+        if !certified{c.directory.fill(NO_PLAN);}
         let due=tick as usize%PHASES;
         // Stable snapshot order, bounded by a fixed pair budget. Union
         // query windows enclose ALL viewers in the actual occupied cell,
         // including when their exact rectangular windows differ.
-        for (&x,&y) in self.xs.iter().zip(&self.ys) {
-            let key=viewer_cell(x,y);
+        let viewer_count=if certified{c.viewer_order.len()}else{self.xs.len()};
+        for i in 0..viewer_count {
+            let key=if certified{c.viewer_order[i]}else{viewer_cell(self.xs[i],self.ys[i])};
             let Some(extent)=c.groups.remove(&key)else{continue;};
             if extent.count<threshold{continue;}
             if c.plans.len()>=MAX_SHARED_PLANS||c.pairs.len()>=MAX_PAIRS{break;}
@@ -252,7 +358,7 @@ impl Grid {
                     let a=tiles.partition_point(|t|t.key as usize%SIDE<lower.lo);
                     let b=tiles.partition_point(|t|t.key as usize%SIDE<=upper.hi);
                     for (offset,t) in tiles[a..b].iter().enumerate() {
-                        let class=classify(t.extent,extent,r2);
+                        let class=if certified{certified_class(t.key,key,t.extent,extent,r2)}else{classify(t.extent,extent,r2)};
                         if class==Class::Outside{continue;}
                         if c.pairs.len()==MAX_PAIRS{overflow=true;break 'phases;}
                         candidates+=t.end-t.start;
@@ -277,7 +383,7 @@ impl Grid {
                 }
             }
             c.directory[key as usize]=c.plans.len() as u32;
-            c.plans.push(TilePlan{range:GeometryPlan{start,end:c.pairs.len(),candidates},extent,
+            c.plans.push(TilePlan{key,range:GeometryPlan{start,end:c.pairs.len(),candidates},extent,
                 common_start,common_end:c.common_runs.len()});
         }
         c.groups.clear();
@@ -484,6 +590,24 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn static_classes_match_exact_occupied_extents(){
+        for due in [false,true]{
+            let r2=if due{24025.}else{2500.};
+            for dy in -8i32..=8{
+                for dx in -8i32..=8{
+                    let viewer=200*SIDE as u32+200;
+                    let subject=((200+dy) as u32)*SIDE as u32+(200+dx) as u32;
+                    for a in [0.,0.001,12.5,24.999,25.]{
+                        let v=ViewerExtent::new(5000.+a,5025.-a);
+                        let mut s=ViewerExtent::new((200+dx) as f32*25.,(200+dy) as f32*25.);
+                        s.add((200+dx) as f32*25.+25.,(200+dy) as f32*25.+25.);
+                        assert_eq!(certified_class(subject,viewer,s,v,r2),classify(s,v,r2));
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn tile_pair_bounds_match_exact_threshold_masks(){
         let mut rng=tide::rng::SplitMix64(0x57a1);

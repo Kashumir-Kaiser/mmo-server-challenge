@@ -81,4 +81,33 @@ theorem quiet_subsystem {α : Type} (step : α → α)
     repeatStep step x ticks = x :=
   fixed_point_sleep step x (noEvent x) ticks
 
+-- Inclusive horizon: every executed step, including the last, stays
+-- strictly short of a certified lower distance to forbidden terrain.
+theorem collision_free_horizon (gap steps moved : Nat)
+    (positive : 0 < gap)
+    (within : steps ≤ (gap-1)/6)
+    (speedBound : moved ≤ steps*6) : moved < gap := by omega
+
+-- Combine a path certificate's distance bound and cell padding with
+-- the strict speed envelope. The native code uses saturated arithmetic.
+theorem clearance_gap_safe (d gap steps moved : Nat)
+    (positive : 0 < gap)
+    (labelBound : gap ≤ (d-1)*25-2)
+    (within : steps ≤ ((d-1)*25-3)/6)
+    (speedBound : moved ≤ steps*6)
+    (gapExact : gap = (d-1)*25-2) : moved < gap := by omega
+
+-- A definite cell-pair classification survives tighter occupied bounds.
+-- These are natural squared distances, independent of wire membership.
+theorem cell_pair_excluded (lo actual outer : Nat)
+    (lower : lo ≤ actual) (outside : outer < lo) : outer < actual := by omega
+
+theorem cell_pair_full (hi actual entry : Nat)
+    (upper : actual ≤ hi) (inside : hi ≤ entry) : actual ≤ entry := by omega
+
+theorem cell_pair_shell (lo hi actual entry outer : Nat)
+    (lower : lo ≤ actual) (upper : actual ≤ hi)
+    (outsideEntry : entry < lo) (insideKeep : hi ≤ outer) :
+    entry < actual ∧ actual ≤ outer := by omega
+
 end MpfSleep

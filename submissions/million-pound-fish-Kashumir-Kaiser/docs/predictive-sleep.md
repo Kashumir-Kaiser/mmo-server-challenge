@@ -66,3 +66,42 @@ input p99, fanout p99, TX drops, visibility, movement compliance and
 actual wire traffic. This is unbenchmarked; no 16k/20k capacity claim.
 The spatial gate is expected to help extension workload, not official
 core-only load. No new per-player state or timer is allocated.
+
+
+## Phase 2: collision clearance and persistent tile preparation
+
+- TIDE_MOVEMENT=certified: compute a capped distance-to-forbidden-cell
+  certificate for all four layers of the actual startup TerrainMap.
+  This includes custom terrain files. Validate source-zero and neighbor
+  bounds once. Keep the safe-step countdown in the existing u32 terrain
+  cache, with a layer tag. On a positive countdown, execute the original
+  clamped additions without cell indexing or terrain reads; decrement
+  only on movement. Turning does not invalidate the speed envelope.
+  Join/slot reuse, layer changes and developer jumps/speed changes reset
+  it. Near blocked terrain use the original full/X/Y slide priority.
+  The 640,000-byte label array is shared. No extra player allocation.
+  The runtime relies on finite normalized authoritative inputs and the
+  conservative six-unit per-axis envelope; Lean covers integer bounds,
+  not the native float refinement. No new anti-cheat claim.
+- TIDE_TILE_PREP=certified: use the grid's exact structural publication
+  epoch to retain tile row spans, dense identity summaries and lookup
+  rows. Recompute occupied extents, aggregate viewer groups once per
+  occupied phase/cell instead of per subject, clear only previously
+  published plan keys, and consult immutable near/far cell-pair class
+  tables before exact occupied-extent classification. Mixed pairs still
+  use exact masks; due phase, membership, self exclusion, hysteresis,
+  reliable events, state rows and tick cadence are unchanged. Structural
+  changes force rebuild. No individual player pair timers or stale masks.
+  Sparse preparation can cost more than reference; measure independently.
+
+Use threshold as the control, then test each override separately:
+
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_MOVEMENT=certified
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_TILE_PREP=certified
+
+The threshold defaults are intentionally unchanged. Combine only after
+valid holds at identical seeds and load. The new native differential
+tests compare movement bit patterns and tile plans/events/state runs
+across turns, layer changes, structural reuse and slot churn. Run
+tools/verify-core.sh for integer proof checking. No native compiler,
+Lean executable or performance measurement was available during editing.

@@ -26,7 +26,7 @@
 //!   TIDE_MEM_STORAGE dense (default), indexed, adaptive, window, tagged, ranked, or ranked-adaptive
 //!   TIDE_MEM_DEPARTURES reference (default) or direct (layout-specialized set difference)
 //!   TIDE_CELL_BOUNDS off (default), on (cell bands), or subcell (tighter 5-unit bands)
-//!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region
+//!   TIDE_MOVEMENT specialized (default), reference, table, cached, region, or certified (collision-free movement horizon)
 //!   TIDE_SIM_ITER scan (default), active, adaptive, sleeping, parallel, simd, simd-parallel, persistent, or persistent-parallel
 //!   TIDE_INTERACTION_MAP off (default) or on (build-time conservative static interaction masks)
 //!   TIDE_FANOUT rayon (default), fine, weighted, spatial, affine, affine-balanced, or spatial-owned
@@ -42,6 +42,7 @@
 //!   TIDE_GROUP_AOI 0 (default) or 2..64 viewers with the same query-window/band key
 //!   TIDE_TILE_AOI 0 (default) or 2..64 viewers per occupied 25-unit cell (exact tile join)
 //!   TIDE_TILE_BULK steady (default) or partial (bounded minority row enumeration)
+//!   TIDE_TILE_PREP reference (default) or certified (cell-pair classes and structural epoch reuse)
 //!   TIDE_TILE_SYMMETRIC off (default) or on (bounded reciprocal mixed tile matrices)
 //!   TIDE_TILE_STATE_ORDER reference (default) or common-first (precomputed full-tile STATE prefix)
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux

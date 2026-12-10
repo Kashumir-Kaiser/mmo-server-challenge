@@ -9,12 +9,12 @@ const CELL: f32 = 25.0;
 const GRID: usize = 400;
 
 #[derive(Clone,Copy,Debug)]
-pub enum Movement { Reference, Specialized, Table, Cached, Region }
+pub enum Movement { Reference, Specialized, Table, Cached, Region, Certified }
 impl Movement {
     pub fn name(self)->&'static str {
-        match self {Self::Reference=>"reference",Self::Specialized=>"specialized",Self::Table=>"table",Self::Cached=>"cached",Self::Region=>"region"}
+        match self {Self::Reference=>"reference",Self::Specialized=>"specialized",Self::Table=>"table",Self::Cached=>"cached",Self::Region=>"region",Self::Certified=>"certified"}
     }
-    pub fn cached(self)->bool {matches!(self,Self::Cached|Self::Region)}
+    pub fn cached(self)->bool {matches!(self,Self::Cached|Self::Region|Self::Certified)}
 }
 
 pub fn configured() -> Movement {
@@ -29,7 +29,8 @@ pub fn configured() -> Movement {
         "table"=>Movement::Table,
         "cached"=>Movement::Cached,
         "region"=>Movement::Region,
-        v=>panic!("unknown TIDE_MOVEMENT={v}; use specialized, reference, table, cached or region"),
+        "certified"=>Movement::Certified,
+        v=>panic!("unknown TIDE_MOVEMENT={v}; use specialized, reference, table, cached, region or certified"),
     }
 }
 
@@ -111,7 +112,65 @@ impl RegionMasks {
     }
 }
 
-pub struct AxisTable { lower:[f32;GRID+1], regions:Option<RegionMasks> }
+// At startup, label every cell by its capped eight-neighbor distance
+// to forbidden terrain on each layer. This works for custom --terrain
+// as well as the shipped map. Every blocked cell is zero, and adjacent
+// labels differ by at most one. The local certificate implies a lower
+// bound on the Chebyshev distance to ANY blocked cell.
+const TERRAIN_CELLS:usize=GRID*GRID;
+struct Clearance { labels:Vec<u8> }
+impl Clearance{
+    fn new(map:&TerrainMap)->Self{
+        use std::collections::VecDeque;
+        assert_eq!(map.grid,GRID);
+        assert_eq!(map.cells.len(),TERRAIN_CELLS);
+        let mut labels=vec![255u8;4*TERRAIN_CELLS];
+        let mut queue=VecDeque::new();
+        for layer in 0..4u8{
+            let field=&mut labels[layer as usize*TERRAIN_CELLS..(layer as usize+1)*TERRAIN_CELLS];
+            for (i,d) in field.iter_mut().enumerate(){
+                if !map.allowed(i,layer){*d=0;queue.push_back(i);}
+            }
+            while let Some(i)=queue.pop_front(){
+                let d=field[i].saturating_add(1);
+                if d==255{continue;}
+                let (x,y)=(i%GRID,i/GRID);
+                for ny in y.saturating_sub(1)..=(y+1).min(GRID-1){
+                    for nx in x.saturating_sub(1)..=(x+1).min(GRID-1){
+                        let n=ny*GRID+nx;
+                        if field[n]>d{field[n]=d;queue.push_back(n);}
+                    }
+                }
+            }
+            // Check the certificate rather than trusting the BFS producer.
+            for (i,&d) in field.iter().enumerate(){
+                assert_eq!(d==0,!map.allowed(i,layer));
+                let (x,y)=(i%GRID,i/GRID);
+                if x+1<GRID{assert!(d.abs_diff(field[i+1])<=1);}
+                if y+1<GRID{
+                    assert!(d.abs_diff(field[i+GRID])<=1);
+                    if x>0{assert!(d.abs_diff(field[i+GRID-1])<=1);}
+                    if x+1<GRID{assert!(d.abs_diff(field[i+GRID+1])<=1);}
+                }
+            }
+        }
+        Self{labels}
+    }
+    #[inline]
+    fn safe_steps(&self,x:f32,y:f32,layer:u8)->u32{
+        if layer>=4{return 0;}
+        let d=u32::from(self.labels[layer as usize*TERRAIN_CELLS+cell(y)*GRID+cell(x)]);
+        // Rounded f32 cell intervals are padded by one unit per end.
+        // Strictly less than the resulting gap is safe, including the
+        // final certified step. Six units/axis/tick conservatively covers
+        // a normalized five-unit f32 step. A saturated label only lowers
+        // the bound. No direction assumption beyond that speed envelope.
+        let gap=d.saturating_sub(1)*25;
+        gap.saturating_sub(3)/6
+    }
+}
+
+pub struct AxisTable { lower:[f32;GRID+1], regions:Option<RegionMasks>, clearance:Option<Clearance> }
 impl AxisTable {
     pub fn new()->Self {
         let mut lower=[0.;GRID+1];
@@ -124,11 +183,12 @@ impl AxisTable {
             *bound=f32::from_bits(lo);
         }
         lower[GRID]=f32::INFINITY; // the clamped final cell includes SIZE
-        Self{lower,regions:None}
+        Self{lower,regions:None,clearance:None}
     }
     pub fn for_map(map:&TerrainMap,mode:Movement)->Self {
         let mut table=Self::new();
         if matches!(mode,Movement::Region){table.regions=Some(RegionMasks::new(map));}
+        if matches!(mode,Movement::Certified){table.clearance=Some(Clearance::new(map));}
         table
     }
     #[inline]
@@ -210,6 +270,30 @@ pub fn step_region(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
         return (tx,ty);
     }
     step_indexed(map,table,cache,true,x,y,dx,dy,layer)
+}
+
+// The existing u32 terrain-cache slot is repurposed: upper bits hold
+// the layer, lower 16 hold remaining collision-free movement steps.
+// All callers must use authoritative normalized directions, immutable
+// terrain and reset the cache on a discontinuous position/speed change.
+// Skipping idle ticks is conservative; only an executed step spends one.
+#[inline]
+pub fn step_certified(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
+                      x:f32,y:f32,dx:f32,dy:f32,layer:u8)->(f32,f32){
+    let tag=u32::from(layer)<<16;
+    if *cache>>16==u32::from(layer)&&(*cache&0xffff)!=0{
+        *cache-=1;
+        return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
+    }
+    let safe=table.clearance.as_ref().map_or(0,|c|c.safe_steps(x,y,layer));
+    if safe!=0{
+        *cache=tag|(safe-1);
+        return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
+    }
+    *cache=tag;
+    // Near any forbidden cell: preserve full-step, X-slide, Y-slide,
+    // then no-move, including rounding and world-edge behavior.
+    step(map,x,y,dx,dy,layer)
 }
 
 // An eight-lane stack AoSoA tile. The world retains one authoritative
@@ -302,6 +386,46 @@ pub unsafe fn step_tile(map:&TerrainMap,input:&MoveTile)->[(f32,f32);MOVE_LANES]
 mod tests {
     use super::*;
     use tide::{core::{step_terrain, unit_dir}, rng::SplitMix64};
+
+    #[test]
+    fn clearance_horizon_matches_exact_movement_across_turns_layers_and_resets(){
+        let map=TerrainMap::from_cells((0..GRID*GRID).map(|i|{
+            let (x,y)=(i%GRID,i/GRID);
+            if x==180||(120..145).contains(&y)&&(50..180).contains(&x){3}
+            else if x>370{12}else if y>350{1}else{15}
+        }).collect());
+        let table=AxisTable::for_map(&map,Movement::Certified);
+        let mut rng=SplitMix64(5532);
+        let mut skipped=0;
+        let mut checked=0;
+        for trial in 0..96{
+            let (mut x,mut y)=if trial%3==0{(4000.,5000.)}
+                else{(rng.below(401) as f32*25.,rng.below(401) as f32*25.)};
+            let mut cache=NO_CELL;
+            let mut layer=(trial%4) as u8;
+            for tick in 0..2400{
+                if tick%311==0{layer=(layer+1)%4;}
+                if tick%787==0{
+                    x=rng.below(401) as f32*25.;
+                    y=rng.below(401) as f32*25.;
+                    cache=NO_CELL; // authoritative discontinuity
+                }
+                let (dx,dy)=if tick%29<20{unit_dir(1.,1.)}
+                    else{unit_dir(rng.f64() as f32*2.-1.,rng.f64() as f32*2.-1.)};
+                if cache>>16==u32::from(layer)&&(cache&0xffff)!=0{skipped+=1;}else{checked+=1;}
+                let a=step_certified(&map,&table,&mut cache,x,y,dx,dy,layer);
+                let b=step_terrain(&map,x,y,dx,dy,layer);
+                assert_eq!((a.0.to_bits(),a.1.to_bits()),(b.0.to_bits(),b.1.to_bits()),
+                    "trial={trial} tick={tick} layer={layer} cache={cache}");
+                (x,y)=a;
+            }
+        }
+        assert!(skipped>0&&checked>0);
+        let open=TerrainMap::open();
+        let table=AxisTable::for_map(&open,Movement::Certified);
+        assert!(table.clearance.as_ref().unwrap().safe_steps(5000.,5000.,0)>1000);
+        assert_eq!(table.clearance.as_ref().unwrap().safe_steps(5000.,5000.,1),0);
+    }
 
     #[test]
     fn region_masks_match_reference_even_with_stale_hints_and_partial_edges() {

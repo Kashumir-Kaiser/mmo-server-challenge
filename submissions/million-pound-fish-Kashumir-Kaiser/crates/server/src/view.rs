@@ -1579,6 +1579,9 @@ pub struct Grid {
     #[cfg(test)]
     dirty_publications:usize,
     structural_ready:bool,
+    // Changes only when the ordered (key,id,slot) publication changes
+    // or is rebuilt without an exact reuse certificate.
+    layout_epoch:u64,
     #[cfg(test)]
     structural_reuses:usize,
     record_mode: GridRecord,
@@ -1605,6 +1608,7 @@ pub struct Grid {
     tile_bulk:tile::BulkMode,
     tile_symmetric:tile::SymMode,
     tile_state_order:tile::StateOrder,
+    tile_preparation:tile::Preparation,
     tiles:tile::TileCache,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
@@ -1988,6 +1992,7 @@ impl Grid {
             {self.structural_reuses+=1;}
             return;
         }
+        self.layout_epoch=self.layout_epoch.checked_add(1).expect("layout epoch exhausted");
         // Capture only if a full structural publication will follow.
         // The previous rows remain valid across every reused tick.
         if !dirty_update&&matches!(self.lookup,GridLookup::Persistent){self.persistent.capture(&mut self.keys,&mut self.rows);}

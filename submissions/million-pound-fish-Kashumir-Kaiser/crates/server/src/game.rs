@@ -136,6 +136,8 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
             map,table,cache,movement.cached(),p.x,p.y,p.dir.0,p.dir.1,p.layer),
         Movement::Region=>crate::movement::step_region(
             map,table,cache,p.x,p.y,p.dir.0,p.dir.1,p.layer),
+        Movement::Certified=>crate::movement::step_certified(
+            map,table,cache,p.x,p.y,p.dir.0,p.dir.1,p.layer),
     };
 }
 
@@ -742,7 +744,7 @@ impl World {
         let world_index=WorldIndexMode::configured();
         eprintln!("world identity index={world_index:?}");
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
-        eprintln!("movement={}",movement.name());
+        eprintln!("movement={} tile_preparation={}",movement.name(),grid.tile_preparation_name());
         Self {
             tick: 0,
             rng: SplitMix64(
@@ -912,6 +914,7 @@ impl World {
                     p.armed = false;
                     p.role = 0;
                     p.layer = layer;
+                    if matches!(self.movement,crate::movement::Movement::Certified){self.terrain_cache[slot]=crate::movement::NO_CELL;}
                     if self.sim_iteration.sleeping(){self.movers.set(slot,p.dir!=(0.,0.));}
                     if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
                 }
@@ -943,6 +946,7 @@ impl World {
                         end(out,i);return;
                     }
                     p.dev_speed=*multiplier;
+                    self.terrain_cache[slot]=crate::movement::NO_CELL;
                     p.dir=(0.,0.);
                     self.motion_tiles.clear(slot);
                     self.movers.remove(slot);
@@ -968,6 +972,7 @@ impl World {
                     // This is deliberately compiled out of scored builds.
                     self.fish.inputs.push(Input::Leave(id));
                     p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
+                    self.terrain_cache[slot]=crate::movement::NO_CELL;
                     self.motion_tiles.clear(slot);
                     self.movers.remove(slot);
                     self.fish.inputs.push(Input::Act(id,p.place(),None,action,false));
@@ -1546,6 +1551,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn certified_tile_preparation_matches_reference_across_reuse_and_churn(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 0..256u32{w.join(i+1,peer.clone(),format!("T{i}"));}
+        let mut a=Grid::default();let mut b=Grid::default();
+        for g in [&mut a,&mut b]{
+            g.force_record("incremental");g.force_incremental("reuse");
+            g.force_persistent_lookup();g.force_dirty_rows(true);
+            g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(4);
+            g.force_tile_bulk(true);g.force_tile_state_order(true);
+            g.force_tile_symmetric(false);g.force_state_count(true);
+            assert!(g.force_membership("mask"));
+        }
+        a.force_tile_preparation(false);b.force_tile_preparation(true);
+        let mut va:Vec<_>=(0..32).map(|_|View::default()).collect();
+        let mut vb:Vec<_>=(0..32).map(|_|View::default()).collect();
+        for tick in 0..20u32{
+            if tick==8{
+                w.event(NetEv::Close{conn:81});
+                w.join(1000,peer.clone(),"Replacement".into());
+            }
+            for (i,row) in w.players.iter_mut().enumerate(){
+                let p=row.as_mut().unwrap();
+                let shift=if tick>=12{25.}else{0.};
+                p.x=if tick==10{(i%100) as f32*75.}else{5001.+(i%10) as f32*25.+(tick%4) as f32/4.+shift};
+                p.y=if tick==10{(i/100) as f32*75.}else{5001.+(i%7) as f32/4.};
+                p.layer=(i%4) as u8;
+            }
+            a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+            a.prepare_shared(tick);b.prepare_shared(tick);
+            assert_eq!(a.tile_plan_count(),b.tile_plan_count());
+            for i in 0..32{
+                let p=w.players[i].as_ref().unwrap();
+                va[i].events.clear();vb[i].events.clear();
+                let ca=va[i].build(p,&w.cold,&a,tick);
+                let cb=vb[i].build(p,&w.cold,&b,tick);
+                assert_eq!(ca,cb,"tick={tick} viewer={i}");
+                assert_eq!(va[i].events,vb[i].events);
+                assert_eq!(va[i].runs,vb[i].runs);
+                assert_eq!(va[i].tail,vb[i].tail);
+                assert_eq!(va[i].state_count,vb[i].state_count);
+            }
+        }
+        assert!(b.structural_reuses()>0);
     }
 
     #[test]
