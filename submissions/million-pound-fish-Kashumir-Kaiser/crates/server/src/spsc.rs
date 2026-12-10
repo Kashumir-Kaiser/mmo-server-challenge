@@ -112,6 +112,13 @@ impl<T> Staging<T>{
 }
 
 impl<T> Producer<T> {
+    /// Diagnostic only. The single producer prevents write-frontier movement
+    /// during this observation. The consumer may have released slots already.
+    pub(crate) fn observed_depth(&self) -> usize {
+        let written = self.shared.written.0.load(Ordering::Relaxed);
+        written.wrapping_sub(self.shared.read.0.load(Ordering::Acquire))
+    }
+
     // Publish a contiguous FIFO prefix of a producer-local staging
     // queue. Closed or full leaves every untransferred owner intact.
     // The only shared write frontier advances after ALL selected slots

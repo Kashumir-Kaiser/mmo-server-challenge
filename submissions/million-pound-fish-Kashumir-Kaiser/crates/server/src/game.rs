@@ -964,7 +964,7 @@ impl World {
             CMsg::Use { seq } => {
                 let c=self.cold[slot].as_mut().unwrap();
                 if c.last_use
-                    .is_some_and(|last| self.tick - last < core().use_.cooldown_ticks)
+                    .is_some_and(|last| self.tick.wrapping_sub(last) < core().use_.cooldown_ticks)
                 {
                     return reject(out, C_USE, 15);
                 }
@@ -2680,6 +2680,38 @@ mod tests {
             let expected=if i==0||i==3 {crate::movement::step(&w.map,x,y,1.,0.,p.layer)}else{(x,y)};
             assert_eq!((p.x.to_bits(),p.y.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
         }
+    }
+
+    #[test]
+    fn early_use_preserves_the_reward_stream_across_tick_wrap_with_extension_input() {
+        let mut control = World::new(73, TerrainMap::open());
+        let mut probe = World::new(73, TerrainMap::open());
+        for world in [&mut control, &mut probe] {
+            for conn in 1..=2 {
+                let peer = Peer::Tcp(Arc::new(ConnShared { out: Default::default(), kill: Default::default() }));
+                world.join(conn, peer, format!("Test{conn}"));
+            }
+            world.tick = u32::MAX - 9;
+            world.handle(0, CMsg::Use { seq: 7 });
+            world.handle(1, CMsg::Game(br#"{"op":"safety_board","request":1}"#.to_vec().into()));
+            assert!(matches!(world.fish.inputs.last(), Some(Input::Act(_,_,_,crate::fish::Action::SafetyBoard { request: 1 },_))));
+            world.views[0].events.clear();
+        }
+        let balance = probe.cold[0].as_ref().unwrap().use_total;
+        probe.tick = 9;
+        probe.handle(0, CMsg::Use { seq: 8 });
+        let mut rejection = Vec::new();
+        reject(&mut rejection, C_USE, 15);
+        assert_eq!(probe.views[0].events, rejection);
+        assert_eq!(probe.cold[0].as_ref().unwrap().use_total, balance);
+        probe.views[0].events.clear();
+        for world in [&mut control, &mut probe] {
+            world.tick = 10;
+            world.handle(0, CMsg::Use { seq: 9 });
+            assert!(world.cold[0].as_ref().unwrap().use_total > balance);
+        }
+        assert_eq!(probe.views[0].events, control.views[0].events);
+        assert_eq!(probe.rng.f64().to_bits(), control.rng.f64().to_bits());
     }
 
     #[test]

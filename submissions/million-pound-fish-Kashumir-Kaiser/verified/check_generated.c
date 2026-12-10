@@ -1,6 +1,7 @@
 #include <core_rules.h>
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 static uint32_t rng = 42;
 static uint32_t next(void) {
@@ -34,7 +35,21 @@ int main(void) {
     float ys[16] = {0,0,0,0,0,0,0,0,120,90,124,93,0,0,0,0};
     for (unsigned j = 0; j < 10000; ++j) {
         float px = 0, py = 0;
-        if (j) {
+        if (j == 1) {
+            const float cuts[] = {50.f,150.f,155.f};
+            for (unsigned b = 0; b < 3; ++b) {
+                uint32_t bits;
+                memcpy(&bits, &cuts[b], sizeof bits);
+                for (unsigned k = 0; k < 3; ++k) {
+                    uint32_t v = bits - 1 + k;
+                    memcpy(&xs[3*b+k], &v, sizeof v);
+                    ys[3*b+k] = 0.f;
+                }
+            }
+            mpf_masks near = mpf_aoi_scalar(xs,ys,9,0,0,2500.f);
+            mpf_masks far = mpf_aoi_scalar(xs,ys,9,0,0,24025.f);
+            assert(near.outer == 3 && far.entry == 31 && far.outer == 255);
+        } else if (j) {
             px = (float)(next() % 10001);
             py = (float)(next() % 10001);
             for (int i = 0; i < 16; ++i) {

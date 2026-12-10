@@ -41,6 +41,7 @@ const SOCK_BUF: usize = 32 << 20;
 // Resolve configuration once, outside the packet and per-viewer loops.
 #[derive(Clone,Copy,Debug)]
 struct UdpTuning {
+    fanout_counters:bool,
     lazy_limits:bool,
     early_unlock:bool,
     sharded_pool:bool,
@@ -127,7 +128,7 @@ impl UdpTuning {
             assert!((min..=max).contains(&n),"{name} must be in {min}..={max}");
             n
         }
-        Self{lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK"),
+        Self{fanout_counters:std::env::var("TIDE_FANOUT_COUNTERS").as_deref()==Ok("1"),lazy_limits:flag("TIDE_RX_LAZY_LIMITS"),early_unlock:flag("TIDE_TX_EARLY_UNLOCK"),
             recv_buf:integer("TIDE_UDP_RCVBUF",SOCK_BUF,64<<10,128<<20),
             send_buf:integer("TIDE_UDP_SNDBUF",SOCK_BUF,64<<10,128<<20),
             busy_poll:integer("TIDE_UDP_BUSY_POLL",0,0,100) as u32,
@@ -1020,6 +1021,40 @@ static SENDERS:OnceLock<Vec<SendQueue>>=OnceLock::new();
 
 use crate::spsc::{self,Producer,Consumer,Progress,PushError};
 type SendBatch=Vec<Out>;
+
+// One outstanding sample per process. Queue ownership keeps a nonempty Vec's
+// allocation alive until after its send, including ring staging and fallbacks.
+static PROBE_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PROBE_TIME: Mutex<Option<Instant>> = Mutex::new(None);
+thread_local! { static PROBE_SEQ: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
+fn sample_dispatch(q: &SendBatch) {
+    if !tuning().fanout_counters { return; }
+    let sample = PROBE_SEQ.with(|n| { let i=n.get(); n.set(i.wrapping_add(1)); i % 4096 == 0 });
+    if !sample || PROBE_ADDR.load(Ordering::Relaxed) != 0 { return; }
+    let mut time = PROBE_TIME.lock().unwrap();
+    if PROBE_ADDR.load(Ordering::Relaxed) == 0 {
+        *time = Some(Instant::now());
+        PROBE_ADDR.store(q.as_ptr() as usize, Ordering::Release);
+    }
+}
+
+fn sample_service(q: &SendBatch) -> Option<(Instant,Instant,usize)> {
+    if !tuning().fanout_counters || PROBE_ADDR.load(Ordering::Acquire) != q.as_ptr() as usize {
+        return None;
+    }
+    let queued = PROBE_TIME.lock().unwrap().take()?;
+    PROBE_ADDR.store(0, Ordering::Release);
+    Some((queued, Instant::now(), q.len()))
+}
+
+fn report_service(sample: Option<(Instant,Instant,usize)>, socket: usize, grouped: usize, drops: usize) {
+    if let Some((queued, started, descriptors)) = sample {
+        let service = started.elapsed();
+        eprintln!("udp_send_sample socket={socket} descriptors={descriptors} service_batches={grouped} dispatch_to_service_us={} service_us={} service_drops={drops}",
+            started.duration_since(queued).as_micros(), service.as_micros());
+    }
+}
 // Bound service in four-owner subquanta, keeping the same ownership
 // and completion primitives. Adaptive scheduling uses only the
 // already acquired ready snapshot, never a queue-length estimate.
@@ -1158,12 +1193,27 @@ impl RingWake {
 // The optional reverse receiver is claimed together with its unique
 // forward producer. Lane identity cannot be mismatched by claim order.
 struct RingEndpoint {
+    high_water: usize,
+    publications: usize,
     index:usize,
     outgoing:Producer<SendBatch>,
     returned:Option<spsc::CacheConsumer<ReturnRecord>>,
     // Lazily allocated, bounded by ring_publish <= 4. Only this
     // endpoint's owner can stage, publish or recover these batches.
     pending:spsc::Staging<SendBatch>,
+}
+impl RingEndpoint {
+    fn observe_depth(&mut self, sender: usize) {
+        if !tuning().fanout_counters { return; }
+        let depth = self.outgoing.observed_depth();
+        self.high_water = self.high_water.max(depth);
+        self.publications += 1;
+        if self.publications == 4096 {
+            eprintln!("udp_ring_sample sender={sender} lane={} publications={} observed_queue_high_water_batches={}",self.index,self.publications,self.high_water);
+            self.high_water=0;
+            self.publications=0;
+        }
+    }
 }
 struct RingSender {
     available:Mutex<Vec<RingEndpoint>>,
@@ -1218,7 +1268,9 @@ impl ReverseSender {
 fn complete_batch(q:SendBatch,st:&NetStats,delta:&mut TrafficDelta,
                   preferred:Option<&Mutex<RecyclePool>>,returned:Option<&mut ReverseSender>) {
     let sock=q[0].socket_index();
+    let sample = sample_service(&q);
     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
+    report_service(sample, sock, 1, dropped);
     delta.sent(st,bytes,dropped);
     recycle_completed(q,preferred,returned);
 }
@@ -1302,7 +1354,9 @@ fn complete_owned_group(mut owners:[Option<SendBatch>;4],count:usize,st:&NetStat
             let end=contiguous_group_end(&owners,start,count);
             if end>start+1{
                 let sock=owners[start].as_ref().unwrap()[0].socket_index();
+                let probe = if tuning().fanout_counters { owners[start..end].iter().flatten().find_map(sample_service) } else { None };
                 let (dropped,bytes)=send_contiguous_group(&sockets()[sock],&owners[start..end],tuning().shared_gso);
+                report_service(probe, sock, end-start, dropped);
                 delta.sent(st,bytes,dropped);
                 for slot in &mut owners[start..end]{
                     recycle_completed(slot.take().unwrap(),preferred,returned.as_deref_mut());
@@ -1895,7 +1949,7 @@ pub fn start(
                         returns.push(ReverseSender{tx:back,budget:return_budget});
                         Some(front)
                     }else{None};
-                    txs.push(RingEndpoint{index:lane,outgoing:tx,returned,pending:spsc::Staging::new()});rxs.push(rx);progress.push(p);
+                    txs.push(RingEndpoint{high_water:0,publications:0,index:lane,outgoing:tx,returned,pending:spsc::Staging::new()});rxs.push(rx);progress.push(p);
                 }
                 let wake=Arc::new(RingWake{sparse:cfg.ring_sparse&&producers<=64,
                     coalesce:cfg.ring_coalesce,
@@ -3273,6 +3327,7 @@ impl Tx {
         loop {
             match endpoint.outgoing.try_push(q) {
                 Ok(())=>{
+                    endpoint.observe_depth(index);
                     s.wake.publish_lane(endpoint.index,cfg.ring_wake_gate);
                     return Ok(());
                 }
@@ -3302,6 +3357,7 @@ impl Tx {
                     retry.wait();
                 }
                 Ok(_)=>{
+                    endpoint.observe_depth(index);
                     s.wake.publish_lane(endpoint.index,cfg.ring_wake_gate);
                     retry=RingRetry::default();
                 }
@@ -3316,7 +3372,9 @@ impl Tx {
         let mut failed=std::mem::take(&mut endpoint.pending);
         while let Some(mut q)=failed.pop_front(){
             let sock=q[0].socket_index();
+            let sample = sample_service(&q);
             let (dropped,bytes)=send_batch(&sockets()[sock],&q);
+            report_service(sample, sock, 1, dropped);
             self.traffic.sent(stats,bytes,dropped);
             for o in q.drain(..){
                 self.recycle_out(o.buf);
@@ -3350,6 +3408,7 @@ impl Tx {
             // exits. Account for failure and use the existing inline send
             // path rather than wedging all future traffic on this socket.
             let index=sock%count;
+            sample_dispatch(&q);
             let result=if let Some(senders)=RING_SENDERS.get() {
                 self.enqueue_ring(index,&senders[index],q,stats)
             }else{
@@ -3358,7 +3417,9 @@ impl Tx {
             match result {
                 Ok(())=>return,
                 Err(mut q)=>{
+                    let sample = sample_service(&q);
                     let (dropped,bytes)=send_batch(&sockets()[sock],&q);
+                    report_service(sample, sock, 1, dropped);
                     self.traffic.sent(stats,bytes,dropped);
                     for o in q.drain(..) {
                         self.recycle_out(o.buf);
