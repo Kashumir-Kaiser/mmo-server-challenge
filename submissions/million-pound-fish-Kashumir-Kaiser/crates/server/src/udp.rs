@@ -60,6 +60,7 @@ struct UdpTuning {
     ring_publish:usize,
     ring_retry_notify:usize,
     ring_drain_once:bool,
+    ring_tick_overlap:bool,
     dirty_flush:bool,
     recycle_try:bool,
     recycle_stage:bool,
@@ -164,6 +165,10 @@ impl UdpTuning {
             ring_publish:integer("TIDE_TX_RING_PUBLISH",1,1,4),
             ring_retry_notify:integer("TIDE_TX_RING_RETRY_NOTIFY",1,1,1024),
             ring_drain_once:flag("TIDE_TX_RING_DRAIN_ONCE"),
+            ring_tick_overlap:match std::env::var("TIDE_TX_TICK_BARRIER").as_deref().unwrap_or("end"){
+                "end"=>false,"pre-fanout"=>true,
+                v=>panic!("unknown TIDE_TX_TICK_BARRIER={v}; use end or pre-fanout"),
+            },
             dirty_flush:flag("TIDE_TX_DIRTY_FLUSH"),
             recycle_try:flag("TIDE_TX_RECYCLE_TRY"),
             recycle_stage:flag("TIDE_TX_RECYCLE_STAGE"),
@@ -1718,6 +1723,7 @@ pub fn start(
     if senders > 0 {
         let cfg=tuning();
         let ring=cfg.ring_capacity;
+        eprintln!("udp tick barrier={} (ring overlap={})",if cfg.ring_tick_overlap&&ring!=0{"pre-fanout"}else{"end"},cfg.ring_tick_overlap&&ring!=0);
         let reverse=cfg.recycle_reverse!=0&&cfg.sharded_pool&&ring!=0;
         let affine=cfg.recycle_affine&&cfg.sharded_pool&&ring!=0&&!reverse;
         if cfg.sharded_pool&&!affine&&!reverse {
@@ -3283,12 +3289,29 @@ impl Tx {
 pub(crate) fn flush_current_worker(stats:&NetStats) {
     TX.with(|tx|tx.borrow_mut().flush_all(stats));
 }
-/// All pool producers have already flushed. Preserve the caller flush
-/// and completion barrier for asynchronous SPSC rings, without a second
-/// all-worker broadcast. No change to the channel-based sender path.
+// Only bounded SPSC rings use deferred completion. Channels and
+// synchronous sends keep their existing semantics. In the candidate,
+// tick N's packets can be in flight during tick N+1 preparation, but
+// must complete before ANY N+1 packet is published. Thus migration of
+// a viewer to another producer cannot invert ticks. Out owns all bytes
+// (including shared Arc snapshots); no authoritative row is borrowed.
+#[inline]
+fn overlap_rings()->bool{tuning().ring_tick_overlap&&RING_SENDERS.get().is_some()}
+pub(crate) fn before_fanout(){
+    if overlap_rings(){drain_rings();}
+}
+pub(crate) fn finish_pending_ticks(){
+    if overlap_rings(){drain_rings();}
+}
+fn end_fanout_barrier(){
+    if !overlap_rings(){drain_rings();}
+}
+
+/// All pool producers have already flushed. Avoid a second broadcast.
+/// The caller flush also publishes staged prefixes in the overlap mode.
 pub(crate) fn finish_affine_tick(stats:&NetStats) {
     flush_current_worker(stats);
-    drain_rings();
+    end_fanout_barrier();
 }
 
 /// Send what's batched on every fan-out worker (call after the fan-out).
@@ -3297,7 +3320,7 @@ pub(crate) fn finish_affine_tick(stats:&NetStats) {
 pub fn flush_workers(stats: &NetStats) {
     TX.with(|tx| tx.borrow_mut().flush_all(stats));
     rayon::broadcast(|_| TX.with(|tx| tx.borrow_mut().flush_all(stats)));
-    drain_rings();
+    end_fanout_barrier();
 }
 
 /// Returns (datagrams dropped, bytes sent). Datagrams the kernel won't take

@@ -28,7 +28,8 @@
 //!   TIDE_CELL_BOUNDS off (default), on (cell bands), or subcell (tighter 5-unit bands)
 //!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region
 //!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, simd-parallel, persistent, or persistent-parallel
-//!   TIDE_FANOUT rayon (default), fine, weighted, spatial, affine, or affine-balanced
+//!   TIDE_FANOUT rayon (default), fine, weighted, spatial, affine, affine-balanced, or spatial-owned
+//!   TIDE_FAN_SPATIAL_REBALANCE 4/8(default)/16/32 ticks (spatial-owned weighted cut checks)
 //!   TIDE_FAN_TILE affine viewer tile size 16/32/64/128/256 (default 64)
 //!   TIDE_FAN_AFFINE_JOBS borrowed (default) or indexed (allocation-free disjoint tile dispatch)
 //!   TIDE_WORLD_INDEX hash (default), paged, or flat (exact tagged slot directories)
@@ -66,6 +67,7 @@
 //!   TIDE_TX_RING_PUBLISH 1 (default) or 2..4 (stage and publish bounded batch prefixes)
 //!   TIDE_TX_RING_RETRY_NOTIFY 1..1024 (default 1), notify every N full-ring retries
 //!   TIDE_TX_RING_DRAIN_ONCE off (default) or on (fixed published targets after joined fan-out)
+//!   TIDE_TX_TICK_BARRIER end (default) or pre-fanout (bounded previous-tick ring overlap)
 //!   TIDE_TX_DIRTY_FLUSH off (default) or on (exact nonempty socket mask up to 64 ports)
 //!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)
 //!   TIDE_TX_RECYCLE_STAGE off (default) or on (extract recycle ownership before sharded pool lock)
