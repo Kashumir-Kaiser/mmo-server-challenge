@@ -1,60 +1,48 @@
 # Million-Pound Fish
 
-A top-down pixel-art fishing MMO on a shared archipelago. You start at one of 64 piers with a rod and a free skiff. Land a catch alone, hire a crew, or challenge another angler for their fish. The central lake holds the million-pound fish.
+A shared-world, top-down fishing MMO inspired by the fantasy of landing impossibly large fish. Begin on foot in the tropical village of Ternhaven, train with fishing masters on four regional islands, build your gear and techniques, and eventually challenge the Million-Pound Leviathan.
 
-## Play
+## How to play
 
-1. Enter a name and press **Enter**. Meet Old Tern on the southwest village green. Press **E** to accept **Your first fish**, ask for controls, or report a catch for one crafting material. Press **M** to open your explored chart, drag or use the arrows to pan, and use **+ / −** to zoom. Move with **WASD** or the arrow keys. Cast with **Space** from the pier. Find each check as it appears in the scene. Ordinary catches shuffle Strike, Trace and Memory in sets of three. Each boss encounter shuffles the three checks across its phases. Everyone on a line gets the same check and pattern. Use **Space** to strike, or **1–9** for the trace and memory patterns. **Esc** leaves a fight.
-2. Press **P** to see the nearby crew. Approach within 40 units on the same layer to join a line. The owner can reserve up to four helper slots through **Invite helper**. Accepting an invitation makes you a helper. Joining an open slot without one makes you an intruder. The standings show each angler's role and contribution.
-3. The highest-scoring owner or intruder gets the fish. The owner wins ties, then the earlier joiner. Helpers can outscore everyone and still protect the owner's catch. Other anglers with at least 5% of total contribution earn coins proportional to their share. The server ranks successful checks by recorded duration and quality. Late packets within the common deadline can still win.
-4. Press **I** to inspect your creel. Press **E** beside the blue-awning pier shop to trade. **Sell catch** pays coins and **Harvest** turns the most recent catch into materials. Commission a blank to increase pulling power or a line to survive more misses. Claim after five seconds. Each first upgrade costs one material. Later upgrades also cost coins. A broken owner's line ends the fight.
-5. After claiming your first blank, speak to Captain Orin with **E** beside the large ferry. The crossing takes you into the shared central lake. Press **V** to dive or surface. You can also board a free skiff with **B** or **E** at the marked water beyond the last plank. The compass points to the next objective and the local minimap marks your position, other anglers and nearby objectives. Use the pier shop to harvest or sell your catch.
-
-**Haul bait** plays the core USE action. Its balance is the lifetime sum of bait rewards for this connection. Fishing cash, equipment, and catches use an in-memory account restored by a browser token while the server is running. A server restart begins a fresh world.
+- Enter a name and explore with WASD or the arrow keys. Use E to interact with villagers, masters, shops and boarding slips.
+- Meet Old Tern to start the first-fish quest. Cast from a pier with Space or by pointing at the water. Complete the on-screen timing, memory, knotwork and rhythm checks, then report your catch to unlock the skiff.
+- Use I for your pack and quests, K for techniques and loadout, M for the chart, P for nearby crew, and Enter for chat. Q/R/F/T prepare equipped fishing techniques during encounters.
+- Sell or harvest catches, upgrade your rod and line, craft specialized tackle and bait, and explore deeper waters. Sail between islands, learn school techniques, complete regional quests and earn boss permits.
+- Fish solo, cooperate with helpers or compete for catches. Form parties, join fishing tournaments and guilds, trade nearby, and work toward legendary contracts and mastery achievements. The ocean's rare species, roaming giants, tides and hidden fishing grounds reward exploration.
 
 ## Build and run
 
-From this entry folder, run `sudo bash install.sh` on clean Ubuntu 24.04, then run the following as a normal user.
+The submission is self-contained. On a clean Ubuntu 24.04 machine, run the installation script as root. Build and run as an ordinary user from this directory:
 
 ```sh
-./build.sh
-PORT=7000 HOTSPOT_SEED=42 ./run.sh
+sudo bash install.sh
+bash build.sh
+HOTSPOT_SEED=42 PORT=7000 bash run.sh
 ```
 
-The entry builds with Cargo.lock, serves UDP on 16 consecutive ports and uses the committed terrain.txt. The build copies that map into web/ for the Canvas client. To change the islands, edit tools/map.py, run it with Python 3, and rebuild.
+The server uses the pinned Rust toolchain and Cargo.lock. The release build enables fat LTO and a single codegen unit. The production executable runs in the foreground, uses UDP on 16 consecutive ports beginning at PORT, and loads terrain.txt. The build also copies the terrain into web/ for the browser client.
 
-For local browser play, run the organizer's bridge from a second shell. The example assumes its release binary has been built in the challenge checkout.
+The competition's standard WebSocket-to-UDP bridge serves web/index.html and the entry's data directory. For browser play using the organizer's built bridge, start the server as above and run from the challenge checkout:
 
 ```sh
-TIDE_SERVER=127.0.0.1:7000 ../../target/release/tide-bridge \
-  --listen 127.0.0.1:8090 --web web --data data
+TIDE_SERVER=127.0.0.1:7000 ./target/release/tide-bridge \
+  --listen 127.0.0.1:8090 \
+  --web submissions/million-pound-fish-Kashumir-Kaiser/web \
+  --data submissions/million-pound-fish-Kashumir-Kaiser/data
 ```
 
-Open http://127.0.0.1:8090. The client speaks length-prefixed binary frames over same-origin /ws. Game commands and events are UTF-8 JSON on reliable extension opcodes 0xB0 and 0xB1.
+Open http://127.0.0.1:8090. The client uses the standard core protocol and reliable extension messages for fishing and other gameplay.
 
-## Server design
+## Server architecture and optimizations
 
-- The Rust simulation owns movement, layer permissions, USE balances and the seeded hotspot. Fishing runs on a separate worker. The simulation delivers commands in order with their authoritative position and tick. The worker sleeps between inputs and round deadlines. Commission completion is evaluated on claim.
-- One visibility grid covers every layer and port. Sort subjects by stable ID phase, cell row and column. Every tick scans the 50-unit near ring in all four phases and the far ring in one phase. Membership uses permanent player IDs, with exact 150-unit entry and 155-unit retention radii. Phase membership survives movement between cells.
-- Encode the 13-byte position records once in grid order. Each viewer collects contiguous ranges. The packet builder copies those ranges directly into its reusable UDP GSO buffer and uses sendmmsg to batch clients. INFO and LEAVE take the reliable lane. STATE and TICK_END use the unreliable lane with TICK_END last.
-- The same build handles browsers and bots. Nearby players discover active anglers through ordinary STATE flags. Fishing events go to their participants and invitees. Bait hauls need only the core RESULT. The tick log reports fan-out p99, candidate visits, bytes per player and UDP send drops.
+- Rust server with authoritative 20 Hz core simulation, exact terrain-constrained movement, seeded hotspot and core USE rules.
+- A separate fishing worker processes ordered gameplay commands using authoritative positions and ticks; inactive encounters do not require continuous polling.
+- One shared spatial visibility grid spans the world and UDP ports. Near players are updated every tick; far players are phase-scheduled, with exact 150-unit entry and 155-unit retention radii.
+- Position records are encoded once per snapshot, and visible contiguous ranges are reused when building packets. Linux UDP GSO and sendmmsg support batched transmission.
+- Dense account rows, compact spatial records, reusable buffers, bounded queues and native SIMD visibility kernels reduce repeated allocation, copying and geometry work. The source also retains selectable alternative implementations for controlled performance comparisons.
+- The same production executable and gameplay paths serve bots and human players. The scored build uses the checked-in default configuration, without the opt-in local development feature.
+- No prebuilt server binaries, local benchmark results or external benchmark runners are required to build or run the submission.
 
-## Verification
+Official capacity has not yet been measured for this snapshot.
 
-```sh
-cargo test --release --locked
-node tools/check-parity.mjs
-../../target/release/tide-bot --port 7000 --seed 42 --terrain terrain.txt --mode check --count 200 --secs 120
-```
-
-Rust and JavaScript consume the same replay vectors. The Rust suite covers phase crossings, slot reuse, layer-independent visibility, reservations, departures, core movement, and UDP reassembly. For the opt-in packed-copy versus scatter/gather loopback comparison, run `cargo test --release crowded_snapshot -- --ignored --nocapture`.
-
-For multiplayer acceptance, use a locally running bridge with Python 3.11+ and the websockets 16 package. Run `python3 tools/bridge_smoke.py ws://127.0.0.1:8090/ws`. It connects ordinary players until a group shares a pier, tests a helper, an intruder, a protected party and duplicate submissions, then crafts, dives, lands the boss, reconnects and sells it. Use a fresh local server for this scenario.
-
-### Local measurements
-
-With the server and the official load generator sharing a two-vCPU quota, the seed-42 ramp passed both tested steps (1,000 and 2,000). A fresh server then passed the full 300-second hold at 2,000. Tick jitter was 11 ms at p95 and 40 ms at p99. The referee reported 100.000% visibility across 13,796,912 checks and 11,995 bytes per player per second during the hold. Its whole-run bandwidth tie-break was 10,682 bytes per player per second. The local ramp was capped at 2,000. Official hardware capacity and leaderboard placement remain unmeasured.
-
-On the packed-copy microbenchmark, one dense snapshot selected 599 records in 59 spans from 4,096 players. Sending the same packet payloads twice per strategy took 13.6–18.2 ms with bulk copies and 18.1–18.2 ms with scatter/gather on loopback. The entry uses the packed path with UDP GSO.
-
-The server transport and core rules are adapted from the challenge's MIT-licensed Tidepool reference.
+The core and transport are adapted from the competition's MIT-licensed Tidepool reference. See LICENSE.

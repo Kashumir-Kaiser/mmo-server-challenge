@@ -1,0 +1,357 @@
+//! Inline scatter/gather for dense, steady-state snapshots. Borrow the
+//! immutable grid for one synchronous sendmsg; never queue borrowed data
+//! beyond the tick. Exact same segment packing as Packer with no reliable
+//! prefix. Fragmented, oversized and reliable snapshots use Packer.
+use super::*;
+use std::{mem::size_of,os::fd::AsRawFd,ops::Range,ptr};
+
+const RECORD:usize=13;
+const STATE_HEADER:usize=9;
+const FIT:usize=(DGRAM_MAX-DATA_HDR-STATE_HEADER)/RECORD;
+pub(super) const MIN_RECORDS:usize=256;
+const MAX_RUNS:usize=32;
+// Each segment has one header, at most one ordinary record span plus
+// extra splits across run boundaries, and optional padding. Tail once.
+pub(super) const MAX_IOVS:usize=3*MAX_SEGS+MAX_RUNS+2;
+pub(super) const QUEUED_TAIL:usize=64;
+static ZEROES:[u8;DGRAM_MAX]=[0;DGRAM_MAX];
+
+// Admission and wire size are independent of the actual header bytes.
+// Compute once on the producer; compact plans materialize headers only
+// when the sending thread has the batch in hand.
+#[derive(Clone,Copy,Default)]
+pub(super) struct Layout {
+    count:usize,
+    pub(super) segs:usize,
+    pub(super) total:usize,
+}
+impl Layout {
+    pub(super) fn new(count:usize,runs:&[Range<usize>],tail:&[u8])->Option<Self>{
+        if count<MIN_RECORDS||count>MAX_SEGS*FIT||runs.len()>MAX_RUNS{return None;}
+        if tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR||
+            tail[2]!=tide::proto::S_TICK_END||
+            2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return None;}
+        let state_segs=count.div_ceil(FIT);
+        let last_count=count-(state_segs-1)*FIT;
+        let last_len=DATA_HDR+STATE_HEADER+RECORD*last_count;
+        let separate=tail.len()>DGRAM_MAX-last_len;
+        let segs=state_segs+usize::from(separate);
+        if segs>MAX_SEGS{return None;}
+        let final_len=if separate{DATA_HDR+tail.len()}else{last_len+tail.len()};
+        Some(Self{count,segs,total:(segs-1)*DGRAM_MAX+final_len})
+    }
+}
+pub(super) struct Plan {
+    headers:[[u8;DATA_HDR+STATE_HEADER];MAX_SEGS],
+    counts:[usize;MAX_SEGS],
+    segs:usize,
+    pub(super) total:usize,
+}
+impl Plan {
+    #[cfg(test)]
+    pub(super) fn new(hdr:(u32,u32,u32,u32),count:usize,
+                      runs:&[Range<usize>],tail:&[u8])->Option<Self> {
+        Some(Self::from_layout(hdr,Layout::new(count,runs,tail)?))
+    }
+    pub(super) fn from_layout(hdr:(u32,u32,u32,u32),layout:Layout)->Self{
+        let Layout{count,segs,total}=layout;
+        let mut plan=Self{headers:[[0;DATA_HDR+STATE_HEADER];MAX_SEGS],
+            counts:[0;MAX_SEGS],segs,total};
+        let (session,ack,tick,rel_next)=hdr;
+        let mut remaining=count;
+        for (i,h) in plan.headers[..segs].iter_mut().enumerate() {
+            h[0]=K_DATA;h[1..5].copy_from_slice(&session.to_le_bytes());
+            h[5..9].copy_from_slice(&ack.to_le_bytes());
+            h[9..13].copy_from_slice(&tick.to_le_bytes());
+            h[13..17].copy_from_slice(&rel_next.to_le_bytes());
+            h[17]=i as u8;h[NSEG_AT]=segs as u8;
+            let n=remaining.min(FIT);plan.counts[i]=n;remaining-=n;
+            if n>0 {
+                h[DATA_HDR..DATA_HDR+2].copy_from_slice(&((7+RECORD*n) as u16).to_le_bytes());
+                h[DATA_HDR+2]=tide::proto::S_STATE;
+                h[DATA_HDR+3..DATA_HDR+7].copy_from_slice(&tick.to_le_bytes());
+                h[DATA_HDR+7..DATA_HDR+9].copy_from_slice(&(n as u16).to_le_bytes());
+            }
+        }
+        debug_assert_eq!(remaining,0);
+        plan
+    }
+
+    fn parts<'a>(&'a self,records:&'a [[u8;RECORD]],runs:&[Range<usize>],
+                 tail:&'a [u8],mut emit:impl FnMut(&'a [u8])) {
+        let mut spans=runs.iter().cloned().filter(|r|!r.is_empty());
+        let mut run=spans.next();
+        for i in 0..self.segs {
+            let mut left=self.counts[i];
+            let head_len=DATA_HDR+if left>0{STATE_HEADER}else{0};
+            let body_len=RECORD*left;
+            emit(&self.headers[i][..head_len]);
+            while left>0 {
+                let span=run.as_mut().expect("scatter visibility count");
+                let n=left.min(span.len());
+                emit(records[span.start..span.start+n].as_flattened());
+                span.start+=n;left-=n;
+                if std::ops::Range::is_empty(span){run=spans.next();}
+            }
+            if i+1==self.segs {
+                emit(tail);
+            }else{
+                let pad=DGRAM_MAX-head_len-body_len;
+                if pad>0{emit(&ZEROES[..pad]);}
+            }
+        }
+        debug_assert!(run.is_none());
+    }
+
+    pub(super) fn send(&self,sock:&UdpSocket,addr:SendAddress,records:&[[u8;RECORD]],
+                        runs:&[Range<usize>],tail:&[u8])->Option<usize> {
+        let mut iovs=[const {libc::iovec{iov_base:ptr::null_mut(),iov_len:0}};MAX_IOVS];
+        let mut n=0usize;
+        let mut total=0usize;
+        self.parts(records,runs,tail,|bytes|{
+            iovs[n]=libc::iovec{iov_base:bytes.as_ptr() as *mut _,iov_len:bytes.len()};
+            n+=1;total+=bytes.len();
+        });
+        debug_assert_eq!(total,self.total);
+        #[cfg(feature="udp-native-address")]
+        let (address_ptr,addrlen)=addr.raw();
+        #[cfg(not(feature="udp-native-address"))]
+        let mut address:libc::sockaddr_storage=unsafe{std::mem::zeroed()};
+        #[cfg(not(feature="udp-native-address"))]
+        let (address_ptr,addrlen)={
+        let address_ptr=&mut address as *mut libc::sockaddr_storage;
+        let addrlen=match addr {
+            SocketAddr::V4(v)=>{
+                unsafe {address_ptr.cast::<libc::sockaddr_in>().write(libc::sockaddr_in {
+                    sin_family:libc::AF_INET as libc::sa_family_t,sin_port:v.port().to_be(),
+                    sin_addr:libc::in_addr{s_addr:u32::from_ne_bytes(v.ip().octets())},sin_zero:[0;8]
+                });}
+                size_of::<libc::sockaddr_in>()
+            }
+            SocketAddr::V6(v)=>{
+                unsafe {address_ptr.cast::<libc::sockaddr_in6>().write(libc::sockaddr_in6 {
+                    sin6_family:libc::AF_INET6 as libc::sa_family_t,sin6_port:v.port().to_be(),
+                    sin6_flowinfo:v.flowinfo().to_be(),sin6_addr:libc::in6_addr{s6_addr:v.ip().octets()},
+                    sin6_scope_id:v.scope_id()
+                });}
+                size_of::<libc::sockaddr_in6>()
+            }
+        };
+        (address_ptr.cast::<libc::c_void>(),addrlen as libc::socklen_t)
+        };
+        let mut control=[0u64;4];
+        let mut msg:libc::msghdr=unsafe{std::mem::zeroed()};
+        msg.msg_name=address_ptr;msg.msg_namelen=addrlen;
+        msg.msg_iov=iovs.as_mut_ptr();msg.msg_iovlen=n as _;
+        // This path always has multiple segments. Preserve Linux GSO's
+        // existing 1400-byte segment size and <=40-segment limit.
+        unsafe {
+            let space=libc::CMSG_SPACE(2) as usize;
+            assert!(space<=size_of::<[u64;4]>());
+            msg.msg_control=control.as_mut_ptr().cast();msg.msg_controllen=space as _;
+            let c=libc::CMSG_FIRSTHDR(&msg);
+            assert!(!c.is_null());
+            (*c).cmsg_level=17;(*c).cmsg_type=103;
+            (*c).cmsg_len=libc::CMSG_LEN(2) as _;
+            ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,DGRAM_MAX as u16);
+        }
+        // SAFETY: all iovecs point to initialized live borrowed data,
+        // stack headers or static padding. None are mutated during this
+        // synchronous syscall. UDP sendmsg is atomic; an error leaves the
+        // whole message unsent, so the caller can use the owned fallback.
+        loop {
+            let sent=unsafe{libc::sendmsg(sock.as_raw_fd(),&msg,0)};
+            if sent>=0 {
+                debug_assert_eq!(sent as usize,self.total);
+                return Some(sent as usize);
+            }
+            if std::io::Error::last_os_error().kind()!=ErrorKind::Interrupted{return None;}
+        }
+    }
+}
+
+// Queue only ownership, offsets and initialized headers; never queue
+// raw pointers. The sender constructs iovecs after taking the batch,
+// and keeps the Arc-backed immutable tick snapshot live through sendmmsg.
+// The bounded run/normal tail arrays require no separate allocations.
+pub(super) struct OwnedPlan {
+    plan:Plan,
+    records:Arc<Vec<[u8;RECORD]>>,
+    runs:[Range<usize>;MAX_RUNS],
+    run_count:usize,
+    tail:[u8;QUEUED_TAIL],
+    tail_len:usize,
+}
+impl OwnedPlan {
+    pub(super) fn new(plan:Plan,records:&Arc<Vec<[u8;RECORD]>>,
+                      runs:&[Range<usize>],tail:&[u8])->Self {
+        assert!(runs.len()<=MAX_RUNS&&tail.len()<=QUEUED_TAIL);
+        let mut owned_runs=std::array::from_fn(|_|0..0);
+        owned_runs[..runs.len()].clone_from_slice(runs);
+        let mut owned_tail=[0;QUEUED_TAIL];
+        owned_tail[..tail.len()].copy_from_slice(tail);
+        Self{plan,records:Arc::clone(records),runs:owned_runs,
+            run_count:runs.len(),tail:owned_tail,tail_len:tail.len()}
+    }
+    #[cfg(test)]
+    pub(super) fn segs(&self)->usize{self.plan.segs}
+    pub(super) fn total(&self)->usize{self.plan.total}
+    pub(super) fn parts<'a>(&'a self,emit:impl FnMut(&'a[u8])){
+        self.plan.parts(&self.records,&self.runs[..self.run_count],&self.tail[..self.tail_len],emit);
+    }
+    pub(super) fn materialize(&self)->Vec<u8>{
+        let mut buf=Vec::with_capacity(self.total());
+        self.parts(|part|buf.extend_from_slice(part));
+        debug_assert_eq!(buf.len(),self.total());
+        buf
+    }
+}
+
+// Compact queue metadata: no 40-element segment header/count arrays.
+// Keep full session, ACK, tick and reliable frontier values. The u32
+// range endpoints are used only after checked conversion; otherwise
+// the existing full-width plan is selected. No new population limit.
+pub(super) struct CompactPlan {
+    hdr:(u32,u32,u32,u32),
+    layout:Layout,
+    records:Option<Arc<Vec<[u8;RECORD]>>>,
+    runs:[(u32,u32);MAX_RUNS],
+    run_count:u8,
+    tail:[u8;QUEUED_TAIL],
+    tail_len:u8,
+}
+impl Default for CompactPlan {
+    fn default()->Self{
+        Self{hdr:(0,0,0,0),layout:Layout::default(),records:None,
+            runs:[(0,0);MAX_RUNS],run_count:0,tail:[0;QUEUED_TAIL],tail_len:0}
+    }
+}
+impl CompactPlan {
+    pub(super) fn fits(runs:&[Range<usize>],tail:&[u8])->bool{
+        runs.len()<=MAX_RUNS&&tail.len()<=QUEUED_TAIL&&
+            runs.iter().all(|r|r.start<=r.end&&u32::try_from(r.end).is_ok())
+    }
+    pub(super) fn fill(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
+                        records:&Arc<Vec<[u8;RECORD]>>,runs:&[Range<usize>],tail:&[u8]){
+        assert!(Self::fits(runs,tail));
+        debug_assert!(self.records.is_none());
+        self.hdr=hdr;self.layout=layout;
+        for (dest,run) in self.runs.iter_mut().zip(runs){
+            *dest=(u32::try_from(run.start).expect("compact run start"),
+                   u32::try_from(run.end).expect("compact run end"));
+        }
+        self.run_count=runs.len() as u8;
+        self.tail[..tail.len()].copy_from_slice(tail);
+        self.tail_len=tail.len() as u8;
+        self.records=Some(Arc::clone(records));
+    }
+    // The pool owns no snapshot reference. Logical lengths are reset;
+    // stale unused range/tail bytes are never consumed.
+    pub(super) fn reset(&mut self){
+        self.records=None;self.run_count=0;self.tail_len=0;
+    }
+    pub(super) fn headers(&self)->Plan{Plan::from_layout(self.hdr,self.layout)}
+    pub(super) fn parts<'a>(&'a self,headers:&'a Plan,emit:impl FnMut(&'a[u8])){
+        let records=self.records.as_ref().expect("live compact scatter");
+        let runs:[Range<usize>;MAX_RUNS]=std::array::from_fn(|i|{
+            let (start,end)=self.runs[i];start as usize..end as usize
+        });
+        headers.parts(records,&runs[..self.run_count as usize],&self.tail[..self.tail_len as usize],emit);
+    }
+    pub(super) fn materialize(&self)->Vec<u8>{
+        let headers=self.headers();
+        let mut buf=Vec::with_capacity(self.layout.total);
+        self.parts(&headers,|part|buf.extend_from_slice(part));
+        debug_assert_eq!(buf.len(),self.layout.total);
+        buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tide::proto::S_TICK_END;
+    #[test]
+    fn compact_scatter_matches_full_headers_and_releases_snapshot_on_reset(){
+        let records=Arc::new((0..MAX_SEGS*FIT+64).map(|i|
+            std::array::from_fn(|j|((i*17+j*31)%251) as u8)).collect::<Vec<_>>());
+        let mut compact=Box::<CompactPlan>::default();
+        let address=&*compact as *const CompactPlan;
+        let mut rng=tide::rng::SplitMix64(773);
+        for i in 0..2000u32{
+            let count=MIN_RECORDS+rng.below((MAX_SEGS*FIT-MIN_RECORDS+1) as u32) as usize;
+            let split=1+rng.below((count-1) as u32) as usize;
+            let runs=[0..split,split..split,split+7..count+7];
+            let hdr=(i,i.wrapping_mul(79),i.wrapping_mul(17),u32::MAX-i);
+            let mut tail=vec![19,0,S_TICK_END];
+            tail.extend_from_slice(&hdr.2.to_le_bytes());
+            tail.extend_from_slice(&7u32.to_le_bytes());
+            tail.extend_from_slice(&1f32.to_le_bytes());tail.extend_from_slice(&2f32.to_le_bytes());
+            tail.extend_from_slice(&[0,0]);
+            let Some(layout)=Layout::new(count,&runs,&tail)else{continue;};
+            compact.fill(hdr,layout,&records,&runs,&tail);
+            let full=OwnedPlan::new(Plan::new(hdr,count,&runs,&tail).unwrap(),&records,&runs,&tail);
+            assert_eq!(compact.materialize(),full.materialize());
+            assert_eq!(Arc::strong_count(&records),3);
+            compact.reset();
+            assert_eq!(Arc::strong_count(&records),2);
+            assert_eq!(&*compact as *const CompactPlan,address);
+        }
+        assert_eq!(Arc::strong_count(&records),1);
+        assert!(std::mem::size_of::<CompactPlan>()<std::mem::size_of::<OwnedPlan>());
+        #[cfg(target_pointer_width="64")]
+        assert!(!CompactPlan::fits(&[0..u32::MAX as usize+1],&[0;21]));
+    }
+
+    #[test]
+    fn owned_scatter_keeps_snapshot_alive_and_matches_contiguous_packer(){
+        let n=MAX_SEGS*FIT-17;
+        let mut current:Vec<[u8;RECORD]>=(0..n+16).map(|i|
+            std::array::from_fn(|j|((i*17+j*31)%251) as u8)).collect();
+        let snapshot=Arc::new(current.clone());
+        let hdr=(11,22,33,44);
+        let mut tail=vec![19,0,S_TICK_END];
+        tail.extend_from_slice(&33u32.to_le_bytes());
+        tail.extend_from_slice(&7u32.to_le_bytes());
+        tail.extend_from_slice(&1f32.to_le_bytes());
+        tail.extend_from_slice(&2f32.to_le_bytes());
+        tail.extend_from_slice(&[0,0]);
+        let runs=[0..n/3,n/3+3..n/2,n/2..n+3];
+        let count=runs.iter().map(|r|r.len()).sum();
+        let plan=Plan::new(hdr,count,&runs,&tail).unwrap();
+        let queued=OwnedPlan::new(plan,&snapshot,&runs,&tail);
+        let mut pk=Packer::new(Vec::new(),hdr);
+        pk.state_counted(&current,&runs,hdr.2,count,false);pk.unrel(&tail);
+        let (expected,segs)=pk.finish();
+        assert_eq!(Arc::strong_count(&snapshot),2);
+        drop(snapshot);
+        current.fill([0xff;RECORD]);
+        tail.fill(0);
+        let mut parts=0;
+        queued.parts(|_|parts+=1);
+        assert!(parts<=MAX_IOVS);
+        assert_eq!(queued.segs(),segs);
+        assert_eq!(queued.materialize(),expected);
+    }
+    #[test]
+    fn scatter_parts_match_owned_gso_packing() {
+        let records:Vec<_>=(0..MAX_SEGS*FIT+64).map(|i|[i as u8;RECORD]).collect();
+        let mut tail=vec![19,0,S_TICK_END];
+        tail.extend_from_slice(&10u32.to_le_bytes());tail.extend_from_slice(&7u32.to_le_bytes());
+        tail.extend_from_slice(&1f32.to_le_bytes());tail.extend_from_slice(&2f32.to_le_bytes());
+        tail.extend_from_slice(&[0,0]);
+        for n in [256,3*FIT-1,3*FIT,3*FIT+1,15*FIT,MAX_SEGS*FIT-5,MAX_SEGS*FIT] {
+            for gap in [0,1,16] {
+                let runs=[0..n/3,n/3+gap..n+gap];
+                let hdr=(1,2,10,3);
+                let Some(plan)=Plan::new(hdr,n,&runs,&tail) else{continue;};
+                let mut actual=Vec::new();
+                plan.parts(&records,&runs,&tail,|bytes|actual.extend_from_slice(bytes));
+                let mut pk=Packer::new(Vec::new(),hdr);
+                pk.state_counted(&records,&runs,10,n,false);pk.unrel(&tail);
+                let (expected,segs)=pk.finish();
+                assert_eq!(actual,expected);assert_eq!(plan.segs,segs);assert_eq!(plan.total,actual.len());
+            }
+        }
+    }
+}

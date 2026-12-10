@@ -17,24 +17,36 @@ use tide::{
     rng::SplitMix64,
 };
 
+// Compact authoritative movement/visibility row: no heap pointers or
+// transport handles. Order wide fields first to keep the hot stride small.
+#[repr(C)]
 pub struct Player {
-    pub id: u32,
-    pub name: String,
-    pub x: f32,
-    pub y: f32,
-    pub layer: u8,
-    pub seq: u32,
-    role: u8,
-    armed: bool,
-    dir: (f32, f32),
-    shared: Peer,
-    use_total: u64,
-    last_use: Option<u32>,
-    deep: bool,
+    pub id:u32,
+    pub x:f32,
+    pub y:f32,
+    pub seq:u32,
+    dir:(f32,f32),
+    pub layer:u8,
+    role:u8,
+    armed:bool,
+    boat:bool,
+    deep:bool,
+    ferry:bool,
+    #[cfg(feature="devtools")]
+    dev_speed:u8,
+}
+// Identity and interaction state stays outside the movement scan stride.
+// Parallel slot ownership introduces no additional per-player allocation.
+pub(crate) struct PlayerCold {
+    pub(crate) name:String,
+    shared:Peer,
+    use_total:u64,
+    last_use:Option<u32>,
+    chat_attempt:Option<u32>,
 }
 impl Player {
     pub fn flags(&self) -> u8 {
-        self.layer | self.role << 2
+        self.layer | self.role << 2 | if self.layer==1&&self.ferry&&self.role==0{16}else{0}
     }
     fn place(&self) -> Place {
         Place {
@@ -46,22 +58,643 @@ impl Player {
     }
 }
 
+// Dense active-slot set with a reverse index. Updating a movement command,
+// stopping, and disconnecting are O(1); traversing the set is O(movers).
+// Slot ownership is authoritative on the simulation thread.
+#[derive(Default)]
+struct Movers {
+    dense: Vec<usize>,
+    reverse: Vec<usize>,
+}
+impl Movers {
+    const ABSENT:usize=usize::MAX;
+    fn set(&mut self,slot:usize,active:bool) {
+        if !active {self.remove(slot);return;}
+        if self.reverse.len()<=slot {
+            self.reverse.resize(slot+1,Self::ABSENT);
+        }
+        if self.reverse[slot]==Self::ABSENT {
+            self.reverse[slot]=self.dense.len();
+            self.dense.push(slot);
+        }
+    }
+    fn remove(&mut self,slot:usize) {
+        let Some(pos)=self.reverse.get_mut(slot) else{return;};
+        if *pos==Self::ABSENT{return;}
+        let index=*pos;*pos=Self::ABSENT;
+        self.dense.swap_remove(index);
+        if index<self.dense.len() {
+            self.reverse[self.dense[index]]=index;
+        }
+    }
+}
+
+#[derive(Clone,Copy,Debug)]
+enum SimIteration { Scan, Active, Adaptive, Parallel, Simd, SimdParallel, Persistent, PersistentParallel }
+impl Default for SimIteration {
+    fn default()->Self {
+        match std::env::var("TIDE_SIM_ITER").as_deref().unwrap_or("scan") {
+            "scan"=>Self::Scan,"active"=>Self::Active,"adaptive"=>Self::Adaptive,
+            "parallel"=>Self::Parallel,"simd"=>Self::Simd,"simd-parallel"=>Self::SimdParallel,
+            "persistent"=>Self::Persistent,"persistent-parallel"=>Self::PersistentParallel,
+            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive, parallel, simd, simd-parallel, persistent or persistent-parallel"),
+        }
+    }
+}
+impl SimIteration {
+    fn indexed(self)->bool {matches!(self,Self::Active|Self::Adaptive)}
+    fn persistent(self)->bool {matches!(self,Self::Persistent|Self::PersistentParallel)}
+    fn simd(self)->bool {matches!(self,Self::Simd|Self::SimdParallel)|self.persistent()}
+    fn parallel(self)->bool {matches!(self,Self::Parallel|Self::SimdParallel|Self::PersistentParallel)}
+    fn use_index(self,active:usize,slots:usize)->bool {
+        // A/B heuristic, not a measured crossover: indirect writes win
+        // only if they skip enough of the contiguous player scan.
+        matches!(self,Self::Active) ||
+            matches!(self,Self::Adaptive)&&active<=slots/3
+    }
+}
+
+#[inline]
+fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
+               table:&crate::movement::AxisTable,cache:&mut u32) {
+    #[cfg(feature="devtools")]
+    if crate::dev::enabled() && p.dev_speed>1 && !p.ferry {
+        (p.x,p.y)=crate::dev::step(map,p.x,p.y,p.dir,p.layer,p.dev_speed);
+        *cache=crate::movement::NO_CELL;
+        return;
+    }
+    use crate::movement::Movement;
+    (p.x,p.y)=match movement {
+        Movement::Reference=>step_terrain(map,p.x,p.y,p.dir.0,p.dir.1,p.layer),
+        Movement::Specialized=>crate::movement::step(map,p.x,p.y,p.dir.0,p.dir.1,p.layer),
+        Movement::Table|Movement::Cached=>crate::movement::step_indexed(
+            map,table,cache,movement.cached(),p.x,p.y,p.dir.0,p.dir.1,p.layer),
+        Movement::Region=>crate::movement::step_region(
+            map,table,cache,p.x,p.y,p.dir.0,p.dir.1,p.layer),
+    };
+}
+
+// Only called with AVX2 available and the specialized scalar movement
+// contract selected. Gather moving rows into a stack tile, resolve terrain,
+// then scatter only those rows. Sparse tiles use the scalar path instead.
+fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::movement::AxisTable) {
+    use crate::movement::{MoveTile,Movement,MOVE_LANES,NO_CELL};
+    let mut unused=NO_CELL;
+    for chunk in players.chunks_mut(MOVE_LANES) {
+        let mut tile=MoveTile::default();
+        for (i,p) in chunk.iter_mut().enumerate() {
+            let Some(p)=p else{continue;};
+            if p.dir==(0.,0.){continue;}
+            #[cfg(feature="devtools")]
+            if crate::dev::enabled()&&p.dev_speed>1&&!p.ferry {
+                step_player(p,map,Movement::Specialized,table,&mut unused);
+                continue;
+            }
+            tile.set(i,p.x,p.y,p.dir.0,p.dir.1,p.layer);
+        }
+        if tile.active.count_ones()>=4 {
+            // SAFETY: dispatcher checks AVX2 once, all tile inputs are
+            // authoritative finite coordinates/directions; lanes are bounded.
+            let result=unsafe {crate::movement::step_tile(map,&tile)};
+            for (i,p) in chunk.iter_mut().enumerate() {
+                if tile.active&(1<<i)!=0 {
+                    let p=p.as_mut().unwrap();
+                    (p.x,p.y)=result[i];
+                }
+            }
+        }else{
+            for (i,p) in chunk.iter_mut().enumerate() {
+                if tile.active&(1<<i)!=0 {
+                    let p=p.as_mut().unwrap();
+                    step_player(p,map,Movement::Specialized,table,&mut unused);
+                }
+            }
+        }
+    }
+}
+
+// Persistent motion tiles are a derived cache of the authoritative rows.
+// Only moving lanes are populated. Commands refresh those lanes immediately;
+// simulation writes their results to both the cache and the authoritative row
+// before any other subsystem runs. Stationary/vacant rows are never gathered.
+#[derive(Default)]
+struct MotionTiles {
+    tiles:Vec<crate::movement::MoveTile>,
+}
+impl MotionTiles {
+    fn ensure(&mut self,slot:usize) {
+        let index=slot/crate::movement::MOVE_LANES;
+        if index>=self.tiles.len(){self.tiles.resize_with(index+1,Default::default);}
+    }
+    fn clear(&mut self,slot:usize) {
+        let index=slot/crate::movement::MOVE_LANES;
+        if let Some(t)=self.tiles.get_mut(index) {
+            t.active&=!(1<<(slot%crate::movement::MOVE_LANES));
+        }
+    }
+    fn sync(&mut self,slot:usize,p:&Player) {
+        self.ensure(slot);
+        if p.dir==(0.,0.){self.clear(slot);return;}
+        let index=slot/crate::movement::MOVE_LANES;
+        self.tiles[index].set(slot%crate::movement::MOVE_LANES,p.x,p.y,p.dir.0,p.dir.1,p.layer);
+    }
+    fn simulate(&mut self,players:&mut[Option<Player>],map:&TerrainMap,parallel:bool) {
+        use crate::movement::MOVE_LANES;
+        debug_assert_eq!(self.tiles.len(),players.len().div_ceil(MOVE_LANES));
+        if parallel {
+            self.tiles.par_iter_mut().zip(players.par_chunks_mut(MOVE_LANES))
+                .with_min_len(32).for_each(|(tile,rows)|step_cached_tile(tile,rows,map));
+        }else{
+            for (tile,rows) in self.tiles.iter_mut().zip(players.chunks_mut(MOVE_LANES)) {
+                step_cached_tile(tile,rows,map);
+            }
+        }
+    }
+}
+
+#[inline]
+fn step_cached_tile(tile:&mut crate::movement::MoveTile,rows:&mut[Option<Player>],map:&TerrainMap) {
+    if tile.active==0{return;}
+    let mut bits=tile.active;
+    // Each tile has complete initialized 8-lane storage, even at the
+    // end of the slot array. Only active lanes scatter to real slots.
+    let result=if bits.count_ones()>=4 {
+        // SAFETY: selected only after AVX2 detection with specialized
+        // movement and developer overrides disabled.
+        Some(unsafe {crate::movement::step_tile(map,tile)})
+    }else{None};
+    while bits!=0 {
+        let i=bits.trailing_zeros() as usize;bits&=bits-1;
+        let p=rows[i].as_mut().expect("live persistent motion lane");
+        debug_assert_eq!((p.x.to_bits(),p.y.to_bits()),(tile.x[i].to_bits(),tile.y[i].to_bits()));
+        debug_assert_eq!((p.dir.0.to_bits(),p.dir.1.to_bits()),(tile.dx[i].to_bits(),tile.dy[i].to_bits()));
+        debug_assert_eq!(p.layer,tile.layer[i]);
+        let (x,y)=match &result {
+            Some(r)=>r[i],
+            None=>crate::movement::step(map,tile.x[i],tile.y[i],tile.dx[i],tile.dy[i],tile.layer[i]),
+        };
+        tile.x[i]=x;tile.y[i]=y;p.x=x;p.y=y;
+    }
+}
+
+// Alternative partitioning for the same authoritative viewer array.
+// Weighted splits preserve contiguous ownership and require no unsafe
+// aliasing, job queue locks or per-viewer task allocation.
+#[derive(Clone,Copy,Debug)]
+enum FanoutMode { Rayon, Fine, Weighted, Spatial, Affine, AffineBalanced }
+impl Default for FanoutMode {
+    fn default()->Self {
+        match std::env::var("TIDE_FANOUT").as_deref().unwrap_or("rayon") {
+            "rayon"=>Self::Rayon,"fine"=>Self::Fine,"weighted"=>Self::Weighted,"spatial"=>Self::Spatial,
+            "affine"=>Self::Affine,"affine-balanced"=>Self::AffineBalanced,
+            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine, weighted, spatial, affine or affine-balanced"),
+        }
+    }
+}
+#[inline]
+fn add_totals(a:(u64,usize),b:(u64,usize))->(u64,usize) {(a.0+b.0,a.1+b.1)}
+
+fn weighted_fanout<F>(views:&mut [View],prefix:&[u64],base:usize,target:u64,process:&F)->(u64,usize)
+where F:Fn(usize,&mut View)->(u64,usize)+Sync {
+    debug_assert_eq!(prefix.len(),views.len()+1);
+    let weight=prefix[views.len()]-prefix[0];
+    if views.len()<=1 || weight<=target {
+        return views.iter_mut().enumerate().map(|(i,v)|process(base+i,v))
+            .fold((0,0),add_totals);
+    }
+    let middle=prefix[0]+weight/2;
+    let split=prefix.partition_point(|&w|w<middle).clamp(1,views.len()-1);
+    // Isolate a very expensive viewer rather than letting a one-sided
+    // split recurse over a long tail of cheap slots.
+    let (left,right)=views.split_at_mut(split);
+    let (a,b)=rayon::join(
+        ||weighted_fanout(left,&prefix[..=split],base,target,process),
+        ||weighted_fanout(right,&prefix[split..],base+split,target,process),
+    );
+    add_totals(a,b)
+}
+
+// Sort disjoint mutable viewer references, not the authoritative rows.
+// Morton order groups adjacent spatial cells (even across subject phases)
+// into nearby Rayon tasks. Each live viewer has exactly one reference;
+// no raw-pointer permutation, mutex or per-viewer allocation.
+fn spatial_fanout<F>(players:&[Option<Player>],views:&mut[View],process:&F)->(u64,usize)
+where F:Fn(usize,&mut View)->(u64,usize)+Sync {
+    debug_assert_eq!(players.len(),views.len());
+    let mut order:Vec<_>=views.iter_mut().zip(players).enumerate().filter_map(|(slot,(v,p))|{
+        let p=p.as_ref()?;
+        Some((crate::view::spatial_order(p.x,p.y),slot,v))
+    }).collect();
+    order.par_sort_unstable_by_key(|(key,slot,_)|(*key,*slot));
+    order.into_par_iter().with_min_len(8).map(|(_,slot,v)|process(slot,v)).reduce(||(0,0),add_totals)
+}
+
+// Persistent tile ownership uses the existing Rayon threads (and their
+// already configured CPU affinity and UDP TX thread-local state).
+// Fixed-size tiles do not move when the authoritative slot array grows.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum AffineJobs{Borrowed,Indexed}
+impl AffineJobs{
+    fn configured()->Self{
+        match std::env::var("TIDE_FAN_AFFINE_JOBS").as_deref().unwrap_or("borrowed"){
+            "borrowed"=>Self::Borrowed,"indexed"=>Self::Indexed,
+            v=>panic!("unknown TIDE_FAN_AFFINE_JOBS={v}; use borrowed or indexed"),
+        }
+    }
+}
+
+struct AffinePlan {
+    tile:usize,
+    jobs:AffineJobs,
+    workers:usize,
+    owners:Vec<usize>,
+    weights:Vec<(u64,usize)>,
+    loads:Vec<u64>,
+    proposed:Vec<usize>,
+}
+impl Default for AffinePlan {
+    fn default()->Self {
+        let tile=std::env::var("TIDE_FAN_TILE").ok().map(|v|v.parse::<usize>()
+            .expect("TIDE_FAN_TILE integer")).unwrap_or(64);
+        assert!(matches!(tile,16|32|64|128|256),"TIDE_FAN_TILE must be 16,32,64,128 or 256");
+        Self::with_jobs(tile,AffineJobs::configured())
+    }
+}
+impl AffinePlan {
+    #[cfg(test)]
+    fn new(tile:usize)->Self{Self::with_jobs(tile,AffineJobs::Borrowed)}
+    fn with_jobs(tile:usize,jobs:AffineJobs)->Self {
+        assert!(tile!=0);
+        Self{tile,jobs,workers:0,owners:Vec::new(),weights:Vec::new(),loads:Vec::new(),proposed:Vec::new()}
+    }
+    fn prepare(&mut self,n:usize,workers:usize) {
+        assert!(workers>0);
+        if self.workers!=workers {self.owners.clear();self.workers=workers;}
+        let count=n.div_ceil(self.tile);
+        self.owners.truncate(count);
+        self.owners.extend((self.owners.len()..count).map(|tile|tile%workers));
+    }
+    fn rebalance(&mut self,mut weight:impl FnMut(usize)->u64)->bool {
+        let workers=self.workers;
+        if workers<2||self.owners.len()<2{return false;}
+        self.loads.resize(workers,0);self.loads.fill(0);
+        self.weights.clear();
+        for (i,&owner) in self.owners.iter().enumerate() {
+            let cost=weight(i);
+            self.weights.push((cost,i));
+            self.loads[owner]=self.loads[owner].saturating_add(cost);
+        }
+        let old=self.loads.iter().copied().max().unwrap_or(0);
+        let total=self.loads.iter().copied().fold(0u64,u64::saturating_add);
+        let ideal=total.div_ceil(workers as u64);
+        // Avoid unnecessary migration of cache-hot viewers. Consider a
+        // reassignment only when the estimated maximum is >125% of ideal.
+        if old<=ideal.saturating_add(ideal/4){return false;}
+        self.weights.sort_unstable_by(|a,b|b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.proposed.resize(self.owners.len(),0);
+        self.loads.fill(0);
+        for &(cost,tile) in &self.weights {
+            let previous=self.owners[tile];
+            let mut best=previous;
+            for i in 0..workers {
+                if self.loads[i]<self.loads[best]{best=i;}
+            }
+            self.proposed[tile]=best;
+            self.loads[best]=self.loads[best].saturating_add(cost);
+        }
+        let new=self.loads.iter().copied().max().unwrap_or(0);
+        // Require at least 12.5% predicted improvement (rounded down).
+        // Estimates are not promises of actual wall-clock improvement.
+        if new<old&&old-new>=old.div_ceil(8) {
+            std::mem::swap(&mut self.owners,&mut self.proposed);true
+        }else{false}
+    }
+}
+// The indexed path avoids constructing worker-local vectors of mutable
+// slice borrows each tick. Each Rayon broadcast index occurs exactly
+// once and the immutable owner directory assigns each tile to exactly
+// one index. Keep the exclusive input borrow live across the broadcast.
+// The wrapper exposes no safe method returning mutable references.
+struct AffineTiles<'a>{
+    ptr:*mut View,
+    len:usize,
+    _borrow:std::marker::PhantomData<&'a mut [View]>,
+}
+// SAFETY: the only access operation is unsafe visit(), whose caller
+// partitions the source slice into disjoint, exclusively assigned tiles.
+// View: Send is statically required by construction.
+unsafe impl Sync for AffineTiles<'_>{}
+impl<'a> AffineTiles<'a>{
+    fn new(views:&'a mut [View])->Self{
+        fn require_send<T:Send>(){}
+        require_send::<View>();
+        Self{ptr:views.as_mut_ptr(),len:views.len(),_borrow:std::marker::PhantomData}
+    }
+    // SAFETY requirement: this tile is owned by the invoking broadcast
+    // worker, no other thread accesses its indices, and no tile borrow
+    // survives this call. The bounds check precedes raw pointer access.
+    unsafe fn visit<F>(&self,base:usize,tile:usize,process:&F)->(u64,usize)
+    where F:Fn(usize,&mut View)->(u64,usize)+Sync{
+        assert!(base<self.len);
+        let len=(self.len-base).min(tile);
+        let chunk=unsafe{std::slice::from_raw_parts_mut(self.ptr.add(base),len)};
+        let mut totals=(0,0);
+        for (i,view) in chunk.iter_mut().enumerate(){
+            totals=add_totals(totals,process(base+i,view));
+        }
+        totals
+    }
+}
+
+fn affine_fanout_indexed<F,G>(views:&mut[View],plan:&AffinePlan,process:&F,finish:&G)->(u64,usize)
+where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync{
+    assert_eq!(plan.workers,rayon::current_num_threads());
+    assert_eq!(plan.owners.len(),views.len().div_ceil(plan.tile));
+    debug_assert!(plan.owners.iter().all(|&owner|owner<plan.workers));
+    let tiles=AffineTiles::new(views);
+    // Synchronous join; no references to the source can escape.
+    // Scanning the owner directory costs W*T cheap integer comparisons
+    // instead of allocating and locking W job vectors. No duplicated
+    // tile-index schedule can go stale after churn or rebalance.
+    rayon::broadcast(|ctx|{
+        let mut totals=(0,0);
+        for (tile,&owner) in plan.owners.iter().enumerate(){
+            if owner!=ctx.index(){continue;}
+            // SAFETY: unique ctx.index for this broadcast, unique tile
+            // index in enumerate, disjoint tile*size ranges. The
+            // source slice stays exclusively borrowed until join.
+            totals=add_totals(totals,unsafe{tiles.visit(tile*plan.tile,plan.tile,process)});
+        }
+        finish();
+        totals
+    }).into_iter().fold((0,0),add_totals)
+}
+
+fn affine_fanout<F,G>(views:&mut[View],plan:&AffinePlan,process:&F,finish:&G)->(u64,usize)
+where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync {
+    if plan.jobs==AffineJobs::Indexed{return affine_fanout_indexed(views,plan,process,finish);}
+    debug_assert_eq!(plan.workers,rayon::current_num_threads());
+    debug_assert_eq!(plan.owners.len(),views.len().div_ceil(plan.tile));
+    // These borrows are disjoint by construction. The per-worker queue
+    // is a scoped allocation, not a shared per-viewer scheduler. One
+    // lock acquisition per worker takes its whole job list. The actual
+    // worker index from broadcast (not a stealable Rayon job index)
+    // determines ownership. Nothing escapes the synchronous broadcast.
+    let mut jobs:Vec<std::sync::Mutex<Vec<(usize,&mut[View])>>>=(0..plan.workers)
+        .map(|_|std::sync::Mutex::new(Vec::new())).collect();
+    for (tile,chunk) in views.chunks_mut(plan.tile).enumerate() {
+        jobs[plan.owners[tile]].get_mut().unwrap().push((tile*plan.tile,chunk));
+    }
+    rayon::broadcast(|ctx|{
+        let local=std::mem::take(&mut *jobs[ctx.index()].lock().unwrap());
+        let mut totals=(0,0);
+        for (base,chunk) in local {
+            for (i,view) in chunk.iter_mut().enumerate() {
+                totals=add_totals(totals,process(base+i,view));
+            }
+        }
+        // Flush this worker's own TLS now, even when it had no viewers.
+        finish();
+        totals
+    }).into_iter().fold((0,0),add_totals)
+}
+
+// Simulation-owned full identity directories. The UDP cookie is never
+// used as an authoritative slot index. All representations are exact.
+#[derive(Clone,Copy,Debug)]
+enum WorldIndexMode { Hash, Paged, Flat }
+impl WorldIndexMode {
+    fn configured()->Self {
+        match std::env::var("TIDE_WORLD_INDEX").as_deref().unwrap_or("hash") {
+            "hash"=>Self::Hash,"paged"=>Self::Paged,"flat"=>Self::Flat,
+            value=>panic!("unknown TIDE_WORLD_INDEX={value}; use hash, paged or flat"),
+        }
+    }
+}
+const SLOT_ABSENT:u32=u32::MAX;
+const PAGE_SHIFT:u32=8;
+const PAGE_SIZE:usize=1<<PAGE_SHIFT;
+const PAGE_DIRECTORY:usize=1024;
+const FLAT_SLOTS:usize=65536;
+struct SlotPage {
+    tag:u32,
+    used:u16,
+    slots:[u32;PAGE_SIZE],
+}
+impl SlotPage {
+    fn new(tag:u32)->Self {Self{tag,used:0,slots:[SLOT_ABSENT;PAGE_SIZE]}}
+}
+struct PagedSlots {
+    pages:Box<[Option<Box<SlotPage>>]>,
+    overflow:HashMap<u32,usize>,
+    len:usize,
+}
+impl PagedSlots {
+    fn new()->Self {
+        Self{pages:(0..PAGE_DIRECTORY).map(|_|None).collect::<Vec<_>>().into_boxed_slice(),
+            overflow:HashMap::new(),len:0}
+    }
+    #[inline]
+    fn address(key:u32)->(u32,usize,usize) {
+        let tag=key>>PAGE_SHIFT;
+        (tag,tag as usize&(PAGE_DIRECTORY-1),key as usize&(PAGE_SIZE-1))
+    }
+    #[inline]
+    fn get(&self,key:u32)->Option<usize> {
+        let (tag,index,slot)=Self::address(key);
+        if let Some(page)=&self.pages[index] {
+            if page.tag==tag {
+                let value=page.slots[slot];
+                if value!=SLOT_ABSENT{return Some(value as usize);}
+            }
+        }
+        self.overflow.get(&key).copied()
+    }
+    fn insert(&mut self,key:u32,value:usize)->Option<usize> {
+        // A previously overflowing key may now have an available page.
+        // Remove the old representation before choosing the new one.
+        let old=self.remove(key);
+        let (tag,index,slot)=Self::address(key);
+        if value<SLOT_ABSENT as usize &&
+            self.pages[index].as_ref().map_or(true,|page|page.tag==tag) {
+            let page=self.pages[index].get_or_insert_with(||Box::new(SlotPage::new(tag)));
+            debug_assert_eq!(page.slots[slot],SLOT_ABSENT);
+            page.slots[slot]=value as u32;page.used+=1;
+        }else{self.overflow.insert(key,value);}
+        self.len+=1;old
+    }
+    fn remove(&mut self,key:u32)->Option<usize> {
+        let (tag,index,slot)=Self::address(key);
+        if let Some(page)=&mut self.pages[index] {
+            if page.tag==tag&&page.slots[slot]!=SLOT_ABSENT {
+                let old=std::mem::replace(&mut page.slots[slot],SLOT_ABSENT);
+                page.used-=1;
+                if page.used==0{self.pages[index]=None;}
+                self.len-=1;return Some(old as usize);
+            }
+        }
+        let old=self.overflow.remove(&key);
+        if old.is_some(){self.len-=1;}
+        old
+    }
+}
+// Full key tag in the high half; slot+1 in the low half. Zero is empty,
+// even for identity zero. Collisions never overwrite an existing key.
+struct FlatSlots {
+    entries:Box<[u64]>,
+    overflow:HashMap<u32,usize>,
+    len:usize,
+}
+impl FlatSlots {
+    fn new()->Self {
+        Self{entries:vec![0;FLAT_SLOTS].into_boxed_slice(),overflow:HashMap::new(),len:0}
+    }
+    #[inline]
+    fn index(key:u32)->usize {key as usize&(FLAT_SLOTS-1)}
+    #[inline]
+    fn get(&self,key:u32)->Option<usize> {
+        let entry=self.entries[Self::index(key)];
+        let low=entry as u32;
+        if low!=0&&(entry>>32) as u32==key{Some((low-1) as usize)}
+        else{self.overflow.get(&key).copied()}
+    }
+    fn insert(&mut self,key:u32,value:usize)->Option<usize> {
+        let old=self.remove(key);
+        let index=Self::index(key);
+        if value<SLOT_ABSENT as usize&&self.entries[index]==0 {
+            self.entries[index]=(u64::from(key)<<32)|(value as u64+1);
+        }else{self.overflow.insert(key,value);}
+        self.len+=1;old
+    }
+    fn remove(&mut self,key:u32)->Option<usize> {
+        let index=Self::index(key);
+        let entry=self.entries[index];
+        let low=entry as u32;
+        if low!=0&&(entry>>32) as u32==key {
+            self.entries[index]=0;self.len-=1;Some((low-1) as usize)
+        }else{
+            let old=self.overflow.remove(&key);
+            if old.is_some(){self.len-=1;}
+            old
+        }
+    }
+}
+enum SlotIndex {
+    Hash(HashMap<u32,usize>),
+    Paged(PagedSlots),
+    Flat(FlatSlots),
+}
+impl SlotIndex {
+    fn new(mode:WorldIndexMode)->Self {
+        match mode {
+            WorldIndexMode::Hash=>Self::Hash(HashMap::new()),
+            WorldIndexMode::Paged=>Self::Paged(PagedSlots::new()),
+            WorldIndexMode::Flat=>Self::Flat(FlatSlots::new()),
+        }
+    }
+    #[inline]
+    fn get(&self,key:&u32)->Option<usize> {
+        match self{Self::Hash(m)=>m.get(key).copied(),Self::Paged(m)=>m.get(*key),Self::Flat(m)=>m.get(*key)}
+    }
+    fn insert(&mut self,key:u32,value:usize)->Option<usize> {
+        match self{Self::Hash(m)=>m.insert(key,value),Self::Paged(m)=>m.insert(key,value),Self::Flat(m)=>m.insert(key,value)}
+    }
+    fn remove(&mut self,key:&u32)->Option<usize> {
+        match self{Self::Hash(m)=>m.remove(key),Self::Paged(m)=>m.remove(*key),Self::Flat(m)=>m.remove(*key)}
+    }
+    fn len(&self)->usize {
+        match self{Self::Hash(m)=>m.len(),Self::Paged(m)=>m.len,Self::Flat(m)=>m.len}
+    }
+}
+
+// Rebuild the sorted active-slot list only when a join/close changes
+// occupancy. On steady ticks the list is already available; on churn
+// enumerate one bitmap word per 64 slots instead of reading cold holes.
+#[derive(Default)]
+struct LiveSlots {
+    words:Vec<u64>,
+    slots:Vec<usize>,
+    dirty:bool,
+}
+impl LiveSlots {
+    fn configured()->Option<Self> {
+        match std::env::var("TIDE_GRID_LIVE").as_deref().unwrap_or("off") {
+            "off"=>None,"on"=>Some(Self::default()),
+            value=>panic!("unknown TIDE_GRID_LIVE={value}; use off or on"),
+        }
+    }
+    fn set(&mut self,slot:usize,on:bool) {
+        let word=slot/64;let bit=1u64<<(slot%64);
+        if word>=self.words.len() {
+            if !on{return;}
+            self.words.resize(word+1,0);
+        }
+        let old=self.words[word];
+        let new=if on{old|bit}else{old&!bit};
+        if old==new{return;}
+        self.words[word]=new;self.dirty=true;
+        if !on&&word+1==self.words.len() {
+            while self.words.last()==Some(&0){self.words.pop();}
+        }
+    }
+    fn sorted(&mut self)->&[usize] {
+        if self.dirty {
+            self.slots.clear();
+            for (word,&bits) in self.words.iter().enumerate() {
+                let mut remaining=bits;
+                while remaining!=0 {
+                    self.slots.push(word*64+remaining.trailing_zeros() as usize);
+                    remaining&=remaining-1;
+                }
+            }
+            self.dirty=false;
+        }
+        &self.slots
+    }
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
     map: TerrainMap,
+    movement:crate::movement::Movement,
+    axis_table:crate::movement::AxisTable,
+    terrain_cache:Vec<u32>,
+    sim_iteration: SimIteration,
+    simd_movement:bool,
+    motion_tiles:MotionTiles,
+    movers: Movers,
+    live_slots:Option<LiveSlots>,
+    fanout_mode: FanoutMode,
+    fanout_prefix: Vec<u64>,
+    affine_plan:AffinePlan,
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
+    fish_event_move:bool,
+    chat_ingress:crate::chat::Ingress,
     players: Vec<Option<Player>>,
+    cold:Vec<Option<PlayerCold>>,
     views: Vec<View>,
     free: Vec<usize>,
     next_id: u32,
     pending: HashMap<u32, (Peer, u32)>,
-    conn: HashMap<u32, usize>,
-    ids: HashMap<u32, usize>,
+    conn: SlotIndex,
+    ids: SlotIndex,
     broadcast: Vec<u8>,
 }
+// The reply frame is already encoded and ordered. Move its allocation
+// only into an empty event stream; never overwrite prior reliable events.
+// Return the empty old view allocation through the existing reply pool.
+#[inline]
+fn append_fish_frame(dst:&mut Vec<u8>,src:&mut Vec<u8>,move_owner:bool){
+    if move_owner&&dst.is_empty()&&src.len()>=128&&src.capacity()<=src.len().saturating_mul(2){
+        std::mem::swap(dst,src);
+    }else{
+        dst.extend_from_slice(src);
+    }
+}
+
 fn hotspot(out: &mut Vec<u8>, tick: u32, path: &HotspotPath) {
     let i = begin(out, S_HOTSPOT);
     out.u32(tick)
@@ -78,6 +711,30 @@ fn reject(out: &mut Vec<u8>, op: u8, reason: u8) {
 impl World {
     pub fn new(seed: u64, map: TerrainMap) -> Self {
         let big = HotspotPath::new(seed, &map);
+        let grid = Grid::default();
+        let (aoi, sort, lookup, membership) = grid.configuration();
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
+        let movement=crate::movement::configured();
+        let axis_table=crate::movement::AxisTable::for_map(&map,movement);
+        let sim_iteration=SimIteration::default();
+        #[cfg(feature="devtools")]
+        let persistent_allowed=!crate::dev::enabled();
+        #[cfg(not(feature="devtools"))]
+        let persistent_allowed=true;
+        let simd_movement=sim_iteration.simd()&&matches!(movement,crate::movement::Movement::Specialized)
+            &&crate::movement::avx2_available()&&(!sim_iteration.persistent()||persistent_allowed);
+        if sim_iteration.simd()&&!simd_movement {eprintln!("SIMD movement unavailable, incompatible movement mode, or persistent dev overrides; using scalar traversal");}
+        let fanout_mode=FanoutMode::default();
+        let affine_plan=AffinePlan::default();
+        let fish_event_move=match std::env::var("TIDE_FISH_EVENT_MOVE").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_FISH_EVENT_MOVE={v}; use off or on"),
+        };
+        eprintln!("affine jobs={:?} fish_event_move={}",affine_plan.jobs,fish_event_move);
+        let world_index=WorldIndexMode::configured();
+        eprintln!("world identity index={world_index:?}");
+        eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
+        eprintln!("movement={}",movement.name());
         Self {
             tick: 0,
             rng: SplitMix64(
@@ -87,21 +744,35 @@ impl World {
                     .as_nanos() as u64,
             ),
             map,
+            movement,
+            axis_table,
+            terrain_cache:Vec::new(),
+            sim_iteration,
+            simd_movement,
+            motion_tiles:MotionTiles::default(),
+            movers:Movers::default(),
+            live_slots:LiveSlots::configured(),
+            fanout_mode,
+            fanout_prefix:Vec::new(),
+            affine_plan,
             big,
-            grid: Grid::default(),
+            grid,
             fish: Worker::new(
                 seed ^ SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
                     .as_nanos() as u64,
             ),
+            fish_event_move,
+            chat_ingress:Default::default(),
             players: vec![],
+            cold:vec![],
             views: vec![],
             free: vec![],
             next_id: 1,
             pending: HashMap::new(),
-            conn: HashMap::new(),
-            ids: HashMap::new(),
+            conn: SlotIndex::new(world_index),
+            ids: SlotIndex::new(world_index),
             broadcast: vec![],
         }
     }
@@ -116,23 +787,30 @@ impl World {
         if name.is_empty() || name.len() > 16 {
             name = format!("Angler{id}")
         }
-        let x = (self.rng.below(8) * 1250 + 800) as f32 + 12.5;
-        let y = (self.rng.below(8) * 1250 + 600) as f32 + 12.5;
+        let (x,y) = crate::harbor::spawn(self.rng.below(crate::harbor::spawn_count() as u32) as usize);
         let slot = self.free.pop().unwrap_or_else(|| {
             self.players.push(None);
+            self.cold.push(None);
+            self.terrain_cache.push(crate::movement::NO_CELL);
             self.views.push(View::default());
             self.players.len() - 1
         });
         self.conn.insert(conn, slot);
         self.ids.insert(id, slot);
+        if let Some(live)=self.live_slots.as_mut(){live.set(slot,true);}
         let out = &mut self.views[slot].events;
         let i = begin(out, S_WELCOME);
         out.u32(id).u32(self.tick).f32(x).f32(y).str(&name);
         end(out, i);
         hotspot(out, self.tick, &self.big);
+        debug_assert!(self.players[slot].is_none()&&self.cold[slot].is_none());
+        self.terrain_cache[slot]=crate::movement::NO_CELL;
+        if self.simd_movement&&self.sim_iteration.persistent() {
+            self.motion_tiles.ensure(slot);self.motion_tiles.clear(slot);
+        }
+        self.cold[slot]=Some(PlayerCold{name,shared:peer,use_total:0,last_use:None,chat_attempt:None});
         self.players[slot] = Some(Player {
             id,
-            name,
             x,
             y,
             layer: 0,
@@ -140,10 +818,11 @@ impl World {
             role: 0,
             armed: false,
             dir: (0., 0.),
-            shared: peer,
-            use_total: 0,
-            last_use: None,
+            boat: false,
             deep: false,
+            ferry: false,
+            #[cfg(feature="devtools")]
+            dev_speed:1,
         });
     }
     fn event(&mut self, event: NetEv) {
@@ -154,15 +833,19 @@ impl World {
             NetEv::Close { conn } => {
                 self.pending.remove(&conn);
                 if let Some(slot) = self.conn.remove(&conn) {
+                    self.movers.remove(slot);
+                    self.motion_tiles.clear(slot);
                     let p = self.players[slot].take().unwrap();
+                    self.cold[slot].take().expect("live cold row");
                     self.ids.remove(&p.id);
                     self.fish.inputs.push(Input::Disconnect(p.id));
                     self.views[slot] = View::default();
+                    if let Some(live)=self.live_slots.as_mut(){live.set(slot,false);}
                     self.free.push(slot);
                 }
             }
             NetEv::Msg { conn, msg } => {
-                if let Some(&slot) = self.conn.get(&conn) {
+                if let Some(slot) = self.conn.get(&conn) {
                     self.handle(slot, msg)
                 } else if let Some((peer, _)) = self.pending.remove(&conn) {
                     if let CMsg::Hello { name } = msg {
@@ -180,76 +863,114 @@ impl World {
         match msg {
             CMsg::Move { seq, dx, dy } => {
                 p.dir = unit_dir(dx, dy);
+                if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
+                if self.sim_iteration.indexed(){self.movers.set(slot,p.dir!=(0.,0.));}
                 p.seq = seq;
-                if p.armed && p.dir != (0., 0.) {
+                if (p.armed||p.role!=0) && p.dir != (0., 0.) {
                     self.fish.inputs.push(Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0
                 }
             }
             CMsg::Use { seq } => {
-                if p.last_use
+                let c=self.cold[slot].as_mut().unwrap();
+                if c.last_use
                     .is_some_and(|last| self.tick - last < core().use_.cooldown_ticks)
                 {
                     return reject(out, C_USE, 15);
                 }
-                p.last_use = Some(self.tick);
+                c.last_use = Some(self.tick);
                 let idx = core().roll(self.rng.f64());
-                p.use_total += core().use_.outcomes[idx].reward;
+                c.use_total += core().use_.outcomes[idx].reward;
                 let i = begin(out, S_RESULT);
-                out.u32(seq).u16(idx as u16).u64(p.use_total);
+                out.u32(seq).u16(idx as u16).u64(c.use_total);
                 end(out, i);
             }
             CMsg::Layer { layer, .. } => {
                 if layer >= 4 || !self.map.allowed_at(p.x, p.y, layer) {
                     return reject(out, C_LAYER, 16);
                 }
-                if !self.map.is_free(layer) && !p.deep {
+                if !self.map.is_free(layer) && !(match layer { 1 | 3 => p.boat, 2 => p.deep, _ => false }) {
                     return reject(out, C_LAYER, 17);
                 }
                 if p.layer != layer {
                     self.fish.inputs.push(Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0;
-                    p.layer = layer
+                    p.layer = layer;
+                    if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
                 }
             }
             CMsg::Game(bytes) => {
                 let id = p.id;
                 let place = p.place();
-                let Some(action) = crate::fish::command(&bytes) else {
+                let Some(mut action) = crate::fish::command(&bytes) else {
                     return;
                 };
-                if matches!(action, crate::fish::Action::Travel) {
-                    let message = if !place.captain() || !place.still || p.role != 0 {
-                        "Meet Captain Orin on foot at the end of the pier."
-                    } else if !p.deep {
-                        "Commission and claim your first rod blank before the crossing."
-                    } else {
-                        // The central lake is in the same shared world. Only the
-                        // explicit ferry action moves a player between harbors.
-                        p.x = 5000.;
-                        p.y = 4500.;
-                        p.layer = 1;
-                        p.armed = false;
-                        self.fish.inputs.push(Input::Leave(id));
-                        "Welcome to the central lake. Press V to dive."
+                if let crate::fish::Action::RankingEnroll{name,..}=&mut action{*name=self.cold[slot].as_ref().unwrap().name.clone();}
+                if let crate::fish::Action::Chat{channel,party,request,text}=action{
+                    // Per-connection and per-tick admission before any
+                    // spatial query or worker allocation. Floods are dropped.
+                    if !self.chat_ingress.allow(&mut self.cold[slot].as_mut().unwrap().chat_attempt,self.tick){return;}
+                    let name=self.cold[slot].as_ref().unwrap().name.clone();
+                    let nearby=if channel==crate::chat::Channel::Local{
+                        self.grid.chat_near(&self.players,id,place.x,place.y,place.layer)
+                    }else{Vec::new()};
+                    self.fish.inputs.push(Input::Chat(crate::chat::Submission{sender:id,name,channel,party,request,text,nearby}));
+                    return;
+                }
+                #[cfg(feature="devtools")]
+                if let crate::fish::Action::DevSpeed{multiplier}=&action{
+                    if !crate::dev::enabled(){return;}
+                    if !crate::dev::valid_speed(*multiplier)||p.armed||p.role!=0{
+                        let i=begin(out,0xb1);
+                        serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: Stop fishing and choose a valid speed."})).unwrap();
+                        end(out,i);return;
+                    }
+                    p.dev_speed=*multiplier;
+                    p.dir=(0.,0.);
+                    self.motion_tiles.clear(slot);
+                    self.movers.remove(slot);
+                    let i=begin(out,0xb1);
+                    serde_json::to_writer(&mut *out,&serde_json::json!({"type":"dev_speed","multiplier":p.dev_speed})).unwrap();
+                    end(out,i);
+                    return;
+                }
+                #[cfg(feature="devtools")]
+                if let crate::fish::Action::DevJump{destination}=&action {
+                    if !crate::dev::enabled(){return;}
+                    let Some((x,y,layer))=crate::dev::destination(*destination,self.tick) else{
+                        let i=begin(out,0xb1);
+                        serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: No active sighting at this tick, or unknown destination. Check the atlas schedule."})).unwrap();
+                        end(out,i);return;
                     };
-                    let i = begin(out, 0xb1);
-                    serde_json::to_writer(&mut *out, &serde_json::json!({"type":"notice","text":message})).unwrap();
-                    end(out, i);
+                    let allowed=self.map.allowed_at(x,y,layer)&&(self.map.is_free(layer)||match layer{1|3=>p.boat,2=>p.deep,_=>false});
+                    if !allowed{
+                        let i=begin(out,0xb1);
+                        serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: Unlock the required travel layer first."})).unwrap();
+                        end(out,i);return;
+                    }
+                    // This is deliberately compiled out of scored builds.
+                    self.fish.inputs.push(Input::Leave(id));
+                    p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
+                    self.motion_tiles.clear(slot);
+                    self.movers.remove(slot);
+                    self.fish.inputs.push(Input::Act(id,p.place(),None,action,false));
                     return;
                 }
                 if matches!(
                     action,
-                    crate::fish::Action::Cast | crate::fish::Action::Join { .. }
+                    crate::fish::Action::Cast | crate::fish::Action::CastBoss { .. } | crate::fish::Action::CastAscended { .. } | crate::fish::Action::CastRoamer { .. } | crate::fish::Action::CastAccess { .. } | crate::fish::Action::Join { .. } | crate::fish::Action::JoinAccess { .. } | crate::fish::Action::DuelInvite { .. } | crate::fish::Action::DuelAnswer { accept:true,.. } | crate::fish::Action::TradeInvite { .. } | crate::fish::Action::TradeAnswer { accept:true,.. }
                 ) {
                     p.armed = true
+                }
+                if let crate::fish::Action::SafetyIgnore{target,name,..}=&mut action{
+                    *name=self.ids.get(target).and_then(|s|self.cold[s].as_ref()).map(|c|c.name.clone()).unwrap_or_default();
                 }
                 let target = action
                     .target()
                     .and_then(|id| self.ids.get(&id))
-                    .and_then(|&s| self.players[s].as_ref())
+                    .and_then(|s| self.players[s].as_ref())
                     .map(Player::place);
                 let shoal =
                     (place.x - self.big.x as f32).hypot(place.y - self.big.y as f32) <= 200.;
@@ -271,28 +992,62 @@ impl World {
                 false
             })
         }
-        for p in self.players.iter_mut().flatten() {
-            if p.dir != (0., 0.) {
-                (p.x, p.y) = step_terrain(&self.map, p.x, p.y, p.dir.0, p.dir.1, p.layer)
+        let map=&self.map;
+        let movement=self.movement;
+        let table=&self.axis_table;
+        if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()) {
+            for &slot in &self.movers.dense {
+                let p=self.players[slot].as_mut().expect("active movement slot");
+                debug_assert_ne!(p.dir,(0.,0.));
+                step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
+            }
+        }else if self.simd_movement&&self.sim_iteration.persistent() {
+            self.motion_tiles.simulate(&mut self.players,map,self.sim_iteration.parallel());
+        }else if self.simd_movement {
+            if self.sim_iteration.parallel() {
+                self.players.par_chunks_mut(256).for_each(|chunk|step_tiles(chunk,map,table));
+            }else{
+                step_tiles(&mut self.players,map,table);
+            }
+        }else if self.sim_iteration.parallel() {
+            // All moves read only immutable terrain; no player can affect
+            // another's step. The worker reply phase remains sequential.
+            self.players.par_iter_mut().zip(self.terrain_cache.par_iter_mut()).with_min_len(256).for_each(|(p,cache)|{
+                if let Some(p)=p {
+                    if p.dir!=(0.,0.){step_player(p,map,movement,table,cache);}
+                }
+            });
+        }else if movement.cached() {
+            for (p,cache) in self.players.iter_mut().zip(&mut self.terrain_cache) {
+                if let Some(p)=p {if p.dir!=(0.,0.){step_player(p,map,movement,table,cache);}}
+            }
+        }else{
+            let mut unused=crate::movement::NO_CELL;
+            for p in self.players.iter_mut().flatten() {
+                if p.dir!=(0.,0.){step_player(p,map,movement,table,&mut unused);}
             }
         }
         if self.tick > 0 && self.tick % 1200 == 0 {
             self.big.seek((self.tick / 1200) as u64, &self.map);
             hotspot(&mut self.broadcast, self.tick, &self.big)
         }
-        while let Some(reply) = self.fish.reply() {
-            for (id, frame) in reply.frames {
-                if let Some(&slot) = self.ids.get(&id) {
-                    self.views[slot].events.extend_from_slice(&frame)
+        while let Some(mut reply) = self.fish.reply() {
+            for (id,frame) in &mut reply.frames {
+                if let Some(slot)=self.ids.get(id) {
+                    append_fish_frame(&mut self.views[slot].events,frame,self.fish_event_move);
                 }
             }
-            for (id, role, deep) in reply.players {
-                if let Some(&slot) = self.ids.get(&id) {
+            for &(id,role,boat,deep,ferry) in &reply.players {
+                if let Some(slot) = self.ids.get(&id) {
                     let p = self.players[slot].as_mut().unwrap();
                     p.role = role;
-                    p.deep = deep
+                    p.boat = boat;
+                    p.deep = deep;
+                    p.ferry = ferry
                 }
             }
+            self.fish.recycle_reply(reply);
+            // Extension replies never write player positions or layers.
         }
         self.fish.flush(self.tick);
     }
@@ -300,24 +1055,26 @@ impl World {
         let chunks = crate::udp::chunk_broadcast(&self.broadcast);
         let broadcast = &self.broadcast;
         let players = &self.players;
+        let cold=&self.cold;
+        let queued_snapshot=crate::udp::prepare_queued_snapshot(&mut self.grid.wire);
         let grid = &self.grid;
         let tick = self.tick;
-        let totals = self
-            .views
-            .par_iter_mut()
-            .enumerate()
-            .filter_map(|(i, v)| {
-                let p = players[i].as_ref()?;
-                let candidates = v.build(p, players, grid, tick);
-                let bytes = match &p.shared {
+        let mode=self.fanout_mode;
+        let process=|i:usize,v:&mut View|->(u64,usize) {
+                let Some(p)=players[i].as_ref()else{return (0,0);};
+                let candidates = v.build(p, cold, grid, tick);
+                let peer=&cold[i].as_ref().expect("live cold row").shared;
+                let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
-                        &v.events,
+                        &mut v.events,
                         &chunks,
                         &[],
                         &v.tail,
                         &grid.wire,
                         &v.runs,
+                        grid.counts_state().then_some(v.state_count),
+                        queued_snapshot.as_ref(),
                         tick,
                         stats,
                     ),
@@ -337,7 +1094,7 @@ impl World {
                         buf.extend_from_slice(&v.tail);
                         let n = buf.len();
                         if o.bytes > crate::net::MAX_BACKLOG {
-                            p.shared.kill()
+                            peer.kill()
                         } else {
                             o.push_own(buf)
                         }
@@ -345,40 +1102,111 @@ impl World {
                     }
                 };
                 v.events.clear();
-                Some((bytes, candidates))
-            })
-            .reduce(|| (0, 0), |(a, b), (c, d)| (a + c, b + d));
-        crate::udp::flush_workers(stats);
+                if matches!(mode,FanoutMode::Weighted|FanoutMode::AffineBalanced) {
+                    // Previous candidate and byte counts approximate the
+                    // distance/membership and encoding workload. New viewers
+                    // retain a nonzero base cost until their first build.
+                    v.work_hint=64+candidates as u64+bytes/32;
+                }
+                (bytes,candidates)
+        };
+        let totals=match mode {
+            FanoutMode::Rayon=>self.views.par_iter_mut().enumerate()
+                .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
+            FanoutMode::Fine=>self.views.par_iter_mut().with_max_len(32).enumerate()
+                .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
+            FanoutMode::Spatial=>spatial_fanout(players,&mut self.views,&process),
+            FanoutMode::Affine|FanoutMode::AffineBalanced=>{
+                self.affine_plan.prepare(self.views.len(),rayon::current_num_threads());
+                if matches!(mode,FanoutMode::AffineBalanced)&&tick%32==0 {
+                    let tile=self.affine_plan.tile;
+                    let views=&self.views;
+                    self.affine_plan.rebalance(|i|{
+                        let start=i*tile;let end=(start+tile).min(views.len());
+                        players[start..end].iter().zip(&views[start..end])
+                            .map(|(p,v)|if p.is_some(){v.work_hint.max(64)}else{1})
+                            .fold(0u64,u64::saturating_add)
+                    });
+                }
+                affine_fanout(&mut self.views,&self.affine_plan,&process,&||crate::udp::flush_current_worker(stats))
+            }
+            FanoutMode::Weighted=>{
+                self.fanout_prefix.clear();
+                self.fanout_prefix.push(0);
+                let mut total=0u64;
+                for (p,v) in players.iter().zip(&self.views) {
+                    total+=if p.is_some(){v.work_hint.max(64)}else{1};
+                    self.fanout_prefix.push(total);
+                }
+                let tasks=(rayon::current_num_threads()*4).max(1) as u64;
+                let target=total.div_ceil(tasks).max(64);
+                weighted_fanout(&mut self.views,&self.fanout_prefix,0,target,&process)
+            }
+        };
+        if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced) {
+            crate::udp::finish_affine_tick(stats);
+        }else{crate::udp::flush_workers(stats);}
         self.broadcast.clear();
         totals
     }
 }
+fn micros(d: Duration) -> u64 { d.as_micros() as u64 }
+
 pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     let mut deadline = Instant::now();
     let mut scratch = Vec::new();
-    let mut samples = Vec::with_capacity(100);
+    let mut inbox_batches:Vec<Vec<Vec<NetEv>>>=(0..ios.len()).map(|_|Vec::new()).collect();
+    let mut samples = Vec::<[u64; 7]>::with_capacity(100);
     let (mut candidates, mut bytes) = (0, 0);
-    loop {
-        for io in &ios {
-            std::mem::swap(&mut *io.inbox.lock().unwrap(), &mut scratch);
-            for ev in scratch.drain(..) {
-                w.event(ev)
+    while !crate::training::requested() {
+        let start = Instant::now();
+        for (io,batches) in ios.iter().zip(&mut inbox_batches) {
+            io.inbox.lock().unwrap().take(&mut scratch,batches);
+            for ev in scratch.drain(..) { w.event(ev) }
+            for batch in batches.iter_mut(){
+                for ev in batch.drain(..){w.event(ev);}
             }
         }
+        let input_done = Instant::now();
         w.simulate();
-        w.grid.rebuild(&w.players);
-        let start = Instant::now();
+        let sim_done = Instant::now();
+        if let Some(live)=w.live_slots.as_mut(){w.grid.rebuild_live(&w.players,&w.cold,live.sorted());}
+        else{w.grid.rebuild(&w.players,&w.cold);}
+        w.grid.prepare_shared(w.tick);
+        let grid_done = Instant::now();
         let (b, c) = w.fanout(&stats);
-        samples.push(start.elapsed().as_micros());
+        let fan_done = Instant::now();
         bytes += b;
         candidates += c;
-        for io in &ios {
-            io.tick_flush()
-        }
+        for io in &ios { io.tick_flush() }
         w.tick += 1;
+        let done = Instant::now();
+        samples.push([
+            micros(input_done - start),
+            micros(sim_done - input_done),
+            micros(grid_done - sim_done),
+            micros(fan_done - grid_done),
+            micros(done - fan_done),
+            micros(done - start),
+            micros(start.saturating_duration_since(deadline)),
+        ]);
         if samples.len() == 100 {
-            samples.sort_unstable();
-            eprintln!("tick {} online {} fanout p99 {}us candidates/tick {} bytes/player/s {} tx drops {}",w.tick,w.ids.len(),samples[98],candidates/100,bytes/5/w.ids.len().max(1) as u64,stats.tx_drops.load(Ordering::Relaxed));
+            let mut p95 = [0; 7];
+            let mut p99 = [0; 7];
+            let mut values = [0; 100];
+            for stage in 0..7 {
+                for (i, s) in samples.iter().enumerate() { values[i] = s[stage]; }
+                values.sort_unstable();
+                p95[stage] = values[94];
+                p99[stage] = values[98];
+            }
+            let overruns = samples.iter().filter(|s| s[5] > 50_000).count();
+            eprintln!(
+                "tick {} online {} fanout p99 {}us candidates/tick {} bytes/player/s {} tx drops {} work p95/p99 {}/{}us input/sim/grid/wake p99 {}/{}/{}/{}us schedule_late p99 {}us work_overruns {}/100",
+                w.tick, w.ids.len(), p99[3], candidates / 100,
+                bytes / 5 / w.ids.len().max(1) as u64, stats.tx_drops.load(Ordering::Relaxed),
+                p95[5], p99[5], p99[0], p99[1], p99[2], p99[4], p99[6], overruns
+            );
             samples.clear();
             bytes = 0;
             candidates = 0;
@@ -392,6 +1220,711 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
 mod tests {
     use super::*;
     use crate::net::ConnShared;
+    #[test]
+    fn live_slots_cache_is_sorted_and_tracks_join_close_and_reuse() {
+        let mut live=LiveSlots::default();
+        for slot in [8193,65,64,0,63,255,1] {live.set(slot,true);}
+        assert_eq!(live.sorted(),&[0,1,63,64,65,255,8193]);
+        assert!(!live.dirty);
+        live.set(65,true);live.set(2,false);
+        assert!(!live.dirty);
+        live.set(8193,false);live.set(64,false);
+        assert_eq!(live.words.len(),4);
+        assert_eq!(live.sorted(),&[0,1,63,65,255]);
+        live.set(64,true);assert_eq!(live.sorted(),&[0,1,63,64,65,255]);
+    }
+    #[test]
+    fn lazy_incremental_reuses_only_exact_structure_with_moves_churn_and_parallel_publication(){
+        for lookup in ["binary","direct","bitmap","persistent"]{
+            for membership in ["lanes","mask","grouped","word","word-runs"]{
+                let mut w=World::new(42,TerrainMap::open());
+                w.live_slots=Some(LiveSlots::default());
+                let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+                for conn in 1..=160u32{w.join(conn,peer.clone(),format!("Test{conn}"));}
+                let mut grids:Vec<Grid>=(0..4).map(|_|Grid::default()).collect();
+                let mut supported=true;
+                for (i,mode) in ["reference","lazy","reuse","reuse"].into_iter().enumerate(){
+                    grids[i].force_record("incremental");
+                    grids[i].force_incremental(mode);
+                    grids[i].force_lookup(lookup);
+                    grids[i].force_dirty_rows(i==3);
+                    grids[i].force_word_run_layout(i==3);
+                    grids[i].force_info_cache(true);
+                    grids[i].force_parallel(if i>=2{1}else{0});
+                    supported&=grids[i].force_membership(membership);
+                }
+                if !supported{continue;}
+                let mut views:Vec<View>=(0..4).map(|_|View::default()).collect();
+                let mut old_snapshots=Vec::new();
+                // Identity/cardinality changes: close+join keeps count;
+                // pure close lowers count; later join grows it.
+                for tick in 0..10u32{
+                    if tick==3{w.event(NetEv::Close{conn:2});w.join(1000,peer.clone(),"New1000".into());}
+                    if tick==6{w.event(NetEv::Close{conn:3});}
+                    if tick==8{w.join(1001,peer.clone(),"New1001".into());}
+                    for p in w.players.iter_mut().flatten(){
+                        let change=if tick>=5&&p.id%7==0{25.}else{0.};
+                        p.x=5001.+(p.id%5) as f32*25.+tick as f32/8.+change;
+                        p.y=5001.+(p.id%3) as f32*25.+tick as f32/16.;
+                    }
+                    let slots=w.live_slots.as_mut().unwrap().sorted();
+                    let mut counts=[0;4];
+                    for (i,grid) in grids.iter_mut().enumerate(){
+                        if i==0{grid.rebuild(&w.players,&w.cold);}
+                        else{grid.rebuild_live(&w.players,&w.cold,slots);}
+                        views[i].events.clear();
+                        counts[i]=views[i].build(w.players[0].as_ref().unwrap(),&w.cold,grid,tick);
+                    }
+                    assert_eq!(counts,[counts[0];4]);
+                    for i in 1..4{
+                        assert_eq!(grids[0].wire.as_slice(),grids[i].wire.as_slice());
+                        assert_eq!(views[0].events,views[i].events,"lookup={lookup} membership={membership} tick={tick}");
+                        assert_eq!(views[0].runs,views[i].runs);
+                        assert_eq!(views[0].tail,views[i].tail);
+                    }
+                    assert_eq!(grids[1].structural_reuses(),0);
+                    if tick==1{assert_eq!(grids[2].structural_reuses(),1);}
+                    if tick==3{assert_eq!(grids[2].structural_reuses(),2);}
+                    if tick%2==0{
+                        let expected=grids[2].wire.to_vec();
+                        old_snapshots.push((grids[2].wire.publish(),expected));
+                    }
+                    for (snapshot,expected) in &old_snapshots{assert_eq!(snapshot.as_slice(),expected.as_slice());}
+                }
+                assert_eq!(grids[2].structural_reuses(),5);
+                assert_eq!(grids[3].structural_reuses(),5);
+                assert_eq!(grids[3].dirty_publications(),if lookup=="persistent"{4}else{0});
+                if membership=="word-runs"{
+                    if lookup=="persistent"{assert!(grids[3].word_rows_rebuilt()<5*1600);}
+                    else{assert_eq!(grids[3].word_rows_rebuilt(),5*1600);}
+                }else{assert_eq!(grids[3].word_rows_rebuilt(),0);}
+            }
+        }
+    }
+
+    #[test]
+    fn live_grid_gather_matches_scan_across_record_modes_and_churn() {
+        let mut w=World::new(42,TerrainMap::open());
+        w.live_slots=Some(LiveSlots::default());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for conn in 1..=200u32 {w.join(conn,peer.clone(),format!("Test{conn}"));}
+        let mut scan:Vec<Grid>=(0..4).map(|_|Grid::default()).collect();
+        let mut indexed:Vec<Grid>=(0..4).map(|_|Grid::default()).collect();
+        for (i,mode) in ["full","compact","packed","incremental"].into_iter().enumerate(){
+            scan[i].force_record(mode);indexed[i].force_record(mode);
+            scan[i].force_hierarchical();indexed[i].force_hierarchical();
+        }
+        for tick in 0..12u32 {
+            if tick==0 {for conn in (1..=200u32).step_by(2){w.event(NetEv::Close{conn});}}
+            else if tick%2==1{w.join(1000+tick,peer.clone(),format!("New{tick}"));}
+            else{w.event(NetEv::Close{conn:tick});}
+            for p in w.players.iter_mut().flatten() {
+                p.x=5000.+(p.id%11) as f32*7.+tick as f32;
+                p.y=5000.+(p.id%9) as f32*5.;
+            }
+            if tick==9 {if let Some(p)=w.players.iter_mut().flatten().next(){p.id=1<<24;}}
+            let slots=w.live_slots.as_mut().unwrap().sorted();
+            let expected:Vec<_>=w.players.iter().enumerate().filter_map(|(i,p)|p.as_ref().map(|_|i)).collect();
+            assert_eq!(slots,expected.as_slice());
+            for (a,b) in scan.iter_mut().zip(&mut indexed) {
+                a.rebuild(&w.players,&w.cold);
+                b.rebuild_live(&w.players,&w.cold,slots);
+                assert_eq!(a.wire.as_slice(),b.wire.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn world_indexes_match_hash_under_collisions_replacement_and_churn() {
+        for mode in [WorldIndexMode::Paged,WorldIndexMode::Flat] {
+            let mut reference=HashMap::new();
+            let mut index=SlotIndex::new(mode);
+            let mut rng=SplitMix64(623);
+            let keys=[0,1,255,256,65535,65536,262144,262145,u32::MAX-1,u32::MAX];
+            for step in 0..20000 {
+                let key=if step%3==0{keys[rng.below(keys.len() as u32) as usize]}
+                    else{rng.below(1024)+rng.below(16)*262144};
+                let value=if step%19==0{usize::MAX}else if step%17==0{u32::MAX as usize}
+                    else{rng.below(20000) as usize};
+                match step%5 {
+                    0|1|2=>assert_eq!(index.insert(key,value),reference.insert(key,value)),
+                    3=>assert_eq!(index.remove(&key),reference.remove(&key)),
+                    _=>assert_eq!(index.get(&key),reference.get(&key).copied()),
+                }
+                assert_eq!(index.len(),reference.len());
+                for &k in &keys {assert_eq!(index.get(&k),reference.get(&k).copied());}
+            }
+            for (&key,&value) in &reference {assert_eq!(index.get(&key),Some(value));}
+            for (key,value) in reference {assert_eq!(index.remove(&key),Some(value));}
+            assert_eq!(index.len(),0);
+            match index {
+                SlotIndex::Paged(m)=>{assert!(m.pages.iter().all(Option::is_none));assert!(m.overflow.is_empty());}
+                SlotIndex::Flat(m)=>{assert!(m.entries.iter().all(|&e|e==0));assert!(m.overflow.is_empty());}
+                _=>unreachable!(),
+            }
+        }
+    }
+    #[test]
+    fn world_index_reconnect_does_not_alias_old_connection_or_player() {
+        for mode in [WorldIndexMode::Hash,WorldIndexMode::Paged,WorldIndexMode::Flat] {
+            let mut w=World::new(42,TerrainMap::open());
+            w.conn=SlotIndex::new(mode);w.ids=SlotIndex::new(mode);
+            let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+            w.join(1,peer.clone(),"Old".into());
+            let slot=w.conn.get(&1).unwrap();
+            let old_id=w.players[slot].as_ref().unwrap().id;
+            w.event(NetEv::Close{conn:1});
+            w.join(262145,peer.clone(),"New".into());
+            assert_eq!(w.conn.get(&262145),Some(slot));
+            assert_eq!(w.conn.get(&1),None);
+            assert_eq!(w.ids.get(&old_id),None);
+            let new_id=w.players[slot].as_ref().unwrap().id;
+            assert_eq!(w.ids.get(&new_id),Some(slot));
+            w.event(NetEv::Msg{conn:1,msg:CMsg::Move{seq:99,dx:0.,dy:0.}});
+            assert_eq!(w.players[slot].as_ref().unwrap().seq,0);
+            assert_eq!(w.ids.len(),1);
+        }
+    }
+
+    #[test]
+    fn chat_grid_checks_actual_layer_range_and_stale_slots_and_caps_crowds(){
+        let mut w=World::new(42,TerrainMap::open());
+        for id in 1..=32{
+            w.join(id,Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()})),format!("Test{id}"));
+            let p=w.players[(id-1) as usize].as_mut().unwrap();p.x=1000.+id as f32;p.y=1000.;p.layer=0;
+        }
+        w.grid.rebuild(&w.players,&w.cold);
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,0),(2..=25).collect::<Vec<_>>());
+        w.players[1].as_mut().unwrap().layer=1;
+        w.players[2].as_mut().unwrap().x=1101.01;
+        w.players[3].as_mut().unwrap().id=99;
+        let list=w.grid.chat_near(&w.players,1,1001.,1000.,0);
+        assert_eq!(list.len(),24);assert!(!list.contains(&2)&&!list.contains(&3)&&!list.contains(&4)&&!list.contains(&99));
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),vec![2]);
+        assert!(w.grid.chat_near(&w.players,1,5000.,5000.,0).is_empty());
+    }
+    #[test]
+    fn wide_aoi_matches_view_events_and_runs_in_all_membership_modes(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut rng=SplitMix64(517);
+        for id in 0..768u32{
+            w.join(id,peer.clone(),format!("Test{id}"));
+        }
+        for mode in ["lanes","mask","grouped","word","word-runs"]{
+            if !w.grid.force_membership(mode){continue;}
+            for bounds in 0..3 {
+                match bounds{0=>w.grid.force_cell_bounds(false),1=>w.grid.force_cell_bounds(true),_=>w.grid.force_subcell_bounds()}
+                w.grid.force_shared(0);w.grid.force_group_aoi(0);
+                let mut views:Vec<View>=(0..3).map(|_|View::default()).collect();
+                for tick in 0..16u32{
+                    for (i,p) in w.players.iter_mut().enumerate(){
+                        let p=p.as_mut().unwrap();
+                        p.x=if i<600{5000.+(i%13) as f32/8.}else{5000.+rng.below(33001) as f32/100.-165.};
+                        p.y=if i<600{5000.+(i%17) as f32/8.}else{5000.+rng.below(33001) as f32/100.-165.};
+                    }
+                    let p=w.players[0].as_mut().unwrap();
+                    p.x=5000.+(tick%4) as f32*25.;p.y=5000.+(tick%3) as f32*25.;
+                    w.grid.rebuild(&w.players,&w.cold);
+                    let mut counts=[0;3];
+                    for (i,batch) in [0,32,64].into_iter().enumerate(){
+                        w.grid.force_aoi_batch(batch);
+                        views[i].events.clear();
+                        w.grid.force_state_count(i!=0);
+                        counts[i]=views[i].build(w.players[0].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                        if i!=0 {
+                            assert_eq!(views[i].state_count,views[i].runs.iter().map(|r|r.len()).sum::<usize>());
+                        }
+                    }
+                    assert_eq!(counts,[counts[0];3]);
+                    for i in 1..3{
+                        assert_eq!(views[0].events,views[i].events,"mode={mode} bounds={bounds} tick={tick}");
+                        assert_eq!(views[0].runs,views[i].runs);
+                        assert_eq!(views[0].tail,views[i].tail);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_geometry_preserves_noncoincident_viewers_and_hysteresis() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for id in 0..160u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+            let p=w.players[id as usize].as_mut().unwrap();
+            p.x=5002.+(id%7) as f32*25.;p.y=5002.+(id%3) as f32*25.;
+        }
+        for mode in ["lanes","mask","grouped","word","word-runs"] {
+            if !w.grid.force_membership(mode){continue;}
+            for bounds in 0..3 {
+                match bounds{0=>w.grid.force_cell_bounds(false),1=>w.grid.force_cell_bounds(true),_=>w.grid.force_subcell_bounds()}
+                w.grid.force_shared(0);
+                let mut exact:Vec<_>=(0..12).map(|_|View::default()).collect();
+                let mut cached:Vec<_>=(0..12).map(|_|View::default()).collect();
+                for tick in 0..12u32 {
+                    for (i,p) in w.players.iter_mut().enumerate() {
+                        let p=p.as_mut().unwrap();
+                        if i<12 {
+                            // Twelve different real positions in one
+                            // query-window class; change class over time.
+                            p.x=5002.+(tick%3) as f32*25.+i as f32/32.;
+                            p.y=5002.+(tick%2) as f32*25.+i as f32/64.;
+                        }else {
+                            // Subjects cross 50/150/155 boundaries while
+                            // each viewer's old known set can differ.
+                            let d=match i%4{0=>50.,1=>150.,2=>155.,_=>25.};
+                            p.x=5002.+(tick%3) as f32*25.+d+(i%11) as f32/8.-tick as f32/16.;
+                            p.y=5002.+(tick%2) as f32*25.+(i%5) as f32/4.;
+                        }
+                    }
+                    w.grid.force_group_aoi(0);
+                    w.grid.rebuild(&w.players,&w.cold);
+                    let mut counts=[0usize;12];
+                    for i in 0..12 {
+                        exact[i].events.clear();
+                        counts[i]=exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    }
+                    w.grid.force_group_aoi(2);w.grid.prepare_shared(tick);
+                    assert!(w.grid.group_plan_count()>0);
+                    for i in 0..12 {
+                        cached[i].events.clear();
+                        let got=cached[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                        assert_eq!(got,counts[i]);
+                        assert_eq!(cached[i].events,exact[i].events,"mode={mode} bounds={bounds} tick={tick} viewer={i}");
+                        assert_eq!(cached[i].runs,exact[i].runs);
+                        assert_eq!(cached[i].tail,exact[i].tail);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_exact_geometry_preserves_individual_membership_and_self_exclusion() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for id in 0..160u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+            let p=w.players[id as usize].as_mut().unwrap();
+            p.x=5000.+(id%7) as f32*25.;p.y=5000.+(id%3) as f32*20.;
+            p.layer=(id%4) as u8;
+        }
+        for mode in ["lanes","mask","grouped","word","word-runs"] {
+            if !w.grid.force_membership(mode){continue;}
+            for bounds in [false,true] {
+                w.grid.force_cell_bounds(bounds);
+                let mut exact:Vec<_>=(0..12).map(|_|View::default()).collect();
+                let mut cached:Vec<_>=(0..12).map(|_|View::default()).collect();
+                for tick in 0..12u32 {
+                    // Distinct earlier histories; then exact coincident
+                    // positions, movement, one adjacent float and churn.
+                    for (i,p) in w.players.iter_mut().enumerate().take(12) {
+                        let p=p.as_mut().unwrap();
+                        p.x=if tick<4{5000.+i as f32*15.}else if i==11{
+                            f32::from_bits(5000f32.to_bits()+1)
+                        }else{5000.};
+                        p.y=if tick<4{5000.+(i%3) as f32*25.}else{5000.};
+                    }
+                    w.grid.force_shared(0);
+                    w.grid.rebuild(&w.players,&w.cold);
+                    let mut counts=[0usize;12];
+                    for i in 0..12 {
+                        exact[i].events.clear();
+                        counts[i]=exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    }
+                    w.grid.force_shared(2);w.grid.prepare_shared(tick);
+                    for i in 0..12 {
+                        cached[i].events.clear();
+                        let n=cached[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                        assert_eq!(n,counts[i]);
+                        assert_eq!(cached[i].events,exact[i].events,"mode={mode} bounds={bounds} tick={tick} viewer={i}");
+                        assert_eq!(cached[i].runs,exact[i].runs);
+                        assert_eq!(cached[i].tail,exact[i].tail);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_fanout_visits_each_live_slot_once_after_churn() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for id in 0..123u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+            let p=w.players[id as usize].as_mut().unwrap();
+            p.x=((id*7919)%10001) as f32;p.y=((id*5171)%10001) as f32;
+        }
+        for conn in (0..123u32).step_by(3){w.event(NetEv::Close{conn});}
+        for conn in 1000..1019u32{w.join(conn,peer.clone(),format!("Test{conn}"));}
+        let total=spatial_fanout(&w.players,&mut w.views,&|slot,v|{
+            assert_eq!(v.work_hint,0);
+            v.work_hint=slot as u64+1;(1,slot)
+        });
+        let mut expect=(0,0);
+        for (slot,(p,v)) in w.players.iter().zip(&w.views).enumerate(){
+            if p.is_some(){assert_eq!(v.work_hint,slot as u64+1);expect.0+=1;expect.1+=slot;}
+            else{assert_eq!(v.work_hint,0);}
+        }
+        assert_eq!(total,expect);
+    }
+
+    #[test]
+    fn cell_bands_preserve_visibility_events_and_hysteresis() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut rng=SplitMix64(432);
+        for id in 0..1024u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+            let p=w.players[id as usize].as_mut().unwrap();
+            p.x=4800.+rng.below(40001) as f32/100.;
+            p.y=4800.+rng.below(40001) as f32/100.;
+            p.layer=(id%4) as u8;
+        }
+        for mode in ["lanes","mask","word"] {
+            if !w.grid.force_membership(mode) {continue;}
+            let mut exact=View::default();let mut bounded=View::default();let mut subcell=View::default();
+            let mut rejected=0usize;
+            for tick in 0..32u32 {
+                let p=w.players[0].as_mut().unwrap();
+                p.x=5000.+(tick%4) as f32*6.;p.y=5000.+(tick%5) as f32*4.;
+                // A dense center exercises full spans; changing subjects
+                // exercises departure/entry and stable subject phases.
+                for (i,p) in w.players.iter_mut().enumerate().skip(1) {
+                    let p=p.as_mut().unwrap();
+                    if i<256 {p.x=4990.+(i%20) as f32;p.y=4990.+(i/20) as f32;}
+                    else if i%7==0 {p.x=4800.+rng.below(40001) as f32/100.;}
+                }
+                w.grid.rebuild(&w.players,&w.cold);
+                exact.events.clear();bounded.events.clear();subcell.events.clear();
+                let viewer=w.players[0].as_ref().unwrap();
+                w.grid.force_cell_bounds(false);
+                let a=exact.build(viewer,&w.cold,&w.grid,tick);
+                w.grid.force_cell_bounds(true);
+                let b=bounded.build(viewer,&w.cold,&w.grid,tick);
+                assert!(b<=a);rejected+=a-b;
+                assert_eq!(exact.runs,bounded.runs,"mode={mode} tick={tick}");
+                assert_eq!(exact.events,bounded.events,"mode={mode} tick={tick}");
+                assert_eq!(exact.tail,bounded.tail);
+                w.grid.force_subcell_bounds();
+                let c=subcell.build(viewer,&w.cold,&w.grid,tick);
+                assert!(c<=a);
+                assert_eq!(exact.runs,subcell.runs,"subcell mode={mode} tick={tick}");
+                assert_eq!(exact.events,subcell.events,"subcell mode={mode} tick={tick}");
+                assert_eq!(exact.tail,subcell.tail);
+            }
+            assert!(rejected>0,"expected some whole-cell rejections");
+        }
+    }
+
+    #[test]
+    #[ignore = "visibility A/B microbenchmark; run release with --ignored --nocapture"]
+    fn benchmark_cell_bounds() {
+        // Compare the complete View::build path (membership, fresh info,
+        // departures and run construction), not only distance arithmetic.
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut rng=SplitMix64(734);
+        for id in 0..4096u32 {
+            w.join(id,peer.clone(),format!("Test{id}"));
+        }
+        for spread in [200u32,1000,10000] {
+            for p in w.players.iter_mut().flatten() {
+                p.x=5000.-spread as f32/2.+rng.below(spread*100+1) as f32/100.;
+                p.y=5000.-spread as f32/2.+rng.below(spread*100+1) as f32/100.;
+            }
+            w.grid.rebuild(&w.players,&w.cold);
+            for enabled in [false,true,true,false] {
+                w.grid.force_cell_bounds(enabled);
+                let mut views:Vec<View>=(0..128).map(|_|View::default()).collect();
+                // Warm the visibility sets before timing steady state.
+                for tick in 0..8 {
+                    for (i,v) in views.iter_mut().enumerate() {
+                        v.events.clear();v.build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    }
+                }
+                let mut candidates=0usize;let mut emitted=0usize;
+                let start=Instant::now();
+                for tick in 8..72 {
+                    for (i,v) in views.iter_mut().enumerate() {
+                        v.events.clear();
+                        candidates+=v.build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                        emitted+=v.runs.iter().map(|r|r.len()).sum::<usize>();
+                        std::hint::black_box((&v.events,&v.runs,&v.tail));
+                    }
+                }
+                eprintln!("cell_bounds={enabled} spread={spread} candidates={candidates} emitted={emitted} elapsed={:?}",start.elapsed());
+            }
+        }
+    }
+
+    #[test]
+    fn grid_rebuild_modes_preserve_subjects_across_movement_and_slot_reuse() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut rng=SplitMix64(41);
+        for conn in 1..=128u32 {w.join(conn,peer.clone(),format!("Test{conn}"));}
+        let mut baseline=Grid::default();baseline.force_record("full");
+        let mut compact=Grid::default();compact.force_record("compact");compact.force_info_cache(true);
+        let mut incremental=Grid::default();incremental.force_record("incremental");incremental.force_info_cache(true);
+        let mut packed=Grid::default();packed.force_record("packed");packed.force_info_cache(true);
+        compact.force_prefetch(4);packed.force_prefetch(16);incremental.force_prefetch(8);
+        let mut par_full=Grid::default();par_full.force_record("full");par_full.force_parallel(1);
+        let mut par_packed=Grid::default();par_packed.force_record("packed");par_packed.force_parallel(1);par_packed.force_info_cache(true);
+        let mut par_inc=Grid::default();par_inc.force_record("incremental");par_inc.force_parallel(1);par_inc.force_info_cache(true);
+        let mut hierarchical=Grid::default();hierarchical.force_hierarchical();hierarchical.force_persistent_lookup();
+        let mut persistent_inc=Grid::default();persistent_inc.force_record("incremental");persistent_inc.force_parallel(1);persistent_inc.force_persistent_lookup();
+        for tick in 0..16u32 {
+            if tick%4!=3 {
+                for p in w.players.iter_mut().flatten() {
+                    p.x=5000.+(p.id%10) as f32*5.+(rng.below(10) as f32);
+                    p.y=5000.+(p.id/10) as f32*5.;
+                }
+            }
+            if tick%4==0 {
+                w.event(NetEv::Close{conn:tick+1});
+                w.join(200+tick,peer.clone(),format!("New{tick}"));
+            }
+            let mut expected=Vec::new();
+            if tick==12 {
+                // Exercise the packed path's wide-ID fallback without losing subjects.
+                w.players[0].as_mut().unwrap().id=1<<24;
+            }
+            for grid in [&mut baseline,&mut compact,&mut incremental,&mut packed,&mut par_full,&mut par_packed,&mut par_inc,&mut hierarchical,&mut persistent_inc] {
+                grid.rebuild(&w.players,&w.cold);
+                let mut actual=grid.wire.to_vec();actual.sort_unstable();
+                if expected.is_empty(){expected=actual;}else{assert_eq!(actual,expected);}
+            }
+            // Same sorting backend must preserve byte-for-byte record
+            // order, not just the multiset, after parallel publication.
+            assert_eq!(par_packed.wire.as_slice(),packed.wire.as_slice());
+            assert_eq!(par_inc.wire.as_slice(),incremental.wire.as_slice());
+            assert_eq!(persistent_inc.wire.as_slice(),incremental.wire.as_slice());
+            assert_eq!(par_full.wire.as_slice(),baseline.wire.as_slice());
+        }
+    }
+
+    #[test]
+    fn cold_slots_reset_with_new_identity_and_preserve_hot_size() {
+        assert_eq!(std::mem::size_of::<Player>(),32);
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        w.join(1,peer.clone(),"First".into());
+        w.cold[0].as_mut().unwrap().use_total=987;
+        w.cold[0].as_mut().unwrap().last_use=Some(12);
+        w.cold[0].as_mut().unwrap().chat_attempt=Some(11);
+        w.event(NetEv::Close{conn:1});
+        assert!(w.players[0].is_none()&&w.cold[0].is_none());
+        w.join(2,peer,"Second".into());
+        let c=w.cold[0].as_ref().unwrap();
+        assert_eq!((&*c.name,c.use_total,c.last_use,c.chat_attempt),("Second",0,None,None));
+        assert_eq!(w.players.len(),w.cold.len());
+    }
+
+    #[test]
+    fn fish_frame_move_preserves_prior_events_order_and_allocation_identity(){
+        for move_owner in [false,true]{
+            let mut dst=Vec::with_capacity(64);
+            let spare=dst.as_ptr();
+            let mut src=vec![17u8;256];
+            let payload=src.as_ptr();
+            append_fish_frame(&mut dst,&mut src,move_owner);
+            assert_eq!(dst,vec![17;256]);
+            if move_owner{
+                assert_eq!(dst.as_ptr(),payload);
+                assert_eq!(src.as_ptr(),spare);
+                assert!(src.is_empty());
+            }else{assert_eq!(src.len(),256);}
+            let mut second=vec![19;512];
+            append_fish_frame(&mut dst,&mut second,move_owner);
+            assert_eq!(second.len(),512);
+            assert_eq!(&dst[..256],&[17;256]);
+            assert_eq!(&dst[256..],&[19;512]);
+            dst.clear();
+            let mut small=vec![2;127];append_fish_frame(&mut dst,&mut small,move_owner);
+            assert_eq!(small.len(),127);
+            dst.clear();
+            let mut oversized=Vec::with_capacity(4096);oversized.resize(128,3);
+            append_fish_frame(&mut dst,&mut oversized,move_owner);
+            assert_eq!(oversized.len(),128);
+            assert_eq!(&dst[..],&[3;128]);
+        }
+    }
+
+    #[test]
+    fn indexed_affine_matches_borrowed_after_shrink_growth_and_rebalance(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        for workers in [1,2,4,8]{
+            let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+            pool.install(||{
+                let mut plan=AffinePlan::with_jobs(16,AffineJobs::Indexed);
+                let mut a:Vec<View>=Vec::new();
+                let mut b:Vec<View>=Vec::new();
+                for n in [0usize,1,16,17,513,23,0,129,1025,37]{
+                    a.resize_with(n,View::default);b.resize_with(n,View::default);
+                    plan.prepare(n,workers);
+                    plan.rebalance(|i|if i%workers==0{10000}else{1});
+                    let finish_a:Vec<_>=(0..workers).map(|_|AtomicUsize::new(0)).collect();
+                    let finish_b:Vec<_>=(0..workers).map(|_|AtomicUsize::new(0)).collect();
+                    let process=|slot:usize,v:&mut View|{
+                        assert_eq!(rayon::current_thread_index(),Some(plan.owners[slot/16]));
+                        v.work_hint=v.work_hint.wrapping_add(slot as u64+1);
+                        (v.work_hint,1)
+                    };
+                    let actual=affine_fanout_indexed(&mut a,&plan,&process,&||{
+                        finish_a[rayon::current_thread_index().unwrap()].fetch_add(1,Ordering::Relaxed);
+                    });
+                    // Use the exact same ownership directory with the
+                    // safe borrowed reference implementation.
+                    let mut reference=AffinePlan::new(16);
+                    reference.workers=workers;reference.owners=plan.owners.clone();
+                    let expected=affine_fanout(&mut b,&reference,&process,&||{
+                        finish_b[rayon::current_thread_index().unwrap()].fetch_add(1,Ordering::Relaxed);
+                    });
+                    assert_eq!(actual,expected);assert_eq!(actual.1,n);
+                    assert!(a.iter().zip(&b).all(|(a,b)|a.work_hint==b.work_hint));
+                    assert!(finish_a.iter().chain(&finish_b).all(|f|f.load(Ordering::Relaxed)==1));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn affine_fanout_uses_exact_worker_ownership_and_visits_every_slot() {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        for workers in [1,2,4,8] {
+            let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+            pool.install(||{
+                let mut plan=AffinePlan::new(16);
+                let mut views:Vec<View>=Vec::new();
+                for n in [0usize,1,15,16,17,129,513,1025] {
+                    let old=plan.owners.clone();
+                    views.resize_with(n,View::default);
+                    plan.prepare(n,workers);
+                    assert_eq!(&plan.owners[..old.len()],old.as_slice());
+                    for v in &mut views{v.work_hint=0;}
+                    let finishes:Vec<_>=(0..workers).map(|_|AtomicUsize::new(0)).collect();
+                    let sum=affine_fanout(&mut views,&plan,&|slot,v|{
+                        assert_eq!(rayon::current_thread_index(),Some(plan.owners[slot/16]));
+                        assert_eq!(v.work_hint,0);
+                        v.work_hint=slot as u64+1;(slot as u64,1)
+                    },&||{
+                        finishes[rayon::current_thread_index().unwrap()].fetch_add(1,Ordering::Relaxed);
+                    });
+                    assert_eq!(sum,(n as u64*(n as u64).saturating_sub(1)/2,n));
+                    for (i,v) in views.iter().enumerate(){assert_eq!(v.work_hint,i as u64+1);}
+                    assert!(finishes.iter().all(|f|f.load(Ordering::Relaxed)==1));
+                }
+            });
+        }
+    }
+    #[test]
+    fn affine_balance_keeps_owners_unless_predicted_load_improves() {
+        let mut plan=AffinePlan::new(16);
+        plan.prepare(16*16,4);
+        let before=plan.owners.clone();
+        assert!(!plan.rebalance(|_|100));
+        assert_eq!(plan.owners,before);
+        let cost=|i:usize|if i%4==0{10000}else{100};
+        assert!(plan.rebalance(cost));
+        let mut a=[0u64;4];let mut b=[0u64;4];
+        for i in 0..16{a[before[i]]+=cost(i);b[plan.owners[i]]+=cost(i);}
+        assert!(b.into_iter().max().unwrap()<a.into_iter().max().unwrap());
+        let balanced=plan.owners.clone();
+        assert!(!plan.rebalance(cost));
+        assert_eq!(plan.owners,balanced);
+    }
+
+    #[test]
+    fn weighted_fanout_visits_every_slot_exactly_once() {
+        for n in [0usize,1,2,31,32,513] {
+            let mut views:Vec<View>=(0..n).map(|_|View::default()).collect();
+            let mut prefix=vec![0u64];
+            for i in 0..n {
+                let cost=if i%17==0 {100_000}else if i%3==0 {1}else{64};
+                prefix.push(prefix.last().unwrap()+cost);
+            }
+            for target in [64,500,50_000,u64::MAX] {
+                for v in &mut views {v.work_hint=0;}
+                let sum=weighted_fanout(&mut views,&prefix,0,target,&|i,v|{
+                    assert_eq!(v.work_hint,0);
+                    v.work_hint=i as u64+1;
+                    (i as u64,1)
+                });
+                assert_eq!(sum,((n as u64)*((n as u64).saturating_sub(1))/2,n));
+                for (i,v) in views.iter().enumerate(){assert_eq!(v.work_hint,i as u64+1);}
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_tiles_match_reference_across_commands_and_churn() {
+        if !crate::movement::avx2_available(){return;}
+        let map=TerrainMap::open();
+        let mut w=World::new(42,map);
+        w.movement=crate::movement::Movement::Specialized;
+        w.sim_iteration=SimIteration::Persistent;
+        w.simd_movement=true;
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for conn in 1..=19 {w.join(conn,peer.clone(),format!("Test{conn}"));}
+        let mut rng=SplitMix64(813);
+        for tick in 0..32u32 {
+            w.sim_iteration=if tick%2==0{SimIteration::Persistent}else{SimIteration::PersistentParallel};
+            if tick%8==0 {
+                w.event(NetEv::Close{conn:tick/8+1});
+                w.join(100+tick,peer.clone(),format!("New{tick}"));
+            }
+            for slot in 0..w.players.len() {
+                if tick%3==0||slot%5==0 {
+                    let (dx,dy)=if slot%7==0 {(0.,0.)}else{
+                        (rng.f64() as f32*2.-1.,rng.f64() as f32*2.-1.)
+                    };
+                    w.handle(slot,CMsg::Move{seq:tick,dx,dy});
+                    if slot%3==0 {
+                        // Open map permits all terrain layers; admission
+                        // policy may reject a layer, which is fine here.
+                        w.handle(slot,CMsg::Layer{seq:tick,layer:(tick%4) as u8});
+                    }
+                }
+            }
+            let expected:Vec<_>=w.players.iter().map(|p|p.as_ref().map(|p|{
+                if p.dir==(0.,0.){(p.x,p.y)}
+                else{step_terrain(&w.map,p.x,p.y,p.dir.0,p.dir.1,p.layer)}
+            })).collect();
+            w.simulate();
+            for (p,e) in w.players.iter().zip(expected) {
+                if let (Some(p),Some((x,y)))=(p,e) {
+                    assert_eq!((p.x.to_bits(),p.y.to_bits()),(x.to_bits(),y.to_bits()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mover_index_follows_start_stop_disconnect_and_slot_reuse() {
+        let mut w=World::new(42,TerrainMap::open());
+        w.sim_iteration=SimIteration::Active;
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for conn in 1..=4 {w.join(conn,peer.clone(),format!("Test{conn}"));}
+        for slot in 0..4 {
+            w.handle(slot,CMsg::Move{seq:1,dx:1.,dy:0.});
+        }
+        w.handle(1,CMsg::Move{seq:2,dx:0.,dy:0.});
+        w.event(NetEv::Close{conn:3});
+        w.join(9,peer,"Replacement".into());
+        assert_eq!(w.movers.dense.len(),2);
+        assert!(w.movers.dense.contains(&0));assert!(w.movers.dense.contains(&3));
+        let before:Vec<_>=w.players.iter().map(|p|p.as_ref().map(|p|(p.x,p.y))).collect();
+        w.simulate();
+        for (i,p) in w.players.iter().enumerate() {
+            let p=p.as_ref().unwrap();let (x,y)=before[i].unwrap();
+            let expected=if i==0||i==3 {crate::movement::step(&w.map,x,y,1.,0.,p.layer)}else{(x,y)};
+            assert_eq!((p.x.to_bits(),p.y.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
+        }
+    }
+
     #[test]
     fn cross_layer_visibility_and_churn() {
         let mut w = World::new(42, TerrainMap::open());
@@ -417,10 +1950,10 @@ mod tests {
             if reuse {
                 p.id = 6;
             }
-            w.grid.rebuild(&w.players);
+            w.grid.rebuild(&w.players,&w.cold);
             let v = &mut w.views[0];
             v.events.clear();
-            v.build(w.players[0].as_ref().unwrap(), &w.players, &w.grid, tick);
+            v.build(w.players[0].as_ref().unwrap(), &w.cold, &w.grid, tick);
             let mut ops = vec![];
             for_each_frame(&v.events, |op, _| {
                 ops.push(op);
@@ -465,11 +1998,11 @@ mod packing_benchmark {
         let viewer = world.players[0].as_mut().unwrap();
         viewer.x = 5000.;
         viewer.y = 5000.;
-        world.grid.rebuild(&world.players);
+        world.grid.rebuild(&world.players,&world.cold);
         let view = &mut world.views[0];
         let checks = view.build(
             world.players[0].as_ref().unwrap(),
-            &world.players,
+            &world.cold,
             &world.grid,
             0,
         );
