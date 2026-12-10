@@ -8,9 +8,12 @@ pub const TIDE_COUNT:usize=33;
 pub const MUTATION_COUNT:usize=41;
 pub const FIELD_START:u8=54;
 pub const COUNT:usize=57;
+#[cfg(any(test, feature = "devtools"))]
 pub const FIELD_MASK:u8=15;
 const TIDE_MASK:u32=(1u32<<(TIDE_COUNT-BASE_COUNT))-1;
+#[cfg(any(test, feature = "devtools"))]
 pub const BASE_MASK:u32=(1u32<<BASE_COUNT)-1;
+#[cfg(any(test, feature = "devtools"))]
 pub const EXTRA_MASK:u32=u32::MAX;
 pub const LEVIATHAN:u8=17;
 #[derive(Debug,Deserialize)]
