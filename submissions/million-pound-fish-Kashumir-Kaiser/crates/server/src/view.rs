@@ -1,11 +1,12 @@
 //! Stable subject phases and cache-friendly visibility snapshots.
-use crate::{game::{Player,PlayerCold}, kernels::{Dispatch, LANES}};
+use crate::{game::{Player,PlayerCold,spatial_index::SpatialIndex}, kernels::{Dispatch, LANES}};
 use rayon::prelude::*;
 use std::collections::{HashMap,HashSet};
 use std::sync::Arc;
 use tide::proto::*;
 
 mod tile;
+mod reuse;
 
 const SIDE: usize = 400;
 const PHASES: usize = 4;
@@ -181,6 +182,10 @@ impl CompactRecord {
         Self{key:row*SIDE as u32+cell(p.x),id:p.id,slot}
     }
     #[inline]
+    fn from_cell(slot:usize,p:&Player,base:u32)->Self{
+        Self{key:(p.id%PHASES as u32)*(SIDE*SIDE) as u32+base,id:p.id,slot}
+    }
+    #[inline]
     fn order(self)->(u32,u32) {(self.key,self.id)}
 }
 // 20 key bits (640000 cells), 24 identity bits, 20 slot bits. Sorting
@@ -320,6 +325,35 @@ impl IncrementalScratch {
         }
         debug_assert_eq!(self.retained.len()+self.moved.len(),count);
         self.merge(records);
+        false
+    }
+
+    // The journal contains every changed slot exactly once, including
+    // disconnect/rejoin at the same coordinate. Unmarked old records
+    // retain their full (key,id,slot) identity by the world invariant.
+    // Only dirty slots are dereferenced and rebuilt. A quiet publication
+    // need not even traverse the old record array.
+    fn rebuild_events(&mut self,records:&mut Vec<CompactRecord>,players:&[Option<Player>],
+                      spatial:&SpatialIndex,mut changes:Option<&mut RowChanges>)->bool{
+        if spatial.changed().is_empty(){return true;}
+        if let Some(changes)=changes.as_deref_mut(){changes.clear();}
+        self.retained.clear();self.moved.clear();
+        for &old in records.iter(){
+            if spatial.is_dirty(old.slot){
+                if let Some(changes)=changes.as_deref_mut(){changes.mark(old.key,-1);}
+            }else{self.retained.push(old);}
+        }
+        for &slot in spatial.changed(){
+            if let Some(p)=players[slot].as_ref(){
+                let base=spatial.base_cell(slot).expect("indexed live slot");
+                let new=CompactRecord::from_cell(slot,p,base);
+                debug_assert_eq!(new.key,CompactRecord::new(slot,p).key);
+                if let Some(changes)=changes.as_deref_mut(){changes.mark(new.key,1);}
+                self.moved.push(new);
+            }else{debug_assert_eq!(spatial.base_cell(slot),None);}
+        }
+        self.merge(records);
+        debug_assert_eq!(records.len(),players.iter().flatten().count());
         false
     }
 
@@ -1522,9 +1556,7 @@ impl WireRows {
     fn recover(&mut self,rows:Vec<[u8;13]>) {
         if rows.capacity()>self.rows.capacity(){self.rows=rows;}
     }
-    fn begin_rebuild(&mut self) {
-        // No retirement work on the original Vec-only path.
-        if self.published.is_none()&&self.retired.is_empty(){return;}
+    fn recover_retired(&mut self) {
         let mut i=0;
         while i<self.retired.len() {
             let previous=self.retired.swap_remove(i);
@@ -1539,6 +1571,11 @@ impl WireRows {
                 }
             }
         }
+    }
+    fn begin_rebuild(&mut self) {
+        // No retirement work on the original Vec-only path.
+        if self.published.is_none()&&self.retired.is_empty(){return;}
+        self.recover_retired();
         if let Some(previous)=self.published.take() {
             match Arc::try_unwrap(previous){
                 Ok(rows)=>self.recover(rows),
@@ -1550,6 +1587,37 @@ impl WireRows {
                 }
             }
         }
+    }
+
+    // Caller proves identical ordered identity/layout. If no payload
+    // changed, preserve the entire publication, including its Arc.
+    // Otherwise take exclusive ownership or copy the old bytes once
+    // into a recycled allocation before patching. Queued readers can
+    // never observe mutations of the snapshot they already own.
+    fn patch_rows(&mut self,changed:&[(usize,[u8;13])]){
+        if changed.is_empty(){return;}
+        if let Some(previous)=self.published.take(){
+            self.recover_retired();
+            match Arc::try_unwrap(previous){
+                Ok(rows)=>self.rows=rows,
+                Err(previous)=>{
+                    self.rows.clear();
+                    self.rows.extend_from_slice(previous.as_slice());
+                    if self.retired.len()<RETIRED_WIRE_LIMIT{self.retired.push(previous);}
+                }
+            }
+        }
+        for &(i,bytes) in changed{self.rows[i]=bytes;}
+    }
+}
+
+struct WireReuse(bool);
+impl Default for WireReuse{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_WIRE_REUSE").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_WIRE_REUSE={v}; use off or on"),
+        })
     }
 }
 
@@ -1579,6 +1647,16 @@ pub struct Grid {
     #[cfg(test)]
     dirty_publications:usize,
     structural_ready:bool,
+    // Changes only when the ordered (key,id,slot) publication changes
+    // or is rebuilt without an exact reuse certificate.
+    layout_epoch:u64,
+    wire_reuse:WireReuse,
+    wire_changes:Vec<(usize,[u8;13])>,
+    #[cfg(test)]
+    wire_quiet_reuses:usize,
+    spatial_epoch:Option<u64>,
+    #[cfg(test)]
+    event_reuses:usize,
     #[cfg(test)]
     structural_reuses:usize,
     record_mode: GridRecord,
@@ -1605,6 +1683,10 @@ pub struct Grid {
     tile_bulk:tile::BulkMode,
     tile_symmetric:tile::SymMode,
     tile_state_order:tile::StateOrder,
+    tile_preparation:tile::Preparation,
+    tile_horizon:tile::HorizonMode,
+    view_reuse:reuse::Mode,
+    reuse_geometry:reuse::Geometry,
     tiles:tile::TileCache,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
@@ -1637,6 +1719,19 @@ impl Grid {
         }, self.membership.name())
     }
 
+    pub(crate) fn wire_reuse_name(&self)->&'static str{if self.wire_reuse.0{"on"}else{"off"}}
+    #[cfg(test)]
+    pub(crate) fn force_wire_reuse(&mut self,on:bool){self.wire_reuse=WireReuse(on);}
+    #[cfg(test)]
+    pub(crate) fn wire_quiet_reuses(&self)->usize{self.wire_quiet_reuses}
+    pub(crate) fn view_reuse_name(&self)->&'static str{self.view_reuse.name()}
+    #[cfg(test)]
+    pub(crate) fn force_view_reuse(&mut self,on:bool){
+        self.view_reuse=reuse::Mode::force(on);
+        self.reuse_geometry.invalidate();
+    }
+    #[cfg(test)]
+    pub(crate) fn neighborhood_revision(&self,x:f32,y:f32)->u64{self.reuse_geometry.revision(x,y)}
     pub(crate) fn aoi_batch_size(&self)->usize{self.aoi_batch.0}
     pub(crate) fn counts_state(&self)->bool{self.state_count.0}
     #[cfg(test)]
@@ -1849,6 +1944,44 @@ impl Grid {
                 });
         }
     }
+    // No separate per-player wire cache. The already published sorted
+    // snapshot contains the last flags, and xs/ys hold the exact last
+    // coordinate bits. Identity equality is certified by layout reuse.
+    // Sequence, names and TICK_END are not fields of a STATE record.
+    fn refresh_wire_delta(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>])->bool{
+        self.wire_changes.clear();
+        // Limit temporary delta storage and work during dense movement.
+        // The original encoder overwrites all coordinates/wire rows on
+        // fallback, so a partially updated scratch coordinate is safe.
+        let limit=(self.compact.len()/4).max(128);
+        let info=self.info_cache.enabled();
+        if info{self.info.resize_with(players.len(),InfoFrame::default);}
+        for (i,&r) in self.compact.iter().enumerate(){
+            let p=players[r.slot].as_ref().expect("unchanged live slot");
+            debug_assert_eq!(p.id,r.id);
+            let flags=p.flags();
+            let position_changed=p.x.to_bits()!=self.xs[i].to_bits()||p.y.to_bits()!=self.ys[i].to_bits();
+            if position_changed||flags!=self.wire[i][12]{
+                self.xs[i]=p.x;self.ys[i]=p.y;
+                self.wire_changes.push((i,encode_state_record(Record{
+                    key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags})));
+                if self.wire_changes.len()>limit{
+                    self.wire_changes.clear();return false;
+                }
+            }
+            if info{
+                let frame=&mut self.info[r.slot];
+                if frame.id!=r.id||frame.len==0{
+                    frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
+                }
+            }
+        }
+        #[cfg(test)]
+        if self.wire_changes.is_empty(){self.wire_quiet_reuses+=1;}
+        self.wire.patch_rows(&self.wire_changes);
+        true
+    }
+
     // Geometry membership is rebuilt every tick from the fresh
     // positions, but structural directories depend only on the sorted
     // (key,id,slot) sequence. The caller has proved that sequence is
@@ -1859,6 +1992,8 @@ impl Grid {
         debug_assert_eq!(self.ids.len(),n);
         debug_assert_eq!(self.slots.len(),n);
         debug_assert_eq!(self.rows.last().copied(),Some(n));
+        if self.wire_reuse.0&&(self.snapshot_parallel.0==0||n<self.snapshot_parallel.0)&&
+            self.refresh_wire_delta(players,cold){return;}
         self.wire.begin_rebuild();
         self.wire.rows.resize(n,[0;13]);
         #[inline]
@@ -1887,19 +2022,34 @@ impl Grid {
         }
     }
     pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
-        self.rebuild_rows(players,cold,players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))),None);
+        self.rebuild_rows(players,cold,players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))),None,None);
     }
     pub(crate) fn rebuild_live(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>],slots:&[usize]) {
         debug_assert!(slots.windows(2).all(|w|w[0]<w[1]));
         debug_assert_eq!(slots.len(),players.iter().flatten().count());
-        self.rebuild_rows(players,cold,slots.iter().map(|&i|(i,players[i].as_ref().expect("live grid slot"))),Some(slots.len()));
+        self.rebuild_rows(players,cold,slots.iter().map(|&i|(i,players[i].as_ref().expect("live grid slot"))),Some(slots.len()),None);
     }
+    pub(crate) fn rebuild_indexed(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>],
+                                 slots:Option<&[usize]>,spatial:&SpatialIndex){
+        if let Some(slots)=slots{
+            self.rebuild_rows(players,cold,slots.iter().map(|&i|(i,players[i].as_ref().expect("live grid slot"))),
+                Some(slots.len()),Some(spatial));
+        }else{
+            self.rebuild_rows(players,cold,players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))),
+                None,Some(spatial));
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn event_reuses(&self)->usize{self.event_reuses}
     // Monomorphize the normal scan and live-slot iteration independently.
     // Both enumerate in ascending slot order, preserving stable tie order.
     fn rebuild_rows<'a>(&mut self,players:&'a[Option<Player>],cold:&[Option<PlayerCold>],
-                       live:impl Iterator<Item=(usize,&'a Player)>+Clone,live_count:Option<usize>) {
+                       live:impl Iterator<Item=(usize,&'a Player)>+Clone,live_count:Option<usize>,spatial:Option<&SpatialIndex>) {
         debug_assert_eq!(players.len(),cold.len());
-        self.shared.tick=None;self.grouped.tick=None;self.tiles.invalidate();
+        let event_source=if self.incremental_mode==IncrementalMode::Reuse&&matches!(self.record_mode,GridRecord::Incremental){spatial}else{None};
+        let event_delta=event_source.filter(|s|self.structural_ready&&self.spatial_epoch==Some(s.previous_epoch()));
+        self.spatial_epoch=event_source.map(SpatialIndex::epoch);
+        self.shared.tick=None;self.grouped.tick=None;self.tiles.invalidate();self.reuse_geometry.invalidate();
         let mut unchanged=false;
         // Only a valid, already published incremental/persistent grid
         // has the exact old prefixes required by the delta journal.
@@ -1978,7 +2128,15 @@ impl Grid {
                     self.incremental.rebuild(&mut self.compact,players,live);
                 }else{
                     let changes=if dirty_update{self.dirty_rows.0.as_deref_mut()}else{None};
-                    unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes);
+                    if let Some(spatial)=event_delta{
+                        unchanged=self.incremental.rebuild_events(&mut self.compact,players,spatial,changes);
+                        #[cfg(test)]
+                        if unchanged{self.event_reuses+=1;}
+                    }else{
+                        // First publication or missed journal: the existing
+                        // exact scan establishes a fresh structural baseline.
+                        unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes);
+                    }
                 }
             }
         }
@@ -1988,6 +2146,7 @@ impl Grid {
             {self.structural_reuses+=1;}
             return;
         }
+        self.layout_epoch=self.layout_epoch.checked_add(1).expect("layout epoch exhausted");
         // Capture only if a full structural publication will follow.
         // The previous rows remain valid across every reused tick.
         if !dirty_update&&matches!(self.lookup,GridLookup::Persistent){self.persistent.capture(&mut self.keys,&mut self.rows);}
@@ -2071,14 +2230,26 @@ fn cell(v: f32) -> u32 {
 // Interleave the two nine-bit cell coordinates. No loss of precision in
 // the ordering key, and no effect on authoritative positions or visibility.
 #[inline]
-pub(crate) fn spatial_order(x:f32,y:f32)->u32 {
+pub(crate) fn base_cell(x:f32,y:f32)->u32{
+    cell(y)*SIDE as u32+cell(x)
+}
+#[inline]
+pub(crate) fn spatial_order(x:f32,y:f32)->u32{
+    morton_axes(cell(x),cell(y))
+}
+#[inline]
+pub(crate) fn spatial_order_cell(key:u32)->u32{
+    morton_axes(key%SIDE as u32,key/SIDE as u32)
+}
+#[inline]
+fn morton_axes(col:u32,row:u32)->u32{
     fn spread(mut n:u32)->u32 {
         n=(n|(n<<8))&0x00ff00ff;
         n=(n|(n<<4))&0x0f0f0f0f;
         n=(n|(n<<2))&0x33333333;
         (n|(n<<1))&0x55555555
     }
-    spread(cell(x))|(spread(cell(y))<<1)
+    spread(col)|(spread(row)<<1)
 }
 
 // One set is owned by exactly one stable subject phase. Dividing an ID by
@@ -2682,6 +2853,8 @@ unsafe fn word_dispatch(fast:bool,block:WordBlock,n:usize,self_id:u32,phase:usiz
 #[derive(Default)]
 pub struct View {
     pub(crate) work_hint:u64,
+    // Single fanout owner; reset with View on every slot replacement.
+    pub(crate) quiet_tx:crate::udp::QuietTx,
     known: [Membership; PHASES],
     due_next: Membership,
     left: Vec<u32>,
@@ -2689,12 +2862,20 @@ pub struct View {
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) state_count:usize,
     pub tail: Vec<u8>,
+    reuse_plans:Option<Box<reuse::Plans>>,
+    #[cfg(test)]
+    pub(crate) reuse_hits:usize,
 }
 impl Grid {
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         self.prepare_exact(tick);
         self.prepare_grouped(tick);
         self.prepare_tiles(tick);
+        if self.view_reuse.enabled(){
+            let mut geometry=std::mem::take(&mut self.reuse_geometry);
+            geometry.prepare(self,tick);
+            self.reuse_geometry=geometry;
+        }
     }
     fn prepare_exact(&mut self,tick:u32) {
         let threshold=self.shared_threshold.0;
@@ -3004,6 +3185,16 @@ impl View {
         self.runs.clear();
         self.state_count=0;
         self.tail.clear();
+        if grid.view_reuse.enabled(){
+            if let Some(candidates)=self.reuse_begin::<COUNT>(p,grid,tick){
+                // Membership is already at the fixed point. Only
+                // current snapshot STATE runs and TICK_END are reused/
+                // emitted; pending reliable gameplay events are intact.
+                self.write_tail(p,tick);
+                debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
+                return candidates;
+            }
+        }
         self.due_next.clear();
         self.left.clear();
         let due=tick as usize%PHASES;
@@ -3030,11 +3221,16 @@ impl View {
             for id in ids { self.events.u32(*id); }
             end(&mut self.events, at);
         }
+        if grid.view_reuse.enabled(){self.reuse_finish::<COUNT>(p,grid,tick,candidates);}
+        self.write_tail(p,tick);
+        debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
+        candidates
+    }
+    #[inline]
+    fn write_tail(&mut self,p:&Player,tick:u32){
         let at = begin(&mut self.tail, S_TICK_END);
         self.tail.u32(tick).u32(p.seq).f32(p.x).f32(p.y).u8(p.flags()).u8(p.layer);
         end(&mut self.tail, at);
-        debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
-        candidates
     }
 }
 

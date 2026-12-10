@@ -89,6 +89,7 @@ struct UdpTuning {
     scatter:bool,
     batch_stats:bool,
     resend_hint:bool,
+    quiet_tx:QuietMode,
     rel_body:BodyMode,
     flat_reorder:bool,
     rx_index:RxIndexMode,
@@ -204,6 +205,7 @@ impl UdpTuning {
             scatter:flag("TIDE_TX_SCATTER"),
             batch_stats:flag("TIDE_NET_STATS_BATCH"),
             resend_hint:flag("TIDE_TX_RESEND_HINT"),
+            quiet_tx:QuietMode::configured(),
             rel_body:BodyMode::configured(),
             flat_reorder:flag("TIDE_RX_FLAT_REORDER"),
             rx_index:RxIndexMode::configured(),
@@ -772,6 +774,68 @@ impl SessState {
             let m=self.out.pop_front().unwrap();
             self.out_bytes-=m.body.bytes().len();
         }
+    }
+}
+
+// A View has one owner during fanout, and is destroyed on disconnect
+// before its slot can be reused. In split-reliable mode only that
+// viewer's send_tick mutates SessState: RX only publishes frontiers.
+// The following is an owner-local certificate, not shared lock state.
+// No new atomic or cross-worker notification is needed.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum QuietMode{Off,Empty,Deadline}
+impl QuietMode{
+    fn configured()->Self{
+        match std::env::var("TIDE_TX_QUIET").as_deref().unwrap_or("off"){
+            "off"=>Self::Off,"empty"=>Self::Empty,"deadline"=>Self::Deadline,
+            v=>panic!("unknown TIDE_TX_QUIET={v}; use off, empty or deadline"),
+        }
+    }
+}
+const QUIET_EMPTY:u32=u32::MAX;
+#[derive(Default)]
+pub(crate) struct QuietTx {
+    last:u32,
+    next:u32,
+    ack:u32,
+    // 0: no certificate. MAX: empty queue. Otherwise conservative
+    // remaining ticks until ANY existing reliable entry could be due.
+    wait:u32,
+}
+impl QuietTx {
+    #[inline]
+    fn invalidate(&mut self){self.wait=0;}
+    #[inline]
+    fn resume(&mut self,tick:u32,read_ack:impl FnOnce()->u32)->Option<u32>{
+        if self.wait==0||tick!=self.last.wrapping_add(1){return None;}
+        if self.wait!=QUIET_EMPTY{
+            // The equality check is deliberately conservative: even an
+            // ACK which would remove nothing falls back. No ACK read is
+            // needed at all when the send-owned queue is empty.
+            if self.wait<=1||read_ack()!=self.ack{return None;}
+            self.wait-=1;
+            // Preserve the reference NEVER sentinel's conservative
+            // invalidation at the wrap tick. The current prefix is still
+            // quiet, but make the following tick use the ordinary path.
+            if tick==NEVER{self.wait=0;}
+        }
+        self.last=tick;
+        Some(self.next)
+    }
+    #[inline]
+    fn record(&mut self,mode:QuietMode,st:&SessState,ack:Option<u32>,tick:u32,track:bool){
+        if mode==QuietMode::Off{return;}
+        self.last=tick;self.next=st.next_seq;
+        if st.out.is_empty(){
+            debug_assert_eq!(st.out_bytes,0);
+            self.wait=QUIET_EMPTY;
+        }else if mode==QuietMode::Deadline&&track{
+            if let Some(ack)=ack{
+                self.ack=ack;
+                self.wait=st.resend.remaining(tick);
+                debug_assert!(self.wait<=RESEND_TICKS);
+            }else{self.wait=0;}
+        }else{self.wait=0;}
     }
 }
 
@@ -4344,8 +4408,9 @@ pub(crate) fn prepare_queued_snapshot(records:&mut crate::view::WireRows)->Optio
 /// (`events`, the shared broadcast chunks, `rel`) are added to the client's
 /// resend queue, then everything due goes out with the unreliable snapshot.
 /// Returns the bytes queued.
-pub fn send_tick(
+pub(crate) fn send_tick(
     s: &Session,
+    quiet: &mut QuietTx,
     events: &mut Vec<u8>,
     bcast: &[Arc<Vec<u8>>],
     rel: &[u8],
@@ -4362,49 +4427,71 @@ pub fn send_tick(
     // The count is needed for exact STATE header packing anyway. Compute
     // it before acquiring the session lock and reuse it for sizing.
     let state_count=state_count_hint.unwrap_or_else(||runs.iter().map(|r|r.len()).sum());
-    let mut st=s.st.lock().unwrap();
-    if split&&(!options.ack_owner||!st.out.is_empty()) {
-        st.acknowledge_mode(s.mailbox.rx.peer_ack.load(Ordering::Acquire),options.ack_clear);
-    }
-    let old_len=st.out.len();
-    let remaining=if options.resend_hint{st.resend.remaining(tick)}else{0};
-    let skip=if remaining>0{old_len}else{0};
-    let mut next_wait=if skip>0{remaining}else{RESEND_TICKS};
-    let add = |st: &mut SessState, body: Body| {
-        st.out_bytes += body.bytes().len();
-        let seq = st.next_seq;
-        st.next_seq += 1;
-        st.out.push_back(RelOut {
-            seq,
-            body,
-            sent_tick: NEVER,
-        });
+    // Only split RX establishes exclusive TX ownership. A new reliable
+    // event, any changed ACK for a nonempty queue, a reached deadline,
+    // or a missed tick restores the locked authoritative path.
+    let quiet_mode=if split{options.quiet_tx}else{QuietMode::Off};
+    let cached=if quiet_mode!=QuietMode::Off&&events.is_empty()&&bcast.is_empty()&&rel.is_empty(){
+        quiet.resume(tick,||s.mailbox.rx.peer_ack.load(Ordering::Acquire))
+    }else{None};
+    let (mut st,skip,mut next_wait,hdr,observed_ack)=if let Some(next)=cached{
+        // The reliable frontier was already published by the last
+        // locked tick. A current recv_next is still required on EVERY
+        // DATA header. No state/packet delivery is skipped.
+        (None,0,RESEND_TICKS,
+            (s.id,s.mailbox.rx.recv_next.load(Ordering::Acquire),tick,next),None)
+    }else{
+        if quiet_mode!=QuietMode::Off{quiet.invalidate();}
+        let mut st=s.st.lock().unwrap();
+        let observed_ack=if split&&(!options.ack_owner||!st.out.is_empty()){
+            let ack=s.mailbox.rx.peer_ack.load(Ordering::Acquire);
+            st.acknowledge_mode(ack,options.ack_clear);
+            Some(ack)
+        }else{None};
+        let old_len=st.out.len();
+        let remaining=if options.resend_hint{st.resend.remaining(tick)}else{0};
+        let skip=if remaining>0{old_len}else{0};
+        let next_wait=if skip>0{remaining}else{RESEND_TICKS};
+        let add = |st: &mut SessState, body: Body| {
+            st.out_bytes += body.bytes().len();
+            let seq = st.next_seq;
+            st.next_seq += 1;
+            st.out.push_back(RelOut {
+                seq,
+                body,
+                sent_tick: NEVER,
+            });
+        };
+        event_chunks(events,options.rel_body,options.event_move,|body|add(&mut st,body));
+        for b in bcast {
+            add(&mut st, Body::Shared(b.clone()));
+        }
+        body_chunks(rel,options.rel_body,|body|add(&mut st,body));
+        if st.out_bytes > MAX_BACKLOG {
+            // the client stopped acking: drop it
+            st.resend.wait=0;
+            stats.slow_kicks.fetch_add(1, Ordering::Relaxed);
+            s.request_kill();
+            return 0;
+        }
+        let recv_next=if split{s.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
+        let hdr=(s.id,recv_next,tick,st.next_seq);
+        (Some(st),skip,next_wait,hdr,observed_ack)
     };
-    event_chunks(events,options.rel_body,options.event_move,|body|add(&mut st,body));
-    for b in bcast {
-        add(&mut st, Body::Shared(b.clone()));
-    }
-    body_chunks(rel,options.rel_body,|body|add(&mut st,body));
-    if st.out_bytes > MAX_BACKLOG {
-        // the client stopped acking: drop it
-        st.resend.wait=0;
-        stats.slow_kicks.fetch_add(1, Ordering::Relaxed);
-        s.request_kill();
-        return 0;
-    }
-    let recv_next=if split{s.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
-    let hdr=(s.id,recv_next,tick,st.next_seq);
     #[cfg(not(target_os="linux"))]
     let _=queued_snapshot;
     #[cfg(target_os="linux")]
     if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
         if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
-            if st.out.all_quiet(skip,tick,options.rel_scan_avx2)&&
+            if st.as_ref().is_none_or(|st|st.out.all_quiet(skip,tick,options.rel_scan_avx2))&&
                 TX.with(|tx|tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count)){
-                if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                if options.resend_hint{
-                    let wait=if skip==st.out.len(){next_wait}else{0};
-                    st.resend.record(tick,wait);
+                if let Some(st)=st.as_mut(){
+                    if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
+                    if options.resend_hint{
+                        let wait=if skip==st.out.len(){next_wait}else{0};
+                        st.resend.record(tick,wait);
+                    }
+                    quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
                 }
                 drop(st);
                 TX.with(|tx|{
@@ -4429,14 +4516,18 @@ pub fn send_tick(
     }
     #[cfg(target_os="linux")]
     if (options.scatter&&async_senders()==0||
-        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&st.out.all_quiet(skip,tick,options.rel_scan_avx2) {
+        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&
+        st.as_ref().is_none_or(|st|st.out.all_quiet(skip,tick,options.rel_scan_avx2)) {
         if let Some(layout)=scatter::Layout::new(state_count,runs,unrel) {
-            if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-            if options.resend_hint {
-                // If scatter had to inspect any old entries, conservatively
-                // invalidate the hint; the next owned scan rebuilds it.
-                let wait=if skip==st.out.len(){next_wait}else{0};
-                st.resend.record(tick,wait);
+            if let Some(st)=st.as_mut(){
+                if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
+                if options.resend_hint {
+                    // If scatter had to inspect any old entries, conservatively
+                    // invalidate the hint; the next owned scan rebuilds it.
+                    let wait=if skip==st.out.len(){next_wait}else{0};
+                    st.resend.record(tick,wait);
+                }
+                quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
             }
             drop(st);
             if let Some(snapshot)=queued_snapshot {
@@ -4483,19 +4574,22 @@ pub fn send_tick(
         let need=if options.size_classes {
             state_count.div_ceil(STATE_PER_DGRAM).saturating_mul(DGRAM_MAX)
                 .saturating_add(DATA_HDR+9+unrel.len())
-                .saturating_add(st.out_bytes.min(4*DGRAM_MAX))
+                .saturating_add(st.as_ref().map_or(0,|st|st.out_bytes.min(4*DGRAM_MAX)))
         }else{0};
         let mut pk=Packer::new(tx.buf(s.sock,need),hdr);
         // VecDeque's exact-size iterator skips the acknowledged/quiet
         // prefix without traversing it. Preserve original sequence order
         // for every message due now, including the newly appended suffix.
-        st.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,options.rel_scan_avx2,|seq,bytes|pk.rel(seq,bytes));
-        if options.resend_hint{st.resend.record(tick,next_wait);}
-        if split {
-            // Publish only after assigning the prefix and copying every
-            // due message. Valid ACKs can refer to this frontier once
-            // any datagram of the tick reaches the peer.
-            s.mailbox.publish_next(st.next_seq,options.ack_fast);
+        if let Some(st)=st.as_mut(){
+            st.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,options.rel_scan_avx2,|seq,bytes|pk.rel(seq,bytes));
+            if options.resend_hint{st.resend.record(tick,next_wait);}
+            if split {
+                // Publish only after assigning the prefix and copying every
+                // due message. Valid ACKs can refer to this frontier once
+                // any datagram of the tick reaches the peer.
+                s.mailbox.publish_next(st.next_seq,options.ack_fast);
+            }
+            quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
         }
         // All reliable bytes and sequence/ack state are now copied into
         // the owned packer. STATE and tail use immutable tick data only.

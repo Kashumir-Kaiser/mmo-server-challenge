@@ -12,11 +12,12 @@ fn town()->&'static Town {
     DATA.get_or_init(||serde_json::from_str(include_str!("../../../web/starter-town.json")).expect("starter town"))
 }
 pub fn spawn_count()->usize{town().spawns.len()}
-pub fn head(x:f32,y:f32)->bool{town().settlements.iter().any(|s|near(x,y,s.head,44.))}
+pub fn head(x:f32,y:f32)->bool{crate::interaction_map::may(x,y,0,crate::interaction_map::HEAD)&&town().settlements.iter().any(|s|near(x,y,s.head,44.))}
 pub fn market(x:f32,y:f32)->bool{starter_market(x,y).is_some()}
 // Stable settlement IDs follow the shared starter-town catalog order.
 // The supplementary main-harbor stall belongs to Ternhaven.
 pub fn starter_market(x:f32,y:f32)->Option<u8>{
+    if !crate::interaction_map::may(x,y,0,crate::interaction_map::SHOP){return None;}
     town().settlements.iter().position(|s|near(x,y,s.market,39.)).map(|i|i as u8)
         .or_else(||town().extra_markets.iter().any(|&p|near(x,y,p,39.)).then_some(0))
 }
@@ -27,7 +28,7 @@ pub fn shore_fishing(x:f32,y:f32)->bool{
     let k=(y/25.).floor() as i32*400+(x/25.).floor() as i32;
     town().shore_fishing.binary_search_by_key(&k,|p|p[1]*400+p[0]).is_ok()
 }
-pub fn fishing_spot(x:f32,y:f32)->bool{fishing_pier(x,y)||shore_fishing(x,y)}
+pub fn fishing_spot(x:f32,y:f32)->bool{crate::interaction_map::may(x,y,0,crate::interaction_map::FISH)&&(fishing_pier(x,y)||shore_fishing(x,y))}
 pub const FERRY_FARE: u64 = 25;
 // The ferry connects physical harbors, never the endgame trench.
 pub fn arrival(id:u8)->Option<(f32,f32,u8)> {
@@ -35,6 +36,7 @@ pub fn arrival(id:u8)->Option<(f32,f32,u8)> {
     islands().iter().find(|i|i.id==id).map(|i| {let (x,y)=center(i.cx+i.edge+3,i.cy);(x,y,3)})
 }
 pub fn port_at(x:f32,y:f32,layer:u8)->Option<u8> {
+    if !crate::interaction_map::may(x,y,layer,crate::interaction_map::PORT){return None;}
     if layer==0 {return if town().settlements.iter().any(|s|near(x,y,s.captain,26.)){Some(0)}else{None};}
     if layer!=3 {return None;}
     islands().iter().find(|i| {let (cx,cy)=center(i.cx+i.edge+3,i.cy);(x-cx).hypot(y-cy)<=26.}).map(|i|i.id)
@@ -48,9 +50,11 @@ pub fn islands()->&'static [Island] {
 }
 fn center(cx:i32,cy:i32)->(f32,f32) { ((cx as f32+0.5)*25.,(cy as f32+0.5)*25.) }
 pub fn central_shop(x:f32,y:f32)->bool {
+    if !crate::interaction_map::may(x,y,3,crate::interaction_map::SHOP){return false;}
     islands().iter().any(|i| {let (cx,cy)=center(i.cx+6,i.cy-2);(x-cx).hypot(y-cy)<=39.})
 }
 pub fn central_pier(x:f32,y:f32)->bool {
+    if !crate::interaction_map::may(x,y,3,crate::interaction_map::FISH){return false;}
     let (cx,cy)=((x/25.).floor() as i32,(y/25.).floor() as i32);
     islands().iter().any(|i|cy==i.cy&&(i.cx+i.edge+1..=i.cx+i.edge+5).contains(&cx))
 }

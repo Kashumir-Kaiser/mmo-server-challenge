@@ -8,13 +8,28 @@ const STEP: f32 = 5.0;
 const CELL: f32 = 25.0;
 const GRID: usize = 400;
 
+// Exactly representable 9/8. Together with STEP=5 and the bounded
+// binary32 coordinate domain this permits the six-unit/axis envelope.
+// Do not change authoritative normalization; reject only the shortcut.
+const CERT_DIR_LIMIT:f32=1.125;
+#[inline]
+fn certifiable_direction(dir:(f32,f32))->bool{
+    dir.0.abs()<=CERT_DIR_LIMIT&&dir.1.abs()<=CERT_DIR_LIMIT
+}
+#[inline]
+pub(crate) fn collision_direction_changed(cache:&mut u32,dir:(f32,f32)){
+    // Arbitrary turns inside the envelope preserve clearance. A new
+    // direction outside it must discard all outstanding safe steps.
+    if !certifiable_direction(dir){*cache=NO_CELL;}
+}
+
 #[derive(Clone,Copy,Debug)]
-pub enum Movement { Reference, Specialized, Table, Cached, Region }
+pub enum Movement { Reference, Specialized, Table, Cached, Region, Certified }
 impl Movement {
     pub fn name(self)->&'static str {
-        match self {Self::Reference=>"reference",Self::Specialized=>"specialized",Self::Table=>"table",Self::Cached=>"cached",Self::Region=>"region"}
+        match self {Self::Reference=>"reference",Self::Specialized=>"specialized",Self::Table=>"table",Self::Cached=>"cached",Self::Region=>"region",Self::Certified=>"certified"}
     }
-    pub fn cached(self)->bool {matches!(self,Self::Cached|Self::Region)}
+    pub fn cached(self)->bool {matches!(self,Self::Cached|Self::Region|Self::Certified)}
 }
 
 pub fn configured() -> Movement {
@@ -29,7 +44,8 @@ pub fn configured() -> Movement {
         "table"=>Movement::Table,
         "cached"=>Movement::Cached,
         "region"=>Movement::Region,
-        v=>panic!("unknown TIDE_MOVEMENT={v}; use specialized, reference, table, cached or region"),
+        "certified"=>Movement::Certified,
+        v=>panic!("unknown TIDE_MOVEMENT={v}; use specialized, reference, table, cached, region or certified"),
     }
 }
 
@@ -111,7 +127,65 @@ impl RegionMasks {
     }
 }
 
-pub struct AxisTable { lower:[f32;GRID+1], regions:Option<RegionMasks> }
+// At startup, label every cell by its capped eight-neighbor distance
+// to forbidden terrain on each layer. This works for custom --terrain
+// as well as the shipped map. Every blocked cell is zero, and adjacent
+// labels differ by at most one. The local certificate implies a lower
+// bound on the Chebyshev distance to ANY blocked cell.
+const TERRAIN_CELLS:usize=GRID*GRID;
+struct Clearance { labels:Vec<u8> }
+impl Clearance{
+    fn new(map:&TerrainMap)->Self{
+        use std::collections::VecDeque;
+        assert_eq!(map.grid,GRID);
+        assert_eq!(map.cells.len(),TERRAIN_CELLS);
+        let mut labels=vec![255u8;4*TERRAIN_CELLS];
+        let mut queue=VecDeque::new();
+        for layer in 0..4u8{
+            let field=&mut labels[layer as usize*TERRAIN_CELLS..(layer as usize+1)*TERRAIN_CELLS];
+            for (i,d) in field.iter_mut().enumerate(){
+                if !map.allowed(i,layer){*d=0;queue.push_back(i);}
+            }
+            while let Some(i)=queue.pop_front(){
+                let d=field[i].saturating_add(1);
+                if d==255{continue;}
+                let (x,y)=(i%GRID,i/GRID);
+                for ny in y.saturating_sub(1)..=(y+1).min(GRID-1){
+                    for nx in x.saturating_sub(1)..=(x+1).min(GRID-1){
+                        let n=ny*GRID+nx;
+                        if field[n]>d{field[n]=d;queue.push_back(n);}
+                    }
+                }
+            }
+            // Check the certificate rather than trusting the BFS producer.
+            for (i,&d) in field.iter().enumerate(){
+                assert_eq!(d==0,!map.allowed(i,layer));
+                let (x,y)=(i%GRID,i/GRID);
+                if x+1<GRID{assert!(d.abs_diff(field[i+1])<=1);}
+                if y+1<GRID{
+                    assert!(d.abs_diff(field[i+GRID])<=1);
+                    if x>0{assert!(d.abs_diff(field[i+GRID-1])<=1);}
+                    if x+1<GRID{assert!(d.abs_diff(field[i+GRID+1])<=1);}
+                }
+            }
+        }
+        Self{labels}
+    }
+    #[inline]
+    fn safe_steps(&self,x:f32,y:f32,layer:u8)->u32{
+        if layer>=4{return 0;}
+        let d=u32::from(self.labels[layer as usize*TERRAIN_CELLS+cell(y)*GRID+cell(x)]);
+        // Rounded f32 cell intervals are padded by one unit per end.
+        // Strictly less than the resulting gap is safe, including the
+        // final certified step. Six units/axis/tick conservatively covers
+        // a normalized five-unit f32 step. A saturated label only lowers
+        // the bound. No direction assumption beyond that speed envelope.
+        let gap=d.saturating_sub(1)*25;
+        gap.saturating_sub(3)/6
+    }
+}
+
+pub struct AxisTable { lower:[f32;GRID+1], regions:Option<RegionMasks>, clearance:Option<Clearance> }
 impl AxisTable {
     pub fn new()->Self {
         let mut lower=[0.;GRID+1];
@@ -122,15 +196,48 @@ impl AxisTable {
                 if cell(f32::from_bits(mid))>=c {hi=mid;}else{lo=mid+1;}
             }
             *bound=f32::from_bits(lo);
+            // Validate the threshold producer, not just its consumer.
+            // Positive finite binary32 division is monotone. These two
+            // adjacent witnesses pin the exact transition; the padded
+            // nominal interval is used by collision and AOI certificates.
+            assert!(lo>0);
+            assert_eq!(cell(*bound),c);
+            assert_eq!(cell(f32::from_bits(lo-1)),c-1);
+            let nominal=c as f32*CELL;
+            assert!(*bound>=nominal-1.&&*bound<=nominal);
         }
         lower[GRID]=f32::INFINITY; // the clamped final cell includes SIZE
-        Self{lower,regions:None}
+        assert!(lower.windows(2).all(|w|w[0]<w[1]));
+        assert_eq!(cell(0.),0);assert_eq!(cell(SIZE),GRID-1);
+        Self{lower,regions:None,clearance:None}
     }
     pub fn for_map(map:&TerrainMap,mode:Movement)->Self {
         let mut table=Self::new();
         if matches!(mode,Movement::Region){table.regions=Some(RegionMasks::new(map));}
+        if matches!(mode,Movement::Certified){table.clearance=Some(Clearance::new(map));}
         table
     }
+    // Exact rounded-division cell thresholds are already available
+    // from AxisTable::new. On ordinary movement a coordinate either
+    // stays or advances in the commanded direction (including slides
+    // and clamps). Six units/axis/step bounds the rounded five-unit
+    // step. Ignore a zero component or a clamped outward world edge.
+    // Subtract one full unit before dividing, so the final certified
+    // step is strictly inside the relevant boundary.
+    #[inline]
+    pub(crate) fn spatial_horizon(&self,key:u32,x:f32,y:f32,dir:(f32,f32))->u32{
+        if !certifiable_direction(dir){return 0;}
+        debug_assert!(x.is_finite()&&y.is_finite()&&(0. ..=SIZE).contains(&x)&&(0. ..=SIZE).contains(&y));
+        let col=key as usize%GRID;let row=key as usize/GRID;
+        let gap=|v:f32,c:usize,d:f32|->f64{
+            if d>0.&&c+1<GRID{f64::from(self.lower[c+1])-f64::from(v)}
+            else if d<0.&&c>0{f64::from(v)-f64::from(self.lower[c])}
+            else{f64::INFINITY}
+        };
+        let distance=gap(x,col,dir.0).min(gap(y,row,dir.1));
+        (((distance-1.).max(0.)/6.).floor().min(255.)) as u32
+    }
+
     #[inline]
     fn locate(&self,v:f32)->usize {
         // The exact quotient's floor is floor(v)/25 for v>=0. The
@@ -210,6 +317,37 @@ pub fn step_region(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
         return (tx,ty);
     }
     step_indexed(map,table,cache,true,x,y,dx,dy,layer)
+}
+
+// The existing u32 terrain-cache slot is repurposed: upper bits hold
+// the layer, lower 16 hold remaining collision-free movement steps.
+// All callers must use authoritative directions, immutable terrain,
+// notify collision_direction_changed before changing direction and
+// reset the cache on discontinuous position/layer/speed changes.
+// Skipping idle ticks is conservative; only an executed step spends one.
+#[inline]
+pub fn step_certified(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
+                      x:f32,y:f32,dx:f32,dy:f32,layer:u8)->(f32,f32){
+    let tag=u32::from(layer)<<16;
+    if *cache>>16==u32::from(layer)&&(*cache&0xffff)!=0{
+        debug_assert!(certifiable_direction((dx,dy)),"missed collision direction invalidation");
+        *cache-=1;
+        return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
+    }
+    // Certify only finite, bounded inputs. The exact original path is
+    // still used for exceptional directions; never clamp the command.
+    let safe=if certifiable_direction((dx,dy))&&
+        (0. ..=SIZE).contains(&x)&&(0. ..=SIZE).contains(&y){
+        table.clearance.as_ref().map_or(0,|c|c.safe_steps(x,y,layer))
+    }else{0};
+    if safe!=0{
+        *cache=tag|(safe-1);
+        return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
+    }
+    *cache=tag;
+    // Near any forbidden cell: preserve full-step, X-slide, Y-slide,
+    // then no-move, including rounding and world-edge behavior.
+    step(map,x,y,dx,dy,layer)
 }
 
 // An eight-lane stack AoSoA tile. The world retains one authoritative

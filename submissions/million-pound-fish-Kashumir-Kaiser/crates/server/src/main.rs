@@ -25,15 +25,18 @@
 //!   TIDE_WORD_FAST off (default) or on (shortcut redundant BMI2 bit mappings)
 //!   TIDE_MEM_STORAGE dense (default), indexed, adaptive, window, tagged, ranked, or ranked-adaptive
 //!   TIDE_MEM_DEPARTURES reference (default) or direct (layout-specialized set difference)
+//!   TIDE_VIEW_REUSE off (default) or stationary (bounded local fixed-point membership and current STATE runs)
 //!   TIDE_CELL_BOUNDS off (default), on (cell bands), or subcell (tighter 5-unit bands)
-//!   TIDE_MOVEMENT specialized (default), reference, table, cached, or region
-//!   TIDE_SIM_ITER scan (default), active, adaptive, parallel, simd, simd-parallel, persistent, or persistent-parallel
+//!   TIDE_MOVEMENT specialized (default), reference, table, cached, region, or certified (collision-free movement horizon)
+//!   TIDE_SIM_ITER scan (default), active, adaptive, sleeping, parallel, simd, simd-parallel, persistent, or persistent-parallel
+//!   TIDE_INTERACTION_MAP off (default) or on (build-time conservative static interaction masks)
 //!   TIDE_FANOUT rayon (default), fine, weighted, spatial, affine, affine-balanced, or spatial-owned
 //!   TIDE_FAN_SPATIAL_REBALANCE 4/8(default)/16/32 ticks (spatial-owned weighted cut checks)
 //!   TIDE_FAN_TILE affine viewer tile size 16/32/64/128/256 (default 64)
 //!   TIDE_FAN_AFFINE_JOBS borrowed (default) or indexed (allocation-free disjoint tile dispatch)
 //!   TIDE_WORLD_INDEX hash (default), paged, or flat (exact tagged slot directories)
 //!   TIDE_GRID_LIVE off (default) or on (cached sorted live-slot gathering)
+//!   TIDE_SPATIAL_EVENTS off (default), event, or horizon (scalar lifecycle/motion journal, shared by grid and spatial workers)
 //!   TIDE_GRID_INCREMENTAL reference (default), lazy, or reuse (incremental record mode)
 //!   TIDE_GRID_DIRTY_ROWS off (default) or on (incremental reuse + persistent lookup)
 //!   TIDE_WORD_RUN_LAYOUT flat (default) or rows (row-relative word-run metadata)
@@ -41,6 +44,8 @@
 //!   TIDE_GROUP_AOI 0 (default) or 2..64 viewers with the same query-window/band key
 //!   TIDE_TILE_AOI 0 (default) or 2..64 viewers per occupied 25-unit cell (exact tile join)
 //!   TIDE_TILE_BULK steady (default) or partial (bounded minority row enumeration)
+//!   TIDE_TILE_PREP reference (default) or certified (cell-pair classes and structural epoch reuse)
+//!   TIDE_TILE_HORIZON off (default), stationary, or guarded (bounded temporal mixed-tile masks; takes priority over symmetry)
 //!   TIDE_TILE_SYMMETRIC off (default) or on (bounded reciprocal mixed tile matrices)
 //!   TIDE_TILE_STATE_ORDER reference (default) or common-first (precomputed full-tile STATE prefix)
 //!   TIDE_RX_BATCH 0 for recv_from, otherwise batched on Linux
@@ -90,6 +95,8 @@
 //!   TIDE_TX_SCATTER off (default) or on (Linux inline dense snapshots)
 //!   TIDE_TX_QUEUED_SCATTER off (default) or on (Linux async shared tick snapshots)
 //!   TIDE_TX_SNAPSHOT_MOVE off (default) or on (transfer grid wire allocation)
+//!   TIDE_WIRE_REUSE off (default) or on (exact delta patch/immutable snapshot reuse on serial structural refresh)
+//!   TIDE_TX_SHARED_REUSE off (default), repeat, or persistent (exact shared STATE plan/payload reuse)
 //!   TIDE_TX_IOV_REUSE off (default) or on (sender-local fragment descriptor scratch)
 //!   TIDE_TX_DESC stack (default), rearm (persistent header bank), or template (also reuse constant GSO control bytes)
 //!   TIDE_TX_SHARED_GSO off (default) or on (one read-only UDP_SEGMENT control per sendmmsg)
@@ -99,6 +106,8 @@
 //!   TIDE_TX_SCATTER_POOL off (default) or on (reuse compact boxes with sharded TX pools)
 //!   TIDE_NET_STATS_BATCH off (default) or on (owner-local traffic diagnostics)
 //!   TIDE_TX_RESEND_HINT off (default) or on (skip quiet reliable prefixes)
+//!   TIDE_TX_QUIET off (default), empty, or deadline (split-reliable owner-local queue certificate)
+//!   TIDE_PENDING_EXPIRY scan (default) or indexed (application handshake opening-time index)
 //!   TIDE_FISH_RECYCLE off (default) or on (reuse fishery reply storage)
 //!   TIDE_FISH_EVENT_MOVE off (default) or on (swap eligible fish reply into an empty view event stream)
 //!   TIDE_FISH_SESSIONS hash (default) or paged (direct account session directory)
@@ -190,6 +199,7 @@ mod skiff;
 mod skills;
 mod bosses;
 mod harbor;
+mod interaction_map;
 mod game;
 mod net;
 mod udp;

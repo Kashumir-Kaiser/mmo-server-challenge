@@ -3,6 +3,7 @@
 //! still the sparse/overflow fallback; no coordinate quantization on edges.
 use super::*;
 mod symmetric;
+mod temporal;
 
 const NO_PLAN:u32=u32::MAX;
 const MAX_PAIRS:usize=1_048_576;
@@ -47,6 +48,34 @@ impl Default for StateOrder{
     }
 }
 
+pub(super) struct Preparation(pub(super) bool);
+impl Default for Preparation{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_PREP").as_deref().unwrap_or("reference"){
+            "reference"=>false,"certified"=>true,
+            v=>panic!("unknown TIDE_TILE_PREP={v}; use reference or certified"),
+        })
+    }
+}
+
+// Temporal certificates are deliberately independent of tile preparation
+// and do not cache membership, wire bytes, flags, or due-phase cadence.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum HorizonMode{Off,Stationary,Guarded}
+impl Default for HorizonMode{fn default()->Self{Self::configured()}}
+impl HorizonMode{
+    fn enabled(self)->bool{self!=Self::Off}
+    fn name(self)->&'static str{match self{Self::Off=>"off",Self::Stationary=>"stationary",Self::Guarded=>"guarded"}}
+}
+impl HorizonMode{
+    fn configured()->Self{
+        match std::env::var("TIDE_TILE_HORIZON").as_deref().unwrap_or("off"){
+            "off"=>Self::Off,"stationary"=>Self::Stationary,"guarded"=>Self::Guarded,
+            v=>panic!("unknown TIDE_TILE_HORIZON={v}; use off, stationary or guarded"),
+        }
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Class { Outside, Full, Shell, Mixed }
 
@@ -75,6 +104,45 @@ fn classify(s:ViewerExtent,v:ViewerExtent,r2:f32)->Class {
     else{Class::Mixed}
 }
 
+// Integer extrema of two padded 25-unit cells. These are the same
+// interval assumptions as the existing cell bands. A definite answer
+// is invariant under arbitrary movement WITHIN both cells; only mixed
+// pairs need fresh occupied-extents calculations. Two tiny tables cover
+// the near phase and the due phase's entry/retention shell.
+const fn class_table(outer:i32,entry:i32)->[[Class;BAND_DELTA+1];BAND_DELTA+1]{
+    let mut table=[[Class::Mixed;BAND_DELTA+1];BAND_DELTA+1];
+    let mut y=0;
+    while y<=BAND_DELTA{
+        let (yl,yh)=axis_bounds(y as i32);
+        let mut x=0;
+        while x<=BAND_DELTA{
+            let (xl,xh)=axis_bounds(x as i32);
+            let lo=xl*xl+yl*yl;let hi=xh*xh+yh*yh;
+            table[y][x]=if lo>outer{Class::Outside}
+                else if hi<=entry{Class::Full}
+                else if lo>entry&&hi<=outer{Class::Shell}
+                else{Class::Mixed};
+            x+=1;
+        }
+        y+=1;
+    }
+    table
+}
+const NEAR_CLASS:[[Class;BAND_DELTA+1];BAND_DELTA+1]=class_table(2500,2500);
+const FAR_CLASS:[[Class;BAND_DELTA+1];BAND_DELTA+1]=class_table(24025,22500);
+#[inline]
+fn certified_class(subject:u32,viewer:u32,s:ViewerExtent,v:ViewerExtent,r2:f32)->Class{
+    let subject=subject as usize%(SIDE*SIDE);
+    let viewer=viewer as usize;
+    let dx=(subject%SIDE).abs_diff(viewer%SIDE);
+    let dy=(subject/SIDE).abs_diff(viewer/SIDE);
+    if dx<=BAND_DELTA&&dy<=BAND_DELTA{
+        let fixed=if r2==24025.{FAR_CLASS[dy][dx]}else{NEAR_CLASS[dy][dx]};
+        if fixed!=Class::Mixed{return fixed;}
+    }
+    classify(s,v,r2)
+}
+
 #[derive(Clone,Copy)]
 struct TileWord {word:u16,first:u32,bits:u64}
 
@@ -91,12 +159,15 @@ struct SubjectTile {
 #[derive(Clone,Copy)]
 pub(super) struct TilePair {tile:u32,class:Class}
 #[derive(Clone,Copy)]
-struct TilePlan {range:GeometryPlan,extent:ViewerExtent,common_start:usize,common_end:usize}
+struct TilePlan {key:u32,range:GeometryPlan,extent:ViewerExtent,common_start:usize,common_end:usize}
 
 #[derive(Default)]
 pub(super) struct TileCache {
     tick:Option<u32>,
     groups:HashMap<u32,ViewerExtent>,
+    viewer_order:Vec<u32>,
+    layout_epoch:Option<u64>,
+    dense_valid:bool,
     directory:Vec<u32>,
     plans:Vec<TilePlan>,
     pairs:Vec<TilePair>,
@@ -106,6 +177,7 @@ pub(super) struct TileCache {
     words:Vec<TileWord>,
     dense_rows:Vec<u32>,
     symmetric:symmetric::SymCache,
+    temporal:temporal::TemporalCache,
 }
 impl TileCache {
     pub(super) fn invalidate(&mut self){self.tick=None;}
@@ -117,6 +189,7 @@ impl TileCache {
         for (row,&id) in grid.ids.iter().enumerate(){
             if id<DENSE_IDS{self.dense_rows[id as usize]=row as u32;}
         }
+        self.dense_valid=true;
     }
     #[inline]
     fn dense_row(&self,id:u32)->usize{self.dense_rows.get(id as usize).copied().unwrap_or(NO_PLAN) as usize}
@@ -134,6 +207,7 @@ impl TileCache {
     // Word summaries are ordered by first appearance, not word number:
     // this preserves the reference's first-touch LEAVE ordering.
     fn rebuild_subjects(&mut self,grid:&Grid) {
+        self.layout_epoch=Some(grid.layout_epoch);self.dense_valid=false;
         self.subjects.clear();
         self.words.clear();
         let mut masks=[0u64;DENSE_WORDS];
@@ -177,6 +251,36 @@ impl TileCache {
             self.row_tiles[row]=at;
         }
     }
+
+    // The grid's exact structural reuse proof covers all row ranges,
+    // phase/cell keys, IDs and slots. Only occupied extents can change.
+    fn refresh_subject_extents(&mut self,grid:&Grid){
+        for t in &mut self.subjects{
+            let mut extent=ViewerExtent::new(grid.xs[t.start],grid.ys[t.start]);
+            for i in t.start+1..t.end{extent.add(grid.xs[i],grid.ys[i]);}
+            t.extent=extent;
+        }
+    }
+
+    // One hash update per occupied phase/cell, not per player. The
+    // first occurrence order matches the stable snapshot's row order.
+    fn group_subjects(&mut self){
+        self.viewer_order.clear();
+        for t in &self.subjects{
+            let key=t.key%(SIDE*SIDE) as u32;
+            match self.groups.entry(key){
+                std::collections::hash_map::Entry::Vacant(e)=>{
+                    e.insert(t.extent);self.viewer_order.push(key);
+                }
+                std::collections::hash_map::Entry::Occupied(mut e)=>{
+                    let g=e.get_mut();let s=t.extent;
+                    g.min_x=g.min_x.min(s.min_x);g.max_x=g.max_x.max(s.max_x);
+                    g.min_y=g.min_y.min(s.min_y);g.max_y=g.max_y.max(s.max_y);
+                    g.count+=s.count;
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -188,34 +292,84 @@ fn is_common(class:Class,subject_key:u32,viewer_cell:u32)->bool{
 
 impl Grid {
     pub(crate) fn tile_threshold(&self)->usize{self.tile_threshold.0}
+    pub(crate) fn tile_horizon_name(&self)->&'static str{self.tile_horizon.name()}
+    #[cfg(test)]
+    pub(crate) fn force_tile_horizon(&mut self,name:&str){
+        self.tile_horizon=match name{"off"=>HorizonMode::Off,"stationary"=>HorizonMode::Stationary,"guarded"=>HorizonMode::Guarded,_=>panic!("unknown horizon mode")};
+        self.tiles.temporal=temporal::TemporalCache::default();self.tiles.invalidate();
+    }
+    #[cfg(test)]
+    pub(crate) fn tile_horizon_hits(&self)->usize{self.tiles.temporal.hits()}
+    pub(crate) fn tile_preparation_name(&self)->&'static str{if self.tile_preparation.0{"certified"}else{"reference"}}
+    #[cfg(test)]
+    pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
     pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
     pub(crate) fn tile_state_order_name(&self)->&'static str{if self.tile_state_order.0{"common-first"}else{"reference"}}
+    #[cfg(test)]
+    pub(crate) fn force_tile_state_order(&mut self,on:bool){self.tile_state_order=StateOrder(on);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn tile_common_count(&self,x:f32,y:f32,tick:u32)->usize{
+        self.tile_geometry(x,y,tick).map_or(0,|(_,_,_,runs)|runs.iter().map(|r|r.len()).sum())
+    }
+    #[cfg(test)]
+    pub(crate) fn force_tile_symmetric(&mut self,on:bool){self.tile_symmetric=SymMode(on);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn tile_sym_count(&self)->usize{self.tiles.symmetric.count()}
+    #[cfg(test)]
+    pub(crate) fn force_tile_bulk(&mut self,on:bool){self.tile_bulk=BulkMode(on);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn force_tile_aoi(&mut self,n:usize){self.tile_threshold=TileThreshold(n);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn tile_plan_count(&self)->usize{self.tiles.plans.len()}
+    #[cfg(test)]
+    pub(crate) fn tile_bulk_ready(&self)->bool{!self.tiles.words.is_empty()}
+
     pub(super) fn prepare_tiles(&mut self,tick:u32) {
         let threshold=self.tile_threshold.0;
         if threshold==0{return;}
         let mut c=std::mem::take(&mut self.tiles);
         c.tick=None;
-        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.symmetric.clear();
-        for (&x,&y) in self.xs.iter().zip(&self.ys) {
-            c.groups.entry(viewer_cell(x,y)).and_modify(|e|e.add(x,y))
-                .or_insert_with(||ViewerExtent::new(x,y));
+        let certified=self.tile_preparation.0;
+        if certified{
+            // Only published keys can have a non-sentinel directory
+            // entry. Clear those keys, including when the next tick is sparse.
+            for plan in &c.plans{c.directory[plan.key as usize]=NO_PLAN;}
         }
-        // A wholly sparse world does not pay subject extent/bitmap cost
-        // or allocate the direct directory.
+        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.symmetric.clear();
+        if certified{
+            if c.layout_epoch==Some(self.layout_epoch){
+                c.refresh_subject_extents(self);
+            }else{c.rebuild_subjects(self);}
+            c.group_subjects();
+        }else{
+            for (&x,&y) in self.xs.iter().zip(&self.ys) {
+                c.groups.entry(viewer_cell(x,y)).and_modify(|e|e.add(x,y))
+                    .or_insert_with(||ViewerExtent::new(x,y));
+            }
+        }
+        // Reference avoids subject summaries entirely in sparse worlds;
+        // certified amortizes them via tile aggregation and epoch reuse.
         if !c.groups.values().any(|e|e.count>=threshold){
+            if !certified{
+                // Reference sparse preparation discards plan keys; a
+                // later switch in tests must not revive their entries.
+                c.directory.fill(NO_PLAN);
+            }
+            c.temporal.clear_refs();
             c.groups.clear();c.tick=Some(tick);self.tiles=c;return;
         }
-        c.rebuild_subjects(self);
-        if self.tile_bulk.0||self.tile_symmetric.0{c.rebuild_dense_rows(self);}
+        if !certified{c.rebuild_subjects(self);}
+        if (self.tile_bulk.0||self.tile_symmetric.0||self.tile_horizon.enabled())&&(!certified||!c.dense_valid){c.rebuild_dense_rows(self);}
         c.directory.resize(SIDE*SIDE,NO_PLAN);
-        c.directory.fill(NO_PLAN);
+        if !certified{c.directory.fill(NO_PLAN);}
         let due=tick as usize%PHASES;
         // Stable snapshot order, bounded by a fixed pair budget. Union
         // query windows enclose ALL viewers in the actual occupied cell,
         // including when their exact rectangular windows differ.
-        for (&x,&y) in self.xs.iter().zip(&self.ys) {
-            let key=viewer_cell(x,y);
+        let viewer_count=if certified{c.viewer_order.len()}else{self.xs.len()};
+        for i in 0..viewer_count {
+            let key=if certified{c.viewer_order[i]}else{viewer_cell(self.xs[i],self.ys[i])};
             let Some(extent)=c.groups.remove(&key)else{continue;};
             if extent.count<threshold{continue;}
             if c.plans.len()>=MAX_SHARED_PLANS||c.pairs.len()>=MAX_PAIRS{break;}
@@ -233,7 +387,7 @@ impl Grid {
                     let a=tiles.partition_point(|t|t.key as usize%SIDE<lower.lo);
                     let b=tiles.partition_point(|t|t.key as usize%SIDE<=upper.hi);
                     for (offset,t) in tiles[a..b].iter().enumerate() {
-                        let class=classify(t.extent,extent,r2);
+                        let class=if certified{certified_class(t.key,key,t.extent,extent,r2)}else{classify(t.extent,extent,r2)};
                         if class==Class::Outside{continue;}
                         if c.pairs.len()==MAX_PAIRS{overflow=true;break 'phases;}
                         candidates+=t.end-t.start;
@@ -258,11 +412,17 @@ impl Grid {
                 }
             }
             c.directory[key as usize]=c.plans.len() as u32;
-            c.plans.push(TilePlan{range:GeometryPlan{start,end:c.pairs.len(),candidates},extent,
+            c.plans.push(TilePlan{key,range:GeometryPlan{start,end:c.pairs.len(),candidates},extent,
                 common_start,common_end:c.common_runs.len()});
         }
         c.groups.clear();
-        if self.tile_symmetric.0{
+        if self.tile_horizon.enabled(){
+            // Independent A/B modes: avoid building a second mixed
+            // matrix cache on top of temporal certificates.
+            let mut temporal=std::mem::take(&mut c.temporal);
+            temporal.prepare(&c,self,due,self.tile_horizon);
+            c.temporal=temporal;
+        }else if self.tile_symmetric.0{
             let mut symmetric=std::mem::take(&mut c.symmetric);
             symmetric.rebuild(&c,self,due);
             c.symmetric=symmetric;
@@ -273,9 +433,10 @@ impl Grid {
     #[inline]
     pub(super) fn tile_geometry(&self,x:f32,y:f32,tick:u32)->Option<(usize,usize,&[TilePair],&[std::ops::Range<usize>])>{
         if self.tile_threshold.0==0||self.tiles.tick!=Some(tick)||self.tiles.plans.is_empty(){return None;}
-        let index=self.tiles.directory[viewer_cell(x,y) as usize] as usize;
+        let key=viewer_cell(x,y);
+        let index=self.tiles.directory[key as usize] as usize;
         let plan=self.tiles.plans.get(index)?;
-        if !plan.extent.contains(x,y){return None;}
+        if plan.key!=key||!plan.extent.contains(x,y){return None;}
         Some((plan.range.candidates,plan.range.start,&self.tiles.pairs[plan.range.start..plan.range.end],
               &self.tiles.common_runs[plan.common_start..plan.common_end]))
     }
@@ -415,7 +576,7 @@ impl View {
         let due=tick as usize%PHASES;
         let vc=viewer_cell(p.x,p.y);
         let own_key=(p.id%PHASES as u32)*((SIDE*SIDE) as u32)+vc;
-        let viewer_row=if grid.tile_symmetric.0{
+        let viewer_row=if grid.tile_symmetric.0||grid.tile_horizon.enabled(){
             let r=grid.tiles.dense_row(p.id);
             if grid.ids.get(r)==Some(&p.id){r}else{usize::MAX}
         }else{usize::MAX};
@@ -437,6 +598,9 @@ impl View {
             let shared=if pair.class==Class::Mixed&&viewer_row!=usize::MAX{
                 grid.tiles.symmetric.row(pair_start+offset,viewer_phase,viewer_row)
             }else{None};
+            let temporal=if grid.tile_horizon.enabled()&&pair.class==Class::Mixed&&viewer_row!=usize::MAX{
+                grid.tiles.temporal.row(pair_start+offset,viewer_phase,viewer_row)
+            }else{None};
             let batch=grid.aoi_batch.0;
             let mut cursor=MaskCursor::new(t.start);
             grid.walk_blocks(t.start,t.end,phase,|mut b|{
@@ -444,7 +608,14 @@ impl View {
                     Class::Full=>{let bits=all_lanes(b.len as usize);b.outer=bits;b.entry=bits;}
                     Class::Shell=>{b.outer=all_lanes(b.len as usize);b.entry=0;}
                     Class::Mixed=>{
-                        if let Some(row)=shared{
+                        if let Some(row)=temporal{
+                            // The temporal resolver handles every block in
+                            // this tile, including uncertain lanes. Do not
+                            // partially consume the ordinary MaskCursor.
+                            let end=b.base+b.len as usize;
+                            (b.outer,b.entry)=temporal::resolve(row,b.base-t.start,
+                                &grid.xs[b.base..end],&grid.ys[b.base..end],p.x,p.y,r2,grid.kernel);
+                        }else if let Some(row)=shared{
                             (b.outer,b.entry)=symmetric::slice_masks(row,b.base-t.start,b.len as usize);
                         }else if batch!=0&&t.end-t.start>LANES{
                             (b.outer,b.entry)=cursor.take(b.len as usize,t.end,batch,|a,z|

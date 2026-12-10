@@ -18,7 +18,9 @@ use tide::{
 };
 
 mod spatial_workers;
+pub(crate) mod spatial_index;
 use spatial_workers::SpatialWorkers;
+use spatial_index::SpatialIndex;
 
 // Compact authoritative movement/visibility row: no heap pointers or
 // transport handles. Order wide fields first to keep the hot stride small.
@@ -93,26 +95,28 @@ impl Movers {
 }
 
 #[derive(Clone,Copy,Debug)]
-enum SimIteration { Scan, Active, Adaptive, Parallel, Simd, SimdParallel, Persistent, PersistentParallel }
+enum SimIteration { Scan, Active, Adaptive, Sleeping, Parallel, Simd, SimdParallel, Persistent, PersistentParallel }
 impl Default for SimIteration {
     fn default()->Self {
         match std::env::var("TIDE_SIM_ITER").as_deref().unwrap_or("scan") {
             "scan"=>Self::Scan,"active"=>Self::Active,"adaptive"=>Self::Adaptive,
+            "sleeping"=>if cfg!(feature="devtools"){Self::Active}else{Self::Sleeping},
             "parallel"=>Self::Parallel,"simd"=>Self::Simd,"simd-parallel"=>Self::SimdParallel,
             "persistent"=>Self::Persistent,"persistent-parallel"=>Self::PersistentParallel,
-            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive, parallel, simd, simd-parallel, persistent or persistent-parallel"),
+            value=>panic!("unknown TIDE_SIM_ITER={value}; use scan, active, adaptive, sleeping, parallel, simd, simd-parallel, persistent or persistent-parallel"),
         }
     }
 }
 impl SimIteration {
-    fn indexed(self)->bool {matches!(self,Self::Active|Self::Adaptive)}
+    fn indexed(self)->bool {matches!(self,Self::Active|Self::Adaptive|Self::Sleeping)}
+    fn sleeping(self)->bool {matches!(self,Self::Sleeping)}
     fn persistent(self)->bool {matches!(self,Self::Persistent|Self::PersistentParallel)}
     fn simd(self)->bool {matches!(self,Self::Simd|Self::SimdParallel)|self.persistent()}
     fn parallel(self)->bool {matches!(self,Self::Parallel|Self::SimdParallel|Self::PersistentParallel)}
     fn use_index(self,active:usize,slots:usize)->bool {
         // A/B heuristic, not a measured crossover: indirect writes win
         // only if they skip enough of the contiguous player scan.
-        matches!(self,Self::Active) ||
+        matches!(self,Self::Active|Self::Sleeping) ||
             matches!(self,Self::Adaptive)&&active<=slots/3
     }
 }
@@ -133,6 +137,8 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
         Movement::Table|Movement::Cached=>crate::movement::step_indexed(
             map,table,cache,movement.cached(),p.x,p.y,p.dir.0,p.dir.1,p.layer),
         Movement::Region=>crate::movement::step_region(
+            map,table,cache,p.x,p.y,p.dir.0,p.dir.1,p.layer),
+        Movement::Certified=>crate::movement::step_certified(
             map,table,cache,p.x,p.y,p.dir.0,p.dir.1,p.layer),
     };
 }
@@ -657,6 +663,63 @@ impl LiveSlots {
     }
 }
 
+// Pending TCP/UDP application handshakes are authoritative in this
+// map. Optionally maintain one ordered opening timestamp per pending
+// conn. Success, close and replacement remove the same entry, not a
+// stale heap record. The original once-per-20-ticks cadence remains.
+struct PendingHandshakes{
+    entries:HashMap<u32,(Peer,u32)>,
+    opened:Option<std::collections::BTreeSet<(u32,u32)>>,
+    last_sweep:Option<u32>,
+}
+impl PendingHandshakes{
+    fn configured()->Self{
+        let indexed=match std::env::var("TIDE_PENDING_EXPIRY").as_deref().unwrap_or("scan"){
+            "scan"=>false,"indexed"=>true,
+            v=>panic!("unknown TIDE_PENDING_EXPIRY={v}; use scan or indexed"),
+        };
+        Self::new(indexed)
+    }
+    fn new(indexed:bool)->Self{
+        Self{entries:HashMap::new(),opened:indexed.then(std::collections::BTreeSet::new),last_sweep:None}
+    }
+    fn insert(&mut self,conn:u32,peer:Peer,tick:u32){
+        let old=self.entries.insert(conn,(peer,tick));
+        if let Some(opened)=self.opened.as_mut(){
+            if let Some((_,at))=old{assert!(opened.remove(&(at,conn)));}
+            assert!(opened.insert((tick,conn)));
+        }
+    }
+    fn remove(&mut self,conn:&u32)->Option<(Peer,u32)>{
+        let entry=self.entries.remove(conn)?;
+        if let Some(opened)=self.opened.as_mut(){assert!(opened.remove(&(entry.1,*conn)));}
+        Some(entry)
+    }
+    fn expire(&mut self,tick:u32){
+        // The ordered index uses the ordinary monotonically increasing
+        // tick domain. At the u32 wrap, switch to the wrapping reference
+        // predicate permanently (never misorder a live opening).
+        if self.last_sweep.is_some_and(|last|tick<last){self.opened=None;}
+        self.last_sweep=Some(tick);
+        if let Some(opened)=self.opened.as_mut(){
+            if let Some(cutoff)=tick.checked_sub(100){
+                while let Some(&(at,conn))=opened.first(){
+                    if at>cutoff{break;}
+                    opened.pop_first();
+                    let (peer,actual)=self.entries.remove(&conn).expect("pending deadline");
+                    debug_assert_eq!(actual,at);
+                    peer.kill();
+                }
+            }
+        }else{
+            self.entries.retain(|_,(peer,at)|{
+                if tick.wrapping_sub(*at)<100{return true;}
+                peer.kill();false
+            });
+        }
+    }
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
@@ -669,6 +732,7 @@ pub struct World {
     motion_tiles:MotionTiles,
     movers: Movers,
     live_slots:Option<LiveSlots>,
+    spatial_index:Option<SpatialIndex>,
     fanout_mode: FanoutMode,
     fanout_prefix: Vec<u64>,
     affine_plan:AffinePlan,
@@ -683,7 +747,7 @@ pub struct World {
     views: Vec<View>,
     free: Vec<usize>,
     next_id: u32,
-    pending: HashMap<u32, (Peer, u32)>,
+    pending: PendingHandshakes,
     conn: SlotIndex,
     ids: SlotIndex,
     broadcast: Vec<u8>,
@@ -722,6 +786,8 @@ impl World {
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
+        let spatial_index=SpatialIndex::configured(!cfg!(feature="devtools")&&!sim_iteration.simd()&&!sim_iteration.parallel());
+        eprintln!("spatial_events={}",spatial_index.as_ref().map_or("off",SpatialIndex::name));
         #[cfg(feature="devtools")]
         let persistent_allowed=!crate::dev::enabled();
         #[cfg(not(feature="devtools"))]
@@ -740,7 +806,7 @@ impl World {
         let world_index=WorldIndexMode::configured();
         eprintln!("world identity index={world_index:?}");
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
-        eprintln!("movement={}",movement.name());
+        eprintln!("movement={} tile_preparation={} tile_horizon={} view_reuse={} wire_reuse={}",movement.name(),grid.tile_preparation_name(),grid.tile_horizon_name(),grid.view_reuse_name(),grid.wire_reuse_name());
         Self {
             tick: 0,
             rng: SplitMix64(
@@ -758,6 +824,7 @@ impl World {
             motion_tiles:MotionTiles::default(),
             movers:Movers::default(),
             live_slots:LiveSlots::configured(),
+            spatial_index,
             fanout_mode,
             fanout_prefix:Vec::new(),
             affine_plan,
@@ -777,7 +844,7 @@ impl World {
             views: vec![],
             free: vec![],
             next_id: 1,
-            pending: HashMap::new(),
+            pending: PendingHandshakes::configured(),
             conn: SlotIndex::new(world_index),
             ids: SlotIndex::new(world_index),
             broadcast: vec![],
@@ -831,17 +898,21 @@ impl World {
             #[cfg(feature="devtools")]
             dev_speed:1,
         });
+        if let Some(spatial)=self.spatial_index.as_mut(){
+            spatial.join(slot,self.players[slot].as_ref().unwrap());
+        }
     }
     fn event(&mut self, event: NetEv) {
         match event {
             NetEv::Open { conn, shared } => {
-                self.pending.insert(conn, (shared, self.tick));
+                self.pending.insert(conn,shared,self.tick);
             }
             NetEv::Close { conn } => {
                 self.pending.remove(&conn);
                 if let Some(slot) = self.conn.remove(&conn) {
                     self.movers.remove(slot);
                     self.motion_tiles.clear(slot);
+                    if let Some(spatial)=self.spatial_index.as_mut(){spatial.close(slot);}
                     let p = self.players[slot].take().unwrap();
                     self.cold[slot].take().expect("live cold row");
                     self.ids.remove(&p.id);
@@ -869,9 +940,20 @@ impl World {
         let out = &mut self.views[slot].events;
         match msg {
             CMsg::Move { seq, dx, dy } => {
-                p.dir = unit_dir(dx, dy);
+                let dir=unit_dir(dx,dy);
+                // The authoritative direction (and seq) remains unchanged by
+                // sleeping. An identical input cannot wake a fixed point.
+                let changed=(dir.0.to_bits(),dir.1.to_bits())!=(p.dir.0.to_bits(),p.dir.1.to_bits());
+                let wake=self.sim_iteration.indexed()&&(!self.sim_iteration.sleeping()||changed);
+                if changed{
+                    if let Some(spatial)=self.spatial_index.as_mut(){spatial.direction_changed(slot);}
+                    if matches!(self.movement,crate::movement::Movement::Certified){
+                        crate::movement::collision_direction_changed(&mut self.terrain_cache[slot],dir);
+                    }
+                }
+                p.dir=dir;
                 if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
-                if self.sim_iteration.indexed(){self.movers.set(slot,p.dir!=(0.,0.));}
+                if wake{self.movers.set(slot,p.dir!=(0.,0.));}
                 p.seq = seq;
                 if (p.armed||p.role!=0) && p.dir != (0., 0.) {
                     self.fish.inputs.push(Input::Leave(p.id));
@@ -905,6 +987,8 @@ impl World {
                     p.armed = false;
                     p.role = 0;
                     p.layer = layer;
+                    if matches!(self.movement,crate::movement::Movement::Certified){self.terrain_cache[slot]=crate::movement::NO_CELL;}
+                    if self.sim_iteration.sleeping(){self.movers.set(slot,p.dir!=(0.,0.));}
                     if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
                 }
             }
@@ -935,6 +1019,7 @@ impl World {
                         end(out,i);return;
                     }
                     p.dev_speed=*multiplier;
+                    self.terrain_cache[slot]=crate::movement::NO_CELL;
                     p.dir=(0.,0.);
                     self.motion_tiles.clear(slot);
                     self.movers.remove(slot);
@@ -960,6 +1045,7 @@ impl World {
                     // This is deliberately compiled out of scored builds.
                     self.fish.inputs.push(Input::Leave(id));
                     p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
+                    self.terrain_cache[slot]=crate::movement::NO_CELL;
                     self.motion_tiles.clear(slot);
                     self.movers.remove(slot);
                     self.fish.inputs.push(Input::Act(id,p.place(),None,action,false));
@@ -979,8 +1065,11 @@ impl World {
                     .and_then(|id| self.ids.get(&id))
                     .and_then(|s| self.players[s].as_ref())
                     .map(Player::place);
-                let shoal =
-                    (place.x - self.big.x as f32).hypot(place.y - self.big.y as f32) <= 200.;
+                // Only an ordinary surface cast reads the global shoal.
+                // Shop, inventory, quest, boss and social commands never do.
+                let shoal = place.layer!=2 && matches!(&action,
+                    crate::fish::Action::Cast | crate::fish::Action::CastAccess{boss:None,species:None,window:None,..})
+                    && (place.x - self.big.x as f32).hypot(place.y - self.big.y as f32) <= 200.;
                 self.fish
                     .inputs
                     .push(Input::Act(id, place, target, action, shoal));
@@ -991,18 +1080,55 @@ impl World {
     }
     fn simulate(&mut self) {
         if self.tick % 20 == 0 {
-            self.pending.retain(|_, (p, t)| {
-                if self.tick - *t < 100 {
-                    return true;
-                }
-                p.kill();
-                false
-            })
+            self.pending.expire(self.tick);
         }
         let map=&self.map;
         let movement=self.movement;
         let table=&self.axis_table;
-        if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()) {
+        if let Some(spatial)=self.spatial_index.as_mut(){
+            // Event mode is restricted to scalar traversal. All ordinary
+            // movement passes this hook; stationary rows need no spatial
+            // work, while flags/layer changes leave the base cell intact.
+            if self.sim_iteration.sleeping(){
+                let mut i=0;
+                while i<self.movers.dense.len(){
+                    let slot=self.movers.dense[i];
+                    let p=self.players[slot].as_mut().expect("active movement slot");
+                    let old=(p.x.to_bits(),p.y.to_bits());
+                    step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
+                    spatial.after_step(slot,p,table);
+                    if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
+                }
+            }else if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()){
+                for &slot in &self.movers.dense{
+                    let p=self.players[slot].as_mut().expect("active movement slot");
+                    step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
+                    spatial.after_step(slot,p,table);
+                }
+            }else{
+                for (slot,(p,cache)) in self.players.iter_mut().zip(&mut self.terrain_cache).enumerate(){
+                    if let Some(p)=p{
+                        if p.dir!=(0.,0.){
+                            step_player(p,map,movement,table,cache);
+                            spatial.after_step(slot,p,table);
+                        }
+                    }
+                }
+            }
+        }else if self.sim_iteration.sleeping() {
+            // Static terrain and an unchanged normalized direction make an
+            // exact blocked step a fixed point. Do not scan sleeping slots.
+            // A swap removal leaves the next unvisited slot at index i.
+            let mut i=0;
+            while i<self.movers.dense.len(){
+                let slot=self.movers.dense[i];
+                let p=self.players[slot].as_mut().expect("active movement slot");
+                debug_assert_ne!(p.dir,(0.,0.));
+                let old=(p.x.to_bits(),p.y.to_bits());
+                step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
+                if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
+            }
+        }else if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()) {
             for &slot in &self.movers.dense {
                 let p=self.players[slot].as_mut().expect("active movement slot");
                 debug_assert_ne!(p.dir,(0.,0.));
@@ -1078,6 +1204,7 @@ impl World {
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
+                        &mut v.quiet_tx,
                         &mut v.events,
                         &chunks,
                         &[],
@@ -1135,7 +1262,11 @@ impl World {
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
             FanoutMode::Spatial=>spatial_fanout(players,&mut self.views,&process),
             FanoutMode::SpatialOwned=>{
-                self.spatial_workers.prepare(players,&self.views,tick,rayon::current_num_threads());
+                if let Some(spatial)=self.spatial_index.as_ref(){
+                    self.spatial_workers.prepare_indexed(players,&self.views,tick,rayon::current_num_threads(),spatial);
+                }else{
+                    self.spatial_workers.prepare(players,&self.views,tick,rayon::current_num_threads());
+                }
                 self.spatial_workers.run(&mut self.views,&process,&||crate::udp::flush_current_worker(stats))
             }
             FanoutMode::Affine|FanoutMode::AffineBalanced=>{
@@ -1192,11 +1323,15 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         let input_done = Instant::now();
         w.simulate();
         let sim_done = Instant::now();
-        if let Some(live)=w.live_slots.as_mut(){w.grid.rebuild_live(&w.players,&w.cold,live.sorted());}
+        if let Some(spatial)=w.spatial_index.as_ref(){
+            let slots=w.live_slots.as_mut().map(LiveSlots::sorted);
+            w.grid.rebuild_indexed(&w.players,&w.cold,slots,spatial);
+        }else if let Some(live)=w.live_slots.as_mut(){w.grid.rebuild_live(&w.players,&w.cold,live.sorted());}
         else{w.grid.rebuild(&w.players,&w.cold);}
         w.grid.prepare_shared(w.tick);
         let grid_done = Instant::now();
         let (b, c) = w.fanout(&stats);
+        if let Some(spatial)=w.spatial_index.as_mut(){spatial.finish_tick();}
         let fan_done = Instant::now();
         bytes += b;
         candidates += c;

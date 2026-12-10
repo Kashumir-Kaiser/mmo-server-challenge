@@ -2,7 +2,7 @@
 //! Immutable Morton-key cuts are reused across ticks; only moved/joined/
 //! departed viewer cells require a rebuilt order. The owner schedule is
 //! not the subject grid and never limits any viewer's AOI.
-use super::{add_totals,AffineTiles,Player,View};
+use super::{add_totals,AffineTiles,Player,View,spatial_index::SpatialIndex};
 
 const ABSENT:u32=u32::MAX;
 const RADIX:usize=512; // two 9-bit passes cover all 400x400 cells
@@ -29,6 +29,7 @@ pub(super) struct SpatialWorkers{
     interval:u32,
     workers:usize,
     keys:Vec<u32>,
+    indexed_epoch:Option<u64>,
     jobs:Vec<Job>,
     scratch:Vec<Job>,
     cuts:Vec<(u32,usize)>,
@@ -36,6 +37,8 @@ pub(super) struct SpatialWorkers{
     prefix:Vec<u64>,
     proposed:Vec<(u32,usize)>,
     proposed_offsets:Vec<usize>,
+    #[cfg(test)]
+    rebuilds:usize,
 }
 impl Default for SpatialWorkers{
     fn default()->Self{
@@ -47,10 +50,11 @@ impl Default for SpatialWorkers{
 }
 impl SpatialWorkers{
     fn new(interval:u32)->Self{
-        Self{interval,workers:0,keys:Vec::new(),jobs:Vec::new(),scratch:Vec::new(),
+        Self{interval,workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
             cuts:Vec::new(),offsets:Vec::new(),prefix:Vec::new(),proposed:Vec::new(),
             proposed_offsets:Vec::new(),
-        }
+            #[cfg(test)]
+            rebuilds:0}
     }
     pub(super) fn interval(&self)->u32{self.interval}
 
@@ -66,6 +70,12 @@ impl SpatialWorkers{
     }
 
     pub(super) fn prepare(&mut self,players:&[Option<Player>],views:&[View],tick:u32,workers:usize){
+        self.prepare_inner(players,views,tick,workers,None);
+    }
+    pub(super) fn prepare_indexed(&mut self,players:&[Option<Player>],views:&[View],tick:u32,workers:usize,spatial:&SpatialIndex){
+        self.prepare_inner(players,views,tick,workers,Some(spatial));
+    }
+    fn prepare_inner(&mut self,players:&[Option<Player>],views:&[View],tick:u32,workers:usize,spatial:Option<&SpatialIndex>){
         assert!(workers>0);
         assert_eq!(players.len(),views.len());
         let reset=self.workers!=workers;
@@ -75,9 +85,24 @@ impl SpatialWorkers{
         // No job list rebuild for movement within the same base cell.
         // Slot reuse in the same cell is also valid: the job is a slot,
         // never an identity, and its new View is initialized by join().
-        for (key,p) in self.keys.iter_mut().zip(players){
-            let now=p.as_ref().map_or(ABSENT,|p|crate::view::spatial_order(p.x,p.y));
-            dirty|=*key!=now;*key=now;
+        if let Some(s)=spatial{
+            let delta=self.indexed_epoch==Some(s.previous_epoch());
+            let update=|slot:usize,key:&mut u32|{
+                let now=s.base_cell(slot).map_or(ABSENT,crate::view::spatial_order_cell);
+                let changed=*key!=now;*key=now;changed
+            };
+            if delta{
+                for &slot in s.changed(){dirty|=update(slot,&mut self.keys[slot]);}
+            }else{
+                for (slot,key) in self.keys.iter_mut().enumerate(){dirty|=update(slot,key);}
+            }
+            self.indexed_epoch=Some(s.epoch());
+        }else{
+            self.indexed_epoch=None;
+            for (key,p) in self.keys.iter_mut().zip(players){
+                let now=p.as_ref().map_or(ABSENT,|p|crate::view::spatial_order(p.x,p.y));
+                dirty|=*key!=now;*key=now;
+            }
         }
         if reset{
             self.cuts.clear();self.cuts.resize(workers-1,END);
@@ -90,6 +115,8 @@ impl SpatialWorkers{
             radix(&self.jobs,&mut self.scratch,0);
             radix(&self.scratch,&mut self.jobs,9);
             Self::publish_ranges(&self.jobs,&self.cuts,&mut self.offsets);
+            #[cfg(test)]
+            {self.rebuilds+=1;}
         }
         if !reset&&tick%self.interval!=0{return;}
         // Previous smoothed measured work hints represent both geometry

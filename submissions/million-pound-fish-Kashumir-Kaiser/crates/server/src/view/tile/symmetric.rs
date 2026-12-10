@@ -23,12 +23,14 @@ impl SymCache{
     pub(super) fn clear(&mut self){
         self.refs.clear();self.matrices.clear();self.words.clear();
     }
+    #[cfg(test)]
+    pub(super) fn count(&self)->usize{self.matrices.len()/2}
 
     #[inline]
     fn plan(c:&TileCache,t:SubjectTile)->Option<GeometryPlan>{
         let cell=t.key as usize%(SIDE*SIDE);
         let i=*c.directory.get(cell)? as usize;
-        c.plans.get(i).map(|p|p.range)
+        c.plans.get(i).filter(|p|p.key as usize==cell).map(|p|p.range)
     }
 
     pub(super) fn rebuild(&mut self,c:&TileCache,grid:&Grid,due:usize){

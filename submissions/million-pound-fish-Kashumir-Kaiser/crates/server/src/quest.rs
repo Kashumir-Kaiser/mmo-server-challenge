@@ -129,7 +129,7 @@ pub fn region(x:f32,y:f32,layer:u8)->Option<u8>{
     }).map(|i|i.id)
 }
 pub fn shop_region(x:f32,y:f32,layer:u8)->Option<u8>{
-    if layer!=3{return None;}
+    if layer!=3||!crate::interaction_map::may(x,y,layer,crate::interaction_map::SHOP){return None;}
     crate::harbor::islands().iter().find(|i|{
         let cx=(i.cx as f32+6.5)*25.;let cy=(i.cy as f32-1.5)*25.;
         (x-cx).hypot(y-cy)<=39.
