@@ -2,6 +2,7 @@
 //! and bulk membership on proven accepted tiles. The streaming scanner is
 //! still the sparse/overflow fallback; no coordinate quantization on edges.
 use super::*;
+mod symmetric;
 
 const NO_PLAN:u32=u32::MAX;
 const MAX_PAIRS:usize=1_048_576;
@@ -27,6 +28,15 @@ impl Default for BulkMode {
     }
 }
 
+pub(super) struct SymMode(pub(super) bool);
+impl Default for SymMode {
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_SYMMETRIC").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TILE_SYMMETRIC={v}; use off or on"),
+        })
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Class { Outside, Full, Shell, Mixed }
 
@@ -84,6 +94,7 @@ pub(super) struct TileCache {
     row_tiles:Vec<usize>,
     words:Vec<TileWord>,
     dense_rows:Vec<u32>,
+    symmetric:symmetric::SymCache,
 }
 impl TileCache {
     pub(super) fn invalidate(&mut self){self.tick=None;}
@@ -96,6 +107,8 @@ impl TileCache {
             if id<DENSE_IDS{self.dense_rows[id as usize]=row as u32;}
         }
     }
+    #[inline]
+    fn dense_row(&self,id:u32)->usize{self.dense_rows.get(id as usize).copied().unwrap_or(NO_PLAN) as usize}
     #[inline]
     fn word_rows(&self,phase:usize,word:usize,mut bits:u64,mut emit:impl FnMut(u32)){
         while bits!=0{
@@ -161,6 +174,11 @@ fn viewer_cell(x:f32,y:f32)->u32 {cell(y)*SIDE as u32+cell(x)}
 impl Grid {
     pub(crate) fn tile_threshold(&self)->usize{self.tile_threshold.0}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
+    pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
+    #[cfg(test)]
+    pub(crate) fn force_tile_symmetric(&mut self,on:bool){self.tile_symmetric=SymMode(on);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn tile_sym_count(&self)->usize{self.tiles.symmetric.count()}
     #[cfg(test)]
     pub(crate) fn force_tile_bulk(&mut self,on:bool){self.tile_bulk=BulkMode(on);self.tiles.invalidate();}
     #[cfg(test)]
@@ -175,7 +193,7 @@ impl Grid {
         if threshold==0{return;}
         let mut c=std::mem::take(&mut self.tiles);
         c.tick=None;
-        c.groups.clear();c.plans.clear();c.pairs.clear();
+        c.groups.clear();c.plans.clear();c.pairs.clear();c.symmetric.clear();
         for (&x,&y) in self.xs.iter().zip(&self.ys) {
             c.groups.entry(viewer_cell(x,y)).and_modify(|e|e.add(x,y))
                 .or_insert_with(||ViewerExtent::new(x,y));
@@ -186,7 +204,7 @@ impl Grid {
             c.groups.clear();c.tick=Some(tick);self.tiles=c;return;
         }
         c.rebuild_subjects(self);
-        if self.tile_bulk.0{c.rebuild_dense_rows(self);}
+        if self.tile_bulk.0||self.tile_symmetric.0{c.rebuild_dense_rows(self);}
         c.directory.resize(SIDE*SIDE,NO_PLAN);
         c.directory.fill(NO_PLAN);
         let due=tick as usize%PHASES;
@@ -224,16 +242,22 @@ impl Grid {
             c.directory[key as usize]=c.plans.len() as u32;
             c.plans.push(TilePlan{range:GeometryPlan{start,end:c.pairs.len(),candidates},extent});
         }
-        c.groups.clear();c.tick=Some(tick);self.tiles=c;
+        c.groups.clear();
+        if self.tile_symmetric.0{
+            let mut symmetric=std::mem::take(&mut c.symmetric);
+            symmetric.rebuild(&c,self,due);
+            c.symmetric=symmetric;
+        }
+        c.tick=Some(tick);self.tiles=c;
     }
 
     #[inline]
-    pub(super) fn tile_geometry(&self,x:f32,y:f32,tick:u32)->Option<(usize,&[TilePair])>{
+    pub(super) fn tile_geometry(&self,x:f32,y:f32,tick:u32)->Option<(usize,usize,&[TilePair])>{
         if self.tile_threshold.0==0||self.tiles.tick!=Some(tick)||self.tiles.plans.is_empty(){return None;}
         let index=self.tiles.directory[viewer_cell(x,y) as usize] as usize;
         let plan=self.tiles.plans.get(index)?;
         if !plan.extent.contains(x,y){return None;}
-        Some((plan.range.candidates,&self.tiles.pairs[plan.range.start..plan.range.end]))
+        Some((plan.range.candidates,plan.range.start,&self.tiles.pairs[plan.range.start..plan.range.end]))
     }
 }
 
@@ -355,10 +379,15 @@ impl View {
     }
 
     pub(super) fn apply_tiles<const COUNT:bool>(&mut self,p:&Player,cold:&[Option<PlayerCold>],
-                                               grid:&Grid,tick:u32,pairs:&[TilePair]){
+                                               grid:&Grid,tick:u32,pair_start:usize,pairs:&[TilePair]){
         let due=tick as usize%PHASES;
         let own_key=(p.id%PHASES as u32)*((SIDE*SIDE) as u32)+viewer_cell(p.x,p.y);
-        for pair in pairs {
+        let viewer_row=if grid.tile_symmetric.0{
+            let r=grid.tiles.dense_row(p.id);
+            if grid.ids.get(r)==Some(&p.id){r}else{usize::MAX}
+        }else{usize::MAX};
+        let viewer_phase=p.id as usize%PHASES;
+        for (offset,pair) in pairs.iter().enumerate() {
             let t=grid.tiles.subjects[pair.tile as usize];
             let phase=t.key as usize/(SIDE*SIDE);
             let r2=if phase==due{24025.}else{2500.};
@@ -368,6 +397,9 @@ impl View {
                 }else{self.bulk_tile::<COUNT>(t,phase,pair.class,grid,due)};
                 if done{continue;}
             }
+            let shared=if pair.class==Class::Mixed&&viewer_row!=usize::MAX{
+                grid.tiles.symmetric.row(pair_start+offset,viewer_phase,viewer_row)
+            }else{None};
             let batch=grid.aoi_batch.0;
             let mut cursor=MaskCursor::new(t.start);
             grid.walk_blocks(t.start,t.end,phase,|mut b|{
@@ -375,7 +407,9 @@ impl View {
                     Class::Full=>{let bits=all_lanes(b.len as usize);b.outer=bits;b.entry=bits;}
                     Class::Shell=>{b.outer=all_lanes(b.len as usize);b.entry=0;}
                     Class::Mixed=>{
-                        if batch!=0&&t.end-t.start>LANES{
+                        if let Some(row)=shared{
+                            (b.outer,b.entry)=symmetric::slice_masks(row,b.base-t.start,b.len as usize);
+                        }else if batch!=0&&t.end-t.start>LANES{
                             (b.outer,b.entry)=cursor.take(b.len as usize,t.end,batch,|a,z|
                                 grid.kernel.masks_wide(&grid.xs[a..z],&grid.ys[a..z],p.x,p.y,r2));
                         }else{grid.classify_block(&mut b,false,p.x,p.y,r2);}

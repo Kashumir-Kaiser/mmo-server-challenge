@@ -713,7 +713,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} tile_aoi_threshold={} tile_bulk={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.tile_threshold(),grid.tile_bulk_name(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} tile_aoi_threshold={} tile_bulk={} tile_symmetric={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.tile_threshold(),grid.tile_bulk_name(),grid.tile_sym_name(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -1498,6 +1498,57 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tile_symmetric_matches_reference_across_ticks(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        // Large tiles straddling near/far thresholds, with dimensions
+        // spanning multiple 64-bit mask words and all subject phases.
+        let n=1152usize;
+        for i in 0..n{w.join(i as u32,peer.clone(),format!("T{i}"));}
+        w.grid.force_cell_bounds(false);
+        w.grid.force_group_aoi(0);
+        w.grid.force_shared(0);
+        w.grid.force_state_count(true);
+        w.grid.force_aoi_batch(64);
+        for mode in ["mask","word-runs"]{
+            if !w.grid.force_membership(mode){continue;}
+            let mut exact:Vec<_>=(0..n).map(|_|View::default()).collect();
+            let mut fast:Vec<_>=(0..n).map(|_|View::default()).collect();
+            let mut matrices=0;
+            for tick in 0..8u32{
+                for (i,p) in w.players.iter_mut().enumerate(){
+                    let p=p.as_mut().unwrap();
+                    let dx=[0.,50.,150.,175.][i/288];
+                    p.x=5000.+dx+(i%23) as f32;
+                    p.y=5001.+(i%17) as f32/2.;
+                    if tick>=4&&i%53==0{p.x+=if tick%2==0{26.}else{-26.};}
+                    p.layer=(i%4) as u8;
+                }
+                w.grid.force_tile_aoi(0);
+                w.grid.rebuild(&w.players,&w.cold);
+                for i in 0..n{
+                    exact[i].events.clear();
+                    exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                }
+                w.grid.force_tile_aoi(4);
+                w.grid.force_tile_bulk(true);
+                w.grid.force_tile_symmetric(true);
+                w.grid.prepare_shared(tick);
+                matrices+=w.grid.tile_sym_count();
+                for i in 0..n{
+                    fast[i].events.clear();
+                    fast[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    assert_eq!(fast[i].runs,exact[i].runs,"runs {mode} {tick} {i}");
+                    assert_eq!(fast[i].events,exact[i].events,"events {mode} {tick} {i}");
+                    assert_eq!(fast[i].tail,exact[i].tail);
+                    assert_eq!(fast[i].state_count,exact[i].state_count);
+                }
+            }
+            assert!(matrices>0,"test must exercise reciprocal geometry");
         }
     }
 

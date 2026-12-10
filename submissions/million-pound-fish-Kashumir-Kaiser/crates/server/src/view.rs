@@ -1603,6 +1603,7 @@ pub struct Grid {
     grouped:GroupGeometry,
     tile_threshold:tile::TileThreshold,
     tile_bulk:tile::BulkMode,
+    tile_symmetric:tile::SymMode,
     tiles:tile::TileCache,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
@@ -3000,8 +3001,8 @@ impl View {
         let candidates=if let Some((candidates,blocks))=grid.shared_geometry(p.x,p.y,tick) {
             for &block in blocks {self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);}
             candidates
-        }else if let Some((candidates,pairs))=grid.tile_geometry(p.x,p.y,tick) {
-            self.apply_tiles::<COUNT>(p,cold,grid,tick,pairs);
+        }else if let Some((candidates,pair_start,pairs))=grid.tile_geometry(p.x,p.y,tick) {
+            self.apply_tiles::<COUNT>(p,cold,grid,tick,pair_start,pairs);
             candidates
         }else if let Some((candidates,blocks))=grid.grouped_geometry(p.x,p.y,tick) {
             for &block in blocks {

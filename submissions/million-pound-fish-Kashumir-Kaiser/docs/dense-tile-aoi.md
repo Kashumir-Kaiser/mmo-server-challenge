@@ -32,3 +32,10 @@ No native compile or official benchmark has been run for this candidate here. Ke
 TIDE_TILE_BULK=steady retains the first tile candidate; partial enables bounded minority enumeration. Full tiles with at most min(64, tile_length/4) fresh IDs update membership by word and enumerate just the new INFO records. Partially retained shells enumerate the smaller of accepted and rejected IDs, sorting only that minority to produce ordered STATE runs. Membership words are published in first-accepted-row order to retain exact LEAVE ordering. Dense stable-ID-to-snapshot-row mapping is refreshed once per eligible tick. Own tiles, sparse IDs/layouts and larger minority sets retain the original path. The scratch row vector is reused from departure processing; no extra per-tile heap allocation is introduced.
 
 Compare TIDE_TILE_AOI=8 TIDE_TILE_BULK=steady against partial on the same fresh server configurations. Also retain TIDE_TILE_AOI=0 as the streaming control. The minority thresholds are experimental, not measured optima. Run the tile_ differential tests; no benchmark result is claimed.
+
+
+## Reciprocal SIMD geometry A/B
+
+TIDE_TILE_SYMMETRIC=off (default) or on. Only distinct reciprocal mixed phase/cell tiles of at least eight rows each and equal radii are eligible. Evaluate the rectangular matrix once with the dispatched wide SIMD kernel, then SWAR-transpose exact entry/outer bitplanes for the reverse view. Individual membership, INFO, LEAVE, and self-exclusion remain independent. Different-radius pairs retain the streaming path. Bounds: 524,288 pair evaluations and 4 MiB of packed mask words per tick, plus up to 16 MiB for pair references at the existing plan cap. Preparation is serial in this candidate: reduced arithmetic does not prove lower end-to-end latency.
+
+Run isolated tests at TIDE_TILE_AOI=8: steady/off, partial/off, steady/on, partial/on. Include TIDE_TILE_AOI=0 as streaming control. Keep official machine, seeds, worker/sender configs, bot binary and hold duration identical. Run tile_ differential tests, including transpose and crossing-word masks. Promote only a matched conformance and five-minute hold winner.
