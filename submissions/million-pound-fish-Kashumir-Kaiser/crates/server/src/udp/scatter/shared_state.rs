@@ -525,6 +525,37 @@ mod tests{
     }
 
     #[test]
+    fn mixed_persistent_plan_uses_new_headers_and_falls_back_at_private_budget() {
+        let count = 3*FIT;
+        let mut rows: Vec<[u8; RECORD]> = (0..7*FIT).map(|i| [i as u8; RECORD]).collect();
+        let seed = [0..3*FIT];
+        let mixed = [0..2*FIT,4*FIT..5*FIT];
+        let mut c = Cache { partial: PartialScatter(true), reuse: ReuseMode::Persistent, ..Cache::default() };
+        assert!(!c.prepare(&rows,&seed,8,count));
+        assert!(c.prepare(&rows,&seed,8,count));
+        c.end_tick();
+        let hdr = (55,27,9,111);
+        let t = tail(9,72);
+        let layout = Layout::for_count(count,&t).unwrap();
+        assert!(c.prepare(&rows,&mixed,9,count));
+        assert_eq!(c.private_blocks,1);
+        let mut queued = CompactPlan::default();
+        queued.fill_shared(hdr,layout,c.plan().unwrap(),&t);
+        let expected = reference(&rows,&mixed,hdr,&t).0;
+        c.end_tick();
+        rows[4*FIT][3] ^= 0xff;
+        let other = [0..2*FIT,5*FIT..6*FIT];
+        c.begin(10,&rows);
+        c.private_blocks = MAX_PRIVATE_BLOCKS;
+        assert!(c.prepare(&rows,&other,10,count));
+        assert!(c.plan().is_none());
+        let next = (12,94,10,36);
+        let nt = tail(10,73);
+        assert_eq!(c.copy_into(Vec::new(),next,layout,&rows,&nt),reference(&rows,&other,next,&nt).0);
+        assert_eq!(queued.materialize(),expected);
+    }
+
+    #[test]
     fn shared_state_rejects_unbounded_fragmentation_and_bad_counts(){
         let records=vec![[0u8;RECORD];1000];
         let runs:Vec<_>=(0..300).map(|i|2*i..2*i+1).collect();

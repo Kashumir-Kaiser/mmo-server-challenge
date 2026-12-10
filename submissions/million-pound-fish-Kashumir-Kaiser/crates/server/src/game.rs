@@ -1936,10 +1936,18 @@ mod tests {
         cached.force_partial_reuse();
         let (mut a,mut b)=(View::default(),View::default());
         let mut hit_after_move = false;
+        let mut known = std::collections::BTreeSet::new();
         for tick in 0..24 {
+            if tick == 11 {
+                world.event(NetEv::Close { conn: 26 });
+                world.join(2000,peer.clone(),"Replacement".into());
+            }
             for (slot,p) in world.players.iter_mut().flatten().enumerate() {
                 p.x = if slot < 8 { 5001.0 } else { 5050.0 + (slot % 7) as f32 };
                 p.y = 5001.0;
+                p.layer = ((tick as usize + slot) % 4) as u8;
+                if slot == 0 && tick >= 17 { p.x += 25.0; }
+                if slot == 27 { p.x = 5149.0 + (tick % 10) as f32; }
                 if slot == 24 { p.x = if tick % 2 == 0 {5050.0} else {5054.0}; }
             }
             let p=world.players[0].as_ref().unwrap();
@@ -1949,6 +1957,41 @@ mod tests {
                 view.events.clear();
                 view.build(p,&world.cold,grid,tick);
             }
+            let previous = known.clone();
+            let mut expected = std::collections::BTreeSet::new();
+            known.retain(|id: &u32| id % 4 != tick % 4);
+            for other in world.players.iter().flatten().filter(|q| q.id != p.id) {
+                let dx = other.x - p.x;
+                let dy = other.y - p.y;
+                let d = dx*dx + dy*dy;
+                let visible = if other.id % 4 == tick % 4 {
+                    d <= 22500.0 || (previous.contains(&other.id) && d <= 24025.0)
+                } else { d <= 2500.0 };
+                if visible { expected.insert(other.id); known.insert(other.id); }
+            }
+            let mut actual = std::collections::BTreeSet::new();
+            for row in b.runs.iter().flat_map(|r| r.clone()) {
+                let id = u32::from_le_bytes(cached.wire[row][..4].try_into().unwrap());
+                assert!(actual.insert(id), "duplicate STATE at tick {tick}");
+            }
+            assert_eq!(actual,expected);
+            let mut joins = std::collections::BTreeSet::new();
+            let mut leaves = std::collections::BTreeSet::new();
+            for_each_frame(&b.events,|op,body| {
+                match op {
+                    S_INFO => { assert!(joins.insert(u32::from_le_bytes(body[..4].try_into().unwrap()))); }
+                    S_LEAVE => {
+                        assert_eq!(body.len(),6+4*usize::from(u16::from_le_bytes(body[4..6].try_into().unwrap())));
+                        for bytes in body[6..].chunks_exact(4) {
+                            assert!(leaves.insert(u32::from_le_bytes(bytes.try_into().unwrap())));
+                        }
+                    }
+                    _ => panic!("unexpected view event {op}"),
+                }
+                true
+            }).unwrap();
+            assert_eq!(joins,known.difference(&previous).copied().collect());
+            assert_eq!(leaves,previous.difference(&known).copied().collect());
             assert_eq!(a.events,b.events);
             assert_eq!(a.runs,b.runs);
             assert_eq!(a.state_count,b.state_count);
@@ -2811,6 +2854,26 @@ mod tests {
         }
         assert_eq!(probe.views[0].events, control.views[0].events);
         assert_eq!(probe.rng.f64().to_bits(), control.rng.f64().to_bits());
+        probe.views[1].events.clear();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut received = false;
+        while !received && Instant::now() < deadline {
+            probe.simulate();
+            for_each_frame(&probe.views[1].events, |op,body| {
+                if op == 0xb1 {
+                    let message: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    received |= message["type"] == "safety_board" && message["request"] == 1;
+                }
+                true
+            }).unwrap();
+            if !received { std::thread::sleep(Duration::from_millis(1)); }
+        }
+        assert!(received, "extension worker did not return its request");
+        let extension = probe.views[1].events.clone();
+        probe.grid.rebuild(&probe.players,&probe.cold);
+        probe.grid.prepare_shared(probe.tick);
+        probe.views[1].build(probe.players[1].as_ref().unwrap(),&probe.cold,&probe.grid,probe.tick);
+        assert!(probe.views[1].events.starts_with(&extension));
     }
 
     #[test]

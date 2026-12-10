@@ -175,7 +175,7 @@ theorem coalesce_records {α : Type} (left right : List α) (encode : α → Lis
 def packetRoom (reliable tail : Nat) := 1400 - (21 + 9 + reliable + tail)
 
 theorem with_headers_fits (reliable tail records : Nat)
-    (prefix : 21 + 9 + reliable + tail ≤ 1400)
+    (headersFit : 21 + 9 + reliable + tail ≤ 1400)
     (fits : records ≤ packetRoom reliable tail / 13) :
     21 + 9 + reliable + tail + 13 * records ≤ 1400 := by
   unfold packetRoom at fits
@@ -221,5 +221,106 @@ theorem ack_at_rest {α : Type} (position : α) (seq : Nat) :
     ((position,seq) : α × Nat).1 = position ∧
     ((position,seq) : α × Nat).2 = seq := ⟨rfl,rfl⟩
 
+
+/-- Geometry::prepare compares the full ordered rows, including IDs and
+    coordinate bits, before carrying a word revision to its new location. -/
+def newEpoch {α : Type} [DecidableEq α] (before after : α) (old clock : Nat) :=
+  if before = after then old else clock
+
+theorem two_word_guard {α : Type} [DecidableEq α]
+    (a b a' b' : α) (ra rb clock : Nat) (fresh : max ra rb < clock)
+    (hit : max (newEpoch a a' ra clock) (newEpoch b b' rb clock) = max ra rb) :
+    a = a' ∧ b = b' := by
+  by_cases ha : a = a' <;> by_cases hb : b = b'
+  · exact ⟨ha,hb⟩
+  · simp [newEpoch,ha,hb] at hit
+    omega
+  · simp [newEpoch,ha,hb] at hit
+    omega
+  · simp [newEpoch,ha,hb] at hit
+    omega
+
+theorem word_guard_masks {α β κ : Type} [DecidableEq α]
+    (kernel : κ → α → α → β) (viewer : κ) (a b a' b' : α)
+    (ra rb clock : Nat) (fresh : max ra rb < clock)
+    (hit : max (newEpoch a a' ra clock) (newEpoch b b' rb clock) = max ra rb) :
+    kernel viewer a b = kernel viewer a' b' := by
+  obtain ⟨ha,hb⟩ := two_word_guard a b a' b' ra rb clock fresh hit
+  rw [ha,hb]
+
+/-- Per-recipient headers are fresh even when an older frame block is resident.
+    The record bytes are owned by the queued plan until consumption. -/
+def replaceHeader (oldHeader currentHeader payload : List UInt8) :=
+  currentHeader ++ (oldHeader ++ payload).drop oldHeader.length
+
+theorem persistent_frame (oldHeader currentHeader cached current : List UInt8)
+    (validated : cached = current) :
+    replaceHeader oldHeader currentHeader cached = currentHeader ++ current := by
+  simp [replaceHeader,validated]
+
+/-- Ordered scatter iovecs can be combined without changing a datagram's bytes. -/
+def packet (data state records padding tail : List UInt8) : List UInt8 :=
+  data ++ state ++ records ++ padding ++ tail
+
+theorem scatter_packet (data oldState state cached current padding tail : List UInt8)
+    (validated : cached = current) :
+    data ++ replaceHeader oldState state cached ++ padding ++ tail =
+    packet data state current padding tail := by
+  rw [persistent_frame oldState state cached current validated]
+  simp [packet,List.append_assoc]
+
+def consentLayer (layer valid free unlocked : Bool) : Bool :=
+  layer && valid && (free || unlocked)
+
+theorem free_only_account (layer valid free : Bool) :
+    consentLayer layer valid free false = (layer && valid && free) := by
+  cases layer <;> cases valid <;> cases free <;> rfl
+
+/-- Determinism of the seeded generator is sufficient when joins and period
+    broadcasts both read the same oracle; no second RNG consumes the seed. -/
+def periods {α : Type} (advance : α → α) : Nat → α → α
+  | 0, state => state
+  | n+1, state => advance (periods advance n state)
+
+theorem hotspot_same_oracle {α : Type} (advance : α → α) (seed : α) (period : Nat) :
+    periods advance (period+1) seed = advance (periods advance period seed) := rfl
+
+theorem mandatory_near (entry keep due : Bool) (withinEntry : entry = true)
+    (withinKeep : keep = true) (known : Bool) :
+    (transition ⟨true,false,due,true,entry,keep⟩ known).emit = true := by
+  subst entry
+  subst keep
+  cases due <;> cases known <;> rfl
+
+/-- Applying the same loss selection to equal datagrams produces equal
+    observations, including missing unreliable STATE packets. -/
+theorem same_loss_trace {α : Type} (optimized scalar : List α) (h : optimized = scalar)
+    (received : List Nat) :
+    received.filterMap (fun i => optimized[i]?) =
+    received.filterMap (fun i => scalar[i]?) := by rw [h]
+
+theorem future_reliable_waits (expected later : Nat) (future : expected < later) :
+    receive expected later = (expected,false) := by
+  have h : later ≠ expected := by omega
+  simp [receive,h]
+
+theorem retry_delivers_expected (expected : Nat) :
+    receive expected expected = (expected+1,true) := by simp [receive]
+
+/-- A bounded cache can always return its reference implementation. -/
+def fallback {α : Type} (candidate : Option α) (scalar : α) := candidate.getD scalar
+theorem exhaustion_exact {α : Type} (scalar : α) : fallback none scalar = scalar := rfl
+
+theorem wrap_nonzero (cursor : Nat) : 0 < 1 + cursor % 4294967295 := by omega
+
+def nextPos {α : Type} (step : α → α) (p : α) (n : Nat) := periods step n p
+
+theorem sleeping_all_observations {α : Type} (step : α → α) (p : α)
+    (fixed : step p = p) (n : Nat) : nextPos step p n = p := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    change step (nextPos step p n) = p
+    rw [ih,fixed]
 
 end MpfFanout
