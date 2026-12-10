@@ -713,7 +713,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} tile_aoi_threshold={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.tile_threshold(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -1496,6 +1496,61 @@ mod tests {
                         assert_eq!(cached[i].runs,exact[i].runs);
                         assert_eq!(cached[i].tail,exact[i].tail);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_join_preserves_dense_views_across_movement_and_sparse_ids(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 0..520u32{
+            if i==512{w.next_id=65_536;}
+            w.join(i,peer.clone(),format!("Test{i}"));
+        }
+        w.grid.force_cell_bounds(false);
+        w.grid.force_shared(0);
+        w.grid.force_group_aoi(0);
+        w.grid.force_state_count(true);
+        for mode in ["lanes","mask","grouped","word","word-runs"]{
+            if !w.grid.force_membership(mode){continue;}
+            let mut exact:Vec<_>=(0..32).map(|_|View::default()).collect();
+            let mut tiled:Vec<_>=(0..32).map(|_|View::default()).collect();
+            for tick in 0..20u32{
+                w.grid.force_aoi_batch(if tick%2==0{0}else{64});
+                for (i,p) in w.players.iter_mut().enumerate(){
+                    let p=p.as_mut().unwrap();
+                    let origin=if tick<12{5000.}else{9820.};
+                    if i<32{
+                        p.x=origin+1.+(i%8) as f32*2.5;
+                        p.y=5001.+(i/8) as f32*4.;
+                    }else{
+                        // Dense complete cells plus crossing near, entry,
+                        // retention and world-edge boundaries.
+                        let d=match (i/64)%7{0=>5.,1=>25.,2=>50.,3=>145.,4=>150.,5=>155.,_=>180.};
+                        p.x=(origin+d+(i%13) as f32/4.-tick as f32/8.).clamp(0.,10000.);
+                        p.y=5002.+(i%11) as f32/4.;
+                    }
+                    p.layer=(i%4) as u8;
+                }
+                w.grid.force_tile_aoi(0);
+                w.grid.rebuild(&w.players,&w.cold);
+                for i in 0..32{
+                    exact[i].events.clear();
+                    exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                }
+                w.grid.force_tile_aoi(4);
+                w.grid.prepare_shared(tick);
+                assert!(w.grid.tile_plan_count()>0);
+                assert!(w.grid.tile_bulk_ready());
+                for i in 0..32{
+                    tiled[i].events.clear();
+                    tiled[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    assert_eq!(tiled[i].runs,exact[i].runs,"runs {mode} {tick} {i}");
+                    assert_eq!(tiled[i].events,exact[i].events,"events {mode} {tick} {i}");
+                    assert_eq!(tiled[i].tail,exact[i].tail);
+                    assert_eq!(tiled[i].state_count,exact[i].state_count);
                 }
             }
         }

@@ -1,0 +1,27 @@
+# Dense visibility tile join — phase 1 candidate
+
+Target: official AWS c6in.2xlarge, 8 vCPU, 16 GB, 20 Hz. Official baseline commit 01488bf, seed 739538577: 9,000-player five-minute pass (p95 27 ms, p99 57 ms); 10,000-player hold failed p99 978 ms. Maintain exact 50-unit every-tick and 150/155-unit phased entry/retention semantics. Never change gameplay, cadence, visibility radius or bot treatment.
+
+## A/B controls
+
+- `TIDE_TILE_AOI=0`: unchanged streaming reference (default).
+- `TIDE_TILE_AOI=4`, `8`, `16`: density-adaptive tile join. Start with 8.
+- Keep `TIDE_SHARED_AOI=0 TIDE_GROUP_AOI=0 TIDE_CELL_BOUNDS=off` for isolated comparisons.
+- Compare `TIDE_AOI_BATCH=0` versus 64 and `TIDE_AOI=avx2` versus avx512 if supported by the actual machine. Do not assume AVX-512 wins.
+- Keep identical worker/sender/socket configuration, seed, game terrain, bot binary and fresh-server hold on both sides. Do not promote by ramp alone.
+
+The candidate builds occupied phase/cell subject extents and per-cell viewer extents once per tick. A direct indexed viewer-plan directory avoids hashing in the hot viewer scan. Union coordinate windows are conservative; AABB-to-AABB bounds classify tile pairs as rejected, accepted, retention-shell, or mixed. Fully classified tiles do not load subject coordinates during per-view fanout. Only mixed tiles use the existing exact f32 SIMD kernel. Accepted dense tiles compress stable IDs into membership words in first-touch order; steady-state all-known tiles use bulk word updates and one STATE run, while newly visible IDs, sparse IDs, self tiles, inefficient word summaries and non-dense layouts use the original membership machinery. A shell with no known IDs is skipped. The sparse viewer path and overflow path remain unchanged. Fixed caps: 16,384 plans and 1,048,576 tile pairs.
+
+## Validation
+
+From repository root:
+
+```sh
+entry=submissions/million-pound-fish-Kashumir-Kaiser
+cargo test --release --locked --manifest-path "$entry/Cargo.toml" -p tide-server tile_
+cargo build --release --locked --manifest-path "$entry/Cargo.toml" -p tide-server
+```
+
+Run matched conformance, ramp, and 300-second holds at 9k, 10k, 12k, 16k and 20k when the preceding level passes. Compare fanout and grid p99 as well as tick arrival p99, input latency, visibility, missed ticks, and actual bytes/player/s. Log actual CPU model, SMT sibling mapping and network/sender saturation. The new preparation cost belongs in the grid/tick budget; a faster viewer scan alone is not success.
+
+No native compile or official benchmark has been run for this candidate here. Keep the default reference until a matched hold proves the candidate. Symmetric pair evaluation, shared output packet plans and further persistent CPU work remain separate phases.

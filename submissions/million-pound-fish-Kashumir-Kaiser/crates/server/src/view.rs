@@ -5,6 +5,8 @@ use std::collections::{HashMap,HashSet};
 use std::sync::Arc;
 use tide::proto::*;
 
+mod tile;
+
 const SIDE: usize = 400;
 const PHASES: usize = 4;
 // Conservative cell-pair bounds. Authoritative coordinates are finite
@@ -1599,6 +1601,8 @@ pub struct Grid {
     shared:SharedGeometry,
     group_threshold:GroupThreshold,
     grouped:GroupGeometry,
+    tile_threshold:tile::TileThreshold,
+    tiles:tile::TileCache,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
     word_run_layout:WordRunLayout,
@@ -1892,7 +1896,7 @@ impl Grid {
     fn rebuild_rows<'a>(&mut self,players:&'a[Option<Player>],cold:&[Option<PlayerCold>],
                        live:impl Iterator<Item=(usize,&'a Player)>+Clone,live_count:Option<usize>) {
         debug_assert_eq!(players.len(),cold.len());
-        self.shared.tick=None;self.grouped.tick=None;
+        self.shared.tick=None;self.grouped.tick=None;self.tiles.invalidate();
         let mut unchanged=false;
         // Only a valid, already published incremental/persistent grid
         // has the exact old prefixes required by the delta journal.
@@ -2687,6 +2691,7 @@ impl Grid {
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         self.prepare_exact(tick);
         self.prepare_grouped(tick);
+        self.prepare_tiles(tick);
     }
     fn prepare_exact(&mut self,tick:u32) {
         let threshold=self.shared_threshold.0;
@@ -2993,6 +2998,9 @@ impl View {
         let due=tick as usize%PHASES;
         let candidates=if let Some((candidates,blocks))=grid.shared_geometry(p.x,p.y,tick) {
             for &block in blocks {self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);}
+            candidates
+        }else if let Some((candidates,pairs))=grid.tile_geometry(p.x,p.y,tick) {
+            self.apply_tiles::<COUNT>(p,cold,grid,tick,pairs);
             candidates
         }else if let Some((candidates,blocks))=grid.grouped_geometry(p.x,p.y,tick) {
             for &block in blocks {
