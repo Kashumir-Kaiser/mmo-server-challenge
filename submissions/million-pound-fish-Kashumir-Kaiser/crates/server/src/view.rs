@@ -1604,6 +1604,7 @@ pub struct Grid {
     tile_threshold:tile::TileThreshold,
     tile_bulk:tile::BulkMode,
     tile_symmetric:tile::SymMode,
+    tile_state_order:tile::StateOrder,
     tiles:tile::TileCache,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
@@ -2921,6 +2922,14 @@ impl View {
     #[inline]
     fn apply_geometry<const COUNT:bool>(&mut self,self_id:u32,cold:&[Option<PlayerCold>],grid:&Grid,
                       tick:u32,block:GeometryBlock) {
+        self.apply_geometry_mode::<COUNT,true>(self_id,cold,grid,tick,block);
+    }
+    // Fully accepted shared prefix tiles already have their output
+    // runs published in the viewer-cell plan. Keep original membership
+    // and reliable event processing, but do not rebuild those runs.
+    #[inline]
+    fn apply_geometry_mode<const COUNT:bool,const EMIT:bool>(&mut self,self_id:u32,
+                      cold:&[Option<PlayerCold>],grid:&Grid,tick:u32,block:GeometryBlock) {
         let GeometryBlock{base,len,phase,outer,entry,use_group}=block;
         let phase=phase as usize;
         let end_at=base+len as usize;
@@ -2945,7 +2954,7 @@ impl View {
                 if fresh {
                     grid.append_info(cold,i,&mut self.events);
                 }
-                append_run(&mut self.runs,i,i+1);
+                if EMIT{append_run(&mut self.runs,i,i+1);}
                 if COUNT{self.state_count+=1;}
             }
         } else {
@@ -2976,7 +2985,7 @@ impl View {
                 let i = base + lane;
                 grid.append_info(cold,i,&mut self.events);
             }
-            append_mask(&mut self.runs,base,visible);
+            if EMIT{append_mask(&mut self.runs,base,visible);}
             if COUNT{self.state_count+=visible.count_ones() as usize;}
         }
     }
@@ -3001,8 +3010,8 @@ impl View {
         let candidates=if let Some((candidates,blocks))=grid.shared_geometry(p.x,p.y,tick) {
             for &block in blocks {self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);}
             candidates
-        }else if let Some((candidates,pair_start,pairs))=grid.tile_geometry(p.x,p.y,tick) {
-            self.apply_tiles::<COUNT>(p,cold,grid,tick,pair_start,pairs);
+        }else if let Some((candidates,pair_start,pairs,common))=grid.tile_geometry(p.x,p.y,tick) {
+            self.apply_tiles::<COUNT>(p,cold,grid,tick,pair_start,pairs,common);
             candidates
         }else if let Some((candidates,blocks))=grid.grouped_geometry(p.x,p.y,tick) {
             for &block in blocks {

@@ -27,3 +27,10 @@ Correctness tests:
 cargo test --release --locked --manifest-path submissions/million-pound-fish-Kashumir-Kaiser/Cargo.toml -p tide-server shared_state_
 
 Tests compare contiguous and scatter bytes to the original Packer, >32 total runs, separate tail packets, partial frame matches, cache invalidation, and exact rejection of excessive fragmentation. Native compile and official benchmark not run for this candidate here.
+
+
+## Align common prefixes without changing visibility
+
+TIDE_TILE_STATE_ORDER=reference (default) or common-first. The tile plan precomputes the ordered runs of every provably full tile except the viewer's own spatial cell (all phases excluded). This prefix is identical for every viewer in that plan, regardless of identity or previous membership. Copy the shared run list once and suppress its per-view run construction; process membership and reliable INFO/LEAVE in original order. Append uncertain, retention-shell and own-cell STATE records afterward. The output record order changes intentionally, but every record, cadence, INFO-before-first-STATE requirement, departure timing, TICK_END and packet count are preserved. CORE.md does not require sorting of STATE records. Exact/group/sparse paths retain their original order.
+
+This avoids a one-record self hole or mixed boundary changing all subsequent packet boundaries. If C records are provably common, floor(C/105) complete STATE frames have identical keys across viewers. The exact-framed cache may now reuse those blocks even when every client's suffix is unique. Remaining partial-hit views use the contiguous backend. Extra common run storage is bounded by the tile-pair plan cap; no new per-view scratch allocation. Test common-first independently from the frame cache, and compare tile-common-copy and tile-common-scatter against the matching tile-aoi control. Validate state sets and byte-identical reliable events across movement and all phases, not byte-identical STATE ordering. The common-first flag is intentionally off until the official hold and conformance verify it.

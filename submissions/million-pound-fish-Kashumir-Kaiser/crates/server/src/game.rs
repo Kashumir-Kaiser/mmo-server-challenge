@@ -713,7 +713,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
-        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} tile_aoi_threshold={} tile_bulk={} tile_symmetric={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.tile_threshold(),grid.tile_bulk_name(),grid.tile_sym_name(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
+        eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} tile_aoi_threshold={} tile_bulk={} tile_symmetric={} tile_state_order={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.tile_threshold(),grid.tile_bulk_name(),grid.tile_sym_name(),grid.tile_state_order_name(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
@@ -1495,6 +1495,66 @@ mod tests {
                         assert_eq!(cached[i].events,exact[i].events,"mode={mode} bounds={bounds} tick={tick} viewer={i}");
                         assert_eq!(cached[i].runs,exact[i].runs);
                         assert_eq!(cached[i].tail,exact[i].tail);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_common_first_preserves_state_set_reliable_order_and_shared_prefix(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 0..640u32{w.join(i,peer.clone(),format!("T{i}"));}
+        w.grid.force_cell_bounds(false);
+        w.grid.force_group_aoi(0);
+        w.grid.force_shared(0);
+        w.grid.force_state_count(true);
+        w.grid.force_tile_aoi(4);
+        for mode in ["lanes","mask","word-runs"]{
+            if !w.grid.force_membership(mode){continue;}
+            for bulk in [false,true]{
+                w.grid.force_tile_bulk(bulk);
+                let mut exact:Vec<_>=(0..32).map(|_|View::default()).collect();
+                let mut fast:Vec<_>=(0..32).map(|_|View::default()).collect();
+                for tick in 0..12u32{
+                    for (i,p) in w.players.iter_mut().enumerate(){
+                        let p=p.as_mut().unwrap();
+                        p.y=5001.+(i%7) as f32/4.;
+                        p.x=if i<32{5001.+(i%8) as f32/4.}
+                        else if i<320{5026.+(i%9) as f32/8.}
+                        else if i<420{5049.+(i%11) as f32/4.}
+                        else if i<550{5148.+(i%17) as f32/4.}
+                        else{5300.+(i%17) as f32/8.};
+                        if i>=320&&i%37==0&&tick%3==0{p.x+=25.;}
+                        p.layer=(i%4) as u8;
+                    }
+                    w.grid.force_tile_state_order(false);
+                    w.grid.rebuild(&w.players,&w.cold);
+                    w.grid.prepare_shared(tick);
+                    for i in 0..32{
+                        exact[i].events.clear();
+                        exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    }
+                    w.grid.force_tile_state_order(true);
+                    w.grid.prepare_shared(tick);
+                    let mut prefix:Option<Vec<usize>>=None;
+                    for i in 0..32{
+                        fast[i].events.clear();
+                        let p=w.players[i].as_ref().unwrap();
+                        fast[i].build(p,&w.cold,&w.grid,tick);
+                        let common=w.grid.tile_common_count(p.x,p.y,tick);
+                        assert!(common>=210,"test must exercise several shared frames");
+                        let mut got:Vec<_>=fast[i].runs.iter().flat_map(|r|r.clone()).collect();
+                        let common_rows=got[..common].to_vec();
+                        if let Some(expected)=prefix.as_ref(){assert_eq!(&common_rows,expected);}
+                        else{prefix=Some(common_rows);}
+                        let mut want:Vec<_>=exact[i].runs.iter().flat_map(|r|r.clone()).collect();
+                        got.sort_unstable();want.sort_unstable();
+                        assert_eq!(got,want,"state set {mode} {bulk} {tick} {i}");
+                        assert_eq!(fast[i].events,exact[i].events,"event order {mode} {bulk} {tick} {i}");
+                        assert_eq!(fast[i].tail,exact[i].tail);
+                        assert_eq!(fast[i].state_count,exact[i].state_count);
                     }
                 }
             }
