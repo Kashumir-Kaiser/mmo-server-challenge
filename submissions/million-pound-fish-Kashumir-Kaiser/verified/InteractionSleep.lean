@@ -176,4 +176,36 @@ theorem quiet_journal_reuse {α : Type} (old now : Nat → α)
   funext i
   exact complete i (empty i)
 
+-- Geometry is fixed for a subject over the four-phase cycle.
+-- A due refresh admits all entry members and retains only known
+-- members inside the keep radius. Near members are a subset of entry.
+def refreshKnown (entry keep known : Bool) : Bool :=
+  entry || (keep && known)
+def nearKnown (near known : Bool) : Bool := near || known
+
+theorem due_membership_fixed_point (entry keep known : Bool) :
+    refreshKnown entry keep (refreshKnown entry keep known) =
+      refreshKnown entry keep known := by
+  cases entry <;> cases keep <;> cases known <;> decide
+
+theorem near_after_due_fixed_point (near entry keep known : Bool)
+    (inside : near = true → entry = true) :
+    nearKnown near (refreshKnown entry keep known) =
+      refreshKnown entry keep known := by
+  cases near <;> cases entry <;> cases keep <;> cases known <;>
+    simp_all [nearKnown, refreshKnown]
+
+-- If all subjects of all four phases have reached their fixed points,
+-- applying a subset of those identity transitions preserves the state.
+theorem warm_phase_reuse (old next : Nat → Bool)
+    (fixed : ∀ i, next i = old i) : next = old := by
+  funext i
+  exact fixed i
+
+-- Rebasing a local row segment preserves each relative index when all
+-- cells between the segment's first and last cell are unchanged.
+theorem relative_run_offset (oldBase newBase offset lane : Nat) :
+    (oldBase + offset + lane) - oldBase =
+      (newBase + offset + lane) - newBase := by omega
+
 end MpfSleep

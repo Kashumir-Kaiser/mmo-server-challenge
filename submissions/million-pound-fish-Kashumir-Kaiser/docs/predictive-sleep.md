@@ -212,3 +212,59 @@ Integer Lean lemmas specify directional bound and journal completeness;
 actual hook coverage, native float refinement and runtime testing remain
 separate obligations. Native differential tests and Lean verification
 were not executable in the editing environment.
+
+
+## Phase 5: fixed-point local visibility membership
+
+TIDE_VIEW_REUSE=off (control) or stationary. The threshold baseline
+is unchanged. This is independent of spatial-event and temporal-mask
+modes; it targets repeated membership, departures and run construction,
+not only geometry.
+
+The complete ordered (stable ID, exact x bits, exact y bits) sequence
+of each occupied phase/cell is compared against the previous snapshot.
+Changes invalidate all neighborhoods in a conservative 7x7 region of
+100-unit coarse cells. The 155-unit radius, padded 25-unit cell bounds
+and all four phases are covered. A distant move, offset shift, seq,
+layer or role change does not invalidate local geometry. More than 128
+distinct changed coarse cells trigger cheap global invalidation instead
+of a large union-paint operation. Revision checks are exact counters,
+not probabilistic hashes.
+
+After four quiet snapshots, eligible dense tile viewers warm all four
+due phases using the normal membership implementation. For fixed
+geometry, a due refresh is K' = E union (K intersect O), where E is
+entry and O is retention. This is idempotent; near is a subset of E,
+so subsequent near ticks cannot introduce a new member. Once warmed,
+a cached due-phase plan can skip the whole geometry scan, membership
+updates, scratch clearing, set difference and swap. Still emit ALL
+current STATE rows and a freshly encoded TICK_END; previously queued
+INFO/gameplay events remain untouched. Local coordinate/identity
+changes, missing snapshots, viewer identity/position changes or loss of
+tile eligibility reset warm-up. Only dense membership without sparse
+known IDs is supported; other modes retain the exact original path.
+Shared/grouped geometry must be off, as in the threshold profile.
+
+Plans retain row-relative segments and cache current absolute offsets.
+If the layout epoch changes elsewhere, rebase through a shared direct
+cell-start directory and merge runs in the original order. The directory
+uses 2.56 MB, writes only occupied cell starts on layout changes, and
+validates the current key before use. A segment never
+crosses a phase row; intervening local cells are part of the same
+unchanged neighborhood. No cached payload or client state. Up to 128
+segments per due phase, four phases per eligible ID below 65,536,
+16 bytes per segment (8 KiB max raw segments per cached viewer).
+An overflowed phase falls back for the entire current revision.
+Allocated vectors are retained across invalidation to avoid repeated
+allocation churn. Large/mixed crowds may exceed the cap; no
+performance claim for this case. Geometry comparison costs an extra
+linear pass plus shared 100x100 revision arrays. Compare memory and
+hotspot-transition p99 as well as steady-state p99.
+
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_VIEW_REUSE=stationary
+
+Native differential tests cover local churn, distant row shifts, phase
+rotation, both STATE orders, and changing wire flags/seq. The added
+Lean lemmas express the membership fixed point and relative offset
+property; native refinement and compilation/proof execution remain
+unverified in the editing environment.

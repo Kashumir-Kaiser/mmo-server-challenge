@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tide::proto::*;
 
 mod tile;
+mod reuse;
 
 const SIDE: usize = 400;
 const PHASES: usize = 4;
@@ -1646,6 +1647,8 @@ pub struct Grid {
     tile_state_order:tile::StateOrder,
     tile_preparation:tile::Preparation,
     tile_horizon:tile::HorizonMode,
+    view_reuse:reuse::Mode,
+    reuse_geometry:reuse::Geometry,
     tiles:tile::TileCache,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
@@ -1678,6 +1681,14 @@ impl Grid {
         }, self.membership.name())
     }
 
+    pub(crate) fn view_reuse_name(&self)->&'static str{self.view_reuse.name()}
+    #[cfg(test)]
+    pub(crate) fn force_view_reuse(&mut self,on:bool){
+        self.view_reuse=reuse::Mode::force(on);
+        self.reuse_geometry.invalidate();
+    }
+    #[cfg(test)]
+    pub(crate) fn neighborhood_revision(&self,x:f32,y:f32)->u64{self.reuse_geometry.revision(x,y)}
     pub(crate) fn aoi_batch_size(&self)->usize{self.aoi_batch.0}
     pub(crate) fn counts_state(&self)->bool{self.state_count.0}
     #[cfg(test)]
@@ -1955,7 +1966,7 @@ impl Grid {
         let event_source=if self.incremental_mode==IncrementalMode::Reuse&&matches!(self.record_mode,GridRecord::Incremental){spatial}else{None};
         let event_delta=event_source.filter(|s|self.structural_ready&&self.spatial_epoch==Some(s.previous_epoch()));
         self.spatial_epoch=event_source.map(SpatialIndex::epoch);
-        self.shared.tick=None;self.grouped.tick=None;self.tiles.invalidate();
+        self.shared.tick=None;self.grouped.tick=None;self.tiles.invalidate();self.reuse_geometry.invalidate();
         let mut unchanged=false;
         // Only a valid, already published incremental/persistent grid
         // has the exact old prefixes required by the delta journal.
@@ -2766,12 +2777,20 @@ pub struct View {
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) state_count:usize,
     pub tail: Vec<u8>,
+    reuse_plans:Option<Box<reuse::Plans>>,
+    #[cfg(test)]
+    pub(crate) reuse_hits:usize,
 }
 impl Grid {
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         self.prepare_exact(tick);
         self.prepare_grouped(tick);
         self.prepare_tiles(tick);
+        if self.view_reuse.enabled(){
+            let mut geometry=std::mem::take(&mut self.reuse_geometry);
+            geometry.prepare(self,tick);
+            self.reuse_geometry=geometry;
+        }
     }
     fn prepare_exact(&mut self,tick:u32) {
         let threshold=self.shared_threshold.0;
@@ -3081,6 +3100,16 @@ impl View {
         self.runs.clear();
         self.state_count=0;
         self.tail.clear();
+        if grid.view_reuse.enabled(){
+            if let Some(candidates)=self.reuse_begin::<COUNT>(p,grid,tick){
+                // Membership is already at the fixed point. Only
+                // current snapshot STATE runs and TICK_END are reused/
+                // emitted; pending reliable gameplay events are intact.
+                self.write_tail(p,tick);
+                debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
+                return candidates;
+            }
+        }
         self.due_next.clear();
         self.left.clear();
         let due=tick as usize%PHASES;
@@ -3107,11 +3136,16 @@ impl View {
             for id in ids { self.events.u32(*id); }
             end(&mut self.events, at);
         }
+        if grid.view_reuse.enabled(){self.reuse_finish::<COUNT>(p,grid,tick,candidates);}
+        self.write_tail(p,tick);
+        debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
+        candidates
+    }
+    #[inline]
+    fn write_tail(&mut self,p:&Player,tick:u32){
         let at = begin(&mut self.tail, S_TICK_END);
         self.tail.u32(tick).u32(p.seq).f32(p.x).f32(p.y).u8(p.flags()).u8(p.layer);
         end(&mut self.tail, at);
-        debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
-        candidates
     }
 }
 

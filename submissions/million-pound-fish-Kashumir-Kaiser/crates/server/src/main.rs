@@ -25,6 +25,7 @@
 //!   TIDE_WORD_FAST off (default) or on (shortcut redundant BMI2 bit mappings)
 //!   TIDE_MEM_STORAGE dense (default), indexed, adaptive, window, tagged, ranked, or ranked-adaptive
 //!   TIDE_MEM_DEPARTURES reference (default) or direct (layout-specialized set difference)
+//!   TIDE_VIEW_REUSE off (default) or stationary (bounded local fixed-point membership and current STATE runs)
 //!   TIDE_CELL_BOUNDS off (default), on (cell bands), or subcell (tighter 5-unit bands)
 //!   TIDE_MOVEMENT specialized (default), reference, table, cached, region, or certified (collision-free movement horizon)
 //!   TIDE_SIM_ITER scan (default), active, adaptive, sleeping, parallel, simd, simd-parallel, persistent, or persistent-parallel

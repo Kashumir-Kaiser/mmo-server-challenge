@@ -749,7 +749,7 @@ impl World {
         let world_index=WorldIndexMode::configured();
         eprintln!("world identity index={world_index:?}");
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
-        eprintln!("movement={} tile_preparation={} tile_horizon={}",movement.name(),grid.tile_preparation_name(),grid.tile_horizon_name());
+        eprintln!("movement={} tile_preparation={} tile_horizon={} view_reuse={}",movement.name(),grid.tile_preparation_name(),grid.tile_horizon_name(),grid.view_reuse_name());
         Self {
             tick: 0,
             rng: SplitMix64(
@@ -1656,6 +1656,75 @@ mod tests {
                         assert_eq!(cached[i].tail,exact[i].tail);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stationary_membership_reuses_local_runs_and_rebases_distant_changes(){
+        for common in [false,true]{
+            let mut w=World::new(42,TerrainMap::open());
+            let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+            for i in 0..256u32{w.join(i+1,peer.clone(),format!("R{i}"));}
+            let mut a=Grid::default();let mut b=Grid::default();
+            for g in [&mut a,&mut b]{
+                g.force_record("incremental");g.force_incremental("reuse");
+                g.force_persistent_lookup();g.force_dirty_rows(true);
+                g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(4);
+                g.force_tile_bulk(true);g.force_tile_state_order(common);
+                g.force_tile_symmetric(false);g.force_tile_horizon("off");
+                g.force_tile_preparation(true);g.force_state_count(true);
+                assert!(g.force_membership("mask"));
+            }
+            a.force_view_reuse(false);b.force_view_reuse(true);
+            let mut va:Vec<_>=(0..32).map(|_|View::default()).collect();
+            let mut vb:Vec<_>=(0..32).map(|_|View::default()).collect();
+            let mut quiet_revision=0;
+            for tick in 0..40u32{
+                if tick==18{
+                    // A distant close changes sorted row offsets but
+                    // must not invalidate the local membership plans.
+                    w.event(NetEv::Close{conn:241});
+                }
+                if tick==24{
+                    // A local identity change does invalidate all
+                    // relevant cached geometry before INFO/LEAVE.
+                    w.event(NetEv::Close{conn:100});
+                    w.join(1000,peer.clone(),"NewLocal".into());
+                }
+                for (i,row) in w.players.iter_mut().enumerate(){
+                    let Some(p)=row else{continue;};
+                    p.x=if i<64{5001.+(i%5) as f32}
+                        else if i<128{5030.+(i%9) as f32*2.}
+                        else if i<192{5147.+(i%11) as f32}
+                        else if i<224{1000.+(tick%12) as f32*25.}
+                        else{9000.+(tick%9) as f32*25.};
+                    p.y=if i<192{5001.+(i%7) as f32/4.}
+                        else if i<224{1000.+(tick%4) as f32*25.}
+                        else{9000.-(tick%4) as f32*25.};
+                    if tick>=30&&i==42{p.x+=50.;}
+                    p.layer=((i as u32+tick)%4) as u8;
+                    p.seq=tick; // live wire/tail must never be cached
+                }
+                a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+                a.prepare_shared(tick);b.prepare_shared(tick);
+                if tick==0{quiet_revision=b.neighborhood_revision(5000.,5000.);}
+                if (1..24).contains(&tick){assert_eq!(b.neighborhood_revision(5000.,5000.),quiet_revision);}
+                if tick==24{assert_ne!(b.neighborhood_revision(5000.,5000.),quiet_revision);}
+                for i in 0..32{
+                    let p=w.players[i].as_ref().unwrap();
+                    va[i].events.clear();vb[i].events.clear();
+                    // Existing reliable event bytes must survive cache hits.
+                    va[i].events.extend_from_slice(&[1,2,3]);vb[i].events.extend_from_slice(&[1,2,3]);
+                    let ca=va[i].build(p,&w.cold,&a,tick);
+                    let cb=vb[i].build(p,&w.cold,&b,tick);
+                    assert_eq!(ca,cb,"common={common} tick={tick} viewer={i}");
+                    assert_eq!(va[i].events,vb[i].events);
+                    assert_eq!(va[i].runs,vb[i].runs);
+                    assert_eq!(va[i].tail,vb[i].tail);
+                    assert_eq!(va[i].state_count,vb[i].state_count);
+                }
+                if tick==16{assert!(vb.iter().map(|v|v.reuse_hits).sum::<usize>()>0);}
             }
         }
     }
