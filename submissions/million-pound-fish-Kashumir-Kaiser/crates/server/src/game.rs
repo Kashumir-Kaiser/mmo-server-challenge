@@ -2829,6 +2829,7 @@ mod tests {
         let mut control = World::new(73, TerrainMap::open());
         let mut probe = World::new(73, TerrainMap::open());
         for world in [&mut control, &mut probe] {
+            world.rng = SplitMix64(73);
             for conn in 1..=2 {
                 let peer = Peer::Tcp(Arc::new(ConnShared { out: Default::default(), kill: Default::default() }));
                 world.join(conn, peer, format!("Test{conn}"));

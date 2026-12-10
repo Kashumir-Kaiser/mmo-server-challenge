@@ -1,6 +1,6 @@
 # Fanout verification on the optimization branch
 
-Use `TIDE_PROFILE=production` to load the production settings from `56b745e` with explicit environment overrides. `threshold` retains the research profile. Use `TIDE_VIEW_REUSE=stationary` for whole-view reuse and `partial` to also reuse mixed-tile geometry. `TIDE_TX_SHARED_STATE=scatter TIDE_TX_PARTIAL_SCATTER=1` enables mixed shared/private packet plans. With `TIDE_FANOUT_COUNTERS=1`, the server samples changing viewer and session cohorts, UDP sender dispatch and ring occupancy. The existing threshold profile supplies the remaining settings. These are independent switches.
+Use `TIDE_VIEW_REUSE=stationary` for whole-view reuse and `partial` to also reuse mixed-tile geometry. `TIDE_TX_SHARED_STATE=scatter TIDE_TX_PARTIAL_SCATTER=1` enables mixed shared/private packet plans. With `TIDE_FANOUT_COUNTERS=1`, the server samples changing viewer and session cohorts, UDP sender dispatch and ring occupancy. The existing threshold profile supplies the remaining settings. These are independent switches.
 
 ## Implementation and model correspondence
 

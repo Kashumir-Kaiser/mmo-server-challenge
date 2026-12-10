@@ -4,7 +4,6 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 pub const BASE_COUNT:usize=12;
 pub const COUNT:usize=16;
-#[cfg(any(test, feature = "devtools"))]
 pub const ALL_MASK:u16=u16::MAX >> (16-COUNT);
 pub const SLOT_COUNT:usize=4;
 pub const REFINE_MAX:u8=3;
