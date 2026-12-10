@@ -1188,7 +1188,14 @@ impl World {
         // In the deferred-ring candidate, all previous tick sends must
         // complete BEFORE publishing any current tick packet. Input,
         // simulation and immutable grid preparation can overlap them.
+        static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let profile = *PROFILE.get_or_init(|| std::env::var("TIDE_FANOUT_COUNTERS").as_deref() == Ok("1"));
+        // Sample a rotating slot cohort. The odd period visits all four due phases.
+        let sample_tick = profile && self.tick % 101 == 0;
+        let sample_origin = sample_tick.then(Instant::now);
+        let counts: [std::sync::atomic::AtomicU64; 8] = Default::default();
         crate::udp::before_fanout();
+        let previous_wait = sample_origin.map(|t| t.elapsed());
         let chunks = crate::udp::chunk_broadcast(&self.broadcast);
         let broadcast = &self.broadcast;
         let players = &self.players;
@@ -1199,8 +1206,12 @@ impl World {
         let mode=self.fanout_mode;
         let process=|i:usize,v:&mut View|->(u64,usize) {
                 let Some(p)=players[i].as_ref()else{return (0,0);};
+                let sample = sample_tick && i % 64 == ((tick / 101) % 64) as usize;
+                let start = sample.then(Instant::now);
+                let before = sample.then(|| v.partial_counts());
                 let candidates = v.build(p, cold, grid, tick);
                 let peer=&cold[i].as_ref().expect("live cold row").shared;
+                let built = sample.then(Instant::now);
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
@@ -1239,6 +1250,17 @@ impl World {
                         n as u64
                     }
                 };
+                if let (Some(start), Some(built), Some(before)) = (start, built, before) {
+                    let send_ns = built.elapsed().as_nanos() as u64;
+                    let after = v.partial_counts();
+                    let records = v.runs.iter().map(|r| r.len() as u64).sum::<u64>();
+                    let values = [1, candidates as u64, records, v.runs.len() as u64,
+                        after.0 - before.0, after.1 - before.1,
+                        built.duration_since(start).as_nanos() as u64, send_ns];
+                    for (counter,value) in counts.iter().zip(values) {
+                        counter.fetch_add(value, Ordering::Relaxed);
+                    }
+                }
                 v.events.clear();
                 if matches!(mode,FanoutMode::Weighted|FanoutMode::AffineBalanced) {
                     // Previous candidate and byte counts approximate the
@@ -1296,9 +1318,15 @@ impl World {
                 weighted_fanout(&mut self.views,&self.fanout_prefix,0,target,&process)
             }
         };
+        let flush_start = sample_tick.then(Instant::now);
         if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned) {
             crate::udp::finish_affine_tick(stats);
         }else{crate::udp::flush_workers(stats);}
+        if let (Some(wait), Some(flush)) = (previous_wait, flush_start) {
+            let flush_us = flush.elapsed().as_micros();
+            let [viewers,candidates,records,runs,hit,miss,build,send] = counts.map(|c| c.into_inner());
+            eprintln!("fanout_sample tick={tick} viewers={viewers} candidates={candidates} state_records={records} runs={runs} partial_hit_lanes={hit} partial_miss_lanes={miss} view_build_ns_sum={build} send_tick_ns_sum={send} previous_wait_us={} flush_call_us={flush_us}",wait.as_micros());
+        }
         self.broadcast.clear();
         totals
     }
@@ -1814,7 +1842,7 @@ mod tests {
                 g.force_tile_preparation(true);g.force_state_count(true);
                 assert!(g.force_membership("mask"));
             }
-            a.force_view_reuse(false);b.force_view_reuse(true);
+            a.force_view_reuse(false);b.force_partial_reuse();
             let mut va:Vec<_>=(0..32).map(|_|View::default()).collect();
             let mut vb:Vec<_>=(0..32).map(|_|View::default()).collect();
             let mut quiet_revision=0;
@@ -1833,7 +1861,7 @@ mod tests {
                 for (i,row) in w.players.iter_mut().enumerate(){
                     let Some(p)=row else{continue;};
                     p.x=if i<64{5001.+(i%5) as f32}
-                        else if i<128{5030.+(i%9) as f32*2.}
+                        else if i<128{5050.+(i%9) as f32}
                         else if i<192{5147.+(i%11) as f32}
                         else if i<224{1000.+(tick%12) as f32*25.}
                         else{9000.+(tick%9) as f32*25.};
@@ -1862,6 +1890,7 @@ mod tests {
                     assert_eq!(va[i].tail,vb[i].tail);
                     assert_eq!(va[i].state_count,vb[i].state_count);
                 }
+                if tick==16{assert!(vb.iter().any(|v| v.partial_counts().0 > 0));}
                 if tick==16{assert!(vb.iter().map(|v|v.reuse_hits).sum::<usize>()>0);}
             }
         }

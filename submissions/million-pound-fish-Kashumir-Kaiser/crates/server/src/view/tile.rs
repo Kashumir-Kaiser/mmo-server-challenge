@@ -442,6 +442,44 @@ impl Grid {
     }
 }
 
+// Keys identify ordered lanes relative to their subject cell. The geometry
+// revision covers changes in identity, order and coordinate bits in that cell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LaneKey {
+    revision: u64,
+    cell: u32,
+    offset: usize,
+    len: u8,
+    due: bool,
+    x: u32,
+    y: u32,
+}
+#[derive(Default)]
+pub(super) struct PartialMasks {
+    slots: [Option<(LaneKey, (u16,u16))>; 32],
+    hit_lanes: u64,
+    missed_lanes: u64,
+}
+impl PartialMasks {
+    pub(super) fn counts(&self) -> (u64,u64) { (self.hit_lanes,self.missed_lanes) }
+    fn resolve(&mut self, key: LaneKey, compute: impl FnOnce() -> (u16,u16)) -> (u16,u16) {
+        let hash = (key.cell as usize).wrapping_mul(2654435761) ^
+            (key.cell as usize / (SIDE*SIDE)).wrapping_mul(7) ^
+            (key.offset / LANES).wrapping_mul(11) ^ (key.due as usize * 17);
+        let slot = &mut self.slots[hash % 32];
+        if let Some((previous, masks)) = *slot {
+            if previous == key {
+                self.hit_lanes += u64::from(key.len);
+                return masks;
+            }
+        }
+        let masks = compute();
+        *slot = Some((key, masks));
+        self.missed_lanes += u64::from(key.len);
+        masks
+    }
+}
+
 impl View {
     // The steady-state dense fast path avoids visiting any subject ID
     // individually. If a fresh ID exists, use ordinary ordered membership
@@ -601,6 +639,11 @@ impl View {
             let temporal=if grid.tile_horizon.enabled()&&pair.class==Class::Mixed&&viewer_row!=usize::MAX{
                 grid.tiles.temporal.row(pair_start+offset,viewer_phase,viewer_row)
             }else{None};
+            let revision = if grid.view_reuse == super::reuse::Mode::Partial
+                && pair.class == Class::Mixed && temporal.is_none() && shared.is_none()
+                && t.end - t.start >= LANES {
+                grid.reuse_geometry.subject_revision(t.key, tick)
+            } else { None };
             let batch=grid.aoi_batch.0;
             let mut cursor=MaskCursor::new(t.start);
             grid.walk_blocks(t.start,t.end,phase,|mut b|{
@@ -617,6 +660,13 @@ impl View {
                                 &grid.xs[b.base..end],&grid.ys[b.base..end],p.x,p.y,r2,grid.kernel);
                         }else if let Some(row)=shared{
                             (b.outer,b.entry)=symmetric::slice_masks(row,b.base-t.start,b.len as usize);
+                        }else if let Some(revision) = revision {
+                            let key = LaneKey { revision, cell: t.key, offset: b.base-t.start,
+                                len: b.len, due: phase == due, x: p.x.to_bits(), y: p.y.to_bits() };
+                            let end = b.base + usize::from(b.len);
+                            let cache = self.partial_masks.get_or_insert_with(Box::default);
+                            (b.outer,b.entry) = cache.resolve(key, || grid.kernel.masks(
+                                &grid.xs[b.base..end], &grid.ys[b.base..end], p.x, p.y, r2));
                         }else if batch!=0&&t.end-t.start>LANES{
                             (b.outer,b.entry)=cursor.take(b.len as usize,t.end,batch,|a,z|
                                 grid.kernel.masks_wide(&grid.xs[a..z],&grid.ys[a..z],p.x,p.y,r2));

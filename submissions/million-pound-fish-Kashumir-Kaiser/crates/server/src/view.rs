@@ -2862,11 +2862,19 @@ pub struct View {
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) state_count:usize,
     pub tail: Vec<u8>,
+    partial_masks: Option<Box<tile::PartialMasks>>,
     reuse_plans:Option<Box<reuse::Plans>>,
     #[cfg(test)]
     pub(crate) reuse_hits:usize,
 }
+impl View {
+    pub(crate) fn partial_counts(&self) -> (u64,u64) {
+        self.partial_masks.as_ref().map_or((0,0), |cache| cache.counts())
+    }
+}
 impl Grid {
+    #[cfg(test)]
+    pub(crate) fn force_partial_reuse(&mut self) { self.view_reuse = reuse::Mode::Partial; }
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         self.prepare_exact(tick);
         self.prepare_grouped(tick);

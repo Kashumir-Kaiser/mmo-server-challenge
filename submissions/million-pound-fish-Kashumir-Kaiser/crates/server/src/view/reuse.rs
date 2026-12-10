@@ -11,20 +11,20 @@ const MAX_RUNS:usize=128; // per due phase, including row splits
 const MAX_CACHE_ID:u32=65_536; // cap allocations independently of churn
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
-pub(super) struct Mode(bool);
+pub(super) enum Mode { Off, Stationary, Partial }
 impl Default for Mode{
     fn default()->Self{
-        Self(match std::env::var("TIDE_VIEW_REUSE").as_deref().unwrap_or("off"){
-            "off"=>false,"stationary"=>true,
-            v=>panic!("unknown TIDE_VIEW_REUSE={v}; use off or stationary"),
-        })
+        match std::env::var("TIDE_VIEW_REUSE").as_deref().unwrap_or("off"){
+            "off"=>Self::Off,"stationary"=>Self::Stationary,"partial"=>Self::Partial,
+            v=>panic!("unknown TIDE_VIEW_REUSE={v}; use off, stationary or partial"),
+        }
     }
 }
 impl Mode{
-    pub(super) fn enabled(self)->bool{self.0}
-    pub(super) fn name(self)->&'static str{if self.0{"stationary"}else{"off"}}
+    pub(super) fn enabled(self)->bool{self != Self::Off}
+    pub(super) fn name(self)->&'static str{match self {Self::Off=>"off",Self::Stationary=>"stationary",Self::Partial=>"partial"}}
     #[cfg(test)]
-    pub(super) fn force(on:bool)->Self{Self(on)}
+    pub(super) fn force(on:bool)->Self{if on {Self::Stationary} else {Self::Off}}
 }
 
 #[inline]
@@ -117,6 +117,9 @@ impl Geometry{
     fn cell_start(&self,grid:&Grid,key:u32)->Option<usize>{
         let start=*self.starts.get(key as usize)? as usize;
         (grid.keys.get(start)==Some(&key)).then_some(start)
+    }
+    pub(super) fn subject_revision(&self, key: u32, tick: u32) -> Option<u64> {
+        (self.tick == Some(tick)).then(|| self.marked[coarse(key)])
     }
     fn stamp(&self,p:&Player,tick:u32,common_first:bool)->Option<Stamp>{
         if self.tick!=Some(tick)||p.id>=MAX_CACHE_ID{return None;}
