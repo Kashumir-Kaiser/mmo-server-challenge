@@ -35,6 +35,7 @@
 //!   TIDE_FAN_AFFINE_JOBS borrowed (default) or indexed (allocation-free disjoint tile dispatch)
 //!   TIDE_WORLD_INDEX hash (default), paged, or flat (exact tagged slot directories)
 //!   TIDE_GRID_LIVE off (default) or on (cached sorted live-slot gathering)
+//!   TIDE_SPATIAL_EVENTS off (default), event, or horizon (scalar lifecycle/motion journal, shared by grid and spatial workers)
 //!   TIDE_GRID_INCREMENTAL reference (default), lazy, or reuse (incremental record mode)
 //!   TIDE_GRID_DIRTY_ROWS off (default) or on (incremental reuse + persistent lookup)
 //!   TIDE_WORD_RUN_LAYOUT flat (default) or rows (row-relative word-run metadata)

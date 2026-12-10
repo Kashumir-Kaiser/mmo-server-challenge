@@ -2,7 +2,7 @@
 //! Immutable Morton-key cuts are reused across ticks; only moved/joined/
 //! departed viewer cells require a rebuilt order. The owner schedule is
 //! not the subject grid and never limits any viewer's AOI.
-use super::{add_totals,AffineTiles,Player,View};
+use super::{add_totals,AffineTiles,Player,View,spatial_index::SpatialIndex};
 
 const ABSENT:u32=u32::MAX;
 const RADIX:usize=512; // two 9-bit passes cover all 400x400 cells
@@ -29,6 +29,7 @@ pub(super) struct SpatialWorkers{
     interval:u32,
     workers:usize,
     keys:Vec<u32>,
+    indexed_epoch:Option<u64>,
     jobs:Vec<Job>,
     scratch:Vec<Job>,
     cuts:Vec<(u32,usize)>,
@@ -49,7 +50,7 @@ impl Default for SpatialWorkers{
 }
 impl SpatialWorkers{
     fn new(interval:u32)->Self{
-        Self{interval,workers:0,keys:Vec::new(),jobs:Vec::new(),scratch:Vec::new(),
+        Self{interval,workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
             cuts:Vec::new(),offsets:Vec::new(),prefix:Vec::new(),proposed:Vec::new(),
             proposed_offsets:Vec::new(),
             #[cfg(test)]
@@ -69,6 +70,12 @@ impl SpatialWorkers{
     }
 
     pub(super) fn prepare(&mut self,players:&[Option<Player>],views:&[View],tick:u32,workers:usize){
+        self.prepare_inner(players,views,tick,workers,None);
+    }
+    pub(super) fn prepare_indexed(&mut self,players:&[Option<Player>],views:&[View],tick:u32,workers:usize,spatial:&SpatialIndex){
+        self.prepare_inner(players,views,tick,workers,Some(spatial));
+    }
+    fn prepare_inner(&mut self,players:&[Option<Player>],views:&[View],tick:u32,workers:usize,spatial:Option<&SpatialIndex>){
         assert!(workers>0);
         assert_eq!(players.len(),views.len());
         let reset=self.workers!=workers;
@@ -78,9 +85,24 @@ impl SpatialWorkers{
         // No job list rebuild for movement within the same base cell.
         // Slot reuse in the same cell is also valid: the job is a slot,
         // never an identity, and its new View is initialized by join().
-        for (key,p) in self.keys.iter_mut().zip(players){
-            let now=p.as_ref().map_or(ABSENT,|p|crate::view::spatial_order(p.x,p.y));
-            dirty|=*key!=now;*key=now;
+        if let Some(s)=spatial{
+            let delta=self.indexed_epoch==Some(s.previous_epoch());
+            let update=|slot:usize,key:&mut u32|{
+                let now=s.base_cell(slot).map_or(ABSENT,crate::view::spatial_order_cell);
+                let changed=*key!=now;*key=now;changed
+            };
+            if delta{
+                for &slot in s.changed(){dirty|=update(slot,&mut self.keys[slot]);}
+            }else{
+                for (slot,key) in self.keys.iter_mut().enumerate(){dirty|=update(slot,key);}
+            }
+            self.indexed_epoch=Some(s.epoch());
+        }else{
+            self.indexed_epoch=None;
+            for (key,p) in self.keys.iter_mut().zip(players){
+                let now=p.as_ref().map_or(ABSENT,|p|crate::view::spatial_order(p.x,p.y));
+                dirty|=*key!=now;*key=now;
+            }
         }
         if reset{
             self.cuts.clear();self.cuts.resize(workers-1,END);
@@ -172,6 +194,42 @@ mod tests{
             let mut actual=vec![Job::default();n];
             radix(&jobs,&mut scratch,0);radix(&scratch,&mut actual,9);
             assert_eq!(actual,want);
+        }
+    }
+
+    #[test]
+    fn event_indexed_schedule_matches_reference_after_churn(){
+        use crate::game::spatial_index::Mode;
+        let mut w=World::new(42,TerrainMap::open());
+        w.spatial_index=Some(SpatialIndex::new(Mode::Event));
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=128u32{w.join(i,peer.clone(),format!("J{i}"));}
+        let mut a=SpatialWorkers::new(4);
+        let mut b=SpatialWorkers::new(4);
+        for tick in 0..40u32{
+            if tick==10{
+                w.event(crate::net::NetEv::Close{conn:30});
+                w.join(1000,peer.clone(),"Replacement".into());
+            }
+            if tick==15{w.event(crate::net::NetEv::Close{conn:40});}
+            if tick==20{w.join(1001,peer.clone(),"New".into());}
+            for (slot,p) in w.players.iter_mut().enumerate(){
+                let Some(p)=p else{continue;};
+                if tick%5==0&&slot%3==0{
+                    p.x=(p.x+25.).min(10000.);
+                    w.spatial_index.as_mut().unwrap().after_step(slot,p,&w.axis_table);
+                }
+                w.views[slot].work_hint=64+(slot%7) as u64*300;
+            }
+            let threads=if tick<24{4}else{6};
+            a.prepare(&w.players,&w.views,tick,threads);
+            b.prepare_indexed(&w.players,&w.views,tick,threads,w.spatial_index.as_ref().unwrap());
+            assert_eq!(a.keys,b.keys);
+            assert_eq!(a.jobs,b.jobs);
+            assert_eq!(a.cuts,b.cuts);
+            assert_eq!(a.offsets,b.offsets);
+            assert_eq!(a.rebuilds,b.rebuilds);
+            w.spatial_index.as_mut().unwrap().finish_tick();
         }
     }
 

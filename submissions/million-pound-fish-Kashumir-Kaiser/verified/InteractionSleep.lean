@@ -147,4 +147,33 @@ theorem lane_merge_exact (certified : Bool) (cached exact : Bool)
   | false => rfl
   | true => simpa using safe rfl
 
+-- Under an unchanged direction an ordinary movement coordinate can
+-- only stay or advance toward its relevant boundary, by at most six
+-- units per step. Collision slides cannot reverse the direction.
+theorem positive_cell_horizon (x boundary moved steps : Nat)
+    (speed : moved ≤ steps*6)
+    (safe : x+steps*6 < boundary) : x+moved < boundary := by omega
+
+theorem negative_cell_horizon (x boundary moved steps : Nat)
+    (speed : moved ≤ steps*6)
+    (safe : boundary+steps*6 ≤ x) : boundary ≤ x-moved := by omega
+
+-- A complete change journal means every unmarked slot retains exactly
+-- its old key and identity. Reconstructing by old clean rows plus final
+-- dirty rows is pointwise equivalent to inspecting all current slots.
+theorem journal_reconstruct {α : Type} (old now : Nat → α)
+    (dirty : Nat → Bool)
+    (complete : ∀ i, dirty i = false → old i = now i) (i : Nat) :
+    (if dirty i then now i else old i) = now i := by
+  cases h : dirty i with
+  | false => simpa [h] using complete i h
+  | true => simp [h]
+
+theorem quiet_journal_reuse {α : Type} (old now : Nat → α)
+    (dirty : Nat → Bool) (empty : ∀ i, dirty i = false)
+    (complete : ∀ i, dirty i = false → old i = now i) :
+    old = now := by
+  funext i
+  exact complete i (empty i)
+
 end MpfSleep

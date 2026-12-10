@@ -18,7 +18,9 @@ use tide::{
 };
 
 mod spatial_workers;
+pub(crate) mod spatial_index;
 use spatial_workers::SpatialWorkers;
+use spatial_index::SpatialIndex;
 
 // Compact authoritative movement/visibility row: no heap pointers or
 // transport handles. Order wide fields first to keep the hot stride small.
@@ -673,6 +675,7 @@ pub struct World {
     motion_tiles:MotionTiles,
     movers: Movers,
     live_slots:Option<LiveSlots>,
+    spatial_index:Option<SpatialIndex>,
     fanout_mode: FanoutMode,
     fanout_prefix: Vec<u64>,
     affine_plan:AffinePlan,
@@ -726,6 +729,8 @@ impl World {
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
         let sim_iteration=SimIteration::default();
+        let spatial_index=SpatialIndex::configured(!cfg!(feature="devtools")&&!sim_iteration.simd()&&!sim_iteration.parallel());
+        eprintln!("spatial_events={}",spatial_index.as_ref().map_or("off",SpatialIndex::name));
         #[cfg(feature="devtools")]
         let persistent_allowed=!crate::dev::enabled();
         #[cfg(not(feature="devtools"))]
@@ -762,6 +767,7 @@ impl World {
             motion_tiles:MotionTiles::default(),
             movers:Movers::default(),
             live_slots:LiveSlots::configured(),
+            spatial_index,
             fanout_mode,
             fanout_prefix:Vec::new(),
             affine_plan,
@@ -835,6 +841,9 @@ impl World {
             #[cfg(feature="devtools")]
             dev_speed:1,
         });
+        if let Some(spatial)=self.spatial_index.as_mut(){
+            spatial.join(slot,self.players[slot].as_ref().unwrap());
+        }
     }
     fn event(&mut self, event: NetEv) {
         match event {
@@ -846,6 +855,7 @@ impl World {
                 if let Some(slot) = self.conn.remove(&conn) {
                     self.movers.remove(slot);
                     self.motion_tiles.clear(slot);
+                    if let Some(spatial)=self.spatial_index.as_mut(){spatial.close(slot);}
                     let p = self.players[slot].take().unwrap();
                     self.cold[slot].take().expect("live cold row");
                     self.ids.remove(&p.id);
@@ -876,8 +886,11 @@ impl World {
                 let dir=unit_dir(dx,dy);
                 // The authoritative direction (and seq) remains unchanged by
                 // sleeping. An identical input cannot wake a fixed point.
-                let wake=self.sim_iteration.indexed()&&(!self.sim_iteration.sleeping()||
-                    (dir.0.to_bits(),dir.1.to_bits())!=(p.dir.0.to_bits(),p.dir.1.to_bits()));
+                let changed=(dir.0.to_bits(),dir.1.to_bits())!=(p.dir.0.to_bits(),p.dir.1.to_bits());
+                let wake=self.sim_iteration.indexed()&&(!self.sim_iteration.sleeping()||changed);
+                if changed{
+                    if let Some(spatial)=self.spatial_index.as_mut(){spatial.direction_changed(slot);}
+                }
                 p.dir=dir;
                 if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
                 if wake{self.movers.set(slot,p.dir!=(0.,0.));}
@@ -1018,7 +1031,37 @@ impl World {
         let map=&self.map;
         let movement=self.movement;
         let table=&self.axis_table;
-        if self.sim_iteration.sleeping() {
+        if let Some(spatial)=self.spatial_index.as_mut(){
+            // Event mode is restricted to scalar traversal. All ordinary
+            // movement passes this hook; stationary rows need no spatial
+            // work, while flags/layer changes leave the base cell intact.
+            if self.sim_iteration.sleeping(){
+                let mut i=0;
+                while i<self.movers.dense.len(){
+                    let slot=self.movers.dense[i];
+                    let p=self.players[slot].as_mut().expect("active movement slot");
+                    let old=(p.x.to_bits(),p.y.to_bits());
+                    step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
+                    spatial.after_step(slot,p,table);
+                    if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
+                }
+            }else if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()){
+                for &slot in &self.movers.dense{
+                    let p=self.players[slot].as_mut().expect("active movement slot");
+                    step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
+                    spatial.after_step(slot,p,table);
+                }
+            }else{
+                for (slot,(p,cache)) in self.players.iter_mut().zip(&mut self.terrain_cache).enumerate(){
+                    if let Some(p)=p{
+                        if p.dir!=(0.,0.){
+                            step_player(p,map,movement,table,cache);
+                            spatial.after_step(slot,p,table);
+                        }
+                    }
+                }
+            }
+        }else if self.sim_iteration.sleeping() {
             // Static terrain and an unchanged normalized direction make an
             // exact blocked step a fixed point. Do not scan sleeping slots.
             // A swap removal leaves the next unvisited slot at index i.
@@ -1164,7 +1207,11 @@ impl World {
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
             FanoutMode::Spatial=>spatial_fanout(players,&mut self.views,&process),
             FanoutMode::SpatialOwned=>{
-                self.spatial_workers.prepare(players,&self.views,tick,rayon::current_num_threads());
+                if let Some(spatial)=self.spatial_index.as_ref(){
+                    self.spatial_workers.prepare_indexed(players,&self.views,tick,rayon::current_num_threads(),spatial);
+                }else{
+                    self.spatial_workers.prepare(players,&self.views,tick,rayon::current_num_threads());
+                }
                 self.spatial_workers.run(&mut self.views,&process,&||crate::udp::flush_current_worker(stats))
             }
             FanoutMode::Affine|FanoutMode::AffineBalanced=>{
@@ -1221,11 +1268,15 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         let input_done = Instant::now();
         w.simulate();
         let sim_done = Instant::now();
-        if let Some(live)=w.live_slots.as_mut(){w.grid.rebuild_live(&w.players,&w.cold,live.sorted());}
+        if let Some(spatial)=w.spatial_index.as_ref(){
+            let slots=w.live_slots.as_mut().map(LiveSlots::sorted);
+            w.grid.rebuild_indexed(&w.players,&w.cold,slots,spatial);
+        }else if let Some(live)=w.live_slots.as_mut(){w.grid.rebuild_live(&w.players,&w.cold,live.sorted());}
         else{w.grid.rebuild(&w.players,&w.cold);}
         w.grid.prepare_shared(w.tick);
         let grid_done = Instant::now();
         let (b, c) = w.fanout(&stats);
+        if let Some(spatial)=w.spatial_index.as_mut(){spatial.finish_tick();}
         let fan_done = Instant::now();
         bytes += b;
         candidates += c;
@@ -1272,6 +1323,62 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
 mod tests {
     use super::*;
     use crate::net::ConnShared;
+    #[test]
+    fn event_spatial_grid_matches_scan_with_turns_boundaries_and_reuse(){
+        for mode in [spatial_index::Mode::Event,spatial_index::Mode::Horizon]{
+            let mut w=World::new(42,TerrainMap::open());
+            w.spatial_index=Some(SpatialIndex::new(mode));
+            w.sim_iteration=SimIteration::Active;
+            w.simd_movement=false;
+            w.movement=crate::movement::Movement::Specialized;
+            let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+            for conn in 1..=96u32{w.join(conn,peer.clone(),format!("E{conn}"));}
+            let mut a=Grid::default();let mut b=Grid::default();
+            for g in [&mut a,&mut b]{
+                g.force_record("incremental");g.force_persistent_lookup();g.force_dirty_rows(true);
+                g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(0);
+                assert!(g.force_membership("mask"));
+            }
+            a.force_incremental("reference");b.force_incremental("reuse");
+            let mut va=View::default();let mut vb=View::default();
+            for tick in 0..72u32{
+                w.tick=tick;
+                if tick==20{
+                    w.event(NetEv::Close{conn:12});
+                    w.join(1000,peer.clone(),"Replacement".into());
+                }
+                if tick==37{w.event(NetEv::Close{conn:25});}
+                if tick==48{w.join(1001,peer.clone(),"Later".into());}
+                if tick==4||tick==12||tick==28||tick==52||tick==60{
+                    for slot in 0..w.players.len(){
+                        if w.players[slot].is_none(){continue;}
+                        let (dx,dy)=match tick{
+                            4=>(1.,0.),12=>(-1.,0.125),28=>(0.,0.),
+                            52=>(0.,-1.),_ =>(0.,0.)
+                        };
+                        if slot%3==0{w.handle(slot,CMsg::Move{seq:tick,dx,dy});}
+                    }
+                }
+                w.simulate();
+                let spatial=w.spatial_index.as_ref().unwrap();
+                for (slot,p) in w.players.iter().enumerate(){
+                    assert_eq!(spatial.base_cell(slot),p.as_ref().map(|p|crate::view::base_cell(p.x,p.y)));
+                }
+                a.rebuild(&w.players,&w.cold);b.rebuild_indexed(&w.players,&w.cold,None,spatial);
+                assert_eq!(a.wire.as_slice(),b.wire.as_slice(),"mode={mode:?} tick={tick}");
+                let p=w.players[0].as_ref().unwrap();
+                va.events.clear();vb.events.clear();
+                assert_eq!(va.build(p,&w.cold,&a,tick),vb.build(p,&w.cold,&b,tick));
+                assert_eq!(va.events,vb.events);
+                assert_eq!(va.runs,vb.runs);
+                assert_eq!(va.tail,vb.tail);
+                w.spatial_index.as_mut().unwrap().finish_tick();
+            }
+            assert!(b.event_reuses()>0);
+            if mode==spatial_index::Mode::Horizon{assert!(w.spatial_index.as_ref().unwrap().skipped()>0);}
+        }
+    }
+
     #[test]
     fn live_slots_cache_is_sorted_and_tracks_join_close_and_reuse() {
         let mut live=LiveSlots::default();

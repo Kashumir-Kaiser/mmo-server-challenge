@@ -159,3 +159,56 @@ churn, phase rotation, unrelated grid movement and exact output parity.
 Integer Lean lemmas establish the conditional interval and lane merge
 properties, not an executable proof of native IEEE rounding.
 Rust/Lean execution and official benchmark validation remain outstanding.
+
+
+## Phase 4: shared event-driven spatial publication
+
+TIDE_SPATIAL_EVENTS=off (control), event, or horizon. Supported with
+scalar scan/active/adaptive/sleeping simulation; SIMD, parallel and
+devtools builds explicitly fall back to the existing scan. No defaults
+changed.
+
+The simulation thread is the single writer of one packed four-byte
+word per allocated slot. The word stores the exact row-major base
+cell, an optional eight-bit remaining movement horizon and a dirty
+bit. Join, close and actual cell changes mark a slot once in a dense
+journal; same-slot identity replacement remains dirty. Ordinary
+movement hooks run only on moving players, never idle slots.
+
+Event mode updates the cell after each ordinary movement step.
+Horizon mode uses the precomputed exact f32 rounded-division boundary
+table and the unchanged direction: a coordinate can only stay or
+advance in that direction, including slides and world clamps.
+The conservative six-unit/axis bound and one-unit margin determine
+the number of future steps that cannot cross the relevant boundary.
+Changing direction clears the horizon. Zero components and outward
+world edges cannot cause a crossing. Scored builds have no teleports.
+Future discontinuous movement must maintain the same journal contract.
+
+The incremental/reuse grid and spatial-owned worker scheduler consume
+the same completed journal. A checked epoch handshake ensures a
+consumer that missed a publication falls back to its full scan.
+On a quiet tick the grid directly refreshes current wire records and
+coordinates without revalidating the old structural records. A dirty
+tick retains old unmarked records, rebuilds only final dirty slots,
+sorts the changed subsequence and merges; existing row delta publication
+and full-snapshot fallback remain. Spatial workers skip the full key
+scan and recompute Morton keys only for dirty slots; their existing
+radix job rebuild is retained when the order changes, and load
+rebalancing remains independent. No packet, membership, or phase
+cadence changes. The journal is cleared only after both consumers finish.
+
+For the threshold profile test independently:
+
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_SPATIAL_EVENTS=event
+    python3 tools/bench.py --mode hold --count 16000 --secs 300 --profiles threshold --setting TIDE_SPATIAL_EVENTS=horizon
+
+Event mode may beat horizon when almost all movers cross frequently:
+calculating a conservative horizon is itself work. The 4-byte slot
+array plus sparse dirty-slot journal replace repeated global key
+validation; dense movement still incurs normal merge/publication.
+No claim that this removes the dominant fanout or wire bandwidth cost.
+Integer Lean lemmas specify directional bound and journal completeness;
+actual hook coverage, native float refinement and runtime testing remain
+separate obligations. Native differential tests and Lean verification
+were not executable in the editing environment.

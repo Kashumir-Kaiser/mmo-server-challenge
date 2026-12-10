@@ -191,6 +191,25 @@ impl AxisTable {
         if matches!(mode,Movement::Certified){table.clearance=Some(Clearance::new(map));}
         table
     }
+    // Exact rounded-division cell thresholds are already available
+    // from AxisTable::new. On ordinary movement a coordinate either
+    // stays or advances in the commanded direction (including slides
+    // and clamps). Six units/axis/step bounds the rounded five-unit
+    // step. Ignore a zero component or a clamped outward world edge.
+    // Subtract one full unit before dividing, so the final certified
+    // step is strictly inside the relevant boundary.
+    #[inline]
+    pub(crate) fn spatial_horizon(&self,key:u32,x:f32,y:f32,dir:(f32,f32))->u32{
+        let col=key as usize%GRID;let row=key as usize/GRID;
+        let gap=|v:f32,c:usize,d:f32|->f64{
+            if d>0.&&c+1<GRID{f64::from(self.lower[c+1])-f64::from(v)}
+            else if d<0.&&c>0{f64::from(v)-f64::from(self.lower[c])}
+            else{f64::INFINITY}
+        };
+        let distance=gap(x,col,dir.0).min(gap(y,row,dir.1));
+        (((distance-1.).max(0.)/6.).floor().min(255.)) as u32
+    }
+
     #[inline]
     fn locate(&self,v:f32)->usize {
         // The exact quotient's floor is floor(v)/25 for v>=0. The

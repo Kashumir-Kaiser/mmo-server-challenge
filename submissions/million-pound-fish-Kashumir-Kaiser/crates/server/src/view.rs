@@ -1,5 +1,5 @@
 //! Stable subject phases and cache-friendly visibility snapshots.
-use crate::{game::{Player,PlayerCold}, kernels::{Dispatch, LANES}};
+use crate::{game::{Player,PlayerCold,spatial_index::SpatialIndex}, kernels::{Dispatch, LANES}};
 use rayon::prelude::*;
 use std::collections::{HashMap,HashSet};
 use std::sync::Arc;
@@ -181,6 +181,10 @@ impl CompactRecord {
         Self{key:row*SIDE as u32+cell(p.x),id:p.id,slot}
     }
     #[inline]
+    fn from_cell(slot:usize,p:&Player,base:u32)->Self{
+        Self{key:(p.id%PHASES as u32)*(SIDE*SIDE) as u32+base,id:p.id,slot}
+    }
+    #[inline]
     fn order(self)->(u32,u32) {(self.key,self.id)}
 }
 // 20 key bits (640000 cells), 24 identity bits, 20 slot bits. Sorting
@@ -320,6 +324,35 @@ impl IncrementalScratch {
         }
         debug_assert_eq!(self.retained.len()+self.moved.len(),count);
         self.merge(records);
+        false
+    }
+
+    // The journal contains every changed slot exactly once, including
+    // disconnect/rejoin at the same coordinate. Unmarked old records
+    // retain their full (key,id,slot) identity by the world invariant.
+    // Only dirty slots are dereferenced and rebuilt. A quiet publication
+    // need not even traverse the old record array.
+    fn rebuild_events(&mut self,records:&mut Vec<CompactRecord>,players:&[Option<Player>],
+                      spatial:&SpatialIndex,mut changes:Option<&mut RowChanges>)->bool{
+        if spatial.changed().is_empty(){return true;}
+        if let Some(changes)=changes.as_deref_mut(){changes.clear();}
+        self.retained.clear();self.moved.clear();
+        for &old in records.iter(){
+            if spatial.is_dirty(old.slot){
+                if let Some(changes)=changes.as_deref_mut(){changes.mark(old.key,-1);}
+            }else{self.retained.push(old);}
+        }
+        for &slot in spatial.changed(){
+            if let Some(p)=players[slot].as_ref(){
+                let base=spatial.base_cell(slot).expect("indexed live slot");
+                let new=CompactRecord::from_cell(slot,p,base);
+                debug_assert_eq!(new.key,CompactRecord::new(slot,p).key);
+                if let Some(changes)=changes.as_deref_mut(){changes.mark(new.key,1);}
+                self.moved.push(new);
+            }else{debug_assert_eq!(spatial.base_cell(slot),None);}
+        }
+        self.merge(records);
+        debug_assert_eq!(records.len(),players.iter().flatten().count());
         false
     }
 
@@ -1582,6 +1615,9 @@ pub struct Grid {
     // Changes only when the ordered (key,id,slot) publication changes
     // or is rebuilt without an exact reuse certificate.
     layout_epoch:u64,
+    spatial_epoch:Option<u64>,
+    #[cfg(test)]
+    event_reuses:usize,
     #[cfg(test)]
     structural_reuses:usize,
     record_mode: GridRecord,
@@ -1892,18 +1928,33 @@ impl Grid {
         }
     }
     pub(crate) fn rebuild(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>]) {
-        self.rebuild_rows(players,cold,players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))),None);
+        self.rebuild_rows(players,cold,players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))),None,None);
     }
     pub(crate) fn rebuild_live(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>],slots:&[usize]) {
         debug_assert!(slots.windows(2).all(|w|w[0]<w[1]));
         debug_assert_eq!(slots.len(),players.iter().flatten().count());
-        self.rebuild_rows(players,cold,slots.iter().map(|&i|(i,players[i].as_ref().expect("live grid slot"))),Some(slots.len()));
+        self.rebuild_rows(players,cold,slots.iter().map(|&i|(i,players[i].as_ref().expect("live grid slot"))),Some(slots.len()),None);
     }
+    pub(crate) fn rebuild_indexed(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>],
+                                 slots:Option<&[usize]>,spatial:&SpatialIndex){
+        if let Some(slots)=slots{
+            self.rebuild_rows(players,cold,slots.iter().map(|&i|(i,players[i].as_ref().expect("live grid slot"))),
+                Some(slots.len()),Some(spatial));
+        }else{
+            self.rebuild_rows(players,cold,players.iter().enumerate().filter_map(|(i,p)|Some((i,p.as_ref()?))),
+                None,Some(spatial));
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn event_reuses(&self)->usize{self.event_reuses}
     // Monomorphize the normal scan and live-slot iteration independently.
     // Both enumerate in ascending slot order, preserving stable tie order.
     fn rebuild_rows<'a>(&mut self,players:&'a[Option<Player>],cold:&[Option<PlayerCold>],
-                       live:impl Iterator<Item=(usize,&'a Player)>+Clone,live_count:Option<usize>) {
+                       live:impl Iterator<Item=(usize,&'a Player)>+Clone,live_count:Option<usize>,spatial:Option<&SpatialIndex>) {
         debug_assert_eq!(players.len(),cold.len());
+        let event_source=if self.incremental_mode==IncrementalMode::Reuse&&matches!(self.record_mode,GridRecord::Incremental){spatial}else{None};
+        let event_delta=event_source.filter(|s|self.structural_ready&&self.spatial_epoch==Some(s.previous_epoch()));
+        self.spatial_epoch=event_source.map(SpatialIndex::epoch);
         self.shared.tick=None;self.grouped.tick=None;self.tiles.invalidate();
         let mut unchanged=false;
         // Only a valid, already published incremental/persistent grid
@@ -1983,7 +2034,15 @@ impl Grid {
                     self.incremental.rebuild(&mut self.compact,players,live);
                 }else{
                     let changes=if dirty_update{self.dirty_rows.0.as_deref_mut()}else{None};
-                    unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes);
+                    if let Some(spatial)=event_delta{
+                        unchanged=self.incremental.rebuild_events(&mut self.compact,players,spatial,changes);
+                        #[cfg(test)]
+                        if unchanged{self.event_reuses+=1;}
+                    }else{
+                        // First publication or missed journal: the existing
+                        // exact scan establishes a fresh structural baseline.
+                        unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes);
+                    }
                 }
             }
         }
@@ -2077,14 +2136,26 @@ fn cell(v: f32) -> u32 {
 // Interleave the two nine-bit cell coordinates. No loss of precision in
 // the ordering key, and no effect on authoritative positions or visibility.
 #[inline]
-pub(crate) fn spatial_order(x:f32,y:f32)->u32 {
+pub(crate) fn base_cell(x:f32,y:f32)->u32{
+    cell(y)*SIDE as u32+cell(x)
+}
+#[inline]
+pub(crate) fn spatial_order(x:f32,y:f32)->u32{
+    morton_axes(cell(x),cell(y))
+}
+#[inline]
+pub(crate) fn spatial_order_cell(key:u32)->u32{
+    morton_axes(key%SIDE as u32,key/SIDE as u32)
+}
+#[inline]
+fn morton_axes(col:u32,row:u32)->u32{
     fn spread(mut n:u32)->u32 {
         n=(n|(n<<8))&0x00ff00ff;
         n=(n|(n<<4))&0x0f0f0f0f;
         n=(n|(n<<2))&0x33333333;
         (n|(n<<1))&0x55555555
     }
-    spread(cell(x))|(spread(cell(y))<<1)
+    spread(col)|(spread(row)<<1)
 }
 
 // One set is owned by exactly one stable subject phase. Dividing an ID by
