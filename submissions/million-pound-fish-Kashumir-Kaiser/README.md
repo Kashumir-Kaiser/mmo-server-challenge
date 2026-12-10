@@ -40,7 +40,8 @@ Open http://127.0.0.1:8090. The client uses the standard core protocol and relia
 - One shared spatial visibility grid spans the world and UDP ports. Near players are updated every tick; far players are phase-scheduled, with exact 150-unit entry and 155-unit retention radii.
 - Position records are encoded once per snapshot, and visible contiguous ranges are reused when building packets. Linux UDP GSO and sendmmsg support batched transmission.
 - Dense account rows, compact spatial records, reusable buffers, bounded queues and native SIMD visibility kernels reduce repeated allocation, copying and geometry work. The source also retains selectable alternative implementations for controlled performance comparisons.
-- The same production executable and gameplay paths serve bots and human players. The scored build uses the checked-in default configuration, without the opt-in local development feature.
+- The same production executable and gameplay paths serve bots and human players, without the opt-in local development feature.
+- The production launcher uses four grouped UDP I/O threads, two fan-out workers and one dedicated sender. This is the best recorded passing local-screen configuration; its performance on the dedicated official host is not yet measured. The optimized default kernels are retained; unvalidated A/B alternatives are not enabled.
 - No prebuilt server binaries, local benchmark results or external benchmark runners are required to build or run the submission.
 
 Official capacity has not yet been measured for this snapshot.
