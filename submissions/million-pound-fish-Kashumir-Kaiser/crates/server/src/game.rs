@@ -1915,6 +1915,50 @@ mod tests {
     }
 
     #[test]
+    fn moving_lane_in_a_dense_cell_repairs_one_word_and_reuses_its_neighbors() {
+        let mut world = World::new(53,TerrainMap::open());
+        let peer = Peer::Tcp(Arc::new(ConnShared { out: Default::default(), kill: Default::default() }));
+        for conn in 1..=384 {
+            world.join(conn,peer.clone(),format!("W{conn}"));
+        }
+        let mut scalar = Grid::default();
+        let mut cached = Grid::default();
+        for grid in [&mut scalar,&mut cached] {
+            grid.force_shared(0);
+            grid.force_group_aoi(0);
+            grid.force_tile_aoi(4);
+            grid.force_tile_bulk(true);
+            grid.force_tile_symmetric(false);
+            grid.force_tile_horizon("off");
+            grid.force_state_count(true);
+        }
+        scalar.force_view_reuse(false);
+        cached.force_partial_reuse();
+        let (mut a,mut b)=(View::default(),View::default());
+        let mut hit_after_move = false;
+        for tick in 0..24 {
+            for (slot,p) in world.players.iter_mut().flatten().enumerate() {
+                p.x = if slot < 8 { 5001.0 } else { 5050.0 + (slot % 7) as f32 };
+                p.y = 5001.0;
+                if slot == 24 { p.x = if tick % 2 == 0 {5050.0} else {5054.0}; }
+            }
+            let p=world.players[0].as_ref().unwrap();
+            for (grid,view) in [(&mut scalar,&mut a),(&mut cached,&mut b)] {
+                grid.rebuild(&world.players,&world.cold);
+                grid.prepare_shared(tick);
+                view.events.clear();
+                view.build(p,&world.cold,grid,tick);
+            }
+            assert_eq!(a.events,b.events);
+            assert_eq!(a.runs,b.runs);
+            assert_eq!(a.state_count,b.state_count);
+            assert_eq!(a.tail,b.tail);
+            if tick >= 4 && b.partial_counts().0 > 0 { hit_after_move = true; }
+        }
+        assert!(hit_after_move);
+    }
+
+    #[test]
     fn temporal_tile_masks_match_reference_across_phases_movement_and_churn(){
         for mode in ["stationary","guarded"]{
             let mut w=World::new(42,TerrainMap::open());

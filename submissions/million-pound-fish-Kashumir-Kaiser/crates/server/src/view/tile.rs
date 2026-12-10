@@ -643,10 +643,10 @@ impl View {
             let temporal=if grid.tile_horizon.enabled()&&pair.class==Class::Mixed&&viewer_row!=usize::MAX{
                 grid.tiles.temporal.row(pair_start+offset,viewer_phase,viewer_row)
             }else{None};
-            let revision = if grid.view_reuse == super::reuse::Mode::Partial
+            let epochs = if grid.view_reuse == super::reuse::Mode::Partial
                 && pair.class == Class::Mixed && temporal.is_none() && shared.is_none()
                 && t.end - t.start >= LANES {
-                grid.reuse_geometry.subject_revision(t.key, tick)
+                grid.reuse_geometry.word_epochs(tick, t.start, t.end)
             } else { None };
             let batch=grid.aoi_batch.0;
             let mut cursor=MaskCursor::new(t.start);
@@ -665,7 +665,10 @@ impl View {
                                 &grid.xs[b.base..end],&grid.ys[b.base..end],p.x,p.y,r2,grid.kernel);
                         }else if let Some(row)=shared{
                             (b.outer,b.entry)=symmetric::slice_masks(row,b.base-t.start,b.len as usize);
-                        }else if let Some(revision) = revision {
+                        }else if let Some(epochs) = epochs {
+                            let offset = b.base - t.start;
+                            let last = offset + usize::from(b.len) - 1;
+                            let revision = epochs[offset / LANES * LANES].max(epochs[last / LANES * LANES]);
                             let key = LaneKey { revision, cell: t.key, offset: b.base-t.start,
                                 len: b.len, due: phase == due, x: p.x.to_bits(), y: p.y.to_bits() };
                             let end = b.base + usize::from(b.len);
@@ -673,9 +676,10 @@ impl View {
                             (b.outer,b.entry) = cache.resolve(key, || grid.kernel.masks(
                                 &grid.xs[b.base..end], &grid.ys[b.base..end], p.x, p.y, r2));
                         }else if batch!=0&&t.end-t.start>LANES{
-                            (b.outer,b.entry)=cursor.take(b.len as usize,t.end,batch,|a,z|
+                            (b.outer,b.entry)=cursor.take(b.len as usize,t.end,batch,|a,z| {
                                 if PROFILE { self.tile_sample.as_mut().unwrap().exact_lanes += (z-a) as u64; }
-                                grid.kernel.masks_wide(&grid.xs[a..z],&grid.ys[a..z],p.x,p.y,r2));
+                                grid.kernel.masks_wide(&grid.xs[a..z],&grid.ys[a..z],p.x,p.y,r2)
+                            });
                         }else{
                             if PROFILE { self.tile_sample.as_mut().unwrap().exact_lanes += u64::from(b.len); }
                             grid.classify_block(&mut b,false,p.x,p.y,r2);
