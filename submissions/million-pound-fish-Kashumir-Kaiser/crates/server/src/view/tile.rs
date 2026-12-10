@@ -601,15 +601,17 @@ impl View {
                                                grid:&Grid,tick:u32,pair_start:usize,pairs:&[TilePair],
                                                common:&[std::ops::Range<usize>]){
         if common.is_empty(){
-            self.apply_tiles_mode::<COUNT,false>(p,cold,grid,tick,pair_start,pairs);
+            if self.tile_sample.is_some() { self.apply_tiles_mode::<COUNT,false,true>(p,cold,grid,tick,pair_start,pairs); }
+            else { self.apply_tiles_mode::<COUNT,false,false>(p,cold,grid,tick,pair_start,pairs); }
         }else{
             // One ordered run-list copy instead of reconstructing the
             // shared prefix for each viewer. No new per-view allocation.
             self.runs.extend_from_slice(common);
-            self.apply_tiles_mode::<COUNT,true>(p,cold,grid,tick,pair_start,pairs);
+            if self.tile_sample.is_some() { self.apply_tiles_mode::<COUNT,true,true>(p,cold,grid,tick,pair_start,pairs); }
+            else { self.apply_tiles_mode::<COUNT,true,false>(p,cold,grid,tick,pair_start,pairs); }
         }
     }
-    fn apply_tiles_mode<const COUNT:bool,const COMMON:bool>(&mut self,p:&Player,cold:&[Option<PlayerCold>],
+    fn apply_tiles_mode<const COUNT:bool,const COMMON:bool,const PROFILE:bool>(&mut self,p:&Player,cold:&[Option<PlayerCold>],
                                                grid:&Grid,tick:u32,pair_start:usize,pairs:&[TilePair]){
         let due=tick as usize%PHASES;
         let vc=viewer_cell(p.x,p.y);
@@ -625,12 +627,14 @@ impl View {
             let r2=if phase==due{24025.}else{2500.};
             let common=COMMON&&is_common(pair.class,t.key,vc);
             if t.key!=own_key{
+                let started = PROFILE.then(std::time::Instant::now);
                 let done=if common{
                     if grid.tile_bulk.0{self.bulk_partial::<COUNT,false>(t,phase,pair.class,cold,grid,due)}
                     else{self.bulk_tile::<COUNT,false>(t,phase,pair.class,grid,due)}
                 }else if grid.tile_bulk.0{
                     self.bulk_partial::<COUNT,true>(t,phase,pair.class,cold,grid,due)
                 }else{self.bulk_tile::<COUNT,true>(t,phase,pair.class,grid,due)};
+                if let Some(started) = started { self.tile_sample.as_mut().unwrap().membership_ns += started.elapsed().as_nanos() as u64; }
                 if done{continue;}
             }
             let shared=if pair.class==Class::Mixed&&viewer_row!=usize::MAX{
@@ -647,6 +651,7 @@ impl View {
             let batch=grid.aoi_batch.0;
             let mut cursor=MaskCursor::new(t.start);
             grid.walk_blocks(t.start,t.end,phase,|mut b|{
+                let started = PROFILE.then(std::time::Instant::now);
                 match pair.class{
                     Class::Full=>{let bits=all_lanes(b.len as usize);b.outer=bits;b.entry=bits;}
                     Class::Shell=>{b.outer=all_lanes(b.len as usize);b.entry=0;}
@@ -669,14 +674,21 @@ impl View {
                                 &grid.xs[b.base..end], &grid.ys[b.base..end], p.x, p.y, r2));
                         }else if batch!=0&&t.end-t.start>LANES{
                             (b.outer,b.entry)=cursor.take(b.len as usize,t.end,batch,|a,z|
+                                if PROFILE { self.tile_sample.as_mut().unwrap().exact_lanes += (z-a) as u64; }
                                 grid.kernel.masks_wide(&grid.xs[a..z],&grid.ys[a..z],p.x,p.y,r2));
-                        }else{grid.classify_block(&mut b,false,p.x,p.y,r2);}
+                        }else{
+                            if PROFILE { self.tile_sample.as_mut().unwrap().exact_lanes += u64::from(b.len); }
+                            grid.classify_block(&mut b,false,p.x,p.y,r2);
+                        }
                     }
                     Class::Outside=>unreachable!(),
                 }
+                if let Some(started) = started { self.tile_sample.as_mut().unwrap().geometry_ns += started.elapsed().as_nanos() as u64; }
                 if b.outer!=0{
+                    let apply = PROFILE.then(std::time::Instant::now);
                     if common{self.apply_geometry_mode::<COUNT,false>(p.id,cold,grid,tick,b);}
                     else{self.apply_geometry::<COUNT>(p.id,cold,grid,tick,b);}
+                    if let Some(apply) = apply { self.tile_sample.as_mut().unwrap().membership_ns += apply.elapsed().as_nanos() as u64; }
                 }
             });
         }

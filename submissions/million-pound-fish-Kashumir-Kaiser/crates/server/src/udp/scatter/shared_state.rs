@@ -300,6 +300,10 @@ impl Cache{
         }
         ready
     }
+    pub(in crate::udp) fn sampled_blocks(&self) -> (usize,usize,usize) {
+        let hits = self.keys.iter().filter(|k| self.find(k).is_some()).count();
+        (hits, self.keys.len(), self.private_blocks)
+    }
     // A complete plan needs no snapshot Arc, no per-client run copy and
     // only one shared ownership increment on a whole-plan hit.
     pub(in crate::udp) fn plan(&mut self)->Option<Arc<SharedBody>>{

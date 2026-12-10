@@ -577,7 +577,6 @@ impl RelQueue {
             emit(m.seq,self.bodies[i].bytes());m.sent_tick=tick;
         }
     }
-    #[cfg(test)]
     fn iter(&self)->impl Iterator<Item=(u32,u32,&Body)>+'_{
         #[cfg(not(feature="udp-queue-soa"))]
         {self.entries.iter().map(|m|(m.seq,m.sent_tick,&m.body))}
@@ -4484,6 +4483,7 @@ pub(crate) fn send_tick(
     stats: &NetStats,
 ) -> u64 {
     let options=tuning();
+    let sampled = options.fanout_counters && tick % 101 == 0 && s.id % 64 == (tick / 101) % 64;
     let split=options.split_reliable;
     // The count is needed for exact STATE header packing anyway. Compute
     // it before acquiring the session lock and reuse it for sizing.
@@ -4544,8 +4544,15 @@ pub(crate) fn send_tick(
     #[cfg(target_os="linux")]
     if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
         if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
-            if st.as_ref().is_none_or(|st|st.out.all_quiet(skip,tick,options.rel_scan_avx2))&&
-                TX.with(|tx|tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count)){
+            let prepare_start = sampled.then(Instant::now);
+            let eligible = st.as_ref().is_none_or(|st|st.out.all_quiet(skip,tick,options.rel_scan_avx2));
+            let ready = eligible && TX.with(|tx| tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count));
+            if sampled && eligible {
+                let prepare_ns = prepare_start.unwrap().elapsed().as_nanos();
+                let (hits,blocks,private_so_far) = TX.with(|tx| tx.borrow().shared_state.sampled_blocks());
+                eprintln!("udp_plan_sample tick={tick} session={} ready={ready} resident_blocks={hits} inspected_blocks={blocks} private_blocks_this_worker_tick={private_so_far} eligibility_and_prepare_ns={prepare_ns}",s.id);
+            }
+            if ready {
                 if let Some(st)=st.as_mut(){
                     if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
                     if options.resend_hint{
@@ -4557,9 +4564,11 @@ pub(crate) fn send_tick(
                 drop(st);
                 TX.with(|tx|{
                     let tx=&mut *tx.borrow_mut();
+                    let build_start = sampled.then(Instant::now);
                     let shared=if options.shared_state==scatter::SharedStateMode::Scatter{
                         tx.shared_state.plan()
                     }else{None};
+                    let scatter = shared.is_some();
                     let buf=if let Some(body)=shared{
                         let mut plan=tx.compact_plan(s.sock);
                         plan.fill_shared(hdr,layout,body,unrel);
@@ -4569,7 +4578,11 @@ pub(crate) fn send_tick(
                         let buf=tx.buf(s.sock,need);
                         PacketBuf::Own(tx.shared_state.copy_into(buf,hdr,layout,records,unrel))
                     };
+                    let enqueue_start = sampled.then(Instant::now);
                     tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
+                    if let (Some(start), Some(enqueue)) = (build_start, enqueue_start) {
+                        eprintln!("udp_pack_sample tick={tick} session={} shared_scatter={scatter} datagrams={} contiguous_bytes_written={} plan_or_copy_ns={} enqueue_ns={}",s.id,layout.segs,if scatter {0} else {layout.total},enqueue.duration_since(start).as_nanos(),enqueue.elapsed().as_nanos());
+                    }
                 });
                 return layout.total as u64;
             }
@@ -4642,6 +4655,11 @@ pub(crate) fn send_tick(
         // prefix without traversing it. Preserve original sequence order
         // for every message due now, including the newly appended suffix.
         if let Some(st)=st.as_mut(){
+            if sampled {
+                let retransmits = st.out.iter().skip(skip).filter(|(_,sent,_)|
+                    *sent != NEVER && tick.wrapping_sub(*sent) >= RESEND_TICKS).count();
+                eprintln!("udp_reliable_sample tick={tick} session={} retransmitted_frames={retransmits}",s.id);
+            }
             st.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,options.rel_scan_avx2,|seq,bytes|pk.rel(seq,bytes));
             if options.resend_hint{st.resend.record(tick,next_wait);}
             if split {

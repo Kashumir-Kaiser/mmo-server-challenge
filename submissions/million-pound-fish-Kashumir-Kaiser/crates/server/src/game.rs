@@ -851,8 +851,14 @@ impl World {
         }
     }
     fn join(&mut self, conn: u32, peer: Peer, raw: String) {
-        let id = self.next_id;
-        self.next_id += 1;
+        // A wrapped cursor must never assign zero or an ID still in use.
+        let mut id = self.next_id.max(1);
+        let first = id;
+        while self.ids.get(&id).is_some() {
+            id = id.wrapping_add(1).max(1);
+            if id == first { peer.kill(); return; }
+        }
+        self.next_id = id.wrapping_add(1).max(1);
         let mut name: String = raw
             .trim()
             .chars()
@@ -1193,7 +1199,9 @@ impl World {
         // Sample a rotating slot cohort. The odd period visits all four due phases.
         let sample_tick = profile && self.tick % 101 == 0;
         let sample_origin = sample_tick.then(Instant::now);
-        let counts: [std::sync::atomic::AtomicU64; 8] = Default::default();
+        let counts: [std::sync::atomic::AtomicU64; 12] = Default::default();
+        let worker_ns = sample_tick.then(|| (0..=rayon::current_num_threads())
+            .map(|_| std::sync::atomic::AtomicU64::new(0)).collect::<Vec<_>>());
         crate::udp::before_fanout();
         let previous_wait = sample_origin.map(|t| t.elapsed());
         let chunks = crate::udp::chunk_broadcast(&self.broadcast);
@@ -1207,6 +1215,7 @@ impl World {
         let process=|i:usize,v:&mut View|->(u64,usize) {
                 let Some(p)=players[i].as_ref()else{return (0,0);};
                 let sample = sample_tick && i % 64 == ((tick / 101) % 64) as usize;
+                if sample { v.tile_sample = Some(Box::default()); }
                 let start = sample.then(Instant::now);
                 let before = sample.then(|| v.partial_counts());
                 let candidates = v.build(p, cold, grid, tick);
@@ -1254,9 +1263,16 @@ impl World {
                     let send_ns = built.elapsed().as_nanos() as u64;
                     let after = v.partial_counts();
                     let records = v.runs.iter().map(|r| r.len() as u64).sum::<u64>();
+                    let detail = v.tile_sample.take().unwrap();
+                    let near = v.near_records(p, grid) as u64;
+                    let build_ns = built.duration_since(start).as_nanos() as u64;
+                    if let Some(workers) = &worker_ns {
+                        let index = rayon::current_thread_index().unwrap_or(workers.len()-1);
+                        workers[index].fetch_add(build_ns + send_ns, Ordering::Relaxed);
+                    }
                     let values = [1, candidates as u64, records, v.runs.len() as u64,
                         after.0 - before.0, after.1 - before.1,
-                        built.duration_since(start).as_nanos() as u64, send_ns];
+                        build_ns, send_ns, near, detail.geometry_ns, detail.membership_ns, detail.exact_lanes + after.1 - before.1];
                     for (counter,value) in counts.iter().zip(values) {
                         counter.fetch_add(value, Ordering::Relaxed);
                     }
@@ -1324,8 +1340,10 @@ impl World {
         }else{crate::udp::flush_workers(stats);}
         if let (Some(wait), Some(flush)) = (previous_wait, flush_start) {
             let flush_us = flush.elapsed().as_micros();
-            let [viewers,candidates,records,runs,hit,miss,build,send] = counts.map(|c| c.into_inner());
-            eprintln!("fanout_sample tick={tick} viewers={viewers} candidates={candidates} state_records={records} runs={runs} partial_hit_lanes={hit} partial_miss_lanes={miss} view_build_ns_sum={build} send_tick_ns_sum={send} previous_wait_us={} flush_call_us={flush_us}",wait.as_micros());
+            let [viewers,candidates,records,runs,hit,miss,build,send,near,geom,member,exact] = counts.map(|c| c.into_inner());
+            let slowest = worker_ns.as_ref().unwrap().iter().enumerate()
+                .map(|(i,v)| (v.load(Ordering::Relaxed),i)).max().unwrap();
+            eprintln!("fanout_sample tick={tick} viewers={viewers} candidates={candidates} state_records={records} runs={runs} partial_hit_lanes={hit} partial_miss_lanes={miss} view_build_ns_sum={build} send_tick_ns_sum={send} near_records={near} far_only_records={} tile_geometry_ns={geom} tile_membership_emit_ns={member} tile_direct_exact_lanes={exact} busiest_sampled_worker={} busiest_sampled_ns={} previous_wait_us={} flush_call_us={flush_us}",records-near,slowest.1,slowest.0,wait.as_micros());
         }
         self.broadcast.clear();
         totals
@@ -2683,6 +2701,43 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_join_cursor_skips_live_ids_and_announces_the_seeded_hotspot() {
+        for seed in [0, 7, u64::MAX] {
+            let mut w = World::new(seed, TerrainMap::open());
+            let peer = Peer::Tcp(Arc::new(ConnShared { out: Default::default(), kill: Default::default() }));
+            let mut oracle = HotspotPath::new(seed, &w.map);
+            w.join(10,peer.clone(),"First".into());
+            w.next_id = u32::MAX;
+            w.join(11,peer.clone(),"Last".into());
+            w.join(12,peer.clone(),"Wrapped".into());
+            assert_eq!(w.players[0].as_ref().unwrap().id,1);
+            assert_eq!(w.players[1].as_ref().unwrap().id,u32::MAX);
+            assert_eq!(w.players[2].as_ref().unwrap().id,2);
+            let mut expected = Vec::new();
+            hotspot(&mut expected,0,&oracle);
+            for (slot, name) in ["First","Last","Wrapped"].into_iter().enumerate() {
+                let p = w.players[slot].as_ref().unwrap();
+                assert_eq!(p.layer,0);
+                let mut frames = Vec::new();
+                let at = begin(&mut frames,S_WELCOME);
+                frames.u32(p.id).u32(0).f32(p.x).f32(p.y).str(name);
+                end(&mut frames,at);
+                frames.extend_from_slice(&expected);
+                assert_eq!(w.views[slot].events,frames);
+            }
+            for period in 1..=3 {
+                oracle.advance(&w.map);
+                w.tick = period * core().hotspot.every_ticks;
+                w.broadcast.clear();
+                w.simulate();
+                expected.clear();
+                hotspot(&mut expected,w.tick,&oracle);
+                assert_eq!(w.broadcast,expected);
+            }
+        }
+    }
+
+    #[test]
     fn early_use_preserves_the_reward_stream_across_tick_wrap_with_extension_input() {
         let mut control = World::new(73, TerrainMap::open());
         let mut probe = World::new(73, TerrainMap::open());
@@ -2693,7 +2748,7 @@ mod tests {
             }
             world.tick = u32::MAX - 9;
             world.handle(0, CMsg::Use { seq: 7 });
-            world.handle(1, CMsg::Game(br#"{"op":"safety_board","request":1}"#.to_vec().into()));
+            world.handle(1, CMsg::Game(br#"{"op":"safety_board","request":1}"#.to_vec()));
             assert!(matches!(world.fish.inputs.last(), Some(Input::Act(_,_,_,crate::fish::Action::SafetyBoard { request: 1 },_))));
             world.views[0].events.clear();
         }

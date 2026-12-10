@@ -2851,7 +2851,14 @@ unsafe fn word_dispatch(fast:bool,block:WordBlock,n:usize,self_id:u32,phase:usiz
 }
 
 #[derive(Default)]
+pub(crate) struct TileSample {
+    pub(crate) geometry_ns: u64,
+    pub(crate) membership_ns: u64,
+    pub(crate) exact_lanes: u64,
+}
+#[derive(Default)]
 pub struct View {
+    pub(crate) tile_sample: Option<Box<TileSample>>,
     pub(crate) work_hint:u64,
     // Single fanout owner; reset with View on every slot replacement.
     pub(crate) quiet_tx:crate::udp::QuietTx,
@@ -2868,6 +2875,13 @@ pub struct View {
     pub(crate) reuse_hits:usize,
 }
 impl View {
+    pub(crate) fn near_records(&self, p: &Player, grid: &Grid) -> usize {
+        self.runs.iter().flat_map(|r| r.clone()).filter(|&i| {
+            let dx = grid.xs[i] - p.x;
+            let dy = grid.ys[i] - p.y;
+            dx*dx + dy*dy <= 2500.0
+        }).count()
+    }
     pub(crate) fn partial_counts(&self) -> (u64,u64) {
         self.partial_masks.as_ref().map_or((0,0), |cache| cache.counts())
     }
