@@ -8,6 +8,17 @@ const BLOCK_SLOTS:usize=1024;
 const PLAN_SLOTS:usize=128;
 const MAX_NEW_BLOCKS:usize=2048;
 const MAX_NEW_PLANS:usize=256;
+// Per worker and publication. Queued plans own their private blocks.
+const MAX_PRIVATE_BLOCKS: usize = 128;
+#[derive(Debug)]
+struct PartialScatter(bool);
+impl Default for PartialScatter {
+    fn default() -> Self {
+        Self(std::env::var("TIDE_TX_PARTIAL_SCATTER").as_deref() == Ok("1")
+            && Mode::configured() == Mode::Scatter)
+    }
+}
+
 const MAX_SPANS:usize=24;
 const BODY_CAP:usize=DGRAM_MAX-DATA_HDR;
 const MAX_REPEAT_RUNS:usize=128;
@@ -146,6 +157,8 @@ pub(in crate::udp) struct Cache{
     keys:Vec<BlockKey>,
     new_blocks:usize,
     new_plans:usize,
+    partial: PartialScatter,
+    private_blocks: usize,
     reuse:ReuseMode,
     epoch:u64,
     last_runs:Vec<Range<usize>>,
@@ -169,6 +182,7 @@ impl Cache{
             for plan in &mut self.plans{*plan=None;}
         }
         self.clear_repeat();
+        self.private_blocks=0;
         self.keys.clear();self.new_blocks=0;self.new_plans=0;
     }
     fn begin(&mut self,tick:u32,records:&[[u8;RECORD]]){
@@ -255,6 +269,7 @@ impl Cache{
             }
             self.clear_repeat();
         }
+        self.last_plan = None;
         if self.make_keys(records.len(),runs,count).is_none(){return false;}
         for i in 0..self.keys.len(){
             let key=self.keys[i];self.observe(key,records,tick);
@@ -265,6 +280,23 @@ impl Cache{
         let ready=hits!=0&&hits*2>=self.keys.len();
         if ready&&self.reuse!=ReuseMode::Off&&runs.len()<=MAX_REPEAT_RUNS{
             self.last_runs.extend_from_slice(runs);self.last_count=Some(count);
+        }
+        let missing = self.keys.len() - hits;
+        if self.partial.0 && ready && missing > 0
+            && missing <= MAX_PRIVATE_BLOCKS - self.private_blocks
+            && self.new_plans < MAX_NEW_PLANS
+        {
+            let blocks = self.keys.iter().map(|key| {
+                self.find(key).cloned().unwrap_or_else(|| {
+                    Arc::new(FrameBlock::new(key, records, tick))
+                })
+            }).collect();
+            self.private_blocks += missing;
+            self.new_plans += 1;
+            self.last_plan = Some(Arc::new(SharedBody {
+                blocks,
+                fresh_headers: self.reuse == ReuseMode::Persistent,
+            }));
         }
         ready
     }
@@ -467,6 +499,27 @@ mod tests{
         assert!(!cache.prepare(&records,&b,17,3*FIT));
         assert_eq!(cache.new_blocks,0);
     }
+    #[test]
+    fn partial_scatter_owns_private_frames_until_sender_release() {
+        let mut records: Vec<[u8; RECORD]> = (0..6*FIT).map(|i| [i as u8; RECORD]).collect();
+        let seed = [0..3*FIT];
+        let mixed = [0..2*FIT, 4*FIT..5*FIT];
+        let mut cache = Cache { partial: PartialScatter(true), reuse: ReuseMode::Off, ..Cache::default() };
+        let count = 3*FIT;
+        let hdr = (1, 2, 17, 3);
+        let tail = tail(17, 4);
+        assert!(!cache.prepare(&records, &seed, 17, count));
+        assert!(cache.prepare(&records, &seed, 17, count));
+        assert!(cache.prepare(&records, &mixed, 17, count));
+        assert_eq!(cache.private_blocks, 1);
+        let expected = reference(&records, &mixed, hdr, &tail).0;
+        let mut queued = CompactPlan::default();
+        queued.fill_shared(hdr, Layout::for_count(count, &tail).unwrap(), cache.plan().unwrap(), &tail);
+        cache.end_tick();
+        records.fill([0; RECORD]);
+        assert_eq!(queued.materialize(), expected);
+    }
+
     #[test]
     fn shared_state_rejects_unbounded_fragmentation_and_bad_counts(){
         let records=vec![[0u8;RECORD];1000];
