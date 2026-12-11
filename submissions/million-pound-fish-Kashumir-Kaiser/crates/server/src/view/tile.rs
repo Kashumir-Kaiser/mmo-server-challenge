@@ -289,6 +289,9 @@ pub(super) struct TileCache {
     subgroup_plans:HashMap<u32,GroupedTileMasks>,
     // Scratch retained across publications; never read during fanout.
     subgroup_extents:HashMap<u32,ViewerExtent>,
+    // The exact-position plans claim their viewers first. Residual
+    // extents are recomputed per publication for the grouped fallback.
+    group_remaining:HashMap<u32,ViewerExtent>,
     group_offsets:Vec<usize>,
     group_blocks:Vec<GroupBlock>,
     symmetric:symmetric::SymCache,
@@ -607,24 +610,44 @@ impl Grid {
         c.group_offsets.clear();c.group_blocks.clear();
         let mut split_extents=std::mem::take(&mut c.subgroup_extents);
         split_extents.clear();
-        if split_groups_enabled(){
+        let mut residual=std::mem::take(&mut c.group_remaining);
+        residual.clear();
+        let has_exact=!c.exact_plans.is_empty();
+        let split=split_groups_enabled();
+        // Only viewers WITHOUT an exact shared plan need grouped masks.
+        // In an all-coincident hotspot this avoids rebuilding a second
+        // (unused) expensive mixed-geometry representation every tick.
+        // When no exact plan exists, reuse the already built cell extent
+        // without an extra residual hash-table pass.
+        if has_exact||split {
             for (&x,&y) in self.xs.iter().zip(&self.ys){
                 let parent=viewer_cell(x,y);
                 let Some(&index)=c.directory.get(parent as usize)else{continue;};
                 let Some(plan)=c.plans.get(index as usize)else{continue;};
-                if plan.key!=parent||plan.extent.count<MIN_SPLIT_VIEWERS{continue;}
-                if (plan.extent.max_x-plan.extent.min_x)<10. &&
-                    (plan.extent.max_y-plan.extent.min_y)<10.{continue;}
-                let key=viewer_quadrant_key(x,y);
-                split_extents.entry(key).and_modify(|v|v.add(x,y))
-                    .or_insert_with(||ViewerExtent::new(x,y));
+                if plan.key!=parent{continue;}
+                if has_exact&&c.exact_plans.contains_key(&position_key(x,y)){continue;}
+                if has_exact{
+                    residual.entry(parent).and_modify(|v|v.add(x,y))
+                        .or_insert_with(||ViewerExtent::new(x,y));
+                }
+                if split&&plan.extent.count>=MIN_SPLIT_VIEWERS&&
+                    ((plan.extent.max_x-plan.extent.min_x)>=10.||
+                     (plan.extent.max_y-plan.extent.min_y)>=10.){
+                    let key=viewer_quadrant_key(x,y);
+                    split_extents.entry(key).and_modify(|v|v.add(x,y))
+                        .or_insert_with(||ViewerExtent::new(x,y));
+                }
             }
         }
         let mut chosen=0usize;
         let mut prepared_lanes=0usize;
         'plans: for plan in c.plans.iter().copied(){
             if chosen>=MAX_GROUP_PLANS{break;}
-            if plan.extent.count<MIN_GROUP_VIEWERS{continue;}
+            let extent=if has_exact {
+                let Some(e)=residual.get(&plan.key).copied()else{continue;};
+                e
+            }else{plan.extent};
+            if extent.count<MIN_GROUP_VIEWERS{continue;}
             let pair_count=plan.range.end-plan.range.start;
             if pair_count+1>MAX_GROUP_OFFSETS.saturating_sub(c.group_offsets.len()){continue;}
             let potential=c.pairs[plan.range.start..plan.range.end].iter()
@@ -637,14 +660,14 @@ impl Grid {
             if potential>MAX_GROUP_PREP_LANES.saturating_sub(prepared_lanes){break;}
             prepared_lanes+=potential;
             let Some((whole,mixed,unresolved))=
-                self.append_group_masks(c,plan,plan.extent,due)else{continue;};
-            if Self::group_is_profitable(plan.extent.count,mixed,unresolved,pair_count){
+                self.append_group_masks(c,plan,extent,due)else{continue;};
+            if Self::group_is_profitable(extent.count,mixed,unresolved,pair_count){
                 c.group_plans.insert(plan.key,whole);
                 chosen+=1;
                 continue;
             }
             Self::undo_group_masks(c,whole);
-            if plan.extent.count<MIN_SPLIT_VIEWERS{continue;}
+            if extent.count<MIN_SPLIT_VIEWERS{continue;}
             // Fall back to the original per-viewer exact path for small
             // quarters: a partition is not a change in the visibility set.
             for quadrant in 0..4u32{
@@ -668,6 +691,8 @@ impl Grid {
         }
         split_extents.clear();
         c.subgroup_extents=split_extents;
+        residual.clear();
+        c.group_remaining=residual;
     }
 
     pub(super) fn prepare_tiles(&mut self,tick:u32) {
