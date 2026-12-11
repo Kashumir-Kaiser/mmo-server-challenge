@@ -287,6 +287,8 @@ pub(super) struct TileCache {
     exact_blocks:Vec<GeometryBlock>,
     group_plans:HashMap<u32,GroupedTileMasks>,
     subgroup_plans:HashMap<u32,GroupedTileMasks>,
+    // Scratch retained across publications; never read during fanout.
+    subgroup_extents:HashMap<u32,ViewerExtent>,
     group_offsets:Vec<usize>,
     group_blocks:Vec<GroupBlock>,
     symmetric:symmetric::SymCache,
@@ -603,7 +605,8 @@ impl Grid {
     fn prepare_grouped_tile_masks(&self,c:&mut TileCache,due:usize){
         c.group_plans.clear();c.subgroup_plans.clear();
         c.group_offsets.clear();c.group_blocks.clear();
-        let mut split_extents=HashMap::<u32,ViewerExtent>::new();
+        let mut split_extents=std::mem::take(&mut c.subgroup_extents);
+        split_extents.clear();
         if split_groups_enabled(){
             for (&x,&y) in self.xs.iter().zip(&self.ys){
                 let parent=viewer_cell(x,y);
@@ -663,6 +666,8 @@ impl Grid {
                 }
             }
         }
+        split_extents.clear();
+        c.subgroup_extents=split_extents;
     }
 
     pub(super) fn prepare_tiles(&mut self,tick:u32) {
@@ -809,9 +814,9 @@ impl Grid {
         self.prepare_exact_tile_masks(&mut c,due);
         self.prepare_grouped_tile_masks(&mut c,due);
         if sampled{
-            eprintln!("tile_representative_sample tick={tick} exact={} exact_blocks={} exact_offsets={} grouped={} grouped_blocks={} grouped_offsets={}",
+            eprintln!("tile_representative_sample tick={tick} exact={} exact_blocks={} exact_offsets={} whole_groups={} split_groups={} grouped_blocks={} grouped_offsets={}",
                 c.exact_plans.len(),c.exact_blocks.len(),c.exact_offsets.len(),
-                c.group_plans.len()+c.subgroup_plans.len(),
+                c.group_plans.len(),c.subgroup_plans.len(),
                 c.group_blocks.len(),c.group_offsets.len());
         }
         if self.tile_horizon.enabled(){
