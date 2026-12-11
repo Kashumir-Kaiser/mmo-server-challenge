@@ -454,6 +454,7 @@ pub(super) struct CompactPlan {
     layout:Layout,
     records:Option<Arc<Vec<[u8;RECORD]>>>,
     shared:Option<Arc<shared_state::SharedBody>>,
+    prefix:Option<(Arc<Vec<u8>>,usize,usize)>,
     runs:[(u32,u32);MAX_RUNS],
     run_count:u8,
     tail:[u8;QUEUED_TAIL],
@@ -461,7 +462,7 @@ pub(super) struct CompactPlan {
 }
 impl Default for CompactPlan {
     fn default()->Self{
-        Self{hdr:(0,0,0,0),layout:Layout::default(),records:None,shared:None,
+        Self{hdr:(0,0,0,0),layout:Layout::default(),records:None,shared:None,prefix:None,
             runs:[(0,0);MAX_RUNS],run_count:0,tail:[0;QUEUED_TAIL],tail_len:0}
     }
 }
@@ -492,10 +493,26 @@ impl CompactPlan {
         self.tail[..tail.len()].copy_from_slice(tail);self.tail_len=tail.len() as u8;
         self.shared=Some(shared);
     }
+    // A publication-owned prefix replaces the first ordered STATE rows.
+    // Only suffix runs are retained; packet boundaries remain unchanged.
+    pub(super) fn prefix_suffix(runs:&[Range<usize>],mut rows:usize,out:&mut Vec<Range<usize>>)->bool{
+        out.clear();
+        for r in runs{
+            let n=rows.min(r.len());rows-=n;
+            if n<r.len(){out.push(r.start+n..r.end);}
+        }
+        rows==0&&out.len()<=MAX_RUNS
+    }
+    pub(super) fn fill_prefix(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
+        records:&Arc<Vec<[u8;RECORD]>>,suffix:&[Range<usize>],tail:&[u8],
+        owner:&Arc<Vec<u8>>,start:usize,rows:usize){
+        self.fill(hdr,layout,records,suffix,tail);
+        self.prefix=Some((Arc::clone(owner),start,rows*RECORD));
+    }
     // The pool owns no snapshot reference. Logical lengths are reset;
     // stale unused range/tail bytes are never consumed.
     pub(super) fn reset(&mut self){
-        self.records=None;self.shared=None;self.run_count=0;self.tail_len=0;
+        self.records=None;self.shared=None;self.prefix=None;self.run_count=0;self.tail_len=0;
     }
     pub(super) fn total(&self)->usize{self.layout.total}
     pub(super) fn rearm_headers(&self,bank:&mut Plan){
@@ -514,7 +531,30 @@ impl CompactPlan {
         let records=self.records.as_ref().expect("live compact scatter");
         let runs=self.runs[..self.run_count as usize].iter()
             .map(|&(start,end)|start as usize..end as usize);
-        headers.parts(records,runs,&self.tail[..self.tail_len as usize],emit);
+        if let Some((owner,start,len))=&self.prefix{
+            let mut prefix=&owner[*start..*start+*len];
+            let mut spans=runs.filter(|r|!r.is_empty());
+            let mut run=spans.next();
+            let mut emit=emit;
+            for i in 0..headers.segs{
+                let mut left=headers.counts[i];
+                let head_len=DATA_HDR+if left>0{STATE_HEADER}else{0};
+                let body_len=RECORD*left;
+                emit(&headers.headers[i][..head_len]);
+                let n=left.min(prefix.len()/RECORD);
+                if n!=0{emit(&prefix[..n*RECORD]);prefix=&prefix[n*RECORD..];left-=n;}
+                while left!=0{
+                    let span=run.as_mut().expect("prefix scatter suffix");
+                    let n=left.min(span.len());
+                    emit(records[span.start..span.start+n].as_flattened());
+                    span.start+=n;left-=n;
+                    if span.is_empty(){run=spans.next();}
+                }
+                if i+1==headers.segs{emit(&self.tail[..self.tail_len as usize]);}
+                else{let pad=DGRAM_MAX-head_len-body_len;if pad!=0{emit(&ZEROES[..pad]);}}
+            }
+            debug_assert!(prefix.is_empty()&&run.is_none());
+        }else{headers.parts(records,runs,&self.tail[..self.tail_len as usize],emit);}
     }
     pub(super) fn materialize(&self)->Vec<u8>{
         let headers=self.headers();
