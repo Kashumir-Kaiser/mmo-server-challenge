@@ -15,6 +15,7 @@ const FIT:usize=(DGRAM_MAX-DATA_HDR-STATE_HEADER)/RECORD;
 pub(super) const MIN_RECORDS:usize=256;
 const MAX_RUNS:usize=32;
 const MAX_GROUP_RUNS:usize=128;
+const MAX_SHAPE_RUNS:usize=256;
 const WIRE_SEGS:usize=u8::MAX as usize;
 const FULL_PAD:usize=DGRAM_MAX-DATA_HDR-STATE_HEADER-FIT*RECORD;
 // Each segment has one header, at most one ordinary record span plus
@@ -74,19 +75,40 @@ impl ScatterGroup{
         if self.first+self.layout.segs==wire{tail}else{&ZEROES[..FULL_PAD]}
     }
 }
+// Geometry contains only ordinal row ranges and lengths; it can be
+// reused across ticks when the entire input shape matches. No payload,
+// Arc owner, recipient header or tail bytes enter the shape key.
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct GroupShape{count:usize,rows:usize,prefix_rows:usize,tail_len:usize}
 #[derive(Default)]
 pub(super) struct ScatterGroups{
     groups:Vec<ScatterGroup>,
+    last_shape:Option<GroupShape>,
+    last_runs:Vec<Range<usize>>,
     used:usize,
     pub(super) wire:usize,
     pub(super) total:usize,
 }
 impl ScatterGroups{
+    #[cfg(test)]
     pub(super) fn prepare(&mut self,count:usize,runs:&[Range<usize>],rows:usize,
         prefix_rows:usize,tail:&[u8])->Option<()>{
-        self.used=0;
-        let whole=Layout::wire_layout(count,tail)?;
-        if tail.len()>QUEUED_TAIL||prefix_rows>count||prefix_rows%FIT!=0{return None;}
+        self.prepare_reusing(count,runs,rows,prefix_rows,tail,false)
+    }
+    pub(super) fn prepare_reusing(&mut self,count:usize,runs:&[Range<usize>],rows:usize,
+        prefix_rows:usize,tail:&[u8],reuse:bool)->Option<()>{
+        // Validate the current tail independently on every attempt.
+        let Some(whole)=Layout::wire_layout(count,tail).filter(|_|
+            tail.len()<=QUEUED_TAIL&&prefix_rows<=count&&prefix_rows%FIT==0)else{
+            self.used=0;self.last_shape=None;self.last_runs.clear();
+            return None;
+        };
+        let shape=GroupShape{count,rows,prefix_rows,tail_len:tail.len()};
+        if reuse&&self.last_shape==Some(shape)&&self.last_runs.as_slice()==runs{
+            debug_assert_eq!((self.wire,self.total),(whole.segs,whole.total));
+            return Some(());
+        }
+        self.used=0;self.last_shape=None;self.last_runs.clear();
         let mut sum=0usize;
         for r in runs{
             if r.start>r.end||r.end>rows||u32::try_from(r.end).is_err(){return None;}
@@ -129,6 +151,10 @@ impl ScatterGroups{
             consumed+=n;self.used+=1;
         }
         if consumed!=count||current.is_some(){return None;}
+        if reuse&&runs.len()<=MAX_SHAPE_RUNS{
+            self.last_runs.extend_from_slice(runs);
+            self.last_shape=Some(shape);
+        }
         Some(())
     }
     pub(super) fn groups(&self)->&[ScatterGroup]{&self.groups[..self.used]}
@@ -770,6 +796,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grouped_shape_reuse_is_exact_and_payload_independent(){
+        let count=MAX_SEGS*FIT+FIT;
+        let mut rows=Arc::new((0..count+8).map(|i|[i as u8;RECORD]).collect::<Vec<_>>());
+        let runs=[0..count/2,count/2+3..count+3];
+        let mut scratch=ScatterGroups::default();
+        let mut plan=CompactPlan::default();
+        let mut tail=vec![0;21];tail[..2].copy_from_slice(&19u16.to_le_bytes());
+        tail[2]=S_TICK_END;
+        for tick in 1..=3u32{
+            Arc::get_mut(&mut rows).unwrap()[1][0]^=tick as u8;
+            tail[3]=tick as u8;
+            let h=(tick+4,tick+5,tick,tick+6);
+            scratch.prepare_reusing(count,&runs,rows.len(),0,&tail,true).unwrap();
+            assert!(scratch.last_shape.is_some());
+            let (expected,segs)=Packer::new(Vec::new(),h)
+                .finish_tick_mode(&rows,&runs,tick,count,&tail,false,false,false);
+            let mut actual=Vec::new();
+            assert_eq!(scratch.wire,segs);
+            for group in scratch.groups(){
+                plan.fill_group(h,group,scratch.wire,&rows,group.tail(scratch.wire,&tail),None,None);
+                actual.extend_from_slice(&plan.materialize());plan.reset();
+            }
+            assert_eq!(actual,expected);
+        }
+        // Same count and lengths but reordered ranges must rebuild.
+        let reversed=[runs[1].clone(),runs[0].clone()];
+        scratch.prepare_reusing(count,&reversed,rows.len(),0,&tail,true).unwrap();
+        assert_eq!(scratch.groups()[0].runs()[0].start,reversed[0].start);
+        assert_eq!(scratch.last_runs,reversed);
+        // A malformed tail, row bound, or incomplete prefix must not hit.
+        tail[2]=0;
+        assert!(scratch.prepare_reusing(count,&reversed,rows.len(),0,&tail,true).is_none());
+        assert!(scratch.last_shape.is_none());
+        tail[2]=S_TICK_END;
+        assert!(scratch.prepare_reusing(count,&reversed,count,0,&tail,true).is_none());
+        assert!(scratch.prepare_reusing(count,&reversed,rows.len(),1,&tail,true).is_none());
+        scratch.prepare_reusing(count,&reversed,rows.len(),FIT,&tail,true).unwrap();
+        assert_eq!(scratch.groups()[0].prefix_rows,FIT);
     }
 
     #[test]
