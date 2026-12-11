@@ -1237,6 +1237,7 @@ impl World {
         let grid = &self.grid;
         let tick = self.tick;
         let mode=self.fanout_mode;
+        let phase_cost=self.spatial_workers.phase_cost();
         let process=|i:usize,v:&mut View|->(u64,usize) {
                 let Some(p)=players[i].as_ref()else{return (0,0);};
                 let sample = sample_tick && i % 64 == ((tick / 101) % 64) as usize;
@@ -1314,11 +1315,9 @@ impl World {
                     v.work_hint=64+candidates as u64+bytes/32;
                 }else if matches!(mode,FanoutMode::SpatialOwned){
                     let cost=64u64.saturating_add(candidates as u64).saturating_add(bytes/32);
-                    // Smooth over the four subject phases so the range
-                    // boundaries do not chase a single expensive tick.
-                    v.work_hint=if v.work_hint==0{cost}else{
-                        v.work_hint.saturating_mul(3).saturating_add(cost)/4
-                    };
+                    // Observe the same four subject phases as visibility;
+                    // keep the aggregate for cold phases and the control.
+                    v.record_spatial_work(tick,cost,phase_cost);
                 }
                 if sample_tick && !matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) { mark_finish(); }
                 (bytes,candidates)
