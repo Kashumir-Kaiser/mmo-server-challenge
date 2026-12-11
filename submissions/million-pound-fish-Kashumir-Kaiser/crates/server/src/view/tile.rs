@@ -29,6 +29,15 @@ const MIN_SPLIT_VIEWERS:usize=64;
 const MAX_UNION_WORDS:usize=262_144;
 const MAX_UNION_GROUPS:usize=65_536;
 
+pub(super) struct CommonScatterMode(pub(super) bool);
+impl Default for CommonScatterMode{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TX_COMMON_SCATTER").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TX_COMMON_SCATTER={v}; use off or on"),
+        })
+    }
+}
 pub(super) struct HybridMode(pub(super) bool);
 impl Default for HybridMode{
     fn default()->Self{
@@ -320,6 +329,8 @@ pub(super) struct TileCache {
     pairs:Vec<TilePair>,
     common_runs:Vec<std::ops::Range<usize>>,
     common_bytes:Vec<u8>,
+    common_owner:Option<Arc<Vec<u8>>>,
+    common_retired:Vec<Arc<Vec<u8>>>,
     bulk_index:Vec<u32>,
     bulk_unions:Vec<BulkUnion>,
     bulk_words:Vec<TileWord>,
@@ -351,6 +362,36 @@ pub(super) struct TileCache {
 impl TileCache {
     pub(super) fn invalidate(&mut self){self.tick=None;}
 
+    // Keep at most two retired publication owners as allocation caches.
+    // A live queued scatter plan may still reference either one. Never
+    // mutate or copy it just to reclaim capacity.
+    fn clear_common_bytes(&mut self){
+        if let Some(owner)=self.common_owner.take(){
+            match Arc::try_unwrap(owner){
+                Ok(bytes)=>{if bytes.capacity()>self.common_bytes.capacity(){self.common_bytes=bytes;}}
+                Err(owner)=>{if self.common_retired.len()<2{self.common_retired.push(owner);}}
+            }
+        }
+        let mut i=0;
+        while i<self.common_retired.len(){
+            if Arc::strong_count(&self.common_retired[i])!=1{i+=1;continue;}
+            let owner=self.common_retired.swap_remove(i);
+            if let Some(bytes)=Arc::into_inner(owner){
+                if bytes.capacity()>self.common_bytes.capacity(){self.common_bytes=bytes;}
+            }
+        }
+        self.common_bytes.clear();
+    }
+    fn publish_common_bytes(&mut self){
+        if !self.common_bytes.is_empty(){
+            debug_assert!(self.common_owner.is_none());
+            self.common_owner=Some(Arc::new(std::mem::take(&mut self.common_bytes)));
+        }
+    }
+    fn common_slice(&self,start:usize,end:usize)->&[u8]{
+        if let Some(owner)=&self.common_owner{&owner[start..end]}
+        else{&self.common_bytes[start..end]}
+    }
     fn clear_bulk_unions(&mut self){
         self.bulk_index.clear();self.bulk_unions.clear();self.bulk_words.clear();
     }
@@ -948,7 +989,7 @@ impl Grid {
             // entry. Clear those keys, including when the next tick is sparse.
             for plan in &c.plans{c.directory[plan.key as usize]=NO_PLAN;}
         }
-        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.common_bytes.clear();c.symmetric.clear();
+        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.clear_common_bytes();c.symmetric.clear();
         c.clear_bulk_unions();
         c.exact_plans.clear();c.exact_blocks.clear();c.exact_offsets.clear();
         c.group_plans.clear();c.subgroup_plans.clear();
@@ -1101,6 +1142,7 @@ impl Grid {
         if let Some(start)=started{
             eprintln!("tile_prep_sample tick={} bin={} us={} eligible={} resolved={} mixed_pair_lanes={}",tick,bin_lookup as u8,start.elapsed().as_micros(),eligible,resolved,mixed_pair_lanes);
         }
+        if self.tile_common_scatter.0{c.publish_common_bytes();}
         c.tick=Some(tick);self.tiles=c;
     }
 
@@ -1112,7 +1154,23 @@ impl Grid {
         let index=*self.tiles.directory.get(key as usize)? as usize;
         let plan=self.tiles.plans.get(index)?;
         if plan.key!=key||plan.prefix_rows==0{return None;}
-        Some((&self.tiles.common_bytes[plan.prefix_start..plan.prefix_end],plan.prefix_rows))
+        Some((self.tiles.common_slice(plan.prefix_start,plan.prefix_end),plan.prefix_rows))
+    }
+
+    // The View's common-prefix certificate is set only after appending
+    // the exact shared runs. The same immutable publication supplies
+    // raw prefix bytes, their owner and the number of STATE ordinals.
+    #[inline]
+    pub(crate) fn tile_owned_prefix(&self,key:u32,tick:u32)->Option<super::CommonPrefix<'_>>{
+        if self.tiles.tick!=Some(tick){return None;}
+        let index=*self.tiles.directory.get(key as usize)? as usize;
+        let plan=self.tiles.plans.get(index)?;
+        if plan.key!=key||plan.prefix_rows==0{return None;}
+        Some(super::CommonPrefix{
+            bytes:self.tiles.common_slice(plan.prefix_start,plan.prefix_end),
+            owner:self.tiles.common_owner.as_ref(),start:plan.prefix_start,
+            rows:plan.prefix_rows,
+        })
     }
 
     #[inline]
@@ -1531,6 +1589,24 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn common_prefix_publication_retains_old_owner_and_recovers_storage(){
+        let mut cache=TileCache::default();
+        cache.common_bytes.extend_from_slice(&[7;1024]);
+        cache.publish_common_bytes();
+        let queued=Arc::clone(cache.common_owner.as_ref().unwrap());
+        assert_eq!(cache.common_slice(1,3),&[7,7]);
+        cache.clear_common_bytes();
+        assert_eq!(cache.common_retired.len(),1);
+        cache.common_bytes.extend_from_slice(&[9;512]);
+        cache.publish_common_bytes();
+        assert_eq!(&queued[..],&[7;1024]);
+        drop(queued);
+        cache.clear_common_bytes();
+        assert!(cache.common_retired.is_empty());
+        assert!(cache.common_bytes.is_empty()&&cache.common_bytes.capacity()>=1024);
+    }
+
     #[test]
     fn representative_coverage_checks_exact_pair_identity(){
         let mut grid=Grid::default();
