@@ -3,7 +3,22 @@
 //! exactly one job, regardless of world position or visibility membership.
 use super::{add_totals,AffineTiles,Player};
 use crate::view::View;
-use std::{cmp::Reverse,sync::atomic::{AtomicU64,AtomicUsize,Ordering}};
+use std::{cmp::Reverse,sync::{OnceLock,atomic::{AtomicU64,AtomicUsize,Ordering}},time::Instant};
+
+fn measured()->bool{
+    static ENABLED:OnceLock<bool>=OnceLock::new();
+    *ENABLED.get_or_init(||match std::env::var("TIDE_PORT_COST").as_deref().unwrap_or("work"){
+        "work"=>false,"elapsed"=>true,
+        v=>panic!("unknown TIDE_PORT_COST={v}; use work or elapsed"),
+    })
+}
+
+// Compare measured per-view cost from the same phase. Scale by current
+// population so join/leave churn does not leave a permanently stale weight.
+fn elapsed_weight(sample:u64,previous:usize,current:usize,fallback:u64)->u64{
+    if sample==0||previous==0{return fallback;}
+    ((sample as u128*current as u128)/previous as u128).min(u64::MAX as u128) as u64
+}
 
 #[derive(Default)]
 pub(super) struct PortPhase{
@@ -11,6 +26,9 @@ pub(super) struct PortPhase{
     locations:Vec<Option<(usize,usize)>>,
     weights:Vec<[u64;4]>,
     observed:Vec<AtomicU64>,
+    elapsed:Vec<[u64;4]>,
+    sampled_population:Vec<[usize;4]>,
+    elapsed_observed:Vec<AtomicU64>,
     order:Vec<usize>,
 }
 
@@ -34,6 +52,9 @@ impl PortPhase{
             self.ports.resize_with(port+1,Vec::new);
             self.weights.resize(port+1,[0;4]);
             self.observed.resize_with(port+1,AtomicU64::default);
+            self.elapsed.resize(port+1,[0;4]);
+            self.sampled_population.resize(port+1,[0;4]);
+            self.elapsed_observed.resize_with(port+1,AtomicU64::default);
         }
         if self.locations.len()<=slot{self.locations.resize(slot+1,None);}
         assert!(self.locations[slot].is_none(),"duplicate port-phase viewer");
@@ -46,7 +67,7 @@ impl PortPhase{
         let list=&mut self.ports[port];
         assert_eq!(list.swap_remove(pos),slot);
         if pos<list.len(){self.locations[list[pos]]=Some((port,pos));}
-        if list.is_empty(){self.weights[port]=[0;4];}
+        if list.is_empty(){self.weights[port]=[0;4];self.elapsed[port]=[0;4];self.sampled_population[port]=[0;4];}
     }
     pub(super) fn prepare(&mut self,players:&[Option<Player>],tick:u32){
         // Resort infrequently, so adjacent viewers reuse geometry and wire
@@ -63,9 +84,15 @@ impl PortPhase{
         let phase=(tick%4) as usize;
         self.order.clear();
         self.order.extend((0..self.ports.len()).filter(|&p|!self.ports[p].is_empty()));
+        let use_elapsed=measured();
         self.order.sort_unstable_by_key(|&p|{
-            let cold=self.ports[p].len() as u64*64;
-            Reverse((self.weights[p][phase].max(cold),self.ports[p].len(),p))
+            let n=self.ports[p].len();
+            let cold=n as u64*64;
+            let work=self.weights[p][phase].max(cold);
+            // Cold estimate uses 2 microseconds per viewer, in the same
+            // units as measured samples. Never mix nanoseconds and bytes.
+            let cost=if use_elapsed{elapsed_weight(self.elapsed[p][phase],self.sampled_population[p][phase],n,(n as u64).saturating_mul(2000))}else{work};
+            Reverse((cost,n,p))
         });
         for &p in &self.order{self.observed[p].store(0,Ordering::Relaxed);}
     }
@@ -76,11 +103,14 @@ impl PortPhase{
         let ports=&self.ports;
         let order=&self.order;
         let observed=&self.observed;
+        let elapsed_observed=&self.elapsed_observed;
+        let use_elapsed=measured();
         let totals=rayon::broadcast(|_|{
             let mut total=(0,0);
             loop{
                 let job=next.fetch_add(1,Ordering::Relaxed);
                 let Some(&port)=order.get(job)else{break};
+                let started=use_elapsed.then(Instant::now);
                 let mut cost=(0,0);
                 for &slot in &ports[port]{
                     // SAFETY: join/close enforce unique membership and
@@ -89,6 +119,9 @@ impl PortPhase{
                     cost=add_totals(cost,unsafe{tiles.visit(slot,1,process)});
                 }
                 flush_port(port);
+                if let Some(started)=started{
+                    elapsed_observed[port].store(started.elapsed().as_nanos().min(u64::MAX as u128) as u64,Ordering::Relaxed);
+                }
                 observed[port].store(
                     (ports[port].len() as u64).saturating_mul(64)
                         .saturating_add(cost.1 as u64).saturating_add(cost.0/32),
@@ -99,7 +132,15 @@ impl PortPhase{
             total
         }).into_iter().fold((0,0),add_totals);
         let phase=(tick%4) as usize;
-        for &p in &self.order{self.weights[p][phase]=self.observed[p].load(Ordering::Relaxed);}
+        for &p in &self.order{
+            self.weights[p][phase]=self.observed[p].load(Ordering::Relaxed);
+            if use_elapsed{
+                // Latest same-phase measurement reacts to hotspot migration.
+                // Each port is claimed once and the broadcast joins first.
+                self.elapsed[p][phase]=self.elapsed_observed[p].load(Ordering::Relaxed);
+                self.sampled_population[p][phase]=self.ports[p].len();
+            }
+        }
         totals
     }
 }
@@ -135,6 +176,14 @@ mod tests{
         assert_eq!(flushed.map(|n|n.into_inner()),[0,1,1]);
         assert_eq!(plan.weights[1][1],132);
         assert_eq!(plan.weights[2][1],132);
+    }
+    #[test]
+    fn elapsed_cost_scales_and_saturates(){
+        assert_eq!(elapsed_weight(1000,10,20,5),2000);
+        assert_eq!(elapsed_weight(1000,10,5,5),500);
+        assert_eq!(elapsed_weight(0,10,20,5),5);
+        assert_eq!(elapsed_weight(1000,0,20,5),5);
+        assert_eq!(elapsed_weight(u64::MAX,1,2,5),u64::MAX);
     }
     #[test]
     fn morton_key_distinguishes_all_cells(){
