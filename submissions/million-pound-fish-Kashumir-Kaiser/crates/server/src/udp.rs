@@ -4780,7 +4780,7 @@ pub(crate) fn send_tick(
                     let tx=&mut *tx.borrow_mut();
                     let build_start = sampled.then(Instant::now);
                     let shared=if options.shared_state==scatter::SharedStateMode::Scatter{
-                        tx.shared_state.plan()
+                        tx.shared_state.plan_for(runs,state_count)
                     }else{None};
                     let scatter = shared.is_some();
                     let buf=if let Some(body)=shared{
