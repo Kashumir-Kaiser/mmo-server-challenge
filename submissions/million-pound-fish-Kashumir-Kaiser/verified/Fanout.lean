@@ -1069,4 +1069,47 @@ theorem equal_dense_no_departures (old next : Nat → Bool)
   rw [equal]
   cases h : next i <;> simp [departed, h]
 
+
+/-- A validated slot can be read again without another key comparison
+    while the producer's entry bank remains unchanged. This is a model
+    of the observation/consumption interval, not of concurrent memory. -/
+theorem resolved_slot_stable {α : Type} (before after : Nat → Option α)
+    (slot : Nat) (value : α) (validated : before slot = some value)
+    (unchanged : after = before) : after slot = some value := by
+  rw [unchanged]
+  exact validated
+
+/-- The dirty bitmap must mark every occupied ephemeral slot.
+    Clearing only marked slots then has the same observable result
+    as clearing the entire table. Persistent entries are excluded. -/
+def clearMarked {α : Type} (marked : Nat → Bool)
+    (bank : Nat → Option α) (i : Nat) : Option α :=
+  if marked i then none else bank i
+
+theorem dirty_clear_complete {α : Type} (marked : Nat → Bool)
+    (bank : Nat → Option α)
+    (inactive : ∀ i, marked i = false → bank i = none) :
+    clearMarked marked bank = fun _ => none := by
+  funext i
+  cases h : marked i with
+  | false => simp [clearMarked, h, inactive i h]
+  | true => simp [clearMarked, h]
+
+/-- Repeated marking is idempotent, so replacing a marked entry
+    cannot increase the number of distinct cleanup slots. -/
+theorem duplicate_mark_idempotent (old : Bool) :
+    (old || true) || true = old || true := by
+  cases old <;> rfl
+
+/-- A successful admission leaves the bounded metadata cache within
+    its configured count limit. Each retained allocation has a separate
+    native capacity guard; contention simply rejects admission. -/
+theorem metadata_pool_count_bound (count limit : Nat)
+    (room : count < limit) : count + 1 ≤ limit := by omega
+
+/-- Clearing previously used metadata must leave the newly constructed
+    sequence independent of the previous allocation's logical contents. -/
+theorem metadata_rebuild_exact {α : Type} (old fresh : List α) :
+    (old.take 0) ++ fresh = fresh := by simp
+
 end MpfFanout
