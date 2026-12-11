@@ -16,7 +16,6 @@ pub(super) const MIN_RECORDS:usize=256;
 const MAX_RUNS:usize=32;
 const MAX_GROUP_RUNS:usize=128;
 const WIRE_SEGS:usize=u8::MAX as usize;
-const GROUPS:usize=WIRE_SEGS.div_ceil(MAX_SEGS);
 const FULL_PAD:usize=DGRAM_MAX-DATA_HDR-STATE_HEADER-FIT*RECORD;
 // Each segment has one header, at most one ordinary record span plus
 // extra splits across run boundaries, and optional padding. Tail once.
@@ -60,34 +59,32 @@ impl Layout {
 // Validate the complete scatter partition before enqueuing ANY group.
 // The one-byte segment count is a wire limit, not a GSO message limit.
 // Every nonfinal group contains exactly MAX_SEGS padded datagrams.
+#[derive(Default)]
 pub(super) struct ScatterGroup{
     pub(super) layout:Layout,
     pub(super) first:usize,
     pub(super) prefix_rows:usize,
     pub(super) prefix_offset:usize,
-    runs:[Range<usize>;MAX_GROUP_RUNS],
-    used:usize,
-}
-impl Default for ScatterGroup{
-    fn default()->Self{Self{layout:Layout::default(),first:0,prefix_rows:0,prefix_offset:0,
-        runs:std::array::from_fn(|_|0..0),used:0}}
+    runs:Vec<Range<usize>>,
 }
 impl ScatterGroup{
-    pub(super) fn runs(&self)->&[Range<usize>]{&self.runs[..self.used]}
+    pub(super) fn runs(&self)->&[Range<usize>]{&self.runs}
     pub(super) fn suffix_rows(&self)->usize{self.layout.count-self.prefix_rows}
     pub(super) fn tail<'a>(&self,wire:usize,tail:&'a[u8])->&'a[u8]{
         if self.first+self.layout.segs==wire{tail}else{&ZEROES[..FULL_PAD]}
     }
 }
+#[derive(Default)]
 pub(super) struct ScatterGroups{
-    groups:[ScatterGroup;GROUPS],
+    groups:Vec<ScatterGroup>,
     used:usize,
     pub(super) wire:usize,
     pub(super) total:usize,
 }
 impl ScatterGroups{
-    pub(super) fn prepare(count:usize,runs:&[Range<usize>],rows:usize,
-        prefix_rows:usize,tail:&[u8])->Option<Self>{
+    pub(super) fn prepare(&mut self,count:usize,runs:&[Range<usize>],rows:usize,
+        prefix_rows:usize,tail:&[u8])->Option<()>{
+        self.used=0;
         let whole=Layout::wire_layout(count,tail)?;
         if tail.len()>QUEUED_TAIL||prefix_rows>count||prefix_rows%FIT!=0{return None;}
         let mut sum=0usize;
@@ -96,8 +93,9 @@ impl ScatterGroups{
             sum=sum.checked_add(r.len())?;
         }
         if sum!=count{return None;}
-        let mut result=Self{groups:std::array::from_fn(|_|ScatterGroup::default()),
-            used:0,wire:whole.segs,total:whole.total};
+        self.wire=whole.segs;self.total=whole.total;
+        let groups=whole.segs.div_ceil(MAX_SEGS);
+        if self.groups.len()<groups{self.groups.resize_with(groups,ScatterGroup::default);}
         let mut spans=runs.iter().filter(|r|!r.is_empty()).cloned();
         let mut current=spans.next();
         let mut consumed=0;
@@ -105,7 +103,8 @@ impl ScatterGroups{
             let segs=(whole.segs-first).min(MAX_SEGS);
             let n=(count-consumed).min(segs*FIT);
             let shared=prefix_rows.saturating_sub(consumed).min(n);
-            let group=&mut result.groups[result.used];
+            let group=&mut self.groups[self.used];
+            group.runs.clear();
             group.first=first;group.prefix_rows=shared;group.prefix_offset=consumed.min(prefix_rows);
             let total=if first+segs==whole.segs{whole.total-first*DGRAM_MAX}else{segs*DGRAM_MAX};
             group.layout=Layout{count:n,segs,total};
@@ -116,21 +115,21 @@ impl ScatterGroups{
                     let run=current.as_mut()?;
                     let k=left.min(run.len());
                     if store{
-                        if group.used!=0&&group.runs[group.used-1].end==run.start{
-                            group.runs[group.used-1].end=run.start+k;
+                        if let Some(last)=group.runs.last_mut().filter(|r|r.end==run.start){
+                            last.end=run.start+k;
                         }else{
-                            *group.runs.get_mut(group.used)?=run.start..run.start+k;
-                            group.used+=1;
+                            if group.runs.len()==MAX_GROUP_RUNS{return None;}
+                            group.runs.push(run.start..run.start+k);
                         }
                     }
                     run.start+=k;left-=k;
                     if run.is_empty(){current=spans.next();}
                 }
             }
-            consumed+=n;result.used+=1;
+            consumed+=n;self.used+=1;
         }
         if consumed!=count||current.is_some(){return None;}
-        Some(result)
+        Some(())
     }
     pub(super) fn groups(&self)->&[ScatterGroup]{&self.groups[..self.used]}
     pub(super) fn aligned_prefix(rows:usize)->usize{rows/FIT*FIT}
