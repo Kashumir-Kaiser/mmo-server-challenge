@@ -81,6 +81,7 @@ struct UdpTuning {
     snapshot_move:bool,
     iov_reuse:bool,
     header_reuse:bool,
+    scatter_fused:bool,
     grouped_scatter:bool,
     grouped_shape_reuse:bool,
     reliable_meta_pool:bool,
@@ -163,6 +164,7 @@ impl UdpTuning {
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
             header_reuse:flag("TIDE_TX_HEADER_REUSE"),
+            scatter_fused:flag("TIDE_TX_SCATTER_FUSED"),
             grouped_scatter:flag("TIDE_TX_GROUPED_SCATTER"),
             grouped_shape_reuse:flag("TIDE_TX_GROUP_SHAPE_REUSE"),
             reliable_meta_pool:flag("TIDE_TX_REL_META_POOL"),
@@ -3737,16 +3739,28 @@ impl ScatterScratch {
 // retains the earlier independent probes and exact reservation sizes.
 #[cfg(target_os="linux")]
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-struct BatchKinds{scatter:usize,compact:usize}
+struct BatchKinds{scatter:usize,compact:usize,iov_bound:usize}
 #[cfg(target_os="linux")]
 impl BatchKinds{
+    #[cfg(test)]
+    fn count(q:&[Out])->Self{Self::count_mode(q,false)}
     #[inline]
-    fn count(q:&[Out])->Self{
+    fn count_mode<'a>(q:impl IntoIterator<Item=&'a Out>,tight:bool)->Self{
         let mut result=Self::default();
         for o in q {
             match &o.buf{
-                PacketBuf::Scatter(_)|PacketBuf::ScatterReliable(_)=>result.scatter+=1,
-                PacketBuf::ScatterCompact(_)=>{result.scatter+=1;result.compact+=1;}
+                PacketBuf::Scatter(plan)=>{
+                    result.scatter+=1;
+                    if tight{result.iov_bound+=plan.iov_bound();}
+                }
+                PacketBuf::ScatterReliable(plan)=>{
+                    result.scatter+=1;
+                    if tight{result.iov_bound+=plan.iov_bound();}
+                }
+                PacketBuf::ScatterCompact(plan)=>{
+                    result.scatter+=1;result.compact+=1;
+                    if tight{result.iov_bound+=plan.iov_bound();}
+                }
                 _=>{}
             }
         }
@@ -3756,7 +3770,7 @@ impl BatchKinds{
 #[cfg(target_os = "linux")]
 fn send_chunk(sock: &UdpSocket, q: &[Out],sources:Option<&scatter::InlineSources>) -> (usize, usize) {
     let cfg=tuning();
-    let kinds=cfg.batch_classify.then(||BatchKinds::count(q));
+    let kinds=cfg.batch_classify.then(||BatchKinds::count_mode(q,cfg.scatter_fused));
     if cfg.contiguous_send&&!kinds.map_or_else(||q.iter().any(|o|o.buf.is_scatter()),|k|k.scatter!=0){
         return send_contiguous_chunk(sock,q,cfg.shared_gso);
     }
@@ -3809,7 +3823,7 @@ fn send_chunk_mode_in<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scra
         if let Ok(mut slot)=storage.try_borrow_mut(){
             let bank=slot.get_or_insert_with(||Box::new(TxDescriptors::new(true)));
             send_chunk_storage_in::<MIXED,_,true>(sock,q,scratch,shared_gso,kinds,boundaries,
-                bank.as_mut(),mode==TxDescMode::Template,sources)
+                bank.as_mut(),mode==TxDescMode::Template,sources,tuning().scatter_fused)
         }else{
             // Nested scatter materialization retry must never alias or
             // overwrite the outer call's live descriptors.
@@ -3830,7 +3844,7 @@ fn send_chunk_stack<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratc
 fn send_chunk_stack_in<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
     shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u64,sources:Option<&scatter::InlineSources>)->(usize,usize){
     let mut bank=TxDescriptors::new(false);
-    send_chunk_storage_in::<MIXED,_,false>(sock,q,scratch,shared_gso,kinds,boundaries,&mut bank,false,sources)
+    send_chunk_storage_in::<MIXED,_,false>(sock,q,scratch,shared_gso,kinds,boundaries,&mut bank,false,sources,tuning().scatter_fused)
 }
 
 #[cfg(target_os="linux")]
@@ -3838,13 +3852,13 @@ fn send_chunk_stack_in<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scr
 fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
     kinds:Option<BatchKinds>,boundaries:u64,bank:&mut TxDescriptors,template:bool)->(usize,usize) {
-    send_chunk_storage_in::<MIXED,_,REARM>(sock,q,scratch,shared_gso,kinds,boundaries,bank,template,None)
+    send_chunk_storage_in::<MIXED,_,REARM>(sock,q,scratch,shared_gso,kinds,boundaries,bank,template,None,false)
 }
 #[cfg(target_os="linux")]
 fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
     kinds:Option<BatchKinds>,boundaries:u64,bank:&mut TxDescriptors,template:bool,
-    sources:Option<&scatter::InlineSources>)->(usize,usize){
+    sources:Option<&scatter::InlineSources>,fused:bool)->(usize,usize){
     use std::{mem::size_of, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -3863,63 +3877,90 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     // The normal contiguous batch keeps its original stack iovecs. For
     // queued scatter, build all fragment descriptors before taking any
     // pointers into the scratch vector, so no later push can move them.
-    let scatter_count=if MIXED{
-        kinds.map_or_else(||q.iter().filter(|o|o.as_ref().buf.is_scatter()).count(),|k|k.scatter)
-    }else{0};
     let ScatterScratch{fragments,headers,retained_headers}=scratch;
+    let mut fragment_ranges=[(0usize,0usize);BATCH];
     if MIXED{
         debug_assert!(fragments.is_empty()&&headers.is_empty());
-        fragments.reserve(scatter_count*scatter::MAX_IOVS);
-    }
-    // Construct all deferred header arrays BEFORE any fragment pointer
-    // refers to them. Reserve at most BATCH plans. No growth or mutation
-    // of headers occurs during descriptor construction or the syscall.
-    let reuse_headers=MIXED&&tuning().header_reuse;
-    let mut header_count=0;
-    if MIXED&&scatter_count!=0 {
-        let count=kinds.map_or_else(||q.iter().filter(|o|matches!(&o.as_ref().buf,PacketBuf::ScatterCompact(_))).count(),|k|k.compact);
-        if reuse_headers{
-            retained_headers.reserve(count.saturating_sub(retained_headers.len()));
-            for o in q.iter().map(|o|o.as_ref()){
-                if let PacketBuf::ScatterCompact(plan)=&o.buf{
-                    if let Some(row)=retained_headers.get_mut(header_count){
-                        plan.rearm_headers(row);
-                    }else{
-                        retained_headers.push(plan.headers());
+        let reuse_headers=tuning().header_reuse;
+        if fused{
+            // A caller may provide counts without layout bounds (legacy
+            // reference tests). Compute both in one pass only if needed.
+            let k=kinds.filter(|k|k.scatter==0||k.iov_bound!=0)
+                .unwrap_or_else(||BatchKinds::count_mode(q.iter().map(|o|o.as_ref()),true));
+            fragments.reserve(k.iov_bound);
+            // Initialize all backing rows BEFORE issuing references.
+            // iter_mut yields disjoint rows, no subsequent resize or
+            // reborrow of the whole header bank occurs before sendmmsg.
+            let storage=if reuse_headers{retained_headers}else{headers};
+            if storage.len()<k.compact{storage.resize_with(k.compact,scatter::Plan::empty);}
+            let mut rows=storage[..k.compact].iter_mut();
+            for (i,o) in q.iter().map(|o|o.as_ref()).enumerate(){
+                let start=fragments.len();
+                let emit=|part:&[u8]|fragments.push(libc::iovec{
+                    iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
+                });
+                match &o.buf{
+                    PacketBuf::Scatter(plan)=>plan.parts(emit),
+                    PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
+                    PacketBuf::ScatterCompact(plan)=>{
+                        let row=rows.next().expect("compact header count");
+                        plan.rearm_headers_fused(row);
+                        plan.parts_in(row,sources,emit);
                     }
-                    header_count+=1;
+                    _=>continue,
                 }
+                let len=fragments.len()-start;
+                assert!(len>0&&len<=scatter::MAX_IOVS);
+                fragment_ranges[i]=(start,len);
             }
+            debug_assert!(rows.next().is_none());
+            debug_assert!(fragments.len()<=k.iov_bound);
         }else{
-            headers.reserve(count);
-            for o in q.iter().map(|o|o.as_ref()) {
-                if let PacketBuf::ScatterCompact(plan)=&o.buf{headers.push(plan.headers());}
+            // Reference: construct all headers, then all fragments.
+            let scatter_count=kinds.map_or_else(||q.iter().filter(|o|o.as_ref().buf.is_scatter()).count(),|k|k.scatter);
+            fragments.reserve(scatter_count*scatter::MAX_IOVS);
+            let mut header_count=0;
+            if scatter_count!=0{
+                let count=kinds.map_or_else(||q.iter().filter(|o|matches!(&o.as_ref().buf,PacketBuf::ScatterCompact(_))).count(),|k|k.compact);
+                if reuse_headers{
+                    retained_headers.reserve(count.saturating_sub(retained_headers.len()));
+                    for o in q.iter().map(|o|o.as_ref()){
+                        if let PacketBuf::ScatterCompact(plan)=&o.buf{
+                            if let Some(row)=retained_headers.get_mut(header_count){
+                                plan.rearm_headers(row);
+                            }else{
+                                retained_headers.push(plan.headers());
+                            }
+                            header_count+=1;
+                        }
+                    }
+                }else{
+                    headers.reserve(count);
+                    for o in q.iter().map(|o|o.as_ref()){
+                        if let PacketBuf::ScatterCompact(plan)=&o.buf{headers.push(plan.headers());}
+                    }
+                    header_count=headers.len();
+                }
+                debug_assert_eq!(header_count,count);
+                let mut header_iter=if reuse_headers{retained_headers[..header_count].iter()}else{headers.iter()};
+                for (i,o) in q.iter().map(|o|o.as_ref()).enumerate(){
+                    let start=fragments.len();
+                    let emit=|part:&[u8]|fragments.push(libc::iovec{
+                        iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
+                    });
+                    match &o.buf{
+                        PacketBuf::Scatter(plan)=>plan.parts(emit),
+                        PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
+                        PacketBuf::ScatterCompact(plan)=>plan.parts_in(header_iter.next().expect("compact headers"),sources,emit),
+                        _=>continue,
+                    }
+                    let len=fragments.len()-start;
+                    assert!(len>0&&len<=scatter::MAX_IOVS);
+                    fragment_ranges[i]=(start,len);
+                }
+                debug_assert!(header_iter.next().is_none());
             }
-            header_count=headers.len();
         }
-        debug_assert_eq!(header_count,count);
-    }
-    // No mutation or growth of the selected header bank until every
-    // synchronous send (including fallback) completes.
-    let mut header_iter=if reuse_headers{retained_headers[..header_count].iter()}else{headers.iter()};
-    let mut fragment_ranges=[(0usize,0usize);BATCH];
-    if MIXED&&scatter_count!=0 {
-        for (i,o) in q.iter().map(|o|o.as_ref()).enumerate() {
-            let start=fragments.len();
-            let emit=|part:&[u8]|fragments.push(libc::iovec{
-                iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
-            });
-            match &o.buf {
-                PacketBuf::Scatter(plan)=>plan.parts(emit),
-                PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
-                PacketBuf::ScatterCompact(plan)=>plan.parts_in(header_iter.next().expect("compact headers"),sources,emit),
-                _=>continue,
-            }
-            let len=fragments.len()-start;
-            assert!(len>0&&len<=scatter::MAX_IOVS);
-            fragment_ranges[i]=(start,len);
-        }
-        debug_assert!(header_iter.next().is_none());
     }
     for (i, o) in q.iter().map(|o|o.as_ref()).enumerate() {
         // sockaddr_storage is aligned/sized for both Internet address
@@ -4097,6 +4138,59 @@ mod send_batch_tests {
                 assert_eq!(source,tx.local_addr().unwrap());assert_eq!(&buf[..n],o.buf.bytes());
             }
         }
+    }
+
+    #[test]
+    fn fused_scatter_preparation_matches_reference_mixed_loopback(){
+        let socket=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver=UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr=test_send_address(receiver.local_addr().unwrap());
+        let rows=Arc::new((0..20).map(|i|[i as u8;13]).collect::<Vec<_>>());
+        let runs=[0..2,4..6,7..8];let tail=[1,0,tide::proto::S_TICK_END];
+        let count=5;
+        let layout=scatter::Layout::test_single(count,&tail);
+        let mut sources=scatter::InlineSources::default();
+        let mut cache=scatter::SharedStateCache::default();
+        let mut bank=TxDescriptors::new(true);
+        let mut scratch=ScatterScratch::default();
+        for width in [1usize,12,31,3,16]{
+            let mut q=Vec::new();let mut expected=Vec::new();
+            for i in 0..width{
+                let h=(i as u32+1,2,width as u32,4);
+                if i%5==0{
+                    q.push(Out::new(0,addr,PacketBuf::Own(vec![i as u8;7]),1));
+                    expected.push(vec![i as u8;7]);continue;
+                }
+                expected.push(Packer::new(Vec::new(),h).finish_tick_mode(&rows,&runs,h.2,count,&tail,false,false,false).0);
+                let mut plan=Box::<scatter::CompactPlan>::default();
+                if i%3==0{
+                    let body=scatter::shared_state::test_body(&rows,&runs,h.2,count,i%2==0);
+                    let body=sources.bodies.test_adopt(body);
+                    plan.fill_shared_source(h,layout,body,&tail);
+                }else{plan.fill_in(h,layout,&rows,&runs,&tail,Some(&mut sources));}
+                q.push(Out::new(0,addr,PacketBuf::ScatterCompact(plan),1));
+            }
+            let kinds=BatchKinds::count_mode(&q,true);
+            assert!(kinds.iov_bound<=kinds.scatter*scatter::MAX_IOVS);
+            if kinds.scatter!=0{assert!(kinds.iov_bound<kinds.scatter*scatter::MAX_IOVS);}
+            for fused in [false,true]{
+                scratch.clear();
+                assert_eq!(send_chunk_storage_in::<true,_,true>(&socket,&q,&mut scratch,true,
+                    Some(kinds),0,&mut bank,true,Some(&sources),fused),
+                    (0,expected.iter().map(Vec::len).sum()));
+                if fused{assert!(scratch.fragments.len()<=kinds.iov_bound);}
+                let mut buf=[0u8;DGRAM_MAX];
+                for want in &expected{
+                    let (n,source)=receiver.recv_from(&mut buf).unwrap();
+                    assert_eq!(source,socket.local_addr().unwrap());
+                    assert_eq!(&buf[..n],want.as_slice());
+                }
+                scratch.clear();
+            }
+            drop(q);cache.release_inline_bodies(&mut sources.bodies);sources.clear();
+        }
+        assert_eq!(Arc::strong_count(&rows),1);
     }
 
     #[test]
