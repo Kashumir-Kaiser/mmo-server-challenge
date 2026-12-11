@@ -856,7 +856,16 @@ impl Grid {
                 prefix_start,prefix_end:c.common_bytes.len(),prefix_rows});
         }
         c.groups.clear();
-        let representatives=RepresentativeMode::configured();
+        // Partial view reuse already retains exact mixed-lane masks by
+        // spatial word revision. Rebuilding the new per-tick representative
+        // plans on top of that cache does duplicate work and prevents the
+        // unchanged-word path from ever being exercised. Keep these
+        // alternative geometry engines mutually exclusive.
+        let representatives=if self.view_reuse==super::reuse::Mode::Partial {
+            RepresentativeMode::Off
+        }else{
+            RepresentativeMode::configured()
+        };
         if representatives.exact(){self.prepare_exact_tile_masks(&mut c,due);}
         if representatives.grouped(){self.prepare_grouped_tile_masks(&mut c,due);}
         if sampled{
