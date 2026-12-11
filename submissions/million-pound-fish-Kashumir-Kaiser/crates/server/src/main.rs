@@ -208,6 +208,7 @@ mod spsc;
 mod view;
 mod affinity;
 mod kernels;
+mod kernel_probe;
 mod movement;
 mod training;
 #[cfg(target_os = "linux")]
@@ -223,6 +224,13 @@ fn arg(name: &str) -> Option<String> {
 }
 
 fn main() {
+    if std::env::args().any(|a|a=="--research-kernel-probe") {
+        let width=arg("--probe-width").map(|v|v.parse().expect("probe width")).unwrap_or(64);
+        let rounds=arg("--probe-rounds").map(|v|v.parse().expect("probe rounds")).unwrap_or(7);
+        let passes=arg("--probe-passes").map(|v|v.parse().expect("probe passes")).unwrap_or(32);
+        kernel_probe::run(width,rounds,passes);
+        return;
+    }
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
