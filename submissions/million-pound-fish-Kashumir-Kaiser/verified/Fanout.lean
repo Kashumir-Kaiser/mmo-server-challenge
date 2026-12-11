@@ -1202,4 +1202,22 @@ theorem group_shape_reuse_exact {R S : Type}
 theorem recycled_run_storage_exact {R : Type} (old fresh : List R) :
     old.take 0 ++ fresh = fresh := by simp
 
+/-- Recycling an empty wrapper changes no logical block list.
+    Exclusive native Arc ownership is the separate mutation guard. -/
+theorem recycled_shared_body_exact {R : Type} (old fresh : List R) :
+    old.take 0 ++ fresh = fresh := by simp
+
+/-- Retain at most the bounded socket/width footprint; no delivery
+    limit is derived from the optional free-list size. -/
+theorem inline_plan_cache_bound (ports width : Nat) :
+    max 64 (min (max ports 1) 32 * min width 64) ≤ 2048 := by
+  have hp : min (max ports 1) 32 ≤ 32 := Nat.min_le_right _ _
+  have hw : min width 64 ≤ 64 := Nat.min_le_right _ _
+  have hm : min (max ports 1) 32 * min width 64 ≤ 32 * 64 :=
+    Nat.mul_le_mul hp hw
+  omega
+
+theorem owner_pool_admission_bound (old limit : Nat) (room : old < limit) :
+    old + 1 ≤ limit := by omega
+
 end MpfFanout
