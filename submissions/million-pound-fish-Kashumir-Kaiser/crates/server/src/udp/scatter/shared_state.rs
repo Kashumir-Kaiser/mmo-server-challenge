@@ -25,8 +25,39 @@ const MAX_REPEAT_RUNS:usize=128;
 const MEMO_SLOTS:usize=256;
 const MAX_RECYCLED_FRAMES:usize=BLOCK_SLOTS;
 
-// Only slots transitioning from empty to occupied enter the lists.
-// Replacement of an occupied slot is not another publication event.
+// Fixed bitmap avoids allocation, sorting and duplicate indices. Its
+// ascending set-bit iteration preserves the original recycle order.
+struct DirtySlots<const WORDS:usize>([u64;WORDS]);
+impl<const WORDS:usize> Default for DirtySlots<WORDS>{
+    fn default()->Self{Self([0;WORDS])}
+}
+impl<const WORDS:usize> DirtySlots<WORDS>{
+    #[inline]
+    fn mark(&mut self,slot:usize){self.0[slot/64]|=1u64<<(slot%64);}
+    fn take(&mut self)->DirtyIter<WORDS>{
+        DirtyIter{bits:std::mem::replace(&mut self.0,[0;WORDS]),word:0}
+    }
+    #[cfg(test)]
+    fn len(&self)->usize{self.0.iter().map(|w|w.count_ones() as usize).sum()}
+    #[cfg(test)]
+    fn is_empty(&self)->bool{self.0.iter().all(|&w|w==0)}
+}
+struct DirtyIter<const WORDS:usize>{bits:[u64;WORDS],word:usize}
+impl<const WORDS:usize> Iterator for DirtyIter<WORDS>{
+    type Item=usize;
+    fn next(&mut self)->Option<usize>{
+        while self.word<WORDS{
+            let bits=&mut self.bits[self.word];
+            if *bits!=0{
+                let bit=bits.trailing_zeros() as usize;
+                *bits&=*bits-1;
+                return Some(self.word*64+bit);
+            }
+            self.word+=1;
+        }
+        None
+    }
+}
 struct DirtyMode(bool);
 impl Default for DirtyMode{
     fn default()->Self{
@@ -256,9 +287,9 @@ pub(in crate::udp) struct Cache{
     keys:Vec<BlockKey>,
     resolve_mode:ResolveMode,
     dirty_mode:DirtyMode,
-    dirty_entries:Vec<usize>,
-    dirty_plans:Vec<usize>,
-    dirty_memo:Vec<usize>,
+    dirty_entries:DirtySlots<{BLOCK_SLOTS.div_ceil(64)}>,
+    dirty_plans:DirtySlots<{PLAN_SLOTS.div_ceil(64)}>,
+    dirty_memo:DirtySlots<{MEMO_SLOTS.div_ceil(64)}>,
     // Indices into this producer's immutable-after-prepare bank.
     // No additional Arc references or raw pointers are retained.
     resolved:Vec<Option<usize>>,
@@ -294,7 +325,7 @@ impl Cache{
         // allocations can become uniquely owned before recycling.
         if self.reuse!=ReuseMode::Persistent{
             if self.dirty_mode.0{
-                for slot in self.dirty_plans.drain(..){self.plans[slot]=None;}
+                for slot in self.dirty_plans.take(){self.plans[slot]=None;}
             }else{
                 for plan in &mut self.plans{*plan=None;}
             }
@@ -303,17 +334,15 @@ impl Cache{
         // Even persistent block reuse must revalidate payloads in the
         // next publication. The whole-plan memo never crosses a stamp.
         if self.dirty_mode.0{
-            for slot in self.dirty_memo.drain(..){self.memo[slot]=None;}
+            for slot in self.dirty_memo.take(){self.memo[slot]=None;}
         }else{
             for entry in &mut self.memo{*entry=None;}
         }
         self.memo_key=None;self.memo_hit=false;
         if self.reuse!=ReuseMode::Persistent{
             if self.dirty_mode.0{
-                // Keep the historical ascending slot recycle order. The
-                // lists contain at most BLOCK_SLOTS unique indices.
-                self.dirty_entries.sort_unstable();
-                for slot in self.dirty_entries.drain(..){
+                // Bitmap iteration preserves ascending slot order.
+                for slot in self.dirty_entries.take(){
                     if let Some(body)=self.entries[slot].take().and_then(|e|e.body){self.frame_pool.recycle(body);}
                 }
             }else{
@@ -402,7 +431,7 @@ impl Cache{
         let index=key.slot();
         let slot=&mut self.entries[index];
         if self.dirty_mode.0&&self.reuse!=ReuseMode::Persistent&&slot.is_none(){
-            self.dirty_entries.push(index);
+            self.dirty_entries.mark(index);
         }
         if let Some(entry)=slot.as_mut(){
             if entry.key==key{
@@ -536,7 +565,7 @@ impl Cache{
         let body=Arc::new(SharedBody{blocks,fresh_headers:self.reuse==ReuseMode::Persistent});
         self.new_plans+=1;
         if self.dirty_mode.0&&self.reuse!=ReuseMode::Persistent&&self.plans[slot].is_none(){
-            self.dirty_plans.push(slot);
+            self.dirty_plans.mark(slot);
         }
         self.plans[slot]=Some(PlanEntry{hash,body:Arc::clone(&body)});
         if self.last_count.is_some(){self.last_plan=Some(Arc::clone(&body));}
@@ -551,7 +580,7 @@ impl Cache{
             debug_assert!(runs.len()<=MAX_REPEAT_RUNS);
             let index=memo_slot(hash);
             let slot=&mut self.memo[index];
-            if self.dirty_mode.0&&slot.is_none(){self.dirty_memo.push(index);}
+            if self.dirty_mode.0&&slot.is_none(){self.dirty_memo.mark(index);}
             if let Some(entry)=slot.as_mut(){
                 // Reuse the bounded run allocation on a slot replacement.
                 entry.hash=hash;entry.count=count;entry.runs.clear();
@@ -689,6 +718,16 @@ mod tests{
         cache.end_tick();
         assert!(!cache.prepare(&records,&a,2,count));
         assert_eq!(cache.repeated,1);
+    }
+
+    #[test]
+    fn dirty_slot_bitmap_is_sorted_unique_and_resets(){
+        let mut bits=DirtySlots::<16>::default();
+        for i in [1023,64,0,63,64,1023,512,65]{bits.mark(i);}
+        assert_eq!(bits.len(),6);
+        assert_eq!(bits.take().collect::<Vec<_>>(),vec![0,63,64,65,512,1023]);
+        assert!(bits.is_empty());
+        assert_eq!(bits.take().next(),None);
     }
 
     #[test]
