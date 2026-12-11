@@ -1899,6 +1899,55 @@ mod tests {
     }
 
     #[test]
+    fn dense_wire_suffix_matches_restart_with_movement_flags_and_live_readers(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=768u32{w.join(i,peer.clone(),format!("D{i}"));}
+        let mut a=Grid::default();let mut b=Grid::default();
+        for g in [&mut a,&mut b]{
+            g.force_record("incremental");g.force_incremental("reuse");
+            g.force_persistent_lookup();g.force_dirty_rows(true);
+            g.force_info_cache(true);g.force_parallel(0);g.force_wire_reuse(true);
+            g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(0);
+            assert!(g.force_membership("mask"));
+        }
+        a.force_wire_dense_suffix(false);b.force_wire_dense_suffix(true);
+        let mut va=View::default();let mut vb=View::default();
+        let mut old:Vec<(Arc<Vec<[u8;13]>>,Vec<[u8;13]>)>=Vec::new();
+        for tick in 0..8u32{
+            for (i,p) in w.players.iter_mut().enumerate(){
+                let p=p.as_mut().unwrap();
+                p.x=5001.+(i%7) as f32;
+                p.y=5001.+(i%3) as f32;
+                // Tick 1 is unchanged. Tick 2 changes a sparse set.
+                // Tick 3 crosses the dense threshold with positions;
+                // tick 4 changes flags while positions remain fixed.
+                if tick==2&&i%32==0{p.x+=0.125;}
+                if tick>=3{p.x+=0.25;}
+                p.layer=if tick>=4{1}else{0};
+                if tick>=5&&i%2==0{p.y+=0.25;}
+                p.seq=tick;
+            }
+            let before=b.wire_dense_prefix_rows();
+            a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+            assert_eq!(a.wire.as_slice(),b.wire.as_slice(),"tick={tick}");
+            if (3..=5).contains(&tick){
+                assert!(b.wire_dense_prefix_rows()-before>=193);
+            }else{assert_eq!(b.wire_dense_prefix_rows(),before);}
+            let viewer=w.players[0].as_ref().unwrap();
+            va.events.clear();vb.events.clear();
+            assert_eq!(va.build(viewer,&w.cold,&a,tick),vb.build(viewer,&w.cold,&b,tick));
+            assert_eq!(va.events,vb.events);assert_eq!(va.runs,vb.runs);assert_eq!(va.tail,vb.tail);
+            let current=b.wire.publish();
+            if tick==1{assert!(Arc::ptr_eq(&old[0].0,&current));}
+            for (snapshot,expected) in &old{assert_eq!(snapshot.as_slice(),expected.as_slice());}
+            if tick%2==0{old.push((current,a.wire.to_vec()));}
+        }
+        assert!(b.wire_quiet_reuses()>0);
+        assert!(b.wire_dense_prefix_rows()>=3*193);
+    }
+
+    #[test]
     fn geometry_delta_and_bulk_replay_match_full_cache_through_churn(){
         let mut w=World::new(42,TerrainMap::open());
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
