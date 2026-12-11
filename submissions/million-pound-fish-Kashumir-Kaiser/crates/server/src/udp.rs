@@ -83,6 +83,9 @@ struct UdpTuning {
     tx_desc:TxDescMode,
     shared_gso:bool,
     batch_classify:bool,
+    batch_width:usize,
+    batch_bytes:usize,
+    inline_snapshot:bool,
     contiguous_send:bool,
     compact_scatter:bool,
     compact_pool:bool,
@@ -155,6 +158,9 @@ impl UdpTuning {
             tx_desc:TxDescMode::configured(),
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
             batch_classify:flag("TIDE_TX_BATCH_CLASSIFY"),
+            batch_width:integer("TIDE_TX_BATCH_WIDTH",32,1,BATCH),
+            batch_bytes:integer("TIDE_TX_BATCH_BYTES",0,0,4<<20),
+            inline_snapshot:flag("TIDE_TX_INLINE_SNAPSHOT"),
             contiguous_send:flag("TIDE_TX_CONTIG_SEND"),
             ring_cache:flag("TIDE_TX_RING_CACHE"),
             ring_wake_gate:flag("TIDE_TX_RING_WAKE_GATE"),
@@ -1341,11 +1347,19 @@ fn recycle_completed(mut q:SendBatch,preferred:Option<&Mutex<RecyclePool>>,retur
 fn contiguous_group_end(owners:&[Option<SendBatch>;4],start:usize,count:usize)->usize{
     let first=owners[start].as_ref().expect("owned batch");
     debug_assert!(!first.is_empty());
+    let cfg=tuning();
+    let width=cfg.batch_width;
     let mut end=start+1;
     let mut len=first.len();
-    while end<count&&len<BATCH{
+    let mut bytes=if cfg.batch_bytes!=0{first.iter().map(Out::batch_bytes).sum::<usize>()}else{0};
+    while end<count&&len<width{
         let next=owners[end].as_ref().expect("owned batch");
-        if next.is_empty()||next[0].socket_index()!=first[0].socket_index()||next.len()>BATCH-len{break;}
+        if next.is_empty()||next[0].socket_index()!=first[0].socket_index()||next.len()>width-len{break;}
+        if cfg.batch_bytes!=0{
+            let additional=next.iter().map(Out::batch_bytes).sum::<usize>();
+            if batch_would_exceed(len,bytes,additional,cfg.batch_bytes){break;}
+            bytes+=additional;
+        }
         len+=next.len();end+=1;
     }
     if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()){
@@ -1359,7 +1373,7 @@ fn send_contiguous_group(sock:&UdpSocket,owners:&[Option<SendBatch>],shared_gso:
     let first=&owners[0].as_ref().expect("owned batch")[0];
     let mut refs=[first;BATCH];
     let mut len=0;
-    let mut boundaries=0u32;
+    let mut boundaries=0u64;
     for batch in owners.iter().flatten(){
         debug_assert!(!batch.is_empty());
         for out in batch{
@@ -1367,7 +1381,7 @@ fn send_contiguous_group(sock:&UdpSocket,owners:&[Option<SendBatch>],shared_gso:
             refs[len]=out;len+=1;
         }
         // Bit i marks the original batch ending with descriptor i.
-        boundaries|=1u32<<(len-1);
+        boundaries|=1u64<<(len-1);
     }
     send_chunk_mode::<false,_>(sock,&refs[..len],&mut ScatterScratch::default(),shared_gso,None,boundaries)
 }
@@ -1916,7 +1930,7 @@ pub fn start(
     eprintln!("udp recycle layout class_bitmap={} local_class_bytes={} shared_class_bytes={}",
         cfg!(feature="udp-class-bitmap"),std::mem::size_of::<SizePool>(),std::mem::size_of::<SharedClasses>());
     #[cfg(target_os="linux")]
-    eprintln!("udp tx descriptors mode={:?} bank_bytes={}",tuning().tx_desc,std::mem::size_of::<TxDescriptors>());
+    eprintln!("udp tx descriptors mode={:?} bank_bytes={} batch_width={} batch_bytes={} inline_snapshot={}",tuning().tx_desc,std::mem::size_of::<TxDescriptors>(),tuning().batch_width,tuning().batch_bytes,tuning().inline_snapshot);
     eprintln!("udp send layout native_address={} address_bytes={} out_bytes={} compact_out={} socket_bytes={} segment_bytes={} inline_stage={} stage_bytes={} endpoint_bytes={}",
         cfg!(all(target_os="linux",feature="udp-native-address")),std::mem::size_of::<SendAddress>(),std::mem::size_of::<Out>(),
         cfg!(feature="udp-compact-out"),std::mem::size_of::<OutSocket>(),std::mem::size_of::<OutSegments>(),
@@ -2974,6 +2988,18 @@ impl Out{
     }
     #[inline]
     fn socket_index(&self)->usize{self.sock as usize}
+    /// Conservative payload accounting for scatter plans, without walking
+    /// fragments. Contiguous owners can report the exact byte length.
+    #[inline]
+    fn batch_bytes(&self)->usize{
+        match &self.buf{
+            PacketBuf::Own(v)=>v.len(),
+            PacketBuf::Shared{range,..}=>range.len(),
+            #[cfg(target_os="linux")]
+            PacketBuf::Scatter(_)|PacketBuf::ScatterReliable(_)|PacketBuf::ScatterCompact(_)=>
+                self.segment_count().saturating_mul(DGRAM_MAX),
+        }
+    }
     #[inline]
     #[cfg_attr(not(target_os="linux"),allow(dead_code))]
     fn segment_count(&self)->usize{self.segs as usize}
@@ -3112,6 +3138,8 @@ impl Iterator for DirtySockets {
 #[derive(Default)]
 struct Tx {
     queues: Vec<Vec<Out>>,
+    // Only tracked when byte-limited batching is enabled. Reset on flush.
+    queued_bytes:Vec<usize>,
     dirty:DirtySockets,
     empty_batches:Vec<Vec<Out>>,
     pool: Vec<Vec<u8>>,
@@ -3124,11 +3152,16 @@ struct Tx {
     traffic:TrafficDelta,
 }
 
-/// Clients per sendmmsg. Smaller batches keep the packed bytes in cache
-/// until the kernel copies them.
-const BATCH: usize = 32;
+/// Maximum descriptors per sendmmsg and recycling record. Runtime width
+/// defaults to the historical 32; a byte budget may flush earlier.
+const BATCH: usize = 64;
 /// UDP GSO allows at most 64 segments (and 64 KB) per message.
 const MAX_SEGS: usize = 40;
+
+#[inline]
+fn batch_would_exceed(count:usize,queued:usize,next:usize,budget:usize)->bool{
+    budget!=0&&count!=0&&queued.saturating_add(next)>budget
+}
 
 // Retry notification is separate from actual capacity checks: always
 // retry the push, notify on the first full result and every N full
@@ -3330,17 +3363,27 @@ impl Tx {
     }
     fn push(&mut self, sock: usize, out: Out, stats: &NetStats) {
         debug_assert_eq!(sock,out.socket_index());
+        let cfg=tuning();
         if self.queues.len() <= sock {
             self.queues.resize_with(sock + 1, Vec::new);
+            if cfg.batch_bytes!=0{self.queued_bytes.resize(sock+1,0);}
         }
-        let cfg=tuning();
+        let bytes=if cfg.batch_bytes!=0{out.batch_bytes()}else{0};
+        // Flush the preceding FIFO prefix BEFORE adding an item that
+        // would exceed the target. An oversized indivisible GSO message
+        // is still sent intact, alone; the budget is not a delivery cap.
+        if cfg.batch_bytes!=0&&batch_would_exceed(self.queues[sock].len(),self.queued_bytes[sock],bytes,cfg.batch_bytes){
+            self.flush_one(sock,stats);
+        }
         if cfg.lazy_queue&&self.queues[sock].capacity()==0&&async_senders()!=0{
             let replacement=self.replacement_batch(sock);
             self.queues[sock]=replacement;
         }
         self.queues[sock].push(out);
+        if cfg.batch_bytes!=0{self.queued_bytes[sock]=self.queued_bytes[sock].saturating_add(bytes);}
         if cfg.dirty_flush{self.dirty.mark(sock);}
-        if self.queues[sock].len() >= BATCH {
+        if self.queues[sock].len()>=cfg.batch_width||
+            cfg.batch_bytes!=0&&self.queued_bytes[sock]>=cfg.batch_bytes{
             self.flush_one(sock, stats);
         }
     }
@@ -3423,7 +3466,10 @@ impl Tx {
         // All exit paths leave this socket empty (including inline
         // fallback if an async sender closes). Clear before dispatch.
         if tuning().dirty_flush{self.dirty.clear(sock);}
-        if self.queues[sock].is_empty() {
+        // A worker may finish a port without ever allocating a queue
+        // (e.g. all sends took the immediate path). No socket index panic.
+        if let Some(bytes)=self.queued_bytes.get_mut(sock){*bytes=0;}
+        if self.queues.get(sock).is_none_or(Vec::is_empty) {
             return;
         }
         let count=async_senders();
@@ -3585,7 +3631,7 @@ struct TxDescriptors{
     cmsgs:[std::mem::MaybeUninit<[u64;4]>;BATCH],
     shared_control:std::mem::MaybeUninit<[u64;4]>,
     msgs:[std::mem::MaybeUninit<libc::mmsghdr>;BATCH],
-    control_ready:u32,
+    control_ready:u64,
     shared_ready:bool,
 }
 #[cfg(target_os="linux")]
@@ -3684,7 +3730,7 @@ fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_g
 // header/range traversal, fragment branch or scatter-error retry.
 #[cfg(target_os="linux")]
 fn send_chunk_mode<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
-                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u32)->(usize,usize) {
+                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u64)->(usize,usize) {
     let mode=tuning().tx_desc;
     if mode==TxDescMode::Stack{
         return send_chunk_stack::<MIXED,_>(sock,q,scratch,shared_gso,kinds,boundaries);
@@ -3706,7 +3752,7 @@ fn send_chunk_mode<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch
 #[cfg(target_os="linux")]
 #[inline(never)]
 fn send_chunk_stack<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
-                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u32)->(usize,usize){
+                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u64)->(usize,usize){
     let mut bank=TxDescriptors::new(false);
     send_chunk_storage::<MIXED,_,false>(sock,q,scratch,shared_gso,kinds,boundaries,&mut bank,false)
 }
@@ -3714,7 +3760,7 @@ fn send_chunk_stack<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratc
 #[cfg(target_os="linux")]
 fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
-    kinds:Option<BatchKinds>,boundaries:u32,bank:&mut TxDescriptors,template:bool)->(usize,usize) {
+    kinds:Option<BatchKinds>,boundaries:u64,bank:&mut TxDescriptors,template:bool)->(usize,usize) {
     use std::{mem::size_of, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -3853,7 +3899,7 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                     // sendmmsg reads (never writes) ancillary bytes.
                     // Cached storage contains only the constant
                     // UDP_SEGMENT header and segment size, no pointers.
-                    let bit=1u32<<i;
+                    let bit=1u64<<i;
                     let initialized=REARM&&template&&if shared_gso{*shared_ready}else{*control_ready&bit!=0};
                     if !initialized{
                         storage.write([0;4]);
@@ -3994,7 +4040,7 @@ mod send_batch_tests {
             let mut bank=TxDescriptors::new(true);
             let mut scratch=ScatterScratch::default();
             for round in 0..24usize{
-                let n=[1,7,2,32,3,16][round%6];
+                let n=[1,7,33,64,3,63][round%6];
                 let shared=round%2==0;
                 // Simulate stale output/optional input fields, without
                 // changing any constant ancillary template bytes.
@@ -4047,6 +4093,41 @@ mod send_batch_tests {
             if template&&gso{assert!(bank.shared_ready&&bank.control_ready!=0);}
             if !template{assert!(!bank.shared_ready&&bank.control_ready==0);}
         }
+    }
+
+    #[test]
+    fn byte_limited_batches_keep_fifo_and_indivisible_messages(){
+        assert!(!batch_would_exceed(0,0,1000,100));
+        assert!(!batch_would_exceed(1,70,30,100));
+        assert!(batch_would_exceed(1,70,31,100));
+        assert!(batch_would_exceed(1,usize::MAX,1,100));
+        assert!(!batch_would_exceed(1,usize::MAX,1,0));
+        let sizes=[25usize,75,1,101,30,60,11,100,100];
+        let mut groups=Vec::new();let mut group=Vec::new();let mut bytes=0;
+        for size in sizes{
+            if batch_would_exceed(group.len(),bytes,size,100){groups.push(std::mem::take(&mut group));bytes=0;}
+            group.push(size);bytes+=size;
+            if group.len()==2||bytes>=100{groups.push(std::mem::take(&mut group));bytes=0;}
+        }
+        if !group.is_empty(){groups.push(group);}
+        assert_eq!(groups.iter().flatten().copied().collect::<Vec<_>>(),sizes);
+        assert!(groups.iter().all(|g|g.len()<=2&&(g.len()==1||g.iter().sum::<usize>()<=100)));
+        assert_eq!(groups,vec![vec![25,75],vec![1],vec![101],vec![30,60],vec![11],vec![100],vec![100]]);
+    }
+
+    #[test]
+    fn grouped_failure_boundary_above_bit_31_is_not_truncated(){
+        let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr=rx.local_addr().unwrap();
+        let q:Vec<_>=(0..64).map(|i|Out::new(0,test_send_address(addr),
+            PacketBuf::Own(vec![i as u8;if i==32{65536}else{8}]),1)).collect();
+        let mut bank=TxDescriptors::new(true);
+        assert_eq!(send_chunk_storage::<false,_,true>(&tx,&q,&mut ScatterScratch::default(),
+            false,None,(1u64<<39)|(1u64<<63),&mut bank,true),(8,56*8));
+        let mut buf=[0u8;16];
+        for i in (0..32).chain(40..64){let (n,_)=rx.recv_from(&mut buf).unwrap();assert_eq!(&buf[..n],&[i as u8;8]);}
     }
 
     #[test]
@@ -4575,10 +4656,11 @@ impl Packer {
 // One immutable copy of the authoritative encoded wire rows per tick.
 // It is shared by eligible queued views and survives the next rebuild
 // even when channel-based senders have not yet finished this tick.
-// Do not allocate it in the default/inline/portable configurations.
+// Default/portable configurations do not allocate it. Inline fan-out
+// can explicitly opt in to batched scatter instead of per-view sendmsg.
 pub(crate) fn prepare_queued_snapshot(records:&mut crate::view::WireRows)->Option<Arc<Vec<[u8;13]>>> {
     #[cfg(target_os="linux")]
-    if tuning().queued_scatter&&async_senders()>0&&records.len()>=scatter::MIN_RECORDS {
+    if tuning().queued_scatter&&(async_senders()>0||tuning().inline_snapshot)&&records.len()>=scatter::MIN_RECORDS {
         return Some(if tuning().snapshot_move{records.publish()}else{Arc::new(records.to_vec())});
     }
     let _=records;
