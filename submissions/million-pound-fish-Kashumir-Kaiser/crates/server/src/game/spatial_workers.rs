@@ -81,6 +81,8 @@ fn radix(input:&[Job],output:&mut[Job],shift:usize){
 pub(super) struct SpatialWorkers{
     interval:u32,
     partition:Partition,
+    delta_order:bool,
+    delta_jobs:Vec<Job>,
     workers:usize,
     keys:Vec<u32>,
     indexed_epoch:Option<u64>,
@@ -101,12 +103,16 @@ impl Default for SpatialWorkers{
         assert!(matches!(interval,4|8|16|32),"TIDE_FAN_SPATIAL_REBALANCE must be 4,8,16 or 32");
         let mut plan=Self::new(interval);
         plan.partition=Partition::configured();
+        plan.delta_order=match std::env::var("TIDE_FAN_SPATIAL_DELTA").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_FAN_SPATIAL_DELTA={v}; use off or on"),
+        };
         plan
     }
 }
 impl SpatialWorkers{
     fn new(interval:u32)->Self{
-        Self{interval,partition:Partition::Nearest,workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
+        Self{interval,partition:Partition::Nearest,delta_order:false,delta_jobs:Vec::new(),workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
             cuts:Vec::new(),offsets:Vec::new(),prefix:Vec::new(),proposed:Vec::new(),
             proposed_offsets:Vec::new(),
             #[cfg(test)]
@@ -125,6 +131,24 @@ impl SpatialWorkers{
         offsets.windows(2).map(|w|prefix[w[1]]-prefix[w[0]]).max().unwrap_or(0)
     }
 
+    // Journal keys have already been applied. Discard stale old jobs,
+    // and merge only new/relocated live jobs into the stable Morton order.
+    // The journal is unique by slot; equal-cell identity replacement
+    // does not need a new job. No slot can occur in both streams.
+    fn merge_delta(&mut self){
+        self.delta_jobs.sort_unstable_by_key(|j|j.order());
+        self.scratch.clear();
+        self.scratch.reserve(self.jobs.len().saturating_add(self.delta_jobs.len()));
+        let keys=&self.keys;
+        let mut old=self.jobs.iter().copied().filter(|j|keys.get(j.slot)==Some(&j.key)).peekable();
+        let mut new=self.delta_jobs.iter().copied().peekable();
+        while let (Some(a),Some(b))=(old.peek(),new.peek()){
+            if a.order()<b.order(){self.scratch.push(old.next().unwrap());}
+            else{debug_assert_ne!(a.order(),b.order());self.scratch.push(new.next().unwrap());}
+        }
+        self.scratch.extend(old);self.scratch.extend(new);
+        std::mem::swap(&mut self.jobs,&mut self.scratch);
+    }
     pub(super) fn prepare(&mut self,players:&[Option<Player>],views:&[View],tick:u32,workers:usize){
         self.prepare_inner(players,views,tick,workers,None);
     }
@@ -135,7 +159,10 @@ impl SpatialWorkers{
         assert!(workers>0);
         assert_eq!(players.len(),views.len());
         let reset=self.workers!=workers;
-        let mut dirty=reset||self.keys.len()!=players.len();
+        let old_len=self.keys.len();
+        let mut dirty=reset||old_len!=players.len();
+        let mut merge=false;
+        self.delta_jobs.clear();
         self.keys.resize(players.len(),ABSENT);
         self.workers=workers;
         // No job list rebuild for movement within the same base cell.
@@ -148,7 +175,15 @@ impl SpatialWorkers{
                 let changed=*key!=now;*key=now;changed
             };
             if delta{
-                for &slot in s.changed(){dirty|=update(slot,&mut self.keys[slot]);}
+                let eligible=self.delta_order&&!reset&&old_len<=players.len()&&
+                    s.changed().len()<=self.jobs.len()/8;
+                for &slot in s.changed(){
+                    let changed=update(slot,&mut self.keys[slot]);dirty|=changed;
+                    if eligible&&changed&&self.keys[slot]!=ABSENT{
+                        self.delta_jobs.push(Job{key:self.keys[slot],slot});
+                    }
+                }
+                merge=eligible;
             }else{
                 for (slot,key) in self.keys.iter_mut().enumerate(){dirty|=update(slot,key);}
             }
@@ -164,12 +199,16 @@ impl SpatialWorkers{
             self.cuts.clear();self.cuts.resize(workers-1,END);
         }
         if dirty{
-            self.jobs.clear();
-            self.jobs.extend(self.keys.iter().enumerate().filter_map(|(slot,&key)|
-                (key!=ABSENT).then_some(Job{key,slot})));
-            self.scratch.resize(self.jobs.len(),Job::default());
-            radix(&self.jobs,&mut self.scratch,0);
-            radix(&self.scratch,&mut self.jobs,9);
+            if merge{
+                self.merge_delta();
+            }else{
+                self.jobs.clear();
+                self.jobs.extend(self.keys.iter().enumerate().filter_map(|(slot,&key)|
+                    (key!=ABSENT).then_some(Job{key,slot})));
+                self.scratch.resize(self.jobs.len(),Job::default());
+                radix(&self.jobs,&mut self.scratch,0);
+                radix(&self.scratch,&mut self.jobs,9);
+            }
             Self::publish_ranges(&self.jobs,&self.cuts,&mut self.offsets);
             #[cfg(test)]
             {self.rebuilds+=1;}
@@ -324,6 +363,23 @@ mod tests{
     }
 
     #[test]
+    fn sparse_spatial_delta_merge_matches_full_rebuild(){
+        let mut plan=SpatialWorkers::new(4);
+        plan.keys=(0..512).map(|i|(i%17) as u32).collect();
+        plan.jobs=plan.keys.iter().enumerate().map(|(slot,&key)|Job{key,slot}).collect();
+        plan.jobs.sort_unstable_by_key(|j|j.order());
+        // Move earlier and later, remove, and append a new slot.
+        plan.keys[1]=99;plan.keys[100]=0;plan.keys[222]=ABSENT;plan.keys.push(5);
+        plan.delta_jobs=vec![Job{key:99,slot:1},Job{key:0,slot:100},Job{key:5,slot:512}];
+        plan.merge_delta();
+        let mut expected:Vec<_>=plan.keys.iter().enumerate().filter_map(|(slot,&key)|
+            (key!=ABSENT).then_some(Job{key,slot})).collect();
+        expected.sort_unstable_by_key(|j|j.order());
+        assert_eq!(plan.jobs,expected);
+        assert!(plan.jobs.windows(2).all(|p|p[0].order()<p[1].order()));
+    }
+
+    #[test]
     fn event_indexed_schedule_matches_reference_after_churn(){
         use crate::game::spatial_index::Mode;
         let mut w=World::new(42,TerrainMap::open());
@@ -332,6 +388,7 @@ mod tests{
         for i in 1..=128u32{w.join(i,peer.clone(),format!("J{i}"));}
         let mut a=SpatialWorkers::new(4);
         let mut b=SpatialWorkers::new(4);
+        b.delta_order=true;
         for tick in 0..40u32{
             if tick==10{
                 w.event(crate::net::NetEv::Close{conn:30});
