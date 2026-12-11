@@ -95,7 +95,7 @@ impl SpatialIndex{
             {self.skipped+=1;}
             return;
         }
-        let key=crate::view::base_cell(p.x,p.y);
+        let key=table.spatial_cell(word&CELL_MASK,p.x,p.y);
         let changed=key!=word&CELL_MASK;
         let steps=if self.mode==Mode::Horizon{
             table.spatial_horizon(key,p.x,p.y,p.dir)
