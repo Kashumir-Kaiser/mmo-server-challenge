@@ -62,5 +62,13 @@
       ],
       "recommendation": "Blank level 5+; mastered techniques"
     }
-  ]
+  ],
+  "practice": {
+    "name": "Ternhaven practice reef",
+    "center": [
+      270,
+      317
+    ],
+    "radius": 2
+  }
 }

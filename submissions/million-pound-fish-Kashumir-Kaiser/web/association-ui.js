@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Personal chapter memberships, commission claims and provision exchange.
 import rules from './associations.json' with {type:'json'};
 import {supplyById,validStock,STOCK_MAX} from './supplies-ui.js';
@@ -22,32 +23,32 @@ export function validRival(m){
 export function rivalState(board,inventory){
  if(!board)return {ready:false,reason:'Reading challenge…'};
  const row=board.rows[board.region],r=board.rival,d=rivalFor(board.region,board.window);
- const reason=!row[0]?'Join the chapter first':!inventory?.boat?'Skiff license required':r[0]===3?'Record defeated and reward claimed':r[0]===2?(row[2]+d.reward>rules.mark_cap?'Spend some contribution marks first':'Ready to claim'):r[0]===1?'Land a heavier qualifying fish':'Ready to challenge';
+ const reason=!row[0]?'Join the chapter first':!progressionReady(inventory)?'First-catch tutorial required':r[0]===3?'Record defeated and reward claimed':r[0]===2?(row[2]+d.reward>rules.mark_cap?'Spend some contribution marks first':'Ready to claim'):r[0]===1?'Land a heavier qualifying fish':'Ready to challenge';
  return {ready:reason==='Ready to claim'||reason==='Ready to challenge',claim:r[0]===2,reason};
 }
 export function joinState(board,inventory){
  if(!board)return {ready:false,reason:'Reading chapter…'};
  const row=board.rows[board.region];
- const reason=row[0]?'Already a member':!inventory?.boat?'Earn the skiff license':board.standing[board.region]<rules.join_standing?'Earn 3 local standing':'Free enrollment';
- return {ready:!row[0]&&!!inventory?.boat&&board.standing[board.region]>=rules.join_standing,reason};
+ const reason=row[0]?'Already a member':!progressionReady(inventory)?'Earn the first-catch tutorial':board.standing[board.region]<rules.join_standing?'Earn 3 local standing':'Free enrollment';
+ return {ready:!row[0]&&!!progressionReady(inventory)&&board.standing[board.region]>=rules.join_standing,reason};
 }
 export function commissionState(board,c,inventory){
  if(!board)return {ready:false,count:0,reason:'Reading chapter…'};
  const row=board.rows[board.region],count=row[3+c.id],claimed=!!(row[5]&(1<<c.id));
- const reason=!row[0]?'Join the chapter first':!inventory?.boat?'Skiff license required':claimed?'Claimed this window; progress carries over':count<c.goal?'Complete the objective':row[2]+c.reward>rules.mark_cap?'Spend some contribution marks first':'Ready to claim';
- return {ready:!!row[0]&&!!inventory?.boat&&!claimed&&count>=c.goal&&row[2]+c.reward<=rules.mark_cap,count,reason};
+ const reason=!row[0]?'Join the chapter first':!progressionReady(inventory)?'First-catch tutorial required':claimed?'Claimed this window; progress carries over':count<c.goal?'Complete the objective':row[2]+c.reward>rules.mark_cap?'Spend some contribution marks first':'Ready to claim';
+ return {ready:!!row[0]&&!!progressionReady(inventory)&&!claimed&&count>=c.goal&&row[2]+c.reward<=rules.mark_cap,count,reason};
 }
 export function packState(board,p,inventory,stock){
  if(!board)return {ready:false,reason:'Reading chapter…'};
  const row=board.rows[board.region],item=supplyById(p.item);
- const reason=!row[0]?'Join the chapter first':!inventory?.boat?'Skiff license required':row[1]<p.required?'Requires '+p.required+' lifetime contribution':row[2]<p.cost?'Not enough contribution marks':(inventory.kit?.[3]??0)<item.min_rank?'Requires cultivation rank '+(item.min_rank+1):!validStock(stock)?'Synchronizing supply stock':stock.stock[p.item-1]+p.quantity>STOCK_MAX?'Supply stack is full':'Ready to exchange';
+ const reason=!row[0]?'Join the chapter first':!progressionReady(inventory)?'First-catch tutorial required':row[1]<p.required?'Requires '+p.required+' lifetime contribution':row[2]<p.cost?'Not enough contribution marks':(inventory.kit?.[3]??0)<item.min_rank?'Requires cultivation rank '+(item.min_rank+1):!validStock(stock)?'Synchronizing supply stock':stock.stock[p.item-1]+p.quantity>STOCK_MAX?'Supply stack is full':'Ready to exchange';
  return {ready:reason==='Ready to exchange',reason};
 }
 export function createAssociationUI($,send,clock=()=>performance.now()){
  let active=false,region=0,tick=0,board=null,inventory=null,stock=null,request=0,pending=null,lastWindow=-1,dirty=false,stamp='';
  function render(){
   if(!active)return;
-  const chapter=CHAPTERS[region],row=board?.rows[region],key=JSON.stringify([region,board,inventory?.boat,inventory?.kit?.[3],stock,!!pending]);
+  const chapter=CHAPTERS[region],row=board?.rows[region],key=JSON.stringify([region,board,progressionReady(inventory),inventory?.kit?.[3],stock,!!pending]);
   if(key===stamp)return;stamp=key;
   $('association-name').textContent=chapter.name;
   $('association-description').textContent=chapter.description;

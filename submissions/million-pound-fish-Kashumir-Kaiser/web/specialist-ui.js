@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Local workshops share the market's canonical inventory and revisions.
 import rules from './specialists.json' with {type:'json'};
 import {upgradeCost,canUpgrade} from './balance.js';
@@ -16,7 +17,7 @@ export function commissionRevision(m){return ((m?.blank??0)|((m?.line??0)<<8))>>
 const costText=(coins,materials=0,parts=0)=>[coins+' coins',materials?materials+' materials':'',parts?parts+' regional parts':''].filter(Boolean).join(' + ');
 export function specialistOffers(d,m,stock,skiff,tick){
  if(!d)return [];
- const rev=commissionRevision(m),license=!!m?.boat,k=kitView(m),out=[];
+ const rev=commissionRevision(m),license=!!progressionReady(m),k=kitView(m),out=[];
  const add=(service,target,revision,title,detail,reason,ready)=>out.push({service,target,revision,title,detail,reason,ready:!!ready});
  if(d.kind==='rod'){
   for(const [i,part] of ['blank','line'].entries()){
@@ -27,7 +28,7 @@ export function specialistOffers(d,m,stock,skiff,tick){
   if(m?.finish){const seconds=Math.ceil(Math.max(0,m.finish-tick)/20);add('collect',0,rev,'Collect finished work',seconds?'Ready in '+seconds+'s':'Commission complete',seconds?'Still working':'Ready to collect',seconds===0);}
  }else if(d.kind==='bait'||d.kind==='medicine'){
   for(const r of PRODUCTION_RECIPES.filter(r=>r.kind===d.kind)){
-   const item=supplyById(r.item),reason=!license?'Skiff license required':k.rank<r.rank?'Cultivation rank '+(r.rank+1)+' required':!validStock(stock)?'Synchronizing supply stock':stock.stock[r.item-1]+r.quantity>STOCK_MAX?'Supply stack is full':m.cash<r.coins||m.material<r.materials?'Insufficient coins or materials':'Ready to prepare';
+   const item=supplyById(r.item),reason=!license?'First-catch tutorial required':k.rank<r.rank?'Cultivation rank '+(r.rank+1)+' required':!validStock(stock)?'Synchronizing supply stock':stock.stock[r.item-1]+r.quantity>STOCK_MAX?'Supply stack is full':m.cash<r.coins||m.material<r.materials?'Insufficient coins or materials':'Ready to prepare';
    add('produce',r.id,stock?.revision??0,item.name+' ×'+r.quantity,costText(r.coins,r.materials)+' · ordinary purchase '+(item.coins*r.quantity)+' coins',reason,reason==='Ready to prepare');
   }
  }else if(d.kind==='forge'){
@@ -44,7 +45,7 @@ export function specialistOffers(d,m,stock,skiff,tick){
   }
  }else if(d.kind==='shipyard'){
   for(const c of SKIFF_ITEMS){
-   const local={...c,coins:laborPrice(c.coins)},s=skiffState(m,skiff,local),reason=!validSkiff(skiff)?'Synchronizing skiff':!s.access?'Skiff license and no ferry ticket required':s.equipped?'Installed':s.owned?'Ready to install':!s.rank?'Cultivation rank '+(c.min_rank+1)+' required':!s.affordable?'Insufficient supplies':'Ready to purchase';
+   const local={...c,coins:laborPrice(c.coins)},s=skiffState(m,skiff,local),reason=!validSkiff(skiff)?'Synchronizing skiff':!s.access?'First-catch tutorial and no ferry ticket required':s.equipped?'Installed':s.owned?'Ready to install':!s.rank?'Cultivation rank '+(c.min_rank+1)+' required':!s.affordable?'Insufficient supplies':'Ready to purchase';
    add(s.owned?'install_skiff':'buy_skiff',c.id,skiff?.[3]??0,c.name,s.owned?c.description:costText(local.coins,c.materials)+' · standard '+c.coins+' coins · '+c.description,reason,s.owned?s.canEquip:s.canBuy);
   }
   if(validSkiff(skiff)){for(const slot of [0,1])if(skiff[slot+1])add('install_skiff',slot===0?0:8,skiff[3],slot===0?'Remove utility':'Restore natural timber','Free installation change',license&&m.ferry_ticket==null?'Ready to install':'Finish ferry travel first',license&&m.ferry_ticket==null);}

@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Market procurement uses authoritative board snapshots and the existing
 // revision-bound creel selector. No periodic server broadcasts.
 import data from './village-services.json' with {type:'json'};
@@ -21,7 +22,7 @@ export function createVillageUI($,send,deliver,clock=()=>performance.now()){
  let region=0,localVillage=null,active=false,board=null,request=0,pendingRead=null,pendingDelivery=null,fish=null,tradePending=false,inventory=null,tick=0,lastWindow=-1,stamp='';
  function render(){
   if(!active)return;
-  const v=VILLAGES[region],local=region===0?starter.villages[localVillage]:null,points=board?.standing[region],key=JSON.stringify([region,localVillage,board,!!inventory?.boat,fish,tradePending,!!pendingRead,!!pendingDelivery]);
+  const v=VILLAGES[region],local=region===0?starter.villages[localVillage]:null,points=board?.standing[region],key=JSON.stringify([region,localVillage,board,!!progressionReady(inventory),fish,tradePending,!!pendingRead,!!pendingDelivery]);
   if(key===stamp)return;stamp=key;
   $('market-identity').textContent=(local??v).merchant+' · '+(local??v).role;
   $('market-heading').textContent=(local??v).market;
@@ -30,7 +31,7 @@ export function createVillageUI($,send,deliver,clock=()=>performance.now()){
   $('village-standing-bar').style.transform='scaleX('+((points??0)/data.standing_cap)+')';
   $('village-region-stats').textContent=board?VILLAGES.map(w=>w.name+' '+board.standing[w.region]).join(' · '):'';
   $('village-orders').replaceChildren(...v.offers.map(offer=>{
-   const state=offerState(board,offer,fish,!!inventory?.boat),card=document.createElement('article'),title=document.createElement('strong'),detail=document.createElement('p'),reward=document.createElement('small'),button=document.createElement('button');
+   const state=offerState(board,offer,fish,!!progressionReady(inventory)),card=document.createElement('article'),title=document.createElement('strong'),detail=document.createElement('p'),reward=document.createElement('small'),button=document.createElement('button');
    card.className='fitting-card village-order';card.dataset.state=state.claimed?'claimed':state.ready?'ready':'locked';
    title.textContent=offer.name+' · '+offer.client;
    detail.textContent=(state.id?speciesById(state.id).name:'Current fish loading')+' ×1 · '+state.reason;
@@ -49,7 +50,7 @@ export function createVillageUI($,send,deliver,clock=()=>performance.now()){
  function submit(id){
   if(!active||pendingRead||pendingDelivery||tradePending||!board)return false;
   const offer=VILLAGES[region].offers.find(o=>o.id===id);
-  if(!offer||!offerState(board,offer,fish,!!inventory?.boat).ready)return false;
+  if(!offer||!offerState(board,offer,fish,!!progressionReady(inventory)).ready)return false;
   pendingDelivery={at:clock()};$('village-feedback').textContent='Delivering selected fish…';render();
   if(!deliver(id,board.window)){pendingDelivery=null;render();return false;}
   return true;

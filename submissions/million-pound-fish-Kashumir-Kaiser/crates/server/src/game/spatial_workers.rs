@@ -158,6 +158,17 @@ impl SpatialWorkers{
         assert_eq!(self.workers,rayon::current_num_threads());
         debug_assert_eq!(self.offsets.len(),self.workers+1);
         debug_assert_eq!(self.offsets.last().copied(),Some(self.jobs.len()));
+        #[cfg(debug_assertions)]
+        {
+            // Validate the exact publication consumed by the unsafe visit.
+            assert_eq!(self.offsets.first(), Some(&0));
+            assert!(self.offsets.windows(2).all(|w| w[0] <= w[1]));
+            let mut visited = vec![false; views.len()];
+            for job in &self.jobs {
+                assert!(!std::mem::replace(&mut visited[job.slot], true));
+            }
+            assert!(visited.iter().zip(&self.keys).all(|(&seen,&key)| seen == (key != ABSENT)));
+        }
         let tiles=AffineTiles::new(views);
         rayon::broadcast(|ctx|{
             let worker=ctx.index();
@@ -172,5 +183,119 @@ impl SpatialWorkers{
             finish();
             totals
         }).into_iter().fold((0,0),add_totals)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::game::World;
+    use crate::net::{ConnShared,Peer};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    use tide::map::TerrainMap;
+    #[test]
+    fn spatial_owned_radix_matches_stable_morton_order(){
+        let mut rng=tide::rng::SplitMix64(7821);
+        for n in [0,1,31,1024,20000]{
+            let jobs:Vec<_>=(0..n).map(|slot|Job{key:rng.below(1<<18),slot}).collect();
+            let mut want=jobs.clone();
+            want.sort_unstable_by_key(|j|j.order());
+            let mut scratch=vec![Job::default();n];
+            let mut actual=vec![Job::default();n];
+            radix(&jobs,&mut scratch,0);radix(&scratch,&mut actual,9);
+            assert_eq!(actual,want);
+        }
+    }
+
+    #[test]
+    fn event_indexed_schedule_matches_reference_after_churn(){
+        use crate::game::spatial_index::Mode;
+        let mut w=World::new(42,TerrainMap::open());
+        w.spatial_index=Some(SpatialIndex::new(Mode::Event));
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=128u32{w.join(i,peer.clone(),format!("J{i}"));}
+        let mut a=SpatialWorkers::new(4);
+        let mut b=SpatialWorkers::new(4);
+        for tick in 0..40u32{
+            if tick==10{
+                w.event(crate::net::NetEv::Close{conn:30});
+                w.join(1000,peer.clone(),"Replacement".into());
+            }
+            if tick==15{w.event(crate::net::NetEv::Close{conn:40});}
+            if tick==20{w.join(1001,peer.clone(),"New".into());}
+            for (slot,p) in w.players.iter_mut().enumerate(){
+                let Some(p)=p else{continue;};
+                if tick%5==0&&slot%3==0{
+                    p.x=(p.x+25.).min(10000.);
+                    w.spatial_index.as_mut().unwrap().after_step(slot,p,&w.axis_table);
+                }
+                w.views[slot].work_hint=64+(slot%7) as u64*300;
+            }
+            let threads=if tick<24{4}else{6};
+            a.prepare(&w.players,&w.views,tick,threads);
+            b.prepare_indexed(&w.players,&w.views,tick,threads,w.spatial_index.as_ref().unwrap());
+            assert_eq!(a.keys,b.keys);
+            assert_eq!(a.jobs,b.jobs);
+            assert_eq!(a.cuts,b.cuts);
+            assert_eq!(a.offsets,b.offsets);
+            assert_eq!(a.rebuilds,b.rebuilds);
+            w.spatial_index.as_mut().unwrap().finish_tick();
+        }
+    }
+
+    #[test]
+    fn spatial_owned_visits_live_slots_once_and_reuses_unchanged_ranges(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let n=513usize;
+        for i in 0..n{
+            w.join(i as u32,peer.clone(),format!("T{i}"));
+            let p=w.players[i].as_mut().unwrap();
+            p.x=5001.+(i%3) as f32;p.y=5001.;
+            w.views[i].work_hint=64+(i%17) as u64*300;
+        }
+        // Synthetic empty slots test scheduling only; no world
+        // simulation or identity lookup is performed in this test.
+        for i in (0..n).step_by(19){w.players[i]=None;}
+        for workers in [1usize,3,6,8]{
+            let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+            let mut plan=SpatialWorkers::new(4);
+            pool.install(||{
+                plan.prepare(&w.players,&w.views,0,workers);
+                let live=w.players.iter().flatten().count();
+                let rebuilds=plan.rebuilds;
+                let saved=plan.offsets.clone();
+                let cuts=plan.cuts.clone();
+                plan.prepare(&w.players,&w.views,1,workers);
+                assert_eq!(plan.rebuilds,rebuilds);
+                assert_eq!(plan.offsets,saved);assert_eq!(plan.cuts,cuts);
+                let finishes=AtomicUsize::new(0);
+                let visits:Vec<_>=(0..n).map(|_|AtomicUsize::new(0)).collect();
+                let owners:Vec<_>=(0..n).map(|_|AtomicUsize::new(usize::MAX)).collect();
+                let result=plan.run(&mut w.views,&|slot,_|{
+                    visits[slot].fetch_add(1,Ordering::Relaxed);
+                    owners[slot].store(rayon::current_thread_index().unwrap(),Ordering::Relaxed);
+                    (1,slot)
+                },&||{finishes.fetch_add(1,Ordering::Relaxed);});
+                assert_eq!(result.0,live as u64);
+                assert_eq!(finishes.load(Ordering::Relaxed),workers);
+                for i in 0..n{assert_eq!(visits[i].load(Ordering::Relaxed),usize::from(w.players[i].is_some()));}
+                for worker in 0..workers{
+                    for job in &plan.jobs[plan.offsets[worker]..plan.offsets[worker+1]]{
+                        assert_eq!(owners[job.slot].load(Ordering::Relaxed),worker);
+                    }
+                }
+                // Crossing cell boundaries invalidates the order;
+                // removing a slot must remove exactly its one job.
+                let moved=w.players[1].as_mut().unwrap();
+                moved.x=if moved.x<6000.{7000.}else{5000.};
+                plan.prepare(&w.players,&w.views,4,workers);
+                assert_eq!(plan.rebuilds,rebuilds+1);
+                let keys:Vec<_>=plan.jobs.iter().map(|j|j.order()).collect();
+                assert!(keys.windows(2).all(|p|p[0]<p[1]));
+                assert_eq!(plan.jobs.len(),live);
+            });
+        }
     }
 }

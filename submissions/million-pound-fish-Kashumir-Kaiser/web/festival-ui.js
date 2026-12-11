@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Festival windows use the same server-tick clock as the world.
 import rules from './festivals.json' with {type:'json'};
 import {supplyById,validStock,STOCK_MAX} from './supplies-ui.js';
@@ -17,13 +18,13 @@ export function validFestivalBoard(b){
 export function activityState(b,m){
  if(!b)return {ready:false,reason:'Reading festival records…'};
  const s=b.row[0];
- const reason=!m?.boat?'Earn the skiff license':s===3?'Festival reward claimed':s===2?'Ready to claim':!b.active?'Claim period only; unfinished objectives have ended':s===1?'Complete the fishing activity':'Ready to enroll';
+ const reason=!progressionReady(m)?'Earn the first-catch tutorial':s===3?'Festival reward claimed':s===2?'Ready to claim':!b.active?'Claim period only; unfinished objectives have ended':s===1?'Complete the fishing activity':'Ready to enroll';
  return {ready:reason==='Ready to claim'||reason==='Ready to enroll',claim:s===2,reason};
 }
 export function festivalDealState(b,m,stock){
  if(!b)return {ready:false,reason:'Reading festival records…'};
  const d=FESTIVALS[b.region].events[b.window%2].deal;
- const reason=!b.active?'Traveling merchant has departed':!m?.boat?'Earn the skiff license':b.standing<rules.deal_standing?'Earn 3 local standing':b.row[2]?'Pack already purchased':(m.kit?.[3]??0)<d.rank?'Requires cultivation rank '+(d.rank+1):(m.cash??0)<d.coins?'Not enough coins':!validStock(stock)?'Synchronizing supplies':stock.stock[d.item-1]+d.quantity>STOCK_MAX?'Supply stack is full':'Ready to purchase';
+ const reason=!b.active?'Traveling merchant has departed':!progressionReady(m)?'Earn the first-catch tutorial':b.standing<rules.deal_standing?'Earn 3 local standing':b.row[2]?'Pack already purchased':(m.kit?.[3]??0)<d.rank?'Requires cultivation rank '+(d.rank+1):(m.cash??0)<d.coins?'Not enough coins':!validStock(stock)?'Synchronizing supplies':stock.stock[d.item-1]+d.quantity>STOCK_MAX?'Supply stack is full':'Ready to purchase';
  return {ready:reason==='Ready to purchase',reason};
 }
 function movedPast(b,s){return b&&(s.window>b.window||s.window===b.window&&b.active&&!s.active);}

@@ -1,10 +1,11 @@
+import {progressionReady} from './progression-gate.js';
 import data from './supplies.json' with {type:'json'};
 export const ITEMS=data.items,STOCK_MAX=data.max_stock,RECOVERY_LIMIT=data.encounter_limit;
 export const supplyById=id=>ITEMS[id-1]?.id===id?ITEMS[id-1]:null;
 export function validStock(s){
   return !!s&&Array.isArray(s.stock)&&s.stock.length===ITEMS.length&&s.stock.every(n=>Number.isInteger(n)&&n>=0&&n<=STOCK_MAX)&&Number.isInteger(s.revision)&&s.revision>=0&&s.revision<=0xffffffff&&(s.bait===0||supplyById(s.bait)?.kind==='bait'&&s.stock[s.bait-1]>0);
 }
-export function canBuy(m,s,d,quantity){return !d.spirit_region&&!!m?.boat&&!!s&&[1,5].includes(quantity)&&(m.kit?.[3]??0)>=d.min_rank&&m.cash>=d.coins*quantity&&s.stock[d.id-1]+quantity<=STOCK_MAX;}
+export function canBuy(m,s,d,quantity){return !d.spirit_region&&!!progressionReady(m)&&!!s&&[1,5].includes(quantity)&&(m.kit?.[3]??0)>=d.min_rank&&m.cash>=d.coins*quantity&&s.stock[d.id-1]+quantity<=STOCK_MAX;}
 export function createSuppliesUI($,send,clock=()=>performance.now()){
   let stock=null,inventory=null,pending=null,round=null,recovery=null,limit=RECOVERY_LIMIT,closed=false,stamp='',fightStamp='';
   function readLimit(c){return c?.recovery_limit===RECOVERY_LIMIT+1?RECOVERY_LIMIT+1:RECOVERY_LIMIT;}
@@ -27,7 +28,7 @@ export function createSuppliesUI($,send,clock=()=>performance.now()){
     }
   }
   function render(){
-    renderFight();const key=JSON.stringify([stock,inventory?.cash,inventory?.boat,inventory?.kit?.[3],round!==null,!!pending]);if(key===stamp)return;stamp=key;
+    renderFight();const key=JSON.stringify([stock,inventory?.cash,progressionReady(inventory),inventory?.kit?.[3],round!==null,!!pending]);if(key===stamp)return;stamp=key;
     const selected=supplyById(stock?.bait)?.name??'Standard (free)';
     $('supply-summary').textContent='Selected bait: '+selected+(stock?.bait?' ×'+stock.stock[stock.bait-1]:'')+' · '+ITEMS.filter(d=>d.kind!=='bait').map(d=>d.short+' ×'+(stock?.stock[d.id-1]??0)).join(' · ');
     const opts=[0,...ITEMS.filter(d=>d.kind==='bait'&&(stock?.stock[d.id-1]??0)>0).map(d=>d.id)];

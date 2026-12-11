@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Shared arena data. Only the server admits a player or awards a clear.
 import data from './bosses.json' with {type:'json'};
 import {CENTRAL_ISLANDS} from './central-islands.js';
@@ -15,7 +16,7 @@ export const bossPermitted=(inv,b)=>Boolean((inv?.boss_permits??0)&(1<<(b.id-1))
 export const bossCleared=(inv,b)=>Boolean((inv?.boss_cleared??0)&(1<<(b.id-1)));
 export function bossAvailability(inv,b,tick,moving=false){
   if(!b)return {ready:false,reason:'Sail to the challenge waters',seconds:0};
-  if(!inv?.boat||!bossPermitted(inv,b))return {ready:false,reason:'Complete all five school chapters',seconds:0};
+  if(!progressionReady(inv)||!bossPermitted(inv,b))return {ready:false,reason:'Complete all five school chapters',seconds:0};
   const seconds=Math.max(0,Math.ceil(((inv.boss_ready?.[b.id-1]??0)-tick)/20));
   if(seconds)return {ready:false,reason:'Challenge cooldown',seconds};
   if(moving)return {ready:false,reason:'Stop moving to challenge',seconds:0};

@@ -10,9 +10,9 @@ export function starterTargets(town=STARTER_TOWN){
  return {
   head:town.settlements.map(s=>({...cellCenter(s.head),name:s.name+' · Village head'})),
   captain:town.settlements.map(s=>({...cellCenter(s.captain),name:s.name+' · Ferry'})),
-  boarding:town.docks.map(d=>({...cellCenter([d.end,d.row+1]),name:'Launch your skiff'})),
+  boarding:town.coastAccess.filter(s=>s[4]===0).map(s=>({...cellCenter(s),name:'Launch your skiff'})),
   fishing:[...town.docks.filter(d=>d.fish).flatMap(d=>Array.from({length:d.end-d.start+1},(_,i)=>({...cellCenter([d.start+i,d.row]),name:'Fishing pier'}))),
-   ...town.shoreFishing.map(s=>({...cellCenter(s),name:'Shore fishing'}))]
+   ...town.coastAccess.filter(s=>s[4]===0).map(s=>({...cellCenter(s),name:'Shore fishing'}))]
  };
 }
 export function createStarterGuide(mask,town=STARTER_TOWN){

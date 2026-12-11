@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 import data from './tackle.json' with {type:'json'};
 export const COMPONENTS=data;
 export const SLOTS=['Reel','Hook','Line spool','Rod handle'];
@@ -11,7 +12,7 @@ export function validRelics(r){return Array.isArray(r)&&r.length===3&&(r[0]===0|
 export function refinementState(m,d,region){
   const level=componentLevel(m,d.id),next=d.refinements?.[level],owned=!!(kitView(m).owned&(1<<(d.id-1)));
   const core=refinementView(m).cores[d.region-1]??0,location=region===d.region;
-  const gear=!!next&&!!m?.boat&&kitView(m).rank>=next.min_rank&&m.blank>=d.min_blank&&m.line>=d.min_line;
+  const gear=!!next&&!!progressionReady(m)&&kitView(m).rank>=next.min_rank&&m.blank>=d.min_blank&&m.line>=d.min_line;
   const boss=!!next&&(!next.cores||!!(m?.boss_cleared&(1<<(d.region-1))));
   const affordable=!!next&&!!m&&m.cash>=next.coins&&m.material>=next.materials&&(m.regional_parts?.[d.region-1]??0)>=next.parts&&core>=next.cores;
   return {level,next,core,location,gear,boss,affordable,canRefine:!!m?.kit&&!!m?.refine&&owned&&location&&gear&&boss&&affordable};
@@ -19,7 +20,7 @@ export function refinementState(m,d,region){
 export function componentState(m,d,region,relics=null){
   const k=kitView(m),owned=!!(k.owned&(1<<(d.id-1))),equipped=k.active[d.slot]===d.id,bit=1<<(d.region-1);
   const blueprint=d.tier===0||!!(m?.blueprints&bit),boss=d.tier<2||!!(m?.boss_cleared&bit);
-  const location=d.tier===0||region===d.region,gear=!!m?.boat&&k.rank>=d.min_rank&&m.blank>=d.min_blank&&m.line>=d.min_line;
+  const location=d.tier===0||region===d.region,gear=!!progressionReady(m)&&k.rank>=d.min_rank&&m.blank>=d.min_blank&&m.line>=d.min_line;
   const sync=!d.mythic||validRelics(relics)&&relics[2]===k.revision;
   const schematic=!d.mythic||validRelics(relics)&&!!(relics[0]&bit);
   const masterwork=!d.mythic||!!(k.owned&(1<<(d.mythic.prerequisite-1)))&&componentLevel(m,d.mythic.prerequisite)===3;
@@ -42,7 +43,7 @@ export function createTackleUI($,send,clock=()=>performance.now()){
       const confirmed=pending.op==='forge_component'?!!(k.owned&(1<<(pending.component-1))):pending.op==='refine_component'?componentLevel(m,pending.component)===pending.level+1:k.active[pending.slot]===pending.component;
       pending=null;$('tackle-feedback').textContent=confirmed?'Component transaction confirmed.':'Loadout changed. Review before retrying.';
     }else if(pending&&now-pending.at>8000){pending=null;$('tackle-feedback').textContent='No confirmation. Review inventory before retrying.';}
-    const key=JSON.stringify([m?.kit,m?.refine,relics,m?.boat,m?.cash,m?.material,m?.regional_parts,m?.blank,m?.line,m?.blueprints,m?.boss_cleared,region,pending]);
+    const key=JSON.stringify([m?.kit,m?.refine,relics,progressionReady(m),m?.cash,m?.material,m?.regional_parts,m?.blank,m?.line,m?.blueprints,m?.boss_cleared,region,pending]);
     if(key===stamp)return;stamp=key;
     function submit(op,slot,component){
       if(pending||!m?.kit)return;

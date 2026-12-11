@@ -29,7 +29,7 @@ impl Movement {
     pub fn name(self)->&'static str {
         match self {Self::Reference=>"reference",Self::Specialized=>"specialized",Self::Table=>"table",Self::Cached=>"cached",Self::Region=>"region",Self::Certified=>"certified"}
     }
-    pub fn cached(self)->bool {matches!(self,Self::Cached|Self::Region|Self::Certified)}
+    pub fn cached(self)->bool {matches!(self,Self::Specialized|Self::Cached|Self::Region|Self::Certified)}
 }
 
 pub fn configured() -> Movement {
@@ -172,9 +172,9 @@ impl Clearance{
         Self{labels}
     }
     #[inline]
-    fn safe_steps(&self,x:f32,y:f32,layer:u8)->u32{
+    fn safe_steps_cell(&self,col:usize,row:usize,layer:u8)->u32{
         if layer>=4{return 0;}
-        let d=u32::from(self.labels[layer as usize*TERRAIN_CELLS+cell(y)*GRID+cell(x)]);
+        let d=u32::from(self.labels[layer as usize*TERRAIN_CELLS+row*GRID+col]);
         // Rounded f32 cell intervals are padded by one unit per end.
         // Strictly less than the resulting gap is safe, including the
         // final certified step. Six units/axis/tick conservatively covers
@@ -185,7 +185,80 @@ impl Clearance{
     }
 }
 
-pub struct AxisTable { lower:[f32;GRID+1], regions:Option<RegionMasks>, clearance:Option<Clearance> }
+// For each actual source cell, pack nine destination permissions for each
+// layer into a single immutable 36-bit neighborhood. Compile the table
+// from the *parsed* map, including custom maps; never rely on scenery or
+// guessed collision polygons. Source and target cells are selected using
+// the same rounded f32 division thresholds as step_terrain.
+struct BoundaryTransitions { packed:Vec<u64> }
+impl BoundaryTransitions {
+    fn new(map:&TerrainMap)->Self{
+        assert_eq!(map.grid,GRID);
+        assert_eq!(map.cells.len(),TERRAIN_CELLS);
+        let mut packed=vec![0u64;TERRAIN_CELLS];
+        for row in 0..GRID{
+            for col in 0..GRID{
+                let mut mask=0u64;
+                for dr in -1isize..=1{
+                    for dc in -1isize..=1{
+                        let nr=row as isize+dr;
+                        let nc=col as isize+dc;
+                        if nr<0||nc<0||nr>=GRID as isize||nc>=GRID as isize{continue;}
+                        let allowed=map.cells[nr as usize*GRID+nc as usize];
+                        let bit=((dr+1)*3+(dc+1)) as u32;
+                        for layer in 0..4u8{
+                            if allowed&(1u8<<layer)!=0{
+                                mask|=1u64<<(u32::from(layer)*9+bit);
+                            }
+                        }
+                    }
+                }
+                packed[row*GRID+col]=mask;
+            }
+        }
+        // Verify every of the 400*400*4 source-layer neighborhoods once.
+        // An incorrect producer cannot silently change native collision.
+        for row in 0..GRID{
+            for col in 0..GRID{
+                let entry=packed[row*GRID+col];
+                for layer in 0..4u8{
+                    let bits=((entry>>(u32::from(layer)*9))&0x1ff) as u16;
+                    for dr in -1isize..=1{
+                        for dc in -1isize..=1{
+                            let nr=row as isize+dr;
+                            let nc=col as isize+dc;
+                            let expected=nr>=0&&nc>=0&&nr<GRID as isize&&nc<GRID as isize
+                                &&map.allowed(nr as usize*GRID+nc as usize,layer);
+                            let bit=((dr+1)*3+(dc+1)) as u32;
+                            assert_eq!(bits&(1u16<<bit)!=0,expected);
+                        }
+                    }
+                }
+            }
+        }
+        Self{packed}
+    }
+    #[inline]
+    fn masks(&self,sc:usize,sr:usize,tc:usize,tr:usize,layer:u8)->Option<(u16,u32,u32,u32)>{
+        if layer>=4{return None;}
+        let dc=tc as isize-sc as isize;
+        let dr=tr as isize-sr as isize;
+        if !(-1..=1).contains(&dc)||!(-1..=1).contains(&dr){return None;}
+        let bits=((self.packed[sr*GRID+sc]>>(u32::from(layer)*9))&0x1ff) as u16;
+        // Full target, source-row X slide and source-column Y slide.
+        let full=((dr+1)*3+(dc+1)) as u32;
+        let x_only=(3+(dc+1)) as u32;
+        let y_only=((dr+1)*3+1) as u32;
+        Some((bits,full,x_only,y_only))
+    }
+}
+
+pub struct AxisTable {
+    lower:[f32;GRID+1],
+    regions:Option<RegionMasks>,
+    clearance:Option<Clearance>,
+    transitions:Option<BoundaryTransitions>,
+}
 impl AxisTable {
     pub fn new()->Self {
         let mut lower=[0.;GRID+1];
@@ -209,13 +282,35 @@ impl AxisTable {
         lower[GRID]=f32::INFINITY; // the clamped final cell includes SIZE
         assert!(lower.windows(2).all(|w|w[0]<w[1]));
         assert_eq!(cell(0.),0);assert_eq!(cell(SIZE),GRID-1);
-        Self{lower,regions:None,clearance:None}
+        Self{lower,regions:None,clearance:None,transitions:None}
     }
     pub fn for_map(map:&TerrainMap,mode:Movement)->Self {
         let mut table=Self::new();
         if matches!(mode,Movement::Region){table.regions=Some(RegionMasks::new(map));}
-        if matches!(mode,Movement::Certified){table.clearance=Some(Clearance::new(map));}
+        if matches!(mode,Movement::Certified|Movement::Specialized){
+            table.clearance=Some(Clearance::new(map));
+            table.transitions=Some(BoundaryTransitions::new(map));
+        }
         table
+    }
+    // A spatial journal already owns the previous base cell. Validate
+    // its exact rounded-division interval before computing a fresh key.
+    // This path is independent of the movement/collision certificate:
+    // stale hints and teleports always fall back to the reference cell
+    // function, and non-finite inputs cannot satisfy both comparisons.
+    #[inline]
+    pub(crate) fn spatial_cell(&self,key:u32,x:f32,y:f32)->u32{
+        let k=key as usize;
+        if k<GRID*GRID{
+            let row=k/GRID;
+            let col=k%GRID;
+            if self.lower[col]<=x&&x<self.lower[col+1]&&
+                self.lower[row]<=y&&y<self.lower[row+1]{
+                debug_assert_eq!(key,crate::view::base_cell(x,y));
+                return key;
+            }
+        }
+        crate::view::base_cell(x,y)
     }
     // Exact rounded-division cell thresholds are already available
     // from AxisTable::new. On ordinary movement a coordinate either
@@ -334,19 +429,36 @@ pub fn step_certified(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
         *cache-=1;
         return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
     }
-    // Certify only finite, bounded inputs. The exact original path is
-    // still used for exceptional directions; never clamp the command.
-    let safe=if certifiable_direction((dx,dy))&&
-        (0. ..=SIZE).contains(&x)&&(0. ..=SIZE).contains(&y){
-        table.clearance.as_ref().map_or(0,|c|c.safe_steps(x,y,layer))
-    }else{0};
+    // Certify only finite, bounded inputs. Derive source cell once for
+    // both clearance and the neighborhood table. Out-of-envelope moves
+    // retain the independent authoritative reference.
+    let source=if certifiable_direction((dx,dy))&&
+        (0. ..=SIZE).contains(&x)&&(0. ..=SIZE).contains(&y)&&layer<4 {
+        Some((table.locate(x),table.locate(y)))
+    }else{None};
+    let safe=source.and_then(|(col,row)|
+        table.clearance.as_ref().map(|c|c.safe_steps_cell(col,row,layer))).unwrap_or(0);
     if safe!=0{
         *cache=tag|(safe-1);
         return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
     }
     *cache=tag;
-    // Near any forbidden cell: preserve full-step, X-slide, Y-slide,
-    // then no-move, including rounding and world-edge behavior.
+    if let (Some((sc,sr)),Some(transitions))=(source,table.transitions.as_ref()){
+        // Use identical proposal arithmetic and exact rounded cells; the
+        // table handles the local 3x3 neighborhood, including diagonals.
+        let tx=(x+dx*STEP).clamp(0.,SIZE);
+        let ty=(y+dy*STEP).clamp(0.,SIZE);
+        let tc=table.locate(tx);
+        let tr=table.locate(ty);
+        if let Some((bits,full,x_slide,y_slide))=transitions.masks(sc,sr,tc,tr,layer){
+            if bits&(1u16<<full)!=0{return (tx,ty);}
+            if dx!=0.&&bits&(1u16<<x_slide)!=0{return (tx,y);}
+            if dy!=0.&&bits&(1u16<<y_slide)!=0{return (x,ty);}
+            return (x,y);
+        }
+    }
+    // Exceptional movement, a missing table, or an unexpected crossing
+    // retains full-step, X-slide, Y-slide then no-move priority.
     step(map,x,y,dx,dy,layer)
 }
 
@@ -441,6 +553,115 @@ mod tests {
     use super::*;
     use tide::{core::{step_terrain, unit_dir}, rng::SplitMix64};
 
+    fn check_binary32_coordinate(table:&AxisTable,bits:u32){
+        let x=f32::from_bits(bits);
+        let c=cell(x);
+        assert_eq!(table.locate(x),c);
+        assert!(x>=table.lower[c]&&x<table.lower[c+1]);
+        assert!(f64::from(x)>=c as f64*25.-1.);
+        assert!(f64::from(x)<=(c+1) as f64*25.+1.);
+        let low=(x-CERT_DIR_LIMIT*STEP).clamp(0.,SIZE);
+        let high=(x+CERT_DIR_LIMIT*STEP).clamp(0.,SIZE);
+        assert!(low<=x&&x<=high);
+        assert!(f64::from(x)-f64::from(low)<=6.);
+        assert!(f64::from(high)-f64::from(x)<=6.);
+        assert_eq!((x+0.*STEP).clamp(0.,SIZE),x);
+    }
+
+    #[test]
+    fn native_binary32_sampled(){
+        let table=AxisTable::new();
+        for b in (0..=SIZE.to_bits()).step_by(65537){check_binary32_coordinate(&table,b);}
+        check_binary32_coordinate(&table,SIZE.to_bits());
+        for c in 1..GRID{
+            let b=table.lower[c].to_bits();
+            for x in b-32..=b+32{check_binary32_coordinate(&table,x);}
+        }
+        // Numeric bounds deliberately ignore signed-zero representation.
+        // Actual proposal parity is still checked bitwise below.
+        assert_eq!(cell(-0.),0);
+    }
+
+    #[test]
+    #[ignore = "1.176 billion coordinates; run only in release audit"]
+    fn native_binary32_exhaustive(){
+        let table=AxisTable::new();
+        for b in 0..=SIZE.to_bits(){check_binary32_coordinate(&table,b);}
+    }
+
+    #[test]
+    fn exceptional_direction_invalidates_clearance_and_spatial_certificates(){
+        let map=TerrainMap::open();
+        let table=AxisTable::for_map(&map,Movement::Certified);
+        let mut cache=NO_CELL;
+        let first=step_certified(&map,&table,&mut cache,5000.,5000.,1.,0.,0);
+        assert!(cache&0xffff>0);
+        for dir in [(0.,-1.),(CERT_DIR_LIMIT,0.),(-CERT_DIR_LIMIT,CERT_DIR_LIMIT)]{
+            let old=cache;
+            collision_direction_changed(&mut cache,dir);
+            assert_eq!(cache,old);
+        }
+        let invalid=f32::from_bits(CERT_DIR_LIMIT.to_bits()+1);
+        for dir in [(invalid,0.),(0.,-invalid),(f32::MAX,0.)]{
+            cache=123;
+            collision_direction_changed(&mut cache,dir);
+            assert_eq!(cache,NO_CELL);
+            let actual=step_certified(&map,&table,&mut cache,first.0,first.1,dir.0,dir.1,0);
+            let expected=step_terrain(&map,first.0,first.1,dir.0,dir.1,0);
+            assert_eq!((actual.0.to_bits(),actual.1.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
+            assert_eq!(cache&0xffff,0);
+            let key=(cell(first.1)*GRID+cell(first.0)) as u32;
+            assert_eq!(table.spatial_horizon(key,first.0,first.1,dir),0);
+        }
+        assert!(!certifiable_direction((f32::NAN,0.)));
+        assert!(!certifiable_direction((0.,f32::INFINITY)));
+        let mut rng=SplitMix64(0x4543);
+        for _ in 0..100_000{
+            let dir=unit_dir(f32::from_bits(rng.below(u32::MAX)),f32::from_bits(rng.below(u32::MAX)));
+            assert!(certifiable_direction(dir));
+        }
+    }
+
+    #[test]
+    fn clearance_horizon_matches_exact_movement_across_turns_layers_and_resets(){
+        let map=TerrainMap::from_cells((0..GRID*GRID).map(|i|{
+            let (x,y)=(i%GRID,i/GRID);
+            if x==180||(120..145).contains(&y)&&(50..180).contains(&x){3}
+            else if x>370{12}else if y>350{1}else{15}
+        }).collect());
+        let table=AxisTable::for_map(&map,Movement::Certified);
+        let mut rng=SplitMix64(5532);
+        let mut skipped=0;
+        let mut checked=0;
+        for trial in 0..96{
+            let (mut x,mut y)=if trial%3==0{(4000.,5000.)}
+                else{(rng.below(401) as f32*25.,rng.below(401) as f32*25.)};
+            let mut cache=NO_CELL;
+            let mut layer=(trial%4) as u8;
+            for tick in 0..2400{
+                if tick%311==0{layer=(layer+1)%4;}
+                if tick%787==0{
+                    x=rng.below(401) as f32*25.;
+                    y=rng.below(401) as f32*25.;
+                    cache=NO_CELL; // authoritative discontinuity
+                }
+                let (dx,dy)=if tick%29<20{unit_dir(1.,1.)}
+                    else{unit_dir(rng.f64() as f32*2.-1.,rng.f64() as f32*2.-1.)};
+                if cache>>16==u32::from(layer)&&(cache&0xffff)!=0{skipped+=1;}else{checked+=1;}
+                let a=step_certified(&map,&table,&mut cache,x,y,dx,dy,layer);
+                let b=step_terrain(&map,x,y,dx,dy,layer);
+                assert_eq!((a.0.to_bits(),a.1.to_bits()),(b.0.to_bits(),b.1.to_bits()),
+                    "trial={trial} tick={tick} layer={layer} cache={cache}");
+                (x,y)=a;
+            }
+        }
+        assert!(skipped>0&&checked>0);
+        let open=TerrainMap::open();
+        let table=AxisTable::for_map(&open,Movement::Certified);
+        assert!(table.clearance.as_ref().unwrap().safe_steps_cell(cell(5000.),cell(5000.),0)>1000);
+        assert_eq!(table.clearance.as_ref().unwrap().safe_steps_cell(cell(5000.),cell(5000.),1),0);
+    }
+
     #[test]
     fn region_masks_match_reference_even_with_stale_hints_and_partial_edges() {
         let mut rng=SplitMix64(194);
@@ -511,6 +732,32 @@ mod tests {
     }
 
     #[test]
+    fn spatial_cell_hint_matches_rounded_grid_including_stale_hints(){
+        let table=AxisTable::new();
+        let mut rng=SplitMix64(0x5639);
+        for c in 1..GRID{
+            let boundary=table.lower[c].to_bits();
+            for bits in boundary-8..=boundary+8{
+                let x=f32::from_bits(bits);
+                let y=f32::from_bits(table.lower[GRID-c].to_bits());
+                let want=crate::view::base_cell(x,y);
+                for hint in [want,want.saturating_sub(1),want+1,
+                    want.saturating_sub(GRID as u32),want+GRID as u32,
+                    rng.below((GRID*GRID) as u32),u32::MAX]{
+                    assert_eq!(table.spatial_cell(hint,x,y),want);
+                }
+            }
+        }
+        for x in [-1.,-0.,0.,SIZE,SIZE+1.,f32::INFINITY,f32::NEG_INFINITY,f32::NAN]{
+            for y in [0.,SIZE,f32::NAN]{
+                let want=crate::view::base_cell(x,y);
+                assert_eq!(table.spatial_cell(want,x,y),want);
+                assert_eq!(table.spatial_cell(u32::MAX,x,y),want);
+            }
+        }
+    }
+
+    #[test]
     fn specialized_matches_reference_bitwise() {
         let _ = configured(); // check compiled constants against core.json
         let mut rng = SplitMix64(9182);
@@ -555,4 +802,45 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn certified_neighbor_table_preserves_bundled_boundary_witness(){
+        let map=TerrainMap::parse(include_str!("../../../terrain.txt"))
+            .expect("bundled terrain");
+        let table=AxisTable::for_map(&map,Movement::Specialized);
+        assert!(map.allowed(247*GRID+318,0));
+        assert!(!map.allowed(247*GRID+319,0));
+        for (x,want) in [(7960.0f32,7965.0f32),(7972.0,7972.0)]{
+            let mut cache=NO_CELL;
+            let actual=step_certified(&map,&table,&mut cache,x,6187.5,1.,0.,0);
+            let reference=step_terrain(&map,x,6187.5,1.,0.,0);
+            assert_eq!(actual.0.to_bits(),want.to_bits());
+            assert_eq!((actual.0.to_bits(),actual.1.to_bits()),
+                (reference.0.to_bits(),reference.1.to_bits()));
+        }
+    }
+
+    #[test]
+    fn certified_boundary_transition_matches_reference_on_layer_changes(){
+        let mut rng=SplitMix64(664_405);
+        let map=TerrainMap::from_cells((0..GRID*GRID)
+            .map(|_|rng.below(16) as u8).collect());
+        let table=AxisTable::for_map(&map,Movement::Certified);
+        for i in 0..6000u32{
+            let x=if i%3==0{(rng.below(400)*25) as f32}
+                else{rng.f64() as f32*SIZE};
+            let y=if i%5==0{(rng.below(400)*25) as f32}
+                else{rng.f64() as f32*SIZE};
+            let (dx,dy)=unit_dir(rng.f64() as f32*2.-1.,
+                rng.f64() as f32*2.-1.);
+            let layer=rng.below(5) as u8;
+            let mut cache=NO_CELL;
+            let actual=step_certified(&map,&table,&mut cache,x,y,dx,dy,layer);
+            let reference=step_terrain(&map,x,y,dx,dy,layer);
+            assert_eq!((actual.0.to_bits(),actual.1.to_bits()),
+                (reference.0.to_bits(),reference.1.to_bits()),
+                "i={i} layer={layer} x={x} y={y} dx={dx} dy={dy}");
+        }
+    }
+
+
 }

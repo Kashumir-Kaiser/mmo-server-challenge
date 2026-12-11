@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Species-specific crafting uses the same supply stacks and tackle slots.
 // The server validates both ingredient and target revisions before spending.
 import data from './spirit-crafting.json' with {type:'json'};
@@ -17,7 +18,7 @@ export function recipeState(r,m,region,stock,supplies,relics){
   const state=r.kind==='component'?componentState(m,{...output,coins:r.coins,materials:r.materials,parts:r.parts},region,relics):null;
   let reason='';
   if(state?.owned)reason='Component already owned';
-  else if(!m?.boat||rank<r.min_rank)reason='Cultivation or skiff license required';
+  else if(!progressionReady(m)||rank<r.min_rank)reason='Cultivation or first-catch tutorial required';
   else if(region!==r.region)reason='Visit '+HABITATS[r.region]+' market';
   else if(!validSpirit(stock)||rev===undefined||r.kind==='bait'&&!validStock(supplies))reason='Synchronizing inventory';
   else if(quantity<r.quantity)reason='Harvest the required exact species';
@@ -31,7 +32,7 @@ export function createSpiritUI($,send,clock=()=>performance.now()){
   function render(m=inventory,r=region,now=clock()){
     inventory=m;region=r;
     if(pending&&now-pending.at>8000){pending=null;$('spirit-feedback').textContent='No confirmation. Review ingredient stock before retrying.';}
-    const key=JSON.stringify([stock,supplies,relics,m?.kit,m?.refine,m?.boat,m?.cash,m?.material,m?.regional_parts,m?.blank,m?.line,m?.blueprints,m?.boss_cleared,r,!!pending]);
+    const key=JSON.stringify([stock,supplies,relics,m?.kit,m?.refine,progressionReady(m),m?.cash,m?.material,m?.regional_parts,m?.blank,m?.line,m?.blueprints,m?.boss_cleared,r,!!pending]);
     if(stamp===key)return;stamp=key;
     const summary=INGREDIENTS.filter(d=>(stock?.stock[d.id-1]??0)>0).map(d=>d.name+' ×'+stock.stock[d.id-1]).join(' · ');
     $('spirit-summary').textContent=summary||'No species ingredients yet. Harvest exact fish to obtain them.';

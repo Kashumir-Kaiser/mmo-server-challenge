@@ -8,12 +8,9 @@ pub const TIDE_COUNT:usize=33;
 pub const MUTATION_COUNT:usize=41;
 pub const FIELD_START:u8=54;
 pub const COUNT:usize=57;
-#[cfg(any(test, feature = "devtools"))]
 pub const FIELD_MASK:u8=15;
 const TIDE_MASK:u32=(1u32<<(TIDE_COUNT-BASE_COUNT))-1;
-#[cfg(any(test, feature = "devtools"))]
 pub const BASE_MASK:u32=(1u32<<BASE_COUNT)-1;
-#[cfg(any(test, feature = "devtools"))]
 pub const EXTRA_MASK:u32=u32::MAX;
 pub const LEVIATHAN:u8=17;
 #[derive(Debug,Deserialize)]
@@ -386,13 +383,34 @@ mod tests{
     #[test]
     fn depth_zones_match_terrain_and_keep_leviathan_at_the_center(){
         let map=tide::map::TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
+        // Diveable terrain includes the practice reef, but only the
+        // Leviathan Trench has underwater fishing zones. Read the same
+        // reef definition as tools/map.py and the browser depth catalog.
+        #[derive(Deserialize)]
+        struct PracticeReef{center:[i32;2],radius:i32}
+        #[derive(Deserialize)]
+        struct PracticeCatalog{practice:PracticeReef}
+        let reef=serde_json::from_str::<PracticeCatalog>(
+            include_str!("../../../web/depths.json")).unwrap().practice;
         let mut counts=[0u32;5];
+        let mut practice_count=0u32;
+        assert!(!map.is_free(2));
         for cy in 0..400{for cx in 0..400{
             let x=(cx as f32+0.5)*25.;let y=(cy as f32+0.5)*25.;
             let zone=depth_zone(x,y);
-            assert_eq!(zone.is_some(),map.allowed_at(x,y,2));
+            let dx=cx-reef.center[0];let dy=cy-reef.center[1];
+            let practice=dx*dx+dy*dy<=reef.radius*reef.radius;
+            assert_eq!(zone.is_some()||practice,map.allowed_at(x,y,2),
+                "underwater terrain mismatch at cell ({cx},{cy})");
+            if practice{
+                assert_eq!(zone,None,"practice reef must not grant a fish pool");
+                assert!(map.allowed_at(x,y,1),"practice reef must allow surfacing");
+                practice_count+=1;
+            }
             if let Some(z)=zone{counts[z as usize]+=1;}
         }}
+        assert_eq!(practice_count,13);
+        assert_eq!(counts.iter().sum::<u32>(),3625);
         assert!(counts.iter().all(|&n|n>0));assert_eq!(counts[4],29);
         assert_eq!(depth_zone(1050.,1050.),Some(LEVIATHAN_LAIR));
         for zone in 0..4{let(x,y)=depth_sample(zone).unwrap();assert_eq!(depth_zone(x,y),Some(zone));}

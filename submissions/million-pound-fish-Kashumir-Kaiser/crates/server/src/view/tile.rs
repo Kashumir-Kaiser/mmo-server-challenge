@@ -8,6 +8,47 @@ mod temporal;
 const NO_PLAN:u32=u32::MAX;
 const MAX_PAIRS:usize=1_048_576;
 const MIN_BULK_ROWS:usize=8;
+// Exact-position geometry is valuable only when multiple viewers reuse it.
+// Bound preparation, snapshot memory and per-publication representative count.
+const MIN_EXACT_VIEWERS:usize=4;
+const MAX_EXACT_PLANS:usize=128;
+const MAX_EXACT_BLOCKS:usize=65_536;
+const MAX_EXACT_OFFSETS:usize=65_536;
+// Prefix bytes are per immutable publication and bounded even for
+// adversarially crowded configurations.
+const MAX_COMMON_PREFIX_BYTES:usize=8*1024*1024;
+const MIN_COMMON_PREFIX_ROWS:usize=64;
+const MIN_GROUP_VIEWERS:usize=16;
+const MAX_GROUP_PLANS:usize=256;
+const MAX_GROUP_BLOCKS:usize=262_144;
+const MAX_GROUP_OFFSETS:usize=262_144;
+const MAX_GROUP_PREP_LANES:usize=131_072;
+const MIN_SPLIT_VIEWERS:usize=64;
+
+fn split_groups_enabled()->bool{
+    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ENABLED.get_or_init(||match std::env::var("TIDE_TILE_SUBGROUP").as_deref().unwrap_or("auto"){
+        "auto"=>true,"off"=>false,
+        mode=>panic!("unknown TIDE_TILE_SUBGROUP={mode}; use auto or off"),
+    })
+}
+// Independent A/B selection of two zero-history geometry caches; retaining
+// an explicit reference path lets the organizer compare preparation against
+// saved per-viewer predicate work, rather than assuming every reuse wins.
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum RepresentativeMode{Off,Exact,Grouped,Both}
+impl RepresentativeMode{
+    fn configured()->Self{
+        static MODE:std::sync::OnceLock<RepresentativeMode>=std::sync::OnceLock::new();
+        *MODE.get_or_init(||match std::env::var("TIDE_TILE_REPRESENTATIVES").as_deref().unwrap_or("both"){
+            "off"=>Self::Off,"exact"=>Self::Exact,"grouped"=>Self::Grouped,"both"=>Self::Both,
+            mode=>panic!("unknown TIDE_TILE_REPRESENTATIVES={mode}; use off, exact, grouped or both"),
+        })
+    }
+    fn exact(self)->bool{matches!(self,Self::Exact|Self::Both)}
+    fn grouped(self)->bool{matches!(self,Self::Grouped|Self::Both)}
+    fn name(self)->&'static str{match self{Self::Off=>"off",Self::Exact=>"exact",Self::Grouped=>"grouped",Self::Both=>"both"}}
+}
 
 pub(super) struct TileThreshold(pub(super) usize);
 impl Default for TileThreshold {
@@ -144,6 +185,12 @@ fn coarse_class(subject:u32,viewer:u32,r2:f32)->Class{
     Class::Mixed
 }
 
+#[cfg(test)]
+fn certified_class(subject:u32,viewer:u32,s:ViewerExtent,v:ViewerExtent,r2:f32)->Class{
+    let fixed=coarse_class(subject,viewer,r2);
+    if fixed==Class::Mixed{classify(s,v,r2)}else{fixed}
+}
+
 // Five-unit bins use integer truncation, not the rounded cell division.
 // Closed intervals [5*b,5*b+5] include the world endpoint in bin 1999.
 // The two 33x33 byte tables cover every axis delta <=32; at delta >=33
@@ -220,7 +267,18 @@ struct SubjectTile {
 #[derive(Clone,Copy)]
 pub(super) struct TilePair {tile:u32,class:Class}
 #[derive(Clone,Copy)]
-struct TilePlan {key:u32,range:GeometryPlan,extent:ViewerExtent,common_start:usize,common_end:usize}
+struct TilePlan {
+    key:u32,range:GeometryPlan,extent:ViewerExtent,
+    common_start:usize,common_end:usize,
+    prefix_start:usize,prefix_end:usize,prefix_rows:usize,
+}
+// A plan's offset table is one longer than its number of tile pairs.
+// Only mixed pairs have blocks. Coordinates are keyed by their exact f32
+// bit patterns; an occupied cell alone does not establish mask equality.
+#[derive(Clone,Copy)]
+struct ExactTileMasks {pair_start:usize,pair_count:usize,offset_start:usize}
+#[derive(Clone,Copy)]
+struct GroupedTileMasks {pair_start:usize,pair_count:usize,offset_start:usize}
 
 #[derive(Default)]
 pub(super) struct TileCache {
@@ -233,12 +291,29 @@ pub(super) struct TileCache {
     plans:Vec<TilePlan>,
     pairs:Vec<TilePair>,
     common_runs:Vec<std::ops::Range<usize>>,
+    common_bytes:Vec<u8>,
     subjects:Vec<SubjectTile>,
     // Kept separate so the disabled candidate does not enlarge SubjectTile.
     subject_bins:Vec<Option<Bin>>,
     row_tiles:Vec<usize>,
     words:Vec<TileWord>,
+    // Second row per word, aligned with words. Only the word whose
+    // first row is self can change order in the all-known own-tile path.
+    word_seconds:Vec<u32>,
     dense_rows:Vec<u32>,
+    exact_counts:HashMap<u64,usize>,
+    exact_plans:HashMap<u64,ExactTileMasks>,
+    exact_offsets:Vec<usize>,
+    exact_blocks:Vec<GeometryBlock>,
+    group_plans:HashMap<u32,GroupedTileMasks>,
+    subgroup_plans:HashMap<u32,GroupedTileMasks>,
+    // Scratch retained across publications; never read during fanout.
+    subgroup_extents:HashMap<u32,ViewerExtent>,
+    // The exact-position plans claim their viewers first. Residual
+    // extents are recomputed per publication for the grouped fallback.
+    group_remaining:HashMap<u32,ViewerExtent>,
+    group_offsets:Vec<usize>,
+    group_blocks:Vec<GroupBlock>,
     symmetric:symmetric::SymCache,
     temporal:temporal::TemporalCache,
 }
@@ -272,10 +347,11 @@ impl TileCache {
     fn rebuild_subjects(&mut self,grid:&Grid) {
         self.layout_epoch=Some(grid.layout_epoch);self.dense_valid=false;
         self.subjects.clear();
-        self.words.clear();
+        self.words.clear();self.word_seconds.clear();
         let mut masks=[0u64;DENSE_WORDS];
         let mut touched=[0u16;DENSE_WORDS];
         let mut first=[0u32;DENSE_WORDS];
+        let mut second=[u32::MAX;DENSE_WORDS];
         let mut start=0;
         while start<grid.keys.len(){
             let key=grid.keys[start];
@@ -292,7 +368,16 @@ impl TileCache {
                 for (offset,&id) in grid.ids[start..end].iter().enumerate() {
                     if id>=DENSE_IDS{dense=false;break;}
                     let (w,bit)=Membership::dense_location(id);
-                    if masks[w]==0{touched[n]=w as u16;n+=1;first[w]=(start+offset) as u32;}
+                    // Certify once at construction that every row maps
+                    // to a distinct bit in its phase. Malformed/repeated
+                    // identities cannot obtain a bulk summary.
+                    if masks[w]&bit!=0{dense=false;break;}
+                    if masks[w]==0{
+                        touched[n]=w as u16;n+=1;
+                        first[w]=(start+offset) as u32;second[w]=u32::MAX;
+                    }else if second[w]==u32::MAX{
+                        second[w]=(start+offset) as u32;
+                    }
                     masks[w]|=bit;
                 }
                 // Only store summaries when at least two subject records
@@ -300,6 +385,7 @@ impl TileCache {
                 if dense&&n*2<=end-start {
                     for &w in &touched[..n] {
                         self.words.push(TileWord{word:w,first:first[w as usize],bits:masks[w as usize]});
+                        self.word_seconds.push(second[w as usize]);
                     }
                 }
                 for &w in &touched[..n]{masks[w as usize]=0;}
@@ -348,6 +434,19 @@ impl TileCache {
 
 #[inline]
 fn viewer_cell(x:f32,y:f32)->u32 {cell(y)*SIDE as u32+cell(x)}
+
+// A deterministic 2x2 partition INSIDE the already authoritative 25-unit
+// viewer cell. Only the midpoint selects the subgroup; it never replaces
+// exact native AOI masks or changes any network identity.
+#[inline]
+fn viewer_quadrant_key(x:f32,y:f32)->u32{
+    let parent=viewer_cell(x,y);
+    let col=parent%SIDE as u32;
+    let row=parent/SIDE as u32;
+    let right=u32::from(x>=(col as f32+0.5)*25.);
+    let lower=u32::from(y>=(row as f32+0.5)*25.);
+    (parent<<2)|(lower<<1)|right
+}
 #[inline]
 fn is_common(class:Class,subject_key:u32,viewer_cell:u32)->bool{
     class==Class::Full&&subject_key%((SIDE*SIDE) as u32)!=viewer_cell
@@ -367,6 +466,17 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
+    fn effective_tile_representatives(&self)->RepresentativeMode{
+        if self.view_reuse==super::reuse::Mode::Partial {
+            RepresentativeMode::Off
+        }else{
+            RepresentativeMode::configured()
+        }
+    }
+    pub(crate) fn tile_representatives_name(&self)->&'static str{
+        self.effective_tile_representatives().name()
+    }
+    pub(crate) fn tile_subgroup_name(&self)->&'static str{if split_groups_enabled(){"auto"}else{"off"}}
     pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
     pub(crate) fn tile_state_order_name(&self)->&'static str{if self.tile_state_order.0{"common-first"}else{"reference"}}
     #[cfg(test)]
@@ -388,6 +498,312 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn tile_bulk_ready(&self)->bool{!self.tiles.words.is_empty()}
 
+    // Precompute authoritative mixed masks for repeated bit-identical
+    // viewer positions. Full/shell regions already have the tile
+    // certificates; there is no reason to recalculate their predicates.
+    // The snapshot, phase, row order, IDs and coordinates are fresh each
+    // publication. Nothing from this cache survives into the next tick.
+    fn prepare_exact_tile_masks(&self,c:&mut TileCache,due:usize){
+        c.exact_counts.clear();
+        c.exact_plans.clear();
+        c.exact_offsets.clear();
+        c.exact_blocks.clear();
+        if c.plans.iter().map(|p|p.extent.count).sum::<usize>()<256{return;}
+        for (&x,&y) in self.xs.iter().zip(&self.ys){
+            let cell=viewer_cell(x,y) as usize;
+            let Some(&index)=c.directory.get(cell)else{continue;};
+            let Some(plan)=c.plans.get(index as usize)else{continue;};
+            if plan.key as usize!=cell||!plan.extent.contains(x,y){continue;}
+            *c.exact_counts.entry(position_key(x,y)).or_insert(0)+=1;
+        }
+        let mut repeated:Vec<(usize,u64)>=c.exact_counts.iter()
+            .filter_map(|(&key,&count)|(count>=MIN_EXACT_VIEWERS).then_some((count,key)))
+            .collect();
+        repeated.sort_unstable_by(|a,b|b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for &(cnt,key) in repeated.iter().take(MAX_EXACT_PLANS){
+            let x=f32::from_bits((key>>32) as u32);
+            let y=f32::from_bits(key as u32);
+            let cell=viewer_cell(x,y) as usize;
+            let index=c.directory[cell] as usize;
+            let plan=c.plans[index];
+            let pair_count=plan.range.end-plan.range.start;
+            if pair_count+1>MAX_EXACT_OFFSETS-c.exact_offsets.len(){continue;}
+            // Compare modeled exact-lane work before materializing a
+            // representative. Charged setup covers pair offsets and
+            // one lookup per follower; fall back when the duplicated
+            // geometry is too small to amortize those operations.
+            let mixed_lanes=c.pairs[plan.range.start..plan.range.end].iter()
+                .filter(|pair|pair.class==Class::Mixed)
+                .map(|pair|{
+                    let tile=c.subjects[pair.tile as usize];
+                    tile.end-tile.start
+                }).sum::<usize>();
+            let independent_work=cnt.saturating_mul(mixed_lanes);
+            let representative_work=mixed_lanes.saturating_add(pair_count*2)
+                .saturating_add(cnt*4);
+            if mixed_lanes<64||representative_work>=independent_work{continue;}
+            let offset_start=c.exact_offsets.len();
+            let block_start=c.exact_blocks.len();
+            let mut overflow=false;
+            for pair in &c.pairs[plan.range.start..plan.range.end]{
+                c.exact_offsets.push(c.exact_blocks.len());
+                if pair.class!=Class::Mixed{continue;}
+                let subject=c.subjects[pair.tile as usize];
+                let phase=subject.key as usize/(SIDE*SIDE);
+                let radius_sq=if phase==due{24025.0}else{2500.0};
+                self.walk_blocks(subject.start,subject.end,phase,|mut block|{
+                    if overflow{return;}
+                    self.classify_block(&mut block,false,x,y,radius_sq);
+                    if block.outer!=0{
+                        if c.exact_blocks.len()==MAX_EXACT_BLOCKS{overflow=true;}
+                        else{c.exact_blocks.push(block);}
+                    }
+                });
+                if overflow{break;}
+            }
+            if overflow{
+                c.exact_offsets.truncate(offset_start);
+                c.exact_blocks.truncate(block_start);
+                continue;
+            }
+            c.exact_offsets.push(c.exact_blocks.len());
+            c.exact_plans.insert(key,ExactTileMasks{
+                pair_start:plan.range.start,pair_count,offset_start
+            });
+        }
+        c.exact_counts.clear();
+    }
+
+
+    // Subdivision-wide interval geometry for different viewer coordinates.
+    // GroupBlock::classify proves definite full, shell and outside bits
+    // using occupied extrema; resolve() only evaluates uncertain lanes.
+    // Predicted costs charge one mask construction, pair/offset setup,
+    // and every follower's remaining exact work. Dense uncertain blocks
+    // are charged their full lane count because resolve() does so.
+    // A group-only cache is an immutable snapshot of interval-classified
+    // blocks. Offsets locate precisely the source tile-pair sequence; the
+    // real viewer retains its own membership, history, self exclusion,
+    // reliable frames, and packet header.
+    fn append_group_masks(&self,c:&mut TileCache,plan:TilePlan,
+            extent:ViewerExtent,due:usize)->Option<(GroupedTileMasks,usize,usize)>{
+        let pair_count=plan.range.end-plan.range.start;
+        if pair_count+1>MAX_GROUP_OFFSETS.saturating_sub(c.group_offsets.len()){return None;}
+        let offset_start=c.group_offsets.len();
+        let block_start=c.group_blocks.len();
+        let mut mixed_lanes=0usize;
+        let mut unresolved_work=0usize;
+        let mut overflow=false;
+        for pair in &c.pairs[plan.range.start..plan.range.end]{
+            c.group_offsets.push(c.group_blocks.len());
+            if pair.class!=Class::Mixed{continue;}
+            let subject=c.subjects[pair.tile as usize];
+            mixed_lanes+=subject.end-subject.start;
+            let phase=subject.key as usize/(SIDE*SIDE);
+            let radius_sq=if phase==due{24025.0}else{2500.0};
+            self.walk_blocks(subject.start,subject.end,phase,|block|{
+                if overflow{return;}
+                let fixed=GroupBlock::classify(block,false,extent,&self.xs,&self.ys,radius_sq);
+                let unknown=fixed.uncertain.count_ones() as usize;
+                unresolved_work+=if unknown>4{block.len as usize}else{unknown};
+                if c.group_blocks.len()==MAX_GROUP_BLOCKS{overflow=true;}
+                else{c.group_blocks.push(fixed);}
+            });
+            if overflow{break;}
+        }
+        if overflow{
+            c.group_offsets.truncate(offset_start);
+            c.group_blocks.truncate(block_start);
+            return None;
+        }
+        c.group_offsets.push(c.group_blocks.len());
+        Some((GroupedTileMasks{pair_start:plan.range.start,pair_count,offset_start},
+            mixed_lanes,unresolved_work))
+    }
+    fn undo_group_masks(c:&mut TileCache,mask:GroupedTileMasks){
+        let block_start=c.group_offsets[mask.offset_start];
+        c.group_offsets.truncate(mask.offset_start);
+        c.group_blocks.truncate(block_start);
+    }
+    // Conservative admission model, not a claim of measured CPU cycles:
+    // one interval classification, unresolved exact lanes for each viewer,
+    // and pair-offset/dispatch bookkeeping. A split is used only when
+    // this estimate beats the exact independent fallback.
+    #[inline]
+    fn group_cost(followers:usize,mixed_lanes:usize,
+                  unresolved:usize,pair_count:usize)->usize{
+        mixed_lanes.saturating_mul(3)
+            .saturating_add(unresolved.saturating_mul(followers))
+            .saturating_add(pair_count.saturating_mul(2))
+            .saturating_add(followers.saturating_mul(4))
+    }
+
+    // Compare independent, whole-cell and combined quadrant plans.
+    // The split is a disjoint partition of exactly the uncovered viewers.
+    // Prefer the unsplit plan on ties; never publish a partially built
+    // candidate. The modeled work is not a calibrated cycle count.
+    // Preparation/offset/block/plan caps limit the admitted search space.
+    fn prepare_grouped_tile_masks(&self,c:&mut TileCache,due:usize){
+        c.group_plans.clear();c.subgroup_plans.clear();
+        c.group_offsets.clear();c.group_blocks.clear();
+        let mut split_extents=std::mem::take(&mut c.subgroup_extents);
+        split_extents.clear();
+        let mut residual=std::mem::take(&mut c.group_remaining);
+        residual.clear();
+        let has_exact=!c.exact_plans.is_empty();
+        let split=split_groups_enabled();
+        // Only viewers WITHOUT an exact shared plan need grouped masks.
+        // In an all-coincident hotspot this avoids rebuilding a second
+        // (unused) expensive mixed-geometry representation every tick.
+        // When no exact plan exists, reuse the already built cell extent
+        // without an extra residual hash-table pass.
+        if has_exact||split {
+            for (&x,&y) in self.xs.iter().zip(&self.ys){
+                let parent=viewer_cell(x,y);
+                let Some(&index)=c.directory.get(parent as usize)else{continue;};
+                let Some(plan)=c.plans.get(index as usize)else{continue;};
+                if plan.key!=parent{continue;}
+                if has_exact&&c.exact_plans.contains_key(&position_key(x,y)){continue;}
+                if has_exact{
+                    residual.entry(parent).and_modify(|v|v.add(x,y))
+                        .or_insert_with(||ViewerExtent::new(x,y));
+                }
+                if split&&plan.extent.count>=MIN_SPLIT_VIEWERS&&
+                    ((plan.extent.max_x-plan.extent.min_x)>=10.||
+                     (plan.extent.max_y-plan.extent.min_y)>=10.){
+                    let key=viewer_quadrant_key(x,y);
+                    split_extents.entry(key).and_modify(|v|v.add(x,y))
+                        .or_insert_with(||ViewerExtent::new(x,y));
+                }
+            }
+        }
+        let mut chosen=0usize;
+        let mut prepared_lanes=0usize;
+        for index in 0..c.plans.len(){
+            if chosen>=MAX_GROUP_PLANS{break;}
+            let plan=c.plans[index];
+            let extent=if has_exact {
+                let Some(e)=residual.get(&plan.key).copied()else{continue;};
+                e
+            }else{plan.extent};
+            if extent.count<MIN_GROUP_VIEWERS{continue;}
+            let pair_count=plan.range.end-plan.range.start;
+            if pair_count+1>MAX_GROUP_OFFSETS.saturating_sub(c.group_offsets.len()){continue;}
+            let potential=c.pairs[plan.range.start..plan.range.end].iter()
+                .filter(|pair|pair.class==Class::Mixed)
+                .map(|pair|{
+                    let t=c.subjects[pair.tile as usize];
+                    t.end-t.start
+                }).sum::<usize>();
+            if potential<64{continue;}
+            if potential>MAX_GROUP_PREP_LANES.saturating_sub(prepared_lanes){break;}
+            prepared_lanes+=potential;
+            let Some((whole,mixed,unresolved))=
+                self.append_group_masks(c,plan,extent,due)else{continue;};
+            let base_offset=whole.offset_start;
+            let base_block=c.group_offsets[base_offset];
+            let independent=extent.count.saturating_mul(mixed);
+            let whole_cost=Self::group_cost(extent.count,mixed,unresolved,pair_count);
+            let keep_whole=whole_cost<independent;
+            let best=whole_cost.min(independent);
+            if !keep_whole{Self::undo_group_masks(c,whole);}
+            let child_offset=c.group_offsets.len();
+            let child_block=c.group_blocks.len();
+
+            // Compute the cheapest possible split before doing interval
+            // classification. Zero unresolved lanes is a lower bound.
+            // Charge one additional lookup per uncovered viewer.
+            let mut quarters=[None;4];
+            let mut covered=0usize;
+            let mut occupied=0usize;
+            let mut trials=0usize;
+            let mut lower=extent.count;
+            if split&&extent.count>=MIN_SPLIT_VIEWERS{
+                for q in 0..4u32{
+                    let key=(plan.key<<2)|q;
+                    let Some(e)=split_extents.get(&key).copied()else{continue;};
+                    quarters[q as usize]=Some((key,e));
+                    occupied+=1;
+                    covered+=e.count;
+                    let exact=e.count.saturating_mul(mixed);
+                    let cost=Self::group_cost(e.count,mixed,0,pair_count);
+                    let eligible=e.count>=MIN_GROUP_VIEWERS&&cost<exact;
+                    trials+=usize::from(eligible);
+                    lower=lower.saturating_add(if eligible{cost}else{exact});
+                }
+            }
+
+            let mut children=[None;4];
+            let mut child_count=0usize;
+            let mut split_cost=extent.count;
+            let mut complete=false;
+            // Only admit a full candidate comparison if the worst-case
+            // prep and number of resident child plans fit the remaining
+            // budget. Memory cap failures also reject the entire split.
+            if covered==extent.count&&occupied>=2&&trials!=0&&lower<best
+                &&trials<=MAX_GROUP_PLANS-chosen
+                &&potential.saturating_mul(trials)<=MAX_GROUP_PREP_LANES.saturating_sub(prepared_lanes){
+                complete=true;
+                for (key,e) in quarters.into_iter().flatten(){
+                    let exact=e.count.saturating_mul(mixed);
+                    if e.count<MIN_GROUP_VIEWERS||
+                        Self::group_cost(e.count,mixed,0,pair_count)>=exact{
+                        split_cost=split_cost.saturating_add(exact);
+                        continue;
+                    }
+                    prepared_lanes+=potential;
+                    let Some((sub,n,unknown))=self.append_group_masks(c,plan,e,due)else{
+                        complete=false;break;
+                    };
+                    debug_assert_eq!(n,mixed);
+                    let cost=Self::group_cost(e.count,n,unknown,pair_count);
+                    if cost<exact{
+                        children[child_count]=Some((key,sub));
+                        child_count+=1;
+                        split_cost=split_cost.saturating_add(cost);
+                    }else{
+                        Self::undo_group_masks(c,sub);
+                        split_cost=split_cost.saturating_add(exact);
+                    }
+                }
+            }
+
+            if complete&&child_count!=0&&split_cost<best{
+                // Children were built after the parent. If the parent
+                // loses, compact the temporary suffix once and repair
+                // its absolute block offsets. No recipient sees either
+                // candidate until all indices have been fixed.
+                let drop_offsets=child_offset-base_offset;
+                let drop_blocks=child_block-base_block;
+                if keep_whole{
+                    let end=c.group_offsets.len();
+                    c.group_offsets.copy_within(child_offset..end,base_offset);
+                    c.group_offsets.truncate(end-drop_offsets);
+                    for offset in &mut c.group_offsets[base_offset..]{*offset-=drop_blocks;}
+                    let end=c.group_blocks.len();
+                    c.group_blocks.copy_within(child_block..end,base_block);
+                    c.group_blocks.truncate(end-drop_blocks);
+                }
+                for (key,mut sub) in children.into_iter().flatten(){
+                    sub.offset_start-=drop_offsets;
+                    c.subgroup_plans.insert(key,sub);
+                }
+                chosen+=child_count;
+            }else{
+                c.group_offsets.truncate(child_offset);
+                c.group_blocks.truncate(child_block);
+                if keep_whole{
+                    c.group_plans.insert(plan.key,whole);
+                    chosen+=1;
+                }
+            }
+        }
+        split_extents.clear();
+        c.subgroup_extents=split_extents;
+        residual.clear();
+        c.group_remaining=residual;
+    }
+
     pub(super) fn prepare_tiles(&mut self,tick:u32) {
         let threshold=self.tile_threshold.0;
         if threshold==0{return;}
@@ -404,7 +820,10 @@ impl Grid {
             // entry. Clear those keys, including when the next tick is sparse.
             for plan in &c.plans{c.directory[plan.key as usize]=NO_PLAN;}
         }
-        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.symmetric.clear();
+        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.common_bytes.clear();c.symmetric.clear();
+        c.exact_plans.clear();c.exact_blocks.clear();c.exact_offsets.clear();
+        c.group_plans.clear();c.subgroup_plans.clear();
+        c.group_blocks.clear();c.group_offsets.clear();
         if certified{
             if c.layout_epoch==Some(self.layout_epoch){
                 c.refresh_subject_extents(self);
@@ -435,7 +854,8 @@ impl Grid {
         if bin_lookup{
             c.subject_bins.extend(c.subjects.iter().map(|t|occupied_bin(t.extent)));
         }
-        if (self.tile_bulk.0||self.tile_symmetric.0||self.tile_horizon.enabled())&&(!certified||!c.dense_valid){c.rebuild_dense_rows(self);}
+        // The own-cell steady-state path also needs an exact ID-to-row index.
+        if !certified||!c.dense_valid{c.rebuild_dense_rows(self);}
         c.directory.resize(SIDE*SIDE,NO_PLAN);
         if !certified{c.directory.fill(NO_PLAN);}
         let due=tick as usize%PHASES;
@@ -504,11 +924,41 @@ impl Grid {
                     }else{c.common_runs.push(t.start..t.end);}
                 }
             }
+            // Copy the common STATE records once for the publication.
+            // Each viewer may have a different reliable prefix and packet
+            // offset, but its first common_rows STATE ordinals are equal.
+            let prefix_start=c.common_bytes.len();
+            let mut prefix_rows=0usize;
+            if extent.count>=32{
+                let rows=c.common_runs[common_start..].iter().map(|r|r.len()).sum::<usize>();
+                if rows>=MIN_COMMON_PREFIX_ROWS &&
+                    rows<=MAX_COMMON_PREFIX_BYTES.saturating_sub(prefix_start)/13 {
+                    for run in &c.common_runs[common_start..]{
+                        c.common_bytes.extend_from_slice(self.wire[run.clone()].as_flattened());
+                    }
+                    prefix_rows=rows;
+                }
+            }
             c.directory[key as usize]=c.plans.len() as u32;
             c.plans.push(TilePlan{key,range:GeometryPlan{start,end:c.pairs.len(),candidates},extent,
-                common_start,common_end:c.common_runs.len()});
+                common_start,common_end:c.common_runs.len(),
+                prefix_start,prefix_end:c.common_bytes.len(),prefix_rows});
         }
         c.groups.clear();
+        // Partial view reuse already retains exact mixed-lane masks by
+        // spatial word revision. Rebuilding the new per-tick representative
+        // plans on top of that cache does duplicate work and prevents the
+        // unchanged-word path from ever being exercised. Keep these
+        // alternative geometry engines mutually exclusive.
+        let representatives=self.effective_tile_representatives();
+        if representatives.exact(){self.prepare_exact_tile_masks(&mut c,due);}
+        if representatives.grouped(){self.prepare_grouped_tile_masks(&mut c,due);}
+        if sampled{
+            eprintln!("tile_representative_sample tick={tick} exact={} exact_blocks={} exact_offsets={} whole_groups={} split_groups={} grouped_blocks={} grouped_offsets={}",
+                c.exact_plans.len(),c.exact_blocks.len(),c.exact_offsets.len(),
+                c.group_plans.len(),c.subgroup_plans.len(),
+                c.group_blocks.len(),c.group_offsets.len());
+        }
         if self.tile_horizon.enabled(){
             // Independent A/B modes: avoid building a second mixed
             // matrix cache on top of temporal certificates.
@@ -524,6 +974,17 @@ impl Grid {
             eprintln!("tile_prep_sample tick={} bin={} us={} eligible={} resolved={} mixed_pair_lanes={}",tick,bin_lookup as u8,start.elapsed().as_micros(),eligible,resolved,mixed_pair_lanes);
         }
         c.tick=Some(tick);self.tiles=c;
+    }
+
+    // The key is resolved after View::build commits a tile plan; callers
+    // additionally validate its exact number of common STATE ordinals.
+    #[inline]
+    pub(crate) fn tile_common_prefix(&self,key:u32,tick:u32)->Option<(&[u8],usize)>{
+        if self.tiles.tick!=Some(tick){return None;}
+        let index=*self.tiles.directory.get(key as usize)? as usize;
+        let plan=self.tiles.plans.get(index)?;
+        if plan.key!=key||plan.prefix_rows==0{return None;}
+        Some((&self.tiles.common_bytes[plan.prefix_start..plan.prefix_end],plan.prefix_rows))
     }
 
     #[inline]
@@ -577,6 +1038,67 @@ impl PartialMasks {
 }
 
 impl View {
+    // Own-cell geometry is fully accepted: padded cell diagonal 1458 < 2500.
+    // Avoid a lane walk when all other identities are already known. The
+    // self record must be omitted from STATE, due membership and INFO.
+    // Ordering of a word first touched by the self row is repaired using
+    // the first remaining row, preserving subsequent LEAVE order.
+    #[inline]
+    fn bulk_own_full<const COUNT:bool>(&mut self,t:SubjectTile,phase:usize,
+            grid:&Grid,due:usize,self_id:u32,self_row:usize)->bool{
+        if t.word_start==t.word_end||self_row<t.start||self_row>=t.end||
+            grid.ids.get(self_row)!=Some(&self_id)||
+            self.known[phase].layout!=WordLayout::Dense||
+            self.due_next.layout!=WordLayout::Dense{return false;}
+        let words=&grid.tiles.words[t.word_start..t.word_end];
+        // rebuild_subjects certifies distinct bits and records first
+        // and second occurrence in increasing row order. Layout epoch
+        // reuse retains exactly those IDs and row ranges. No per-viewer
+        // population count, scratch array or comparison sort is needed.
+        debug_assert_eq!(words.iter().map(|w|w.bits.count_ones() as usize).sum::<usize>(),t.end-t.start);
+        let (own_word,own_bit)=Membership::dense_location(self_id);
+        let mut own=None;
+        for (i,w) in words.iter().enumerate(){
+            let word=w.word as usize;
+            let known=self.known[phase].bits.get(word).copied().unwrap_or(0);
+            let accepted=if word==own_word{
+                if w.bits&own_bit==0||known&own_bit!=0{return false;}
+                own=Some(i);w.bits&!own_bit
+            }else{w.bits};
+            if known&accepted!=accepted{return false;}
+        }
+        let Some(i)=own else{return false;};
+        if phase==due{
+            let w=words[i];
+            let bits=w.bits&!own_bit;
+            let first=if w.first as usize==self_row{
+                grid.tiles.word_seconds[t.word_start+i]
+            }else{w.first};
+            debug_assert!(bits==0||first!=u32::MAX);
+            // All unaffected first-touch keys are already increasing.
+            // Remove the self word, then insert its repaired key once.
+            // A word containing only self disappears altogether.
+            let mut repair=if bits!=0{Some((first,w.word as usize,bits))}else{None};
+            for (j,w) in words.iter().enumerate(){
+                if j==i{continue;}
+                if repair.is_some_and(|(first,_,_)|first<w.first){
+                    let (_,word,bits)=repair.take().unwrap();
+                    self.due_next.insert_dense_word(word,bits);
+                }
+                self.due_next.insert_dense_word(w.word as usize,w.bits);
+            }
+            if let Some((_,word,bits))=repair{
+                self.due_next.insert_dense_word(word,bits);
+            }
+        }
+        measure_view!(self,run_ns,{
+            if t.start<self_row{append_run(&mut self.runs,t.start,self_row);}
+            if self_row+1<t.end{append_run(&mut self.runs,self_row+1,t.end);}
+        });
+        if COUNT{self.state_count+=t.end-t.start-1;}
+        true
+    }
+
     // The steady-state dense fast path avoids visiting any subject ID
     // individually. If a fresh ID exists, use ordinary ordered membership
     // and INFO emission. If a shell tile has no known IDs, skip all of it.
@@ -703,6 +1225,12 @@ impl View {
             // One ordered run-list copy instead of reconstructing the
             // shared prefix for each viewer. No new per-view allocation.
             measure_view!(self, cached_run_ns, self.runs.extend_from_slice(common));
+            let key=viewer_cell(p.x,p.y);
+            // The plan itself owns both the run list and the byte prefix;
+            // avoid a second O(number of runs) count on every viewer.
+            if let Some((_,rows))=grid.tile_common_prefix(key,tick){
+                self.common_prefix=Some((key,rows));
+            }
             if self.tile_sample.is_some() { self.apply_tiles_mode::<COUNT,true,true>(p,cold,grid,tick,pair_start,pairs); }
             else { self.apply_tiles_mode::<COUNT,true,false>(p,cold,grid,tick,pair_start,pairs); }
         }
@@ -712,16 +1240,62 @@ impl View {
         let due=tick as usize%PHASES;
         let vc=viewer_cell(p.x,p.y);
         let own_key=(p.id%PHASES as u32)*((SIDE*SIDE) as u32)+vc;
-        let viewer_row=if grid.tile_symmetric.0||grid.tile_horizon.enabled(){
+        let viewer_row=if grid.tiles.dense_valid{
             let r=grid.tiles.dense_row(p.id);
             if grid.ids.get(r)==Some(&p.id){r}else{usize::MAX}
         }else{usize::MAX};
         let viewer_phase=p.id as usize%PHASES;
+        let exact=grid.tiles.exact_plans.get(&position_key(p.x,p.y))
+            .filter(|plan|plan.pair_start==pair_start&&plan.pair_count==pairs.len());
+        let grouped=grid.tiles.group_plans.get(&vc)
+            .or_else(||grid.tiles.subgroup_plans.get(&viewer_quadrant_key(p.x,p.y)))
+            .filter(|plan|plan.pair_start==pair_start&&plan.pair_count==pairs.len());
         for (offset,pair) in pairs.iter().enumerate() {
             let t=grid.tiles.subjects[pair.tile as usize];
             let phase=t.key as usize/(SIDE*SIDE);
             let r2=if phase==due{24025.}else{2500.};
             let common=COMMON&&is_common(pair.class,t.key,vc);
+            if pair.class==Class::Mixed {
+                if let Some(plan)=exact{
+                    let at=plan.offset_start+offset;
+                    let start=grid.tiles.exact_offsets[at];
+                    let stop=grid.tiles.exact_offsets[at+1];
+                    if PROFILE{
+                        self.tile_sample.as_mut().unwrap().shared_exact_lanes+=(t.end-t.start) as u64;
+                    }
+                    for &block in &grid.tiles.exact_blocks[start..stop]{
+                        self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);
+                    }
+                    continue;
+                }
+                if let Some(plan)=grouped{
+                    let at=plan.offset_start+offset;
+                    let start=grid.tiles.group_offsets[at];
+                    let stop=grid.tiles.group_offsets[at+1];
+                    for &group in &grid.tiles.group_blocks[start..stop]{
+                        if PROFILE{
+                            let uncertain=group.uncertain.count_ones() as usize;
+                            let evaluated=if uncertain>4{group.fixed.len as usize}else{uncertain};
+                            self.tile_sample.as_mut().unwrap().group_exact_lanes+=evaluated as u64;
+                            self.tile_sample.as_mut().unwrap().group_avoided_lanes+=
+                                (group.fixed.len as usize-evaluated) as u64;
+                        }
+                        let block=group.resolve(grid,p.x,p.y,tick);
+                        if block.outer!=0{
+                            self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if t.key==own_key&&pair.class==Class::Full&&viewer_row!=usize::MAX{
+                let started=PROFILE.then(std::time::Instant::now);
+                let done=self.bulk_own_full::<COUNT>(t,phase,grid,due,p.id,viewer_row);
+                if let Some(started)=started{
+                    self.tile_sample.as_mut().unwrap().membership_ns+=started.elapsed().as_nanos() as u64;
+                }
+                if done{continue;}
+            }
             if t.key!=own_key{
                 let started = PROFILE.then(std::time::Instant::now);
                 let done=if common{
@@ -791,4 +1365,184 @@ impl View {
             });
         }
     }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn five_bin_certificates_bound_native_masks(){
+        assert_eq!(std::mem::size_of_val(&BIN_NEAR)+std::mem::size_of_val(&BIN_FAR),2178);
+        assert_eq!(bin_axis(10000.),1999);
+        assert_eq!(bin_bounds(32).0,155);
+        assert_eq!(bin_bounds(33).0,160);
+        assert!(occupied_bin(ViewerExtent::new(10000.,10000.)).is_some());
+        let mut crossing=ViewerExtent::new(4999.99,5000.);
+        crossing.add(5000.,5000.);
+        assert!(occupied_bin(crossing).is_none());
+        // Every table entry and the one-axis overflow, using closed
+        // endpoints (including adjacent representable values at 5-unit
+        // boundaries) and both orientations. Definite classes must agree
+        // with the unquantized native mask; Mixed is allowed to fall back.
+        for r2 in [2500.,24025.]{
+            for dx in 0..=33u16{
+                for dy in 0..=33u16{
+                    for (s,v) in [((1000+dx,1000+dy),(1000,1000)),
+                                  ((1000,1000),(1000+dx,1000+dy))]{
+                        let class=bin_class(s,v,r2);
+                        let axis=|b:u16|{let lo=5.*b as f32;let hi=lo+5.;
+                            [lo,f32::from_bits(lo.to_bits()+1),f32::from_bits(hi.to_bits()-1),hi]};
+                        for sx in axis(s.0){for sy in axis(s.1){
+                            for vx in axis(v.0){for vy in axis(v.1){
+                                let exact=crate::kernels::candidate_masks(&[sx],&[sy],vx,vy,r2);
+                                match class{
+                                    Class::Full=>assert_eq!(exact,(1,1)),
+                                    Class::Outside=>assert_eq!(exact,(0,0)),
+                                    Class::Shell=>assert_eq!(exact,(1,0)),
+                                    Class::Mixed=>{},
+                                }
+                            }}
+                        }}
+                    }
+                }
+            }
+        }
+        for phase in 0..4{
+            let r2=if phase==0{24025.}else{2500.};
+            for distance in [50.,150.,155.]{
+                let cutoff:f32=5000.+distance;
+                for x in [f32::from_bits(cutoff.to_bits()-1),cutoff,f32::from_bits(cutoff.to_bits()+1)]{
+                    let s=ViewerExtent::new(x,5000.);
+                    let v=ViewerExtent::new(5000.,5000.);
+                    let fixed=bin_class(occupied_bin(s).unwrap(),occupied_bin(v).unwrap(),r2);
+                    let chosen=if fixed==Class::Mixed{classify(s,v,r2)}else{fixed};
+                    assert_eq!(chosen,classify(s,v,r2));
+                }
+            }
+        }
+    }
+    #[test]
+    fn static_classes_match_exact_occupied_extents(){
+        for due in [false,true]{
+            let r2=if due{24025.}else{2500.};
+            for dy in -8i32..=8{
+                for dx in -8i32..=8{
+                    let viewer=200*SIDE as u32+200;
+                    let subject=((200+dy) as u32)*SIDE as u32+(200+dx) as u32;
+                    for a in [0.,0.001,12.5,24.999,25.]{
+                        let v=ViewerExtent::new(5000.+a,5025.-a);
+                        let mut s=ViewerExtent::new((200+dx) as f32*25.,(200+dy) as f32*25.);
+                        s.add((200+dx) as f32*25.+25.,(200+dy) as f32*25.+25.);
+                        assert_eq!(certified_class(subject,viewer,s,v,r2),classify(s,v,r2));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn tile_pair_bounds_match_exact_threshold_masks(){
+        let mut rng=tide::rng::SplitMix64(0x57a1);
+        let mut seen=[false;4];
+        for i in 0..20000{
+            let vx=if i%5==0{0.}else if i%5==1{9980.}else{5000.};
+            let vy=5000.;
+            let r=if i%2==0{50.}else{155.};
+            let distance=match i%7{0=>0.,1=>50.,2=>150.,3=>155.,4=>151.,_=>rng.below(220) as f32};
+            let spread=if i%7==4{0.25}else{12.};
+            let sx:f32=(vx+distance).min(10000.);
+            let mut v=ViewerExtent::new(vx,vy);
+            v.add((vx+spread).min(10000.),vy+spread);
+            let mut s=ViewerExtent::new(sx,vy);
+            s.add((sx+spread).min(10000.),vy+spread);
+            let class=classify(s,v,r*r);
+            seen[class as usize]=true;
+            for j in 0..8{
+                let fx=rng.below(1025) as f32/1024.;
+                let fy=rng.below(1025) as f32/1024.;
+                let px=v.min_x+(v.max_x-v.min_x)*fx;
+                let py=v.min_y+(v.max_y-v.min_y)*fy;
+                let x=if j%2==0{s.min_x}else{s.max_x};
+                let y=if j%3==0{s.min_y}else{s.max_y};
+                let exact=crate::kernels::candidate_masks(&[x],&[y],px,py,r*r);
+                match class{
+                    Class::Outside=>assert_eq!(exact,(0,0)),
+                    Class::Full=>assert_eq!(exact,(1,1)),
+                    Class::Shell=>assert_eq!(exact,(1,0)),
+                    Class::Mixed=>{},
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|s|s));
+    }
+    #[test]
+    fn grouped_fringe_masks_match_exact_native_geometry(){
+        let mut grid=Grid::default();
+        grid.xs=vec![100.25,100.75,145.,149.5,150.5,151.,152.,154.5,
+                     155.,155.5,248.,249.,250.5,253.,255.,256.];
+        grid.ys=vec![100.;16];
+        let mut extent=ViewerExtent::new(100.25,100.);
+        extent.add(100.75,100.);
+        for (phase,tick,r2) in [(0u8,0u32,24025.0f32),(1u8,0u32,2500.0)]{
+            let block=GeometryBlock{
+                base:0,len:16,phase,outer:0,entry:0,use_group:false
+            };
+            let group=GroupBlock::classify(block,false,extent,
+                &grid.xs,&grid.ys,r2);
+            for vx in [100.25f32,100.5,100.75]{
+                let got=group.resolve(&grid,vx,100.,tick);
+                let expected=grid.kernel.masks(&grid.xs,&grid.ys,vx,100.,r2);
+                assert_eq!((got.outer,got.entry),expected,
+                    "phase={phase} x={vx} uncertain={}",group.uncertain);
+            }
+        }
+    }
+
+
+    #[test]
+    fn quadrant_partition_encloses_members_and_never_merges_distinct_quarters(){
+        // An exact group key belongs to one parent tile and one quadrant.
+        // Native floating-point threshold conditions are unchanged.
+        let tests=[
+            (5000.25f32,5000.25f32),
+            (5012.75,5000.25),
+            (5000.25,5012.75),
+            (5012.75,5012.75),
+        ];
+        let mut keys=[0u32;4];
+        for (i,&(x,y)) in tests.iter().enumerate(){
+            assert_eq!(viewer_cell(x,y),viewer_cell(tests[0].0,tests[0].1));
+            keys[i]=viewer_quadrant_key(x,y);
+            assert_eq!(keys[i]>>2,viewer_cell(x,y));
+        }
+        for i in 0..4{
+            for j in 0..4{
+                assert_eq!(keys[i]==keys[j],i==j);
+            }
+        }
+        let mut extrema=ViewerExtent::new(tests[0].0,tests[0].1);
+        for &(x,y) in &tests[1..]{extrema.add(x,y);}
+        for &(x,y) in &tests{
+            assert!(extrema.contains(x,y));
+        }
+    }
+
+    #[test]
+    fn subgroup_interval_masks_still_match_exact_boundary_kernel(){
+        let mut grid=Grid::default();
+        grid.xs=(0..16).map(|i| 5040.0 + i as f32 * 2.0).collect();
+        grid.ys=(0..16).map(|i| 5040.0 + (i%4) as f32 * 2.0).collect();
+        let mut extent=ViewerExtent::new(5000.5,5000.5);
+        extent.add(5001.0,5001.0);
+        for (phase,tick,r2) in [(0u8,0u32,24025f32),(1,0,2500f32)]{
+            let b=GeometryBlock{base:0,len:16,phase,outer:0,entry:0,use_group:false};
+            let group=GroupBlock::classify(b,false,extent,&grid.xs,&grid.ys,r2);
+            for v in [5000.5f32,5000.75,5001.0]{
+                let resolved=group.resolve(&grid,v,v,tick);
+                let exact=grid.kernel.masks(&grid.xs,&grid.ys,v,v,r2);
+                assert_eq!((resolved.outer,resolved.entry),exact);
+            }
+        }
+    }
+
+
 }

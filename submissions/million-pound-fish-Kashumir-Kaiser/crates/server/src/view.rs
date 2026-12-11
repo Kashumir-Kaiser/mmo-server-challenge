@@ -19,6 +19,7 @@ macro_rules! measure_view {
 }
 mod tile;
 mod reuse;
+mod survey;
 
 const SIDE: usize = 400;
 const PHASES: usize = 4;
@@ -379,13 +380,23 @@ impl IncrementalScratch {
         }
         // Total ordering is intentional: eligible BMI2 blocks require
         // ascending identity. It also makes the merge deterministic.
-        self.moved.par_sort_unstable_by_key(|r|r.order());
+        // Small journals do not need to enter Rayon's parallel sort.
+        if self.moved.len()<=128{self.moved.sort_unstable_by_key(|r|r.order());}
+        else{self.moved.par_sort_unstable_by_key(|r|r.order());}
         if self.retained.is_empty() {
             std::mem::swap(records,&mut self.moved);
             return;
         }
         records.clear();
         records.reserve(self.retained.len()+self.moved.len());
+        // A sparse mover set can partition the sorted retained rows
+        // into bulk-copy spans. Upper bounds reproduce the reference's
+        // retained-first tie rule. For dense changes the linear merge
+        // below avoids binary searches and short copies.
+        if self.moved.len()<=128&&self.moved.len().saturating_mul(32)<=self.retained.len(){
+            Self::merge_sparse(records,&self.retained,&self.moved);
+            return;
+        }
         let (mut i,mut j)=(0,0);
         while i<self.retained.len()&&j<self.moved.len() {
             if self.retained[i].order()<=self.moved[j].order() {
@@ -394,6 +405,17 @@ impl IncrementalScratch {
         }
         records.extend_from_slice(&self.retained[i..]);
         records.extend_from_slice(&self.moved[j..]);
+    }
+
+    fn merge_sparse(out:&mut Vec<CompactRecord>,retained:&[CompactRecord],moved:&[CompactRecord]){
+        let mut at=0;
+        for &row in moved{
+            let stop=at+retained[at..].partition_point(|r|r.order()<=row.order());
+            out.extend_from_slice(&retained[at..stop]);
+            out.push(row);
+            at=stop;
+        }
+        out.extend_from_slice(&retained[at..]);
     }
 }
 
@@ -1700,6 +1722,7 @@ pub struct Grid {
     view_reuse:reuse::Mode,
     reuse_geometry:reuse::Geometry,
     tiles:tile::TileCache,
+    survey:survey::SurveyGrid,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
     word_run_layout:WordRunLayout,
@@ -2217,7 +2240,10 @@ impl Grid {
         }
         self.word_blocks.clear();
         self.word_runs.clear();
-        if self.membership==MembershipMode::Word {
+        if self.survey.enabled(){
+            // Temporal surveys consume aligned history, not dense-word
+            // membership plans. Do not rebuild the unused metadata.
+        }else if self.membership==MembershipMode::Word {
             self.word_blocks.extend(self.ids.chunks(LANES).map(WordBlock::from_ids));
         }else if self.membership==MembershipMode::WordRuns{
             if self.word_run_layout==WordRunLayout::Rows{
@@ -2872,6 +2898,9 @@ pub(crate) struct TileSample {
     pub(crate) cached_run_ns: u64,
     pub(crate) departures_ns: u64,
     pub(crate) exact_lanes: u64,
+    pub(crate) shared_exact_lanes: u64,
+    pub(crate) group_exact_lanes:u64,
+    pub(crate) group_avoided_lanes:u64,
 }
 #[derive(Default)]
 pub struct View {
@@ -2885,9 +2914,13 @@ pub struct View {
     pub events: Vec<u8>,
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) state_count:usize,
+    // Only set by the tile path after its common run prefix has been
+    // appended. Reset before replay and every build/slot replacement.
+    pub(crate) common_prefix:Option<(u32,usize)>,
     pub tail: Vec<u8>,
     partial_masks: Option<Box<tile::PartialMasks>>,
     reuse_plans:Option<Box<reuse::Plans>>,
+    survey:survey::SurveyView,
     #[cfg(test)]
     pub(crate) reuse_hits:usize,
 }
@@ -2904,7 +2937,18 @@ impl View {
     }
 }
 impl Grid {
+    #[cfg(test)]
+    pub(crate) fn force_partial_reuse(&mut self) { self.view_reuse = reuse::Mode::Partial; }
+    pub(crate) fn survey_name(&self)->&'static str{if self.survey.enabled(){"survey"}else{"off"}}
+    pub(crate) fn survey_retire(&mut self,id:u32,tick:u32){self.survey.retire(id,tick);}
+    pub(crate) fn survey_id_retired(&self,id:u32,tick:u32)->bool{self.survey.retired_recently(id,tick)}
+    #[cfg(test)]
+    pub(crate) fn force_survey(&mut self,on:bool){self.survey=survey::SurveyGrid::new(on);}
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
+        if self.survey.enabled(){
+            self.survey.prepare(&self.keys,&self.xs,&self.ys,&self.ids,&self.slots,tick);
+            return;
+        }
         self.prepare_exact(tick);
         self.prepare_grouped(tick);
         self.prepare_tiles(tick);
@@ -3223,7 +3267,14 @@ impl View {
                                     grid:&Grid,tick:u32)->usize {
         self.runs.clear();
         self.state_count=0;
+        self.common_prefix=None;
         self.tail.clear();
+        if grid.survey.enabled(){
+            let candidates=survey::build::<COUNT>(self,p,cold,grid,tick);
+            self.write_tail(p,tick);
+            debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
+            return candidates;
+        }
         if grid.view_reuse.enabled(){
             if let Some(candidates)=self.reuse_begin::<COUNT>(p,grid,tick){
                 // Membership is already at the fixed point. Only
@@ -3302,6 +3353,28 @@ mod tests {
                 assert_eq!(actual,expected);
             }
         }
+    }
+
+    #[test]
+    fn wire_delta_preserves_unchanged_publication_and_old_queued_bytes(){
+        let mut wire=WireRows::default();
+        wire.rows=(0..512).map(|i|[i as u8;13]).collect();
+        let old=wire.publish();
+        wire.patch_rows(&[]);
+        let same=wire.publish();
+        assert!(Arc::ptr_eq(&old,&same));
+        drop(same);
+        wire.patch_rows(&[(3,[99;13]),(511,[17;13])]);
+        assert_eq!(old[3],[3;13]);assert_eq!(old[511],[255;13]);
+        assert_eq!(wire[3],[99;13]);assert_eq!(wire[511],[17;13]);
+        assert_eq!(wire[4],[4;13]);
+        let next=wire.publish();
+        assert!(!Arc::ptr_eq(&old,&next));
+        drop(old);drop(next);
+        wire.patch_rows(&[(4,[21;13])]);
+        assert_eq!(wire[4],[21;13]);
+        assert_eq!(wire[3],[99;13]);
+        assert!(wire.retired.len()<=RETIRED_WIRE_LIMIT);
     }
 
     #[test]
@@ -3998,6 +4071,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sparse_record_merge_matches_reference_sort_and_retained_first_ties(){
+        let mut rng=tide::rng::SplitMix64(0x9358);
+        for trial in 0..512{
+            let mut retained=Vec::new();
+            let mut moved=Vec::new();
+            for slot in 0..4096usize{
+                let id=rng.below(512);
+                let key=if trial%4==0{7}else{rng.below(512)};
+                let row=CompactRecord{key,id,slot};
+                if slot%97==trial%97{moved.push(row);}else{retained.push(row);}
+            }
+            // Stable per-source order also exercises synthetic equal
+            // key/id ties, although live stable identities are unique.
+            retained.sort_by_key(|r|r.order());
+            moved.sort_by_key(|r|r.order());
+            let mut expected=retained.clone();
+            expected.extend_from_slice(&moved);
+            expected.sort_by_key(|r|r.order());
+            let mut actual=Vec::new();
+            IncrementalScratch::merge_sparse(&mut actual,&retained,&moved);
+            assert_eq!(actual.iter().map(|r|(r.key,r.id,r.slot)).collect::<Vec<_>>(),
+                       expected.iter().map(|r|(r.key,r.id,r.slot)).collect::<Vec<_>>());
         }
     }
 

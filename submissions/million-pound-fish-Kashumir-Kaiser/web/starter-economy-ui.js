@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Local starter orders supplement (not replace) shared regional standing.
 import data from './starter-economy.json' with {type:'json'};
 import {speciesById} from './fish-visuals.js';
@@ -12,7 +13,7 @@ export function validStarterBoard(b){
 }
 export function starterState(v,b,fish,inventory,stock,intro){
  const d=intro?v.intro:starterOrder(v,b?.window??0),item=intro?0:d.item;
- const reason=!b?'Reading local trade records…':intro&&b.row[0]?'Introduction completed':!intro&&!b.row[0]?'Complete the village introduction first':!intro&&b.row[1]?'Order filled for this window':!inventory?.boat?'Earn the skiff license first':item&&(inventory.kit?.[3]??0)<d.rank?'Requires cultivation rank '+(d.rank+1):item&&!validStock(stock)?'Synchronizing supplies':item&&stock.stock[item-1]+d.quantity>STOCK_MAX?'Supply stack is full':!fish?'Select a catch above':fish[2]!==d.species||fish[0]<d.min_weight?'Select the requested species and weight':'Ready to deliver';
+ const reason=!b?'Reading local trade records…':intro&&b.row[0]?'Introduction completed':!intro&&!b.row[0]?'Complete the village introduction first':!intro&&b.row[1]?'Order filled for this window':!progressionReady(inventory)?'Earn the first-catch tutorial first':item&&(inventory.kit?.[3]??0)<d.rank?'Requires cultivation rank '+(d.rank+1):item&&!validStock(stock)?'Synchronizing supplies':item&&stock.stock[item-1]+d.quantity>STOCK_MAX?'Supply stack is full':!fish?'Select a catch above':fish[2]!==d.species||fish[0]<d.min_weight?'Select the requested species and weight':'Ready to deliver';
  return {ready:reason==='Ready to deliver',reason,definition:d,item};
 }
 export function starterReward(d){

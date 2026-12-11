@@ -63,8 +63,8 @@ export const centralBounds=islandData.map(i=>({left:i.cx+Math.min(...i.profile.m
 export const ferryDestinations=origin=>[...(origin===0?[]:[{id:0,name:'Ternhaven',school:'Starter harbor',description:'Return to the eastern quay. No return fare.'}]),...islandData.filter(i=>i.id!==origin)];
 export const walkLayer=layer=>layer===0||layer===3;
 export function boardingLayer(mask,layer){
-  if(mask===3&&(layer===0||layer===1))return layer===1?0:1;
-  if(mask===10&&(layer===3||layer===1))return layer===1?3:1;
+  if((mask&3)===3&&(layer===0||layer===1))return layer===1?0:1;
+  if((mask&10)===10&&(layer===3||layer===1))return layer===1?3:1;
   return null;
 }
 

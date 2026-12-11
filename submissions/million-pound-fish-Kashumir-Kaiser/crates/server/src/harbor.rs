@@ -1,7 +1,7 @@
 //! One contiguous starter island. Matches tools/map.py and web/world-layout.js.
 #[derive(serde::Deserialize)]
 #[serde(rename_all="camelCase")]
-struct Town { captain:[i32;2],spawns:Vec<[i32;2]>,settlements:Vec<Settlement>,docks:Vec<Dock>,extra_markets:Vec<[i32;2]>,shore_fishing:Vec<[i32;4]> }
+struct Town { captain:[i32;2],spawns:Vec<[i32;2]>,settlements:Vec<Settlement>,docks:Vec<Dock>,extra_markets:Vec<[i32;2]>,shore_fishing:Vec<[i32;4]>, coast_access:Vec<[i32;5]> }
 #[derive(serde::Deserialize)]
 struct Settlement { head:[i32;2],market:[i32;2],captain:[i32;2] }
 #[derive(serde::Deserialize)]
@@ -28,7 +28,23 @@ pub fn shore_fishing(x:f32,y:f32)->bool{
     let k=(y/25.).floor() as i32*400+(x/25.).floor() as i32;
     town().shore_fishing.binary_search_by_key(&k,|p|p[1]*400+p[0]).is_ok()
 }
-pub fn fishing_spot(x:f32,y:f32)->bool{crate::interaction_map::may(x,y,0,crate::interaction_map::FISH)&&(fishing_pier(x,y)||shore_fishing(x,y))}
+// Generated from the same base terrain as the free surface masks. One
+// shared row-major catalog for both walking layers; no per-cast terrain scan.
+pub fn coastal_access(x:f32,y:f32,layer:u8)->bool{
+    if !matches!(layer,0|3)||!x.is_finite()||!y.is_finite()||
+        !(0.0..=10000.0).contains(&x)||!(0.0..=10000.0).contains(&y){return false;}
+    let k=tide::map::TerrainMap::cell_of(x,y) as i32;
+    town().coast_access.binary_search_by_key(&k,|p|p[1]*400+p[0]).ok()
+        .is_some_and(|i|town().coast_access[i][4]==i32::from(layer))
+}
+pub fn fishing_spot(x:f32,y:f32)->bool{
+    crate::interaction_map::may(x,y,0,crate::interaction_map::FISH)&&
+        (coastal_access(x,y,0)||fishing_pier(x,y)||shore_fishing(x,y))
+}
+pub fn central_fishing_spot(x:f32,y:f32)->bool{
+    crate::interaction_map::may(x,y,3,crate::interaction_map::FISH)&&
+        (coastal_access(x,y,3)||central_pier(x,y))
+}
 pub const FERRY_FARE: u64 = 25;
 // The ferry connects physical harbors, never the endgame trench.
 pub fn arrival(id:u8)->Option<(f32,f32,u8)> {
@@ -69,7 +85,8 @@ mod tests {
     fn starter_map_follows_core_contract() {
         let map=TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
         map.validate().expect("starter island satisfies official validator");
-        assert!(map.is_free(0)); assert!(!map.is_free(1)); assert!(!map.is_free(2)); assert!(!map.is_free(3));
+        assert!(map.is_free(0)); assert!(map.is_free(1)); assert!(!map.is_free(2)); assert!(map.is_free(3));
+        assert_eq!((map.free,map.hot),(0xB,0xB));
         assert_eq!(spawn_count(),12);
         for index in 0..spawn_count(){let(x,y)=spawn(index);assert!(map.allowed_at(x,y,0));assert!(!map.allowed_at(x,y,1));assert!(town().settlements.iter().any(|s|near(x,y,s.head,180.)));}
         assert!(head(9437.5,7712.5));assert!(!head(8812.5,7712.5));
@@ -81,8 +98,16 @@ mod tests {
         for d in &town().docks{let(x,y)=center(d.end,d.row);assert!(map.allowed_at(x,y,0));assert!(map.allowed_at(x,y+25.,1));assert_eq!(fishing_pier(x,y),d.fish);}
         assert!(town().shore_fishing.len()>=300);
         for &[a,b,u,v] in &town().shore_fishing{
-            let(x,y)=center(a,b);assert!(shore_fishing(x,y));assert!(fishing_spot(x,y));assert!(map.allowed_at(x,y,0));assert!(!map.allowed_at(x,y,1));
+            let(x,y)=center(a,b);assert!(shore_fishing(x,y));assert!(fishing_spot(x,y));assert!(map.allowed_at(x,y,0));assert!(map.allowed_at(x,y,1));
             for n in 1..=2{let(wx,wy)=center(a+n*u,b+n*v);assert!(map.allowed_at(wx,wy,1));assert!(!map.allowed_at(wx,wy,0));}
+        }
+        for &[a,b,u,v,layer] in &town().coast_access{
+            let(x,y)=center(a,b);let layer=layer as u8;
+            assert!(coastal_access(x,y,layer));
+            assert!(map.allowed_at(x,y,layer)&&map.allowed_at(x,y,1));
+            let(wx,wy)=center(a+u,b+v);assert!(map.allowed_at(wx,wy,1));
+            assert!(!map.allowed_at(wx,wy,0)&&!map.allowed_at(wx,wy,3));
+            assert!(if layer==0{fishing_spot(x,y)}else{central_fishing_spot(x,y)});
         }
         assert!(!shore_fishing(9437.5,7712.5));assert!(!shore_fishing(f32::NAN,0.));
         let (x,y,l)=arrival(0).unwrap();
@@ -91,10 +116,12 @@ mod tests {
         assert!(map.allowed_at(ABYSS_CENTER.0,ABYSS_CENTER.1,2));
         assert!(!map.allowed_at(ABYSS_CENTER.0,ABYSS_CENTER.1,0));
         assert!(!map.allowed_at(5000.,5000.,2));
+        assert!(map.allowed_at(6762.5,7937.5,1));assert!(map.allowed_at(6762.5,7937.5,2));
+        assert!(!map.is_free(2));
         assert_eq!(islands().len(),4);
         for i in islands() {
             let (x,y,l)=arrival(i.id).unwrap();assert_eq!(l,3);assert_eq!(port_at(x,y,l),Some(i.id));
-            assert!(map.allowed_at(x,y,3)); assert!(!map.allowed_at(x,y,0)); assert!(!map.allowed_at(x,y,1));
+            assert!(map.allowed_at(x,y,3)); assert!(!map.allowed_at(x,y,0));
             assert!(central_pier(x,y));
             let (sx,sy)=center(i.cx+i.edge+5,i.cy+1);
             assert!(map.allowed_at(sx,sy,1)); assert!(map.allowed_at(sx,sy,3));

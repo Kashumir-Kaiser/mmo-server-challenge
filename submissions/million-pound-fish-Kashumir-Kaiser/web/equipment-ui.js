@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Workshop views mirror server eligibility. Only inventory snapshots confirm
 // a purchase or an equip action, never local UI state.
 import data from './fittings.json' with {type:'json'};
@@ -7,7 +8,7 @@ export const fittingById=id=>FITTINGS[id-1]?.id===id?FITTINGS[id-1]:null;
 export function fittingState(inventory,def,region){
   const bit=1<<(def.id-1),owned=Boolean((inventory?.fittings??0)&bit),blueprint=Boolean((inventory?.blueprints??0)&bit);
   const equipped=inventory?.fitting===def.id;
-  const affordable=Boolean(inventory?.boat&&inventory.cash>=def.coins&&inventory.material>=def.materials&&(inventory.regional_parts?.[def.region-1]??0)>=def.parts&&inventory.blank>=def.min_blank&&inventory.line>=def.min_line);
+  const affordable=Boolean(progressionReady(inventory)&&inventory.cash>=def.coins&&inventory.material>=def.materials&&(inventory.regional_parts?.[def.region-1]??0)>=def.parts&&inventory.blank>=def.min_blank&&inventory.line>=def.min_line);
   return {owned,blueprint,equipped,affordable,canForge:!owned&&blueprint&&affordable&&region===def.region,canEquip:owned&&!equipped};
 }
 export function createEquipmentUI($,send){
@@ -19,7 +20,7 @@ export function createEquipmentUI($,send){
       if(confirmed){pending=null;$('fitting-feedback').textContent='Workshop transaction confirmed.';}
       else if(now-pending.at>8000){pending=null;$('fitting-feedback').textContent='No confirmation. Check your inventory before trying again.';}
     }
-    const key=JSON.stringify([m?.cash,m?.material,m?.regional_parts,m?.blueprints,m?.fittings,m?.fitting,m?.blank,m?.line,m?.boat,region,pending?.op,pending?.id]);
+    const key=JSON.stringify([m?.cash,m?.material,m?.regional_parts,m?.blueprints,m?.fittings,m?.fitting,m?.blank,m?.line,progressionReady(m),region,pending?.op,pending?.id]);
     if(key===stamp)return;stamp=key;
     const active=fittingById(m?.fitting),market=$('fitting-list');
     $('equipped-fitting').textContent=active?.name??'None equipped';

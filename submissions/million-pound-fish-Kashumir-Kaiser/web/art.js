@@ -1,3 +1,4 @@
+import {visualTerrainMask} from './world-layout.js';
 // Client-only pixel art. All artwork is rasterized once into a shared atlas.
 // Nothing here reads/writes network state, collision, or game rules.
 import { fishFamily } from './fish-visuals.js';
@@ -452,7 +453,7 @@ export function createWorldArt(ctx, mask, village, renderMode='reference') {
   // The bounded chunk cache keeps static terrain/decoration off the frame's draw loop.
   const chunks=new Map(),pool=[];let submerged=false;
   const inside=(x,y)=>x>=0&&y>=0&&x<400&&y<400;
-  const tileMask=(x,y)=>inside(x,y)?mask(x,y):0;
+  const tileMask=(x,y)=>inside(x,y)?visualTerrainMask(mask(x,y),x,y):0;
   const vegetation=createVegetationPlan(tileMask),seenScenery=new Set();
   const villageGround=createVillageGroundPlan(STARTER_TOWN,tileMask,beachBand,ridgeHeight,pierPart);
   const domestic=createDomesticPlan(STARTER_TOWN,villageGround,tileMask,beachBand,ridgeHeight,pierPart),seenDomestic=new Set();
@@ -1041,7 +1042,7 @@ export function createWorldArt(ctx, mask, village, renderMode='reference') {
     const f=moving?1+(motion?Math.floor(motion.distance/3.25)%8:Math.floor(now/90)%8):[0,9,10][idle];
     px=Math.round(px);py=Math.round(py);
     const fishing=role!==0||pose!==null,local=pose!==null;
-    if(fishing&&!pose){pose=fishingPose(now,350,CAST_MS+now%60000,layer);if(layer===0&&motion?.x!==undefined)pose=aimShorePose(pose,motion.x,motion.y);}
+    if(fishing&&!pose){pose=fishingPose(now,350,CAST_MS+now%60000,layer);if((layer===0||layer===3)&&motion?.x!==undefined)pose=aimShorePose(pose,motion.x,motion.y,layer);}
     const rock=layer===1?Math.round(Math.sin(now*.003)*1.2+(fishing?pose.tension-.5:0)):0;
     const transition=!fishing?transitionPose(motion?.transition,now):null;
     const style=self?visualIndex(appearance?.hat,4):0,look=self?equipmentLook(appearance?.blank,appearance?.line):equipmentLook();

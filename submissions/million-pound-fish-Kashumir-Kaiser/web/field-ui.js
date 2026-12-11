@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Deterministic cast habitats; discovery and reward eligibility are server-owned.
 import rules from './field-ecology.json' with {type:'json'};
 import progression from './progression.json' with {type:'json'};
@@ -11,7 +12,7 @@ export const groundPosition=g=>groundPositions[g.region-1]??pos(g.cell);
 export const secretCatchChance=(g,spiritRegion=0)=>spiritRegion===g.region?rules.spirit_chance:rules.secret_chance;
 export const groundRequirement=g=>progression.ranks[g.rank].name+' · Blank '+(g.blank+1)+' · '+['Untrained','Initiate','Disciple'][g.mastery]+' school mastery';
 export function groundEligible(g,inventory,record){
-  return !!inventory?.boat&&(record?.rank??0)>=g.rank&&(inventory.blank??0)>=g.blank&&(record?.school_xp?.[g.region-1]??0)>=progression.mastery.school_thresholds[g.mastery];
+  return !!progressionReady(inventory)&&(record?.rank??0)>=g.rank&&(inventory.blank??0)>=g.blank&&(record?.school_xp?.[g.region-1]??0)>=progression.mastery.school_thresholds[g.mastery];
 }
 export function migrationView(g,tick){
   if(!g||!Number.isInteger(tick)||tick<0||tick>0xffffffff)return null;
@@ -38,7 +39,7 @@ export function migrationLabel(s){
   return HABITATS[s.ground.region]+' · '+(!s.active?'Returns in '+s.seconds+'s':s.frenzy?'Feeding frenzy +'+s.bonus+' pp · moves in '+s.seconds+'s':'Migrating shoal +'+s.bonus+' pp · frenzy in '+s.seconds+'s');
 }
 export function fieldHint(x,y,layer,tick,bits,inventory,record,spiritRegion=0){
-  if(!inventory?.boat)return '';
+  if(!progressionReady(inventory))return '';
   const g=groundNear(x,y,layer);
   if(g)return groundKnown(g,bits)?g.name+' · '+(groundEligible(g,inventory,record)?secretCatchChance(g,spiritRegion)+'% exclusive fish'+(spiritRegion===g.region?' · Spirit bait':''):groundRequirement(g)):'Unusual still water · '+(groundEligible(g,inventory,record)?'Cast to investigate':groundRequirement(g));
   const s=migrationNear(x,y,layer,tick);return s?migrationLabel(s):'';
