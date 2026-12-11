@@ -757,4 +757,45 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn certified_neighbor_table_preserves_bundled_boundary_witness(){
+        let map=TerrainMap::parse(include_str!("../../../terrain.txt"))
+            .expect("bundled terrain");
+        let table=AxisTable::for_map(&map,Movement::Specialized);
+        assert!(map.allowed(247*GRID+318,0));
+        assert!(!map.allowed(247*GRID+319,0));
+        for (x,want) in [(7960.0f32,7965.0f32),(7972.0,7972.0)]{
+            let mut cache=NO_CELL;
+            let actual=step_certified(&map,&table,&mut cache,x,6187.5,1.,0.,0);
+            let reference=step_terrain(&map,x,6187.5,1.,0.,0);
+            assert_eq!(actual.0.to_bits(),want.to_bits());
+            assert_eq!((actual.0.to_bits(),actual.1.to_bits()),
+                (reference.0.to_bits(),reference.1.to_bits()));
+        }
+    }
+
+    #[test]
+    fn certified_boundary_transition_matches_reference_on_layer_changes(){
+        let mut rng=SplitMix64(664_405);
+        let map=TerrainMap::from_cells((0..GRID*GRID)
+            .map(|_|rng.below(16) as u8).collect());
+        let table=AxisTable::for_map(&map,Movement::Certified);
+        for i in 0..6000u32{
+            let x=if i%3==0{(rng.below(400)*25) as f32}
+                else{rng.f64() as f32*SIZE};
+            let y=if i%5==0{(rng.below(400)*25) as f32}
+                else{rng.f64() as f32*SIZE};
+            let (dx,dy)=unit_dir(rng.f64() as f32*2.-1.,
+                rng.f64() as f32*2.-1.);
+            let layer=rng.below(5) as u8;
+            let mut cache=NO_CELL;
+            let actual=step_certified(&map,&table,&mut cache,x,y,dx,dy,layer);
+            let reference=step_terrain(&map,x,y,dx,dy,layer);
+            assert_eq!((actual.0.to_bits(),actual.1.to_bits()),
+                (reference.0.to_bits(),reference.1.to_bits()),
+                "i={i} layer={layer} x={x} y={y} dx={dx} dy={dy}");
+        }
+    }
+
+
 }

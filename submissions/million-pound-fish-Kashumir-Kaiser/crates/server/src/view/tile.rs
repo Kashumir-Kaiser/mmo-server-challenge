@@ -440,7 +440,7 @@ impl Grid {
             .filter_map(|(&key,&count)|(count>=MIN_EXACT_VIEWERS).then_some((count,key)))
             .collect();
         repeated.sort_unstable_by(|a,b|b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for &(_,key) in repeated.iter().take(MAX_EXACT_PLANS){
+        for &(cnt,key) in repeated.iter().take(MAX_EXACT_PLANS){
             let x=f32::from_bits((key>>32) as u32);
             let y=f32::from_bits(key as u32);
             let cell=viewer_cell(x,y) as usize;
@@ -448,10 +448,20 @@ impl Grid {
             let plan=c.plans[index];
             let pair_count=plan.range.end-plan.range.start;
             if pair_count+1>MAX_EXACT_OFFSETS-c.exact_offsets.len(){continue;}
-            // Avoid both the allocation and the lookup in groups without
-            // mixed geometry: these are already bulk accepted or rejected.
-            if !c.pairs[plan.range.start..plan.range.end].iter()
-                .any(|pair|pair.class==Class::Mixed){continue;}
+            // Compare modeled exact-lane work before materializing a
+            // representative. Charged setup covers pair offsets and
+            // one lookup per follower; fall back when the duplicated
+            // geometry is too small to amortize those operations.
+            let mixed_lanes=c.pairs[plan.range.start..plan.range.end].iter()
+                .filter(|pair|pair.class==Class::Mixed)
+                .map(|pair|{
+                    let tile=c.subjects[pair.tile as usize];
+                    tile.end-tile.start
+                }).sum::<usize>();
+            let independent_work=cnt.saturating_mul(mixed_lanes);
+            let representative_work=mixed_lanes.saturating_add(pair_count*2)
+                .saturating_add(cnt*4);
+            if mixed_lanes<64||representative_work>=independent_work{continue;}
             let offset_start=c.exact_offsets.len();
             let block_start=c.exact_blocks.len();
             let mut overflow=false;
