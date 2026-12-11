@@ -80,6 +80,7 @@ struct UdpTuning {
     queued_scatter:bool,
     snapshot_move:bool,
     iov_reuse:bool,
+    header_reuse:bool,
     tx_desc:TxDescMode,
     shared_gso:bool,
     batch_classify:bool,
@@ -155,6 +156,7 @@ impl UdpTuning {
             queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
+            header_reuse:flag("TIDE_TX_HEADER_REUSE"),
             tx_desc:TxDescMode::configured(),
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
             batch_classify:flag("TIDE_TX_BATCH_CLASSIFY"),
@@ -2988,16 +2990,19 @@ impl Out{
     }
     #[inline]
     fn socket_index(&self)->usize{self.sock as usize}
-    /// Conservative payload accounting for scatter plans, without walking
-    /// fragments. Contiguous owners can report the exact byte length.
+    /// Exact payload accounting without walking fragments. Every scatter
+    /// layout already carries its complete packed byte length.
     #[inline]
     fn batch_bytes(&self)->usize{
         match &self.buf{
             PacketBuf::Own(v)=>v.len(),
             PacketBuf::Shared{range,..}=>range.len(),
             #[cfg(target_os="linux")]
-            PacketBuf::Scatter(_)|PacketBuf::ScatterReliable(_)|PacketBuf::ScatterCompact(_)=>
-                self.segment_count().saturating_mul(DGRAM_MAX),
+            PacketBuf::Scatter(plan)=>plan.total(),
+            #[cfg(target_os="linux")]
+            PacketBuf::ScatterReliable(plan)=>plan.total,
+            #[cfg(target_os="linux")]
+            PacketBuf::ScatterCompact(plan)=>plan.total(),
         }
     }
     #[inline]
@@ -3661,7 +3666,7 @@ impl TxDescriptors{
 // owned plans every syscall. Raw addresses never cross thread boundaries.
 #[cfg(target_os="linux")]
 thread_local! {
-    static SCATTER_IOVS:RefCell<ScatterScratch>=const{RefCell::new(ScatterScratch{fragments:Vec::new(),headers:Vec::new()})};
+    static SCATTER_IOVS:RefCell<ScatterScratch>=const{RefCell::new(ScatterScratch{fragments:Vec::new(),headers:Vec::new(),retained_headers:Vec::new()})};
     static TX_DESCRIPTORS:RefCell<Option<Box<TxDescriptors>>>=const{RefCell::new(None)};
 }
 #[cfg(target_os="linux")]
@@ -3669,6 +3674,9 @@ thread_local! {
 struct ScatterScratch {
     fragments:Vec<libc::iovec>,
     headers:Vec<scatter::Plan>,
+    // Initialized sender-local byte storage, never an owner or pointer.
+    // Retained rows are rearmed before any iovec can reference them.
+    retained_headers:Vec<scatter::Plan>,
 }
 #[cfg(target_os="linux")]
 impl ScatterScratch {
@@ -3782,7 +3790,7 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     let scatter_count=if MIXED{
         kinds.map_or_else(||q.iter().filter(|o|o.as_ref().buf.is_scatter()).count(),|k|k.scatter)
     }else{0};
-    let ScatterScratch{fragments,headers}=scratch;
+    let ScatterScratch{fragments,headers,retained_headers}=scratch;
     if MIXED{
         debug_assert!(fragments.is_empty()&&headers.is_empty());
         fragments.reserve(scatter_count*scatter::MAX_IOVS);
@@ -3790,14 +3798,34 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     // Construct all deferred header arrays BEFORE any fragment pointer
     // refers to them. Reserve at most BATCH plans. No growth or mutation
     // of headers occurs during descriptor construction or the syscall.
+    let reuse_headers=MIXED&&tuning().header_reuse;
+    let mut header_count=0;
     if MIXED&&scatter_count!=0 {
         let count=kinds.map_or_else(||q.iter().filter(|o|matches!(&o.as_ref().buf,PacketBuf::ScatterCompact(_))).count(),|k|k.compact);
-        headers.reserve(count);
-        for o in q.iter().map(|o|o.as_ref()) {
-            if let PacketBuf::ScatterCompact(plan)=&o.buf{headers.push(plan.headers());}
+        if reuse_headers{
+            retained_headers.reserve(count.saturating_sub(retained_headers.len()));
+            for o in q.iter().map(|o|o.as_ref()){
+                if let PacketBuf::ScatterCompact(plan)=&o.buf{
+                    if let Some(row)=retained_headers.get_mut(header_count){
+                        plan.rearm_headers(row);
+                    }else{
+                        retained_headers.push(plan.headers());
+                    }
+                    header_count+=1;
+                }
+            }
+        }else{
+            headers.reserve(count);
+            for o in q.iter().map(|o|o.as_ref()) {
+                if let PacketBuf::ScatterCompact(plan)=&o.buf{headers.push(plan.headers());}
+            }
+            header_count=headers.len();
         }
+        debug_assert_eq!(header_count,count);
     }
-    let mut header_iter=headers.iter();
+    // No mutation or growth of the selected header bank until every
+    // synchronous send (including fallback) completes.
+    let mut header_iter=if reuse_headers{retained_headers[..header_count].iter()}else{headers.iter()};
     let mut fragment_ranges=[(0usize,0usize);BATCH];
     if MIXED&&scatter_count!=0 {
         for (i,o) in q.iter().map(|o|o.as_ref()).enumerate() {
