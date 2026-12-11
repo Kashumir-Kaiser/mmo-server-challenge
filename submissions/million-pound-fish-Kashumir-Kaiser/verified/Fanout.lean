@@ -1294,4 +1294,16 @@ theorem inline_source_equal {α : Type} (bank : Option α) (source : α)
 theorem inline_owner_increment_bound (workers plans : Nat)
     (nonempty : workers ≤ plans) : 2 * workers ≤ 2 * plans := by omega
 
+/-- Appending new immutable owners cannot change an admitted index.
+    The native bank's retained Arc prevents reuse of its identity
+    while any queued token may still reference the owner. -/
+theorem inline_body_append_preserves {R : Type} (bank extra : List R)
+    (i : Nat) (valid : i < bank.length) :
+    (bank ++ extra)[i]? = bank[i]? := by
+  exact List.getElem?_append_left valid
+
+/-- Admission adds at most one owner, never growing beyond the cap. -/
+theorem inline_body_cap (used cap : Nat) (room : used < cap) :
+    used + 1 ≤ cap := by omega
+
 end MpfFanout
