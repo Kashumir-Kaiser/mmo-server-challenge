@@ -3157,6 +3157,8 @@ struct Tx {
     compact:Vec<Box<scatter::CompactPlan>>,
     #[cfg(target_os="linux")]
     shared_state:scatter::SharedStateCache,
+    #[cfg(target_os="linux")]
+    grouped_scratch:scatter::ScatterGroups,
     rings:Vec<Option<RingEndpoint>>,
     traffic:TrafficDelta,
 }
@@ -4797,21 +4799,22 @@ pub(crate) fn send_tick(
             // Leave ordinary small unshared views to the existing compact
             // and full-frame memo paths. All larger views and aligned
             // common prefixes can use this combined plan.
-            if prefix.is_some()||scatter::Layout::for_count(state_count,unrel).is_none(){
+            if state_count>=scatter::MIN_RECORDS&&(prefix.is_some()||scatter::Layout::for_count(state_count,unrel).is_none()){
                 let deadline=*scatter_wait.get_or_insert_with(||{
                     st.as_ref().map_or(Some(next_wait),|st|
                         st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
                             .map(|wait|wait.min(next_wait)))
                 });
                 if let Some(wait)=deadline{
-                    if let Some(groups)=scatter::ScatterGroups::prepare(state_count,runs,records.len(),
-                        prefix.map_or(0,|p|p.2),unrel){
+                    let mut groups=TX.with(|tx|std::mem::take(&mut tx.borrow_mut().grouped_scratch));
+                    if groups.prepare(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel).is_some(){
                         if let Some(st)=st.as_mut(){
                             if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
                             if options.resend_hint{st.resend.record(tick,wait);}
                             quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
                         }
                         drop(st);
+                        let (wire,total)=(groups.wire,groups.total);
                         TX.with(|tx|{
                             let tx=&mut *tx.borrow_mut();
                             for group in groups.groups(){
@@ -4826,10 +4829,12 @@ pub(crate) fn send_tick(
                                     prefix.map(|(owner,start,_)|(owner,start)),body);
                                 tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),group.layout.segs),stats);
                             }
+                            tx.grouped_scratch=groups;
                         });
-                        if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=grouped_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,groups.wire);}
-                        return groups.total as u64;
+                        if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=grouped_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,wire);}
+                        return total as u64;
                     }
+                    TX.with(|tx|tx.borrow_mut().grouped_scratch=groups);
                 }
             }
         }
