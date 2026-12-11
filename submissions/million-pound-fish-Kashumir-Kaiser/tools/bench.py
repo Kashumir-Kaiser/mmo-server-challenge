@@ -56,6 +56,10 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_STATE_COUNT": "runs"
 # tune.py configuration. Unknown keys and missing older keys still fail.
 RESEARCH_DEFAULTS = {
     "TIDE_TILE_PREP": "reference",
+    "TIDE_TILE_BULK_UNION": "off",
+    "TIDE_TILE_HYBRID": "off",
+    "TIDE_TX_COMMON_SCATTER": "off",
+    "TIDE_TILE_REPRESENTATIVES": "both",
     "TIDE_TILE_HORIZON": "off",
     "TIDE_TILE_BIN_LOOKUP": "off",
     "TIDE_TX_PARTIAL_SCATTER": "0",
@@ -85,6 +89,10 @@ DEFAULT.update(RESEARCH_DEFAULTS)
 # server is spawned so a typo cannot waste an entire benchmark attempt.
 MODE_VALUES = {
     "TIDE_TILE_PREP": {"reference", "certified"},
+    "TIDE_TILE_BULK_UNION": {"off", "on"},
+    "TIDE_TILE_HYBRID": {"off", "on"},
+    "TIDE_TX_COMMON_SCATTER": {"off", "on"},
+    "TIDE_TILE_REPRESENTATIVES": {"off", "exact", "grouped", "both"},
     "TIDE_TILE_HORIZON": {"off", "stationary", "guarded"},
     "TIDE_TILE_BIN_LOOKUP": {"off", "on"},
     "TIDE_TX_PARTIAL_SCATTER": {"0", "1"},
