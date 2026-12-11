@@ -1899,6 +1899,55 @@ mod tests {
     }
 
     #[test]
+    fn geometry_delta_and_bulk_replay_match_full_cache_through_churn(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=256u32{w.join(i,peer.clone(),format!("D{i}"));}
+        let mut a=Grid::default();let mut b=Grid::default();
+        for g in [&mut a,&mut b]{
+            g.force_record("incremental");g.force_incremental("reuse");
+            g.force_persistent_lookup();g.force_dirty_rows(true);g.force_wire_reuse(true);g.force_parallel(0);
+            g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(4);
+            g.force_tile_bulk(true);g.force_tile_state_order(true);
+            g.force_tile_symmetric(false);g.force_tile_horizon("off");
+            g.force_tile_preparation(true);g.force_state_count(true);
+            assert!(g.force_membership("mask"));g.force_partial_reuse();
+        }
+        a.force_geometry_delta(false);a.force_bulk_replay(false);
+        b.force_geometry_delta(true);b.force_bulk_replay(true);
+        let mut va:Vec<_>=(0..16).map(|_|View::default()).collect();
+        let mut vb:Vec<_>=(0..16).map(|_|View::default()).collect();
+        for tick in 0..36u32{
+            if tick==19{w.event(NetEv::Close{conn:250});}
+            if tick==25{w.event(NetEv::Close{conn:31});w.join(1000,peer.clone(),"Replacement".into());}
+            for (i,p) in w.players.iter_mut().enumerate(){
+                let Some(p)=p else{continue;};
+                let local=i<224;
+                p.x=if local{5001.+(i%8) as f32}else{9001.+(i%8) as f32};
+                p.y=if local{5001.}else{9001.};
+                if i==60&&tick>=13{p.x+=0.25;}
+                if !local&&tick>=17{p.x+=25.;}
+                if tick>=30&&i%2==0{p.y+=0.5;} // dense refresh fallback
+                p.layer=if tick>=10{1}else{0};
+                p.seq=tick;
+            }
+            for g in [&mut a,&mut b]{g.rebuild(&w.players,&w.cold);g.prepare_shared(tick);}
+            assert_eq!(a.neighborhood_revision(5000.,5000.),b.neighborhood_revision(5000.,5000.));
+            assert_eq!(a.neighborhood_revision(9000.,9000.),b.neighborhood_revision(9000.,9000.));
+            for i in 0..16{
+                let p=w.players[i].as_ref().unwrap();
+                va[i].events.clear();vb[i].events.clear();
+                assert_eq!(va[i].build(p,&w.cold,&a,tick),vb[i].build(p,&w.cold,&b,tick));
+                assert_eq!(va[i].events,vb[i].events,"events tick={tick} slot={i}");
+                assert_eq!(va[i].runs,vb[i].runs);assert_eq!(va[i].tail,vb[i].tail);
+                assert_eq!(va[i].state_count,vb[i].state_count);
+            }
+        }
+        assert!(b.geometry_delta_publications()>0);
+        assert!(vb.iter().map(|v|v.reuse_hits).sum::<usize>()>0);
+    }
+
+    #[test]
     fn stationary_membership_reuses_local_runs_and_rebases_distant_changes(){
         for common in [false,true]{
             let mut w=World::new(42,TerrainMap::open());
