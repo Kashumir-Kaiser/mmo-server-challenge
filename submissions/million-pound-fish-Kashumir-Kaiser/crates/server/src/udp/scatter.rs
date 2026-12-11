@@ -85,6 +85,45 @@ impl Plan {
         plan
     }
 
+    // Rearm only the live prefix of a sender-owned, initialized bank.
+    // Complete STATE headers differ only in segment index; the final
+    // partial STATE and any tail-only segment are rebuilt explicitly.
+    fn rearm(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,data_only:bool){
+        self.segs=layout.segs;
+        self.total=layout.total;
+        let (session,ack,tick,rel_next)=hdr;
+        let mut base=[0u8;DATA_HDR+STATE_HEADER];
+        base[0]=K_DATA;
+        base[1..5].copy_from_slice(&session.to_le_bytes());
+        base[5..9].copy_from_slice(&ack.to_le_bytes());
+        base[9..13].copy_from_slice(&tick.to_le_bytes());
+        base[13..17].copy_from_slice(&rel_next.to_le_bytes());
+        base[NSEG_AT]=layout.segs as u8;
+        let mut full=base;
+        if !data_only{
+            full[DATA_HDR..DATA_HDR+2].copy_from_slice(&((7+RECORD*FIT) as u16).to_le_bytes());
+            full[DATA_HDR+2]=tide::proto::S_STATE;
+            full[DATA_HDR+3..DATA_HDR+7].copy_from_slice(&tick.to_le_bytes());
+            full[DATA_HDR+7..DATA_HDR+9].copy_from_slice(&(FIT as u16).to_le_bytes());
+        }
+        let mut remaining=if data_only{0}else{layout.count};
+        for i in 0..layout.segs{
+            let n=remaining.min(FIT);
+            let h=&mut self.headers[i];
+            if n==0{*h=base;}else{
+                *h=full;
+                if n!=FIT{
+                    h[DATA_HDR..DATA_HDR+2].copy_from_slice(&((7+RECORD*n) as u16).to_le_bytes());
+                    h[DATA_HDR+7..DATA_HDR+9].copy_from_slice(&(n as u16).to_le_bytes());
+                }
+            }
+            h[17]=i as u8;
+            self.counts[i]=n;
+            remaining-=n;
+        }
+        debug_assert_eq!(remaining,0);
+    }
+
     // Shared STATE blocks already contain the complete frame header.
     // Build only the per-client DATA headers, not duplicate STATE bytes.
     fn data_only(hdr:(u32,u32,u32,u32),layout:Layout)->Self{
@@ -403,6 +442,11 @@ impl CompactPlan {
     pub(super) fn reset(&mut self){
         self.records=None;self.shared=None;self.run_count=0;self.tail_len=0;
     }
+    pub(super) fn total(&self)->usize{self.layout.total}
+    pub(super) fn rearm_headers(&self,bank:&mut Plan){
+        let data_only=self.shared.as_ref().is_some_and(|body|!body.fresh_headers());
+        bank.rearm(self.hdr,self.layout,data_only);
+    }
     pub(super) fn headers(&self)->Plan{
         if self.shared.as_ref().is_some_and(|body|!body.fresh_headers()){
             Plan::data_only(self.hdr,self.layout)
@@ -430,6 +474,30 @@ impl CompactPlan {
 mod tests {
     use super::*;
     use tide::proto::S_TICK_END;
+    #[test]
+    fn retained_header_bank_matches_fresh_prefix_for_all_admitted_counts(){
+        let mut bank=Plan::from_layout((1,2,3,4),Layout{count:FIT*MAX_SEGS,segs:MAX_SEGS,total:0});
+        // Counts are visited in reverse, so previously used rows contain
+        // deliberately stale values when a smaller layout is installed.
+        for count in (MIN_RECORDS..=MAX_SEGS*FIT).rev(){
+            for tail_len in [3usize,21,QUEUED_TAIL]{
+                let mut tail=vec![0;tail_len];
+                tail[..2].copy_from_slice(&((tail_len-2) as u16).to_le_bytes());
+                tail[2]=S_TICK_END;
+                let Some(layout)=Layout::for_count(count,&tail)else{continue;};
+                let hdr=(count as u32,!(count as u32),tail_len as u32,u32::MAX-count as u32);
+                for data_only in [false,true,false]{
+                    let fresh=if data_only{Plan::data_only(hdr,layout)}else{Plan::from_layout(hdr,layout)};
+                    bank.rearm(hdr,layout,data_only);
+                    assert_eq!(bank.segs,fresh.segs);
+                    assert_eq!(bank.total,fresh.total);
+                    assert_eq!(&bank.counts[..bank.segs],&fresh.counts[..fresh.segs]);
+                    assert_eq!(&bank.headers[..bank.segs],&fresh.headers[..fresh.segs]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn reliable_scatter_matches_reference_at_every_residual_boundary(){
         let records=Arc::new((0..MAX_SEGS*FIT+32).map(|i|
