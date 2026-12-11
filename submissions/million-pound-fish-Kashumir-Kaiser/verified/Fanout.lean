@@ -1345,4 +1345,29 @@ theorem dense_suffix_visit_count (prefix total : Nat)
     prefix + (total - prefix) = total ∧
     total ≤ prefix + total := by omega
 
+/-- A complete coordinate-change journal certifies an unchanged
+    tile whenever none of its constituent rows are marked. Any pure
+    extent reduction then gives the exact same result. -/
+theorem clean_tile_extent_exact {R E : Type}
+    (old current : Nat → R) (changed : Nat → Bool)
+    (rows : List Nat) (extent : List R → E)
+    (complete : ∀ i, changed i = false → old i = current i)
+    (clean : ∀ i, i ∈ rows → changed i = false) :
+    extent (rows.map old) = extent (rows.map current) := by
+  have same : rows.map old = rows.map current := by
+    induction rows with
+    | nil => rfl
+    | cons head tail ih =>
+      have h : old head = current head := complete head (clean head (by simp))
+      have ht : ∀ i, i ∈ tail → changed i = false := by
+        intro i hi
+        exact clean i (by simp [hi])
+      simp [h, ih ht]
+  rw [same]
+
+/-- Disjoint half-open tile spans cannot share a changed row. -/
+theorem tile_span_disjoint (a b c d row : Nat)
+    (ordered : b ≤ c) (left : a ≤ row ∧ row < b)
+    (right : c ≤ row ∧ row < d) : False := by omega
+
 end MpfFanout
