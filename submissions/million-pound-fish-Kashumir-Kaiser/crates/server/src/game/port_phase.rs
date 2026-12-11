@@ -117,10 +117,11 @@ fn balanced_enough(makespan:u128,total:u128,workers:usize)->bool{
     makespan*8<=total.div_ceil(workers as u128)*9
 }
 fn bounded_configured()->bool{
-    match std::env::var("TIDE_PORT_PARTITION").as_deref().unwrap_or("dynamic"){
+    static ENABLED:OnceLock<bool>=OnceLock::new();
+    *ENABLED.get_or_init(||match std::env::var("TIDE_PORT_PARTITION").as_deref().unwrap_or("dynamic"){
         "dynamic"=>false,"bounded"=>true,
         v=>panic!("unknown TIDE_PORT_PARTITION={v}; use dynamic or bounded"),
-    }
+    })
 }
 
 #[derive(Default)]
@@ -405,6 +406,49 @@ mod tests{
         assert!(!balanced_enough(113,600,6));
         assert!(!balanced_enough(1,1,1));
         assert!(!balanced_enough(0,0,6));
+    }
+    #[test]
+    fn adaptive_port_switches_after_skew_and_refreshes_morton_order(){
+        use crate::game::World;
+        use crate::net::{ConnShared,Peer};
+        use std::sync::Arc;
+        use tide::map::TerrainMap;
+        let mut world=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut plan=PortPhase::default();
+        for i in 0..12usize{
+            world.join((i+1) as u32,peer.clone(),format!("P{i}"));
+            plan.join(i,i%6);
+            world.views[i].record_spatial_work(1,100,true);
+        }
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        pool.install(||{
+            assert!(plan.prepare_adaptive(&world.players,&world.views,1,3,true));
+            assert_eq!(plan.last_sort,Some(1));
+            // All views and each nonempty port must be processed exactly once.
+            let hits:[AtomicUsize;12]=Default::default();
+            let flushed:[AtomicUsize;6]=Default::default();
+            let totals=plan.run(&mut world.views,1,&|slot,_|{
+                hits[slot].fetch_add(1,Ordering::Relaxed);
+                (1,1)
+            },&|port|{flushed[port].fetch_add(1,Ordering::Relaxed);},&||{});
+            assert_eq!(totals,(12,12));
+            assert!(hits.iter().all(|n|n.load(Ordering::Relaxed)==1));
+            assert!(flushed.iter().all(|n|n.load(Ordering::Relaxed)==1));
+            world.views[0].record_spatial_work(17,10000,true);
+            assert!(!plan.prepare_adaptive(&world.players,&world.views,17,3,true));
+            assert_eq!(plan.last_sort,Some(1));
+            for v in &mut world.views{v.record_spatial_work(18,100,true);}
+            plan.close(0);plan.join(0,5);
+            assert!(plan.prepare_adaptive(&world.players,&world.views,18,3,true));
+            assert_eq!(plan.last_sort,Some(18));
+            assert_eq!(plan.registered(),12);
+            for (port,slots) in plan.ports.iter().enumerate(){
+                for (pos,&slot) in slots.iter().enumerate(){
+                    assert_eq!(plan.locations[slot],Some((port,pos)));
+                }
+            }
+        });
     }
     #[test]
     fn port_phase_owns_each_live_slot_once_after_reuse(){
