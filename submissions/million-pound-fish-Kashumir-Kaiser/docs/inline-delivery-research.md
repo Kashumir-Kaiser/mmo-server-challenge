@@ -180,3 +180,36 @@ python3 tools/bench.py --mode ramp --ramp-start 8000 --count 12000 --step-secs 6
 ~~~
 
 New Lean lemmas model stable slot reads, dirty clear completeness, idempotent marking, bounded metadata admission, and reconstruction independence. Native ownership, concurrent bin behavior, exact wire bytes and compilation remain user validation obligations. No Cargo, Lean or benchmark commands were run by the editing agent. No kernel transmit API or terrain changes were made.
+
+## Activated hyper-optimization stack (supersedes earlier opt-in/default descriptions)
+
+The optimization branch now launches with six spatial-owned workers, zero asynchronous TX senders, two grouped receive threads, and unpinned scheduling. The same default is selected by bench.py's threshold profile. This is an experimental CPU allocation, not a measured optimum. On a smaller host override worker count explicitly. The port-phase scheduler is threshold-inline-active (6/0), and threshold-async-active retains the 4/2 physical layout, bounded rings and overlap. threshold-legacy preserves the preceding legacy config, not the historical binary. Ring-related flags are dormant when senders=0. No organizer OPS, referee, terrain or build script has been changed.
+
+The active stack includes the earlier memo, recycling, header and cache modes plus shared full-tile membership unions, hybrid representative/temporal/partial geometry, common publication bytes, grouped scatter and sparse spatial journal merging.
+
+### Full wire-tick grouped scatter
+
+TIDE_TX_GROUPED_SCATTER=on allows quiet reliable-queue ticks to use scatter across up to 255 globally numbered wire datagrams, split into at most seven GSO messages of at most 40 segments (56,000 payload bytes at 1400 per segment). Intermediate groups have ordinary final-segment padding, not an extra TICK_END. The last group alone carries the real tail. Every group retains the same session, ACK, tick and reliable frontier. The complete ordered range partition is validated before any group is enqueued. Existing fallback remains for wire overflow, due reliable bytes, unsupported tail or excessive fragmentation. This does not extend the u8 protocol ceiling or eliminate the contiguous reliable-prefix fallback.
+
+An aligned portion of the publication-owned common prefix is used directly, and the remainder is prepared by the existing frame cache and full-plan memo. On cache hits the group refers to immutable shared frame payloads rather than reconstructing the suffix. Prefix and suffix remain in exact ordinal order. A nonaligned residual prefix goes through the suffix; small unaligned prefixes can still use the earlier common-prefix path. Misses use immutable snapshot ranges. Up to 128 coalesced suffix ranges per group, versus 32 ordinary compact ranges; widened runs are retained in pooled plans, and reverse-ring byte accounting includes their capacity. Group preflight scratch is producer-local and reusable. The iovec bound is 250 per group. No packet payload copy is required on the raw or shared scatter path; the existing two-hit cache admission may copy a new shared block once and kernel fallback may materialize a group.
+
+### Sparse journal ordering
+
+TIDE_FAN_SPATIAL_DELTA=on merges sorted new/relocated jobs with the existing Morton order after removing stale keys. It uses the complete spatial journal only when the consumer's prior epoch agrees, worker count is unchanged, and the journal contains at most one eighth of the old live job count. Otherwise retain the complete radix rebuild. This is exact O(N + k log k) merging for sparse changes, with a heuristic crossover, not a promise that it always beats two radix passes. Minimax contiguous scheduling remains enabled.
+
+### Local verification
+
+~~~sh
+git switch optimization
+git pull --ff-only origin optimization
+cargo check --locked -p tide-server
+cargo test --release -p tide-server grouped_scatter_
+cargo test --release -p tide-server sparse_spatial_delta
+cargo test --release -p tide-server event_indexed_schedule
+cargo test --release -p tide-server common_prefix_
+cargo test --release -p tide-server bulk_union_
+(cd verified && lean Fanout.lean)
+python3 tools/bench.py --self-test
+~~~
+
+After building, compare threshold, threshold-async-active, threshold-inline-active and threshold-legacy without forcing a common --senders value. Isolated ablations are threshold-active-no-grouped and threshold-active-no-delta. The active 6/0 worker choice is not validated against the official runner. The new proof lemmas cover ordered prefix partition, global/local wire index bounds, GSO size bound, all-known membership union and changed-slot exclusivity. They are models, not a proof of the full Rust/Lean refinement. The editing agent performed source/registry review only; no Cargo, Lean or performance tests executed.
