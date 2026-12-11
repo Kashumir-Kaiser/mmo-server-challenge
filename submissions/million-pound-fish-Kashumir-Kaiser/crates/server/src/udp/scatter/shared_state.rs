@@ -258,6 +258,10 @@ struct Entry{key:BlockKey,body:Option<Arc<FrameBlock>>,checked:u64}
 pub(in crate::udp) struct SharedBody{blocks:Vec<Arc<FrameBlock>>,fresh_headers:bool}
 impl SharedBody{
     pub(super) fn fresh_headers(&self)->bool{self.fresh_headers}
+    // Only the immutable record bytes, never a cached tick/header or padding.
+    pub(super) fn payload(&self,index:usize)->&[u8]{
+        let block=&self.blocks[index];&block.bytes[STATE_HEADER..block.len]
+    }
     pub(super) fn parts<'a>(&'a self,headers:&'a Plan,tail:&'a[u8],mut emit:impl FnMut(&'a[u8])){
         for i in 0..headers.segs{
             let block=self.blocks.get(i);
