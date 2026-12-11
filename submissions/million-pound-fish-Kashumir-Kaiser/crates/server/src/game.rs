@@ -1962,8 +1962,8 @@ mod tests {
             g.force_tile_preparation(true);g.force_state_count(true);
             assert!(g.force_membership("mask"));g.force_partial_reuse();
         }
-        a.force_geometry_delta(false);a.force_bulk_replay(false);
-        b.force_geometry_delta(true);b.force_bulk_replay(true);
+        a.force_geometry_delta(false);a.force_bulk_replay(false);a.force_tile_extent_delta(false);
+        b.force_geometry_delta(true);b.force_bulk_replay(true);b.force_tile_extent_delta(true);
         let mut va:Vec<_>=(0..16).map(|_|View::default()).collect();
         let mut vb:Vec<_>=(0..16).map(|_|View::default()).collect();
         for tick in 0..36u32{
@@ -1993,6 +1993,7 @@ mod tests {
             }
         }
         assert!(b.geometry_delta_publications()>0);
+        assert!(b.tile_extent_rows_scanned()<a.tile_extent_rows_scanned());
         assert!(vb.iter().map(|v|v.reuse_hits).sum::<usize>()>0);
     }
 
