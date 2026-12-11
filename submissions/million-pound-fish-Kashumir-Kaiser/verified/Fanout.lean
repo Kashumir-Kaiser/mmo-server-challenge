@@ -1284,7 +1284,7 @@ def inlineSource {α : Type} (bank : Option α) (source : α) : α :=
 theorem inline_source_equal {α : Type} (bank : Option α) (source : α)
     (compatible : ∀ saved, bank = some saved → saved = source) :
     inlineSource bank source = source := by
-  cases h : bank with
+  cases bank with
   | none => rfl
   | some saved => exact compatible saved rfl
 
