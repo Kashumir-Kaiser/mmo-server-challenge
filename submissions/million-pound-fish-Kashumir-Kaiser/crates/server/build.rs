@@ -92,6 +92,12 @@ fn main(){
     for s in list(&town["shoreFishing"]){
         let (x,y)=pair(s);cell_rect(&mut m,0,fish,x,y,x,y);
     }
+    for s in list(&town["coastAccess"]){
+        let (x,y)=pair(s);
+        let layer=integer(&s[4]) as usize;
+        assert!(matches!(layer,0|3));
+        cell_rect(&mut m,layer,fish,x,y,x,y);
+    }
     for s in list(&islands){
         let (x,y,e)=(integer(&s["cx"]),integer(&s["cy"]),integer(&s["edge"]));
         circle(&mut m,3,shop,(x+6,y-2),39);

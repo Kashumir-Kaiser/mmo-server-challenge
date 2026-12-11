@@ -95,7 +95,26 @@ def terrain(x, y):
     return 6 if (x-ABYSS_X)**2+(y-ABYSS_Y)**2 <= ABYSS_RADIUS**2 else 2
 
 rows = [''.join(format(terrain(x, y), 'X') for x in range(400)) for y in range(400)]
-(root / 'terrain.txt').write_text('free 1\nhotspot 1\n' + '\n'.join(rows) + '\n')
+# Keep the authored collision/visual masks as the source of truth. Widen
+# surface connectivity only at actual walkable coastlines; no structures,
+# reefs, mountains, or deep-diving requirements are removed.
+base = [[int(c,16) for c in row] for row in rows]
+surface = [row[:] for row in base]
+coast_access = []
+def surface_water(x,y):
+    return 0 <= x < 400 and 0 <= y < 400 and base[y][x] & 2 and not base[y][x] & 9
+for y in range(400):
+    for x in range(400):
+        m = base[y][x]
+        layer = 0 if m & 1 else 3 if m & 8 else -1
+        if layer < 0: continue
+        directions = [(u,v) for u,v in ((1,0),(0,1),(-1,0),(0,-1)) if surface_water(x+u,y+v)]
+        if not directions: continue
+        u,v = next(((u,v) for u,v in directions if surface_water(x+2*u,y+2*v)), directions[0])
+        coast_access.append([x,y,u,v,layer])
+        surface[y][x] |= 2
+surface_rows = [''.join(format(c,'X') for c in row) for row in surface]
+(root / 'terrain.txt').write_text('free B\nhotspot B\n' + '\n'.join(surface_rows) + '\n')
 
 # Rebuild the shared shore fishing list whenever geometry changes. Casts
 # require two adjacent open-water cells, away from ferry and slip channels.
@@ -114,6 +133,7 @@ for y in range(244,399):
             return sum(open_water(a,b) for a,b in ((x+2*u-v,y+2*v+u),(x+2*u+v,y+2*v-u),(x+3*u,y+3*v)))
         u,v=max(directions,key=score)
         shore.append([x,y,u,v])
-if TOWN.get('shoreFishing') != shore:
+if TOWN.get('shoreFishing') != shore or TOWN.get('coastAccess') != coast_access:
     TOWN['shoreFishing'] = shore
+    TOWN['coastAccess'] = coast_access
     (root / 'web' / 'starter-town.json').write_text(json.dumps(TOWN,ensure_ascii=False,separators=(',',':'))+'\n')

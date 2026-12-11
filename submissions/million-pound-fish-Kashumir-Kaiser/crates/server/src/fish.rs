@@ -30,7 +30,7 @@ impl Place {
         crate::harbor::port_at(self.x,self.y,self.layer)
     }
     fn dock(self) -> bool {
-        if self.layer==3 {return crate::harbor::central_pier(self.x,self.y);}
+        if self.layer==3 {return crate::harbor::central_fishing_spot(self.x,self.y);}
         self.layer==0&&crate::harbor::fishing_spot(self.x,self.y)
     }
 }
@@ -1642,9 +1642,13 @@ impl Fishery {
     pub fn role(&self, id: u32) -> u8 {
         self.roles.get(&id).map_or(0, |m| m.1)
     }
-    pub fn boat(&self, id: u32) -> bool {
+    #[cfg(test)]
+    pub fn boat(&self, id:u32)->bool{self.tokens.get_slot(&id).is_some()}
+    // The first-catch tutorial is still a progression milestone, not a
+    // surface-transport entitlement. Keep the advanced gates independent.
+    fn licensed(&self,id:u32)->bool{
         self.tokens.get_slot(&id).map(|slot| &self.accounts.rows[slot])
-            .is_some_and(|g| g.first_fish == FirstFish::Complete)
+            .is_some_and(|g|g.first_fish==FirstFish::Complete)
     }
     #[cfg(test)]
     pub fn deep(&self, id: u32) -> bool {
@@ -1662,8 +1666,7 @@ impl Fishery {
         let role=self.role(id);
         let Some(slot)=self.tokens.get_slot(&id)else{return (id,role,false,false,false);};
         let g=&self.accounts.rows[slot];
-        let boat=g.first_fish==FirstFish::Complete;
-        (id,role,boat,boat&&g.blank>0,g.ferry_ticket.is_some())
+        (id,role,true,g.first_fish==FirstFish::Complete&&g.blank>0,g.ferry_ticket.is_some())
     }
     // Both live session entries already carry the append-only account
     // row. Only the original token strings are used for ignore matching;
@@ -1849,7 +1852,7 @@ impl Fishery {
             regional_parts: g.regional_parts, blueprints: g.blueprints,
             fittings: g.fittings.owned(), fitting: g.fittings.equipped(),
             kit: g.tackle.snapshot(g.progression.rank), refine: g.tackle.refinement_snapshot(),
-            boat: g.first_fish==FirstFish::Complete, deep: g.first_fish==FirstFish::Complete&&g.blank>0,
+            boat: true, deep: g.first_fish==FirstFish::Complete&&g.blank>0,
             ferry_fare: crate::harbor::FERRY_FARE, ferry_order: g.ferry_order, ferry_ticket: g.ferry_ticket,
             cash: g.cash, material: g.material, blank: g.blank, line: g.line,
             count: g.bag.len(), fish: g.bag.last(), finish: g.craft.map(|v|v.1),
@@ -2332,7 +2335,7 @@ impl Fishery {
                 }
                 if !write{return self.guild_state(id,Some(request),None);}
                 if !place.still||self.roles.contains_key(&id){return self.guild_state(id,Some(request),Some("Stand still outside fishing to manage your guild."));}
-                let licensed=self.boat(id);
+                let licensed=self.licensed(id);
                 // Decline or leave is allowed even after a developer license reset.
                 if !licensed&&!matches!(&action,Action::GuildAnswer{accept:false,..}|Action::GuildManage{operation:crate::party::Manage::Leave,..}){
                     return self.guild_state(id,Some(request),Some("Earn the skiff license first."));
@@ -2343,7 +2346,7 @@ impl Fishery {
                         self.guild_result(id,request,result,"Guild founded.");
                     }
                     Action::GuildInvite{guild,revision,target,..}=>{
-                        let result=if target==id||!self.can_invite(id,target,tick)||!target_place.is_some_and(|p|p.near(place))||!self.boat(target){
+                        let result=if target==id||!self.can_invite(id,target,tick)||!target_place.is_some_and(|p|p.near(place))||!self.licensed(target){
                             Err("Invite a licensed angler within 40 world units on the same layer.")
                         }else if let Some(key)=self.tokens.get(&target){
                             self.guilds.invite(&self.tokens[&id],guild,revision,key,target,id,tick)
@@ -3001,9 +3004,6 @@ impl Fishery {
                 }
                 let fare=crate::harbor::fare(destination);
                 let g = &mut self.accounts.rows[self.tokens.slot(&id)];
-                if g.first_fish != FirstFish::Complete {
-                    return self.notice(id, "Ferry: Complete the village first-fish quest before leaving.");
-                }
                 if g.ferry_ticket.is_some(){
                     self.inventory(id);
                     return self.notice(id,"Ferry: Resume or discard your existing ticket first.");
@@ -4496,7 +4496,7 @@ mod tests {
             }
             let g=&game.accounts[&key];
             let quests=g.master_quests.snapshot(g.quest_gear());
-            let reference=json!({"type":"inventory","quest":g.first_fish,"school_quests":&quests[..crate::quest::BASE_COUNT],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":g.first_fish==FirstFish::Complete,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)});
+            let reference=json!({"type":"inventory","quest":g.first_fish,"school_quests":&quests[..crate::quest::BASE_COUNT],"training_unlocks":g.master_quests.unlocks(),"boss_permits":g.master_quests.permits(),"boss_cleared":g.bosses.cleared(),"boss_ready":g.bosses.ready(),"supply_orders":g.supply_orders,"learned_skills":g.learned_skills(),"skill_slots":g.skill_loadout.slots(),"species_seen":g.species_seen,"regional_parts":g.regional_parts,"blueprints":g.blueprints,"fittings":g.fittings.owned(),"fitting":g.fittings.equipped(),"kit":g.tackle.snapshot(g.progression.rank),"refine":g.tackle.refinement_snapshot(),"boat":true,"deep":g.first_fish==FirstFish::Complete&&g.blank>0,"ferry_fare":crate::harbor::FERRY_FARE,"ferry_order":g.ferry_order,"ferry_ticket":g.ferry_ticket,"cash":g.cash,"material":g.material,"blank":g.blank,"line":g.line,"count":g.bag.len(),"fish":g.bag.last(),"finish":g.craft.map(|v|v.1)});
             let extra=json!({"type":"tide_contracts","rows":&quests[crate::quest::BASE_COUNT..]});
             game.out.clear();game.inventory(1);
             assert_eq!(game.out[0],(1,extra));assert_eq!(game.out[1],(1,reference));
@@ -4937,7 +4937,7 @@ mod tests {
         let head=Place{x:9437.5,y:7712.5,..starter};
         game.act(1,head,None,Action::Resume{token:None},tick,false,&mut rng);
         let key=game.tokens[&1].clone();
-        assert!(!game.boat(1));assert_eq!(game.accounts[&key].cash,0);
+        assert!(game.boat(1));assert_eq!(game.accounts[&key].cash,0);
         game.act(1,head,None,Action::FirstFish{turn_in:false},tick,false,&mut rng);
         acceptance_solo_catch(&mut game,1,starter,Action::Cast,0,&mut tick,&mut rng);
         game.act(1,head,None,Action::FirstFish{turn_in:true},tick,false,&mut rng);
@@ -7813,11 +7813,20 @@ mod tests {
         let finish=|order,cancel|Action::FinishTravel{order,cancel};
         game.act(1,captain,None,buy(1,0),0,false,&mut rng);
         let token=game.tokens[&1].clone();
-        assert!(!game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&token].ferry_ticket,None);
+        assert!(game.boat(1));assert!(!game.deep(1));assert_eq!(game.accounts[&token].ferry_ticket,None);
+        // A fresh account can travel without tutorial completion, if it
+        // can afford the passage. Preserve the separate paid-ferry rules.
+        game.accounts.get_mut(&token).unwrap().cash=25;
+        game.act(1,captain,None,buy(1,0),0,false,&mut rng);
+        assert_eq!(game.accounts[&token].ferry_ticket,Some(1));
+        game.act(1,captain,None,finish(1,true),0,false,&mut rng);
+        assert_eq!(game.accounts[&token].cash,0);
+        // Reset only the test order cursor for the original idempotence cases.
+        game.accounts.get_mut(&token).unwrap().ferry_order=0;
         game.act(1,head,None,Action::FirstFish{turn_in:false},1,false,&mut rng);
         game.act(1,dock(),None,Action::Cast,2,false,&mut rng);
         let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));
-        game.resolve(1,20,&mut rng);assert!(!game.boat(1));
+        game.resolve(1,20,&mut rng);assert!(game.boat(1));
         game.act(1,head,None,Action::FirstFish{turn_in:true},21,false,&mut rng);
         assert!(game.boat(1));assert!(!game.deep(1));
         game.act(1,captain,None,buy(1,0),22,false,&mut rng);assert_eq!(game.accounts[&token].ferry_ticket,None);
@@ -7943,14 +7952,14 @@ mod tests {
         assert_eq!(game.accounts[&key].supplies.snapshot().stock,[0;crate::supplies::COUNT]);
         assert_eq!(game.accounts[&key].progression.school_xp,[0;4]);assert_eq!(game.accounts[&key].progression.technique_xp,[0;crate::skills::COUNT]);
         game.act(1,dock(),None,Action::DevPreset{preset:Preset::Fresh},3,false,&mut rng);
-        assert!(!game.boat(1));assert_eq!(game.accounts[&key].cash,0);
+        assert!(game.boat(1));assert_eq!(game.accounts[&key].cash,0);
         game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},4,false,&mut rng);
-        assert!(!game.boat(2));assert_eq!(game.accounts[&key].cash,0);
+        assert!(game.boat(2));assert_eq!(game.accounts[&key].cash,0);
         game.act(2,dock(),None,Action::DevPreset{preset:Preset::Everything},5,false,&mut rng);
         assert!(game.deep(2));assert_eq!(game.accounts[&key].bag.len(),crate::species::COUNT);
         let mut normal=Fishery::default();
         normal.act(1,dock(),None,Action::DevPreset{preset:Preset::Everything},0,false,&mut rng);
-        assert!(!normal.boat(1));assert_eq!(normal.accounts[&normal.tokens[&1]].cash,0);
+        assert!(normal.boat(1));assert_eq!(normal.accounts[&normal.tokens[&1]].cash,0);
     }
     #[cfg(feature="devtools")]
     #[test]
@@ -8023,8 +8032,8 @@ mod tests {
         }
     }
     #[test]
-    fn extended_pier_is_fishable_but_boarding_slip_is_not() {
-        for (x,y,valid) in [(9675.,7625.,true),(9812.5,7637.5,true),(9824.9,7649.9,true),(9825.,7637.5,false),(9812.5,7662.5,false),(9712.5,8262.5,false)] {assert_eq!(Place{x,y,..dock()}.dock(),valid);}
+    fn shore_pier_and_launch_cells_are_fishable() {
+        for (x,y,valid) in [(9675.,7625.,true),(9812.5,7637.5,true),(9824.9,7649.9,true),(9825.,7637.5,false),(9812.5,7662.5,true),(9712.5,8262.5,true)] {assert_eq!(Place{x,y,..dock()}.dock(),valid);}
         let mut g = Fishery::default();
         let mut rng = SplitMix64(42);
         g.act(1, Place { x: 9812.5, ..dock() }, None, Action::Cast, 0, false, &mut rng);

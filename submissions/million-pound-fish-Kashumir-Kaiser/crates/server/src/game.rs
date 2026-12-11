@@ -898,7 +898,7 @@ impl World {
             role: 0,
             armed: false,
             dir: (0., 0.),
-            boat: false,
+            boat: true,
             deep: false,
             ferry: false,
             #[cfg(feature="devtools")]
