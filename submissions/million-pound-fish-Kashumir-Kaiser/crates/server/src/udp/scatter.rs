@@ -638,6 +638,9 @@ impl CompactPlan {
         self.wide_runs.clear();self.wire_first=0;self.wire_count=0;
     }
     pub(super) fn total(&self)->usize{self.layout.total}
+    pub(super) fn retained_capacity(&self)->usize{
+        std::mem::size_of::<Self>()+self.wide_runs.capacity()*std::mem::size_of::<(u32,u32)>()
+    }
     pub(super) fn rearm_headers(&self,bank:&mut Plan){
         let data_only=self.prefix.is_none()&&self.shared.as_ref().is_some_and(|body|!body.fresh_headers());
         bank.rearm(self.hdr,self.layout,data_only);self.wire_headers(bank);
