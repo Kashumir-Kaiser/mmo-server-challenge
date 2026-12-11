@@ -81,6 +81,7 @@ struct UdpTuning {
     snapshot_move:bool,
     iov_reuse:bool,
     header_reuse:bool,
+    reliable_meta_pool:bool,
     tx_desc:TxDescMode,
     shared_gso:bool,
     batch_classify:bool,
@@ -157,6 +158,7 @@ impl UdpTuning {
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
             header_reuse:flag("TIDE_TX_HEADER_REUSE"),
+            reliable_meta_pool:flag("TIDE_TX_REL_META_POOL"),
             tx_desc:TxDescMode::configured(),
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
             batch_classify:flag("TIDE_TX_BATCH_CLASSIFY"),
@@ -4935,7 +4937,7 @@ pub(crate) fn send_tick(
             if options.queued_scatter {
                 // The same authoritative reliable prefix is already
                 // encoded. Admission does not modify it on failure.
-                if let Some(plan)=scatter::ReliablePlan::new(&mut pk,snapshot,runs,tick,state_count,unrel){
+                if let Some(plan)=scatter::ReliablePlan::new_configured(&mut pk,snapshot,runs,tick,state_count,unrel,s.sock,options.reliable_meta_pool){
                     drop(st);
                     let total=plan.total as u64;
                     let segs=plan.segs;
