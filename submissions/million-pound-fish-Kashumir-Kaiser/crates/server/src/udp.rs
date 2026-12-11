@@ -4764,8 +4764,12 @@ pub(crate) fn send_tick(
             let ready = eligible && TX.with(|tx| tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count));
             if sampled && eligible {
                 let prepare_ns = prepare_start.unwrap().elapsed().as_nanos();
-                let (hits,blocks,private_so_far) = TX.with(|tx| tx.borrow().shared_state.sampled_blocks());
-                eprintln!("udp_plan_sample tick={tick} session={} ready={ready} resident_blocks={hits} inspected_blocks={blocks} private_blocks_this_worker_tick={private_so_far} eligibility_and_prepare_ns={prepare_ns}",s.id);
+                let (hits,blocks,private_so_far,memo_hit) = TX.with(|tx| {
+                    let tx=tx.borrow();
+                    let (hits,blocks,private_so_far)=tx.shared_state.sampled_blocks();
+                    (hits,blocks,private_so_far,tx.shared_state.sampled_memo_hit())
+                });
+                eprintln!("udp_plan_sample tick={tick} session={} ready={ready} memo_hit={memo_hit} resident_blocks={hits} inspected_blocks={blocks} private_blocks_this_worker_tick={private_so_far} eligibility_and_prepare_ns={prepare_ns}",s.id);
             }
             if ready {
                 if let Some(st)=st.as_mut(){
