@@ -4009,6 +4009,17 @@ impl Worker {
 mod tests {
     use super::*;
     #[test]
+    fn untouched_worker_cleanup_never_starts_fishery(){
+        let mut worker=Worker::new(0x67_31);
+        assert!(worker.send.is_none()&&worker.receive.is_none());
+        worker.push(Input::Leave(111));
+        worker.push(Input::Disconnect(111));
+        worker.flush(44);
+        assert!(worker.reply().is_none());
+        assert!(worker.inputs.is_empty());
+        assert!(worker.send.is_none()&&worker.receive.is_none());
+    }
+    #[test]
     fn inline_invitations_match_hash_through_expiry_promotion_and_replacement() {
         let mut rng=SplitMix64(617);
         for n in [4u32,5,32] {
