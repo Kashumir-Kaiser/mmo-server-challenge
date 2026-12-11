@@ -6413,7 +6413,7 @@ mod packing_tests {
     }
     #[test]
     fn owned_reliable_common_prefix_matches_general_packer_at_boundaries(){
-        use tide::proto::S_TICK_END;
+        use tide::proto::{begin,end,Put,S_TICK_END};
         let records:Vec<[u8;13]>=(0..630usize).map(|i|
             std::array::from_fn(|j|((i*37+j*19)%251) as u8)).collect();
         let hdr=(7u32,19u32,77u32,31u32);
