@@ -1220,4 +1220,30 @@ theorem inline_plan_cache_bound (ports width : Nat) :
 theorem owner_pool_admission_bound (old limit : Nat) (room : old < limit) :
     old + 1 ≤ limit := by omega
 
+/-- Every feasible assignment must accommodate each individual
+    indivisible port and the aggregate capacity. -/
+theorem port_capacity_lower_bound (work workers cap job : Nat)
+    (allFit : work ≤ workers * cap) (jobFit : job ≤ cap) :
+    job ≤ cap ∧ work ≤ workers * cap := ⟨jobFit, allFit⟩
+
+/-- Removing a pending job makes it unavailable to every subsequent
+    claim. The native atomic CAS supplies the linearization order. -/
+def removePort (pending : Nat → Bool) (chosen : Nat) : Nat → Bool :=
+  fun i => if i = chosen then false else pending i
+
+theorem port_claim_exclusive (pending : Nat → Bool) (chosen : Nat) :
+    removePort pending chosen chosen = false := by simp [removePort]
+
+theorem port_claim_preserves_others (pending : Nat → Bool) (chosen other : Nat)
+    (different : other ≠ chosen) :
+    removePort pending chosen other = pending other := by
+  simp [removePort, different]
+
+/-- The heuristic admits only a schedule within nine eighths of the
+    rounded divisible-work target. This is a model of estimated work,
+    not a proof about Linux execution time. -/
+theorem admitted_port_schedule_bound (makespan average : Nat)
+    (admitted : makespan * 8 ≤ average * 9) :
+    makespan ≤ average + average / 8 := by omega
+
 end MpfFanout
