@@ -4106,7 +4106,7 @@ mod send_batch_tests {
         let other=Arc::new(vec![[19u8;13];4]);
         let tail=[1,0,tide::proto::S_TICK_END];
         let runs=[0..4];
-        let layout=scatter::Layout::new(4,&runs,&tail).unwrap();
+        let layout=scatter::Layout::test_single(4,&tail);
         assert_eq!(layout.segs,1);
         let mut sources=scatter::InlineSources::default();
         let mut q=Vec::new();let mut expected=Vec::new();
