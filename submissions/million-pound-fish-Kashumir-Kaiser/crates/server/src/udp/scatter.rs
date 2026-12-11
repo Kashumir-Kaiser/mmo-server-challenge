@@ -561,12 +561,50 @@ impl ReliablePlan {
 // Keep full session, ACK, tick and reliable frontier values. The u32
 // range endpoints are used only after checked conversion; otherwise
 // the existing full-width plan is selected. No new population limit.
+// Inline workers own their entire synchronous queue until flush_all.
+// One Arc per distinct source in the normal publication is sufficient.
+// Mismatching sources remain individually owned, including all async
+// plans. Local tokens are identities only, never dereferenced pointers.
+#[derive(Default)]
+pub(super) struct InlineSources{
+    records:Option<Arc<Vec<[u8;RECORD]>>>,
+    prefix:Option<Arc<Vec<u8>>>,
+}
+impl InlineSources{
+    pub(super) fn clear(&mut self){self.records=None;self.prefix=None;}
+}
+enum Source<T>{
+    Owned(Arc<T>),
+    Local(usize),
+}
+impl<T> Source<T>{
+    fn acquire(owner:&Arc<T>,bank:Option<&mut Option<Arc<T>>>)->Self{
+        if let Some(bank)=bank{
+            if bank.is_none(){*bank=Some(Arc::clone(owner));}
+            if bank.as_ref().is_some_and(|saved|Arc::ptr_eq(saved,owner)){
+                return Self::Local(Arc::as_ptr(owner) as usize);
+            }
+        }
+        Self::Owned(Arc::clone(owner))
+    }
+    fn resolve<'a>(&'a self,bank:Option<&'a Arc<T>>)->&'a T{
+        match self{
+            Self::Owned(owner)=>owner.as_ref(),
+            Self::Local(identity)=>{
+                let owner=bank.expect("inline scatter source must remain live until queue flush");
+                assert_eq!(Arc::as_ptr(owner) as usize,*identity,"inline scatter source mismatch");
+                owner.as_ref()
+            }
+        }
+    }
+}
+
 pub(super) struct CompactPlan {
     hdr:(u32,u32,u32,u32),
     layout:Layout,
-    records:Option<Arc<Vec<[u8;RECORD]>>>,
+    records:Option<Source<Vec<[u8;RECORD]>>>,
     shared:Option<Arc<shared_state::SharedBody>>,
-    prefix:Option<(Arc<Vec<u8>>,usize,usize)>,
+    prefix:Option<(Source<Vec<u8>>,usize,usize)>,
     wide_runs:Vec<(u32,u32)>,
     wire_first:u8,
     wire_count:u8,
@@ -586,8 +624,14 @@ impl CompactPlan {
         runs.len()<=MAX_RUNS&&tail.len()<=QUEUED_TAIL&&
             runs.iter().all(|r|r.start<=r.end&&u32::try_from(r.end).is_ok())
     }
+    #[cfg(test)]
     pub(super) fn fill(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
                         records:&Arc<Vec<[u8;RECORD]>>,runs:&[Range<usize>],tail:&[u8]){
+        self.fill_in(hdr,layout,records,runs,tail,None);
+    }
+    pub(super) fn fill_in(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
+                        records:&Arc<Vec<[u8;RECORD]>>,runs:&[Range<usize>],tail:&[u8],
+                        sources:Option<&mut InlineSources>){
         assert!(Self::fits(runs,tail));
         debug_assert!(self.records.is_none()&&self.shared.is_none());
         self.hdr=hdr;self.layout=layout;
@@ -598,7 +642,7 @@ impl CompactPlan {
         self.run_count=runs.len() as u8;
         self.tail[..tail.len()].copy_from_slice(tail);
         self.tail_len=tail.len() as u8;
-        self.records=Some(Arc::clone(records));
+        self.records=Some(Source::acquire(records,sources.map(|s|&mut s.records)));
     }
     pub(super) fn fill_shared(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
                               shared:Arc<shared_state::SharedBody>,tail:&[u8]){
@@ -621,24 +665,37 @@ impl CompactPlan {
         (rows==0).then_some(used)
     }
     pub(super) fn suffix_scratch()->[Range<usize>;MAX_RUNS]{std::array::from_fn(|_|0..0)}
+    #[cfg(test)]
     pub(super) fn fill_prefix(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
         records:&Arc<Vec<[u8;RECORD]>>,suffix:&[Range<usize>],tail:&[u8],
         owner:&Arc<Vec<u8>>,start:usize,rows:usize){
-        self.fill(hdr,layout,records,suffix,tail);
-        self.prefix=Some((Arc::clone(owner),start,rows*RECORD));
+        self.fill_prefix_in(hdr,layout,records,suffix,tail,owner,start,rows,None);
+    }
+    pub(super) fn fill_prefix_in(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
+        records:&Arc<Vec<[u8;RECORD]>>,suffix:&[Range<usize>],tail:&[u8],
+        owner:&Arc<Vec<u8>>,start:usize,rows:usize,mut sources:Option<&mut InlineSources>){
+        self.fill_in(hdr,layout,records,suffix,tail,sources.as_deref_mut());
+        self.prefix=Some((Source::acquire(owner,sources.map(|s|&mut s.prefix)),start,rows*RECORD));
     }
     // Global wire numbering is independent of local GSO group size.
     // All shared suffix bodies start on a full STATE-frame boundary.
+    #[cfg(test)]
     pub(super) fn fill_group(&mut self,hdr:(u32,u32,u32,u32),group:&ScatterGroup,wire:usize,
         records:&Arc<Vec<[u8;RECORD]>>,tail:&[u8],prefix:Option<(&Arc<Vec<u8>>,usize)>,
         body:Option<Arc<shared_state::SharedBody>>){
+        self.fill_group_in(hdr,group,wire,records,tail,prefix,body,None);
+    }
+    pub(super) fn fill_group_in(&mut self,hdr:(u32,u32,u32,u32),group:&ScatterGroup,wire:usize,
+        records:&Arc<Vec<[u8;RECORD]>>,tail:&[u8],prefix:Option<(&Arc<Vec<u8>>,usize)>,
+        body:Option<Arc<shared_state::SharedBody>>,mut sources:Option<&mut InlineSources>){
         debug_assert!(self.records.is_none()&&self.shared.is_none()&&self.prefix.is_none());
         self.hdr=hdr;self.layout=group.layout;
         self.wire_first=group.first as u8;self.wire_count=wire as u8;
         self.tail[..tail.len()].copy_from_slice(tail);self.tail_len=tail.len() as u8;
         if group.prefix_rows!=0{
             let (owner,start)=prefix.expect("validated publication prefix");
-            self.prefix=Some((Arc::clone(owner),start+group.prefix_offset*RECORD,group.prefix_rows*RECORD));
+            self.prefix=Some((Source::acquire(owner,sources.as_deref_mut().map(|s|&mut s.prefix)),
+                start+group.prefix_offset*RECORD,group.prefix_rows*RECORD));
         }
         if let Some(body)=body{self.shared=Some(body);return;}
         let runs=group.runs();
@@ -648,7 +705,7 @@ impl CompactPlan {
         }else{
             self.wide_runs.extend(runs.iter().map(|r|(r.start as u32,r.end as u32)));
         }
-        self.records=Some(Arc::clone(records));
+        self.records=Some(Source::acquire(records,sources.map(|s|&mut s.records)));
     }
     fn wire_headers(&self,bank:&mut Plan){
         if self.wire_count!=0{
@@ -677,10 +734,14 @@ impl CompactPlan {
         }else{Plan::from_layout(self.hdr,self.layout)};
         self.wire_headers(&mut bank);bank
     }
+    #[cfg(test)]
     pub(super) fn parts<'a>(&'a self,headers:&'a Plan,emit:impl FnMut(&'a[u8])){
+        self.parts_in(headers,None,emit);
+    }
+    pub(super) fn parts_in<'a>(&'a self,headers:&'a Plan,sources:Option<&'a InlineSources>,emit:impl FnMut(&'a[u8])){
         if let Some(shared)=&self.shared{
             if let Some((owner,start,len))=&self.prefix{
-                let mut prefix=&owner[*start..*start+*len];
+                let mut prefix=&owner.resolve(sources.and_then(|s|s.prefix.as_ref()))[*start..*start+*len];
                 let mut block=0;
                 let mut emit=emit;
                 for i in 0..headers.segs{
@@ -704,11 +765,12 @@ impl CompactPlan {
             }else{shared.parts(headers,&self.tail[..self.tail_len as usize],emit);}
             return;
         }
-        let records=self.records.as_ref().expect("live compact scatter");
+        let records=self.records.as_ref().expect("live compact scatter")
+            .resolve(sources.and_then(|s|s.records.as_ref()));
         let ranges=if self.wide_runs.is_empty(){&self.runs[..self.run_count as usize]}else{self.wide_runs.as_slice()};
         let runs=ranges.iter().map(|&(start,end)|start as usize..end as usize);
         if let Some((owner,start,len))=&self.prefix{
-            let mut prefix=&owner[*start..*start+*len];
+            let mut prefix=&owner.resolve(sources.and_then(|s|s.prefix.as_ref()))[*start..*start+*len];
             let mut spans=runs.filter(|r|!r.is_empty());
             let mut run=spans.next();
             let mut emit=emit;
@@ -732,10 +794,12 @@ impl CompactPlan {
             debug_assert!(prefix.is_empty()&&run.is_none());
         }else{headers.parts(records,runs,&self.tail[..self.tail_len as usize],emit);}
     }
-    pub(super) fn materialize(&self)->Vec<u8>{
+    #[cfg(test)]
+    pub(super) fn materialize(&self)->Vec<u8>{self.materialize_in(None)}
+    pub(super) fn materialize_in(&self,sources:Option<&InlineSources>)->Vec<u8>{
         let headers=self.headers();
         let mut buf=Vec::with_capacity(self.layout.total);
-        self.parts(&headers,|part|buf.extend_from_slice(part));
+        self.parts_in(&headers,sources,|part|buf.extend_from_slice(part));
         debug_assert_eq!(buf.len(),self.layout.total);
         buf
     }
@@ -796,6 +860,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn inline_source_bank_reuses_one_owner_and_preserves_packet_bytes(){
+        let rows=Arc::new((0..1200).map(|i|[i as u8;RECORD]).collect::<Vec<_>>());
+        let runs=[0..200,250..450,500..900];let count=800;
+        let tail=[1,0,S_TICK_END];let layout=Layout::for_count(count,&tail).unwrap();
+        let prefix_rows=FIT;
+        let mut bytes=vec![0x77;17];
+        for row in runs.iter().flat_map(|r|r.clone()).take(prefix_rows){bytes.extend_from_slice(&rows[row]);}
+        let prefix=Arc::new(bytes);
+        let mut suffix=CompactPlan::suffix_scratch();
+        let used=CompactPlan::prefix_suffix(&runs,prefix_rows,&mut suffix).unwrap();
+        let mut sources=InlineSources::default();
+        let mut pending=Vec::new();
+        for i in 0..64u32{
+            let hdr=(i+1,i+2,42,i+3);
+            let mut plan=CompactPlan::default();
+            plan.fill_prefix_in(hdr,layout,&rows,&suffix[..used],&tail,&prefix,17,prefix_rows,Some(&mut sources));
+            let expected=Packer::new(Vec::new(),hdr).finish_tick_mode(&rows,&runs,hdr.2,count,&tail,false,false,false).0;
+            assert_eq!(plan.materialize_in(Some(&sources)),expected);
+            pending.push((plan,expected));
+        }
+        assert_eq!(Arc::strong_count(&rows),2);
+        assert_eq!(Arc::strong_count(&prefix),2);
+        // The bank must never be overwritten while a local token exists.
+        let different=Arc::new(vec![[99;RECORD];rows.len()]);
+        let mut fallback=CompactPlan::default();
+        fallback.fill_in((1,2,42,4),layout,&different,&runs,&tail,Some(&mut sources));
+        assert_eq!(Arc::strong_count(&different),2);
+        assert_eq!(fallback.materialize(),Packer::new(Vec::new(),(1,2,42,4))
+            .finish_tick_mode(&different,&runs,42,count,&tail,false,false,false).0);
+        assert!(std::panic::catch_unwind(||pending[0].0.materialize()).is_err());
+        for (plan,expected) in &mut pending{
+            assert_eq!(plan.materialize_in(Some(&sources)),*expected);
+            plan.reset();
+        }
+        fallback.reset();sources.clear();
+        assert_eq!(Arc::strong_count(&rows),1);
+        assert_eq!(Arc::strong_count(&prefix),1);
+        assert_eq!(Arc::strong_count(&different),1);
+    }
+
+    #[test]
+    fn inline_source_bank_grouped_shared_and_wide_runs_match_owned(){
+        let count=MAX_SEGS*FIT+FIT;
+        let rows=Arc::new((0..count+256).map(|i|[i as u8;RECORD]).collect::<Vec<_>>());
+        let runs=[0..count/2,count/2+3..count+3];
+        let hdr=(1,2,42,4);let tail=[1,0,S_TICK_END];
+        let prefix_rows=FIT;
+        let mut bytes=vec![0x77;11];
+        for row in runs.iter().flat_map(|r|r.clone()).take(prefix_rows){bytes.extend_from_slice(&rows[row]);}
+        let prefix=Arc::new(bytes);
+        let mut groups=ScatterGroups::default();
+        groups.prepare(count,&runs,rows.len(),prefix_rows,&tail).unwrap();
+        let mut sources=InlineSources::default();
+        let mut actual=Vec::new();
+        let expected=Packer::new(Vec::new(),hdr).finish_tick_mode(&rows,&runs,hdr.2,count,&tail,false,false,false).0;
+        for (i,group) in groups.groups().iter().enumerate(){
+            let body=(i==0&&group.suffix_rows()!=0).then(||shared_state::test_body(&rows,group.runs(),hdr.2,group.suffix_rows(),false));
+            let mut plan=CompactPlan::default();
+            plan.fill_group_in(hdr,group,groups.wire,&rows,group.tail(groups.wire,&tail),Some((&prefix,11)),body,Some(&mut sources));
+            actual.extend_from_slice(&plan.materialize_in(Some(&sources)));
+        }
+        assert_eq!(actual,expected);
+        assert_eq!(Arc::strong_count(&rows),2);
+        assert_eq!(Arc::strong_count(&prefix),2);
+        sources.clear();
+        assert_eq!(Arc::strong_count(&rows),1);
+        assert_eq!(Arc::strong_count(&prefix),1);
     }
 
     #[test]
