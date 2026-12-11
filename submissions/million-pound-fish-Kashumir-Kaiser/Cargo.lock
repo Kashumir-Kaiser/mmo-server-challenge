@@ -170,6 +170,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tide-pgo-client"
+version = "0.1.0"
+dependencies = [
+ "mio",
+ "serde_json",
+ "tide",
+]
+
+[[package]]
 name = "tide-server"
 version = "0.1.0"
 dependencies = [
