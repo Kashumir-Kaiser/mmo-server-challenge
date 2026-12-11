@@ -82,6 +82,7 @@ struct UdpTuning {
     iov_reuse:bool,
     header_reuse:bool,
     grouped_scatter:bool,
+    grouped_shape_reuse:bool,
     reliable_meta_pool:bool,
     tx_desc:TxDescMode,
     shared_gso:bool,
@@ -160,6 +161,7 @@ impl UdpTuning {
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
             header_reuse:flag("TIDE_TX_HEADER_REUSE"),
             grouped_scatter:flag("TIDE_TX_GROUPED_SCATTER"),
+            grouped_shape_reuse:flag("TIDE_TX_GROUP_SHAPE_REUSE"),
             reliable_meta_pool:flag("TIDE_TX_REL_META_POOL"),
             tx_desc:TxDescMode::configured(),
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
@@ -4807,7 +4809,7 @@ pub(crate) fn send_tick(
                 });
                 if let Some(wait)=deadline{
                     let mut groups=TX.with(|tx|std::mem::take(&mut tx.borrow_mut().grouped_scratch));
-                    if groups.prepare(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel).is_some(){
+                    if groups.prepare_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
                         if let Some(st)=st.as_mut(){
                             if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
                             if options.resend_hint{st.resend.record(tick,wait);}
