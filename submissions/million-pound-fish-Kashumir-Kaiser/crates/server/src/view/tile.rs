@@ -892,8 +892,9 @@ impl View {
             // shared prefix for each viewer. No new per-view allocation.
             measure_view!(self, cached_run_ns, self.runs.extend_from_slice(common));
             let key=viewer_cell(p.x,p.y);
-            let rows=common.iter().map(|r|r.len()).sum::<usize>();
-            if grid.tile_common_prefix(key,tick).is_some_and(|(_,count)|count==rows){
+            // The plan itself owns both the run list and the byte prefix;
+            // avoid a second O(number of runs) count on every viewer.
+            if let Some((_,rows))=grid.tile_common_prefix(key,tick){
                 self.common_prefix=Some((key,rows));
             }
             if self.tile_sample.is_some() { self.apply_tiles_mode::<COUNT,true,true>(p,cold,grid,tick,pair_start,pairs); }

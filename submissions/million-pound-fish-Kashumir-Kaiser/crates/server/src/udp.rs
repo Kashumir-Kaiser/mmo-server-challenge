@@ -6411,4 +6411,44 @@ mod packing_tests {
         assert_eq!(v.as_ptr(),ptr);
         assert_eq!(v.len(),len);
     }
+    #[test]
+    fn owned_reliable_common_prefix_matches_general_packer_at_boundaries(){
+        use tide::proto::S_TICK_END;
+        let records:Vec<[u8;13]>=(0..630usize).map(|i|
+            std::array::from_fn(|j|((i*37+j*19)%251) as u8)).collect();
+        let hdr=(7u32,19u32,77u32,31u32);
+        let mut tail=Vec::new();
+        let at=begin(&mut tail,S_TICK_END);
+        tail.u32(hdr.2).u32(91).f32(100.25).f32(101.75).u8(0).u8(0);
+        end(&mut tail,at);
+        for total in [104usize,105,106,210,420,421,526] {
+            for common in [64usize,104,105,106,210,420]{
+                if common>total{continue;}
+                let source=records[..common].as_flattened().to_vec();
+                // Test an already coalesced run, a split through common
+                // rows, and an empty run preceding the shared prefix.
+                let variants=[
+                    vec![0..total],
+                    vec![0..common/2,common/2..total],
+                    vec![0..0,0..total],
+                ];
+                for runs in variants{
+                    for rel_len in [3usize,24,1280]{
+                        let body=vec![0x6au8;rel_len];
+                        let mut old=Packer::new(Vec::new(),hdr);
+                        let mut new=Packer::new(Vec::new(),hdr);
+                        old.rel(5,&body);
+                        new.rel(5,&body);
+                        let (a,a_segs)=old.finish_tick(&records,&runs,hdr.2,total,&tail,true,true);
+                        let (b,b_segs)=new.finish_tick_prefixed(&records,&runs,hdr.2,total,
+                            &tail,true,true,Some(&source));
+                        assert_eq!(b_segs,a_segs,"total={total} common={common} rel={rel_len}");
+                        assert_eq!(b,a,"total={total} common={common} rel={rel_len}");
+                    }
+                }
+            }
+        }
+    }
+
+
 }
