@@ -59,6 +59,8 @@ RESEARCH_DEFAULTS = {
     "TIDE_TILE_BULK_UNION": "off",
     "TIDE_TILE_HYBRID": "off",
     "TIDE_TX_COMMON_SCATTER": "off",
+    "TIDE_TX_GROUPED_SCATTER": "off",
+    "TIDE_FAN_SPATIAL_DELTA": "off",
     "TIDE_TILE_REPRESENTATIVES": "both",
     "TIDE_TILE_HORIZON": "off",
     "TIDE_TILE_BIN_LOOKUP": "off",
@@ -92,6 +94,8 @@ MODE_VALUES = {
     "TIDE_TILE_BULK_UNION": {"off", "on"},
     "TIDE_TILE_HYBRID": {"off", "on"},
     "TIDE_TX_COMMON_SCATTER": {"off", "on"},
+    "TIDE_TX_GROUPED_SCATTER": {"off", "on"},
+    "TIDE_FAN_SPATIAL_DELTA": {"off", "on"},
     "TIDE_TILE_REPRESENTATIVES": {"off", "exact", "grouped", "both"},
     "TIDE_TILE_HORIZON": {"off", "stationary", "guarded"},
     "TIDE_TILE_BIN_LOOKUP": {"off", "on"},
@@ -163,6 +167,13 @@ _LEGACY, LEGACY_WORKERS, LEGACY_SENDERS = load_threshold("threshold-legacy.env")
 # A complete registry prevents new active settings leaking into historical
 # one-factor experiments through a saved tuning config.
 LEGACY_THRESHOLD = {**DEFAULT, **_LEGACY}
+# The active default is spatial-owned inline: retain minimax ownership
+# and locality, remove both sender handoffs. Port-owned inline is a
+# separate scheduler. Restore the previous physical 4+2 pipeline for A/B.
+ACTIVE_ASYNC = {**THRESHOLD, "TIDE_PIN_LAYOUT": "physical",
+                "TIDE_TX_RING": "32", "TIDE_TX_RING_PUBLISH": "2",
+                "TIDE_TX_TICK_BARRIER": "pre-fanout",
+                "TIDE_TX_RECYCLE_REVERSE": "8"}
 ACTIVE_INLINE = {**THRESHOLD, "TIDE_FANOUT": "port-phase",
                  "TIDE_PIN_LAYOUT": "off", "TIDE_TX_RING": "0",
                  "TIDE_TX_QUEUED_SCATTER": "on", "TIDE_TX_INLINE_SNAPSHOT": "on",
@@ -186,6 +197,9 @@ PROFILES = {
     "default": {},
     "threshold": THRESHOLD,
     "threshold-active": THRESHOLD,
+    "threshold-async-active": ACTIVE_ASYNC,
+    "threshold-active-no-grouped": {**THRESHOLD, "TIDE_TX_GROUPED_SCATTER": "off"},
+    "threshold-active-no-delta": {**THRESHOLD, "TIDE_FAN_SPATIAL_DELTA": "off"},
     "threshold-legacy": LEGACY_THRESHOLD,
     "threshold-inline-active": ACTIVE_INLINE,
     "threshold-survey-active": ACTIVE_SURVEY,
@@ -714,6 +728,19 @@ def digest(path):
             h.update(block)
     return h.hexdigest()
 
+def profile_threads(profile, settings):
+    if not profile.startswith("threshold"):
+        return None, 0 if settings.get("TIDE_FANOUT") == "port-phase" else None
+    active = profile in {"threshold", "threshold-active", "threshold-inline-active",
+                         "threshold-survey-active", "threshold-inline-survey-active",
+                         "threshold-persistent-active", "threshold-inline-persistent-active"}
+    active = active or profile.startswith("threshold-active-")
+    workers, senders = ((THRESHOLD_WORKERS, THRESHOLD_SENDERS) if active else
+                        (LEGACY_WORKERS, LEGACY_SENDERS))
+    if settings.get("TIDE_FANOUT") == "port-phase":
+        senders = 0
+    return workers, senders
+
 def run_case(args, profile, seed, out):
     out.mkdir()
     server = args.baseline_server if profile == "baseline" else args.server
@@ -761,11 +788,10 @@ def run_case(args, profile, seed, out):
     # Threshold profiles reproduce run.sh's eight-vCPU deployment even
     # though this runner launches the binary directly. Explicit arguments
     # (or the supplied saved config) still take precedence.
-    threshold = profile.startswith("threshold") or (
-        profile == "baseline" and (args.baseline_profile or "").startswith("threshold"))
-    workers = args.workers if args.workers is not None else THRESHOLD_WORKERS if threshold else None
-    senders = (args.senders if args.senders is not None else
-               0 if settings.get("TIDE_FANOUT") == "port-phase" else THRESHOLD_SENDERS if threshold else None)
+    effective_profile = (args.baseline_profile or "") if profile == "baseline" else profile
+    workers_default, senders_default = profile_threads(effective_profile, settings)
+    workers = args.workers if args.workers is not None else workers_default
+    senders = args.senders if args.senders is not None else senders_default
     if workers is not None:
         scmd += ["--workers", str(workers)]
     if senders is not None:
@@ -940,7 +966,13 @@ def positive(s):
 
 def self_test():
     assert PROFILES["threshold"] == THRESHOLD
-    assert THRESHOLD_WORKERS == 4 and THRESHOLD_SENDERS == 2
+    assert THRESHOLD_WORKERS == 6 and THRESHOLD_SENDERS == 0
+    assert profile_threads("threshold", THRESHOLD) == (6, 0)
+    assert profile_threads("threshold-async-active", ACTIVE_ASYNC) == (4, 2)
+    assert profile_threads("threshold-legacy", LEGACY_THRESHOLD) == (4, 2)
+    assert profile_threads("threshold-inline-active", ACTIVE_INLINE) == (6, 0)
+    assert THRESHOLD["TIDE_TX_GROUPED_SCATTER"] == "on"
+    assert THRESHOLD["TIDE_FAN_SPATIAL_DELTA"] == "on"
     assert THRESHOLD["TIDE_REL_EVENT_MOVE"] == "shared"
     assert LEGACY_WORKERS == 4 and LEGACY_SENDERS == 2
     assert LEGACY_THRESHOLD["TIDE_TX_BATCH_WIDTH"] == "32"
