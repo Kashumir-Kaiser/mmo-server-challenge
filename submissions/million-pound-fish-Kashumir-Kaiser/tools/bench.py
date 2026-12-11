@@ -61,6 +61,8 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_COMMON_SCATTER": "off",
     "TIDE_TX_GROUPED_SCATTER": "off",
     "TIDE_FAN_SPATIAL_DELTA": "off",
+    "TIDE_FAN_SPATIAL_ADAPTIVE": "off",
+    "TIDE_FAN_SPATIAL_STEAL": "0",
     "TIDE_TILE_REPRESENTATIVES": "both",
     "TIDE_TILE_HORIZON": "off",
     "TIDE_TILE_BIN_LOOKUP": "off",
@@ -96,6 +98,8 @@ MODE_VALUES = {
     "TIDE_TX_COMMON_SCATTER": {"off", "on"},
     "TIDE_TX_GROUPED_SCATTER": {"off", "on"},
     "TIDE_FAN_SPATIAL_DELTA": {"off", "on"},
+    "TIDE_FAN_SPATIAL_ADAPTIVE": {"off", "on"},
+    "TIDE_FAN_SPATIAL_STEAL": {"0", "8", "16", "32", "64", "128"},
     "TIDE_TILE_REPRESENTATIVES": {"off", "exact", "grouped", "both"},
     "TIDE_TILE_HORIZON": {"off", "stationary", "guarded"},
     "TIDE_TILE_BIN_LOOKUP": {"off", "on"},
@@ -199,6 +203,9 @@ PROFILES = {
     "threshold-active": THRESHOLD,
     "threshold-async-active": ACTIVE_ASYNC,
     "threshold-active-no-grouped": {**THRESHOLD, "TIDE_TX_GROUPED_SCATTER": "off"},
+    "threshold-active-no-steal": {**THRESHOLD, "TIDE_FAN_SPATIAL_STEAL": "0"},
+    "threshold-active-no-adaptive": {**THRESHOLD, "TIDE_FAN_SPATIAL_ADAPTIVE": "off"},
+    "threshold-active-static-ranges": {**THRESHOLD, "TIDE_FAN_SPATIAL_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL": "0"},
     "threshold-active-no-delta": {**THRESHOLD, "TIDE_FAN_SPATIAL_DELTA": "off"},
     "threshold-legacy": LEGACY_THRESHOLD,
     "threshold-inline-active": ACTIVE_INLINE,
@@ -734,6 +741,8 @@ def profile_threads(profile, settings):
     active = profile in {"threshold", "threshold-active", "threshold-inline-active",
                          "threshold-survey-active", "threshold-inline-survey-active",
                          "threshold-persistent-active", "threshold-inline-persistent-active"}
+    if profile == "threshold-async-active":
+        return LEGACY_WORKERS, LEGACY_SENDERS
     active = active or profile.startswith("threshold-active-")
     workers, senders = ((THRESHOLD_WORKERS, THRESHOLD_SENDERS) if active else
                         (LEGACY_WORKERS, LEGACY_SENDERS))
@@ -973,6 +982,8 @@ def self_test():
     assert profile_threads("threshold-inline-active", ACTIVE_INLINE) == (6, 0)
     assert THRESHOLD["TIDE_TX_GROUPED_SCATTER"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_DELTA"] == "on"
+    assert THRESHOLD["TIDE_FAN_SPATIAL_ADAPTIVE"] == "on"
+    assert THRESHOLD["TIDE_FAN_SPATIAL_STEAL"] == "32"
     assert THRESHOLD["TIDE_REL_EVENT_MOVE"] == "shared"
     assert LEGACY_WORKERS == 4 and LEGACY_SENDERS == 2
     assert LEGACY_THRESHOLD["TIDE_TX_BATCH_WIDTH"] == "32"
