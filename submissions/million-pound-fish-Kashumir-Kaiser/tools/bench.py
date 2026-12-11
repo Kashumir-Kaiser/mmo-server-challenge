@@ -66,6 +66,8 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_BATCH_BYTES": "0",
     "TIDE_TX_INLINE_SNAPSHOT": "off",
     "TIDE_PORT_COST": "work",
+    "TIDE_FAN_SPATIAL_PARTITION": "nearest",
+    "TIDE_TX_PLAN_MEMO": "off",
 }
 DEFAULT.update(RESEARCH_DEFAULTS)
 # These are mode selectors, not boolean toggles. Validate before the
@@ -80,6 +82,8 @@ MODE_VALUES = {
     "TIDE_AOI_HISTORY": {"off", "survey"},
     "TIDE_TX_INLINE_SNAPSHOT": {"off", "on"},
     "TIDE_PORT_COST": {"work", "elapsed"},
+    "TIDE_FAN_SPATIAL_PARTITION": {"nearest", "minimax"},
+    "TIDE_TX_PLAN_MEMO": {"off", "on"},
     "TIDE_REL_EVENT_MOVE": {"off", "single", "shared"},
     "TIDE_TX_SHARED_STATE": {"off", "copy", "scatter"},
     "TIDE_PIN_LAYOUT": {"off", "physical", "split"},
@@ -133,6 +137,13 @@ INLINE_MEASURED = {**INLINE_BOUNDED, "TIDE_PORT_COST": "elapsed"}
 PROFILES = {
     "default": {},
     "threshold": THRESHOLD,
+    "threshold-minimax": {**THRESHOLD, "TIDE_FAN_SPATIAL_PARTITION": "minimax"},
+    "threshold-memo": {**THRESHOLD, "TIDE_TX_PLAN_MEMO": "on"},
+    "threshold-minimax-memo": {**THRESHOLD, "TIDE_FAN_SPATIAL_PARTITION": "minimax",
+                               "TIDE_TX_PLAN_MEMO": "on"},
+    "threshold-inline-memo": {**INLINE_MEASURED, "TIDE_TX_PLAN_MEMO": "on"},
+    "threshold-inline-snapshot-memo": {**INLINE_MEASURED, "TIDE_TX_INLINE_SNAPSHOT": "on",
+                                       "TIDE_TX_QUEUED_SCATTER": "on", "TIDE_TX_PLAN_MEMO": "on"},
     "threshold-inline": INLINE_PORT,
     "threshold-inline-wide": INLINE_WIDE,
     "threshold-inline-bounded": INLINE_BOUNDED,
