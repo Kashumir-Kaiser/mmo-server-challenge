@@ -2067,17 +2067,25 @@ impl Grid {
                 self.xs[i]=p.x;self.ys[i]=p.y;
                 self.wire_changes.push((i,encode_state_record(Record{
                     key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags})));
+                // Only changed rows can cross the bound. Stationary
+                // rows need no extra density test in the common path.
+                if self.wire_changes.len()>limit{
+                    if !self.wire_dense_suffix.0{self.wire_changes.clear();return false;}
+                    if info{
+                        let frame=&mut self.info[r.slot];
+                        if frame.id!=r.id||frame.len==0{
+                            frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
+                        }
+                    }
+                    prefix=i+1;
+                    break;
+                }
             }
             if info{
                 let frame=&mut self.info[r.slot];
                 if frame.id!=r.id||frame.len==0{
                     frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
                 }
-            }
-            if self.wire_changes.len()>limit{
-                if !self.wire_dense_suffix.0{self.wire_changes.clear();return false;}
-                prefix=i+1;
-                break;
             }
         }
         if self.wire_changes.len()>limit{
