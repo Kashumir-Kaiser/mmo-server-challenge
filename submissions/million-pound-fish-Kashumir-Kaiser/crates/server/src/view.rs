@@ -1774,6 +1774,7 @@ pub struct Grid {
     tile_symmetric:tile::SymMode,
     tile_state_order:tile::StateOrder,
     tile_preparation:tile::Preparation,
+    tile_extent_delta:tile::ExtentDelta,
     tile_horizon:tile::HorizonMode,
     view_reuse:reuse::Mode,
     reuse_geometry:reuse::Geometry,
