@@ -78,6 +78,8 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_BATCH_BYTES": "0",
     "TIDE_TX_INLINE_SNAPSHOT": "off",
     "TIDE_PORT_COST": "work",
+    "TIDE_PORT_PARTITION": "dynamic",
+    "TIDE_FAN_PORT_ADAPTIVE": "off",
     "TIDE_FAN_SPATIAL_PARTITION": "nearest",
     "TIDE_TX_PLAN_MEMO": "off",
     "TIDE_TX_HEADER_REUSE": "off",
@@ -119,6 +121,8 @@ MODE_VALUES = {
     "TIDE_AOI_HISTORY": {"off", "survey"},
     "TIDE_TX_INLINE_SNAPSHOT": {"off", "on"},
     "TIDE_PORT_COST": {"work", "elapsed"},
+    "TIDE_PORT_PARTITION": {"dynamic", "bounded"},
+    "TIDE_FAN_PORT_ADAPTIVE": {"off", "on"},
     "TIDE_FAN_SPATIAL_PARTITION": {"nearest", "minimax"},
     "TIDE_TX_PLAN_MEMO": {"off", "on"},
     "TIDE_TX_HEADER_REUSE": {"off", "on"},
@@ -183,10 +187,10 @@ _LEGACY, LEGACY_WORKERS, LEGACY_SENDERS = load_threshold("threshold-legacy.env")
 # A complete registry prevents new active settings leaking into historical
 # one-factor experiments through a saved tuning config.
 LEGACY_THRESHOLD = {**DEFAULT, **_LEGACY}
-# The active default is spatial-owned inline: retain minimax ownership
-# and locality, remove both sender handoffs. Port-owned inline is a
-# separate scheduler. Restore the previous physical 4+2 pipeline for A/B.
-ACTIVE_ASYNC = {**THRESHOLD, "TIDE_PIN_LAYOUT": "physical",
+# The active default is adaptive inline: exclusive port ownership when
+# balanced, otherwise spatial minimax and weighted stealing. The async
+# control explicitly disables port ownership and uses the 4+2 pipeline.
+ACTIVE_ASYNC = {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_PIN_LAYOUT": "physical",
                 "TIDE_TX_RING": "32", "TIDE_TX_RING_PUBLISH": "2",
                 "TIDE_TX_TICK_BARRIER": "pre-fanout",
                 "TIDE_TX_RECYCLE_REVERSE": "8"}
@@ -221,6 +225,8 @@ PROFILES = {
     "threshold-active-small-inline-pool": {**THRESHOLD, "TIDE_TX_INLINE_LOCAL_POOL": "off"},
     "threshold-active-old-owner-pools": {**THRESHOLD, "TIDE_TX_SHARED_BODY_POOL": "off", "TIDE_TX_INLINE_LOCAL_POOL": "off"},
     "threshold-active-old-plan-metadata": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off", "TIDE_TX_PLAN_HOT_REUSE": "off"},
+    "threshold-active-spatial-only": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off"},
+    "threshold-active-port-dynamic": {**THRESHOLD, "TIDE_PORT_PARTITION": "dynamic"},
     "threshold-active-no-steal": {**THRESHOLD, "TIDE_FAN_SPATIAL_STEAL": "0"},
     "threshold-active-count-steal": {**THRESHOLD, "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
     "threshold-active-smoothed-cost": {**THRESHOLD, "TIDE_FAN_SPATIAL_COST": "smoothed"},
@@ -1011,6 +1017,9 @@ def self_test():
     assert THRESHOLD["TIDE_FAN_SPATIAL_STEAL"] == "32"
     assert THRESHOLD["TIDE_FAN_SPATIAL_COST"] == "phase"
     assert THRESHOLD["TIDE_FAN_SPATIAL_STEAL_COST"] == "weighted"
+    assert THRESHOLD["TIDE_FAN_PORT_ADAPTIVE"] == "on"
+    assert THRESHOLD["TIDE_PORT_PARTITION"] == "bounded"
+    assert ACTIVE_ASYNC["TIDE_FAN_PORT_ADAPTIVE"] == "off"
     assert THRESHOLD["TIDE_REL_EVENT_MOVE"] == "shared"
     assert LEGACY_WORKERS == 4 and LEGACY_SENDERS == 2
     assert LEGACY_THRESHOLD["TIDE_TX_BATCH_WIDTH"] == "32"
