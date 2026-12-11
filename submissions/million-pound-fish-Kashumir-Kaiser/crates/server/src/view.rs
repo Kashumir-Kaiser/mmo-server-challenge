@@ -2946,6 +2946,9 @@ pub(crate) struct TileSample {
 pub struct View {
     pub(crate) tile_sample: Option<Box<TileSample>>,
     pub(crate) work_hint:u64,
+    // Four subject phases; zero is an unobserved phase. Compact hints
+    // affect scheduling only and are reset with the authoritative View.
+    phase_work_hint:[u32;PHASES],
     // Single fanout owner; reset with View on every slot replacement.
     pub(crate) quiet_tx:crate::udp::QuietTx,
     known: [Membership; PHASES],
@@ -2965,6 +2968,24 @@ pub struct View {
     pub(crate) reuse_hits:usize,
 }
 impl View {
+    #[inline]
+    pub(crate) fn record_spatial_work(&mut self,tick:u32,cost:u64,phase_specific:bool){
+        if phase_specific{
+            self.phase_work_hint[tick as usize%PHASES]=cost.clamp(64,u32::MAX as u64) as u32;
+        }
+        // Keep the aggregate estimate for cold phases and the old scheduler.
+        self.work_hint=if self.work_hint==0{cost}else{
+            self.work_hint.saturating_mul(3).saturating_add(cost)/4
+        };
+    }
+    #[inline]
+    pub(crate) fn spatial_work_hint(&self,tick:u32,phase_specific:bool)->u64{
+        if phase_specific{
+            let hint=self.phase_work_hint[tick as usize%PHASES];
+            if hint!=0{return hint as u64;}
+        }
+        self.work_hint.max(64)
+    }
     pub(crate) fn near_records(&self, p: &Player, grid: &Grid) -> usize {
         self.runs.iter().flat_map(|r| r.clone()).filter(|&i| {
             let dx = grid.xs[i] - p.x;
