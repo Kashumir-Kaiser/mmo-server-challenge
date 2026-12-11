@@ -59,3 +59,42 @@ For count c>0, byte sum b, next size s, enabled budget L: a non-flushed prefix s
 ## Pending
 
 No terrain/spawn redesign, new kernel mechanism, or removal of protocol-required work was performed. Inspect measured worker/service breakdown before larger refactors. Validate the Lean additions and Rust checks locally; neither was run by the editing agent.
+
+## Follow-up: exact weighted cuts and nonconsecutive packet-plan reuse
+
+Both candidates are disabled by default. The threshold control is unchanged.
+
+### Minimax spatial partition
+
+`TIDE_FAN_SPATIAL_PARTITION=minimax` replaces the nearest-prefix heuristic only in the spatial-owned fanout scheduler. It retains Morton order and exclusive viewer ownership. On each configured rebalance interval, it minimizes the maximum contiguous range weight for the current represented prefix costs. A previously valid partition bounds the search from above; the largest individual weight and ceiling average bound it from below.
+
+For nonnegative weights, the longest feasible prefix under a candidate capacity reaches at least as far after each worker as any alternative feasible partition. Binary search therefore finds the minimum feasible integer capacity. Empty owner ranges are valid. The old partition is retained on ties. The implementation uses saturating u64 prefix totals; the claim concerns represented prefix weights, not an unbounded total or actual CPU time. It does not optimize arbitrary noncontiguous assignments, guarantee lower measured latency, or change the authoritative grid.
+
+The added exhaustive small oracle enumerates all contiguous cuts for sequences of up to six weights, and the boundary test covers saturated prefixes and an existing upper bound. Lean models greedy dominance and the minimality postcondition; it does not yet formally refine the native binary search or its cost measurements.
+
+### Publication-local exact plan memo
+
+`TIDE_TX_PLAN_MEMO=on` (shared-state scatter mode only) remembers complete owned packet-body plans in a producer-local 256-slot table, with at most 128 ordered runs per entry. On an exact hit, the worker bypasses frame-boundary reconstruction, block key hashing, and block-bank lookup. It still generates each recipient's own DATA headers and TICK_END. Hash equality is only an index/filter; ordered runs and record count must match. The table is invalidated at publication boundaries even when persistent block reuse is enabled. Existing body ownership, frame admission and allocation limits are preserved, and a miss follows the normal planner. The memo may retain otherwise evicted frame owners until the publication ends. It is an experimental time/memory tradeoff and can lose when views are mostly unique.
+
+The added test exercises nonconsecutive reuse, run-order mismatch, a forced hash collision, fresh tick/changed bytes, queued-owner lifetime, and reference packer equality. The Lean model requires identical runs and immutable publication, not a hash collision assumption. With TIDE_FANOUT_COUNTERS=1, existing udp_plan_sample lines include memo_hit=true/false; use separate diagnostic runs rather than scoring with instrumentation enabled.
+
+### A/B matrix
+
+| Profile | Change relative to matched baseline |
+|---|---|
+| threshold-minimax | exact spatial partition |
+| threshold-memo | publication-local complete-plan memo |
+| threshold-minimax-memo | both |
+| threshold-inline-memo | memo on the previous measured inline candidate |
+| threshold-inline-snapshot-memo | memo on the previous inline snapshot candidate |
+
+Run from the submission directory after pulling and building. Do not mix port-phase inline and spatial-owned asynchronous profiles in a run with a forced --senders value.
+
+~~~sh
+cargo test --release -p tide-server minimax_spatial_partition
+cargo test --release -p tide-server nonconsecutive_plan_memo
+(cd verified && lean Fanout.lean)
+python3 tools/bench.py --mode ramp --ramp-start 8000 --count 12000 --step-secs 60 --judgment-window 45 --seeds 739538577 42 --profiles threshold threshold-minimax threshold-memo threshold-minimax-memo
+~~~
+
+The agent did not run Cargo, Lean, or benchmark commands. No measured performance improvement is claimed.
