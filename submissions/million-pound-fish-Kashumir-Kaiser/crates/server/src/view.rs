@@ -380,13 +380,23 @@ impl IncrementalScratch {
         }
         // Total ordering is intentional: eligible BMI2 blocks require
         // ascending identity. It also makes the merge deterministic.
-        self.moved.par_sort_unstable_by_key(|r|r.order());
+        // Small journals do not need to enter Rayon's parallel sort.
+        if self.moved.len()<=128{self.moved.sort_unstable_by_key(|r|r.order());}
+        else{self.moved.par_sort_unstable_by_key(|r|r.order());}
         if self.retained.is_empty() {
             std::mem::swap(records,&mut self.moved);
             return;
         }
         records.clear();
         records.reserve(self.retained.len()+self.moved.len());
+        // A sparse mover set can partition the sorted retained rows
+        // into bulk-copy spans. Upper bounds reproduce the reference's
+        // retained-first tie rule. For dense changes the linear merge
+        // below avoids binary searches and short copies.
+        if self.moved.len()<=128&&self.moved.len().saturating_mul(32)<=self.retained.len(){
+            Self::merge_sparse(records,&self.retained,&self.moved);
+            return;
+        }
         let (mut i,mut j)=(0,0);
         while i<self.retained.len()&&j<self.moved.len() {
             if self.retained[i].order()<=self.moved[j].order() {
@@ -395,6 +405,17 @@ impl IncrementalScratch {
         }
         records.extend_from_slice(&self.retained[i..]);
         records.extend_from_slice(&self.moved[j..]);
+    }
+
+    fn merge_sparse(out:&mut Vec<CompactRecord>,retained:&[CompactRecord],moved:&[CompactRecord]){
+        let mut at=0;
+        for &row in moved{
+            let stop=at+retained[at..].partition_point(|r|r.order()<=row.order());
+            out.extend_from_slice(&retained[at..stop]);
+            out.push(row);
+            at=stop;
+        }
+        out.extend_from_slice(&retained[at..]);
     }
 }
 
@@ -4050,6 +4071,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sparse_record_merge_matches_reference_sort_and_retained_first_ties(){
+        let mut rng=tide::rng::SplitMix64(0x9358);
+        for trial in 0..512{
+            let mut retained=Vec::new();
+            let mut moved=Vec::new();
+            for slot in 0..4096usize{
+                let id=rng.below(512);
+                let key=if trial%4==0{7}else{rng.below(512)};
+                let row=CompactRecord{key,id,slot};
+                if slot%97==trial%97{moved.push(row);}else{retained.push(row);}
+            }
+            // Stable per-source order also exercises synthetic equal
+            // key/id ties, although live stable identities are unique.
+            retained.sort_by_key(|r|r.order());
+            moved.sort_by_key(|r|r.order());
+            let mut expected=retained.clone();
+            expected.extend_from_slice(&moved);
+            expected.sort_by_key(|r|r.order());
+            let mut actual=Vec::new();
+            IncrementalScratch::merge_sparse(&mut actual,&retained,&moved);
+            assert_eq!(actual.iter().map(|r|(r.key,r.id,r.slot)).collect::<Vec<_>>(),
+                       expected.iter().map(|r|(r.key,r.id,r.slot)).collect::<Vec<_>>());
         }
     }
 
