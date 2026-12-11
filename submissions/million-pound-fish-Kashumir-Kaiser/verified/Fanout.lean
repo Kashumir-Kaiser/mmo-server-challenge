@@ -1014,4 +1014,59 @@ theorem publication_memo_bytes
     cached = body requested currentRows := by
   simpa [sameRuns, samePublication] using stored
 
+
+/-- Model the active header byte selection. Full STATE rows use a base
+    template and replace the segment index; partial/tail-only rows
+    supply their own complete base. No old bank byte may be observed. -/
+def rearmedHeader (base : Nat → UInt8) (indexByte : UInt8)
+    (indexOffset offset : Nat) : UInt8 :=
+  if offset = indexOffset then indexByte else base offset
+
+theorem rearmed_header_exact
+    (base reference : Nat → UInt8) (indexByte : UInt8) (indexOffset : Nat)
+    (indexCorrect : reference indexOffset = indexByte)
+    (otherCorrect : ∀ i, i ≠ indexOffset → reference i = base i) :
+    rearmedHeader base indexByte indexOffset = reference := by
+  funext i
+  by_cases h : i = indexOffset
+  · subst i
+    simp [rearmedHeader, indexCorrect]
+  · simp [rearmedHeader, h, otherCorrect i h]
+
+/-- Prefix rewrite and suffix zeroing are sufficient for fresh frame
+    equality irrespective of the old allocation's previous contents.
+    Exclusive Arc ownership is a separate native safety invariant. -/
+theorem recycled_frame_exact
+    (written fresh : Nat → UInt8) (len : Nat)
+    (prefixCorrect : ∀ i, i < len → written i = fresh i)
+    (paddingZero : ∀ i, len ≤ i → written i = 0)
+    (freshPadding : ∀ i, len ≤ i → fresh i = 0) :
+    written = fresh := by
+  funext i
+  by_cases h : i < len
+  · exact prefixCorrect i h
+  · have ge : len ≤ i := by omega
+    rw [paddingZero i ge, freshPadding i ge]
+
+/-- Inactive dense lanes are already zero. Clearing only active lanes
+    is therefore exactly equivalent to clearing the whole backing span. -/
+def sparseClear (active bits : Nat → Bool) (i : Nat) : Bool :=
+  if active i then false else bits i
+
+theorem dense_clear_equivalent (active bits : Nat → Bool)
+    (inactiveZero : ∀ i, active i = false → bits i = false) :
+    sparseClear active bits = fun _ => false := by
+  funext i
+  cases h : active i with
+  | false => simp [sparseClear, h, inactiveZero i h]
+  | true => simp [sparseClear, h]
+
+/-- Exact equality of the dense backing bitsets means there are no
+    dense departures. Sparse identities remain an independent set. -/
+theorem equal_dense_no_departures (old next : Nat → Bool)
+    (equal : old = next) (i : Nat) :
+    departed (old i) (next i) = false := by
+  rw [equal]
+  cases h : next i <;> simp [departed, h]
+
 end MpfFanout
