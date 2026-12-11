@@ -29,12 +29,27 @@ struct Aligned {
     tick:Option<u32>,
     xs:Vec<f32>,
     ys:Vec<f32>,
+    // The same identity occupied this slot in the old publication.
+    // Store the bits in current spatial row order, once for all viewers.
+    present:Vec<u64>,
+    all_near_known:bool,
     // Removed identities must be tested at their previous coordinates.
     retired:Vec<Point>,
     // Maximum absolute displacement on EITHER axis for surviving IDs.
     // The previous AOI's current-coordinate search window is expanded
     // by this measured bound plus one unit for native rounding.
     shift:f32,
+}
+impl Aligned {
+    #[inline]
+    fn present_mask(&self,start:usize,len:usize)->u64{
+        debug_assert!((1..=64).contains(&len));
+        let word=start/64;
+        let offset=start%64;
+        let mut bits=self.present[word]>>offset;
+        if offset+len>64{bits|=self.present[word+1]<<(64-offset);}
+        bits&all_bits(len)
+    }
 }
 #[derive(Clone,Copy,Default)]
 struct Bounds {min_x:f32,max_x:f32,min_y:f32,max_y:f32,count:usize}
@@ -134,17 +149,23 @@ impl SurveyGrid {
         let current=&self.frames[self.cursor];
         for (age,a) in self.aligned.iter_mut().enumerate(){
             let prior_tick=tick.wrapping_sub(age as u32+1);
-            a.tick=None;a.retired.clear();a.shift=0.;
+            a.tick=None;a.retired.clear();a.shift=0.;a.all_near_known=false;
             let Some(old)=self.frames.iter().find(|f|f.tick==Some(prior_tick))else{continue;};
             a.tick=Some(prior_tick);
             a.xs.resize(n,ABSENT);a.ys.resize(n,ABSENT);
+            a.present.resize(n.div_ceil(64),0);a.present.fill(0);
             for row in 0..n{
                 let p=old.points.get(slots[row]).copied().unwrap_or_default();
                 if p.id==ids[row]{
                     a.xs[row]=p.x;a.ys[row]=p.y;
+                    a.present[row/64]|=1u64<<(row%64);
                     a.shift=a.shift.max((p.x-xs[row]).abs()).max((p.y-ys[row]).abs());
                 }else{a.xs[row]=ABSENT;a.ys[row]=ABSENT;}
             }
+            // The historical viewer is also a surviving row, hence
+            // its measured shift is at most a.shift. The old per-viewer
+            // guard 2*(shift+viewer)<=99 holds globally if shift<=24.
+            a.all_near_known=a.shift<=24.;
             for (slot,p) in old.points.iter().copied().enumerate(){
                 if p.id!=0&&current.points.get(slot).map(|q|q.id)!=Some(p.id){
                     a.retired.push(p);
@@ -236,18 +257,17 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
     let g=&grid.survey;
     assert_eq!(g.tick,Some(tick),"temporal history must be published before fanout");
     let own=g.id_rows[&p.id];
-    let slot=grid.slots[own];
     let state=&mut view.survey;
     let age=state.last.map(|t|tick.wrapping_sub(t) as usize);
     let survey=age.is_none_or(|a|a>=4)||tick%4==p.id%4;
     let prior=age.map(|a|{
         assert!((1..=AGES).contains(&a),"live viewer missed temporal publication");
         let stamp=tick.wrapping_sub(a as u32);
-        let frame=g.frames.iter().find(|f|f.tick==Some(stamp)).expect("last survey frame");
-        let center=frame.points[slot];
-        assert_eq!(center.id,p.id,"viewer history identity");
         let aligned=&g.aligned[a-1];
         assert_eq!(aligned.tick,Some(stamp));
+        // Alignment has already validated slot and identity.
+        assert_ne!(aligned.present_mask(own,1),0,"viewer history identity");
+        let center=Point{id:p.id,x:aligned.xs[own],y:aligned.ys[own]};
         (a-1,center,aligned)
     });
     // For a near-only tick, certify that a surviving subject visible
@@ -256,8 +276,10 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
     // Manhattan distance bounds Euclidean displacement; the 1-unit
     // slack covers the much smaller f32 rounding error in this world.
     let near_known=!survey&&prior.is_some_and(|(_,center,a)|{
-        let viewer=(center.x-p.x).abs().max((center.y-p.y).abs());
-        2.0*(a.shift+viewer)<=99.0
+        a.all_near_known||{
+            let viewer=(center.x-p.x).abs().max((center.y-p.y).abs());
+            2.0*(a.shift+viewer)<=99.0
+        }
     });
     let r2=if survey{FULL2}else{NEAR2};
     let now=Window::new(p.x,p.y,if survey{151.}else{51.});
@@ -313,8 +335,7 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                         if near_known&&prev==Class::Mixed{
                             // Mixed only because some identities joined
                             // since the survey: no old distance math.
-                            a.xs[start..end].iter().enumerate().fold(0u64,|bits,(i,&x)|
-                                bits|((x!=ABSENT) as u64)<<i)
+                            a.present_mask(start,end-start)
                         }else{mask(prev,&a.xs[start..end],&a.ys[start..end],center.x,center.y,FULL2,grid)}
                     })&!own_bit;
                     let mut enter=current&!previous;
@@ -361,6 +382,39 @@ mod tests{
         assert_eq!(runs,vec![0..23,24..64]);
         runs.clear();assert_eq!(append_except(&mut runs,0,1000,500),999);
         assert_eq!(runs,vec![0..500,501..1000]);
+    }
+    #[test]
+    fn aligned_identity_masks_cover_unaligned_and_partial_words(){
+        let mut a=Aligned::default();
+        let n=197usize;
+        a.present.resize(n.div_ceil(64),0);
+        for i in 0..n{
+            if i%7!=0&&i%11!=0{a.present[i/64]|=1u64<<(i%64);}
+        }
+        for start in 0..n{
+            for len in 1..=64.min(n-start){
+                let expected=(0..len).fold(0u64,|bits,i|
+                    bits|((((start+i)%7!=0&&(start+i)%11!=0) as u64)<<i));
+                assert_eq!(a.present_mask(start,len),expected);
+            }
+        }
+    }
+    #[test]
+    fn shared_near_guard_survives_wrap_and_rejects_teleport(){
+        let mut g=SurveyGrid::new(true);
+        let key=4*SIDE as u32+4;
+        let keys=[key,key];
+        let ids=[1,2];let slots=[0,1];
+        g.prepare(&keys,&[101.,110.],&[101.,101.],&ids,&slots,u32::MAX);
+        g.prepare(&keys,&[107.,116.],&[101.,101.],&ids,&slots,0);
+        assert!(g.aligned[0].all_near_known);
+        assert_eq!(g.aligned[0].tick,Some(u32::MAX));
+        assert_eq!(g.aligned[0].present_mask(0,2),3);
+        let far=[key,4*SIDE as u32+360];
+        g.prepare(&far,&[107.,9000.],&[101.,101.],&ids,&slots,1);
+        assert!(!g.aligned[0].all_near_known);
+        g.prepare(&far,&[107.,9000.],&[101.,101.],&[1,3],&slots,2);
+        assert_eq!(g.aligned[0].present_mask(0,2),1);
     }
     #[test]
     fn occupied_bounds_never_claim_missing_identity_as_known(){
