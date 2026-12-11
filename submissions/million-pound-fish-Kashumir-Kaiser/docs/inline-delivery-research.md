@@ -213,3 +213,15 @@ python3 tools/bench.py --self-test
 ~~~
 
 After building, compare threshold, threshold-async-active, threshold-inline-active and threshold-legacy without forcing a common --senders value. Isolated ablations are threshold-active-no-grouped and threshold-active-no-delta. The active 6/0 worker choice is not validated against the official runner. The new proof lemmas cover ordered prefix partition, global/local wire index bounds, GSO size bound, all-known membership union and changed-slot exclusivity. They are models, not a proof of the full Rust/Lean refinement. The editing agent performed source/registry review only; no Cargo, Lean or performance tests executed.
+
+
+## Adaptive spatial fanout and idle-worker assistance
+
+The active threshold profile now enables TIDE_FAN_SPATIAL_ADAPTIVE=on and TIDE_FAN_SPATIAL_STEAL=32. The periodic minimax pass is retained; between scheduled passes the planner reads current work hints and searches again when maximum estimated load exceeds the necessary lower bound (maximum of largest represented weight and ceiling average) by more than one eighth. The threshold is a heuristic, not a measured optimum. This costs an extra linear prefix scan on intervening ticks.
+
+Workers first claim batches of 32 contiguous Morton jobs from their home range. When that range has no unclaimed work, they claim from the range with the largest remaining job count. Each range has a cache-line-aligned atomic cursor; successful CAS advances that cursor monotonically without crossing its immutable endpoint. Each viewer remains exclusively processed once per publication; the broadcast joins before reset. The worker's existing inline output flush remains unchanged. No visibility, wire format, terrain or gameplay rule changes. More migration can reduce geometry/cache reuse and increase contention; the 32-viewer width is an experimental tradeoff.
+
+Ablations: threshold-active-no-steal, threshold-active-no-adaptive, threshold-active-static-ranges. Widths 8,16,32,64,128 (0 disables). The benchmark runner now explicitly restores 4/2 threads for threshold-async-active rather than relying on profile-name classification.
+
+Local validation: cargo test --release -p tide-server spatial_steal_claims; cargo test --release -p tide-server adaptive_spatial_rebalances; (cd verified && lean Fanout.lean); python3 tools/bench.py --self-test. The Lean lemmas model claim bounds, disjointness and interval union, not native atomic memory semantics. No checks or benchmark runs executed by the editing agent.
+
