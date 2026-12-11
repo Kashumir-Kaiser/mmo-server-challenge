@@ -38,6 +38,14 @@ ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError,
 # The ordinary training client takes up to ~20 s to connect, waits 10 s
 # after joining, then measures its hold. Keep a separate shutdown allowance.
 JOIN_AND_SHUTDOWN = 50
+MERGE_RESERVE = 10
+MIN_HOLD = 15
+
+
+def default_bot_threads():
+    # The official load generator has a separate host. For this local
+    # training run, avoid starving one or two overloaded shards.
+    return max(1, min(4, len(os.sched_getaffinity(0)) // 2))
 
 
 def int_env(name, fallback):
@@ -121,7 +129,9 @@ def main():
     p.add_argument("--secs", type=int, default=int_env("TIDE_PGO_TRAIN_SECS", 65))
     p.add_argument("--min-records", type=int, default=int_env("TIDE_PGO_MIN_RECORDS", 16))
     p.add_argument("--seed", type=int, default=int_env("TIDE_PGO_TRAIN_SEED", 617))
-    p.add_argument("--bot-threads", type=int, default=int_env("TIDE_PGO_BOT_THREADS", 2))
+    p.add_argument("--bot-threads", type=int,
+                   default=int_env("TIDE_PGO_BOT_THREADS", default_bot_threads()))
+    p.add_argument("--attempts", type=int, default=int_env("TIDE_PGO_ATTEMPTS", 3))
     p.add_argument("--fresh", action="store_true", default=os.environ.get("TIDE_PGO_FRESH") == "1")
     p.add_argument("--saved-manifest", type=Path,
                    default=os.environ.get("TIDE_PGO_SAVED_MANIFEST"))
@@ -132,8 +142,8 @@ def main():
     if (not 60 <= a.target_secs <= a.budget_secs or a.final_reserve_secs < 30
             or a.final_reserve_secs + 10 >= a.target_secs
             or not 1 <= a.codegen_units <= 256 or not 1 <= a.count <= 10000
-            or a.secs < 15 or a.min_records < 0 or not 0 <= a.seed < 2**64
-            or a.bot_threads < 1):
+            or a.secs < MIN_HOLD or a.min_records < 0 or not 0 < a.seed < 2**64
+            or a.bot_threads < 1 or not 1 <= a.attempts <= 5):
         p.error("invalid build deadline, reserve, compiler or training settings")
     if a.fresh and a.saved_manifest:
         p.error("--fresh and --saved-manifest are mutually exclusive")
@@ -282,7 +292,9 @@ def main():
         runtime, workers, senders = effective_runtime(a.profile, dict(a.setting))
         context = {"workers": workers, "senders": senders, "bot_threads": a.bot_threads,
                    "count": a.count, "requested_secs": a.secs, "seed": a.seed,
-                   "min_records": a.min_records, "terrain_sha256": digest(ENTRY / "terrain.txt"),
+                   "min_records": a.min_records, "attempts": a.attempts,
+                   "policy": "adaptive-training-v2",
+                   "terrain_sha256": digest(ENTRY / "terrain.txt"),
                    "allowed_cpus": sorted(os.sched_getaffinity(0))}
         report.update(profile_build_identity=identity, runtime_settings=runtime,
                       training_context=context)
@@ -294,7 +306,8 @@ def main():
             requested = a.saved_manifest.resolve() if a.saved_manifest else cached_manifest
             try:
                 merged, training = saved_profile(requested, identity, runtime, context)
-                report.update(training=training, saved_manifest=str(requested), cache_hit=True)
+                report.update(training=training, saved_manifest=str(requested), cache_hit=True,
+                              training_quality=training[0].get("workload_quality", "unknown"))
             except ERRORS as exc:
                 if a.saved_manifest:
                     raise
@@ -303,7 +316,7 @@ def main():
 
         if merged is None:
             report["cache_hit"] = False
-            if train_end - time.monotonic() < JOIN_AND_SHUTDOWN + 15:
+            if train_end - time.monotonic() < JOIN_AND_SHUTDOWN + MIN_HOLD + MERGE_RESERVE:
                 raise TimeoutError("not enough time for a completed training scene")
             # One socket per client. The default Ubuntu soft limit may
             # be 1024 even when the hard limit allows many more.
@@ -322,7 +335,7 @@ def main():
             e["CARGO_TARGET_DIR"] = str(client_target)
             stage("compile-client", ["cargo", "build", "--release", "--locked",
                                      "--target", host, "-p", "tide-pgo-client"],
-                  e, train_end - JOIN_AND_SHUTDOWN - 15)
+                  e, train_end - JOIN_AND_SHUTDOWN - MIN_HOLD - MERGE_RESERVE)
             client = client_target / host / "release/tide-pgo-client"
             if not client.is_file():
                 raise RuntimeError("self-contained training client missing")
@@ -330,7 +343,7 @@ def main():
             raw.mkdir()
             instrument_started = time.monotonic()
             instrumented = compile_server("instrumented",
-                                          train_end - JOIN_AND_SHUTDOWN - 15,
+                                          train_end - JOIN_AND_SHUTDOWN - MIN_HOLD - MERGE_RESERVE,
                                           ("-C", f"profile-generate={raw}"))
             instrument_seconds = time.monotonic() - instrument_started
             final_reserve = max(a.final_reserve_secs, math.ceil(instrument_seconds * 1.15) + 10)
@@ -338,38 +351,99 @@ def main():
                 final_reserve = max(final_reserve, math.ceil(control_seconds * 1.20) + 10)
             train_end = work_end - final_reserve
             report["final_reserve_seconds"] = final_reserve
-            # Duration is reduced only before training. Never terminate a
-            # partially completed scene and then accept its partial profile.
-            seconds = min(a.secs, int(train_end - time.monotonic()) - JOIN_AND_SHUTDOWN)
-            if seconds < 15:
-                raise TimeoutError("not enough time to train and flush profiles")
+            # Retry actual completed scenes, not truncated or void runs.
+            # Keep the best valid profile when a more ambitious follow-up
+            # cannot finish. Reserve time for merging before any retry.
             config = run / "training-config.json"
             atomic_json(config, {"settings": runtime, "workers": workers, "senders": senders})
-            trial = run / "training"
-            scene = dict(name="auto-pgo", count=a.count, seconds=seconds,
-                         warmup="instant", weight=1, min_periods=0,
-                         min_records_per_viewer=a.min_records)
-            report.update(training_scene=scene, training_client_sha256=digest(client))
-            code, _ = stage("training", [
-                sys.executable, str(BENCH), "--bot", str(client),
-                "--server", str(instrumented), "--terrain", str(ENTRY / "terrain.txt"),
-                "--config", str(config), "--profiles", "default", "--port", str(free_port_block()),
-                "--workers", str(workers), "--senders", str(senders),
-                "--bot-threads", str(a.bot_threads), "--warmup", "instant",
-                "--count", str(a.count), "--secs", str(seconds), "--seeds", str(a.seed),
-                "--setting", "TIDE_FANOUT_COUNTERS=1", "--profile-dir", str(raw),
-                "--shutdown-timeout", "12", "--out", str(trial)],
-                env, train_end - 4, check=False)
-            item = evidence(trial / f"{a.seed}-default", scene, code)
-            profiles = sorted(raw.glob("*.profraw"))
-            item.update(seed=a.seed, profiles=profile_records(profiles),
-                        instrumented_sha256=digest(instrumented))
-            if not profiles or any(not f.stat().st_size for f in profiles):
-                item.update(accepted=False, reason="missing or empty raw execution profiles")
+            report.update(training_client_sha256=digest(client), training_attempts=[])
+            count, threads = a.count, a.bot_threads
+            chosen = None
+            for attempt in range(1, a.attempts + 1):
+                seconds = min(a.secs, int(train_end - time.monotonic())
+                              - JOIN_AND_SHUTDOWN - MERGE_RESERVE)
+                if seconds < MIN_HOLD:
+                    break
+                attempt_raw = raw / f"attempt-{attempt}"
+                attempt_raw.mkdir()
+                trial = run / f"training-{attempt}"
+                # Separate seeds from one another and from the evaluation
+                # seeds supplied to the owner-run A/B commands.
+                seed = (a.seed + (attempt - 1) * 1009) % (2**64) or 1
+                scene = dict(name=f"auto-pgo-{attempt}", count=count, seconds=seconds,
+                             warmup="instant", weight=1, min_periods=0,
+                             min_records_per_viewer=a.min_records)
+                print(f"Training attempt {attempt}: {count} clients, {threads} shards, "
+                      f"{seconds}s hold, seed={seed}", flush=True)
+                try:
+                    code, _ = stage(f"training-{attempt}", [
+                        sys.executable, str(BENCH), "--bot", str(client),
+                        "--server", str(instrumented), "--terrain", str(ENTRY / "terrain.txt"),
+                        "--config", str(config), "--profiles", "default",
+                        "--port", str(free_port_block()),
+                        "--workers", str(workers), "--senders", str(senders),
+                        "--bot-threads", str(threads), "--warmup", "instant",
+                        "--count", str(count), "--secs", str(seconds), "--seeds", str(seed),
+                        "--setting", "TIDE_FANOUT_COUNTERS=1", "--profile-dir", str(attempt_raw),
+                        "--shutdown-timeout", "12", "--out", str(trial)],
+                        env, train_end - MERGE_RESERVE, check=False)
+                    item = evidence(trial / f"{seed}-default", scene, code, permit_light=True)
+                except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                    item = dict(scene=scene, accepted=False, training_status="timeout",
+                                reason=str(exc))
+                profiles = sorted(attempt_raw.glob("*.profraw"))
+                item.update(seed=seed, bot_threads=threads, profiles=profile_records(profiles),
+                            instrumented_sha256=digest(instrumented))
+                if item["accepted"] and (not profiles or any(not f.stat().st_size for f in profiles)):
+                    item.update(accepted=False, reason="missing or empty raw execution profiles",
+                                training_status="incomplete")
+                report["training_attempts"].append(item)
+                save()
+                print(f"Training {attempt}: {item['training_status']}: {item['reason']}",
+                      flush=True)
+                if item["accepted"]:
+                    # Rank only actual evidence, never the requested population.
+                    quality = item.get("workload_quality")
+                    peak = item.get("sampled_work", {}).get("max_records_per_sampled_viewer") or 0
+                    rank = (quality == "dense", peak, count, seconds)
+                    if chosen is None or rank > chosen[0]:
+                        chosen = (rank, item, profiles)
+                    if quality == "dense" or a.min_records == 0:
+                        break
+                    # Lower-density PGO is a usable candidate. Try a longer
+                    # independent scene only when it fits the remaining time.
+                    # Do not blindly escalate into the overload seen at 2000.
+                elif item["training_status"] == "generator-void":
+                    # Reduce offered load as well as distributing the work
+                    # across available shards. Never merge a void profile.
+                    count = max(1, count * 2 // 3)
+                    threads = min(max(threads, default_bot_threads()),
+                                  len(os.sched_getaffinity(0)))
+                    if len(os.sched_getaffinity(0)) > threads:
+                        threads += 1
+                elif item["training_status"] in ("semantic-failure", "non-timing-failure",
+                                                 "server-failure"):
+                    # Do not publish PGO after a real correctness failure.
+                    raise RuntimeError("training correctness rejected: " + item["reason"])
+                elif item["training_status"] == "timeout":
+                    break
+                elif item["training_status"] == "incomplete":
+                    # Missing evidence or insufficient coverage is not
+                    # proof of density. Another seed/reduced load may help.
+                    if "coverage" in item["reason"] or "chasing crowd" in item["reason"]:
+                        count = max(1, count * 2 // 3)
+                else:
+                    break
+            if chosen is None:
+                last = report["training_attempts"][-1]["reason"] if report["training_attempts"] else "no time for a complete scene"
+                raise RuntimeError("no accepted training profile: " + last)
+            _, item, profiles = chosen
             report["training"] = [item]
+            report["training_quality"] = item["workload_quality"]
+            report["training_scene"] = item["scene"]
             save()
-            if not item["accepted"]:
-                raise RuntimeError("training evidence rejected: " + item["reason"])
+            print(f"Selected {item['workload_quality']} training profile from seed {item['seed']}",
+                  flush=True)
             merged = run / "merged.profdata"
             stage("merge", [profdata, "merge", "-o", merged, *profiles], env, train_end)
             if not merged.is_file() or not merged.stat().st_size:

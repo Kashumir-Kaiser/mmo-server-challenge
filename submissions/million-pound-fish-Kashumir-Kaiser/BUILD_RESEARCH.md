@@ -242,8 +242,11 @@ whole-target alternative is TIDE_PGO_SCOPE=all; it uses standard encoded
 PGO flags for all target crates and separate build directories.
 
 The default training request is 1,200 clients, up to 65 seconds after
-login/settling, seed 617, two client threads, and at least 16 actual
-sampled STATE records per viewer plus observed packing/sender work.
+login/settling, seed 617, automatically sized client shards (up to four by default),
+and a density target of 16 sampled STATE records per viewer. Every accepted
+profile requires observed STATE packing, sender service and received UDP
+traffic. A valid lower-density profile can be retained and is explicitly
+labeled light rather than dense; it is not a capacity or hotspot claim.
 Duration can be reduced before a scene starts if remaining time is
 limited. Incomplete/invalid/void workloads do not donate profiles.
 A short build-time scene is not a claim of a full hotspot-redistribution
@@ -291,3 +294,19 @@ time. Inspect the latest manifest first: fallback-control is successful
 publication of the control, not PGO. completed-pgo is successful
 profile-use compilation, not measured speedup. BOLT remains a separate
 offline experiment until PGO's build-time and hold behavior are measured.
+
+### Automatic training retries
+
+The builder now samples all STATE output layouts, including ordinary
+contiguous packing and queued/inline scatter. The old diagnostic only
+sampled successful shared-cache packing, incorrectly making that particular
+optimization a prerequisite for training. Detailed rejection reasons and
+all attempt reports are retained in manifest.json under training_attempts.
+A generator-void scene never contributes a profile: the next attempt uses
+about two-thirds of its population and more client shards if available.
+Valid light profiles may be retained while another independent scene is
+attempted; the highest-quality accepted profile alone is merged. A semantic
+or server failure rejects PGO. Timeouts and retries preserve the final
+compile and profile-merge budget. TIDE_PGO_ATTEMPTS (default 3) controls
+retry limits; TIDE_PGO_BOT_THREADS explicitly overrides the initial shard
+count. The official bot, referee limits, gameplay and scoring are unchanged.

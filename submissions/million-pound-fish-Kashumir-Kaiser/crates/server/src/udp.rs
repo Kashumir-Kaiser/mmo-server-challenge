@@ -4581,7 +4581,7 @@ pub(crate) fn send_tick(
                     let enqueue_start = sampled.then(Instant::now);
                     tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
                     if let (Some(start), Some(enqueue)) = (build_start, enqueue_start) {
-                        eprintln!("udp_pack_sample tick={tick} session={} shared_scatter={scatter} datagrams={} contiguous_bytes_written={} plan_or_copy_ns={} enqueue_ns={}",s.id,layout.segs,if scatter {0} else {layout.total},enqueue.duration_since(start).as_nanos(),enqueue.elapsed().as_nanos());
+                        eprintln!("udp_pack_sample tick={tick} session={} shared_scatter={scatter} state_records={state_count} datagrams={} contiguous_bytes_written={} plan_or_copy_ns={} enqueue_ns={}",s.id,layout.segs,if scatter {0} else {layout.total},enqueue.duration_since(start).as_nanos(),enqueue.elapsed().as_nanos());
                     }
                 });
                 return layout.total as u64;
@@ -4617,6 +4617,9 @@ pub(crate) fn send_tick(
                     };
                     tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
                 });
+                if sampled {
+                    eprintln!("udp_pack_sample tick={tick} session={} path=queued_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,layout.segs);
+                }
                 return layout.total as u64;
             }
             let plan=scatter::Plan::from_layout(hdr,layout);
@@ -4624,6 +4627,9 @@ pub(crate) fn send_tick(
             // reliable prefixes and ineligible snapshots still use Packer.
             if let Some(n)=plan.send(&sockets()[s.sock],s.send_address(),records,runs,unrel) {
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
+                if sampled {
+                    eprintln!("udp_pack_sample tick={tick} session={} path=inline_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,layout.segs);
+                }
                 return plan.total as u64;
             }
             return TX.with(|tx|{
@@ -4634,6 +4640,9 @@ pub(crate) fn send_tick(
                 let total=buf.len() as u64;
                 // Plan::new admits at most MAX_SEGS.
                 debug_assert!(segs<=MAX_SEGS);
+                if sampled {
+                    eprintln!("udp_pack_sample tick={tick} session={} path=scatter_fallback state_records={state_count} datagrams={segs} contiguous_bytes_written={total}",s.id);
+                }
                 tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),segs),stats);
                 total
             });
@@ -4682,6 +4691,9 @@ pub(crate) fn send_tick(
             packed
         };
         let total = buf.len() as u64;
+        if sampled {
+            eprintln!("udp_pack_sample tick={tick} session={} path=contiguous state_records={state_count} datagrams={segs} contiguous_bytes_written={total}",s.id);
+        }
         if segs <= MAX_SEGS {
             tx.push(
                 s.sock,
