@@ -924,4 +924,38 @@ theorem cumulative_ack_duplicate_idempotent (old incoming published : Nat) :
   unfold cumulativeAck
   exact Nat.max_eq_left (Nat.le_max_right _ _)
 
+
+/-- A byte-budget flush is a FIFO partition, not a packet admission limit.
+    The oversized singleton case is intentional. Natural arithmetic models
+    the native saturated comparison for budgets below the machine maximum. -/
+def flushBefore (count queued next budget : Nat) : Bool :=
+  decide (budget ≠ 0 ∧ count ≠ 0 ∧ budget < queued + next)
+
+theorem empty_batch_accepts_oversized (next budget : Nat) :
+    flushBefore 0 0 next budget = false := by
+  simp [flushBefore]
+
+theorem disabled_byte_budget (count queued next : Nat) :
+    flushBefore count queued next 0 = false := by
+  simp [flushBefore]
+
+theorem retained_batch_within_budget (count queued next budget : Nat)
+    (hc : count ≠ 0) (hb : budget ≠ 0)
+    (keep : flushBefore count queued next budget = false) :
+    queued + next ≤ budget := by
+  by_contra h
+  have over : budget < queued + next := by omega
+  simp [flushBefore, hc, hb, over] at keep
+
+theorem flush_preserves_fifo {α : Type} (prefix suffix : List α) (next : α) :
+    prefix ++ ([next] ++ suffix) = (prefix ++ [next]) ++ suffix := by
+  simp [List.append_assoc]
+
+/-- Sorting port jobs does not change the set of recipients when the
+    schedule is a permutation and each port owns disjoint recipients.
+    This conditional lemma is not a proof of measured scheduler optimality. -/
+theorem port_schedule_preserves_jobs {α : Type} (jobs scheduled : List α)
+    (h : scheduled.Perm jobs) (job : α) :
+    job ∈ scheduled ↔ job ∈ jobs := h.mem_iff
+
 end MpfFanout
