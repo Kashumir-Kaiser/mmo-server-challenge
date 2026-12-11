@@ -1963,7 +1963,9 @@ mod tests {
             assert!(g.force_membership("mask"));g.force_partial_reuse();
         }
         a.force_geometry_delta(false);a.force_bulk_replay(false);a.force_tile_extent_delta(false);
+        a.force_tile_extent_lookup(false);
         b.force_geometry_delta(true);b.force_bulk_replay(true);b.force_tile_extent_delta(true);
+        b.force_tile_extent_lookup(true);
         let mut va:Vec<_>=(0..16).map(|_|View::default()).collect();
         let mut vb:Vec<_>=(0..16).map(|_|View::default()).collect();
         for tick in 0..36u32{
