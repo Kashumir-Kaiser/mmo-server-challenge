@@ -47,6 +47,16 @@ impl Default for HybridMode{
         })
     }
 }
+// Subject extents can consume the existing complete wire journal.
+pub(super) struct ExtentDelta(pub(super) bool);
+impl Default for ExtentDelta{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_EXTENT_DELTA").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TILE_EXTENT_DELTA={v}; use off or on"),
+        })
+    }
+}
 pub(super) struct BulkUnionMode(pub(super) bool);
 impl Default for BulkUnionMode{
     fn default()->Self{
@@ -323,6 +333,9 @@ pub(super) struct TileCache {
     groups:HashMap<u32,ViewerExtent>,
     viewer_order:Vec<u32>,
     layout_epoch:Option<u64>,
+    extent_publication:Option<u64>,
+    #[cfg(test)]
+    extent_rows_scanned:usize,
     dense_valid:bool,
     directory:Vec<u32>,
     plans:Vec<TilePlan>,
@@ -509,6 +522,9 @@ impl TileCache {
     // this preserves the reference's first-touch LEAVE ordering.
     fn rebuild_subjects(&mut self,grid:&Grid) {
         self.layout_epoch=Some(grid.layout_epoch);self.dense_valid=false;
+        self.extent_publication=Some(grid.geometry_publication);
+        #[cfg(test)]
+        {self.extent_rows_scanned+=grid.keys.len();}
         self.subjects.clear();
         self.words.clear();self.word_seconds.clear();
         let mut masks=[0u64;DENSE_WORDS];
@@ -564,14 +580,47 @@ impl TileCache {
         }
     }
 
+    #[inline]
+    fn refresh_extent(t:&mut SubjectTile,grid:&Grid){
+        let mut extent=ViewerExtent::new(grid.xs[t.start],grid.ys[t.start]);
+        for i in t.start+1..t.end{extent.add(grid.xs[i],grid.ys[i]);}
+        t.extent=extent;
+    }
     // The grid's exact structural reuse proof covers all row ranges,
-    // phase/cell keys, IDs and slots. Only occupied extents can change.
+    // phase/cell keys, IDs and slots. A complete immediate-successor
+    // wire delta additionally covers every changed coordinate.
+    // Preserve exactly the previous extents for all untouched tiles.
     fn refresh_subject_extents(&mut self,grid:&Grid){
-        for t in &mut self.subjects{
-            let mut extent=ViewerExtent::new(grid.xs[t.start],grid.ys[t.start]);
-            for i in t.start+1..t.end{extent.add(grid.xs[i],grid.ys[i]);}
-            t.extent=extent;
+        debug_assert_eq!(self.layout_epoch,Some(grid.layout_epoch));
+        let delta=grid.tile_extent_delta.0&&grid.geometry_delta_valid&&
+            self.extent_publication.and_then(|p|p.checked_add(1))==Some(grid.geometry_publication);
+        if delta{
+            // The journal is emitted in ascending row order, and the
+            // subject tiles are disjoint, consecutive sorted row spans.
+            // Jump over unaffected tiles. Recompute a dirty tile once,
+            // even when many of its rows (or only its flags) changed.
+            // No new row map, bitset, scratch allocation or thread.
+            let mut next=0usize;
+            let mut covered_end=0usize;
+            for &(row,_) in &grid.wire_changes{
+                if row<covered_end{continue;}
+                let remaining=&mut self.subjects[next..];
+                let offset=if remaining.first().is_some_and(|t|row<t.end){0}
+                    else{remaining.partition_point(|t|t.end<=row)};
+                let t=&mut remaining[offset];
+                debug_assert!(t.start<=row&&row<t.end);
+                Self::refresh_extent(t,grid);
+                covered_end=t.end;
+                next+=offset+1;
+                #[cfg(test)]
+                {self.extent_rows_scanned+=t.end-t.start;}
+            }
+        }else{
+            for t in &mut self.subjects{Self::refresh_extent(t,grid);}
+            #[cfg(test)]
+            {self.extent_rows_scanned+=grid.keys.len();}
         }
+        self.extent_publication=Some(grid.geometry_publication);
     }
 
     // One hash update per occupied phase/cell, not per player. The
@@ -628,6 +677,10 @@ impl Grid {
     pub(crate) fn tile_preparation_name(&self)->&'static str{if self.tile_preparation.0{"certified"}else{"reference"}}
     #[cfg(test)]
     pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn force_tile_extent_delta(&mut self,on:bool){self.tile_extent_delta=ExtentDelta(on);}
+    #[cfg(test)]
+    pub(crate) fn tile_extent_rows_scanned(&self)->usize{self.tiles.extent_rows_scanned}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
     fn effective_tile_representatives(&self)->RepresentativeMode{
         if self.view_reuse==super::reuse::Mode::Partial&&!self.tile_hybrid.0 {
@@ -1589,6 +1642,54 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn extent_delta_recomputes_each_dirty_tile_once_and_preserves_exact_bounds(){
+        let mut grid=Grid::default();
+        grid.tile_extent_delta=ExtentDelta(true);
+        grid.layout_epoch=1;grid.geometry_publication=1;
+        grid.keys=[vec![1;4],vec![2;3],vec![5;4],vec![7;2]].concat();
+        grid.ids=(1..=13u32).collect();
+        grid.xs=vec![26.,27.,28.,29.,51.,52.,53.,126.,127.,128.,129.,176.,177.];
+        grid.ys=vec![1.,2.,3.,4.,1.,2.,3.,4.,5.,6.,7.,8.,9.];
+        let mut cache=TileCache::default();
+        cache.rebuild_subjects(&grid);
+        assert_eq!(cache.extent_rows_scanned,13);
+        let exact=|c:&TileCache,g:&Grid|{
+            for t in &c.subjects{
+                let mut e=ViewerExtent::new(g.xs[t.start],g.ys[t.start]);
+                for i in t.start+1..t.end{e.add(g.xs[i],g.ys[i]);}
+                let a=t.extent;
+                assert_eq!((a.min_x.to_bits(),a.max_x.to_bits(),a.min_y.to_bits(),a.max_y.to_bits(),a.count),
+                    (e.min_x.to_bits(),e.max_x.to_bits(),e.min_y.to_bits(),e.max_y.to_bits(),e.count));
+            }
+        };
+        grid.geometry_publication=2;grid.geometry_delta_valid=true;
+        grid.xs[0]=27.5;grid.xs[3]=27.25;grid.ys[9]=8.5;
+        grid.wire_changes=vec![(0,[0;13]),(3,[0;13]),(8,[0;13]),(9,[0;13])];
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,13+4+4);
+        grid.geometry_publication=3;grid.wire_changes.clear();
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,21);
+        // Missed publication: the current journal no longer proves
+        // the cache covers the previous coordinate change.
+        grid.geometry_publication=5;grid.xs[5]=54.;
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,34);
+        // Incomplete (dense) journal also forces a full refresh.
+        grid.geometry_publication=6;grid.geometry_delta_valid=false;grid.xs[12]=179.;
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,47);
+        // A rebuilt layout has its own fresh publication baseline.
+        grid.layout_epoch=2;grid.geometry_publication=7;
+        cache.rebuild_subjects(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,60);
+        grid.geometry_publication=8;grid.geometry_delta_valid=true;
+        grid.wire_changes=vec![(12,[0;13])];
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,62);
+    }
+
     #[test]
     fn common_prefix_publication_retains_old_owner_and_recovers_storage(){
         let mut cache=TileCache::default();
