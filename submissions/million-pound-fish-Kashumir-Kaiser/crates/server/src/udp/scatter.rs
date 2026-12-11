@@ -21,6 +21,12 @@ const FULL_PAD:usize=DGRAM_MAX-DATA_HDR-STATE_HEADER-FIT*RECORD;
 // Each segment has one header, at most one ordinary record span plus
 // extra splits across run boundaries, and optional padding. Tail once.
 pub(super) const MAX_IOVS:usize=3*MAX_SEGS+MAX_GROUP_RUNS+2;
+// Headers, padding, tail, and an ordered concatenation of source spans
+// split at segment boundaries. Clamp to the existing admitted maximum.
+#[inline]
+fn run_iov_bound(segs:usize,runs:usize)->usize{
+    (3*segs+runs+2).min(MAX_IOVS)
+}
 pub(super) const QUEUED_TAIL:usize=64;
 static ZEROES:[u8;DGRAM_MAX]=[0;DGRAM_MAX];
 
@@ -175,6 +181,11 @@ pub(super) struct Plan {
     pub(super) total:usize,
 }
 impl Plan {
+    // Fully initialized backing row. It will be rearmed before any
+    // pointer to its live prefix is published to a send descriptor.
+    pub(super) fn empty()->Self{
+        Self{headers:[[0;DATA_HDR+STATE_HEADER];MAX_SEGS],counts:[0;MAX_SEGS],segs:0,total:0}
+    }
     #[cfg(test)]
     pub(super) fn new(hdr:(u32,u32,u32,u32),count:usize,
                       runs:&[Range<usize>],tail:&[u8])->Option<Self> {
@@ -208,6 +219,10 @@ impl Plan {
     // Complete STATE headers differ only in segment index; the final
     // partial STATE and any tail-only segment are rebuilt explicitly.
     fn rearm(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,data_only:bool){
+        self.rearm_numbered(hdr,layout,data_only,0,layout.segs as u8);
+    }
+    fn rearm_numbered(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,data_only:bool,
+        first:u8,wire:u8){
         self.segs=layout.segs;
         self.total=layout.total;
         let (session,ack,tick,rel_next)=hdr;
@@ -217,15 +232,20 @@ impl Plan {
         base[5..9].copy_from_slice(&ack.to_le_bytes());
         base[9..13].copy_from_slice(&tick.to_le_bytes());
         base[13..17].copy_from_slice(&rel_next.to_le_bytes());
-        base[NSEG_AT]=layout.segs as u8;
-        let mut full=base;
-        if !data_only{
-            full[DATA_HDR..DATA_HDR+2].copy_from_slice(&((7+RECORD*FIT) as u16).to_le_bytes());
-            full[DATA_HDR+2]=tide::proto::S_STATE;
-            full[DATA_HDR+3..DATA_HDR+7].copy_from_slice(&tick.to_le_bytes());
-            full[DATA_HDR+7..DATA_HDR+9].copy_from_slice(&(FIT as u16).to_le_bytes());
+        base[NSEG_AT]=wire;
+        if data_only{
+            for (i,h) in self.headers[..layout.segs].iter_mut().enumerate(){
+                *h=base;h[17]=first+i as u8;
+            }
+            self.counts[..layout.segs].fill(0);
+            return;
         }
-        let mut remaining=if data_only{0}else{layout.count};
+        let mut full=base;
+        full[DATA_HDR..DATA_HDR+2].copy_from_slice(&((7+RECORD*FIT) as u16).to_le_bytes());
+        full[DATA_HDR+2]=tide::proto::S_STATE;
+        full[DATA_HDR+3..DATA_HDR+7].copy_from_slice(&tick.to_le_bytes());
+        full[DATA_HDR+7..DATA_HDR+9].copy_from_slice(&(FIT as u16).to_le_bytes());
+        let mut remaining=layout.count;
         for i in 0..layout.segs{
             let n=remaining.min(FIT);
             let h=&mut self.headers[i];
@@ -236,7 +256,7 @@ impl Plan {
                     h[DATA_HDR+7..DATA_HDR+9].copy_from_slice(&(n as u16).to_le_bytes());
                 }
             }
-            h[17]=i as u8;
+            h[17]=first+i as u8;
             self.counts[i]=n;
             remaining-=n;
         }
@@ -380,6 +400,7 @@ impl OwnedPlan {
     #[cfg(test)]
     pub(super) fn segs(&self)->usize{self.plan.segs}
     pub(super) fn total(&self)->usize{self.plan.total}
+    pub(super) fn iov_bound(&self)->usize{run_iov_bound(self.plan.segs,self.run_count)}
     pub(super) fn parts<'a>(&'a self,emit:impl FnMut(&'a[u8])){
         self.plan.parts(&self.records,self.runs[..self.run_count].iter().cloned(),&self.tail[..self.tail_len],emit);
     }
@@ -537,6 +558,7 @@ impl ReliablePlan {
     }
     pub(super) fn prefix_bytes(&self)->usize{self.prefix.len()}
     pub(super) fn into_prefix(self)->Vec<u8>{self.prefix}
+    pub(super) fn iov_bound(&self)->usize{run_iov_bound(self.segs,self.metadata.buffers.runs.len())}
     pub(super) fn parts<'a>(&'a self,mut emit:impl FnMut(&'a[u8])){
         emit(&self.prefix);
         let mut spans=self.metadata.buffers.runs.iter().cloned();
@@ -740,6 +762,19 @@ impl CompactPlan {
     pub(super) fn retained_capacity(&self)->usize{
         std::mem::size_of::<Self>()+self.wide_runs.capacity()*std::mem::size_of::<(u32,u32)>()
     }
+    pub(super) fn iov_bound(&self)->usize{
+        let segs=self.layout.segs;
+        if self.shared.is_some(){
+            return if self.prefix.is_none(){2*segs+1}else{3*segs+1};
+        }
+        let runs=if self.wide_runs.is_empty(){self.run_count as usize}else{self.wide_runs.len()};
+        run_iov_bound(segs,runs)
+    }
+    pub(super) fn rearm_headers_fused(&self,bank:&mut Plan){
+        let data_only=self.prefix.is_none()&&self.shared.as_ref().is_some_and(|body|!body.fresh_headers());
+        let (first,wire)=if self.wire_count==0{(0,self.layout.segs as u8)}else{(self.wire_first,self.wire_count)};
+        bank.rearm_numbered(self.hdr,self.layout,data_only,first,wire);
+    }
     pub(super) fn rearm_headers(&self,bank:&mut Plan){
         let data_only=self.prefix.is_none()&&self.shared.as_ref().is_some_and(|body|!body.fresh_headers());
         bank.rearm(self.hdr,self.layout,data_only);self.wire_headers(bank);
@@ -873,7 +908,12 @@ mod tests {
                             plan.rearm_headers(&mut bank);
                             let mut n=0;let base=actual.len();
                             plan.parts(&bank,|part|{n+=1;actual.extend_from_slice(part);});
-                            assert!(n<=MAX_IOVS);
+                            assert!(n<=plan.iov_bound()&&plan.iov_bound()<=MAX_IOVS);
+                            let mut fused=Plan::empty();
+                            plan.rearm_headers_fused(&mut fused);
+                            let mut exact=Vec::new();
+                            plan.parts(&fused,|part|exact.extend_from_slice(part));
+                            assert_eq!(exact,actual[base..]);
                             assert_eq!(actual.len()-base,group.layout.total);
                             plan.reset();
                         }
@@ -1100,7 +1140,7 @@ mod tests {
                 if let Some(plan)=plan{
                     let mut parts=0;
                     plan.parts(|_|parts+=1);
-                    assert!(parts<=MAX_IOVS);
+                    assert!(parts<=plan.iov_bound()&&plan.iov_bound()<=MAX_IOVS);
                     assert_eq!(plan.segs,segs);
                     assert_eq!(plan.total,expected.len());
                     assert_eq!(plan.materialize(),expected,"room={room} count={count}");
