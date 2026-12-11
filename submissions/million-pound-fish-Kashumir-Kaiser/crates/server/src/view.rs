@@ -1643,6 +1643,42 @@ impl WireRows {
         }
         for &(i,bytes) in changed{self.rows[i]=bytes;}
     }
+
+    // All rows in [0, prefix) have already been validated against this
+    // publication. Retain unchanged prefix bytes, apply its exact delta,
+    // then let the caller overwrite every row in [prefix, len).
+    // With outstanding readers only the preserved prefix is copied.
+    fn begin_suffix_refresh(&mut self,prefix:usize,changed:&[(usize,[u8;13])]){
+        let len=self.len();
+        assert!(prefix<=len);
+        if let Some(previous)=self.published.take(){
+            self.recover_retired();
+            match Arc::try_unwrap(previous){
+                Ok(rows)=>self.rows=rows,
+                Err(previous)=>{
+                    self.rows.clear();
+                    self.rows.extend_from_slice(&previous[..prefix]);
+                    self.rows.resize(len,[0;13]);
+                    if self.retired.len()<RETIRED_WIRE_LIMIT{self.retired.push(previous);}
+                }
+            }
+        }
+        for &(i,bytes) in changed{
+            debug_assert!(i<prefix);
+            self.rows[i]=bytes;
+        }
+        debug_assert_eq!(self.rows.len(),len);
+    }
+}
+
+struct WireDenseSuffix(bool);
+impl Default for WireDenseSuffix{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_WIRE_DENSE_SUFFIX").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_WIRE_DENSE_SUFFIX={v}; use off or on"),
+        })
+    }
 }
 
 struct WireReuse(bool);
@@ -1693,6 +1729,9 @@ pub struct Grid {
     // or is rebuilt without an exact reuse certificate.
     layout_epoch:u64,
     wire_reuse:WireReuse,
+    wire_dense_suffix:WireDenseSuffix,
+    #[cfg(test)]
+    wire_dense_prefix_rows:usize,
     wire_changes:Vec<(usize,[u8;13])>,
     // A certificate for this rebuild only, set after a complete
     // incremental wire refresh. A skipped/dense rebuild is not a delta.
@@ -1774,6 +1813,10 @@ impl Grid {
     pub(crate) fn wire_reuse_name(&self)->&'static str{if self.wire_reuse.0{"on"}else{"off"}}
     #[cfg(test)]
     pub(crate) fn force_wire_reuse(&mut self,on:bool){self.wire_reuse=WireReuse(on);}
+    #[cfg(test)]
+    pub(crate) fn force_wire_dense_suffix(&mut self,on:bool){self.wire_dense_suffix=WireDenseSuffix(on);}
+    #[cfg(test)]
+    pub(crate) fn wire_dense_prefix_rows(&self)->usize{self.wire_dense_prefix_rows}
     #[cfg(test)]
     pub(crate) fn wire_quiet_reuses(&self)->usize{self.wire_quiet_reuses}
     pub(crate) fn view_reuse_name(&self)->&'static str{self.view_reuse.name()}
@@ -2014,6 +2057,7 @@ impl Grid {
         let limit=(self.compact.len()/4).max(128);
         let info=self.info_cache.enabled();
         if info{self.info.resize_with(players.len(),InfoFrame::default);}
+        let mut prefix=self.compact.len();
         for (i,&r) in self.compact.iter().enumerate(){
             let p=players[r.slot].as_ref().expect("unchanged live slot");
             debug_assert_eq!(p.id,r.id);
@@ -2023,9 +2067,6 @@ impl Grid {
                 self.xs[i]=p.x;self.ys[i]=p.y;
                 self.wire_changes.push((i,encode_state_record(Record{
                     key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags})));
-                if self.wire_changes.len()>limit{
-                    self.wire_changes.clear();return false;
-                }
             }
             if info{
                 let frame=&mut self.info[r.slot];
@@ -2033,6 +2074,36 @@ impl Grid {
                     frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
                 }
             }
+            if self.wire_changes.len()>limit{
+                if !self.wire_dense_suffix.0{self.wire_changes.clear();return false;}
+                prefix=i+1;
+                break;
+            }
+        }
+        if self.wire_changes.len()>limit{
+            // Dense continuation: every prefix row (including its INFO)
+            // is already current. Do not scan or encode that prefix again.
+            // The journal is incomplete, so geometry still uses its full
+            // comparison path. This return means wire refresh completed,
+            // NOT that a complete sparse geometry delta was published.
+            self.wire.begin_suffix_refresh(prefix,&self.wire_changes);
+            self.wire_changes.clear();
+            for (i,&r) in self.compact.iter().enumerate().skip(prefix){
+                let p=players[r.slot].as_ref().expect("unchanged live slot");
+                debug_assert_eq!(p.id,r.id);
+                self.xs[i]=p.x;self.ys[i]=p.y;
+                self.wire.rows[i]=encode_state_record(Record{
+                    key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags:p.flags()});
+                if info{
+                    let frame=&mut self.info[r.slot];
+                    if frame.id!=r.id||frame.len==0{
+                        frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
+                    }
+                }
+            }
+            #[cfg(test)]
+            {self.wire_dense_prefix_rows+=prefix;}
+            return true;
         }
         #[cfg(test)]
         if self.wire_changes.is_empty(){self.wire_quiet_reuses+=1;}
@@ -3451,6 +3522,34 @@ mod tests {
         assert_eq!(wire[4],[21;13]);
         assert_eq!(wire[3],[99;13]);
         assert!(wire.retired.len()<=RETIRED_WIRE_LIMIT);
+    }
+
+    #[test]
+    fn wire_dense_suffix_preserves_validated_prefix_and_outstanding_readers(){
+        for prefix in [0,1,129,511,512]{
+            for owner in [0,1,2]{
+                let mut wire=WireRows::default();
+                let original:Vec<_>=(0..512).map(|i|[i as u8;13]).collect();
+                wire.rows=original.clone();
+                let prior=if owner==0{None}else{
+                    let snapshot=wire.publish();
+                    if owner==1{drop(snapshot);None}else{Some(snapshot)}
+                };
+                let ptr=wire.as_ptr();
+                let changed:Vec<_>=(0..prefix).step_by(3).map(|i|(i,[99;13])).collect();
+                let mut expected=original.clone();
+                for &(i,bytes) in &changed{expected[i]=bytes;}
+                for row in &mut expected[prefix..]{*row=[77;13];}
+                wire.begin_suffix_refresh(prefix,&changed);
+                for row in &mut wire.rows[prefix..]{*row=[77;13];}
+                assert_eq!(wire.as_slice(),expected.as_slice());
+                if let Some(prior)=prior{
+                    assert_eq!(prior.as_slice(),original.as_slice());
+                    assert_ne!(wire.as_ptr(),prior.as_ptr());
+                }else{assert_eq!(wire.as_ptr(),ptr);}
+                assert!(wire.retired.len()<=RETIRED_WIRE_LIMIT);
+            }
+        }
     }
 
     #[test]
