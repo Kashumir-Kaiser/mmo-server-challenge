@@ -32,6 +32,23 @@ fn split_groups_enabled()->bool{
         mode=>panic!("unknown TIDE_TILE_SUBGROUP={mode}; use auto or off"),
     })
 }
+// Independent A/B selection of two zero-history geometry caches; retaining
+// an explicit reference path lets the organizer compare preparation against
+// saved per-viewer predicate work, rather than assuming every reuse wins.
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum RepresentativeMode{Off,Exact,Grouped,Both}
+impl RepresentativeMode{
+    fn configured()->Self{
+        static MODE:std::sync::OnceLock<RepresentativeMode>=std::sync::OnceLock::new();
+        *MODE.get_or_init(||match std::env::var("TIDE_TILE_REPRESENTATIVES").as_deref().unwrap_or("both"){
+            "off"=>Self::Off,"exact"=>Self::Exact,"grouped"=>Self::Grouped,"both"=>Self::Both,
+            mode=>panic!("unknown TIDE_TILE_REPRESENTATIVES={mode}; use off, exact, grouped or both"),
+        })
+    }
+    fn exact(self)->bool{matches!(self,Self::Exact|Self::Both)}
+    fn grouped(self)->bool{matches!(self,Self::Grouped|Self::Both)}
+    fn name(self)->&'static str{match self{Self::Off=>"off",Self::Exact=>"exact",Self::Grouped=>"grouped",Self::Both=>"both"}}
+}
 
 pub(super) struct TileThreshold(pub(super) usize);
 impl Default for TileThreshold {
@@ -435,6 +452,7 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
+    pub(crate) fn tile_representatives_name(&self)->&'static str{RepresentativeMode::configured().name()}
     pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
     pub(crate) fn tile_state_order_name(&self)->&'static str{if self.tile_state_order.0{"common-first"}else{"reference"}}
     #[cfg(test)]
@@ -836,8 +854,9 @@ impl Grid {
                 prefix_start,prefix_end:c.common_bytes.len(),prefix_rows});
         }
         c.groups.clear();
-        self.prepare_exact_tile_masks(&mut c,due);
-        self.prepare_grouped_tile_masks(&mut c,due);
+        let representatives=RepresentativeMode::configured();
+        if representatives.exact(){self.prepare_exact_tile_masks(&mut c,due);}
+        if representatives.grouped(){self.prepare_grouped_tile_masks(&mut c,due);}
         if sampled{
             eprintln!("tile_representative_sample tick={tick} exact={} exact_blocks={} exact_offsets={} whole_groups={} split_groups={} grouped_blocks={} grouped_offsets={}",
                 c.exact_plans.len(),c.exact_blocks.len(),c.exact_offsets.len(),
