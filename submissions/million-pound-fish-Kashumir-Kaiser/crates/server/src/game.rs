@@ -1197,7 +1197,7 @@ impl World {
         // Sample a rotating slot cohort. The odd period visits all four due phases.
         let sample_tick = profile && self.tick % 101 == 0;
         let sample_origin = sample_tick.then(Instant::now);
-        let counts: [std::sync::atomic::AtomicU64; 16] = Default::default();
+        let counts: [std::sync::atomic::AtomicU64; 18] = Default::default();
         let worker_ns = sample_tick.then(|| (0..=rayon::current_num_threads())
             .map(|_| std::sync::atomic::AtomicU64::new(0)).collect::<Vec<_>>());
         let finishes = sample_tick.then(|| (0..=rayon::current_num_threads())
@@ -1283,7 +1283,7 @@ impl World {
                     }
                     let values = [1, candidates as u64, records, v.runs.len() as u64,
                         after.0 - before.0, after.1 - before.1,
-                        build_ns, send_ns, near, detail.geometry_ns, detail.membership_ns.saturating_sub(detail.info_ns + detail.run_ns) + detail.departures_ns, detail.exact_lanes + after.1 - before.1, detail.info_ns, detail.leave_ns, detail.run_ns + detail.cached_run_ns, detail.shared_exact_lanes];
+                        build_ns, send_ns, near, detail.geometry_ns, detail.membership_ns.saturating_sub(detail.info_ns + detail.run_ns) + detail.departures_ns, detail.exact_lanes + after.1 - before.1, detail.info_ns, detail.leave_ns, detail.run_ns + detail.cached_run_ns, detail.shared_exact_lanes, detail.group_exact_lanes, detail.group_avoided_lanes];
                     for (counter,value) in counts.iter().zip(values) {
                         counter.fetch_add(value, Ordering::Relaxed);
                     }
@@ -1352,12 +1352,12 @@ impl World {
         }else{crate::udp::flush_workers(stats);}
         if let (Some(wait), Some(flush)) = (previous_wait, flush_start) {
             let flush_us = flush.elapsed().as_micros();
-            let [viewers,candidates,records,runs,hit,miss,build,send,near,geom,member,exact,info,leave,plan,exact_shared] = counts.map(|c| c.into_inner());
+            let [viewers,candidates,records,runs,hit,miss,build,send,near,geom,member,exact,info,leave,plan,exact_shared,group_exact,group_avoided] = counts.map(|c| c.into_inner());
             let slowest = worker_ns.as_ref().unwrap().iter().enumerate()
                 .map(|(i,v)| (v.load(Ordering::Relaxed),i)).max().unwrap();
             let (last_ns,last_worker) = finishes.as_ref().unwrap().iter().enumerate()
                 .map(|(i,v)| (v.load(Ordering::Relaxed),i)).max().unwrap();
-            eprintln!("fanout_sample tick={tick} viewers={viewers} candidates={candidates} state_records={records} runs={runs} partial_hit_lanes={hit} partial_miss_lanes={miss} view_build_ns_sum={build} send_tick_ns_sum={send} near_records={near} far_only_records={} tile_geometry_ns={geom} membership_ns={member} info_encode_ns={info} leave_encode_ns={leave} state_run_plan_ns={plan} last_worker={last_worker} last_worker_finish_ns={last_ns} tile_direct_exact_lanes={exact} tile_shared_exact_lanes={exact_shared} busiest_sampled_worker={} busiest_sampled_ns={} previous_wait_us={} flush_call_us={flush_us}",records-near,slowest.1,slowest.0,wait.as_micros());
+            eprintln!("fanout_sample tick={tick} viewers={viewers} candidates={candidates} state_records={records} runs={runs} partial_hit_lanes={hit} partial_miss_lanes={miss} view_build_ns_sum={build} send_tick_ns_sum={send} near_records={near} far_only_records={} tile_geometry_ns={geom} membership_ns={member} info_encode_ns={info} leave_encode_ns={leave} state_run_plan_ns={plan} last_worker={last_worker} last_worker_finish_ns={last_ns} tile_direct_exact_lanes={exact} tile_shared_exact_lanes={exact_shared} tile_group_exact_lanes={group_exact} tile_group_avoided_lanes={group_avoided} busiest_sampled_worker={} busiest_sampled_ns={} previous_wait_us={} flush_call_us={flush_us}",records-near,slowest.1,slowest.0,wait.as_micros());
         }
         self.broadcast.clear();
         totals

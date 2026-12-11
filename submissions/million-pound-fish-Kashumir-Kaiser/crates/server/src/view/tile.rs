@@ -18,6 +18,10 @@ const MAX_EXACT_OFFSETS:usize=262_144;
 // adversarially crowded configurations.
 const MAX_COMMON_PREFIX_BYTES:usize=8*1024*1024;
 const MIN_COMMON_PREFIX_ROWS:usize=64;
+const MIN_GROUP_VIEWERS:usize=16;
+const MAX_GROUP_PLANS:usize=256;
+const MAX_GROUP_BLOCKS:usize=262_144;
+const MAX_GROUP_OFFSETS:usize=262_144;
 
 pub(super) struct TileThreshold(pub(super) usize);
 impl Default for TileThreshold {
@@ -246,6 +250,8 @@ struct TilePlan {
 // bit patterns; an occupied cell alone does not establish mask equality.
 #[derive(Clone,Copy)]
 struct ExactTileMasks {pair_start:usize,pair_count:usize,offset_start:usize}
+#[derive(Clone,Copy)]
+struct GroupedTileMasks {pair_start:usize,pair_count:usize,offset_start:usize}
 
 #[derive(Default)]
 pub(super) struct TileCache {
@@ -269,6 +275,9 @@ pub(super) struct TileCache {
     exact_plans:HashMap<u64,ExactTileMasks>,
     exact_offsets:Vec<usize>,
     exact_blocks:Vec<GeometryBlock>,
+    group_plans:HashMap<u32,GroupedTileMasks>,
+    group_offsets:Vec<usize>,
+    group_blocks:Vec<GroupBlock>,
     symmetric:symmetric::SymCache,
     temporal:temporal::TemporalCache,
 }
@@ -494,6 +503,69 @@ impl Grid {
         c.exact_counts.clear();
     }
 
+
+    // Subdivision-wide interval geometry for different viewer coordinates.
+    // GroupBlock::classify proves definite full, shell and outside bits
+    // using occupied extrema; resolve() only evaluates uncertain lanes.
+    // Predicted costs charge one mask construction, pair/offset setup,
+    // and every follower's remaining exact work. Dense uncertain blocks
+    // are charged their full lane count because resolve() does so.
+    fn prepare_grouped_tile_masks(&self,c:&mut TileCache,due:usize){
+        c.group_plans.clear();c.group_offsets.clear();c.group_blocks.clear();
+        let mut chosen=0usize;
+        for plan in c.plans.iter().copied(){
+            if chosen>=MAX_GROUP_PLANS{break;}
+            if plan.extent.count<MIN_GROUP_VIEWERS{continue;}
+            let pair_count=plan.range.end-plan.range.start;
+            if pair_count+1>MAX_GROUP_OFFSETS.saturating_sub(c.group_offsets.len()){continue;}
+            let offset_start=c.group_offsets.len();
+            let block_start=c.group_blocks.len();
+            let mut mixed_lanes=0usize;
+            let mut unresolved_work=0usize;
+            let mut overflow=false;
+            for pair in &c.pairs[plan.range.start..plan.range.end]{
+                c.group_offsets.push(c.group_blocks.len());
+                if pair.class!=Class::Mixed{continue;}
+                let subject=c.subjects[pair.tile as usize];
+                mixed_lanes+=subject.end-subject.start;
+                let phase=subject.key as usize/(SIDE*SIDE);
+                let radius_sq=if phase==due{24025.0}else{2500.0};
+                self.walk_blocks(subject.start,subject.end,phase,|block|{
+                    if overflow{return;}
+                    let fixed=GroupBlock::classify(block,false,plan.extent,
+                        &self.xs,&self.ys,radius_sq);
+                    let unknown=fixed.uncertain.count_ones() as usize;
+                    unresolved_work+=if unknown>4{block.len as usize}else{unknown};
+                    if c.group_blocks.len()==MAX_GROUP_BLOCKS{overflow=true;}
+                    else{c.group_blocks.push(fixed);}
+                });
+                if overflow{break;}
+            }
+            if overflow{
+                c.group_offsets.truncate(offset_start);
+                c.group_blocks.truncate(block_start);
+                continue;
+            }
+            // Compare one-time group classification with repeated exact
+            // evaluation; reject fully ambiguous groups at this scale.
+            let followers=plan.extent.count;
+            let exact_cost=followers.saturating_mul(mixed_lanes);
+            let group_cost=mixed_lanes.saturating_mul(3)
+                .saturating_add(unresolved_work.saturating_mul(followers))
+                .saturating_add(pair_count*2)
+                .saturating_add(followers*4);
+            if mixed_lanes<64||group_cost>=exact_cost{
+                c.group_offsets.truncate(offset_start);
+                c.group_blocks.truncate(block_start);
+                continue;
+            }
+            c.group_offsets.push(c.group_blocks.len());
+            c.group_plans.insert(plan.key,GroupedTileMasks{
+                pair_start:plan.range.start,pair_count,offset_start});
+            chosen+=1;
+        }
+    }
+
     pub(super) fn prepare_tiles(&mut self,tick:u32) {
         let threshold=self.tile_threshold.0;
         if threshold==0{return;}
@@ -512,6 +584,7 @@ impl Grid {
         }
         c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.common_bytes.clear();c.symmetric.clear();
         c.exact_plans.clear();c.exact_blocks.clear();c.exact_offsets.clear();
+        c.group_plans.clear();c.group_blocks.clear();c.group_offsets.clear();
         if certified{
             if c.layout_epoch==Some(self.layout_epoch){
                 c.refresh_subject_extents(self);
@@ -634,9 +707,11 @@ impl Grid {
         }
         c.groups.clear();
         self.prepare_exact_tile_masks(&mut c,due);
+        self.prepare_grouped_tile_masks(&mut c,due);
         if sampled{
-            eprintln!("tile_exact_sample tick={tick} representatives={} blocks={} pair_offsets={}",
-                c.exact_plans.len(),c.exact_blocks.len(),c.exact_offsets.len());
+            eprintln!("tile_representative_sample tick={tick} exact={} exact_blocks={} exact_offsets={} grouped={} grouped_blocks={} grouped_offsets={}",
+                c.exact_plans.len(),c.exact_blocks.len(),c.exact_offsets.len(),
+                c.group_plans.len(),c.group_blocks.len(),c.group_offsets.len());
         }
         if self.tile_horizon.enabled(){
             // Independent A/B modes: avoid building a second mixed
@@ -923,6 +998,8 @@ impl View {
         let viewer_phase=p.id as usize%PHASES;
         let exact=grid.tiles.exact_plans.get(&position_key(p.x,p.y))
             .filter(|plan|plan.pair_start==pair_start&&plan.pair_count==pairs.len());
+        let grouped=grid.tiles.group_plans.get(&vc)
+            .filter(|plan|plan.pair_start==pair_start&&plan.pair_count==pairs.len());
         for (offset,pair) in pairs.iter().enumerate() {
             let t=grid.tiles.subjects[pair.tile as usize];
             let phase=t.key as usize/(SIDE*SIDE);
@@ -938,6 +1015,25 @@ impl View {
                     }
                     for &block in &grid.tiles.exact_blocks[start..stop]{
                         self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);
+                    }
+                    continue;
+                }
+                if let Some(plan)=grouped{
+                    let at=plan.offset_start+offset;
+                    let start=grid.tiles.group_offsets[at];
+                    let stop=grid.tiles.group_offsets[at+1];
+                    for &group in &grid.tiles.group_blocks[start..stop]{
+                        if PROFILE{
+                            let uncertain=group.uncertain.count_ones() as usize;
+                            let evaluated=if uncertain>4{group.fixed.len as usize}else{uncertain};
+                            self.tile_sample.as_mut().unwrap().group_exact_lanes+=evaluated as u64;
+                            self.tile_sample.as_mut().unwrap().group_avoided_lanes+=
+                                (group.fixed.len as usize-evaluated) as u64;
+                        }
+                        let block=group.resolve(grid,p.x,p.y,tick);
+                        if block.outer!=0{
+                            self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);
+                        }
                     }
                     continue;
                 }

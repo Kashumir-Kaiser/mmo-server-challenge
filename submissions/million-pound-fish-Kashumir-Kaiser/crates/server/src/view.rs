@@ -2873,6 +2873,8 @@ pub(crate) struct TileSample {
     pub(crate) departures_ns: u64,
     pub(crate) exact_lanes: u64,
     pub(crate) shared_exact_lanes: u64,
+    pub(crate) group_exact_lanes:u64,
+    pub(crate) group_avoided_lanes:u64,
 }
 #[derive(Default)]
 pub struct View {
