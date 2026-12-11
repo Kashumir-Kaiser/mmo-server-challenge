@@ -172,9 +172,9 @@ impl Clearance{
         Self{labels}
     }
     #[inline]
-    fn safe_steps(&self,x:f32,y:f32,layer:u8)->u32{
+    fn safe_steps_cell(&self,col:usize,row:usize,layer:u8)->u32{
         if layer>=4{return 0;}
-        let d=u32::from(self.labels[layer as usize*TERRAIN_CELLS+cell(y)*GRID+cell(x)]);
+        let d=u32::from(self.labels[layer as usize*TERRAIN_CELLS+row*GRID+col]);
         // Rounded f32 cell intervals are padded by one unit per end.
         // Strictly less than the resulting gap is safe, including the
         // final certified step. Six units/axis/tick conservatively covers
@@ -185,7 +185,80 @@ impl Clearance{
     }
 }
 
-pub struct AxisTable { lower:[f32;GRID+1], regions:Option<RegionMasks>, clearance:Option<Clearance> }
+// For each actual source cell, pack nine destination permissions for each
+// layer into a single immutable 36-bit neighborhood. Compile the table
+// from the *parsed* map, including custom maps; never rely on scenery or
+// guessed collision polygons. Source and target cells are selected using
+// the same rounded f32 division thresholds as step_terrain.
+struct BoundaryTransitions { packed:Vec<u64> }
+impl BoundaryTransitions {
+    fn new(map:&TerrainMap)->Self{
+        assert_eq!(map.grid,GRID);
+        assert_eq!(map.cells.len(),TERRAIN_CELLS);
+        let mut packed=vec![0u64;TERRAIN_CELLS];
+        for row in 0..GRID{
+            for col in 0..GRID{
+                let mut mask=0u64;
+                for dr in -1isize..=1{
+                    for dc in -1isize..=1{
+                        let nr=row as isize+dr;
+                        let nc=col as isize+dc;
+                        if nr<0||nc<0||nr>=GRID as isize||nc>=GRID as isize{continue;}
+                        let allowed=map.cells[nr as usize*GRID+nc as usize];
+                        let bit=((dr+1)*3+(dc+1)) as u32;
+                        for layer in 0..4u8{
+                            if allowed&(1u8<<layer)!=0{
+                                mask|=1u64<<(u32::from(layer)*9+bit);
+                            }
+                        }
+                    }
+                }
+                packed[row*GRID+col]=mask;
+            }
+        }
+        // Verify every of the 400*400*4 source-layer neighborhoods once.
+        // An incorrect producer cannot silently change native collision.
+        for row in 0..GRID{
+            for col in 0..GRID{
+                let entry=packed[row*GRID+col];
+                for layer in 0..4u8{
+                    let bits=((entry>>(u32::from(layer)*9))&0x1ff) as u16;
+                    for dr in -1isize..=1{
+                        for dc in -1isize..=1{
+                            let nr=row as isize+dr;
+                            let nc=col as isize+dc;
+                            let expected=nr>=0&&nc>=0&&nr<GRID as isize&&nc<GRID as isize
+                                &&map.allowed(nr as usize*GRID+nc as usize,layer);
+                            let bit=((dr+1)*3+(dc+1)) as u32;
+                            assert_eq!(bits&(1u16<<bit)!=0,expected);
+                        }
+                    }
+                }
+            }
+        }
+        Self{packed}
+    }
+    #[inline]
+    fn masks(&self,sc:usize,sr:usize,tc:usize,tr:usize,layer:u8)->Option<(u16,u32,u32,u32)>{
+        if layer>=4{return None;}
+        let dc=tc as isize-sc as isize;
+        let dr=tr as isize-sr as isize;
+        if !(-1..=1).contains(&dc)||!(-1..=1).contains(&dr){return None;}
+        let bits=((self.packed[sr*GRID+sc]>>(u32::from(layer)*9))&0x1ff) as u16;
+        // Full target, source-row X slide and source-column Y slide.
+        let full=((dr+1)*3+(dc+1)) as u32;
+        let x_only=(3+(dc+1)) as u32;
+        let y_only=((dr+1)*3+1) as u32;
+        Some((bits,full,x_only,y_only))
+    }
+}
+
+pub struct AxisTable {
+    lower:[f32;GRID+1],
+    regions:Option<RegionMasks>,
+    clearance:Option<Clearance>,
+    transitions:Option<BoundaryTransitions>,
+}
 impl AxisTable {
     pub fn new()->Self {
         let mut lower=[0.;GRID+1];
@@ -209,12 +282,15 @@ impl AxisTable {
         lower[GRID]=f32::INFINITY; // the clamped final cell includes SIZE
         assert!(lower.windows(2).all(|w|w[0]<w[1]));
         assert_eq!(cell(0.),0);assert_eq!(cell(SIZE),GRID-1);
-        Self{lower,regions:None,clearance:None}
+        Self{lower,regions:None,clearance:None,transitions:None}
     }
     pub fn for_map(map:&TerrainMap,mode:Movement)->Self {
         let mut table=Self::new();
         if matches!(mode,Movement::Region){table.regions=Some(RegionMasks::new(map));}
-        if matches!(mode,Movement::Certified|Movement::Specialized){table.clearance=Some(Clearance::new(map));}
+        if matches!(mode,Movement::Certified|Movement::Specialized){
+            table.clearance=Some(Clearance::new(map));
+            table.transitions=Some(BoundaryTransitions::new(map));
+        }
         table
     }
     // Exact rounded-division cell thresholds are already available
@@ -334,19 +410,36 @@ pub fn step_certified(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
         *cache-=1;
         return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
     }
-    // Certify only finite, bounded inputs. The exact original path is
-    // still used for exceptional directions; never clamp the command.
-    let safe=if certifiable_direction((dx,dy))&&
-        (0. ..=SIZE).contains(&x)&&(0. ..=SIZE).contains(&y){
-        table.clearance.as_ref().map_or(0,|c|c.safe_steps(x,y,layer))
-    }else{0};
+    // Certify only finite, bounded inputs. Derive source cell once for
+    // both clearance and the neighborhood table. Out-of-envelope moves
+    // retain the independent authoritative reference.
+    let source=if certifiable_direction((dx,dy))&&
+        (0. ..=SIZE).contains(&x)&&(0. ..=SIZE).contains(&y)&&layer<4 {
+        Some((table.locate(x),table.locate(y)))
+    }else{None};
+    let safe=source.and_then(|(col,row)|
+        table.clearance.as_ref().map(|c|c.safe_steps_cell(col,row,layer))).unwrap_or(0);
     if safe!=0{
         *cache=tag|(safe-1);
         return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
     }
     *cache=tag;
-    // Near any forbidden cell: preserve full-step, X-slide, Y-slide,
-    // then no-move, including rounding and world-edge behavior.
+    if let (Some((sc,sr)),Some(transitions))=(source,table.transitions.as_ref()){
+        // Use identical proposal arithmetic and exact rounded cells; the
+        // table handles the local 3x3 neighborhood, including diagonals.
+        let tx=(x+dx*STEP).clamp(0.,SIZE);
+        let ty=(y+dy*STEP).clamp(0.,SIZE);
+        let tc=table.locate(tx);
+        let tr=table.locate(ty);
+        if let Some((bits,full,x_slide,y_slide))=transitions.masks(sc,sr,tc,tr,layer){
+            if bits&(1u16<<full)!=0{return (tx,ty);}
+            if dx!=0.&&bits&(1u16<<x_slide)!=0{return (tx,y);}
+            if dy!=0.&&bits&(1u16<<y_slide)!=0{return (x,ty);}
+            return (x,y);
+        }
+    }
+    // Exceptional movement, a missing table, or an unexpected crossing
+    // retains full-step, X-slide, Y-slide then no-move priority.
     step(map,x,y,dx,dy,layer)
 }
 
