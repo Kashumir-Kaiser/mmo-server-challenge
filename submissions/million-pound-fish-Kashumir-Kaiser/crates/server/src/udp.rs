@@ -81,6 +81,7 @@ struct UdpTuning {
     snapshot_move:bool,
     iov_reuse:bool,
     header_reuse:bool,
+    grouped_scatter:bool,
     reliable_meta_pool:bool,
     tx_desc:TxDescMode,
     shared_gso:bool,
@@ -158,6 +159,7 @@ impl UdpTuning {
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
             header_reuse:flag("TIDE_TX_HEADER_REUSE"),
+            grouped_scatter:flag("TIDE_TX_GROUPED_SCATTER"),
             reliable_meta_pool:flag("TIDE_TX_REL_META_POOL"),
             tx_desc:TxDescMode::configured(),
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
@@ -4781,6 +4783,57 @@ pub(crate) fn send_tick(
     // compute the next safe resend deadline, avoiding future rescans.
     #[cfg(target_os="linux")]
     let mut scatter_wait:Option<Option<u32>>=None;
+    #[cfg(target_os="linux")]
+    if options.grouped_scatter {
+        if let Some(snapshot)=queued_snapshot{
+            let prefix=common_prefix.as_ref().and_then(|p|{
+                let owner=p.owner?;
+                let bytes=p.rows.checked_mul(13)?;
+                let end=p.start.checked_add(bytes)?;
+                if p.rows>state_count||p.bytes.len()!=bytes||end>owner.len(){return None;}
+                let rows=scatter::ScatterGroups::aligned_prefix(p.rows);
+                (rows!=0).then_some((owner,p.start,rows))
+            });
+            // Leave ordinary small unshared views to the existing compact
+            // and full-frame memo paths. All larger views and aligned
+            // common prefixes can use this combined plan.
+            if prefix.is_some()||scatter::Layout::for_count(state_count,unrel).is_none(){
+                let deadline=*scatter_wait.get_or_insert_with(||{
+                    st.as_ref().map_or(Some(next_wait),|st|
+                        st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
+                            .map(|wait|wait.min(next_wait)))
+                });
+                if let Some(wait)=deadline{
+                    if let Some(groups)=scatter::ScatterGroups::prepare(state_count,runs,records.len(),
+                        prefix.map_or(0,|p|p.2),unrel){
+                        if let Some(st)=st.as_mut(){
+                            if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
+                            if options.resend_hint{st.resend.record(tick,wait);}
+                            quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
+                        }
+                        drop(st);
+                        TX.with(|tx|{
+                            let tx=&mut *tx.borrow_mut();
+                            for group in groups.groups(){
+                                let runs=group.runs();
+                                let count=group.suffix_rows();
+                                let body=if count!=0&&options.shared_state==scatter::SharedStateMode::Scatter&&
+                                    tx.shared_state.prepare(records,runs,tick,count){
+                                    tx.shared_state.plan_for(runs,count)
+                                }else{None};
+                                let mut plan=tx.compact_plan(s.sock);
+                                plan.fill_group(hdr,group,groups.wire,snapshot,group.tail(groups.wire,unrel),
+                                    prefix.map(|(owner,start,_)|(owner,start)),body);
+                                tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),group.layout.segs),stats);
+                            }
+                        });
+                        if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=grouped_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,groups.wire);}
+                        return groups.total as u64;
+                    }
+                }
+            }
+        }
+    }
     #[cfg(target_os="linux")]
     if let (Some(prefix),Some(snapshot))=(common_prefix.as_ref(),queued_snapshot){
         if let (Some(owner),Some(layout))=(prefix.owner,scatter::Layout::for_count(state_count,unrel)){
