@@ -24,6 +24,91 @@ const MAX_GROUP_BLOCKS:usize=262_144;
 const MAX_GROUP_OFFSETS:usize=262_144;
 const MAX_GROUP_PREP_LANES:usize=131_072;
 const MIN_SPLIT_VIEWERS:usize=64;
+// Bound the publication-only union directory and shared word arena.
+// No additional membership storage is retained per viewer.
+const MAX_UNION_WORDS:usize=262_144;
+const MAX_UNION_GROUPS:usize=65_536;
+
+pub(super) struct CommonScatterMode(pub(super) bool);
+impl Default for CommonScatterMode{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TX_COMMON_SCATTER").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TX_COMMON_SCATTER={v}; use off or on"),
+        })
+    }
+}
+pub(super) struct HybridMode(pub(super) bool);
+impl Default for HybridMode{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_HYBRID").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TILE_HYBRID={v}; use off or on"),
+        })
+    }
+}
+// Subject extents can consume the existing complete wire journal.
+pub(super) struct ExtentDelta(pub(super) bool);
+impl Default for ExtentDelta{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_EXTENT_DELTA").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TILE_EXTENT_DELTA={v}; use off or on"),
+        })
+    }
+}
+pub(super) struct ExtentLookup(pub(super) bool);
+impl Default for ExtentLookup{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_EXTENT_LOOKUP").as_deref().unwrap_or("binary"){
+            "binary"=>false,"adaptive"=>true,
+            v=>panic!("unknown TIDE_TILE_EXTENT_LOOKUP={v}; use binary or adaptive"),
+        })
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ExtentPath{Reference,RankPersistent,RankBitmap,Binary,Merge}
+
+// Worst-case comparisons of a lower-bound search in T entries:
+// floor(log2 T)+1 = ceil(log2(T+1)), for T>0. Avoid T+1 overflow.
+// Compare K*levels against T by division, never overflowing a product.
+// Equality selects binary. This minimizes the modeled lookup bound,
+// not elapsed cycles (rank, cache misses and branch costs differ).
+#[inline]
+fn extent_binary_levels(tiles:usize)->usize{
+    (usize::BITS-tiles.leading_zeros()) as usize
+}
+#[inline]
+fn extent_binary_cutoff(tiles:usize)->usize{
+    if tiles==0{0}else{tiles/extent_binary_levels(tiles)}
+}
+
+// Called only if the number of changed rows could exceed the cutoff.
+// Count distinct ordered cell keys, stopping as soon as the choice
+// is settled. Repeated changed rows in a tile do not inflate K.
+fn exceeds_extent_cutoff(keys:&[u32],changes:&[(usize,[u8;13])],cutoff:usize)->bool{
+    if changes.len()<=cutoff{return false;}
+    let mut last=None;
+    let mut distinct=0usize;
+    for &(row,_) in changes{
+        let key=keys[row];
+        if last!=Some(key){
+            last=Some(key);
+            distinct+=1;
+            if distinct>cutoff{return true;}
+        }
+    }
+    false
+}
+pub(super) struct BulkUnionMode(pub(super) bool);
+impl Default for BulkUnionMode{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_BULK_UNION").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TILE_BULK_UNION={v}; use off or on"),
+        })
+    }
+}
 
 fn split_groups_enabled()->bool{
     static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
@@ -280,18 +365,31 @@ struct ExactTileMasks {pair_start:usize,pair_count:usize,offset_start:usize}
 #[derive(Clone,Copy)]
 struct GroupedTileMasks {pair_start:usize,pair_count:usize,offset_start:usize}
 
+// Covers consecutive full, non-own tiles of one subject phase.
+// Words are coalesced in first appearance order, not numerical order.
+#[derive(Clone,Copy)]
+struct BulkUnion{end:usize,phase:usize,start_word:usize,end_word:usize,rows:usize}
+
 #[derive(Default)]
 pub(super) struct TileCache {
     tick:Option<u32>,
     groups:HashMap<u32,ViewerExtent>,
     viewer_order:Vec<u32>,
     layout_epoch:Option<u64>,
+    extent_publication:Option<u64>,
+    #[cfg(test)]
+    extent_rows_scanned:usize,
     dense_valid:bool,
     directory:Vec<u32>,
     plans:Vec<TilePlan>,
     pairs:Vec<TilePair>,
     common_runs:Vec<std::ops::Range<usize>>,
     common_bytes:Vec<u8>,
+    common_owner:Option<Arc<Vec<u8>>>,
+    common_retired:Vec<Arc<Vec<u8>>>,
+    bulk_index:Vec<u32>,
+    bulk_unions:Vec<BulkUnion>,
+    bulk_words:Vec<TileWord>,
     subjects:Vec<SubjectTile>,
     // Kept separate so the disabled candidate does not enlarge SubjectTile.
     subject_bins:Vec<Option<Bin>>,
@@ -320,6 +418,127 @@ pub(super) struct TileCache {
 impl TileCache {
     pub(super) fn invalidate(&mut self){self.tick=None;}
 
+    // Keep at most two retired publication owners as allocation caches.
+    // A live queued scatter plan may still reference either one. Never
+    // mutate or copy it just to reclaim capacity.
+    fn clear_common_bytes(&mut self){
+        if let Some(owner)=self.common_owner.take(){
+            match Arc::try_unwrap(owner){
+                Ok(bytes)=>{if bytes.capacity()>self.common_bytes.capacity(){self.common_bytes=bytes;}}
+                Err(owner)=>{if self.common_retired.len()<2{self.common_retired.push(owner);}}
+            }
+        }
+        let mut i=0;
+        while i<self.common_retired.len(){
+            if Arc::strong_count(&self.common_retired[i])!=1{i+=1;continue;}
+            let owner=self.common_retired.swap_remove(i);
+            if let Some(bytes)=Arc::into_inner(owner){
+                if bytes.capacity()>self.common_bytes.capacity(){self.common_bytes=bytes;}
+            }
+        }
+        self.common_bytes.clear();
+    }
+    fn publish_common_bytes(&mut self){
+        if !self.common_bytes.is_empty(){
+            debug_assert!(self.common_owner.is_none());
+            self.common_owner=Some(Arc::new(std::mem::take(&mut self.common_bytes)));
+        }
+    }
+    fn common_slice(&self,start:usize,end:usize)->&[u8]{
+        if let Some(owner)=&self.common_owner{&owner[start..end]}
+        else{&self.common_bytes[start..end]}
+    }
+    fn clear_bulk_unions(&mut self){
+        self.bulk_index.clear();self.bulk_unions.clear();self.bulk_words.clear();
+    }
+
+    // Merge only consecutive pairs so first-touch membership order
+    // relative to mixed, shell and own-cell tiles is unchanged.
+    // Admission requires real savings and rejects any duplicate ID.
+    fn prepare_bulk_unions(&mut self){
+        self.clear_bulk_unions();
+        if self.words.is_empty(){return;}
+        self.bulk_index.resize(self.pairs.len(),NO_PLAN);
+        let mut slots=[0u16;DENSE_WORDS];
+        for plan in &self.plans{
+            let mut start=plan.range.start;
+            while start<plan.range.end{
+                let first=self.pairs[start];
+                let tile=self.subjects[first.tile as usize];
+                if !is_common(first.class,tile.key,plan.key)||tile.word_start==tile.word_end{
+                    start+=1;continue;
+                }
+                let phase=tile.key as usize/(SIDE*SIDE);
+                let mut end=start+1;
+                while end<plan.range.end{
+                    let p=self.pairs[end];let t=self.subjects[p.tile as usize];
+                    if !is_common(p.class,t.key,plan.key)||t.word_start==t.word_end||
+                        t.key as usize/(SIDE*SIDE)!=phase{break;}
+                    end+=1;
+                }
+                if end-start<2{start=end;continue;}
+                if self.bulk_unions.len()>=MAX_UNION_GROUPS{return;}
+                let base=self.bulk_words.len();
+                let mut original_words=0usize;
+                let mut rows=0usize;
+                let mut exact=true;
+                for p in &self.pairs[start..end]{
+                    let t=self.subjects[p.tile as usize];
+                    rows+=t.end-t.start;
+                    for &w in &self.words[t.word_start..t.word_end]{
+                        original_words+=1;
+                        let slot=&mut slots[w.word as usize];
+                        if *slot==0{
+                            if self.bulk_words.len()==MAX_UNION_WORDS{exact=false;break;}
+                            self.bulk_words.push(w);
+                            *slot=(self.bulk_words.len()-base) as u16;
+                        }else{
+                            let dst=&mut self.bulk_words[base+*slot as usize-1];
+                            if dst.bits&w.bits!=0{exact=false;break;}
+                            dst.bits|=w.bits;
+                        }
+                    }
+                    if !exact{break;}
+                }
+                // The temporary directory is empty again even after a
+                // failed/capacity-limited group. Never expose partial work.
+                for w in &self.bulk_words[base..]{slots[w.word as usize]=0;}
+                let merged=self.bulk_words.len()-base;
+                if exact&&merged<original_words{
+                    debug_assert_eq!(self.bulk_words[base..].iter()
+                        .map(|w|w.bits.count_ones() as usize).sum::<usize>(),rows);
+                    self.bulk_index[start]=self.bulk_unions.len() as u32;
+                    self.bulk_unions.push(BulkUnion{end,phase,start_word:base,end_word:self.bulk_words.len(),rows});
+                }else{self.bulk_words.truncate(base);}
+                start=end;
+                if self.bulk_words.len()>=MAX_UNION_WORDS{return;}
+            }
+        }
+    }
+
+    #[inline]
+    fn bulk_union(&self,pair:usize)->Option<BulkUnion>{
+        let index=*self.bulk_index.get(pair)? as usize;
+        self.bulk_unions.get(index).copied()
+    }
+
+    // A temporal matrix is unnecessary if every actual viewer of
+    // this tile will take an exact-position or interval representative.
+    // Check the same ordered-pair identity as the consumer, not merely
+    // a parent cell key. No membership or wire bytes are inferred.
+    fn representative_covers(&self,plan:&TilePlan,grid:&Grid,t:SubjectTile)->bool{
+        let same=|start:usize,count:usize|start==plan.range.start&&count==plan.range.end-plan.range.start;
+        if self.group_plans.get(&plan.key).is_some_and(|p|same(p.pair_start,p.pair_count)){
+            return true; // covers all residual viewers; exact plans cover the rest
+        }
+        if self.exact_plans.is_empty()&&self.subgroup_plans.is_empty(){return false;}
+        (t.start..t.end).all(|row|{
+            let x=grid.xs[row];let y=grid.ys[row];
+            self.exact_plans.get(&position_key(x,y)).is_some_and(|p|same(p.pair_start,p.pair_count))||
+            self.subgroup_plans.get(&viewer_quadrant_key(x,y)).is_some_and(|p|same(p.pair_start,p.pair_count))
+        })
+    }
+
     // Stable IDs are not slots. Only live snapshot rows are read,
     // either from the current tile's bitmap or with identity validation.
     fn rebuild_dense_rows(&mut self,grid:&Grid){
@@ -346,6 +565,9 @@ impl TileCache {
     // this preserves the reference's first-touch LEAVE ordering.
     fn rebuild_subjects(&mut self,grid:&Grid) {
         self.layout_epoch=Some(grid.layout_epoch);self.dense_valid=false;
+        self.extent_publication=Some(grid.geometry_publication);
+        #[cfg(test)]
+        {self.extent_rows_scanned+=grid.keys.len();}
         self.subjects.clear();
         self.words.clear();self.word_seconds.clear();
         let mut masks=[0u64;DENSE_WORDS];
@@ -401,14 +623,108 @@ impl TileCache {
         }
     }
 
-    // The grid's exact structural reuse proof covers all row ranges,
-    // phase/cell keys, IDs and slots. Only occupied extents can change.
-    fn refresh_subject_extents(&mut self,grid:&Grid){
-        for t in &mut self.subjects{
-            let mut extent=ViewerExtent::new(grid.xs[t.start],grid.ys[t.start]);
-            for i in t.start+1..t.end{extent.add(grid.xs[i],grid.ys[i]);}
-            t.extent=extent;
+    #[inline]
+    fn refresh_extent(t:&mut SubjectTile,grid:&Grid){
+        let mut extent=ViewerExtent::new(grid.xs[t.start],grid.ys[t.start]);
+        for i in t.start+1..t.end{extent.add(grid.xs[i],grid.ys[i]);}
+        t.extent=extent;
+    }
+    fn extent_path(&self,grid:&Grid)->ExtentPath{
+        if !grid.tile_extent_lookup.0{return ExtentPath::Reference;}
+        // Existing grid rank tables already contain one bit per occupied
+        // phase/cell. row_tiles[row] counts all tiles in preceding rows.
+        // Their sum with rank(col) is exactly the subject tile ordinal.
+        // There is no new row-to-tile vector, build pass or cache.
+        if grid.structural_ready{
+            match grid.lookup{
+                GridLookup::Persistent if grid.persistent.initialized&&
+                    grid.persistent.rows.len()==GRID_ROWS=>return ExtentPath::RankPersistent,
+                GridLookup::Bitmap if grid.bitmap.rows.len()==GRID_ROWS=>return ExtentPath::RankBitmap,
+                _=>{}
+            }
         }
+        let cutoff=extent_binary_cutoff(self.subjects.len());
+        if exceeds_extent_cutoff(&grid.keys,&grid.wire_changes,cutoff){ExtentPath::Merge}
+        else{ExtentPath::Binary}
+    }
+    #[inline]
+    fn rank_tile(&self,grid:&Grid,row:usize,path:ExtentPath)->usize{
+        let key=grid.keys[row] as usize;
+        let phase_row=key/SIDE;
+        let col=key%SIDE;
+        let rank=match path{
+            ExtentPath::RankPersistent=>grid.persistent.rows[phase_row].rank.rank(col),
+            ExtentPath::RankBitmap=>grid.bitmap.rows[phase_row].rank(col),
+            _=>unreachable!("rank lookup requires occupied-column index"),
+        };
+        let tile=self.row_tiles[phase_row]+rank;
+        debug_assert!(tile<self.row_tiles[phase_row+1]);
+        debug_assert_eq!(self.subjects[tile].key as usize,key);
+        debug_assert!(self.subjects[tile].start<=row&&row<self.subjects[tile].end);
+        tile
+    }
+    #[inline]
+    fn locate_extent(&self,grid:&Grid,row:usize,next:usize,path:ExtentPath)->usize{
+        match path{
+            ExtentPath::Reference=>{
+                let remaining=&self.subjects[next..];
+                next+if remaining.first().is_some_and(|t|row<t.end){0}
+                    else{remaining.partition_point(|t|t.end<=row)}
+            }
+            ExtentPath::RankPersistent|ExtentPath::RankBitmap=>{
+                // Adjacent dirty tiles need not even read the rank table.
+                if self.subjects.get(next).is_some_and(|t|row<t.end){next}
+                else{self.rank_tile(grid,row,path)}
+            }
+            ExtentPath::Binary=>next+self.subjects[next..].partition_point(|t|t.end<=row),
+            ExtentPath::Merge=>{
+                // Monotone cursor: each examined tile is either skipped
+                // permanently or refreshed once. At most T comparisons.
+                let mut i=next;
+                while self.subjects[i].end<=row{i+=1;}
+                i
+            }
+        }
+    }
+    // The grid's exact structural reuse proof covers all row ranges,
+    // phase/cell keys, IDs and slots. A complete immediate-successor
+    // wire delta additionally covers every changed coordinate.
+    // Preserve exactly the previous extents for all untouched tiles.
+    fn refresh_subject_extents(&mut self,grid:&Grid){
+        debug_assert_eq!(self.layout_epoch,Some(grid.layout_epoch));
+        let delta=grid.tile_extent_delta.0&&grid.geometry_delta_valid&&
+            self.extent_publication.and_then(|p|p.checked_add(1))==Some(grid.geometry_publication);
+        if delta{
+            // The journal is emitted in ascending row order, and the
+            // subject tiles are disjoint, consecutive sorted row spans.
+            // Jump over unaffected tiles. Recompute a dirty tile once,
+            // even when many of its rows (or only its flags) changed.
+            // Empty journals do not even select a lookup strategy.
+            if grid.wire_changes.is_empty(){
+                self.extent_publication=Some(grid.geometry_publication);
+                return;
+            }
+            let path=self.extent_path(grid);
+            let mut next=0usize;
+            let mut covered_end=0usize;
+            for &(row,_) in &grid.wire_changes{
+                if row<covered_end{continue;}
+                let index=self.locate_extent(grid,row,next,path);
+                debug_assert!(index>=next);
+                let t=&mut self.subjects[index];
+                debug_assert!(t.start<=row&&row<t.end);
+                Self::refresh_extent(t,grid);
+                covered_end=t.end;
+                next=index+1;
+                #[cfg(test)]
+                {self.extent_rows_scanned+=t.end-t.start;}
+            }
+        }else{
+            for t in &mut self.subjects{Self::refresh_extent(t,grid);}
+            #[cfg(test)]
+            {self.extent_rows_scanned+=grid.keys.len();}
+        }
+        self.extent_publication=Some(grid.geometry_publication);
     }
 
     // One hash update per occupied phase/cell, not per player. The
@@ -465,9 +781,15 @@ impl Grid {
     pub(crate) fn tile_preparation_name(&self)->&'static str{if self.tile_preparation.0{"certified"}else{"reference"}}
     #[cfg(test)]
     pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn force_tile_extent_delta(&mut self,on:bool){self.tile_extent_delta=ExtentDelta(on);}
+    #[cfg(test)]
+    pub(crate) fn force_tile_extent_lookup(&mut self,on:bool){self.tile_extent_lookup=ExtentLookup(on);}
+    #[cfg(test)]
+    pub(crate) fn tile_extent_rows_scanned(&self)->usize{self.tiles.extent_rows_scanned}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
     fn effective_tile_representatives(&self)->RepresentativeMode{
-        if self.view_reuse==super::reuse::Mode::Partial {
+        if self.view_reuse==super::reuse::Mode::Partial&&!self.tile_hybrid.0 {
             RepresentativeMode::Off
         }else{
             RepresentativeMode::configured()
@@ -479,6 +801,12 @@ impl Grid {
     pub(crate) fn tile_subgroup_name(&self)->&'static str{if split_groups_enabled(){"auto"}else{"off"}}
     pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
     pub(crate) fn tile_state_order_name(&self)->&'static str{if self.tile_state_order.0{"common-first"}else{"reference"}}
+    #[cfg(test)]
+    pub(crate) fn force_tile_hybrid(&mut self,on:bool){self.tile_hybrid=HybridMode(on);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn force_tile_bulk_union(&mut self,on:bool){self.tile_bulk_union=BulkUnionMode(on);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn tile_bulk_union_count(&self)->usize{self.tiles.bulk_unions.len()}
     #[cfg(test)]
     pub(crate) fn force_tile_state_order(&mut self,on:bool){self.tile_state_order=StateOrder(on);self.tiles.invalidate();}
     #[cfg(test)]
@@ -820,7 +1148,8 @@ impl Grid {
             // entry. Clear those keys, including when the next tick is sparse.
             for plan in &c.plans{c.directory[plan.key as usize]=NO_PLAN;}
         }
-        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.common_bytes.clear();c.symmetric.clear();
+        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.clear_common_bytes();c.symmetric.clear();
+        c.clear_bulk_unions();
         c.exact_plans.clear();c.exact_blocks.clear();c.exact_offsets.clear();
         c.group_plans.clear();c.subgroup_plans.clear();
         c.group_blocks.clear();c.group_offsets.clear();
@@ -945,11 +1274,10 @@ impl Grid {
                 prefix_start,prefix_end:c.common_bytes.len(),prefix_rows});
         }
         c.groups.clear();
-        // Partial view reuse already retains exact mixed-lane masks by
-        // spatial word revision. Rebuilding the new per-tick representative
-        // plans on top of that cache does duplicate work and prevents the
-        // unchanged-word path from ever being exercised. Keep these
-        // alternative geometry engines mutually exclusive.
+        if self.tile_bulk_union.0&&self.tile_state_order.0{c.prepare_bulk_unions();}
+        // Historical partial mode selected one engine globally. The
+        // hybrid mode uses cost-admitted representatives for covered
+        // cohorts and temporal/word certificates only as fallbacks.
         let representatives=self.effective_tile_representatives();
         if representatives.exact(){self.prepare_exact_tile_masks(&mut c,due);}
         if representatives.grouped(){self.prepare_grouped_tile_masks(&mut c,due);}
@@ -973,6 +1301,7 @@ impl Grid {
         if let Some(start)=started{
             eprintln!("tile_prep_sample tick={} bin={} us={} eligible={} resolved={} mixed_pair_lanes={}",tick,bin_lookup as u8,start.elapsed().as_micros(),eligible,resolved,mixed_pair_lanes);
         }
+        if self.tile_common_scatter.0{c.publish_common_bytes();}
         c.tick=Some(tick);self.tiles=c;
     }
 
@@ -984,7 +1313,23 @@ impl Grid {
         let index=*self.tiles.directory.get(key as usize)? as usize;
         let plan=self.tiles.plans.get(index)?;
         if plan.key!=key||plan.prefix_rows==0{return None;}
-        Some((&self.tiles.common_bytes[plan.prefix_start..plan.prefix_end],plan.prefix_rows))
+        Some((self.tiles.common_slice(plan.prefix_start,plan.prefix_end),plan.prefix_rows))
+    }
+
+    // The View's common-prefix certificate is set only after appending
+    // the exact shared runs. The same immutable publication supplies
+    // raw prefix bytes, their owner and the number of STATE ordinals.
+    #[inline]
+    pub(crate) fn tile_owned_prefix(&self,key:u32,tick:u32)->Option<super::CommonPrefix<'_>>{
+        if self.tiles.tick!=Some(tick){return None;}
+        let index=*self.tiles.directory.get(key as usize)? as usize;
+        let plan=self.tiles.plans.get(index)?;
+        if plan.key!=key||plan.prefix_rows==0{return None;}
+        Some(super::CommonPrefix{
+            bytes:self.tiles.common_slice(plan.prefix_start,plan.prefix_end),
+            owner:self.tiles.common_owner.as_ref(),start:plan.prefix_start,
+            rows:plan.prefix_rows,
+        })
     }
 
     #[inline]
@@ -1038,6 +1383,26 @@ impl PartialMasks {
 }
 
 impl View {
+    // Fast all-known group: one validation per unique membership word.
+    // The complete group is checked BEFORE touching due_next. On a miss
+    // the ordinary tile loop handles all INFO and retention transitions.
+    #[inline]
+    fn apply_known_union<const COUNT:bool>(&mut self,group:BulkUnion,grid:&Grid,due:usize)->bool{
+        let known=&self.known[group.phase];
+        if known.layout!=WordLayout::Dense||self.due_next.layout!=WordLayout::Dense{return false;}
+        let words=&grid.tiles.bulk_words[group.start_word..group.end_word];
+        if !words.iter().all(|w|known.bits.get(w.word as usize).copied().unwrap_or(0)&w.bits==w.bits){
+            return false;
+        }
+        if group.phase==due{
+            for w in words{self.due_next.insert_dense_word(w.word as usize,w.bits);}
+        }
+        // All group's STATE ranges are already in the shared common
+        // prefix. Only count them, not append another copy.
+        if COUNT{self.state_count+=group.rows;}
+        true
+    }
+
     // Own-cell geometry is fully accepted: padded cell diagonal 1458 < 2500.
     // Avoid a lane walk when all other identities are already known. The
     // self record must be omitted from STATE, due membership and INFO.
@@ -1250,7 +1615,20 @@ impl View {
         let grouped=grid.tiles.group_plans.get(&vc)
             .or_else(||grid.tiles.subgroup_plans.get(&viewer_quadrant_key(p.x,p.y)))
             .filter(|plan|plan.pair_start==pair_start&&plan.pair_count==pairs.len());
+        let mut skip_until=0;
         for (offset,pair) in pairs.iter().enumerate() {
+            if COMMON&&grid.tile_bulk_union.0{
+                let absolute=pair_start+offset;
+                if absolute<skip_until{continue;}
+                if let Some(group)=grid.tiles.bulk_union(absolute){
+                    let started=PROFILE.then(std::time::Instant::now);
+                    let done=self.apply_known_union::<COUNT>(group,grid,due);
+                    if let Some(started)=started{
+                        self.tile_sample.as_mut().unwrap().membership_ns+=started.elapsed().as_nanos() as u64;
+                    }
+                    if done{skip_until=group.end;continue;}
+                }
+            }
             let t=grid.tiles.subjects[pair.tile as usize];
             let phase=t.key as usize/(SIDE*SIDE);
             let r2=if phase==due{24025.}else{2500.};
@@ -1370,6 +1748,230 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn adaptive_extent_threshold_minimizes_lookup_bound_and_counts_distinct_tiles(){
+        assert_eq!(extent_binary_cutoff(0),0);
+        for tiles in 1..=256usize{
+            let levels=extent_binary_levels(tiles);
+            let cutoff=extent_binary_cutoff(tiles);
+            for affected in 0..=tiles{
+                let binary=affected*levels;
+                let merge=tiles;
+                let selected=if affected<=cutoff{binary}else{merge};
+                assert_eq!(selected,binary.min(merge));
+                assert_eq!(affected<=cutoff,binary<=merge);
+                assert!(affected<=selected);
+            }
+        }
+        let keys=[1,1,1,2,2,7,7,8];
+        let changes:Vec<_>=(0..keys.len()).map(|i|(i,[0;13])).collect();
+        for cutoff in 0..=9{
+            assert_eq!(exceeds_extent_cutoff(&keys,&changes,cutoff),4>cutoff);
+        }
+        let duplicates=vec![(0,[0;13]),(1,[0;13]),(2,[0;13])];
+        assert!(!exceeds_extent_cutoff(&keys,&duplicates,1));
+        assert!(!exceeds_extent_cutoff(&keys,&[],0));
+        assert!(exceeds_extent_cutoff(&keys,&duplicates,0));
+    }
+
+    #[test]
+    fn adaptive_extent_rank_and_fallbacks_locate_identical_tiles(){
+        let mut grid=Grid::default();
+        grid.tile_extent_lookup=ExtentLookup(true);
+        // Include gaps across bitmap words, empty rows and subject phases.
+        let keys=[0u32,3,63,64,127,399,800,863,1001,
+            (SIDE*SIDE) as u32+1,(SIDE*SIDE) as u32+399,
+            (3*SIDE*SIDE) as u32+64];
+        for (i,key) in keys.into_iter().enumerate(){
+            let count=i%5+1;
+            for j in 0..count{
+                grid.keys.push(key);
+                grid.ids.push(grid.ids.len() as u32+1);
+                grid.xs.push((key as usize%SIDE) as f32*25.+j as f32);
+                grid.ys.push((key as usize/SIDE%SIDE) as f32*25.+1.);
+            }
+        }
+        grid.rows=(0..=GRID_ROWS).map(|row|
+            grid.keys.partition_point(|&key|key<(row*SIDE) as u32)).collect();
+        grid.structural_ready=true;
+        grid.layout_epoch=1;grid.geometry_publication=1;
+        grid.persistent.rebuild(&grid.keys,&grid.rows);
+        grid.bitmap.rebuild(&grid.keys,&grid.rows);
+        let mut cache=TileCache::default();
+        cache.rebuild_subjects(&grid);
+        let n=grid.keys.len();
+        assert_eq!(cache.subjects.len(),keys.len());
+        // Exact rank equality for every row, including the last bit of
+        // a word and the first bit of the next.
+        for row in 0..n{
+            let expected=cache.subjects.partition_point(|t|t.end<=row);
+            for mode in [ExtentPath::RankPersistent,ExtentPath::RankBitmap]{
+                assert_eq!(cache.rank_tile(&grid,row,mode),expected);
+            }
+            for next in 0..=expected{
+                for mode in [ExtentPath::Reference,ExtentPath::RankPersistent,
+                    ExtentPath::RankBitmap,ExtentPath::Binary,ExtentPath::Merge]{
+                    assert_eq!(cache.locate_extent(&grid,row,next,mode),expected);
+                }
+            }
+        }
+        grid.wire_changes=vec![(n-1,[0;13])];
+        grid.lookup=GridLookup::Persistent;
+        assert_eq!(cache.extent_path(&grid),ExtentPath::RankPersistent);
+        grid.lookup=GridLookup::Bitmap;
+        assert_eq!(cache.extent_path(&grid),ExtentPath::RankBitmap);
+        grid.lookup=GridLookup::Direct;
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Binary);
+        // K=4, T=12, L=4: 4*4>12. Merge wins the lookup bound.
+        grid.wire_changes=cache.subjects.iter().take(4).map(|t|(t.start,[0;13])).collect();
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Merge);
+        grid.wire_changes=cache.subjects.iter().take(3).map(|t|(t.start,[0;13])).collect();
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Binary);
+        grid.lookup=GridLookup::Persistent;grid.structural_ready=false;
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Binary);
+        grid.tile_extent_lookup=ExtentLookup(false);
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Reference);
+    }
+
+    #[test]
+    fn extent_delta_recomputes_each_dirty_tile_once_and_preserves_exact_bounds(){
+        let mut grid=Grid::default();
+        grid.tile_extent_delta=ExtentDelta(true);
+        grid.layout_epoch=1;grid.geometry_publication=1;
+        grid.keys=[vec![1;4],vec![2;3],vec![5;4],vec![7;2]].concat();
+        grid.ids=(1..=13u32).collect();
+        grid.xs=vec![26.,27.,28.,29.,51.,52.,53.,126.,127.,128.,129.,176.,177.];
+        grid.ys=vec![1.,2.,3.,4.,1.,2.,3.,4.,5.,6.,7.,8.,9.];
+        let mut cache=TileCache::default();
+        cache.rebuild_subjects(&grid);
+        assert_eq!(cache.extent_rows_scanned,13);
+        let exact=|c:&TileCache,g:&Grid|{
+            for t in &c.subjects{
+                let mut e=ViewerExtent::new(g.xs[t.start],g.ys[t.start]);
+                for i in t.start+1..t.end{e.add(g.xs[i],g.ys[i]);}
+                let a=t.extent;
+                assert_eq!((a.min_x.to_bits(),a.max_x.to_bits(),a.min_y.to_bits(),a.max_y.to_bits(),a.count),
+                    (e.min_x.to_bits(),e.max_x.to_bits(),e.min_y.to_bits(),e.max_y.to_bits(),e.count));
+            }
+        };
+        grid.geometry_publication=2;grid.geometry_delta_valid=true;
+        grid.xs[0]=27.5;grid.xs[3]=27.25;grid.ys[9]=8.5;
+        grid.wire_changes=vec![(0,[0;13]),(3,[0;13]),(8,[0;13]),(9,[0;13])];
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,13+4+4);
+        grid.geometry_publication=3;grid.wire_changes.clear();
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,21);
+        // Missed publication: the current journal no longer proves
+        // the cache covers the previous coordinate change.
+        grid.geometry_publication=5;grid.xs[5]=54.;
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,34);
+        // Incomplete (dense) journal also forces a full refresh.
+        grid.geometry_publication=6;grid.geometry_delta_valid=false;grid.xs[12]=179.;
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,47);
+        // A rebuilt layout has its own fresh publication baseline.
+        grid.layout_epoch=2;grid.geometry_publication=7;
+        cache.rebuild_subjects(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,60);
+        grid.geometry_publication=8;grid.geometry_delta_valid=true;
+        grid.wire_changes=vec![(12,[0;13])];
+        cache.refresh_subject_extents(&grid);exact(&cache,&grid);
+        assert_eq!(cache.extent_rows_scanned,62);
+    }
+
+    #[test]
+    fn common_prefix_publication_retains_old_owner_and_recovers_storage(){
+        let mut cache=TileCache::default();
+        cache.common_bytes.extend_from_slice(&[7;1024]);
+        cache.publish_common_bytes();
+        let queued=Arc::clone(cache.common_owner.as_ref().unwrap());
+        assert_eq!(cache.common_slice(1,3),&[7,7]);
+        cache.clear_common_bytes();
+        assert_eq!(cache.common_retired.len(),1);
+        cache.common_bytes.extend_from_slice(&[9;512]);
+        cache.publish_common_bytes();
+        assert_eq!(&queued[..],&[7;1024]);
+        drop(queued);
+        cache.clear_common_bytes();
+        assert!(cache.common_retired.is_empty());
+        assert!(cache.common_bytes.is_empty()&&cache.common_bytes.capacity()>=1024);
+    }
+
+    #[test]
+    fn representative_coverage_checks_exact_pair_identity(){
+        let mut grid=Grid::default();
+        grid.xs=vec![100.,100.,101.,102.];grid.ys=vec![100.;4];
+        let extent=ViewerExtent::new(100.,100.);
+        let key=viewer_cell(100.,100.);
+        let plan=TilePlan{key,range:GeometryPlan{start:3,end:8,candidates:20},extent,
+            common_start:0,common_end:0,prefix_start:0,prefix_end:0,prefix_rows:0};
+        let t=SubjectTile{key,start:0,end:4,extent,word_start:0,word_end:0};
+        assert!(!grid.tiles.representative_covers(&plan,&grid,t));
+        grid.tiles.exact_plans.insert(position_key(100.,100.),ExactTileMasks{
+            pair_start:3,pair_count:5,offset_start:0});
+        assert!(!grid.tiles.representative_covers(&plan,&grid,t));
+        grid.tiles.subgroup_plans.insert(viewer_quadrant_key(101.,100.),GroupedTileMasks{
+            pair_start:3,pair_count:5,offset_start:0});
+        assert!(grid.tiles.representative_covers(&plan,&grid,t));
+        grid.tiles.subgroup_plans.clear();
+        grid.tiles.group_plans.insert(key,GroupedTileMasks{pair_start:2,pair_count:5,offset_start:0});
+        assert!(!grid.tiles.representative_covers(&plan,&grid,t));
+        grid.tiles.group_plans.insert(key,GroupedTileMasks{pair_start:3,pair_count:5,offset_start:0});
+        assert!(grid.tiles.representative_covers(&plan,&grid,t));
+    }
+
+    #[test]
+    fn bulk_union_preserves_first_touch_order_and_rejects_missing_ids(){
+        let mut grid=Grid::default();
+        let extent=ViewerExtent::new(100.,100.);
+        let t=|key,start,end,word_start,word_end|SubjectTile{key,start,end,extent,word_start,word_end};
+        grid.tiles.subjects=vec![t(1,0,3,0,2),t(2,3,6,2,4),t(3,6,9,4,6)];
+        grid.tiles.words=vec![
+            TileWord{word:7,first:0,bits:1},TileWord{word:2,first:1,bits:3},
+            TileWord{word:2,first:3,bits:4},TileWord{word:9,first:4,bits:3},
+            TileWord{word:7,first:6,bits:2},TileWord{word:9,first:7,bits:12},
+        ];
+        grid.tiles.pairs=(0..3).map(|tile|TilePair{tile,class:Class::Full}).collect();
+        grid.tiles.plans.push(TilePlan{key:0,range:GeometryPlan{start:0,end:3,candidates:9},
+            extent,common_start:0,common_end:0,prefix_start:0,prefix_end:0,prefix_rows:0});
+        grid.tiles.prepare_bulk_unions();
+        assert_eq!(grid.tiles.bulk_unions.len(),1);
+        let group=grid.tiles.bulk_union(0).unwrap();
+        assert_eq!(group.end,3);
+        assert_eq!(grid.tiles.bulk_words.iter().map(|w|(w.word,w.bits)).collect::<Vec<_>>(),
+            vec![(7,3),(2,7),(9,15)]);
+        assert!(grid.tiles.bulk_union(1).is_none());
+        let mut view=View::default();
+        view.known[0]=Membership::new(WordLayout::Dense);
+        view.due_next=Membership::new(WordLayout::Dense);
+        view.known[0].insert_dense_word(7,3);
+        view.known[0].insert_dense_word(2,7);
+        view.known[0].insert_dense_word(9,7); // one missing bit
+        view.due_next.insert_dense_word(5,1);
+        assert!(!view.apply_known_union::<true>(group,&grid,0));
+        assert_eq!(view.due_next.active_words,vec![5]);
+        assert_eq!(view.state_count,0);
+        view.known[0].insert_dense_word(9,8);
+        let mut reference=Membership::new(WordLayout::Dense);
+        reference.insert_dense_word(5,1);
+        for w in &grid.tiles.words{reference.insert_dense_word(w.word as usize,w.bits);}
+        assert!(view.apply_known_union::<true>(group,&grid,0));
+        assert_eq!(view.due_next.bits,reference.bits);
+        assert_eq!(view.due_next.active_words,reference.active_words);
+        assert_eq!(view.state_count,9);
+        // Different subject phase or own cell breaks a group.
+        grid.tiles.subjects[1].key=0;
+        grid.tiles.prepare_bulk_unions();
+        assert!(grid.tiles.bulk_unions.is_empty());
+        // Duplicate membership across adjacent tiles is not certified.
+        grid.tiles.subjects[1].key=2;
+        grid.tiles.words[2].bits=1;
+        grid.tiles.prepare_bulk_unions();
+        assert!(grid.tiles.bulk_unions.is_empty());
+    }
+
     #[test]
     fn five_bin_certificates_bound_native_masks(){
         assert_eq!(std::mem::size_of_val(&BIN_NEAR)+std::mem::size_of_val(&BIN_FAR),2178);

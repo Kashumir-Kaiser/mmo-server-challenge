@@ -56,18 +56,54 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_STATE_COUNT": "runs"
 # tune.py configuration. Unknown keys and missing older keys still fail.
 RESEARCH_DEFAULTS = {
     "TIDE_TILE_PREP": "reference",
+    "TIDE_TILE_EXTENT_DELTA": "off",
+    "TIDE_TILE_EXTENT_LOOKUP": "binary",
+    "TIDE_TILE_BULK_UNION": "off",
+    "TIDE_TILE_HYBRID": "off",
+    "TIDE_TX_COMMON_SCATTER": "off",
+    "TIDE_TX_GROUPED_SCATTER": "off",
+    "TIDE_TX_GROUP_SHAPE_REUSE": "off",
+    "TIDE_TX_PLAN_HOT_REUSE": "off",
+    "TIDE_FAN_SPATIAL_DELTA": "off",
+    "TIDE_FAN_SPATIAL_ADAPTIVE": "off",
+    "TIDE_FAN_SPATIAL_STEAL": "0",
+    "TIDE_FAN_SPATIAL_COST": "smoothed",
+    "TIDE_FAN_SPATIAL_STEAL_COST": "count",
+    "TIDE_TILE_REPRESENTATIVES": "both",
     "TIDE_TILE_HORIZON": "off",
     "TIDE_TILE_BIN_LOOKUP": "off",
     "TIDE_TX_PARTIAL_SCATTER": "0",
     "TIDE_TX_SHARED_REUSE": "off",
     "TIDE_FANOUT_COUNTERS": "0",
-    # The deployed main profile already enables these earlier certificates.
+    "TIDE_AOI_HISTORY": "off",
+    "TIDE_TX_BATCH_WIDTH": "32",
+    "TIDE_TX_BATCH_BYTES": "0",
+    "TIDE_TX_INLINE_SNAPSHOT": "off",
+    "TIDE_PORT_COST": "work",
+    "TIDE_PORT_PARTITION": "dynamic",
+    "TIDE_FAN_PORT_ADAPTIVE": "off",
+    "TIDE_FAN_SPATIAL_PARTITION": "nearest",
+    "TIDE_TX_PLAN_MEMO": "off",
+    "TIDE_TX_HEADER_REUSE": "off",
+    "TIDE_TX_SCATTER_FUSED": "off",
+    "TIDE_TX_FRAME_POOL": "off",
+    "TIDE_TX_SHARED_BODY_POOL": "off",
+    "TIDE_TX_INLINE_LOCAL_POOL": "off",
+    "TIDE_TX_INLINE_OWNER_BANK": "off",
+    "TIDE_TX_INLINE_BODY_BANK": "off",
+    "TIDE_TX_REL_META_POOL": "off",
+    "TIDE_TX_RESOLVE_ONCE": "off",
+    "TIDE_TX_CACHE_DIRTY": "off",
+    "TIDE_MEM_CLEAR": "reference",
+    "TIDE_VIEW_REUSE": "off",
+    "TIDE_VIEW_DELTA": "off",
+    "TIDE_VIEW_REPLAY": "reference",
+    "TIDE_WIRE_REUSE": "off",
+    "TIDE_WIRE_DENSE_SUFFIX": "off",
     "TIDE_INTERACTION_MAP": "off",
     "TIDE_SPATIAL_EVENTS": "off",
-    "TIDE_VIEW_REUSE": "off",
-    "TIDE_WIRE_REUSE": "off",
-    "TIDE_TX_QUIET": "off",
     "TIDE_PENDING_EXPIRY": "scan",
+    "TIDE_TX_QUIET": "off",
 }
 DEFAULT.update(RESEARCH_DEFAULTS)
 # Match the native release feature set used by main's build.sh. These
@@ -80,17 +116,56 @@ COMPETITION_FEATURES = (
 # server is spawned so a typo cannot waste an entire benchmark attempt.
 MODE_VALUES = {
     "TIDE_TILE_PREP": {"reference", "certified"},
+    "TIDE_TILE_EXTENT_DELTA": {"off", "on"},
+    "TIDE_TILE_EXTENT_LOOKUP": {"binary", "adaptive"},
+    "TIDE_TILE_BULK_UNION": {"off", "on"},
+    "TIDE_TILE_HYBRID": {"off", "on"},
+    "TIDE_TX_COMMON_SCATTER": {"off", "on"},
+    "TIDE_TX_GROUPED_SCATTER": {"off", "on"},
+    "TIDE_TX_GROUP_SHAPE_REUSE": {"off", "on"},
+    "TIDE_TX_PLAN_HOT_REUSE": {"off", "on"},
+    "TIDE_FAN_SPATIAL_DELTA": {"off", "on"},
+    "TIDE_FAN_SPATIAL_ADAPTIVE": {"off", "on"},
+    "TIDE_FAN_SPATIAL_STEAL": {"0", "8", "16", "32", "64", "128"},
+    "TIDE_FAN_SPATIAL_COST": {"smoothed", "phase"},
+    "TIDE_FAN_SPATIAL_STEAL_COST": {"count", "weighted"},
+    "TIDE_TILE_REPRESENTATIVES": {"off", "exact", "grouped", "both"},
     "TIDE_TILE_HORIZON": {"off", "stationary", "guarded"},
     "TIDE_TILE_BIN_LOOKUP": {"off", "on"},
     "TIDE_TX_PARTIAL_SCATTER": {"0", "1"},
     "TIDE_TX_SHARED_REUSE": {"off", "repeat", "persistent"},
     "TIDE_FANOUT_COUNTERS": {"0", "1"},
+    "TIDE_AOI_HISTORY": {"off", "survey"},
+    "TIDE_TX_INLINE_SNAPSHOT": {"off", "on"},
+    "TIDE_PORT_COST": {"work", "elapsed"},
+    "TIDE_PORT_PARTITION": {"dynamic", "bounded"},
+    "TIDE_FAN_PORT_ADAPTIVE": {"off", "on"},
+    "TIDE_FAN_SPATIAL_PARTITION": {"nearest", "minimax"},
+    "TIDE_TX_PLAN_MEMO": {"off", "on"},
+    "TIDE_TX_HEADER_REUSE": {"off", "on"},
+    "TIDE_TX_SCATTER_FUSED": {"off", "on"},
+    "TIDE_TX_FRAME_POOL": {"off", "on"},
+    "TIDE_TX_SHARED_BODY_POOL": {"off", "on"},
+    "TIDE_TX_INLINE_LOCAL_POOL": {"off", "on"},
+    "TIDE_TX_INLINE_OWNER_BANK": {"off", "on"},
+    "TIDE_TX_INLINE_BODY_BANK": {"off", "on"},
+    "TIDE_TX_REL_META_POOL": {"off", "on"},
+    "TIDE_TX_RESOLVE_ONCE": {"off", "on"},
+    "TIDE_TX_CACHE_DIRTY": {"off", "on"},
+    "TIDE_MEM_CLEAR": {"reference", "adaptive"},
+    "TIDE_MEM_DEPARTURES": {"reference", "direct", "equal"},
+    "TIDE_VIEW_REUSE": {"off", "stationary", "partial"},
+    "TIDE_VIEW_DELTA": {"off", "on"},
+    "TIDE_VIEW_REPLAY": {"reference", "bulk"},
+    "TIDE_WIRE_REUSE": {"off", "on"},
+    "TIDE_WIRE_DENSE_SUFFIX": {"off", "on"},
     "TIDE_INTERACTION_MAP": {"off", "on"},
     "TIDE_SPATIAL_EVENTS": {"off", "event", "horizon"},
-    "TIDE_VIEW_REUSE": {"off", "stationary", "partial"},
-    "TIDE_WIRE_REUSE": {"off", "on"},
-    "TIDE_TX_QUIET": {"off", "empty", "deadline"},
     "TIDE_PENDING_EXPIRY": {"scan", "indexed"},
+    "TIDE_TX_QUIET": {"off", "empty", "deadline"},
+    "TIDE_MOVEMENT": {"specialized", "reference", "table", "cached", "region", "certified"},
+    "TIDE_REL_SCAN": {"scalar", "auto", "avx2"},
+    "TIDE_REL_BODY": {"vec", "inline", "slab"},
     "TIDE_REL_EVENT_MOVE": {"off", "single", "shared"},
     "TIDE_TX_SHARED_STATE": {"off", "copy", "scatter"},
     "TIDE_PIN_LAYOUT": {"off", "physical", "split"},
@@ -104,14 +179,19 @@ MODE_VALUES = {
 }
 
 def validate_mode(key, value):
+    limits = {"TIDE_TX_BATCH_WIDTH": (1, 64), "TIDE_TX_BATCH_BYTES": (0, 4 << 20)}
+    if key in limits:
+        lo, hi = limits[key]
+        if not value.isascii() or not value.isdecimal() or not lo <= int(value) <= hi:
+            raise ValueError(f"{key}={value}: expected integer in {lo}..{hi}")
     if key in MODE_VALUES and value not in MODE_VALUES[key]:
         raise ValueError(f"{key}={value}: expected one of {', '.join(sorted(MODE_VALUES[key]))}")
 
 # One source of truth for the deployed candidate. The reference registry
 # remains unchanged; named variants and --setting override the candidate.
-def load_threshold():
+def load_threshold(filename="threshold.env"):
     pairs = {}
-    for line in (ENTRY / "config" / "threshold.env").read_text(encoding="utf-8").splitlines():
+    for line in (ENTRY / "config" / filename).read_text(encoding="utf-8").splitlines():
         if not line or line.startswith("#"):
             continue
         key, sep, value = line.partition("=")
@@ -127,19 +207,139 @@ def load_threshold():
     return pairs, workers, senders
 
 THRESHOLD, THRESHOLD_WORKERS, THRESHOLD_SENDERS = load_threshold()
+_LEGACY, LEGACY_WORKERS, LEGACY_SENDERS = load_threshold("threshold-legacy.env")
+# A complete registry prevents new active settings leaking into historical
+# one-factor experiments through a saved tuning config.
+LEGACY_THRESHOLD = {**DEFAULT, **_LEGACY}
+# The active default is adaptive inline: exclusive port ownership when
+# balanced, otherwise spatial minimax and weighted stealing. The async
+# control explicitly disables port ownership and uses the 4+2 pipeline.
+ACTIVE_ASYNC = {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_PIN_LAYOUT": "physical",
+                "TIDE_TX_RING": "32", "TIDE_TX_RING_PUBLISH": "2",
+                "TIDE_TX_TICK_BARRIER": "pre-fanout",
+                "TIDE_TX_RECYCLE_REVERSE": "8"}
+ACTIVE_INLINE = {**THRESHOLD, "TIDE_FANOUT": "port-phase",
+                 "TIDE_PIN_LAYOUT": "off", "TIDE_TX_RING": "0",
+                 "TIDE_TX_QUEUED_SCATTER": "on", "TIDE_TX_INLINE_SNAPSHOT": "on",
+                 "TIDE_TX_TICK_BARRIER": "end", "TIDE_TX_RECYCLE_REVERSE": "0",
+                 "TIDE_TX_RING_PUBLISH": "1", "TIDE_PORT_COST": "elapsed"}
+# The survey backend is an alternative to tile / per-view membership,
+# not an extra layer. Disable unused geometry caches explicitly.
+ACTIVE_SURVEY = {**THRESHOLD, "TIDE_AOI_HISTORY": "survey",
+                 "TIDE_TILE_AOI": "0", "TIDE_VIEW_REUSE": "off",
+                 "TIDE_TILE_HORIZON": "off"}
+# Inline variants retain the same authoritative grid and protocol.
+# Ring-only controls are explicitly disabled to isolate the delivery path.
+INLINE_PORT = {**LEGACY_THRESHOLD, "TIDE_FANOUT": "port-phase",
+               "TIDE_PIN_LAYOUT": "off", "TIDE_TX_RING": "0",
+               "TIDE_TX_QUEUED_SCATTER": "off", "TIDE_TX_TICK_BARRIER": "end",
+               "TIDE_TX_RECYCLE_REVERSE": "0", "TIDE_TX_RING_PUBLISH": "1"}
+INLINE_WIDE = {**INLINE_PORT, "TIDE_TX_BATCH_WIDTH": "64"}
+INLINE_BOUNDED = {**INLINE_WIDE, "TIDE_TX_BATCH_BYTES": "262144"}
+INLINE_MEASURED = {**INLINE_BOUNDED, "TIDE_PORT_COST": "elapsed"}
 PROFILES = {
     "default": {},
     "threshold": THRESHOLD,
-    "threshold-reference": {**THRESHOLD, "TIDE_TILE_PREP": "reference", "TIDE_TILE_BIN_LOOKUP": "off"},
-    "threshold-certified": {**THRESHOLD, "TIDE_TILE_PREP": "certified", "TIDE_TILE_BIN_LOOKUP": "off"},
-    "threshold-bin": {**THRESHOLD, "TIDE_TILE_PREP": "certified", "TIDE_TILE_BIN_LOOKUP": "on"},
-    "threshold-copy": {**THRESHOLD, "TIDE_TX_SHARED_STATE": "copy", "TIDE_TX_QUEUED_SCATTER": "off"},
-    "threshold-no-shared": {**THRESHOLD, "TIDE_TX_SHARED_STATE": "off", "TIDE_TX_QUEUED_SCATTER": "off"},
-    "threshold-no-tile": {**THRESHOLD, "TIDE_TILE_AOI": "0"},
-    "threshold-symmetric": {**THRESHOLD, "TIDE_TILE_SYMMETRIC": "on"},
-    "threshold-avx512": {**THRESHOLD, "TIDE_AOI": "avx512"},
-    "threshold-unpinned": {**THRESHOLD, "TIDE_PIN_LAYOUT": "off"},
-    "threshold-no-overlap": {**THRESHOLD, "TIDE_TX_TICK_BARRIER": "end"},
+    "threshold-active": THRESHOLD,
+    "threshold-async-active": ACTIVE_ASYNC,
+    "threshold-active-no-grouped": {**THRESHOLD, "TIDE_TX_GROUPED_SCATTER": "off"},
+    "threshold-active-no-group-shape": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off"},
+    "threshold-active-no-hot-plan": {**THRESHOLD, "TIDE_TX_PLAN_HOT_REUSE": "off"},
+    "threshold-active-no-body-pool": {**THRESHOLD, "TIDE_TX_SHARED_BODY_POOL": "off"},
+    "threshold-active-small-inline-pool": {**THRESHOLD, "TIDE_TX_INLINE_LOCAL_POOL": "off"},
+    "threshold-active-no-inline-owner-bank": {**THRESHOLD, "TIDE_TX_INLINE_OWNER_BANK": "off"},
+    "threshold-active-no-inline-body-bank": {**THRESHOLD, "TIDE_TX_INLINE_BODY_BANK": "off"},
+    "threshold-active-reference-fragments": {**THRESHOLD, "TIDE_TX_SCATTER_FUSED": "off"},
+    "threshold-active-per-plan-owners": {**THRESHOLD, "TIDE_TX_INLINE_BODY_BANK": "off", "TIDE_TX_INLINE_OWNER_BANK": "off"},
+    "threshold-active-old-owner-pools": {**THRESHOLD, "TIDE_TX_SHARED_BODY_POOL": "off", "TIDE_TX_INLINE_LOCAL_POOL": "off"},
+    "threshold-active-old-plan-metadata": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off", "TIDE_TX_PLAN_HOT_REUSE": "off"},
+    "threshold-active-spatial-only": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off"},
+    "threshold-active-no-view-delta": {**THRESHOLD, "TIDE_VIEW_DELTA": "off"},
+    "threshold-active-full-extents": {**THRESHOLD, "TIDE_TILE_EXTENT_DELTA": "off"},
+    "threshold-active-binary-extents": {**THRESHOLD, "TIDE_TILE_EXTENT_LOOKUP": "binary"},
+    "threshold-active-wire-restart": {**THRESHOLD, "TIDE_WIRE_DENSE_SUFFIX": "off"},
+    "threshold-active-reference-replay": {**THRESHOLD, "TIDE_VIEW_REPLAY": "reference"},
+    "threshold-active-old-view-prep": {**THRESHOLD, "TIDE_VIEW_DELTA": "off", "TIDE_VIEW_REPLAY": "reference"},
+    "threshold-active-port-dynamic": {**THRESHOLD, "TIDE_PORT_PARTITION": "dynamic"},
+    "threshold-active-no-steal": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL": "0"},
+    "threshold-active-count-steal": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
+    "threshold-active-smoothed-cost": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_COST": "smoothed"},
+    "threshold-active-old-cost": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_COST": "smoothed", "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
+    "threshold-active-no-adaptive": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_ADAPTIVE": "off"},
+    "threshold-active-static-ranges": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL": "0"},
+    "threshold-active-no-delta": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_DELTA": "off"},
+    "threshold-legacy": LEGACY_THRESHOLD,
+    "threshold-inline-active": ACTIVE_INLINE,
+    "threshold-survey-active": ACTIVE_SURVEY,
+    "threshold-inline-survey-active": {**ACTIVE_INLINE, "TIDE_AOI_HISTORY": "survey",
+                                       "TIDE_TILE_AOI": "0", "TIDE_VIEW_REUSE": "off",
+                                       "TIDE_TILE_HORIZON": "off"},
+    "threshold-persistent-active": {**THRESHOLD, "TIDE_TX_SHARED_REUSE": "persistent"},
+    "threshold-inline-persistent-active": {**ACTIVE_INLINE, "TIDE_TX_SHARED_REUSE": "persistent"},
+    "threshold-active-no-memo": {**THRESHOLD, "TIDE_TX_PLAN_MEMO": "off"},
+    "threshold-active-no-byte-limit": {**THRESHOLD, "TIDE_TX_BATCH_BYTES": "0"},
+    "threshold-active-32": {**THRESHOLD, "TIDE_TX_BATCH_WIDTH": "32"},
+    "threshold-rel-meta-pool": {**LEGACY_THRESHOLD, "TIDE_TX_REL_META_POOL": "on"},
+    "threshold-resolve-once": {**LEGACY_THRESHOLD, "TIDE_TX_RESOLVE_ONCE": "on"},
+    "threshold-cache-dirty": {**LEGACY_THRESHOLD, "TIDE_TX_CACHE_DIRTY": "on"},
+    "threshold-cache-resolved-dirty": {**LEGACY_THRESHOLD, "TIDE_TX_RESOLVE_ONCE": "on",
+                                       "TIDE_TX_CACHE_DIRTY": "on"},
+    "threshold-cache-full": {**LEGACY_THRESHOLD, "TIDE_TX_RESOLVE_ONCE": "on",
+                             "TIDE_TX_CACHE_DIRTY": "on", "TIDE_TX_PLAN_MEMO": "on",
+                             "TIDE_TX_FRAME_POOL": "on"},
+    "threshold-tx-reuse-all": {**LEGACY_THRESHOLD, "TIDE_TX_RESOLVE_ONCE": "on",
+                               "TIDE_TX_CACHE_DIRTY": "on", "TIDE_TX_PLAN_MEMO": "on",
+                               "TIDE_TX_FRAME_POOL": "on", "TIDE_TX_HEADER_REUSE": "on",
+                               "TIDE_TX_REL_META_POOL": "on"},
+    "threshold-inline-tx-reuse-all": {**INLINE_MEASURED, "TIDE_TX_INLINE_SNAPSHOT": "on",
+                                      "TIDE_TX_QUEUED_SCATTER": "on", "TIDE_TX_RESOLVE_ONCE": "on",
+                                      "TIDE_TX_CACHE_DIRTY": "on", "TIDE_TX_PLAN_MEMO": "on",
+                                      "TIDE_TX_FRAME_POOL": "on", "TIDE_TX_HEADER_REUSE": "on",
+                                      "TIDE_TX_REL_META_POOL": "on"},
+    "threshold-header-reuse": {**LEGACY_THRESHOLD, "TIDE_TX_HEADER_REUSE": "on"},
+    "threshold-frame-pool": {**LEGACY_THRESHOLD, "TIDE_TX_FRAME_POOL": "on"},
+    "threshold-buffer-reuse": {**LEGACY_THRESHOLD, "TIDE_TX_HEADER_REUSE": "on",
+                               "TIDE_TX_FRAME_POOL": "on"},
+    "threshold-mem-clear": {**LEGACY_THRESHOLD, "TIDE_MEM_CLEAR": "adaptive"},
+    "threshold-mem-equal": {**LEGACY_THRESHOLD, "TIDE_MEM_DEPARTURES": "equal"},
+    "threshold-mem-direct-control": {**LEGACY_THRESHOLD, "TIDE_MEM_DEPARTURES": "direct"},
+    "threshold-mem-bulk": {**LEGACY_THRESHOLD, "TIDE_MEM_CLEAR": "adaptive",
+                          "TIDE_MEM_DEPARTURES": "equal"},
+    "threshold-buffer-memo": {**LEGACY_THRESHOLD, "TIDE_TX_HEADER_REUSE": "on",
+                              "TIDE_TX_FRAME_POOL": "on", "TIDE_TX_PLAN_MEMO": "on"},
+    "threshold-inline-buffer-reuse": {**INLINE_MEASURED, "TIDE_TX_HEADER_REUSE": "on",
+                                     "TIDE_TX_FRAME_POOL": "on"},
+    "threshold-minimax": {**LEGACY_THRESHOLD, "TIDE_FAN_SPATIAL_PARTITION": "minimax"},
+    "threshold-memo": {**LEGACY_THRESHOLD, "TIDE_TX_PLAN_MEMO": "on"},
+    "threshold-minimax-memo": {**LEGACY_THRESHOLD, "TIDE_FAN_SPATIAL_PARTITION": "minimax",
+                               "TIDE_TX_PLAN_MEMO": "on"},
+    "threshold-inline-memo": {**INLINE_MEASURED, "TIDE_TX_PLAN_MEMO": "on"},
+    "threshold-inline-snapshot-memo": {**INLINE_MEASURED, "TIDE_TX_INLINE_SNAPSHOT": "on",
+                                       "TIDE_TX_QUEUED_SCATTER": "on", "TIDE_TX_PLAN_MEMO": "on"},
+    "threshold-inline": INLINE_PORT,
+    "threshold-inline-wide": INLINE_WIDE,
+    "threshold-inline-bounded": INLINE_BOUNDED,
+    "threshold-inline-measured": INLINE_MEASURED,
+    "threshold-inline-history": {**INLINE_MEASURED, "TIDE_AOI_HISTORY": "survey"},
+    "threshold-inline-snapshot": {**INLINE_MEASURED, "TIDE_TX_INLINE_SNAPSHOT": "on",
+                                  "TIDE_TX_QUEUED_SCATTER": "on"},
+    "threshold-inline-copy": {**INLINE_MEASURED, "TIDE_TX_SHARED_STATE": "copy"},
+    "threshold-async-wide": {**LEGACY_THRESHOLD, "TIDE_TX_BATCH_WIDTH": "64"},
+    "threshold-async-bounded": {**LEGACY_THRESHOLD, "TIDE_TX_BATCH_WIDTH": "64",
+                                "TIDE_TX_BATCH_BYTES": "262144"},
+    "threshold-history": {**LEGACY_THRESHOLD, "TIDE_AOI_HISTORY": "survey"},
+    "threshold-port-phase": {**LEGACY_THRESHOLD, "TIDE_FANOUT": "port-phase"},
+    "threshold-history-port-phase": {**LEGACY_THRESHOLD, "TIDE_AOI_HISTORY": "survey", "TIDE_FANOUT": "port-phase"},
+    "threshold-reference": {**LEGACY_THRESHOLD, "TIDE_TILE_PREP": "reference", "TIDE_TILE_BIN_LOOKUP": "off"},
+    "threshold-certified": {**LEGACY_THRESHOLD, "TIDE_TILE_PREP": "certified", "TIDE_TILE_BIN_LOOKUP": "off"},
+    "threshold-bin": {**LEGACY_THRESHOLD, "TIDE_TILE_PREP": "certified", "TIDE_TILE_BIN_LOOKUP": "on"},
+    "threshold-copy": {**LEGACY_THRESHOLD, "TIDE_TX_SHARED_STATE": "copy", "TIDE_TX_QUEUED_SCATTER": "off"},
+    "threshold-no-shared": {**LEGACY_THRESHOLD, "TIDE_TX_SHARED_STATE": "off", "TIDE_TX_QUEUED_SCATTER": "off"},
+    "threshold-no-tile": {**LEGACY_THRESHOLD, "TIDE_TILE_AOI": "0"},
+    "threshold-symmetric": {**LEGACY_THRESHOLD, "TIDE_TILE_SYMMETRIC": "on"},
+    "threshold-avx512": {**LEGACY_THRESHOLD, "TIDE_AOI": "avx512"},
+    "threshold-unpinned": {**LEGACY_THRESHOLD, "TIDE_PIN_LAYOUT": "off"},
+    "threshold-no-overlap": {**LEGACY_THRESHOLD, "TIDE_TX_TICK_BARRIER": "end"},
     "threshold-control": {"TIDE_UDP_IO": THRESHOLD["TIDE_UDP_IO"], "TIDE_PIN_LAYOUT": THRESHOLD["TIDE_PIN_LAYOUT"]},
     "scalar": {"TIDE_AOI": "scalar"},
     "avx2": {"TIDE_AOI": "avx2"},
@@ -596,6 +796,21 @@ def digest(path):
             h.update(block)
     return h.hexdigest()
 
+def profile_threads(profile, settings):
+    if not profile.startswith("threshold"):
+        return None, 0 if settings.get("TIDE_FANOUT") == "port-phase" else None
+    active = profile in {"threshold", "threshold-active", "threshold-inline-active",
+                         "threshold-survey-active", "threshold-inline-survey-active",
+                         "threshold-persistent-active", "threshold-inline-persistent-active"}
+    if profile == "threshold-async-active":
+        return LEGACY_WORKERS, LEGACY_SENDERS
+    active = active or profile.startswith("threshold-active-")
+    workers, senders = ((THRESHOLD_WORKERS, THRESHOLD_SENDERS) if active else
+                        (LEGACY_WORKERS, LEGACY_SENDERS))
+    if settings.get("TIDE_FANOUT") == "port-phase":
+        senders = 0
+    return workers, senders
+
 def run_case(args, profile, seed, out):
     out.mkdir()
     server = args.baseline_server if profile == "baseline" else args.server
@@ -643,10 +858,10 @@ def run_case(args, profile, seed, out):
     # Threshold profiles reproduce run.sh's eight-vCPU deployment even
     # though this runner launches the binary directly. Explicit arguments
     # (or the supplied saved config) still take precedence.
-    threshold = profile.startswith("threshold") or (
-        profile == "baseline" and (args.baseline_profile or "").startswith("threshold"))
-    workers = args.workers if args.workers is not None else THRESHOLD_WORKERS if threshold else None
-    senders = args.senders if args.senders is not None else THRESHOLD_SENDERS if threshold else None
+    effective_profile = (args.baseline_profile or "") if profile == "baseline" else profile
+    workers_default, senders_default = profile_threads(effective_profile, settings)
+    workers = args.workers if args.workers is not None else workers_default
+    senders = args.senders if args.senders is not None else senders_default
     if workers is not None:
         scmd += ["--workers", str(workers)]
     if senders is not None:
@@ -821,8 +1036,58 @@ def positive(s):
 
 def self_test():
     assert PROFILES["threshold"] == THRESHOLD
-    assert THRESHOLD_WORKERS == 4 and THRESHOLD_SENDERS == 2
+    assert THRESHOLD_WORKERS == 6 and THRESHOLD_SENDERS == 0
+    assert profile_threads("threshold", THRESHOLD) == (6, 0)
+    assert profile_threads("threshold-async-active", ACTIVE_ASYNC) == (4, 2)
+    assert profile_threads("threshold-legacy", LEGACY_THRESHOLD) == (4, 2)
+    assert profile_threads("threshold-inline-active", ACTIVE_INLINE) == (6, 0)
+    assert THRESHOLD["TIDE_TX_GROUPED_SCATTER"] == "on"
+    assert THRESHOLD["TIDE_TX_GROUP_SHAPE_REUSE"] == "on"
+    assert THRESHOLD["TIDE_TX_PLAN_HOT_REUSE"] == "on"
+    assert THRESHOLD["TIDE_TX_SHARED_BODY_POOL"] == "on"
+    assert THRESHOLD["TIDE_TX_INLINE_LOCAL_POOL"] == "on"
+    assert THRESHOLD["TIDE_TX_INLINE_OWNER_BANK"] == "on"
+    assert THRESHOLD["TIDE_TX_INLINE_BODY_BANK"] == "on"
+    assert THRESHOLD["TIDE_TX_SCATTER_FUSED"] == "on"
+    assert THRESHOLD["TIDE_FAN_SPATIAL_DELTA"] == "on"
+    assert THRESHOLD["TIDE_FAN_SPATIAL_ADAPTIVE"] == "on"
+    assert THRESHOLD["TIDE_FAN_SPATIAL_STEAL"] == "32"
+    assert THRESHOLD["TIDE_FAN_SPATIAL_COST"] == "phase"
+    assert THRESHOLD["TIDE_FAN_SPATIAL_STEAL_COST"] == "weighted"
+    assert THRESHOLD["TIDE_FAN_PORT_ADAPTIVE"] == "on"
+    assert THRESHOLD["TIDE_PORT_PARTITION"] == "bounded"
+    assert THRESHOLD["TIDE_VIEW_DELTA"] == "on"
+    assert THRESHOLD["TIDE_WIRE_DENSE_SUFFIX"] == "on"
+    assert THRESHOLD["TIDE_TILE_EXTENT_DELTA"] == "on"
+    assert THRESHOLD["TIDE_TILE_EXTENT_LOOKUP"] == "adaptive"
+    assert THRESHOLD["TIDE_INTERACTION_MAP"] == "on"
+    assert THRESHOLD["TIDE_SIM_ITER"] == "sleeping"
+    assert THRESHOLD["TIDE_VIEW_REPLAY"] == "bulk"
+    assert ACTIVE_ASYNC["TIDE_FAN_PORT_ADAPTIVE"] == "off"
+    assert PROFILES["threshold-active-spatial-only"]["TIDE_FAN_PORT_ADAPTIVE"] == "off"
+    assert PROFILES["threshold-active-no-steal"]["TIDE_FAN_PORT_ADAPTIVE"] == "off"
     assert THRESHOLD["TIDE_REL_EVENT_MOVE"] == "shared"
+    assert LEGACY_WORKERS == 4 and LEGACY_SENDERS == 2
+    assert LEGACY_THRESHOLD["TIDE_TX_BATCH_WIDTH"] == "32"
+    assert LEGACY_THRESHOLD["TIDE_TX_PLAN_MEMO"] == "off"
+    assert THRESHOLD["TIDE_TX_BATCH_WIDTH"] == "64"
+    assert THRESHOLD["TIDE_TX_BATCH_BYTES"] == "262144"
+    for key in ("TIDE_TX_PLAN_MEMO", "TIDE_TX_HEADER_REUSE", "TIDE_TX_FRAME_POOL",
+                "TIDE_TX_REL_META_POOL", "TIDE_TX_RESOLVE_ONCE", "TIDE_TX_CACHE_DIRTY",
+                "TIDE_TX_INLINE_SNAPSHOT", "TIDE_WIRE_REUSE"):
+        assert THRESHOLD[key] == "on", key
+    assert ACTIVE_INLINE["TIDE_TX_RING"] == "0"
+    assert ACTIVE_INLINE["TIDE_TX_QUEUED_SCATTER"] == "on"
+    assert ACTIVE_SURVEY["TIDE_TILE_AOI"] == "0"
+    assert INLINE_MEASURED["TIDE_PORT_COST"] == "elapsed"
+    assert INLINE_MEASURED["TIDE_TX_RING"] == "0"
+    for key, value in (("TIDE_TX_BATCH_WIDTH", "65"), ("TIDE_TX_BATCH_BYTES", "-1")):
+        try:
+            validate_mode(key, value)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid batch setting accepted: {key}")
     try:
         runtime_setting("TIDE_REL_EVENT_MOVE=on")
     except argparse.ArgumentTypeError:

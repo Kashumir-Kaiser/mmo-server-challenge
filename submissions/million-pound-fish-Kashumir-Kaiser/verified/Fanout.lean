@@ -924,4 +924,545 @@ theorem cumulative_ack_duplicate_idempotent (old incoming published : Nat) :
   unfold cumulativeAck
   exact Nat.max_eq_left (Nat.le_max_right _ _)
 
+
+/-- A byte-budget flush is a FIFO partition, not a packet admission limit.
+    The oversized singleton case is intentional. Natural arithmetic models
+    the native saturated comparison for budgets below the machine maximum. -/
+def flushBefore (count queued next budget : Nat) : Bool :=
+  decide (budget ≠ 0 ∧ count ≠ 0 ∧ budget < queued + next)
+
+theorem empty_batch_accepts_oversized (next budget : Nat) :
+    flushBefore 0 0 next budget = false := by
+  simp [flushBefore]
+
+theorem disabled_byte_budget (count queued next : Nat) :
+    flushBefore count queued next 0 = false := by
+  simp [flushBefore]
+
+theorem retained_batch_within_budget (count queued next budget : Nat)
+    (hc : count ≠ 0) (hb : budget ≠ 0)
+    (keep : flushBefore count queued next budget = false) :
+    queued + next ≤ budget := by
+  by_contra h
+  have over : budget < queued + next := by omega
+  simp [flushBefore, hc, hb, over] at keep
+
+theorem flush_preserves_fifo {α : Type} (prefix suffix : List α) (next : α) :
+    prefix ++ ([next] ++ suffix) = (prefix ++ [next]) ++ suffix := by
+  simp [List.append_assoc]
+
+/-- Sorting port jobs does not change the set of recipients when the
+    schedule is a permutation and each port owns disjoint recipients.
+    This conditional lemma is not a proof of measured scheduler optimality. -/
+theorem port_schedule_preserves_jobs {α : Type} (jobs scheduled : List α)
+    (h : scheduled.Perm jobs) (job : α) :
+    job ∈ scheduled ↔ job ∈ jobs := h.mem_iff
+
+
+/-- Abstract farthest-prefix scheduler. Each prefix value is accumulated
+    estimated work, not measured CPU time. The native partition_point is
+    required to implement the maximal feasible endpoint contract. -/
+def greedyReach (step : Nat → Nat) (start : Nat) : Nat → Nat
+  | 0 => start
+  | n+1 => step (greedyReach step start n)
+
+/-- After the same number of cuts, the farthest feasible-prefix strategy
+    reaches at least as far as every other feasible ordered partition.
+    This is the key greedy feasibility argument for nonnegative weights. -/
+theorem greedy_prefix_dominates
+    (prefix : Nat → Nat) (mono : ∀ a b, a ≤ b → prefix a ≤ prefix b)
+    (limit : Nat) (step : Nat → Nat)
+    (forward : ∀ a, a ≤ step a)
+    (maximal : ∀ a b, a ≤ b → prefix b ≤ prefix a + limit → b ≤ step a)
+    (cuts : Nat → Nat) (start : cuts 0 = 0)
+    (budget : ∀ n, prefix (cuts (n+1)) ≤ prefix (cuts n) + limit) :
+    ∀ n, cuts n ≤ greedyReach step 0 n := by
+  intro n
+  induction n with
+  | zero => simp [greedyReach, start]
+  | succ n ih =>
+    change cuts (n+1) ≤ step (greedyReach step 0 n)
+    by_cases h : cuts (n+1) ≤ greedyReach step 0 n
+    · exact Nat.le_trans h (forward _)
+    · have hn : greedyReach step 0 n ≤ cuts (n+1) := by omega
+      have hp := mono _ _ ih
+      have hb := budget n
+      exact maximal _ _ hn (by omega)
+
+/-- The first feasible integer capacity is the global minimum when
+    feasibility is monotone. This states the search's postcondition,
+    not a hardware scheduling or Rust binary-search refinement proof. -/
+theorem minimum_from_predecessor
+    (valid : Nat → Prop) (mono : ∀ a b, a ≤ b → valid a → valid b)
+    (best : Nat) (ok : valid best)
+    (reject : 0 < best → ¬ valid (best-1)) :
+    valid best ∧ ∀ k, valid k → best ≤ k := by
+  refine ⟨ok, ?_⟩
+  intro k hk
+  by_contra h
+  have positive : 0 < best := by omega
+  have below : k ≤ best-1 := by omega
+  exact reject positive (mono k (best-1) below hk)
+
+/-- A whole-plan memo is sound only for the identical ordered runs and
+    immutable publication. Per-client headers/tail are built separately.
+    Hash equality alone cannot establish either hypothesis. -/
+theorem publication_memo_bytes
+    (saved requested : List Nat) (oldRows currentRows : Nat → List UInt8)
+    (cached : List UInt8) (stored : cached = body saved oldRows)
+    (sameRuns : saved = requested) (samePublication : oldRows = currentRows) :
+    cached = body requested currentRows := by
+  simpa [sameRuns, samePublication] using stored
+
+
+/-- Model the active header byte selection. Full STATE rows use a base
+    template and replace the segment index; partial/tail-only rows
+    supply their own complete base. No old bank byte may be observed. -/
+def rearmedHeader (base : Nat → UInt8) (indexByte : UInt8)
+    (indexOffset offset : Nat) : UInt8 :=
+  if offset = indexOffset then indexByte else base offset
+
+theorem rearmed_header_exact
+    (base reference : Nat → UInt8) (indexByte : UInt8) (indexOffset : Nat)
+    (indexCorrect : reference indexOffset = indexByte)
+    (otherCorrect : ∀ i, i ≠ indexOffset → reference i = base i) :
+    rearmedHeader base indexByte indexOffset = reference := by
+  funext i
+  by_cases h : i = indexOffset
+  · subst i
+    simp [rearmedHeader, indexCorrect]
+  · simp [rearmedHeader, h, otherCorrect i h]
+
+/-- Prefix rewrite and suffix zeroing are sufficient for fresh frame
+    equality irrespective of the old allocation's previous contents.
+    Exclusive Arc ownership is a separate native safety invariant. -/
+theorem recycled_frame_exact
+    (written fresh : Nat → UInt8) (len : Nat)
+    (prefixCorrect : ∀ i, i < len → written i = fresh i)
+    (paddingZero : ∀ i, len ≤ i → written i = 0)
+    (freshPadding : ∀ i, len ≤ i → fresh i = 0) :
+    written = fresh := by
+  funext i
+  by_cases h : i < len
+  · exact prefixCorrect i h
+  · have ge : len ≤ i := by omega
+    rw [paddingZero i ge, freshPadding i ge]
+
+/-- Inactive dense lanes are already zero. Clearing only active lanes
+    is therefore exactly equivalent to clearing the whole backing span. -/
+def sparseClear (active bits : Nat → Bool) (i : Nat) : Bool :=
+  if active i then false else bits i
+
+theorem dense_clear_equivalent (active bits : Nat → Bool)
+    (inactiveZero : ∀ i, active i = false → bits i = false) :
+    sparseClear active bits = fun _ => false := by
+  funext i
+  cases h : active i with
+  | false => simp [sparseClear, h, inactiveZero i h]
+  | true => simp [sparseClear, h]
+
+/-- Exact equality of the dense backing bitsets means there are no
+    dense departures. Sparse identities remain an independent set. -/
+theorem equal_dense_no_departures (old next : Nat → Bool)
+    (equal : old = next) (i : Nat) :
+    departed (old i) (next i) = false := by
+  rw [equal]
+  cases h : next i <;> simp [departed, h]
+
+
+/-- A validated slot can be read again without another key comparison
+    while the producer's entry bank remains unchanged. This is a model
+    of the observation/consumption interval, not of concurrent memory. -/
+theorem resolved_slot_stable {α : Type} (before after : Nat → Option α)
+    (slot : Nat) (value : α) (validated : before slot = some value)
+    (unchanged : after = before) : after slot = some value := by
+  rw [unchanged]
+  exact validated
+
+/-- The dirty bitmap must mark every occupied ephemeral slot.
+    Clearing only marked slots then has the same observable result
+    as clearing the entire table. Persistent entries are excluded. -/
+def clearMarked {α : Type} (marked : Nat → Bool)
+    (bank : Nat → Option α) (i : Nat) : Option α :=
+  if marked i then none else bank i
+
+theorem dirty_clear_complete {α : Type} (marked : Nat → Bool)
+    (bank : Nat → Option α)
+    (inactive : ∀ i, marked i = false → bank i = none) :
+    clearMarked marked bank = fun _ => none := by
+  funext i
+  cases h : marked i with
+  | false => simp [clearMarked, h, inactive i h]
+  | true => simp [clearMarked, h]
+
+/-- Repeated marking is idempotent, so replacing a marked entry
+    cannot increase the number of distinct cleanup slots. -/
+theorem duplicate_mark_idempotent (old : Bool) :
+    (old || true) || true = old || true := by
+  cases old <;> rfl
+
+/-- A successful admission leaves the bounded metadata cache within
+    its configured count limit. Each retained allocation has a separate
+    native capacity guard; contention simply rejects admission. -/
+theorem metadata_pool_count_bound (count limit : Nat)
+    (room : count < limit) : count + 1 ≤ limit := by omega
+
+/-- Clearing previously used metadata must leave the newly constructed
+    sequence independent of the previous allocation's logical contents. -/
+theorem metadata_rebuild_exact {α : Type} (old fresh : List α) :
+    (old.take 0) ++ fresh = fresh := by simp
+
+
+/-- A shared prefix and cached suffix are a partition of the same
+    ordered stream. Segment alignment is needed to reuse existing frame
+    blocks, not to justify a change in visibility order. -/
+theorem shared_prefix_suffix_exact {α : Type} (stream : List α) (n : Nat) :
+    stream.take n ++ stream.drop n = stream := by
+  exact List.take_append_drop n stream
+
+/-- An in-range local GSO index yields an in-range global wire index.
+    The wire count is bounded separately from per-message capacity. -/
+theorem grouped_wire_index_bound (first local groupCount wireCount : Nat)
+    (inside : local < groupCount) (ends : first + groupCount ≤ wireCount)
+    (wireFits : wireCount ≤ 255) :
+    first + local < wireCount ∧ first + local < 256 := by omega
+
+theorem grouped_full_message_bound (segs : Nat) (bounded : segs ≤ 40) :
+    segs * 1400 ≤ 56000 := by omega
+
+/-- Prefix and suffix have identical bit membership under union,
+    independent of first-touch order (proved separately in the native
+    ordered-word path). -/
+theorem known_union_all_known (a b known : Bool)
+    (aKnown : a = true → known = true)
+    (bKnown : b = true → known = true)
+    (accepted : (a || b) = true) : known = true := by
+  cases a <;> cases b <;> simp_all
+
+/-- Exact journal replacement: a live unchanged slot is retained;
+    a changed slot occurs only in the replacement stream. -/
+theorem delta_slot_exclusive (old now : Option Nat) (key : Nat)
+    (oldLive : old = some key)
+    (retained : old = now) : now = some key := by
+  rw [← retained]
+  exact oldLive
+
+theorem stale_job_rejected (old now : Option Nat) (key : Nat)
+    (oldLive : old = some key) (changed : old ≠ now) : now ≠ some key := by
+  intro h
+  apply changed
+  rw [oldLive, h]
+
+/-- A successful cursor claim consumes a nonempty prefix of its remaining
+    range. Two sequential successful claims cannot overlap. The Rust CAS
+    linearization and unique job directory are separate obligations. -/
+theorem claim_partition (start stop width : Nat)
+    (live : start < stop) (positive : 0 < width) :
+    start < min (start + width) stop ∧ min (start + width) stop ≤ stop := by omega
+
+theorem successive_claims_disjoint (a b c i : Nat)
+    (first : a ≤ i ∧ i < b) (second : b ≤ i ∧ i < c) : False := by omega
+
+theorem claim_union (a b c i : Nat) (ab : a ≤ b) (bc : b ≤ c) :
+    (a ≤ i ∧ i < c) ↔ ((a ≤ i ∧ i < b) ∨ (b ≤ i ∧ i < c)) := by omega
+
+/-- An admitted weighted claim is bounded by its count and represented
+    work budget, unless it must consume a single indivisible viewer.
+    The native prefix is immutable and monotone for this publication. -/
+theorem weighted_claim_bound (start stop width cost budget : Nat)
+    (nonempty : start < stop) (within : stop ≤ start + width)
+    (admitted : stop = start + 1 ∨ cost ≤ budget) :
+    0 < stop - start ∧ stop - start ≤ width ∧
+      (stop - start = 1 ∨ cost ≤ budget) := by omega
+
+/-- Saturated prefix differences can be zero for nonempty ranges;
+    a count tie-break keeps those ranges eligible for a claim. -/
+theorem weighted_remaining_progress (start stop : Nat) (live : start < stop) :
+    0 < stop - start := by omega
+
+/-- Phase samples are selected modulo four, not by a mutable worker id.
+    Each repeat of the same subject phase addresses the same bucket. -/
+theorem spatial_phase_repeat (tick : Nat) :
+    (tick + 4) % 4 = tick % 4 := by omega
+
+/-- A pure grouping function may reuse its result only after all
+    shape inputs agree. Current payload bytes and recipient headers
+    are not part of the cached shape. -/
+theorem group_shape_reuse_exact {R S : Type}
+    (group : Nat → Nat → Nat → Nat → List R → S)
+    (oldCount newCount oldRows newRows oldPrefix newPrefix oldTail newTail : Nat)
+    (oldRuns newRuns : List R)
+    (hc : oldCount = newCount) (hr : oldRows = newRows)
+    (hp : oldPrefix = newPrefix) (ht : oldTail = newTail)
+    (hs : oldRuns = newRuns) :
+    group oldCount oldRows oldPrefix oldTail oldRuns =
+      group newCount newRows newPrefix newTail newRuns := by
+  rw [hc, hr, hp, ht, hs]
+
+theorem recycled_run_storage_exact {R : Type} (old fresh : List R) :
+    old.take 0 ++ fresh = fresh := by simp
+
+/-- Recycling an empty wrapper changes no logical block list.
+    Exclusive native Arc ownership is the separate mutation guard. -/
+theorem recycled_shared_body_exact {R : Type} (old fresh : List R) :
+    old.take 0 ++ fresh = fresh := by simp
+
+/-- Retain at most the bounded socket/width footprint; no delivery
+    limit is derived from the optional free-list size. -/
+theorem inline_plan_cache_bound (ports width : Nat) :
+    max 64 (min (max ports 1) 32 * min width 64) ≤ 2048 := by
+  have hp : min (max ports 1) 32 ≤ 32 := Nat.min_le_right _ _
+  have hw : min width 64 ≤ 64 := Nat.min_le_right _ _
+  have hm : min (max ports 1) 32 * min width 64 ≤ 32 * 64 :=
+    Nat.mul_le_mul hp hw
+  omega
+
+theorem owner_pool_admission_bound (old limit : Nat) (room : old < limit) :
+    old + 1 ≤ limit := by omega
+
+/-- Every feasible assignment must accommodate each individual
+    indivisible port and the aggregate capacity. -/
+theorem port_capacity_lower_bound (work workers cap job : Nat)
+    (allFit : work ≤ workers * cap) (jobFit : job ≤ cap) :
+    job ≤ cap ∧ work ≤ workers * cap := ⟨jobFit, allFit⟩
+
+/-- Removing a pending job makes it unavailable to every subsequent
+    claim. The native atomic CAS supplies the linearization order. -/
+def removePort (pending : Nat → Bool) (chosen : Nat) : Nat → Bool :=
+  fun i => if i = chosen then false else pending i
+
+theorem port_claim_exclusive (pending : Nat → Bool) (chosen : Nat) :
+    removePort pending chosen chosen = false := by simp [removePort]
+
+theorem port_claim_preserves_others (pending : Nat → Bool) (chosen other : Nat)
+    (different : other ≠ chosen) :
+    removePort pending chosen other = pending other := by
+  simp [removePort, different]
+
+/-- The heuristic admits only a schedule within nine eighths of the
+    rounded divisible-work target. This is a model of estimated work,
+    not a proof about Linux execution time. -/
+theorem admitted_port_schedule_bound (makespan average : Nat)
+    (admitted : makespan * 8 ≤ average * 9) :
+    makespan ≤ average + average / 8 := by omega
+
+/-- A complete delta provides the current value on changed rows, and
+    the previous value everywhere else. A missing publication is not
+    admitted to this model by the native publication-generation guard. -/
+theorem certified_geometry_delta_exact {R : Type}
+    (old current : Nat → R) (changed : Nat → Bool)
+    (unchanged : ∀ i, changed i = false → old i = current i) :
+    (fun i => if changed i then current i else old i) = current := by
+  funext i
+  cases h : changed i with
+  | false => simp [h, unchanged i h]
+  | true => simp [h]
+
+/-- A flags-only wire delta need not invalidate a geometry epoch when
+    the entire geometry record is equal. -/
+theorem geometry_equal_delta_preserves_epoch {R : Type} [DecidableEq R]
+    (old fresh : R) (epoch clock : Nat) (same : old = fresh) :
+    (if old = fresh then epoch else clock) = epoch := by
+  classical
+  simp [same]
+
+theorem geometry_word_contains_row (row start lanes : Nat)
+    (within : start ≤ row) (positive : 0 < lanes) :
+    start + (row - start) / lanes * lanes ≤ row := by
+  have h := Nat.div_mul_le_self (row - start) lanes
+  omega
+
+/-- All local tokens for the same publication resolve to the same
+    immutable owner. A conflicting source is stored individually.
+    Native Arc lifetimes and synchronous queue draining are separate
+    obligations of the Rust implementation. -/
+def inlineSource {α : Type} (bank : Option α) (source : α) : α :=
+  match bank with
+  | none => source
+  | some saved => saved
+
+theorem inline_source_equal {α : Type} (bank : Option α) (source : α)
+    (compatible : ∀ saved, bank = some saved → saved = source) :
+    inlineSource bank source = source := by
+  cases bank with
+  | none => rfl
+  | some saved => exact compatible saved rfl
+
+/-- A bank holding one snapshot for a nonempty worker replaces one
+    owner increment per plan with one per worker; this is an operation
+    count, not a wall-clock guarantee. -/
+theorem inline_owner_increment_bound (workers plans : Nat)
+    (nonempty : workers ≤ plans) : 2 * workers ≤ 2 * plans := by omega
+
+/-- Appending new immutable owners cannot change an admitted index.
+    The native bank's retained Arc prevents reuse of its identity
+    while any queued token may still reference the owner. -/
+theorem inline_body_append_preserves {R : Type} (bank extra : List R)
+    (i : Nat) (valid : i < bank.length) :
+    (bank ++ extra)[i]? = bank[i]? := by
+  induction bank generalizing i with
+  | nil => simp at valid
+  | cons head rest ih =>
+    cases i with
+    | zero => rfl
+    | succ i =>
+      have h : i < rest.length := by simpa using valid
+      simpa using ih i h
+
+/-- Admission adds at most one owner, never growing beyond the cap. -/
+theorem inline_body_cap (used cap : Nat) (room : used < cap) :
+    used + 1 ≤ cap := by omega
+
+/-- Count model for ordered source spans split at segment boundaries:
+    at most one header and padding per segment, one tail and at most
+    one additional prefix span. Native layout admission is separate. -/
+theorem scatter_fragment_bound (segments runs headers pads payload tails : Nat)
+    (h : headers ≤ segments) (p : pads ≤ segments)
+    (b : payload ≤ runs + segments + 1) (t : tails ≤ 1) :
+    headers + pads + payload + tails ≤ 3 * segments + runs + 2 := by omega
+
+theorem scatter_shared_fragment_bound (segments headers bodies tails : Nat)
+    (h : headers ≤ segments) (b : bodies ≤ segments) (t : tails ≤ 1) :
+    headers + bodies + tails ≤ 2 * segments + 1 := by omega
+
+/-- A validated prefix and fully refreshed suffix reconstruct exactly
+    the authoritative current publication. No incomplete delta is
+    admitted as a geometry certificate. -/
+theorem dense_suffix_refresh_exact {R : Type}
+    (prefix : Nat) (validated fresh current : Nat → R)
+    (hp : ∀ i, i < prefix → validated i = current i)
+    (hs : ∀ i, prefix ≤ i → fresh i = current i) :
+    (fun i => if i < prefix then validated i else fresh i) = current := by
+  funext i
+  by_cases h : i < prefix
+  · simp [h, hp i h]
+  · simp [h, hs i (Nat.le_of_not_gt h)]
+
+/-- The dense restart used prefix + total row visits; continuation visits
+    the already checked prefix and only the unvisited suffix. -/
+theorem dense_suffix_visit_count (prefix total : Nat)
+    (within : prefix ≤ total) :
+    prefix + (total - prefix) = total ∧
+    total ≤ prefix + total := by omega
+
+/-- A complete coordinate-change journal certifies an unchanged
+    tile whenever none of its constituent rows are marked. Any pure
+    extent reduction then gives the exact same result. -/
+theorem clean_tile_extent_exact {R E : Type}
+    (old current : Nat → R) (changed : Nat → Bool)
+    (rows : List Nat) (extent : List R → E)
+    (complete : ∀ i, changed i = false → old i = current i)
+    (clean : ∀ i, i ∈ rows → changed i = false) :
+    extent (rows.map old) = extent (rows.map current) := by
+  have same : rows.map old = rows.map current := by
+    induction rows with
+    | nil => rfl
+    | cons head tail ih =>
+      have h : old head = current head := complete head (clean head (by simp))
+      have ht : ∀ i, i ∈ tail → changed i = false := by
+        intro i hi
+        exact clean i (by simp [hi])
+      simp [h, ih ht]
+  rw [same]
+
+/-- Disjoint half-open tile spans cannot share a changed row. -/
+theorem tile_span_disjoint (a b c d row : Nat)
+    (ordered : b ≤ c) (left : a ≤ row ∧ row < b)
+    (right : c ≤ row ∧ row < d) : False := by omega
+
+/-- Count occupied columns strictly below the requested column.
+    This models BitmapRow's prefix-popcount rank; occupancy completeness
+    and the bitmap representation are native construction invariants. -/
+def extentColumnRank (col : Nat) : List Nat → Nat
+  | [] => 0
+  | x :: xs => (if x < col then 1 else 0) + extentColumnRank col xs
+
+theorem extent_rank_append (col : Nat) (left right : List Nat) :
+    extentColumnRank col (left ++ right) =
+      extentColumnRank col left + extentColumnRank col right := by
+  induction left with
+  | nil => simp [extentColumnRank]
+  | cons head tail ih => simp [extentColumnRank, ih, Nat.add_assoc]
+
+theorem extent_rank_all_below (col : Nat) (xs : List Nat)
+    (below : ∀ x, x ∈ xs → x < col) :
+    extentColumnRank col xs = xs.length := by
+  induction xs with
+  | nil => rfl
+  | cons head tail ih =>
+    have hh : head < col := below head (by simp)
+    have ht : ∀ x, x ∈ tail → x < col := by
+      intro x hx
+      exact below x (by simp [hx])
+    simp [extentColumnRank, hh, ih ht, Nat.add_comm]
+
+theorem extent_rank_none_below (col : Nat) (xs : List Nat)
+    (above : ∀ x, x ∈ xs → col ≤ x) :
+    extentColumnRank col xs = 0 := by
+  induction xs with
+  | nil => rfl
+  | cons head tail ih =>
+    have hh : ¬ head < col := Nat.not_lt_of_ge (above head (by simp))
+    have ht : ∀ x, x ∈ tail → col ≤ x := by
+      intro x hx
+      exact above x (by simp [hx])
+    simp [extentColumnRank, hh, ih ht]
+
+/-- Within a strictly ordered occupied row, the number of occupied
+    columns below col is exactly the ordinal of its subject tile.
+    Preceding phase rows contribute precisely rowBase. -/
+theorem extent_rank_tile_exact (rowBase col : Nat) (before after : List Nat)
+    (lower : ∀ x, x ∈ before → x < col)
+    (upper : ∀ x, x ∈ after → col ≤ x) :
+    rowBase + extentColumnRank col (before ++ col :: after) =
+      rowBase + before.length := by
+  rw [extent_rank_append, extent_rank_all_below col before lower]
+  simp [extentColumnRank, extent_rank_none_below col after upper]
+
+/-- A prefix-popcount decomposition is additive over disjoint,
+    ordered occupied columns. -/
+theorem extent_prefix_rank_exact (col : Nat) (earlier word later : List Nat)
+    (lower : ∀ x, x ∈ earlier → x < col)
+    (upper : ∀ x, x ∈ later → col ≤ x) :
+    extentColumnRank col (earlier ++ word ++ later) =
+      earlier.length + extentColumnRank col word := by
+  simp only [extent_rank_append, extent_rank_all_below col earlier lower,
+    extent_rank_none_below col later upper, Nat.add_zero]
+
+/-- Exact integer crossover, with positive worst-case binary search
+    level count. No rounding or overflow in the division formulation. -/
+theorem extent_crossover_exact (tiles affected levels : Nat)
+    (positive : 0 < levels) :
+    affected ≤ tiles / levels ↔ affected * levels ≤ tiles := by
+  exact Nat.le_div_iff_mul_le positive
+
+theorem extent_adaptive_fallback_minimum (tiles affected levels : Nat)
+    (positive : 0 < levels) :
+    (if affected ≤ tiles / levels then affected * levels else tiles) =
+      min (affected * levels) tiles := by
+  by_cases h : affected ≤ tiles / levels
+  · have h' := (extent_crossover_exact tiles affected levels positive).mp h
+    simp [h, Nat.min_eq_left h']
+  · have h' : ¬ affected * levels ≤ tiles :=
+      fun bound => h ((extent_crossover_exact tiles affected levels positive).mpr bound)
+    have upper : tiles ≤ affected * levels := by omega
+    simp [h, Nat.min_eq_right upper]
+
+/-- With no index-construction charge, a constant-time rank query
+    per affected tile is never more logical lookups than either
+    worst-case alternative. This is NOT a CPU-cycle lower bound. -/
+theorem extent_existing_rank_dominates (tiles affected levels : Nat)
+    (fits : affected ≤ tiles) (positive : 0 < levels) :
+    affected ≤ min (affected * levels) tiles := by
+  have mulBound : affected * 1 ≤ affected * levels :=
+    Nat.mul_le_mul_left affected (Nat.succ_le_of_lt positive)
+  exact Nat.le_min.mpr ⟨by simpa using mulBound, fits⟩
+
+/-- Different lookup implementations that select the same unique
+    containing span have identical native extent-reduction inputs. -/
+theorem extent_lookup_same_reduction {R E : Type}
+    (a b : Nat) (spans : Nat → List R) (reduce : List R → E)
+    (same : a = b) :
+    reduce (spans a) = reduce (spans b) := by rw [same]
+
 end MpfFanout

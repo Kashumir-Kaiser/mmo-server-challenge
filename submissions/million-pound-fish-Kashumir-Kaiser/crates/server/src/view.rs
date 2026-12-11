@@ -1643,6 +1643,42 @@ impl WireRows {
         }
         for &(i,bytes) in changed{self.rows[i]=bytes;}
     }
+
+    // All rows in [0, prefix) have already been validated against this
+    // publication. Retain unchanged prefix bytes, apply its exact delta,
+    // then let the caller overwrite every row in [prefix, len).
+    // With outstanding readers only the preserved prefix is copied.
+    fn begin_suffix_refresh(&mut self,prefix:usize,changed:&[(usize,[u8;13])]){
+        let len=self.len();
+        assert!(prefix<=len);
+        if let Some(previous)=self.published.take(){
+            self.recover_retired();
+            match Arc::try_unwrap(previous){
+                Ok(rows)=>self.rows=rows,
+                Err(previous)=>{
+                    self.rows.clear();
+                    self.rows.extend_from_slice(&previous[..prefix]);
+                    self.rows.resize(len,[0;13]);
+                    if self.retired.len()<RETIRED_WIRE_LIMIT{self.retired.push(previous);}
+                }
+            }
+        }
+        for &(i,bytes) in changed{
+            debug_assert!(i<prefix);
+            self.rows[i]=bytes;
+        }
+        debug_assert_eq!(self.rows.len(),len);
+    }
+}
+
+struct WireDenseSuffix(bool);
+impl Default for WireDenseSuffix{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_WIRE_DENSE_SUFFIX").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_WIRE_DENSE_SUFFIX={v}; use off or on"),
+        })
+    }
 }
 
 struct WireReuse(bool);
@@ -1665,6 +1701,14 @@ impl Default for StateCount {
     }
 }
 
+// Borrowed publication certificate. Queued UDP plans clone the owner,
+// never a borrowed slice. The contiguous fallback still uses bytes.
+pub(crate) struct CommonPrefix<'a>{
+    pub(crate) bytes:&'a[u8],
+    pub(crate) owner:Option<&'a Arc<Vec<u8>>>,
+    pub(crate) start:usize,
+    pub(crate) rows:usize,
+}
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -1685,7 +1729,16 @@ pub struct Grid {
     // or is rebuilt without an exact reuse certificate.
     layout_epoch:u64,
     wire_reuse:WireReuse,
+    wire_dense_suffix:WireDenseSuffix,
+    #[cfg(test)]
+    wire_dense_prefix_rows:usize,
     wire_changes:Vec<(usize,[u8;13])>,
+    // A certificate for this rebuild only, set after a complete
+    // incremental wire refresh. A skipped/dense rebuild is not a delta.
+    geometry_publication:u64,
+    geometry_delta_valid:bool,
+    view_delta:reuse::Delta,
+    view_bulk_replay:reuse::BulkReplay,
     #[cfg(test)]
     wire_quiet_reuses:usize,
     spatial_epoch:Option<u64>,
@@ -1715,9 +1768,14 @@ pub struct Grid {
     grouped:GroupGeometry,
     tile_threshold:tile::TileThreshold,
     tile_bulk:tile::BulkMode,
+    tile_bulk_union:tile::BulkUnionMode,
+    tile_hybrid:tile::HybridMode,
+    tile_common_scatter:tile::CommonScatterMode,
     tile_symmetric:tile::SymMode,
     tile_state_order:tile::StateOrder,
     tile_preparation:tile::Preparation,
+    tile_extent_delta:tile::ExtentDelta,
+    tile_extent_lookup:tile::ExtentLookup,
     tile_horizon:tile::HorizonMode,
     view_reuse:reuse::Mode,
     reuse_geometry:reuse::Geometry,
@@ -1758,6 +1816,10 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_wire_reuse(&mut self,on:bool){self.wire_reuse=WireReuse(on);}
     #[cfg(test)]
+    pub(crate) fn force_wire_dense_suffix(&mut self,on:bool){self.wire_dense_suffix=WireDenseSuffix(on);}
+    #[cfg(test)]
+    pub(crate) fn wire_dense_prefix_rows(&self)->usize{self.wire_dense_prefix_rows}
+    #[cfg(test)]
     pub(crate) fn wire_quiet_reuses(&self)->usize{self.wire_quiet_reuses}
     pub(crate) fn view_reuse_name(&self)->&'static str{self.view_reuse.name()}
     #[cfg(test)]
@@ -1765,6 +1827,12 @@ impl Grid {
         self.view_reuse=reuse::Mode::force(on);
         self.reuse_geometry.invalidate();
     }
+    #[cfg(test)]
+    pub(crate) fn force_geometry_delta(&mut self,on:bool){self.view_delta=reuse::Delta(on);}
+    #[cfg(test)]
+    pub(crate) fn force_bulk_replay(&mut self,on:bool){self.view_bulk_replay=reuse::BulkReplay(on);}
+    #[cfg(test)]
+    pub(crate) fn geometry_delta_publications(&self)->usize{self.reuse_geometry.delta_publications()}
     #[cfg(test)]
     pub(crate) fn neighborhood_revision(&self,x:f32,y:f32)->u64{self.reuse_geometry.revision(x,y)}
     pub(crate) fn aoi_batch_size(&self)->usize{self.aoi_batch.0}
@@ -1991,6 +2059,7 @@ impl Grid {
         let limit=(self.compact.len()/4).max(128);
         let info=self.info_cache.enabled();
         if info{self.info.resize_with(players.len(),InfoFrame::default);}
+        let mut prefix=self.compact.len();
         for (i,&r) in self.compact.iter().enumerate(){
             let p=players[r.slot].as_ref().expect("unchanged live slot");
             debug_assert_eq!(p.id,r.id);
@@ -2000,8 +2069,18 @@ impl Grid {
                 self.xs[i]=p.x;self.ys[i]=p.y;
                 self.wire_changes.push((i,encode_state_record(Record{
                     key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags})));
+                // Only changed rows can cross the bound. Stationary
+                // rows need no extra density test in the common path.
                 if self.wire_changes.len()>limit{
-                    self.wire_changes.clear();return false;
+                    if !self.wire_dense_suffix.0{self.wire_changes.clear();return false;}
+                    if info{
+                        let frame=&mut self.info[r.slot];
+                        if frame.id!=r.id||frame.len==0{
+                            frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
+                        }
+                    }
+                    prefix=i+1;
+                    break;
                 }
             }
             if info{
@@ -2011,9 +2090,35 @@ impl Grid {
                 }
             }
         }
+        if self.wire_changes.len()>limit{
+            // Dense continuation: every prefix row (including its INFO)
+            // is already current. Do not scan or encode that prefix again.
+            // The journal is incomplete, so geometry still uses its full
+            // comparison path. This return means wire refresh completed,
+            // NOT that a complete sparse geometry delta was published.
+            self.wire.begin_suffix_refresh(prefix,&self.wire_changes);
+            self.wire_changes.clear();
+            for (i,&r) in self.compact.iter().enumerate().skip(prefix){
+                let p=players[r.slot].as_ref().expect("unchanged live slot");
+                debug_assert_eq!(p.id,r.id);
+                self.xs[i]=p.x;self.ys[i]=p.y;
+                self.wire.rows[i]=encode_state_record(Record{
+                    key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags:p.flags()});
+                if info{
+                    let frame=&mut self.info[r.slot];
+                    if frame.id!=r.id||frame.len==0{
+                        frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
+                    }
+                }
+            }
+            #[cfg(test)]
+            {self.wire_dense_prefix_rows+=prefix;}
+            return true;
+        }
         #[cfg(test)]
         if self.wire_changes.is_empty(){self.wire_quiet_reuses+=1;}
         self.wire.patch_rows(&self.wire_changes);
+        self.geometry_delta_valid=true;
         true
     }
 
@@ -2081,6 +2186,8 @@ impl Grid {
     fn rebuild_rows<'a>(&mut self,players:&'a[Option<Player>],cold:&[Option<PlayerCold>],
                        live:impl Iterator<Item=(usize,&'a Player)>+Clone,live_count:Option<usize>,spatial:Option<&SpatialIndex>) {
         debug_assert_eq!(players.len(),cold.len());
+        self.geometry_publication=self.geometry_publication.checked_add(1).expect("geometry publication exhausted");
+        self.geometry_delta_valid=false;
         let event_source=if self.incremental_mode==IncrementalMode::Reuse&&matches!(self.record_mode,GridRecord::Incremental){spatial}else{None};
         let event_delta=event_source.filter(|s|self.structural_ready&&self.spatial_epoch==Some(s.previous_epoch()));
         self.spatial_epoch=event_source.map(SpatialIndex::epoch);
@@ -2545,8 +2652,23 @@ impl Membership {
         self.insert_dense_word(word,bits)
     }
     fn clear(&mut self) {
+        static ADAPTIVE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let adaptive=*ADAPTIVE.get_or_init(||match std::env::var("TIDE_MEM_CLEAR").as_deref().unwrap_or("reference"){
+            "reference"=>false,"adaptive"=>true,
+            v=>panic!("unknown TIDE_MEM_CLEAR={v}; use reference or adaptive"),
+        });
+        self.clear_with(adaptive);
+    }
+    fn clear_with(&mut self,adaptive:bool) {
         if self.layout==WordLayout::Dense {
-            for &word in &self.active_words{self.bits[word as usize]=0;}
+            // Dense words not listed in active_words are already zero.
+            // When enough words are live, prefer a contiguous zero-fill
+            // instead of scattered stores plus active-word index loads.
+            if adaptive&&!self.bits.is_empty()&&self.active_words.len()>=self.bits.len().div_ceil(2){
+                self.bits.fill(0);
+            }else{
+                for &word in &self.active_words{self.bits[word as usize]=0;}
+            }
         }else if self.layout==WordLayout::Tagged {
             // A generation is advanced only after nonempty dense use.
             // Before reusing a tag value, invalidate every old tag.
@@ -2570,12 +2692,26 @@ impl Membership {
         self.active_words.clear();self.sparse.clear();
     }
     fn departures(&self,next:&Self,phase:usize,out:&mut Vec<u32>) {
-        static DIRECT:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-        let direct=*DIRECT.get_or_init(||match std::env::var("TIDE_MEM_DEPARTURES").as_deref().unwrap_or("reference"){
-            "reference"=>false,"direct"=>true,
-            v=>panic!("unknown TIDE_MEM_DEPARTURES={v}; use reference or direct"),
+        static MODE:std::sync::OnceLock<u8>=std::sync::OnceLock::new();
+        let mode=*MODE.get_or_init(||match std::env::var("TIDE_MEM_DEPARTURES").as_deref().unwrap_or("reference"){
+            "reference"=>0,"direct"=>1,"equal"=>2,
+            v=>panic!("unknown TIDE_MEM_DEPARTURES={v}; use reference, direct or equal"),
         });
-        self.departures_with(next,phase,out,direct);
+        if mode==2{self.departures_equal(next,phase,out);}
+        else{self.departures_with(next,phase,out,mode==1);}
+    }
+    fn departures_equal(&self,next:&Self,phase:usize,out:&mut Vec<u32>){
+        // Equality of all dense words proves there are no dense
+        // departures, independently of their first-insertion order.
+        // Only try a contiguous comparison for a sufficiently dense
+        // set; sparse sets keep the active-word walk.
+        if self.layout==WordLayout::Dense&&next.layout==WordLayout::Dense&&
+            self.bits.len()>=16&&self.active_words.len()>=self.bits.len().div_ceil(2)&&
+            self.active_words.len()==next.active_words.len()&&self.bits==next.bits{
+            out.extend(self.sparse.difference(&next.sparse).copied());
+            return;
+        }
+        self.departures_with(next,phase,out,true);
     }
     #[inline]
     fn emit_left(word:usize,mut left:u64,phase:usize,out:&mut Vec<u32>){
@@ -2906,6 +3042,9 @@ pub(crate) struct TileSample {
 pub struct View {
     pub(crate) tile_sample: Option<Box<TileSample>>,
     pub(crate) work_hint:u64,
+    // Four subject phases; zero is an unobserved phase. Compact hints
+    // affect scheduling only and are reset with the authoritative View.
+    phase_work_hint:[u32;PHASES],
     // Single fanout owner; reset with View on every slot replacement.
     pub(crate) quiet_tx:crate::udp::QuietTx,
     known: [Membership; PHASES],
@@ -2925,6 +3064,24 @@ pub struct View {
     pub(crate) reuse_hits:usize,
 }
 impl View {
+    #[inline]
+    pub(crate) fn record_spatial_work(&mut self,tick:u32,cost:u64,phase_specific:bool){
+        if phase_specific{
+            self.phase_work_hint[tick as usize%PHASES]=cost.clamp(64,u32::MAX as u64) as u32;
+        }
+        // Keep the aggregate estimate for cold phases and the old scheduler.
+        self.work_hint=if self.work_hint==0{cost}else{
+            self.work_hint.saturating_mul(3).saturating_add(cost)/4
+        };
+    }
+    #[inline]
+    pub(crate) fn spatial_work_hint(&self,tick:u32,phase_specific:bool)->u64{
+        if phase_specific{
+            let hint=self.phase_work_hint[tick as usize%PHASES];
+            if hint!=0{return hint as u64;}
+        }
+        self.work_hint.max(64)
+    }
     pub(crate) fn near_records(&self, p: &Player, grid: &Grid) -> usize {
         self.runs.iter().flat_map(|r| r.clone()).filter(|&i| {
             let dx = grid.xs[i] - p.x;
@@ -3375,6 +3532,34 @@ mod tests {
         assert_eq!(wire[4],[21;13]);
         assert_eq!(wire[3],[99;13]);
         assert!(wire.retired.len()<=RETIRED_WIRE_LIMIT);
+    }
+
+    #[test]
+    fn wire_dense_suffix_preserves_validated_prefix_and_outstanding_readers(){
+        for prefix in [0,1,129,511,512]{
+            for owner in [0,1,2]{
+                let mut wire=WireRows::default();
+                let original:Vec<_>=(0..512).map(|i|[i as u8;13]).collect();
+                wire.rows=original.clone();
+                let prior=if owner==0{None}else{
+                    let snapshot=wire.publish();
+                    if owner==1{drop(snapshot);None}else{Some(snapshot)}
+                };
+                let ptr=wire.as_ptr();
+                let changed:Vec<_>=(0..prefix).step_by(3).map(|i|(i,[99;13])).collect();
+                let mut expected=original.clone();
+                for &(i,bytes) in &changed{expected[i]=bytes;}
+                for row in &mut expected[prefix..]{*row=[77;13];}
+                wire.begin_suffix_refresh(prefix,&changed);
+                for row in &mut wire.rows[prefix..]{*row=[77;13];}
+                assert_eq!(wire.as_slice(),expected.as_slice());
+                if let Some(prior)=prior{
+                    assert_eq!(prior.as_slice(),original.as_slice());
+                    assert_ne!(wire.as_ptr(),prior.as_ptr());
+                }else{assert_eq!(wire.as_ptr(),ptr);}
+                assert!(wire.retired.len()<=RETIRED_WIRE_LIMIT);
+            }
+        }
     }
 
     #[test]
@@ -3969,6 +4154,38 @@ mod tests {
             for word in 0..DENSE_WORDS{assert_eq!(set.word(word),0);}
             assert!((1..=255).contains(&set.first_word));
             if tick%7==0{let gen=set.first_word;set.clear();assert_eq!(gen,set.first_word);}
+        }
+    }
+
+    #[test]
+    fn adaptive_dense_clear_and_equal_departures_match_reference(){
+        for span in [1usize,16,32,DENSE_WORDS]{
+            for stride in [1usize,2,7]{
+                let mut old=Membership::new(WordLayout::Dense);
+                let mut next=Membership::new(WordLayout::Dense);
+                for w in (0..span).rev().step_by(stride){old.insert_word(w,0x1001);}
+                for w in (0..span).rev().step_by(stride){next.insert_word(w,0x1001);}
+                old.insert(DENSE_IDS+1);next.insert(DENSE_IDS+2);
+                for phase in 0..PHASES{
+                    let mut want=vec![123];let mut actual=want.clone();
+                    old.departures_with(&next,phase,&mut want,false);
+                    old.departures_equal(&next,phase,&mut actual);
+                    assert_eq!(actual,want);
+                }
+                // A changed word must take the ordered reference path.
+                old.insert_word(span-1,0x80);
+                next.insert_word(span-1,0x40);
+                let mut want=Vec::new();let mut actual=Vec::new();
+                old.departures_with(&next,0,&mut want,false);
+                old.departures_equal(&next,0,&mut actual);
+                assert_eq!(actual,want);
+                old.clear_with(true);next.clear_with(false);
+                assert!(old.bits.iter().all(|&w|w==0));
+                assert!(next.bits.iter().all(|&w|w==0));
+                assert!(old.active_words.is_empty()&&old.sparse.is_empty());
+                assert!(next.active_words.is_empty()&&next.sparse.is_empty());
+                assert_eq!(old.insert_word(span-1,0x80),0x80);
+            }
         }
     }
 

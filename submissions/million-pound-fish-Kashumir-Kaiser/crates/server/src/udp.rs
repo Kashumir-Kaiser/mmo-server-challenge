@@ -80,12 +80,23 @@ struct UdpTuning {
     queued_scatter:bool,
     snapshot_move:bool,
     iov_reuse:bool,
+    header_reuse:bool,
+    scatter_fused:bool,
+    grouped_scatter:bool,
+    grouped_shape_reuse:bool,
+    reliable_meta_pool:bool,
     tx_desc:TxDescMode,
     shared_gso:bool,
     batch_classify:bool,
+    batch_width:usize,
+    batch_bytes:usize,
+    inline_snapshot:bool,
+    inline_owner_bank:bool,
+    inline_body_bank:bool,
     contiguous_send:bool,
     compact_scatter:bool,
     compact_pool:bool,
+    inline_local_pool:bool,
     ack_fast:bool,
     scatter:bool,
     batch_stats:bool,
@@ -152,9 +163,19 @@ impl UdpTuning {
             queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
             snapshot_move:flag("TIDE_TX_SNAPSHOT_MOVE"),
             iov_reuse:flag("TIDE_TX_IOV_REUSE"),
+            header_reuse:flag("TIDE_TX_HEADER_REUSE"),
+            scatter_fused:flag("TIDE_TX_SCATTER_FUSED"),
+            grouped_scatter:flag("TIDE_TX_GROUPED_SCATTER"),
+            grouped_shape_reuse:flag("TIDE_TX_GROUP_SHAPE_REUSE"),
+            reliable_meta_pool:flag("TIDE_TX_REL_META_POOL"),
             tx_desc:TxDescMode::configured(),
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
             batch_classify:flag("TIDE_TX_BATCH_CLASSIFY"),
+            batch_width:integer("TIDE_TX_BATCH_WIDTH",32,1,BATCH),
+            batch_bytes:integer("TIDE_TX_BATCH_BYTES",0,0,4<<20),
+            inline_snapshot:flag("TIDE_TX_INLINE_SNAPSHOT"),
+            inline_owner_bank:flag("TIDE_TX_INLINE_OWNER_BANK"),
+            inline_body_bank:flag("TIDE_TX_INLINE_BODY_BANK"),
             contiguous_send:flag("TIDE_TX_CONTIG_SEND"),
             ring_cache:flag("TIDE_TX_RING_CACHE"),
             ring_wake_gate:flag("TIDE_TX_RING_WAKE_GATE"),
@@ -193,6 +214,7 @@ impl UdpTuning {
             lazy_queue:flag("TIDE_TX_LAZY_QUEUE"),
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
             compact_pool:flag("TIDE_TX_SCATTER_POOL"),
+            inline_local_pool:flag("TIDE_TX_INLINE_LOCAL_POOL"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
             ack_owner:flag("TIDE_REL_ACK_OWNER"),
             ack_clear:flag("TIDE_REL_ACK_CLEAR"),
@@ -1252,6 +1274,7 @@ static RING_SENDERS:OnceLock<Vec<RingSender>>=OnceLock::new();
 fn async_senders()->usize {
     RING_SENDERS.get().map(|v|v.len()).or_else(||SENDERS.get().map(|v|v.len())).unwrap_or(0)
 }
+pub(crate) fn inline_fanout_available()->bool{async_senders()==0}
 
 // Recycling is optional caching, not delivery. A failed try_lock
 // discards only ownership of an already-processed allocation; the
@@ -1341,11 +1364,19 @@ fn recycle_completed(mut q:SendBatch,preferred:Option<&Mutex<RecyclePool>>,retur
 fn contiguous_group_end(owners:&[Option<SendBatch>;4],start:usize,count:usize)->usize{
     let first=owners[start].as_ref().expect("owned batch");
     debug_assert!(!first.is_empty());
+    let cfg=tuning();
+    let width=cfg.batch_width;
     let mut end=start+1;
     let mut len=first.len();
-    while end<count&&len<BATCH{
+    let mut bytes=if cfg.batch_bytes!=0{first.iter().map(Out::batch_bytes).sum::<usize>()}else{0};
+    while end<count&&len<width{
         let next=owners[end].as_ref().expect("owned batch");
-        if next.is_empty()||next[0].socket_index()!=first[0].socket_index()||next.len()>BATCH-len{break;}
+        if next.is_empty()||next[0].socket_index()!=first[0].socket_index()||next.len()>width-len{break;}
+        if cfg.batch_bytes!=0{
+            let additional=next.iter().map(Out::batch_bytes).sum::<usize>();
+            if batch_would_exceed(len,bytes,additional,cfg.batch_bytes){break;}
+            bytes+=additional;
+        }
         len+=next.len();end+=1;
     }
     if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()){
@@ -1359,7 +1390,7 @@ fn send_contiguous_group(sock:&UdpSocket,owners:&[Option<SendBatch>],shared_gso:
     let first=&owners[0].as_ref().expect("owned batch")[0];
     let mut refs=[first;BATCH];
     let mut len=0;
-    let mut boundaries=0u32;
+    let mut boundaries=0u64;
     for batch in owners.iter().flatten(){
         debug_assert!(!batch.is_empty());
         for out in batch{
@@ -1367,7 +1398,7 @@ fn send_contiguous_group(sock:&UdpSocket,owners:&[Option<SendBatch>],shared_gso:
             refs[len]=out;len+=1;
         }
         // Bit i marks the original batch ending with descriptor i.
-        boundaries|=1u32<<(len-1);
+        boundaries|=1u64<<(len-1);
     }
     send_chunk_mode::<false,_>(sock,&refs[..len],&mut ScatterScratch::default(),shared_gso,None,boundaries)
 }
@@ -1628,8 +1659,8 @@ impl PreparedRecycle {
         }
         #[cfg(target_os="linux")]
         for slot in &mut self.compact[..self.compact_count]{
-            let cost=std::mem::size_of::<scatter::CompactPlan>();
-            if slot.is_some(){
+            if let Some(plan)=slot.as_ref(){
+                let cost=plan.retained_capacity();
                 if cost<=remaining{remaining-=cost;any=true;}
                 else{*slot=None;}
             }
@@ -1643,7 +1674,7 @@ impl PreparedRecycle {
         let total=self.batch.as_ref().map_or(0,|q|q.capacity()*std::mem::size_of::<Out>())
             +self.buffers.iter().flatten().map(Vec::capacity).sum::<usize>();
         #[cfg(target_os="linux")]
-        let total=total+self.compact.iter().flatten().count()*std::mem::size_of::<scatter::CompactPlan>();
+        let total=total+self.compact.iter().flatten().map(|plan|plan.retained_capacity()).sum::<usize>();
         total
     }
 }
@@ -1672,7 +1703,7 @@ impl CompactReturn {
             #[cfg(target_os="linux")]
             let buf=match buf{
                 PacketBuf::ScatterCompact(mut plan) if compact_pool=>{
-                    let cost=std::mem::size_of::<scatter::CompactPlan>();
+                    let cost=plan.retained_capacity();
                     if cost>remaining{return false;}
                     remaining-=cost;plan.reset();
                     out.buf=PacketBuf::ScatterCompact(plan);
@@ -1696,7 +1727,7 @@ impl CompactReturn {
             self.batch.iter().map(|out|match &out.buf{
                 PacketBuf::Own(v)=>v.capacity(),
                 #[cfg(target_os="linux")]
-                PacketBuf::ScatterCompact(_)=>std::mem::size_of::<scatter::CompactPlan>(),
+                PacketBuf::ScatterCompact(plan)=>plan.retained_capacity(),
                 _=>unreachable!("non-recyclable return owner"),
             }).sum::<usize>()
     }
@@ -1916,7 +1947,7 @@ pub fn start(
     eprintln!("udp recycle layout class_bitmap={} local_class_bytes={} shared_class_bytes={}",
         cfg!(feature="udp-class-bitmap"),std::mem::size_of::<SizePool>(),std::mem::size_of::<SharedClasses>());
     #[cfg(target_os="linux")]
-    eprintln!("udp tx descriptors mode={:?} bank_bytes={}",tuning().tx_desc,std::mem::size_of::<TxDescriptors>());
+    eprintln!("udp tx descriptors mode={:?} bank_bytes={} batch_width={} batch_bytes={} inline_snapshot={}",tuning().tx_desc,std::mem::size_of::<TxDescriptors>(),tuning().batch_width,tuning().batch_bytes,tuning().inline_snapshot);
     eprintln!("udp send layout native_address={} address_bytes={} out_bytes={} compact_out={} socket_bytes={} segment_bytes={} inline_stage={} stage_bytes={} endpoint_bytes={}",
         cfg!(all(target_os="linux",feature="udp-native-address")),std::mem::size_of::<SendAddress>(),std::mem::size_of::<Out>(),
         cfg!(feature="udp-compact-out"),std::mem::size_of::<OutSocket>(),std::mem::size_of::<OutSegments>(),
@@ -2914,11 +2945,11 @@ impl PacketBuf {
     #[cfg(target_os="linux")]
     fn is_scatter(&self)->bool{matches!(self,Self::Scatter(_)|Self::ScatterCompact(_)|Self::ScatterReliable(_))}
     #[cfg(target_os="linux")]
-    fn materialize_scatter(&self)->Option<Vec<u8>>{
+    fn materialize_scatter(&self,sources:Option<&scatter::InlineSources>)->Option<Vec<u8>>{
         match self{
             Self::Scatter(plan)=>Some(plan.materialize()),
             Self::ScatterReliable(plan)=>Some(plan.materialize()),
-            Self::ScatterCompact(plan)=>Some(plan.materialize()),
+            Self::ScatterCompact(plan)=>Some(plan.materialize_in(sources)),
             _=>None,
         }
     }
@@ -2974,6 +3005,21 @@ impl Out{
     }
     #[inline]
     fn socket_index(&self)->usize{self.sock as usize}
+    /// Exact payload accounting without walking fragments. Every scatter
+    /// layout already carries its complete packed byte length.
+    #[inline]
+    fn batch_bytes(&self)->usize{
+        match &self.buf{
+            PacketBuf::Own(v)=>v.len(),
+            PacketBuf::Shared{range,..}=>range.len(),
+            #[cfg(target_os="linux")]
+            PacketBuf::Scatter(plan)=>plan.total(),
+            #[cfg(target_os="linux")]
+            PacketBuf::ScatterReliable(plan)=>plan.total,
+            #[cfg(target_os="linux")]
+            PacketBuf::ScatterCompact(plan)=>plan.total(),
+        }
+    }
     #[inline]
     #[cfg_attr(not(target_os="linux"),allow(dead_code))]
     fn segment_count(&self)->usize{self.segs as usize}
@@ -3112,6 +3158,8 @@ impl Iterator for DirtySockets {
 #[derive(Default)]
 struct Tx {
     queues: Vec<Vec<Out>>,
+    // Only tracked when byte-limited batching is enabled. Reset on flush.
+    queued_bytes:Vec<usize>,
     dirty:DirtySockets,
     empty_batches:Vec<Vec<Out>>,
     pool: Vec<Vec<u8>>,
@@ -3120,15 +3168,31 @@ struct Tx {
     compact:Vec<Box<scatter::CompactPlan>>,
     #[cfg(target_os="linux")]
     shared_state:scatter::SharedStateCache,
+    #[cfg(target_os="linux")]
+    grouped_scratch:scatter::ScatterGroups,
+    #[cfg(target_os="linux")]
+    inline_sources:scatter::InlineSources,
     rings:Vec<Option<RingEndpoint>>,
     traffic:TrafficDelta,
 }
 
-/// Clients per sendmmsg. Smaller batches keep the packed bytes in cache
-/// until the kernel copies them.
-const BATCH: usize = 32;
+/// Maximum descriptors per sendmmsg and recycling record. Runtime width
+/// defaults to the historical 32; a byte budget may flush earlier.
+const BATCH: usize = 64;
+// The inline producer may have a partially filled batch on every
+// socket. Keep enough empty compact plans for the observed queue
+// footprint, bounded independently of population and port count.
+#[cfg(target_os="linux")]
+fn local_compact_limit(ports:usize,width:usize,inline:bool)->usize{
+    if inline{BATCH.max(ports.clamp(1,32)*width.min(BATCH))}else{BATCH}
+}
 /// UDP GSO allows at most 64 segments (and 64 KB) per message.
 const MAX_SEGS: usize = 40;
+
+#[inline]
+fn batch_would_exceed(count:usize,queued:usize,next:usize,budget:usize)->bool{
+    budget!=0&&count!=0&&queued.saturating_add(next)>budget
+}
 
 // Retry notification is separate from actual capacity checks: always
 // retry the push, notify on the first full result and every N full
@@ -3252,6 +3316,9 @@ impl Tx {
             let rounded=SizePool::rounded(need);
             let class=SizePool::capacity_class(rounded);
             if let Some(buf)=class.and_then(|i|self.sizes.take_class(i)){return buf;}
+            // Inline owns every completed buffer locally. No sender
+            // return endpoint or shared recycler can refill this miss.
+            if cfg.inline_local_pool&&async_senders()==0{return Vec::with_capacity(rounded);}
             if self.drain_return(sock){
                 // Returned owners entered the local size classes directly.
             }else if let Some(pool)=self.pool_for(sock).filter(|_|cfg.shared_classes){
@@ -3278,14 +3345,22 @@ impl Tx {
         if tuning().size_classes{self.sizes.give(buf);}
         else if self.pool.len()<256{self.pool.push(buf);}
     }
-    // Inline sends previously discarded compact scatter boxes. Reuse
-    // the same producer-local pool as the asynchronous return path.
+    #[cfg(target_os="linux")]
+    fn keep_local_compact(&mut self,mut plan:Box<scatter::CompactPlan>,limit:usize){
+        plan.reset();
+        if self.compact.len()<limit{self.compact.push(plan);}
+    }
+    // The inline cache owns only reset boxes. A bounded expansion
+    // avoids discarding the excess of multi-port partial batches at
+    // each tick boundary and immediately reallocating the same boxes.
     fn recycle_out(&mut self,buf:PacketBuf){
         #[cfg(target_os="linux")]
         let buf=match buf{
-            PacketBuf::ScatterCompact(mut plan) if tuning().compact_pool=>{
-                plan.reset();
-                if self.compact.len()<BATCH{self.compact.push(plan);}
+            PacketBuf::ScatterCompact(plan) if tuning().compact_pool=>{
+                let cfg=tuning();
+                let limit=local_compact_limit(self.queues.len(),cfg.batch_width,
+                    cfg.inline_local_pool&&async_senders()==0);
+                self.keep_local_compact(plan,limit);
                 return;
             }
             other=>other,
@@ -3294,8 +3369,10 @@ impl Tx {
     }
     #[cfg(target_os="linux")]
     fn compact_plan(&mut self,sock:usize)->Box<scatter::CompactPlan>{
-        if tuning().compact_pool {
-            if self.compact.is_empty()&&!self.drain_return(sock){
+        let cfg=tuning();
+        if cfg.compact_pool {
+            if let Some(plan)=self.compact.pop(){return plan;}
+            if !(cfg.inline_local_pool&&async_senders()==0)&&!self.drain_return(sock){
                 if let Some(pool)=self.pool_for(sock){
                     if let Ok(mut pool)=pool.try_lock(){pool.refill_compact(&mut self.compact);}
                 }
@@ -3330,17 +3407,27 @@ impl Tx {
     }
     fn push(&mut self, sock: usize, out: Out, stats: &NetStats) {
         debug_assert_eq!(sock,out.socket_index());
+        let cfg=tuning();
         if self.queues.len() <= sock {
             self.queues.resize_with(sock + 1, Vec::new);
+            if cfg.batch_bytes!=0{self.queued_bytes.resize(sock+1,0);}
         }
-        let cfg=tuning();
+        let bytes=if cfg.batch_bytes!=0{out.batch_bytes()}else{0};
+        // Flush the preceding FIFO prefix BEFORE adding an item that
+        // would exceed the target. An oversized indivisible GSO message
+        // is still sent intact, alone; the budget is not a delivery cap.
+        if cfg.batch_bytes!=0&&batch_would_exceed(self.queues[sock].len(),self.queued_bytes[sock],bytes,cfg.batch_bytes){
+            self.flush_one(sock,stats);
+        }
         if cfg.lazy_queue&&self.queues[sock].capacity()==0&&async_senders()!=0{
             let replacement=self.replacement_batch(sock);
             self.queues[sock]=replacement;
         }
         self.queues[sock].push(out);
+        if cfg.batch_bytes!=0{self.queued_bytes[sock]=self.queued_bytes[sock].saturating_add(bytes);}
         if cfg.dirty_flush{self.dirty.mark(sock);}
-        if self.queues[sock].len() >= BATCH {
+        if self.queues[sock].len()>=cfg.batch_width||
+            cfg.batch_bytes!=0&&self.queued_bytes[sock]>=cfg.batch_bytes{
             self.flush_one(sock, stats);
         }
     }
@@ -3423,7 +3510,10 @@ impl Tx {
         // All exit paths leave this socket empty (including inline
         // fallback if an async sender closes). Clear before dispatch.
         if tuning().dirty_flush{self.dirty.clear(sock);}
-        if self.queues[sock].is_empty() {
+        // A worker may finish a port without ever allocating a queue
+        // (e.g. all sends took the immediate path). No socket index panic.
+        if let Some(bytes)=self.queued_bytes.get_mut(sock){*bytes=0;}
+        if self.queues.get(sock).is_none_or(Vec::is_empty) {
             return;
         }
         let count=async_senders();
@@ -3465,6 +3555,9 @@ impl Tx {
             }
         }
         let mut q = std::mem::take(&mut self.queues[sock]);
+        #[cfg(target_os="linux")]
+        let (dropped,bytes)=send_batch_in(&sockets()[sock],&q,Some(&self.inline_sources));
+        #[cfg(not(target_os="linux"))]
         let (dropped, bytes) = send_batch(&sockets()[sock], &q);
         self.traffic.sent(stats,bytes,dropped);
         for o in q.drain(..) {
@@ -3496,7 +3589,14 @@ impl Tx {
         }
         self.traffic.publish(stats);
         #[cfg(target_os="linux")]
-        self.shared_state.end_tick();
+        {
+            // All synchronous queues have been consumed. No local token
+            // escapes this producer; release publication owners only now.
+            debug_assert!(self.queues.iter().all(Vec::is_empty));
+            self.shared_state.release_inline_bodies(&mut self.inline_sources.bodies);
+            self.inline_sources.clear();
+            self.shared_state.end_tick();
+        }
     }
 }
 
@@ -3550,11 +3650,15 @@ pub fn flush_workers(stats: &NetStats) {
 /// will be resent.
 #[cfg(target_os = "linux")]
 fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
+    send_batch_in(sock,q,None)
+}
+#[cfg(target_os="linux")]
+fn send_batch_in(sock:&UdpSocket,q:&[Out],sources:Option<&scatter::InlineSources>)->(usize,usize){
     // Production queues never exceed BATCH; chunking also bounds stack
     // storage if another caller supplies a longer slice.
     let (mut dropped, mut bytes) = (0, 0);
     for chunk in q.chunks(BATCH) {
-        let (d, b) = send_chunk(sock, chunk);
+        let (d, b) = send_chunk(sock, chunk,sources);
         dropped += d;
         bytes += b;
     }
@@ -3585,7 +3689,7 @@ struct TxDescriptors{
     cmsgs:[std::mem::MaybeUninit<[u64;4]>;BATCH],
     shared_control:std::mem::MaybeUninit<[u64;4]>,
     msgs:[std::mem::MaybeUninit<libc::mmsghdr>;BATCH],
-    control_ready:u32,
+    control_ready:u64,
     shared_ready:bool,
 }
 #[cfg(target_os="linux")]
@@ -3615,7 +3719,7 @@ impl TxDescriptors{
 // owned plans every syscall. Raw addresses never cross thread boundaries.
 #[cfg(target_os="linux")]
 thread_local! {
-    static SCATTER_IOVS:RefCell<ScatterScratch>=const{RefCell::new(ScatterScratch{fragments:Vec::new(),headers:Vec::new()})};
+    static SCATTER_IOVS:RefCell<ScatterScratch>=const{RefCell::new(ScatterScratch{fragments:Vec::new(),headers:Vec::new(),retained_headers:Vec::new()})};
     static TX_DESCRIPTORS:RefCell<Option<Box<TxDescriptors>>>=const{RefCell::new(None)};
 }
 #[cfg(target_os="linux")]
@@ -3623,6 +3727,9 @@ thread_local! {
 struct ScatterScratch {
     fragments:Vec<libc::iovec>,
     headers:Vec<scatter::Plan>,
+    // Initialized sender-local byte storage, never an owner or pointer.
+    // Retained rows are rearmed before any iovec can reference them.
+    retained_headers:Vec<scatter::Plan>,
 }
 #[cfg(target_os="linux")]
 impl ScatterScratch {
@@ -3632,16 +3739,28 @@ impl ScatterScratch {
 // retains the earlier independent probes and exact reservation sizes.
 #[cfg(target_os="linux")]
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-struct BatchKinds{scatter:usize,compact:usize}
+struct BatchKinds{scatter:usize,compact:usize,iov_bound:usize}
 #[cfg(target_os="linux")]
 impl BatchKinds{
+    #[cfg(test)]
+    fn count(q:&[Out])->Self{Self::count_mode(q,false)}
     #[inline]
-    fn count(q:&[Out])->Self{
+    fn count_mode<'a>(q:impl IntoIterator<Item=&'a Out>,tight:bool)->Self{
         let mut result=Self::default();
         for o in q {
             match &o.buf{
-                PacketBuf::Scatter(_)|PacketBuf::ScatterReliable(_)=>result.scatter+=1,
-                PacketBuf::ScatterCompact(_)=>{result.scatter+=1;result.compact+=1;}
+                PacketBuf::Scatter(plan)=>{
+                    result.scatter+=1;
+                    if tight{result.iov_bound+=plan.iov_bound();}
+                }
+                PacketBuf::ScatterReliable(plan)=>{
+                    result.scatter+=1;
+                    if tight{result.iov_bound+=plan.iov_bound();}
+                }
+                PacketBuf::ScatterCompact(plan)=>{
+                    result.scatter+=1;result.compact+=1;
+                    if tight{result.iov_bound+=plan.iov_bound();}
+                }
                 _=>{}
             }
         }
@@ -3649,9 +3768,9 @@ impl BatchKinds{
     }
 }
 #[cfg(target_os = "linux")]
-fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
+fn send_chunk(sock: &UdpSocket, q: &[Out],sources:Option<&scatter::InlineSources>) -> (usize, usize) {
     let cfg=tuning();
-    let kinds=cfg.batch_classify.then(||BatchKinds::count(q));
+    let kinds=cfg.batch_classify.then(||BatchKinds::count_mode(q,cfg.scatter_fused));
     if cfg.contiguous_send&&!kinds.map_or_else(||q.iter().any(|o|o.buf.is_scatter()),|k|k.scatter!=0){
         return send_contiguous_chunk(sock,q,cfg.shared_gso);
     }
@@ -3659,16 +3778,16 @@ fn send_chunk(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
         return SCATTER_IOVS.with(|scratch|{
             if let Ok(mut scratch)=scratch.try_borrow_mut(){
                 scratch.clear();
-                let result=send_chunk_with(sock,q,&mut scratch,cfg.shared_gso,kinds);
+                let result=send_chunk_with_in(sock,q,&mut scratch,cfg.shared_gso,kinds,sources);
                 // Retain only capacity, not pointers to dropped plans.
                 scratch.clear();result
             }else{
                 // Defensive reentrant fallback: no overlapping borrows.
-                send_chunk_with(sock,q,&mut ScatterScratch::default(),cfg.shared_gso,kinds)
+                send_chunk_with_in(sock,q,&mut ScatterScratch::default(),cfg.shared_gso,kinds,sources)
             }
         });
     }
-    send_chunk_with(sock,q,&mut ScatterScratch::default(),cfg.shared_gso,kinds)
+    send_chunk_with_in(sock,q,&mut ScatterScratch::default(),cfg.shared_gso,kinds,sources)
 }
 #[cfg(target_os="linux")]
 fn send_contiguous_chunk(sock:&UdpSocket,q:&[Out],shared_gso:bool)->(usize,usize){
@@ -3676,45 +3795,70 @@ fn send_contiguous_chunk(sock:&UdpSocket,q:&[Out],shared_gso:bool)->(usize,usize
     send_chunk_mode::<false,_>(sock,q,&mut ScatterScratch::default(),shared_gso,None,0)
 }
 #[cfg(target_os="linux")]
+#[cfg(test)]
 fn send_chunk_with(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_gso:bool,kinds:Option<BatchKinds>)->(usize,usize) {
-    send_chunk_mode::<true,_>(sock,q,scratch,shared_gso,kinds,0)
+    send_chunk_with_in(sock,q,scratch,shared_gso,kinds,None)
+}
+#[cfg(target_os="linux")]
+fn send_chunk_with_in(sock:&UdpSocket,q:&[Out],scratch:&mut ScatterScratch,shared_gso:bool,kinds:Option<BatchKinds>,
+    sources:Option<&scatter::InlineSources>)->(usize,usize){
+    send_chunk_mode_in::<true,_>(sock,q,scratch,shared_gso,kinds,0,sources)
 }
 // Compile the same descriptor construction, kernel accounting and
 // retry loop twice. MIXED=false has no scatter scratch preparation,
 // header/range traversal, fragment branch or scatter-error retry.
 #[cfg(target_os="linux")]
 fn send_chunk_mode<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
-                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u32)->(usize,usize) {
+                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u64)->(usize,usize) {
+    send_chunk_mode_in::<MIXED,_>(sock,q,scratch,shared_gso,kinds,boundaries,None)
+}
+#[cfg(target_os="linux")]
+fn send_chunk_mode_in<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
+    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u64,sources:Option<&scatter::InlineSources>)->(usize,usize){
     let mode=tuning().tx_desc;
     if mode==TxDescMode::Stack{
-        return send_chunk_stack::<MIXED,_>(sock,q,scratch,shared_gso,kinds,boundaries);
+        return send_chunk_stack_in::<MIXED,_>(sock,q,scratch,shared_gso,kinds,boundaries,sources);
     }
     TX_DESCRIPTORS.with(|storage|{
         if let Ok(mut slot)=storage.try_borrow_mut(){
             let bank=slot.get_or_insert_with(||Box::new(TxDescriptors::new(true)));
-            send_chunk_storage::<MIXED,_,true>(sock,q,scratch,shared_gso,kinds,boundaries,
-                bank.as_mut(),mode==TxDescMode::Template)
+            send_chunk_storage_in::<MIXED,_,true>(sock,q,scratch,shared_gso,kinds,boundaries,
+                bank.as_mut(),mode==TxDescMode::Template,sources,tuning().scatter_fused)
         }else{
             // Nested scatter materialization retry must never alias or
             // overwrite the outer call's live descriptors.
-            send_chunk_stack::<MIXED,_>(sock,q,scratch,shared_gso,kinds,boundaries)
+            send_chunk_stack_in::<MIXED,_>(sock,q,scratch,shared_gso,kinds,boundaries,sources)
         }
     })
 }
 
 // Keep the large fixed stack bank out of the persistent caller's frame.
 #[cfg(target_os="linux")]
-#[inline(never)]
+#[cfg(test)]
 fn send_chunk_stack<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
-                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u32)->(usize,usize){
+                                    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u64)->(usize,usize){
+    send_chunk_stack_in::<MIXED,_>(sock,q,scratch,shared_gso,kinds,boundaries,None)
+}
+#[cfg(target_os="linux")]
+#[inline(never)]
+fn send_chunk_stack_in<const MIXED:bool,T:AsRef<Out>>(sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,
+    shared_gso:bool,kinds:Option<BatchKinds>,boundaries:u64,sources:Option<&scatter::InlineSources>)->(usize,usize){
     let mut bank=TxDescriptors::new(false);
-    send_chunk_storage::<MIXED,_,false>(sock,q,scratch,shared_gso,kinds,boundaries,&mut bank,false)
+    send_chunk_storage_in::<MIXED,_,false>(sock,q,scratch,shared_gso,kinds,boundaries,&mut bank,false,sources,tuning().scatter_fused)
 }
 
 #[cfg(target_os="linux")]
+#[cfg(test)]
 fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
-    kinds:Option<BatchKinds>,boundaries:u32,bank:&mut TxDescriptors,template:bool)->(usize,usize) {
+    kinds:Option<BatchKinds>,boundaries:u64,bank:&mut TxDescriptors,template:bool)->(usize,usize) {
+    send_chunk_storage_in::<MIXED,_,REARM>(sock,q,scratch,shared_gso,kinds,boundaries,bank,template,None,false)
+}
+#[cfg(target_os="linux")]
+fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
+    sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
+    kinds:Option<BatchKinds>,boundaries:u64,bank:&mut TxDescriptors,template:bool,
+    sources:Option<&scatter::InlineSources>,fused:bool)->(usize,usize){
     use std::{mem::size_of, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -3733,43 +3877,90 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     // The normal contiguous batch keeps its original stack iovecs. For
     // queued scatter, build all fragment descriptors before taking any
     // pointers into the scratch vector, so no later push can move them.
-    let scatter_count=if MIXED{
-        kinds.map_or_else(||q.iter().filter(|o|o.as_ref().buf.is_scatter()).count(),|k|k.scatter)
-    }else{0};
-    let ScatterScratch{fragments,headers}=scratch;
+    let ScatterScratch{fragments,headers,retained_headers}=scratch;
+    let mut fragment_ranges=[(0usize,0usize);BATCH];
     if MIXED{
         debug_assert!(fragments.is_empty()&&headers.is_empty());
-        fragments.reserve(scatter_count*scatter::MAX_IOVS);
-    }
-    // Construct all deferred header arrays BEFORE any fragment pointer
-    // refers to them. Reserve at most BATCH plans. No growth or mutation
-    // of headers occurs during descriptor construction or the syscall.
-    if MIXED&&scatter_count!=0 {
-        let count=kinds.map_or_else(||q.iter().filter(|o|matches!(&o.as_ref().buf,PacketBuf::ScatterCompact(_))).count(),|k|k.compact);
-        headers.reserve(count);
-        for o in q.iter().map(|o|o.as_ref()) {
-            if let PacketBuf::ScatterCompact(plan)=&o.buf{headers.push(plan.headers());}
-        }
-    }
-    let mut header_iter=headers.iter();
-    let mut fragment_ranges=[(0usize,0usize);BATCH];
-    if MIXED&&scatter_count!=0 {
-        for (i,o) in q.iter().map(|o|o.as_ref()).enumerate() {
-            let start=fragments.len();
-            let emit=|part:&[u8]|fragments.push(libc::iovec{
-                iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
-            });
-            match &o.buf {
-                PacketBuf::Scatter(plan)=>plan.parts(emit),
-                PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
-                PacketBuf::ScatterCompact(plan)=>plan.parts(header_iter.next().expect("compact headers"),emit),
-                _=>continue,
+        let reuse_headers=tuning().header_reuse;
+        if fused{
+            // A caller may provide counts without layout bounds (legacy
+            // reference tests). Compute both in one pass only if needed.
+            let k=kinds.filter(|k|k.scatter==0||k.iov_bound!=0)
+                .unwrap_or_else(||BatchKinds::count_mode(q.iter().map(|o|o.as_ref()),true));
+            fragments.reserve(k.iov_bound);
+            // Initialize all backing rows BEFORE issuing references.
+            // iter_mut yields disjoint rows, no subsequent resize or
+            // reborrow of the whole header bank occurs before sendmmsg.
+            let storage=if reuse_headers{retained_headers}else{headers};
+            if storage.len()<k.compact{storage.resize_with(k.compact,scatter::Plan::empty);}
+            let mut rows=storage[..k.compact].iter_mut();
+            for (i,o) in q.iter().map(|o|o.as_ref()).enumerate(){
+                let start=fragments.len();
+                let emit=|part:&[u8]|fragments.push(libc::iovec{
+                    iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
+                });
+                match &o.buf{
+                    PacketBuf::Scatter(plan)=>plan.parts(emit),
+                    PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
+                    PacketBuf::ScatterCompact(plan)=>{
+                        let row=rows.next().expect("compact header count");
+                        plan.rearm_headers_fused(row);
+                        plan.parts_in(row,sources,emit);
+                    }
+                    _=>continue,
+                }
+                let len=fragments.len()-start;
+                assert!(len>0&&len<=scatter::MAX_IOVS);
+                fragment_ranges[i]=(start,len);
             }
-            let len=fragments.len()-start;
-            assert!(len>0&&len<=scatter::MAX_IOVS);
-            fragment_ranges[i]=(start,len);
+            debug_assert!(rows.next().is_none());
+            debug_assert!(fragments.len()<=k.iov_bound);
+        }else{
+            // Reference: construct all headers, then all fragments.
+            let scatter_count=kinds.map_or_else(||q.iter().filter(|o|o.as_ref().buf.is_scatter()).count(),|k|k.scatter);
+            fragments.reserve(scatter_count*scatter::MAX_IOVS);
+            let mut header_count=0;
+            if scatter_count!=0{
+                let count=kinds.map_or_else(||q.iter().filter(|o|matches!(&o.as_ref().buf,PacketBuf::ScatterCompact(_))).count(),|k|k.compact);
+                if reuse_headers{
+                    retained_headers.reserve(count.saturating_sub(retained_headers.len()));
+                    for o in q.iter().map(|o|o.as_ref()){
+                        if let PacketBuf::ScatterCompact(plan)=&o.buf{
+                            if let Some(row)=retained_headers.get_mut(header_count){
+                                plan.rearm_headers(row);
+                            }else{
+                                retained_headers.push(plan.headers());
+                            }
+                            header_count+=1;
+                        }
+                    }
+                }else{
+                    headers.reserve(count);
+                    for o in q.iter().map(|o|o.as_ref()){
+                        if let PacketBuf::ScatterCompact(plan)=&o.buf{headers.push(plan.headers());}
+                    }
+                    header_count=headers.len();
+                }
+                debug_assert_eq!(header_count,count);
+                let mut header_iter=if reuse_headers{retained_headers[..header_count].iter()}else{headers.iter()};
+                for (i,o) in q.iter().map(|o|o.as_ref()).enumerate(){
+                    let start=fragments.len();
+                    let emit=|part:&[u8]|fragments.push(libc::iovec{
+                        iov_base:part.as_ptr() as *mut _,iov_len:part.len(),
+                    });
+                    match &o.buf{
+                        PacketBuf::Scatter(plan)=>plan.parts(emit),
+                        PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
+                        PacketBuf::ScatterCompact(plan)=>plan.parts_in(header_iter.next().expect("compact headers"),sources,emit),
+                        _=>continue,
+                    }
+                    let len=fragments.len()-start;
+                    assert!(len>0&&len<=scatter::MAX_IOVS);
+                    fragment_ranges[i]=(start,len);
+                }
+                debug_assert!(header_iter.next().is_none());
+            }
         }
-        debug_assert!(header_iter.next().is_none());
     }
     for (i, o) in q.iter().map(|o|o.as_ref()).enumerate() {
         // sockaddr_storage is aligned/sized for both Internet address
@@ -3853,7 +4044,7 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                     // sendmmsg reads (never writes) ancillary bytes.
                     // Cached storage contains only the constant
                     // UDP_SEGMENT header and segment size, no pointers.
-                    let bit=1u32<<i;
+                    let bit=1u64<<i;
                     let initialized=REARM&&template&&if shared_gso{*shared_ready}else{*control_ready&bit!=0};
                     if !initialized{
                         storage.write([0;4]);
@@ -3891,11 +4082,11 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 // EAGAIN and other errors keep the original drop policy.
                 if MIXED&&matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
                     let row=q[done].as_ref();
-                    if let Some(payload)=row.buf.materialize_scatter() {
+                    if let Some(payload)=row.buf.materialize_scatter(sources) {
                         let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
                         // Contiguous retry cannot require any scatter
                         // descriptors and cannot reborrow the TLS vector.
-                        let (d,b)=send_chunk_with(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()));
+                        let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()),None);
                         if d==0{bytes+=b;done+=1;continue;}
                     }
                 }
@@ -3950,6 +4141,131 @@ mod send_batch_tests {
     }
 
     #[test]
+    fn fused_scatter_preparation_matches_reference_mixed_loopback(){
+        let socket=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver=UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr=test_send_address(receiver.local_addr().unwrap());
+        let rows=Arc::new((0..20).map(|i|[i as u8;13]).collect::<Vec<_>>());
+        let runs=[0..2,4..6,7..8];let tail=[1,0,tide::proto::S_TICK_END];
+        let count=5;
+        let layout=scatter::Layout::test_single(count,&tail);
+        let mut sources=scatter::InlineSources::default();
+        let mut cache=scatter::SharedStateCache::default();
+        let mut bank=TxDescriptors::new(true);
+        let mut scratch=ScatterScratch::default();
+        for width in [1usize,12,31,3,16]{
+            let mut q=Vec::new();let mut expected=Vec::new();
+            for i in 0..width{
+                let h=(i as u32+1,2,width as u32,4);
+                if i%5==0{
+                    q.push(Out::new(0,addr,PacketBuf::Own(vec![i as u8;7]),1));
+                    expected.push(vec![i as u8;7]);continue;
+                }
+                expected.push(Packer::new(Vec::new(),h).finish_tick_mode(&rows,&runs,h.2,count,&tail,false,false,false).0);
+                let mut plan=Box::<scatter::CompactPlan>::default();
+                if i%3==0{
+                    let body=scatter::shared_state::test_body(&rows,&runs,h.2,count,i%2==0);
+                    let body=sources.bodies.test_adopt(body);
+                    plan.fill_shared_source(h,layout,body,&tail);
+                }else{plan.fill_in(h,layout,&rows,&runs,&tail,Some(&mut sources));}
+                q.push(Out::new(0,addr,PacketBuf::ScatterCompact(plan),1));
+            }
+            let kinds=BatchKinds::count_mode(&q,true);
+            assert!(kinds.iov_bound<=kinds.scatter*scatter::MAX_IOVS);
+            if kinds.scatter!=0{assert!(kinds.iov_bound<kinds.scatter*scatter::MAX_IOVS);}
+            for fused in [false,true]{
+                scratch.clear();
+                assert_eq!(send_chunk_storage_in::<true,_,true>(&socket,&q,&mut scratch,true,
+                    Some(kinds),0,&mut bank,true,Some(&sources),fused),
+                    (0,expected.iter().map(Vec::len).sum()));
+                if fused{assert!(scratch.fragments.len()<=kinds.iov_bound);}
+                let mut buf=[0u8;DGRAM_MAX];
+                for want in &expected{
+                    let (n,source)=receiver.recv_from(&mut buf).unwrap();
+                    assert_eq!(source,socket.local_addr().unwrap());
+                    assert_eq!(&buf[..n],want.as_slice());
+                }
+                scratch.clear();
+            }
+            drop(q);cache.release_inline_bodies(&mut sources.bodies);sources.clear();
+        }
+        assert_eq!(Arc::strong_count(&rows),1);
+    }
+
+    #[test]
+    fn inline_body_bank_sends_shared_and_plain_packets_without_gso(){
+        let socket=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver=UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr=test_send_address(receiver.local_addr().unwrap());
+        let rows=vec![[17u8;13];4];let runs=[0..4];let tail=[1,0,tide::proto::S_TICK_END];
+        let layout=scatter::Layout::test_single(4,&tail);
+        let mut cache=scatter::SharedStateCache::default();
+        let mut sources=scatter::InlineSources::default();
+        let mut q=Vec::new();let mut expected=Vec::new();
+        for i in 0..12u32{
+            let h=(i+1,i+2,42,i+3);
+            let body=scatter::shared_state::test_body(&rows,&runs,h.2,4,i%2==0);
+            let body=if i%2==0{
+                // A real immutable body is held in the local directory.
+                sources.bodies.test_adopt(body)
+            }else{scatter::shared_state::BodyRef::Owned(body)};
+            let mut plan=Box::<scatter::CompactPlan>::default();
+            plan.fill_shared_source(h,layout,body,&tail);
+            expected.push(Packer::new(Vec::new(),h).finish_tick_mode(&rows,&runs,h.2,4,&tail,false,false,false).0);
+            q.push(Out::new(0,addr,PacketBuf::ScatterCompact(plan),1));
+        }
+        q.insert(3,Out::new(0,addr,PacketBuf::Own(vec![42;7]),1));
+        expected.insert(3,vec![42;7]);
+        assert_eq!(send_batch_in(&socket,&q,Some(&sources)),(0,expected.iter().map(Vec::len).sum()));
+        let mut buf=[0u8;DGRAM_MAX];
+        for want in expected{
+            let (n,source)=receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(source,socket.local_addr().unwrap());
+            assert_eq!(&buf[..n],&want);
+        }
+        drop(q);cache.release_inline_bodies(&mut sources.bodies);
+        assert!(sources.bodies.is_empty());sources.clear();
+    }
+
+    #[test]
+    fn inline_source_bank_sends_mixed_local_and_owned_packets(){
+        let socket=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver=UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr=test_send_address(receiver.local_addr().unwrap());
+        let rows=Arc::new(vec![[17u8;13];4]);
+        let other=Arc::new(vec![[19u8;13];4]);
+        let tail=[1,0,tide::proto::S_TICK_END];
+        let runs=[0..4];
+        let layout=scatter::Layout::test_single(4,&tail);
+        assert_eq!(layout.segs,1);
+        let mut sources=scatter::InlineSources::default();
+        let mut q=Vec::new();let mut expected=Vec::new();
+        for i in 0..16u32{
+            let owner=if i%3==0{&other}else{&rows};
+            let hdr=(i+1,i+2,42,i+3);
+            let mut plan=Box::<scatter::CompactPlan>::default();
+            plan.fill_in(hdr,layout,owner,&runs,&tail,Some(&mut sources));
+            expected.push(Packer::new(Vec::new(),hdr).finish_tick_mode(owner,&runs,hdr.2,4,&tail,false,false,false).0);
+            q.push(Out::new(0,addr,PacketBuf::ScatterCompact(plan),1));
+        }
+        q.insert(5,Out::new(0,addr,PacketBuf::Own(vec![71;9]),1));
+        expected.insert(5,vec![71;9]);
+        assert_eq!(send_batch_in(&socket,&q,Some(&sources)),(0,expected.iter().map(Vec::len).sum()));
+        let mut bytes=[0u8;DGRAM_MAX];
+        for want in expected{
+            let (n,source)=receiver.recv_from(&mut bytes).unwrap();
+            assert_eq!(source,socket.local_addr().unwrap());
+            assert_eq!(&bytes[..n],&want);
+        }
+        drop(q);sources.clear();
+        assert_eq!(Arc::strong_count(&rows),1);
+        assert_eq!(Arc::strong_count(&other),1);
+    }
+
+    #[test]
     fn packet_metadata_preserves_socket_and_segment_values(){
         let addr=test_send_address("127.0.0.1:12345".parse().unwrap());
         for sock in [0usize,1,255,256,32768,u16::MAX as usize]{
@@ -3994,7 +4310,7 @@ mod send_batch_tests {
             let mut bank=TxDescriptors::new(true);
             let mut scratch=ScatterScratch::default();
             for round in 0..24usize{
-                let n=[1,7,2,32,3,16][round%6];
+                let n=[1,7,33,64,3,63][round%6];
                 let shared=round%2==0;
                 // Simulate stale output/optional input fields, without
                 // changing any constant ancillary template bytes.
@@ -4047,6 +4363,41 @@ mod send_batch_tests {
             if template&&gso{assert!(bank.shared_ready&&bank.control_ready!=0);}
             if !template{assert!(!bank.shared_ready&&bank.control_ready==0);}
         }
+    }
+
+    #[test]
+    fn byte_limited_batches_keep_fifo_and_indivisible_messages(){
+        assert!(!batch_would_exceed(0,0,1000,100));
+        assert!(!batch_would_exceed(1,70,30,100));
+        assert!(batch_would_exceed(1,70,31,100));
+        assert!(batch_would_exceed(1,usize::MAX,1,100));
+        assert!(!batch_would_exceed(1,usize::MAX,1,0));
+        let sizes=[25usize,75,1,101,30,60,11,100,100];
+        let mut groups=Vec::new();let mut group=Vec::new();let mut bytes=0;
+        for size in sizes{
+            if batch_would_exceed(group.len(),bytes,size,100){groups.push(std::mem::take(&mut group));bytes=0;}
+            group.push(size);bytes+=size;
+            if group.len()==2||bytes>=100{groups.push(std::mem::take(&mut group));bytes=0;}
+        }
+        if !group.is_empty(){groups.push(group);}
+        assert_eq!(groups.iter().flatten().copied().collect::<Vec<_>>(),sizes);
+        assert!(groups.iter().all(|g|g.len()<=2&&(g.len()==1||g.iter().sum::<usize>()<=100)));
+        assert_eq!(groups,vec![vec![25,75],vec![1],vec![101],vec![30,60],vec![11],vec![100],vec![100]]);
+    }
+
+    #[test]
+    fn grouped_failure_boundary_above_bit_31_is_not_truncated(){
+        let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr=rx.local_addr().unwrap();
+        let q:Vec<_>=(0..64).map(|i|Out::new(0,test_send_address(addr),
+            PacketBuf::Own(vec![i as u8;if i==32{65536}else{8}]),1)).collect();
+        let mut bank=TxDescriptors::new(true);
+        assert_eq!(send_chunk_storage::<false,_,true>(&tx,&q,&mut ScatterScratch::default(),
+            false,None,(1u64<<39)|(1u64<<63),&mut bank,true),(8,56*8));
+        let mut buf=[0u8;16];
+        for i in (0..32).chain(40..64){let (n,_)=rx.recv_from(&mut buf).unwrap();assert_eq!(&buf[..n],&[i as u8;8]);}
     }
 
     #[test]
@@ -4575,10 +4926,11 @@ impl Packer {
 // One immutable copy of the authoritative encoded wire rows per tick.
 // It is shared by eligible queued views and survives the next rebuild
 // even when channel-based senders have not yet finished this tick.
-// Do not allocate it in the default/inline/portable configurations.
+// Default/portable configurations do not allocate it. Inline fan-out
+// can explicitly opt in to batched scatter instead of per-view sendmsg.
 pub(crate) fn prepare_queued_snapshot(records:&mut crate::view::WireRows)->Option<Arc<Vec<[u8;13]>>> {
     #[cfg(target_os="linux")]
-    if tuning().queued_scatter&&async_senders()>0&&records.len()>=scatter::MIN_RECORDS {
+    if tuning().queued_scatter&&(async_senders()>0||tuning().inline_snapshot)&&records.len()>=scatter::MIN_RECORDS {
         return Some(if tuning().snapshot_move{records.publish()}else{Arc::new(records.to_vec())});
     }
     let _=records;
@@ -4600,11 +4952,15 @@ pub(crate) fn send_tick(
     runs: &[std::ops::Range<usize>],
     state_count_hint:Option<usize>,
     queued_snapshot:Option<&Arc<Vec<[u8;13]>>>,
-    common_prefix:Option<&[u8]>,
+    common_prefix:Option<crate::view::CommonPrefix<'_>>,
     tick: u32,
     stats: &NetStats,
 ) -> u64 {
     let options=tuning();
+    #[cfg(target_os="linux")]
+    let inline_owners=options.inline_owner_bank&&async_senders()==0;
+    #[cfg(target_os="linux")]
+    let inline_bodies=options.inline_body_bank&&async_senders()==0;
     let sampled = options.fanout_counters && tick % 101 == 0 && s.id % 64 == (tick / 101) % 64;
     let split=options.split_reliable;
     // The count is needed for exact STATE header packing anyway. Compute
@@ -4670,6 +5026,95 @@ pub(crate) fn send_tick(
     #[cfg(target_os="linux")]
     let mut scatter_wait:Option<Option<u32>>=None;
     #[cfg(target_os="linux")]
+    if options.grouped_scatter {
+        if let Some(snapshot)=queued_snapshot{
+            let prefix=common_prefix.as_ref().and_then(|p|{
+                let owner=p.owner?;
+                let bytes=p.rows.checked_mul(13)?;
+                let end=p.start.checked_add(bytes)?;
+                if p.rows>state_count||p.bytes.len()!=bytes||end>owner.len(){return None;}
+                let rows=scatter::ScatterGroups::aligned_prefix(p.rows);
+                (rows!=0).then_some((owner,p.start,rows))
+            });
+            // Leave ordinary small unshared views to the existing compact
+            // and full-frame memo paths. All larger views and aligned
+            // common prefixes can use this combined plan.
+            if state_count>=scatter::MIN_RECORDS&&(prefix.is_some()||scatter::Layout::for_count(state_count,unrel).is_none()){
+                let deadline=*scatter_wait.get_or_insert_with(||{
+                    st.as_ref().map_or(Some(next_wait),|st|
+                        st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
+                            .map(|wait|wait.min(next_wait)))
+                });
+                if let Some(wait)=deadline{
+                    let mut groups=TX.with(|tx|std::mem::take(&mut tx.borrow_mut().grouped_scratch));
+                    if groups.prepare_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
+                        if let Some(st)=st.as_mut(){
+                            if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
+                            if options.resend_hint{st.resend.record(tick,wait);}
+                            quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
+                        }
+                        drop(st);
+                        let (wire,total)=(groups.wire,groups.total);
+                        TX.with(|tx|{
+                            let tx=&mut *tx.borrow_mut();
+                            for group in groups.groups(){
+                                let runs=group.runs();
+                                let count=group.suffix_rows();
+                                let body=if count!=0&&options.shared_state==scatter::SharedStateMode::Scatter&&
+                                    tx.shared_state.prepare(records,runs,tick,count){
+                                    tx.shared_state.plan_source(runs,count,
+                                        inline_bodies.then_some(&mut tx.inline_sources.bodies))
+                                }else{None};
+                                let mut plan=tx.compact_plan(s.sock);
+                                plan.fill_group_in(hdr,group,groups.wire,snapshot,group.tail(groups.wire,unrel),
+                                    prefix.map(|(owner,start,_)|(owner,start)),body,
+                                    inline_owners.then_some(&mut tx.inline_sources));
+                                tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),group.layout.segs),stats);
+                            }
+                            tx.grouped_scratch=groups;
+                        });
+                        if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=grouped_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,wire);}
+                        return total as u64;
+                    }
+                    TX.with(|tx|tx.borrow_mut().grouped_scratch=groups);
+                }
+            }
+        }
+    }
+    #[cfg(target_os="linux")]
+    if let (Some(prefix),Some(snapshot))=(common_prefix.as_ref(),queued_snapshot){
+        if let (Some(owner),Some(layout))=(prefix.owner,scatter::Layout::for_count(state_count,unrel)){
+            // Trim the shared prefix before admitting the compact suffix.
+            let mut scratch=scatter::CompactPlan::suffix_scratch();
+            let used=scatter::CompactPlan::prefix_suffix(runs,prefix.rows,&mut scratch);
+            if let Some(suffix)=used.map(|n|&scratch[..n]).filter(|suffix|
+                prefix.rows<=state_count&&prefix.bytes.len()==prefix.rows*13&&
+                scatter::CompactPlan::fits(suffix,unrel)){
+                let deadline=*scatter_wait.get_or_insert_with(||{
+                    st.as_ref().map_or(Some(next_wait),|st|
+                        st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
+                            .map(|wait|wait.min(next_wait)))
+                });
+                if let Some(wait)=deadline{
+                    if let Some(st)=st.as_mut(){
+                        if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
+                        if options.resend_hint{st.resend.record(tick,wait);}
+                        quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
+                    }
+                    drop(st);
+                    TX.with(|tx|{
+                        let tx=&mut *tx.borrow_mut();
+                        let mut plan=tx.compact_plan(s.sock);
+                        plan.fill_prefix_in(hdr,layout,snapshot,suffix,unrel,owner,prefix.start,prefix.rows,
+                            inline_owners.then_some(&mut tx.inline_sources));
+                        tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),layout.segs),stats);
+                    });
+                    return layout.total as u64;
+                }
+            }
+        }
+    }
+    #[cfg(target_os="linux")]
     if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
         if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
             let prepare_start = sampled.then(Instant::now);
@@ -4682,8 +5127,13 @@ pub(crate) fn send_tick(
             let ready = eligible && TX.with(|tx| tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count));
             if sampled && eligible {
                 let prepare_ns = prepare_start.unwrap().elapsed().as_nanos();
-                let (hits,blocks,private_so_far) = TX.with(|tx| tx.borrow().shared_state.sampled_blocks());
-                eprintln!("udp_plan_sample tick={tick} session={} ready={ready} resident_blocks={hits} inspected_blocks={blocks} private_blocks_this_worker_tick={private_so_far} eligibility_and_prepare_ns={prepare_ns}",s.id);
+                let (hits,blocks,private_so_far,memo_hit,frame_reused,frame_allocated,frame_free) = TX.with(|tx| {
+                    let tx=tx.borrow();
+                    let (hits,blocks,private_so_far)=tx.shared_state.sampled_blocks();
+                    let (reused,allocated,free)=tx.shared_state.sampled_frame_pool();
+                    (hits,blocks,private_so_far,tx.shared_state.sampled_memo_hit(),reused,allocated,free)
+                });
+                eprintln!("udp_plan_sample tick={tick} session={} ready={ready} memo_hit={memo_hit} resident_blocks={hits} inspected_blocks={blocks} private_blocks_this_worker_tick={private_so_far} eligibility_and_prepare_ns={prepare_ns} frame_reused_total={frame_reused} frame_allocated_total={frame_allocated} frame_free={frame_free}",s.id);
             }
             if ready {
                 if let Some(st)=st.as_mut(){
@@ -4698,12 +5148,13 @@ pub(crate) fn send_tick(
                     let tx=&mut *tx.borrow_mut();
                     let build_start = sampled.then(Instant::now);
                     let shared=if options.shared_state==scatter::SharedStateMode::Scatter{
-                        tx.shared_state.plan()
+                        tx.shared_state.plan_source(runs,state_count,
+                            inline_bodies.then_some(&mut tx.inline_sources.bodies))
                     }else{None};
                     let scatter = shared.is_some();
                     let buf=if let Some(body)=shared{
                         let mut plan=tx.compact_plan(s.sock);
-                        plan.fill_shared(hdr,layout,body,unrel);
+                        plan.fill_shared_source(hdr,layout,body,unrel);
                         PacketBuf::ScatterCompact(plan)
                     }else{
                         let need=if options.size_classes{layout.total}else{0};
@@ -4742,7 +5193,8 @@ pub(crate) fn send_tick(
                     let tx=&mut *tx.borrow_mut();
                     let buf=if options.compact_scatter&&scatter::CompactPlan::fits(runs,unrel){
                         let mut plan=tx.compact_plan(s.sock);
-                        plan.fill(hdr,layout,snapshot,runs,unrel);
+                        plan.fill_in(hdr,layout,snapshot,runs,unrel,
+                            inline_owners.then_some(&mut tx.inline_sources));
                         PacketBuf::ScatterCompact(plan)
                     }else{
                         let plan=scatter::Plan::from_layout(hdr,layout);
@@ -4820,7 +5272,7 @@ pub(crate) fn send_tick(
             if options.queued_scatter {
                 // The same authoritative reliable prefix is already
                 // encoded. Admission does not modify it on failure.
-                if let Some(plan)=scatter::ReliablePlan::new(&mut pk,snapshot,runs,tick,state_count,unrel){
+                if let Some(plan)=scatter::ReliablePlan::new_configured(&mut pk,snapshot,runs,tick,state_count,unrel,s.sock,options.reliable_meta_pool){
                     drop(st);
                     let total=plan.total as u64;
                     let segs=plan.segs;
@@ -4834,9 +5286,9 @@ pub(crate) fn send_tick(
         }
         let (buf,segs)=if options.early_unlock {
             drop(st);
-            pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix)
+            pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix.as_ref().map(|p|p.bytes))
         }else{
-            let packed=pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix);
+            let packed=pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix.as_ref().map(|p|p.bytes));
             drop(st);
             packed
         };
@@ -5438,6 +5890,40 @@ mod packing_tests {
     }
 
     #[cfg(target_os="linux")]
+    #[cfg(target_os="linux")]
+    #[test]
+    fn inline_compact_pool_covers_multi_port_batches_and_releases_owners(){
+        assert_eq!(local_compact_limit(0,64,true),BATCH);
+        assert_eq!(local_compact_limit(16,32,true),512);
+        assert_eq!(local_compact_limit(16,64,true),1024);
+        assert_eq!(local_compact_limit(usize::MAX,usize::MAX,true),2048);
+        assert_eq!(local_compact_limit(16,64,false),BATCH);
+        let rows=Arc::new(vec![[0;13];300]);
+        let runs=[0..300];let tail=[1,0,tide::proto::S_TICK_END];
+        let layout=scatter::Layout::new(300,&runs,&tail).unwrap();
+        let mut tx=Tx::default();
+        let limit=local_compact_limit(16,64,true);
+        let mut live=Vec::new();
+        for _ in 0..limit+17{
+            let mut plan=Box::<scatter::CompactPlan>::default();
+            plan.fill((1,2,3,4),layout,&rows,&runs,&tail);
+            live.push(plan);
+        }
+        assert_eq!(Arc::strong_count(&rows),limit+18);
+        for plan in live{tx.keep_local_compact(plan,limit);}
+        assert_eq!(tx.compact.len(),limit);
+        assert_eq!(Arc::strong_count(&rows),1);
+        let mut plan=tx.compact.pop().unwrap();
+        let ptr=&*plan as *const scatter::CompactPlan;
+        plan.fill((9,8,7,6),layout,&rows,&runs,&tail);
+        let expected=Packer::new(Vec::new(),(9,8,7,6))
+            .finish_tick_mode(&rows,&runs,7,300,&tail,false,false,false).0;
+        assert_eq!(plan.materialize(),expected);
+        tx.keep_local_compact(plan,limit);
+        assert_eq!(Arc::strong_count(&rows),1);
+        assert_eq!(&**tx.compact.last().unwrap() as *const scatter::CompactPlan,ptr);
+    }
+
     #[test]
     fn compact_plan_pool_bounds_and_reuses_boxes_without_snapshot_refs(){
         let mut pool=RecyclePool::new(4096);

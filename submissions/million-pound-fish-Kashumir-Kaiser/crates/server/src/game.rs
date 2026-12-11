@@ -743,6 +743,7 @@ pub struct World {
     affine_plan:AffinePlan,
     spatial_workers:SpatialWorkers,
     port_phase:PortPhase,
+    adaptive_port:bool,
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
@@ -805,11 +806,15 @@ impl World {
         let fanout_mode=FanoutMode::default();
         let affine_plan=AffinePlan::default();
         let spatial_workers=SpatialWorkers::default();
+        let adaptive_port=match std::env::var("TIDE_FAN_PORT_ADAPTIVE").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_FAN_PORT_ADAPTIVE={v}; use off or on"),
+        }&&matches!(fanout_mode,FanoutMode::SpatialOwned);
         let fish_event_move=match std::env::var("TIDE_FISH_EVENT_MOVE").as_deref().unwrap_or("off"){
             "off"=>false,"on"=>true,
             v=>panic!("unknown TIDE_FISH_EVENT_MOVE={v}; use off or on"),
         };
-        eprintln!("affine jobs={:?} spatial_rebalance={} fish_event_move={}",affine_plan.jobs,spatial_workers.interval(),fish_event_move);
+        eprintln!("affine jobs={:?} spatial_rebalance={} adaptive_port={} fish_event_move={}",affine_plan.jobs,spatial_workers.interval(),adaptive_port,fish_event_move);
         let world_index=WorldIndexMode::configured();
         eprintln!("world identity index={world_index:?}");
         eprintln!("simulation iteration={sim_iteration:?} fanout={fanout_mode:?} hot_slot_bytes={} cold_slot_bytes={}",std::mem::size_of::<Option<Player>>(),std::mem::size_of::<Option<PlayerCold>>());
@@ -837,6 +842,7 @@ impl World {
             affine_plan,
             spatial_workers,
             port_phase:PortPhase::default(),
+            adaptive_port,
             big,
             grid,
             fish: Worker::new(
@@ -899,6 +905,8 @@ impl World {
         if matches!(self.fanout_mode,FanoutMode::PortPhase){
             let Peer::Udp(session)=&peer else{panic!("port-phase requires UDP")};
             self.port_phase.join(slot,session.sock);
+        }else if self.adaptive_port{
+            if let Peer::Udp(session)=&peer{self.port_phase.join(slot,session.sock);}
         }
         self.cold[slot]=Some(PlayerCold{name,shared:peer,use_total:0,last_use:None,chat_attempt:None});
         self.players[slot] = Some(Player {
@@ -933,7 +941,7 @@ impl World {
                     if let Some(spatial)=self.spatial_index.as_mut(){spatial.close(slot);}
                     let p = self.players[slot].take().unwrap();
                     self.cold[slot].take().expect("live cold row");
-                    if matches!(self.fanout_mode,FanoutMode::PortPhase){self.port_phase.close(slot);}
+                    if self.port_phase.contains(slot){self.port_phase.close(slot);}
                     self.ids.remove(&p.id);
                     self.grid.survey_retire(p.id,self.tick);
                     self.fish.push(Input::Disconnect(p.id));
@@ -1237,6 +1245,7 @@ impl World {
         let grid = &self.grid;
         let tick = self.tick;
         let mode=self.fanout_mode;
+        let phase_cost=self.spatial_workers.phase_cost();
         let process=|i:usize,v:&mut View|->(u64,usize) {
                 let Some(p)=players[i].as_ref()else{return (0,0);};
                 let sample = sample_tick && i % 64 == ((tick / 101) % 64) as usize;
@@ -1247,8 +1256,8 @@ impl World {
                 let peer=&cold[i].as_ref().expect("live cold row").shared;
                 let built = sample.then(Instant::now);
                 let shared_prefix=v.common_prefix.and_then(|(key,rows)|
-                    grid.tile_common_prefix(key,tick)
-                        .and_then(|(bytes,count)|(rows==count).then_some(bytes)));
+                    grid.tile_owned_prefix(key,tick)
+                        .filter(|prefix|rows==prefix.rows));
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
@@ -1314,11 +1323,9 @@ impl World {
                     v.work_hint=64+candidates as u64+bytes/32;
                 }else if matches!(mode,FanoutMode::SpatialOwned){
                     let cost=64u64.saturating_add(candidates as u64).saturating_add(bytes/32);
-                    // Smooth over the four subject phases so the range
-                    // boundaries do not chase a single expensive tick.
-                    v.work_hint=if v.work_hint==0{cost}else{
-                        v.work_hint.saturating_mul(3).saturating_add(cost)/4
-                    };
+                    // Observe the same four subject phases as visibility;
+                    // keep the aggregate for cold phases and the control.
+                    v.record_spatial_work(tick,cost,phase_cost);
                 }
                 if sample_tick && !matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) { mark_finish(); }
                 (bytes,candidates)
@@ -1334,12 +1341,23 @@ impl World {
                 self.port_phase.run(&mut self.views,tick,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
             }
             FanoutMode::SpatialOwned=>{
-                if let Some(spatial)=self.spatial_index.as_ref(){
-                    self.spatial_workers.prepare_indexed(players,&self.views,tick,rayon::current_num_threads(),spatial);
+                let workers=rayon::current_num_threads();
+                // Only a complete UDP directory can replace the ordinary
+                // spatial traversal. Async delivery and mixed transports
+                // always retain spatial ownership and its tick barrier.
+                let use_port=self.adaptive_port&&crate::udp::inline_fanout_available()&&
+                    self.port_phase.registered()==players.len()-self.free.len()&&
+                    self.port_phase.prepare_adaptive(players,&self.views,tick,workers,phase_cost);
+                if use_port{
+                    self.port_phase.run(&mut self.views,tick,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
                 }else{
-                    self.spatial_workers.prepare(players,&self.views,tick,rayon::current_num_threads());
+                    if let Some(spatial)=self.spatial_index.as_ref(){
+                        self.spatial_workers.prepare_indexed(players,&self.views,tick,workers,spatial);
+                    }else{
+                        self.spatial_workers.prepare(players,&self.views,tick,workers);
+                    }
+                    self.spatial_workers.run(&mut self.views,&process,&flush_worker)
                 }
-                self.spatial_workers.run(&mut self.views,&process,&flush_worker)
             }
             FanoutMode::Affine|FanoutMode::AffineBalanced=>{
                 self.affine_plan.prepare(self.views.len(),rayon::current_num_threads());
@@ -1878,6 +1896,107 @@ mod tests {
             if tick%2==0{old.push((current,a.wire.to_vec()));}
         }
         assert!(b.wire_quiet_reuses()>0);
+    }
+
+    #[test]
+    fn dense_wire_suffix_matches_restart_with_movement_flags_and_live_readers(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=768u32{w.join(i,peer.clone(),format!("D{i}"));}
+        let mut a=Grid::default();let mut b=Grid::default();
+        for g in [&mut a,&mut b]{
+            g.force_record("incremental");g.force_incremental("reuse");
+            g.force_persistent_lookup();g.force_dirty_rows(true);
+            g.force_info_cache(true);g.force_parallel(0);g.force_wire_reuse(true);
+            g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(0);
+            assert!(g.force_membership("mask"));
+        }
+        a.force_wire_dense_suffix(false);b.force_wire_dense_suffix(true);
+        let mut va=View::default();let mut vb=View::default();
+        let mut old:Vec<(Arc<Vec<[u8;13]>>,Vec<[u8;13]>)>=Vec::new();
+        for tick in 0..8u32{
+            for (i,p) in w.players.iter_mut().enumerate(){
+                let p=p.as_mut().unwrap();
+                p.x=5001.+(i%7) as f32;
+                p.y=5001.+(i%3) as f32;
+                // Tick 1 is unchanged. Tick 2 changes a sparse set.
+                // Tick 3 crosses the dense threshold with positions;
+                // tick 4 changes flags while positions remain fixed.
+                if tick==2&&i%32==0{p.x+=0.125;}
+                if tick>=3{p.x+=0.25;}
+                p.layer=if tick>=4{1}else{0};
+                if tick>=5&&i%2==0{p.y+=0.25;}
+                p.seq=tick;
+            }
+            let before=b.wire_dense_prefix_rows();
+            a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+            assert_eq!(a.wire.as_slice(),b.wire.as_slice(),"tick={tick}");
+            if (3..=5).contains(&tick){
+                assert!(b.wire_dense_prefix_rows()-before>=193);
+            }else{assert_eq!(b.wire_dense_prefix_rows(),before);}
+            let viewer=w.players[0].as_ref().unwrap();
+            va.events.clear();vb.events.clear();
+            assert_eq!(va.build(viewer,&w.cold,&a,tick),vb.build(viewer,&w.cold,&b,tick));
+            assert_eq!(va.events,vb.events);assert_eq!(va.runs,vb.runs);assert_eq!(va.tail,vb.tail);
+            let current=b.wire.publish();
+            if tick==1{assert!(Arc::ptr_eq(&old[0].0,&current));}
+            for (snapshot,expected) in &old{assert_eq!(snapshot.as_slice(),expected.as_slice());}
+            if tick%2==0{old.push((current,a.wire.to_vec()));}
+        }
+        assert!(b.wire_quiet_reuses()>0);
+        assert!(b.wire_dense_prefix_rows()>=3*193);
+    }
+
+    #[test]
+    fn geometry_delta_and_bulk_replay_match_full_cache_through_churn(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=256u32{w.join(i,peer.clone(),format!("D{i}"));}
+        let mut a=Grid::default();let mut b=Grid::default();
+        for g in [&mut a,&mut b]{
+            g.force_record("incremental");g.force_incremental("reuse");
+            g.force_persistent_lookup();g.force_dirty_rows(true);g.force_wire_reuse(true);g.force_parallel(0);
+            g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(4);
+            g.force_tile_bulk(true);g.force_tile_state_order(true);
+            g.force_tile_symmetric(false);g.force_tile_horizon("off");
+            g.force_tile_preparation(true);g.force_state_count(true);
+            assert!(g.force_membership("mask"));g.force_partial_reuse();
+        }
+        a.force_geometry_delta(false);a.force_bulk_replay(false);a.force_tile_extent_delta(false);
+        a.force_tile_extent_lookup(false);
+        b.force_geometry_delta(true);b.force_bulk_replay(true);b.force_tile_extent_delta(true);
+        b.force_tile_extent_lookup(true);
+        let mut va:Vec<_>=(0..16).map(|_|View::default()).collect();
+        let mut vb:Vec<_>=(0..16).map(|_|View::default()).collect();
+        for tick in 0..36u32{
+            if tick==19{w.event(NetEv::Close{conn:250});}
+            if tick==25{w.event(NetEv::Close{conn:31});w.join(1000,peer.clone(),"Replacement".into());}
+            for (i,p) in w.players.iter_mut().enumerate(){
+                let Some(p)=p else{continue;};
+                let local=i<224;
+                p.x=if local{5001.+(i%8) as f32}else{9001.+(i%8) as f32};
+                p.y=if local{5001.}else{9001.};
+                if i==60&&tick>=13{p.x+=0.25;}
+                if !local&&tick>=17{p.x+=25.;}
+                if tick>=30&&i%2==0{p.y+=0.5;} // dense refresh fallback
+                p.layer=if tick>=10{1}else{0};
+                p.seq=tick;
+            }
+            for g in [&mut a,&mut b]{g.rebuild(&w.players,&w.cold);g.prepare_shared(tick);}
+            assert_eq!(a.neighborhood_revision(5000.,5000.),b.neighborhood_revision(5000.,5000.));
+            assert_eq!(a.neighborhood_revision(9000.,9000.),b.neighborhood_revision(9000.,9000.));
+            for i in 0..16{
+                let p=w.players[i].as_ref().unwrap();
+                va[i].events.clear();vb[i].events.clear();
+                assert_eq!(va[i].build(p,&w.cold,&a,tick),vb[i].build(p,&w.cold,&b,tick));
+                assert_eq!(va[i].events,vb[i].events,"events tick={tick} slot={i}");
+                assert_eq!(va[i].runs,vb[i].runs);assert_eq!(va[i].tail,vb[i].tail);
+                assert_eq!(va[i].state_count,vb[i].state_count);
+            }
+        }
+        assert!(b.geometry_delta_publications()>0);
+        assert!(b.tile_extent_rows_scanned()<a.tile_extent_rows_scanned());
+        assert!(vb.iter().map(|v|v.reuse_hits).sum::<usize>()>0);
     }
 
     #[test]
