@@ -130,10 +130,16 @@ struct FrameBlock{bytes:[u8;BODY_CAP],len:usize}
 impl FrameBlock{
     fn new(key:&BlockKey,records:&[[u8;RECORD]],tick:u32)->Self{
         let mut block=Self{bytes:[0;BODY_CAP],len:STATE_HEADER};
-        block.rewrite(key,records,tick);
+        block.write_payload(key,records,tick);
         block
     }
     fn rewrite(&mut self,key:&BlockKey,records:&[[u8;RECORD]],tick:u32){
+        self.write_payload(key,records,tick);
+        // A partial final STATE can become a full padded segment when
+        // its recipient has a separate TICK_END. Never expose stale bytes.
+        self.bytes[self.len..].fill(0);
+    }
+    fn write_payload(&mut self,key:&BlockKey,records:&[[u8;RECORD]],tick:u32){
         self.len=STATE_HEADER;
         self.bytes[..STATE_HEADER].copy_from_slice(&key.header(tick));
         key.parts(records,|part|{
@@ -141,9 +147,6 @@ impl FrameBlock{
             self.bytes[self.len..end].copy_from_slice(part);
             self.len=end;
         });
-        // A partial final STATE can become a full padded segment when
-        // its recipient has a separate TICK_END. Never expose stale bytes.
-        self.bytes[self.len..].fill(0);
         debug_assert_eq!(self.len,STATE_HEADER+key.count*RECORD);
     }
 
@@ -168,6 +171,8 @@ impl FrameBlock{
 struct FramePool{
     enabled:bool,
     free:Vec<Arc<FrameBlock>>,
+    reused:u64,
+    allocated:u64,
 }
 impl Default for FramePool{
     fn default()->Self{
@@ -175,7 +180,7 @@ impl Default for FramePool{
             "off"=>false,"on"=>true,
             v=>panic!("unknown TIDE_TX_FRAME_POOL={v}; use off or on"),
         };
-        Self{enabled,free:Vec::new()}
+        Self{enabled,free:Vec::new(),reused:0,allocated:0}
     }
 }
 impl FramePool{
@@ -187,8 +192,10 @@ impl FramePool{
     fn make(&mut self,key:&BlockKey,records:&[[u8;RECORD]],tick:u32)->Arc<FrameBlock>{
         if let Some(mut body)=self.free.pop(){
             Arc::get_mut(&mut body).expect("exclusively owned recycled frame").rewrite(key,records,tick);
+            self.reused=self.reused.saturating_add(1);
             return body;
         }
+        if self.enabled{self.allocated=self.allocated.saturating_add(1);}
         Arc::new(FrameBlock::new(key,records,tick))
     }
 }
@@ -405,6 +412,9 @@ impl Cache{
         ready
     }
     pub(in crate::udp) fn sampled_memo_hit(&self)->bool{self.memo_hit}
+    pub(in crate::udp) fn sampled_frame_pool(&self)->(u64,u64,usize){
+        (self.frame_pool.reused,self.frame_pool.allocated,self.frame_pool.free.len())
+    }
     pub(in crate::udp) fn sampled_blocks(&self) -> (usize,usize,usize) {
         if self.memo_hit{
             let n=self.last_plan.as_ref().expect("memo owns plan").blocks.len();
@@ -593,7 +603,7 @@ mod tests{
         let rows:Vec<[u8;RECORD]>=(0..FIT+2).map(|i|[(i%251+1) as u8;RECORD]).collect();
         let mut full=BlockKey::default();full.push(0,FIT).unwrap();full.finish();
         let mut small=BlockKey::default();small.push(1,1).unwrap();small.finish();
-        let mut pool=FramePool{enabled:true,free:Vec::new()};
+        let mut pool=FramePool{enabled:true,free:Vec::new(),reused:0,allocated:0};
         let frame=pool.make(&full,&rows,1);
         let ptr=Arc::as_ptr(&frame);
         pool.recycle(frame);
@@ -625,7 +635,7 @@ mod tests{
         let mut rows:Vec<[u8;RECORD]>=(0..4*FIT).map(|i|[i as u8;RECORD]).collect();
         let runs=[0..3*FIT];let count=3*FIT;
         let mut cache=Cache{reuse:ReuseMode::Off,partial:PartialScatter(false),
-            memo_mode:MemoMode(false),frame_pool:FramePool{enabled:true,free:Vec::new()},..Cache::default()};
+            memo_mode:MemoMode(false),frame_pool:FramePool{enabled:true,free:Vec::new(),reused:0,allocated:0},..Cache::default()};
         let h=(1,2,3,4);let t=tail(h.2,5);
         let layout=Layout::for_count(count,&t).unwrap();
         assert!(!cache.prepare(&rows,&runs,h.2,count));
