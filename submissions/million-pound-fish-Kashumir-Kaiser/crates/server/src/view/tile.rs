@@ -57,6 +57,49 @@ impl Default for ExtentDelta{
         })
     }
 }
+pub(super) struct ExtentLookup(pub(super) bool);
+impl Default for ExtentLookup{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_EXTENT_LOOKUP").as_deref().unwrap_or("binary"){
+            "binary"=>false,"adaptive"=>true,
+            v=>panic!("unknown TIDE_TILE_EXTENT_LOOKUP={v}; use binary or adaptive"),
+        })
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ExtentPath{Reference,RankPersistent,RankBitmap,Binary,Merge}
+
+// Worst-case comparisons of a lower-bound search in T entries:
+// floor(log2 T)+1 = ceil(log2(T+1)), for T>0. Avoid T+1 overflow.
+// Compare K*levels against T by division, never overflowing a product.
+// Equality selects binary. This minimizes the modeled lookup bound,
+// not elapsed cycles (rank, cache misses and branch costs differ).
+#[inline]
+fn extent_binary_levels(tiles:usize)->usize{
+    (usize::BITS-tiles.leading_zeros()) as usize
+}
+#[inline]
+fn extent_binary_cutoff(tiles:usize)->usize{
+    if tiles==0{0}else{tiles/extent_binary_levels(tiles)}
+}
+
+// Called only if the number of changed rows could exceed the cutoff.
+// Count distinct ordered cell keys, stopping as soon as the choice
+// is settled. Repeated changed rows in a tile do not inflate K.
+fn exceeds_extent_cutoff(keys:&[u32],changes:&[(usize,[u8;13])],cutoff:usize)->bool{
+    if changes.len()<=cutoff{return false;}
+    let mut last=None;
+    let mut distinct=0usize;
+    for &(row,_) in changes{
+        let key=keys[row];
+        if last!=Some(key){
+            last=Some(key);
+            distinct+=1;
+            if distinct>cutoff{return true;}
+        }
+    }
+    false
+}
 pub(super) struct BulkUnionMode(pub(super) bool);
 impl Default for BulkUnionMode{
     fn default()->Self{
@@ -586,6 +629,63 @@ impl TileCache {
         for i in t.start+1..t.end{extent.add(grid.xs[i],grid.ys[i]);}
         t.extent=extent;
     }
+    fn extent_path(&self,grid:&Grid)->ExtentPath{
+        if !grid.tile_extent_lookup.0{return ExtentPath::Reference;}
+        // Existing grid rank tables already contain one bit per occupied
+        // phase/cell. row_tiles[row] counts all tiles in preceding rows.
+        // Their sum with rank(col) is exactly the subject tile ordinal.
+        // There is no new row-to-tile vector, build pass or cache.
+        if grid.structural_ready{
+            match grid.lookup{
+                GridLookup::Persistent if grid.persistent.initialized&&
+                    grid.persistent.rows.len()==GRID_ROWS=>return ExtentPath::RankPersistent,
+                GridLookup::Bitmap if grid.bitmap.rows.len()==GRID_ROWS=>return ExtentPath::RankBitmap,
+                _=>{}
+            }
+        }
+        let cutoff=extent_binary_cutoff(self.subjects.len());
+        if exceeds_extent_cutoff(&grid.keys,&grid.wire_changes,cutoff){ExtentPath::Merge}
+        else{ExtentPath::Binary}
+    }
+    #[inline]
+    fn rank_tile(&self,grid:&Grid,row:usize,path:ExtentPath)->usize{
+        let key=grid.keys[row] as usize;
+        let phase_row=key/SIDE;
+        let col=key%SIDE;
+        let rank=match path{
+            ExtentPath::RankPersistent=>grid.persistent.rows[phase_row].rank.rank(col),
+            ExtentPath::RankBitmap=>grid.bitmap.rows[phase_row].rank(col),
+            _=>unreachable!("rank lookup requires occupied-column index"),
+        };
+        let tile=self.row_tiles[phase_row]+rank;
+        debug_assert!(tile<self.row_tiles[phase_row+1]);
+        debug_assert_eq!(self.subjects[tile].key as usize,key);
+        debug_assert!(self.subjects[tile].start<=row&&row<self.subjects[tile].end);
+        tile
+    }
+    #[inline]
+    fn locate_extent(&self,grid:&Grid,row:usize,next:usize,path:ExtentPath)->usize{
+        match path{
+            ExtentPath::Reference=>{
+                let remaining=&self.subjects[next..];
+                next+if remaining.first().is_some_and(|t|row<t.end){0}
+                    else{remaining.partition_point(|t|t.end<=row)}
+            }
+            ExtentPath::RankPersistent|ExtentPath::RankBitmap=>{
+                // Adjacent dirty tiles need not even read the rank table.
+                if self.subjects.get(next).is_some_and(|t|row<t.end){next}
+                else{self.rank_tile(grid,row,path)}
+            }
+            ExtentPath::Binary=>next+self.subjects[next..].partition_point(|t|t.end<=row),
+            ExtentPath::Merge=>{
+                // Monotone cursor: each examined tile is either skipped
+                // permanently or refreshed once. At most T comparisons.
+                let mut i=next;
+                while self.subjects[i].end<=row{i+=1;}
+                i
+            }
+        }
+    }
     // The grid's exact structural reuse proof covers all row ranges,
     // phase/cell keys, IDs and slots. A complete immediate-successor
     // wire delta additionally covers every changed coordinate.
@@ -599,19 +699,23 @@ impl TileCache {
             // subject tiles are disjoint, consecutive sorted row spans.
             // Jump over unaffected tiles. Recompute a dirty tile once,
             // even when many of its rows (or only its flags) changed.
-            // No new row map, bitset, scratch allocation or thread.
+            // Empty journals do not even select a lookup strategy.
+            if grid.wire_changes.is_empty(){
+                self.extent_publication=Some(grid.geometry_publication);
+                return;
+            }
+            let path=self.extent_path(grid);
             let mut next=0usize;
             let mut covered_end=0usize;
             for &(row,_) in &grid.wire_changes{
                 if row<covered_end{continue;}
-                let remaining=&mut self.subjects[next..];
-                let offset=if remaining.first().is_some_and(|t|row<t.end){0}
-                    else{remaining.partition_point(|t|t.end<=row)};
-                let t=&mut remaining[offset];
+                let index=self.locate_extent(grid,row,next,path);
+                debug_assert!(index>=next);
+                let t=&mut self.subjects[index];
                 debug_assert!(t.start<=row&&row<t.end);
                 Self::refresh_extent(t,grid);
                 covered_end=t.end;
-                next+=offset+1;
+                next=index+1;
                 #[cfg(test)]
                 {self.extent_rows_scanned+=t.end-t.start;}
             }
@@ -679,6 +783,8 @@ impl Grid {
     pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
     #[cfg(test)]
     pub(crate) fn force_tile_extent_delta(&mut self,on:bool){self.tile_extent_delta=ExtentDelta(on);}
+    #[cfg(test)]
+    pub(crate) fn force_tile_extent_lookup(&mut self,on:bool){self.tile_extent_lookup=ExtentLookup(on);}
     #[cfg(test)]
     pub(crate) fn tile_extent_rows_scanned(&self)->usize{self.tiles.extent_rows_scanned}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
@@ -1642,6 +1748,91 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn adaptive_extent_threshold_minimizes_lookup_bound_and_counts_distinct_tiles(){
+        assert_eq!(extent_binary_cutoff(0),0);
+        for tiles in 1..=256usize{
+            let levels=extent_binary_levels(tiles);
+            let cutoff=extent_binary_cutoff(tiles);
+            for affected in 0..=tiles{
+                let binary=affected*levels;
+                let merge=tiles;
+                let selected=if affected<=cutoff{binary}else{merge};
+                assert_eq!(selected,binary.min(merge));
+                assert_eq!(affected<=cutoff,binary<=merge);
+                assert!(affected<=selected);
+            }
+        }
+        let keys=[1,1,1,2,2,7,7,8];
+        let changes:Vec<_>=(0..keys.len()).map(|i|(i,[0;13])).collect();
+        for cutoff in 0..=9{
+            assert_eq!(exceeds_extent_cutoff(&keys,&changes,cutoff),4>cutoff);
+        }
+        let duplicates=vec![(0,[0;13]),(1,[0;13]),(2,[0;13])];
+        assert!(!exceeds_extent_cutoff(&keys,&duplicates,1));
+        assert!(!exceeds_extent_cutoff(&keys,&[],0));
+        assert!(exceeds_extent_cutoff(&keys,&duplicates,0));
+    }
+
+    #[test]
+    fn adaptive_extent_rank_and_fallbacks_locate_identical_tiles(){
+        let mut grid=Grid::default();
+        grid.tile_extent_lookup=ExtentLookup(true);
+        // Include gaps across bitmap words, empty rows and subject phases.
+        let keys=[0u32,3,63,64,127,399,800,863,1001,
+            (SIDE*SIDE) as u32+1,(SIDE*SIDE) as u32+399,
+            (3*SIDE*SIDE) as u32+64];
+        for (i,key) in keys.into_iter().enumerate(){
+            let count=i%5+1;
+            for j in 0..count{
+                grid.keys.push(key);
+                grid.ids.push(grid.ids.len() as u32+1);
+                grid.xs.push((key as usize%SIDE) as f32*25.+j as f32);
+                grid.ys.push((key as usize/SIDE%SIDE) as f32*25.+1.);
+            }
+        }
+        grid.rows=(0..=GRID_ROWS).map(|row|
+            grid.keys.partition_point(|&key|key<(row*SIDE) as u32)).collect();
+        grid.structural_ready=true;
+        grid.layout_epoch=1;grid.geometry_publication=1;
+        grid.persistent.rebuild(&grid.keys,&grid.rows);
+        grid.bitmap.rebuild(&grid.keys,&grid.rows);
+        let mut cache=TileCache::default();
+        cache.rebuild_subjects(&grid);
+        let n=grid.keys.len();
+        assert_eq!(cache.subjects.len(),keys.len());
+        // Exact rank equality for every row, including the last bit of
+        // a word and the first bit of the next.
+        for row in 0..n{
+            let expected=cache.subjects.partition_point(|t|t.end<=row);
+            for mode in [ExtentPath::RankPersistent,ExtentPath::RankBitmap]{
+                assert_eq!(cache.rank_tile(&grid,row,mode),expected);
+            }
+            for next in 0..=expected{
+                for mode in [ExtentPath::Reference,ExtentPath::RankPersistent,
+                    ExtentPath::RankBitmap,ExtentPath::Binary,ExtentPath::Merge]{
+                    assert_eq!(cache.locate_extent(&grid,row,next,mode),expected);
+                }
+            }
+        }
+        grid.wire_changes=vec![(n-1,[0;13])];
+        grid.lookup=GridLookup::Persistent;
+        assert_eq!(cache.extent_path(&grid),ExtentPath::RankPersistent);
+        grid.lookup=GridLookup::Bitmap;
+        assert_eq!(cache.extent_path(&grid),ExtentPath::RankBitmap);
+        grid.lookup=GridLookup::Direct;
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Binary);
+        // K=4, T=12, L=4: 4*4>12. Merge wins the lookup bound.
+        grid.wire_changes=cache.subjects.iter().take(4).map(|t|(t.start,[0;13])).collect();
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Merge);
+        grid.wire_changes=cache.subjects.iter().take(3).map(|t|(t.start,[0;13])).collect();
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Binary);
+        grid.lookup=GridLookup::Persistent;grid.structural_ready=false;
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Binary);
+        grid.tile_extent_lookup=ExtentLookup(false);
+        assert_eq!(cache.extent_path(&grid),ExtentPath::Reference);
+    }
+
     #[test]
     fn extent_delta_recomputes_each_dirty_tile_once_and_preserves_exact_bounds(){
         let mut grid=Grid::default();
