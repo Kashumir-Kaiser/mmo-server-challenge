@@ -358,6 +358,7 @@ impl Cache{
         }
         ready
     }
+    pub(in crate::udp) fn sampled_memo_hit(&self)->bool{self.memo_hit}
     pub(in crate::udp) fn sampled_blocks(&self) -> (usize,usize,usize) {
         if self.memo_hit{
             let n=self.last_plan.as_ref().expect("memo owns plan").blocks.len();
