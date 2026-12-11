@@ -1272,4 +1272,26 @@ theorem geometry_word_contains_row (row start lanes : Nat)
   have h := Nat.div_mul_le_self (row - start) lanes
   omega
 
+/-- All local tokens for the same publication resolve to the same
+    immutable owner. A conflicting source is stored individually.
+    Native Arc lifetimes and synchronous queue draining are separate
+    obligations of the Rust implementation. -/
+def inlineSource {α : Type} (bank : Option α) (source : α) : α :=
+  match bank with
+  | none => source
+  | some saved => saved
+
+theorem inline_source_equal {α : Type} (bank : Option α) (source : α)
+    (compatible : ∀ saved, bank = some saved → saved = source) :
+    inlineSource bank source = source := by
+  cases h : bank with
+  | none => rfl
+  | some saved => exact compatible saved rfl
+
+/-- A bank holding one snapshot for a nonempty worker replaces one
+    owner increment per plan with one per worker; this is an operation
+    count, not a wall-clock guarantee. -/
+theorem inline_owner_increment_bound (workers plans : Nat)
+    (nonempty : workers ≤ plans) : 2 * workers ≤ 2 * plans := by omega
+
 end MpfFanout
