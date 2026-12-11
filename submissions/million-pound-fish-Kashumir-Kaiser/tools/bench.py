@@ -91,6 +91,8 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_CACHE_DIRTY": "off",
     "TIDE_MEM_CLEAR": "reference",
     "TIDE_VIEW_REUSE": "off",
+    "TIDE_VIEW_DELTA": "off",
+    "TIDE_VIEW_REPLAY": "reference",
     "TIDE_WIRE_REUSE": "off",
     "TIDE_SPATIAL_EVENTS": "off",
     "TIDE_PENDING_EXPIRY": "scan",
@@ -135,6 +137,8 @@ MODE_VALUES = {
     "TIDE_MEM_CLEAR": {"reference", "adaptive"},
     "TIDE_MEM_DEPARTURES": {"reference", "direct", "equal"},
     "TIDE_VIEW_REUSE": {"off", "stationary", "partial"},
+    "TIDE_VIEW_DELTA": {"off", "on"},
+    "TIDE_VIEW_REPLAY": {"reference", "bulk"},
     "TIDE_WIRE_REUSE": {"off", "on"},
     "TIDE_SPATIAL_EVENTS": {"off", "event", "horizon"},
     "TIDE_PENDING_EXPIRY": {"scan", "indexed"},
@@ -226,6 +230,9 @@ PROFILES = {
     "threshold-active-old-owner-pools": {**THRESHOLD, "TIDE_TX_SHARED_BODY_POOL": "off", "TIDE_TX_INLINE_LOCAL_POOL": "off"},
     "threshold-active-old-plan-metadata": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off", "TIDE_TX_PLAN_HOT_REUSE": "off"},
     "threshold-active-spatial-only": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off"},
+    "threshold-active-no-view-delta": {**THRESHOLD, "TIDE_VIEW_DELTA": "off"},
+    "threshold-active-reference-replay": {**THRESHOLD, "TIDE_VIEW_REPLAY": "reference"},
+    "threshold-active-old-view-prep": {**THRESHOLD, "TIDE_VIEW_DELTA": "off", "TIDE_VIEW_REPLAY": "reference"},
     "threshold-active-port-dynamic": {**THRESHOLD, "TIDE_PORT_PARTITION": "dynamic"},
     "threshold-active-no-steal": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL": "0"},
     "threshold-active-count-steal": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
@@ -1019,6 +1026,8 @@ def self_test():
     assert THRESHOLD["TIDE_FAN_SPATIAL_STEAL_COST"] == "weighted"
     assert THRESHOLD["TIDE_FAN_PORT_ADAPTIVE"] == "on"
     assert THRESHOLD["TIDE_PORT_PARTITION"] == "bounded"
+    assert THRESHOLD["TIDE_VIEW_DELTA"] == "on"
+    assert THRESHOLD["TIDE_VIEW_REPLAY"] == "bulk"
     assert ACTIVE_ASYNC["TIDE_FAN_PORT_ADAPTIVE"] == "off"
     assert PROFILES["threshold-active-spatial-only"]["TIDE_FAN_PORT_ADAPTIVE"] == "off"
     assert PROFILES["threshold-active-no-steal"]["TIDE_FAN_PORT_ADAPTIVE"] == "off"
