@@ -71,3 +71,38 @@ direct Rust audit separately:
 
 The default verify-core.sh now includes the sampled C audit and both
 Lean files; passing --exhaustive selects the exhaustive C audit.
+
+## Optimization-branch visibility research
+
+The `optimization` branch contains bounded A/B candidates for dense
+hotspot visibility; these changes are **not** a complete proof of Rust/IEEE
+equivalence, and neither Cargo/Lean verification nor organizer benchmarking
+is implied by checking in the source.
+
+The runtime can compare the representative-cache work without editing the
+launcher or the default competition settings:
+
+- `TIDE_TILE_REPRESENTATIVES=off|exact|grouped|both` (default `both`).
+  Exact plans require identical **f32 bit-pattern** viewer coordinates.
+  Grouped plans share only conservative full/shell/outside predicates;
+  uncertain lanes use the native exact kernel.
+- `TIDE_TILE_SUBGROUP=off|auto` (default `auto`).
+  This partitions eligible **uncovered** viewers within one tile into
+  disjoint quadrants *only after* whole-cell reuse loses the modeled cost
+  comparison. Each subgroup must beat independent exact evaluation.
+- Both caches retain independent viewer identity, INFO/LEAVE processing,
+  reliable history, phase scheduling, and own-player exclusions. The
+  snapshot is immutable during fanout, and all caches are discarded or
+  refreshed at the next publication. Group preparation and resident
+  memory use explicit upper bounds.
+
+For the separate common-STATE prefix experiment,
+`TIDE_TILE_STATE_ORDER=common-first` is required. The prefix contains
+only immutable current-tick STATE bytes; the recipient still owns its
+reliable frames and DATA/TICK_END headers.
+
+The branch also includes regression source cases for native collision
+boundary transitions, AOI grouped/quarter predicates, and owned UDP
+packing across reliable-prefix and datagram boundaries. They must be
+run and reviewed locally by the branch owner. No reported throughput,
+p99, or organizer score is implied by these source-level changes.
