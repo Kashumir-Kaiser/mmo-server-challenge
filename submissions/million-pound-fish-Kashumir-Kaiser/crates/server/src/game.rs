@@ -1247,8 +1247,8 @@ impl World {
                 let peer=&cold[i].as_ref().expect("live cold row").shared;
                 let built = sample.then(Instant::now);
                 let shared_prefix=v.common_prefix.and_then(|(key,rows)|
-                    grid.tile_common_prefix(key,tick)
-                        .and_then(|(bytes,count)|(rows==count).then_some(bytes)));
+                    grid.tile_owned_prefix(key,tick)
+                        .filter(|prefix|rows==prefix.rows));
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
