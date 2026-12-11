@@ -61,6 +61,7 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_PARTIAL_SCATTER": "0",
     "TIDE_TX_SHARED_REUSE": "off",
     "TIDE_FANOUT_COUNTERS": "0",
+    "TIDE_AOI_HISTORY": "off",
 }
 DEFAULT.update(RESEARCH_DEFAULTS)
 # These are mode selectors, not boolean toggles. Validate before the
@@ -72,6 +73,7 @@ MODE_VALUES = {
     "TIDE_TX_PARTIAL_SCATTER": {"0", "1"},
     "TIDE_TX_SHARED_REUSE": {"off", "repeat", "persistent"},
     "TIDE_FANOUT_COUNTERS": {"0", "1"},
+    "TIDE_AOI_HISTORY": {"off", "survey"},
     "TIDE_REL_EVENT_MOVE": {"off", "single", "shared"},
     "TIDE_TX_SHARED_STATE": {"off", "copy", "scatter"},
     "TIDE_PIN_LAYOUT": {"off", "physical", "split"},
@@ -111,6 +113,9 @@ THRESHOLD, THRESHOLD_WORKERS, THRESHOLD_SENDERS = load_threshold()
 PROFILES = {
     "default": {},
     "threshold": THRESHOLD,
+    "threshold-history": {**THRESHOLD, "TIDE_AOI_HISTORY": "survey"},
+    "threshold-port-phase": {**THRESHOLD, "TIDE_FANOUT": "port-phase"},
+    "threshold-history-port-phase": {**THRESHOLD, "TIDE_AOI_HISTORY": "survey", "TIDE_FANOUT": "port-phase"},
     "threshold-reference": {**THRESHOLD, "TIDE_TILE_PREP": "reference", "TIDE_TILE_BIN_LOOKUP": "off"},
     "threshold-certified": {**THRESHOLD, "TIDE_TILE_PREP": "certified", "TIDE_TILE_BIN_LOOKUP": "off"},
     "threshold-bin": {**THRESHOLD, "TIDE_TILE_PREP": "certified", "TIDE_TILE_BIN_LOOKUP": "on"},
@@ -627,7 +632,8 @@ def run_case(args, profile, seed, out):
     threshold = profile.startswith("threshold") or (
         profile == "baseline" and (args.baseline_profile or "").startswith("threshold"))
     workers = args.workers if args.workers is not None else THRESHOLD_WORKERS if threshold else None
-    senders = args.senders if args.senders is not None else THRESHOLD_SENDERS if threshold else None
+    senders = (args.senders if args.senders is not None else
+               0 if settings.get("TIDE_FANOUT") == "port-phase" else THRESHOLD_SENDERS if threshold else None)
     if workers is not None:
         scmd += ["--workers", str(workers)]
     if senders is not None:

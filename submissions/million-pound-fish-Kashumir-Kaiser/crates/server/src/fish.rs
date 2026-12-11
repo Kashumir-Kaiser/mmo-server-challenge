@@ -1979,7 +1979,7 @@ impl Fishery {
     fn contract_sign(&mut self,id:u32,party:u32,revision:u32,nonce:u32,accept:bool)->Result<&'static str,&'static str>{
         let key=&self.tokens[&id];let c=self.live_charter(key).filter(|c|c.identity()==(party,revision)&&c.nonce==nonce).ok_or("Charter changed. Refresh before signing.")?;
         let g=self.accounts.get_mut(key).unwrap();
-        if accept&&g.first_fish!=FirstFish::Complete{return Err("Earn the skiff license before signing.");}
+        if accept&&g.first_fish!=FirstFish::Complete{return Err("Complete the first-catch tutorial before signing.");}
         if !accept&&g.contracts.signed!=Some(c){return Err("You have not signed this charter.");}
         g.contracts.signed=if accept{Some(c)}else{None};
         Ok(if accept{"Charter signed. Join a qualifying private line."}else{"Signature withdrawn."})
@@ -2338,7 +2338,7 @@ impl Fishery {
                 let licensed=self.licensed(id);
                 // Decline or leave is allowed even after a developer license reset.
                 if !licensed&&!matches!(&action,Action::GuildAnswer{accept:false,..}|Action::GuildManage{operation:crate::party::Manage::Leave,..}){
-                    return self.guild_state(id,Some(request),Some("Earn the skiff license first."));
+                    return self.guild_state(id,Some(request),Some("Complete the first-catch tutorial first."));
                 }
                 match action{
                     Action::GuildCreate{name,..}=>{
@@ -2515,7 +2515,7 @@ impl Fishery {
                 }
                 let g=&mut self.accounts.rows[self.tokens.slot(&id)];
                 if g.first_fish!=FirstFish::Complete{
-                    return self.notice(id,"School training: Earn your skiff license first.");
+                    return self.notice(id,"School training: Complete the first-catch tutorial first.");
                 }
                 let gear=g.quest_gear();
                 match g.master_quests.interact(q,cycle,turn_in,tick,gear){
@@ -2652,7 +2652,7 @@ impl Fishery {
                 if region>=6{return self.notice(id,"Atlas: Unknown habitat.");}
                 let result=if !place.still||self.roles.contains_key(&id){Err("Stop and leave your fishing encounter first.")}else{
                     let g=&mut self.accounts.rows[self.tokens.slot(&id)];
-                    if g.first_fish!=FirstFish::Complete{Err("Earn the skiff license before claiming collections.")}else{g.records.claim(collection,&mut g.cash,&mut g.material)}
+                    if g.first_fish!=FirstFish::Complete{Err("Complete the first-catch tutorial before claiming collections.")}else{g.records.claim(collection,&mut g.cash,&mut g.material)}
                 };
                 if result.is_ok(){self.inventory(id);}
                 self.atlas_records(id,region,request);
@@ -2672,7 +2672,7 @@ impl Fishery {
                 let result=(||->Result<&'static str,&'static str>{
                     let g=&mut self.accounts.rows[self.tokens.slot(&id)];
                     let license=g.first_fish==FirstFish::Complete;
-                    if d.kind!=Kind::Rod&&!license{return Err("Earn your skiff license first.");}
+                    if d.kind!=Kind::Rod&&!license{return Err("Complete the first-catch tutorial first.");}
                     match service{
                         Service::Commission=>{
                             if revision!=g.commission_revision(){return Err("Rod changed. Review your commission.");}
@@ -2757,7 +2757,7 @@ impl Fishery {
                 let g=&mut self.accounts.rows[self.tokens.slot(&id)];
                 let exchange=matches!(&action,Action::ExchangeAssociation{..});
                 let result=(||->Result<&'static str,&'static str>{
-                    if g.first_fish!=FirstFish::Complete{return Err("Earn the skiff license first.");}
+                    if g.first_fish!=FirstFish::Complete{return Err("Complete the first-catch tutorial first.");}
                     match action{
                         Action::JoinAssociation{..}=>{g.association.join(region,true,g.village.standing()[region as usize])?;Ok("Chapter membership confirmed.")}
                         Action::ClaimAssociation{kind,window,..}=>{g.association.claim(region,kind,window,tick)?;Ok("Contribution marks earned.")}
@@ -3454,7 +3454,7 @@ impl Fishery {
                     return self.notice(id,"Workshop: Forge this fitting at its island market while standing still.");
                 }
                 let g=&mut self.accounts.rows[self.tokens.slot(&id)];
-                if g.first_fish!=FirstFish::Complete{return self.notice(id,"Workshop: Earn your skiff license first.");}
+                if g.first_fish!=FirstFish::Complete{return self.notice(id,"Workshop: Complete the first-catch tutorial first.");}
                 if let Err(reason)=g.fittings.forge(fitting,g.blueprints,g.blank,g.line,&mut g.cash,&mut g.material,&mut g.regional_parts){
                     return self.notice(id,&format!("Workshop: {reason}"));
                 }

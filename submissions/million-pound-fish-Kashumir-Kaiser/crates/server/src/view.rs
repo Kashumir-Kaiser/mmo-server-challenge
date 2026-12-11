@@ -2219,7 +2219,10 @@ impl Grid {
         }
         self.word_blocks.clear();
         self.word_runs.clear();
-        if self.membership==MembershipMode::Word {
+        if self.survey.enabled(){
+            // Temporal surveys consume aligned history, not dense-word
+            // membership plans. Do not rebuild the unused metadata.
+        }else if self.membership==MembershipMode::Word {
             self.word_blocks.extend(self.ids.chunks(LANES).map(WordBlock::from_ids));
         }else if self.membership==MembershipMode::WordRuns{
             if self.word_run_layout==WordRunLayout::Rows{

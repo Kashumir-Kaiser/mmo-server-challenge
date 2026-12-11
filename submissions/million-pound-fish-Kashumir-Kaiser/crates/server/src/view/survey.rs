@@ -86,11 +86,16 @@ pub(super) struct SurveyGrid {
 }
 impl Default for SurveyGrid {
     fn default()->Self{
-        static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-        Self::new(*ENABLED.get_or_init(||match std::env::var("TIDE_AOI_HISTORY").as_deref().unwrap_or("off"){
-            "off"=>false,"survey"=>true,
-            v=>panic!("unknown TIDE_AOI_HISTORY={v}; use off or survey"),
-        }))
+        #[cfg(test)]
+        {Self::new(false)}
+        #[cfg(not(test))]
+        {
+            static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+            Self::new(*ENABLED.get_or_init(||match std::env::var("TIDE_AOI_HISTORY").as_deref().unwrap_or("off"){
+                "off"=>false,"survey"=>true,
+                v=>panic!("unknown TIDE_AOI_HISTORY={v}; use off or survey"),
+            }))
+        }
     }
 }
 impl SurveyGrid {
@@ -245,6 +250,15 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
         assert_eq!(aligned.tick,Some(stamp));
         (a-1,center,aligned)
     });
+    // For a near-only tick, certify that a surviving subject visible
+    // within 50 now was within 150 at the last survey. Use measured
+    // maximum axis displacement, not a hard-coded speed assumption.
+    // Manhattan distance bounds Euclidean displacement; the 1-unit
+    // slack covers the much smaller f32 rounding error in this world.
+    let near_known=!survey&&prior.is_some_and(|(_,center,a)|{
+        let viewer=(center.x-p.x).abs().max((center.y-p.y).abs());
+        2.0*(a.shift+viewer)<=99.0
+    });
     let r2=if survey{FULL2}else{NEAR2};
     let now=Window::new(p.x,p.y,if survey{151.}else{51.});
     let before=if survey{prior.map(|(_,center,a)|Window::new(center.x,center.y,151.+a.shift))}else{None};
@@ -275,8 +289,12 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                 let len=c.end-c.start;
                 let curr=c.now.class(p.x,p.y,r2,len);
                 if !survey&&curr==Class::Outside{continue;}
-                let prev=prior.map_or(Class::Outside,|(age,center,_)|
-                    c.old[age].class(center.x,center.y,FULL2,len));
+                let prev=prior.map_or(Class::Outside,|(age,center,_)|{
+                    let bounds=c.old[age];
+                    if near_known{
+                        if bounds.count==len{Class::Full}else if bounds.count==0{Class::Outside}else{Class::Mixed}
+                    }else{bounds.class(center.x,center.y,FULL2,len)}
+                });
                 if curr==Class::Outside&&prev==Class::Outside{continue;}
                 candidates+=len;
                 // Steady interiors: no per-lane distance evaluation,
@@ -291,8 +309,14 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                     let own_bit=if (start..end).contains(&own){1u64<<(own-start)}else{0};
                     let current=mask(curr,&grid.xs[start..end],&grid.ys[start..end],p.x,p.y,r2,grid)&!own_bit;
                     if current==0&&!survey{continue;}
-                    let previous=prior.map_or(0,|(_,center,a)|
-                        mask(prev,&a.xs[start..end],&a.ys[start..end],center.x,center.y,FULL2,grid))&!own_bit;
+                    let previous=prior.map_or(0,|(_,center,a)|{
+                        if near_known&&prev==Class::Mixed{
+                            // Mixed only because some identities joined
+                            // since the survey: no old distance math.
+                            a.xs[start..end].iter().enumerate().fold(0u64,|bits,(i,&x)|
+                                bits|((x!=ABSENT) as u64)<<i)
+                        }else{mask(prev,&a.xs[start..end],&a.ys[start..end],center.x,center.y,FULL2,grid)}
+                    })&!own_bit;
                     let mut enter=current&!previous;
                     while enter!=0{
                         let i=start+enter.trailing_zeros() as usize;
