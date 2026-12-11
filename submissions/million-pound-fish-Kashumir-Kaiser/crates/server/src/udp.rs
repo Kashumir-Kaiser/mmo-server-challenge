@@ -1648,8 +1648,8 @@ impl PreparedRecycle {
         }
         #[cfg(target_os="linux")]
         for slot in &mut self.compact[..self.compact_count]{
-            let cost=std::mem::size_of::<scatter::CompactPlan>();
-            if slot.is_some(){
+            if let Some(plan)=slot.as_ref(){
+                let cost=plan.retained_capacity();
                 if cost<=remaining{remaining-=cost;any=true;}
                 else{*slot=None;}
             }
@@ -1663,7 +1663,7 @@ impl PreparedRecycle {
         let total=self.batch.as_ref().map_or(0,|q|q.capacity()*std::mem::size_of::<Out>())
             +self.buffers.iter().flatten().map(Vec::capacity).sum::<usize>();
         #[cfg(target_os="linux")]
-        let total=total+self.compact.iter().flatten().count()*std::mem::size_of::<scatter::CompactPlan>();
+        let total=total+self.compact.iter().flatten().map(|plan|plan.retained_capacity()).sum::<usize>();
         total
     }
 }
@@ -1692,7 +1692,7 @@ impl CompactReturn {
             #[cfg(target_os="linux")]
             let buf=match buf{
                 PacketBuf::ScatterCompact(mut plan) if compact_pool=>{
-                    let cost=std::mem::size_of::<scatter::CompactPlan>();
+                    let cost=plan.retained_capacity();
                     if cost>remaining{return false;}
                     remaining-=cost;plan.reset();
                     out.buf=PacketBuf::ScatterCompact(plan);
@@ -1716,7 +1716,7 @@ impl CompactReturn {
             self.batch.iter().map(|out|match &out.buf{
                 PacketBuf::Own(v)=>v.capacity(),
                 #[cfg(target_os="linux")]
-                PacketBuf::ScatterCompact(_)=>std::mem::size_of::<scatter::CompactPlan>(),
+                PacketBuf::ScatterCompact(plan)=>plan.retained_capacity(),
                 _=>unreachable!("non-recyclable return owner"),
             }).sum::<usize>()
     }
