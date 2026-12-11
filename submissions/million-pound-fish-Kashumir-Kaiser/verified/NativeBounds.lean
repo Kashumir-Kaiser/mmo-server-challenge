@@ -114,4 +114,47 @@ theorem negative_direction_stays_in_cell (lo x next hi : Int)
     (inside : x < hi) (ordered : next ≤ x) (bound : lo ≤ next) :
     lo ≤ next ∧ next < hi := by omega
 
+-- Rust tile.rs::occupied_bin uses exact floor / 5, capped at bin 1999.
+-- The enclosing interval is expressed in dyadic units u; the mapping
+-- of native finite coordinates to this interval is an interface premise.
+theorem five_bin_relative_axis (u s v sl vl : Int)
+    (unit : 0 < u)
+    (subject : sl ≤ s ∧ s ≤ sl+5*u)
+    (viewer : vl ≤ v ∧ v ≤ vl+5*u) :
+    sl-vl-5*u ≤ s-v ∧ s-v ≤ sl-vl+5*u := by omega
+
+-- Order the bin starts, swapping subject and viewer if necessary.
+-- For distinct bins the lower signed bound is already nonnegative.
+theorem five_bin_ordered_axis (u s v sl vl : Int)
+    (unit : 0 < u) (separated : 5*u ≤ sl-vl)
+    (subject : sl ≤ s ∧ s ≤ sl+5*u)
+    (viewer : vl ≤ v ∧ v ≤ vl+5*u) :
+    0 ≤ s-v ∧ sl-vl-5*u ≤ s-v ∧ s-v ≤ sl-vl+5*u := by omega
+
+theorem five_bin_same_axis (u s v base : Int)
+    (subject : base ≤ s ∧ s ≤ base+5*u)
+    (viewer : base ≤ v ∧ v ≤ base+5*u) :
+    -5*u ≤ s-v ∧ s-v ≤ 5*u := by omega
+
+-- Use rounded_rectangle with native monotone operations and these
+-- integer extrema. Equality is inclusive at both entry and retention.
+theorem five_bin_full (lo actual hi entry retention : Nat)
+    (bounds : lo ≤ actual ∧ actual ≤ hi)
+    (cutoffs : entry ≤ retention) (full : hi ≤ entry) :
+    actual ≤ entry ∧ actual ≤ retention := by omega
+
+theorem five_bin_outside (lo actual hi entry retention : Nat)
+    (bounds : lo ≤ actual ∧ actual ≤ hi)
+    (cutoffs : entry ≤ retention) (outside : retention < lo) :
+    entry < actual ∧ retention < actual := by omega
+
+theorem five_bin_shell (lo actual hi entry retention : Nat)
+    (bounds : lo ≤ actual ∧ actual ≤ hi)
+    (shell : entry < lo ∧ hi ≤ retention) :
+    entry < actual ∧ actual ≤ retention := by omega
+
+theorem five_bin_exact_in_binary32 : 165*165+165*165 < (2:Nat)^24 := by decide
+theorem five_bin_overflow : 33*5-5 > (155:Nat) := by decide
+theorem five_bin_retention_edge : 32*5-5 = (155:Nat) := by decide
+
 end MpfNative

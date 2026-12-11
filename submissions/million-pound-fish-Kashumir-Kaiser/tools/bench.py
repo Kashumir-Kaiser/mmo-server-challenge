@@ -52,9 +52,26 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_STATE_COUNT": "runs"
            "TIDE_RX_BATCH": "1", "TIDE_MEMBERSHIP": "mask", "TIDE_MEM_STORAGE": "dense", "TIDE_MEM_DEPARTURES": "reference", "TIDE_CELL_BOUNDS": "off",
            "TIDE_GRID_RECORD": "full", "TIDE_INFO_CACHE": "off", "TIDE_SIM_ITER": "scan", "TIDE_FANOUT": "rayon", "TIDE_FAN_SPATIAL_REBALANCE": "8", "TIDE_FAN_TILE": "64", "TIDE_FAN_AFFINE_JOBS": "borrowed", "TIDE_WORLD_INDEX": "hash", "TIDE_GRID_LIVE": "off", "TIDE_GRID_INCREMENTAL": "reference", "TIDE_GRID_DIRTY_ROWS": "off", "TIDE_WORD_RUN_LAYOUT": "flat", "TIDE_SHARED_AOI": "0", "TIDE_GROUP_AOI": "0", "TIDE_TILE_AOI": "0", "TIDE_TILE_BULK": "steady", "TIDE_TILE_SYMMETRIC": "off", "TIDE_TILE_STATE_ORDER": "reference",
            "TIDE_UDP_IO": "16", "TIDE_RX_WIDTH": "16", "TIDE_RX_ADAPTIVE": "off", "TIDE_RX_LAZY_LIMITS": "off", "TIDE_TX_EARLY_UNLOCK": "off", "TIDE_TX_SHARDED_POOL": "off", "TIDE_UDP_SPLIT_RELIABLE": "off", "TIDE_TX_QUEUE": "0", "TIDE_TX_SIZE_CLASSES": "off", "TIDE_TX_RING": "0", "TIDE_TX_RING_CACHE": "off", "TIDE_TX_RING_WAKE_GATE": "off", "TIDE_TX_RING_COMPLETION_BURST": "off", "TIDE_TX_RING_READ_BURST": "off", "TIDE_TX_RING_SPARSE": "off", "TIDE_TX_RING_COALESCE": "off", "TIDE_TX_RING_FUSED_WAKE": "off", "TIDE_TX_RING_GROUP_SEND": "off", "TIDE_TX_RING_QUANTUM": "4", "TIDE_TX_RING_PUBLISH": "1", "TIDE_TX_RING_RETRY_NOTIFY": "1", "TIDE_TX_RING_DRAIN_ONCE": "off", "TIDE_TX_TICK_BARRIER": "end", "TIDE_TX_DRAIN_WAIT": "reference", "TIDE_PIN_LAYOUT": "off", "TIDE_PIN_SERVICE_CORES": "1", "TIDE_TX_DIRTY_FLUSH": "off", "TIDE_TX_RECYCLE_TRY": "off", "TIDE_TX_RECYCLE_STAGE": "off", "TIDE_TX_SHARED_CLASSES": "off", "TIDE_TX_RECYCLE_AFFINE": "off", "TIDE_TX_RECYCLE_REVERSE": "0", "TIDE_TX_REVERSE_SYNC": "tracked", "TIDE_TX_CLASS_REFILL": "8", "TIDE_TX_BATCH_CACHE": "0", "TIDE_TX_LAZY_QUEUE": "off", "TIDE_TX_DIRECT_PACK": "off", "TIDE_TX_PLANNED_PACK": "off", "TIDE_TX_SHARED_STATE": "off", "TIDE_REL_ACK_FAST": "off", "TIDE_REL_ACK_OWNER": "off", "TIDE_REL_ACK_CLEAR": "off", "TIDE_REL_SCAN": "scalar", "TIDE_TX_SINGLE_PACK": "off", "TIDE_TX_SCATTER": "off", "TIDE_TX_QUEUED_SCATTER": "off", "TIDE_TX_SNAPSHOT_MOVE": "off", "TIDE_TX_IOV_REUSE": "off", "TIDE_TX_DESC": "stack", "TIDE_TX_SHARED_GSO": "off", "TIDE_TX_BATCH_CLASSIFY": "off", "TIDE_TX_CONTIG_SEND": "off", "TIDE_TX_SCATTER_COMPACT": "off", "TIDE_TX_SCATTER_POOL": "off", "TIDE_NET_STATS_BATCH": "off", "TIDE_TX_RESEND_HINT": "off", "TIDE_REL_BODY": "vec", "TIDE_REL_EVENT_MOVE": "off", "TIDE_RX_FLAT_REORDER": "off", "TIDE_FISH_RECYCLE": "off", "TIDE_FISH_EVENT_MOVE": "off", "TIDE_FISH_SESSIONS": "hash", "TIDE_FISH_DEADLINES": "tree", "TIDE_FISH_MEMBERS": "vec", "TIDE_FISH_DEPARTED": "tokens", "TIDE_FISH_CREW_SCRATCH": "vec", "TIDE_FISH_INVITES": "hash", "TIDE_ACCOUNT_KEYS": "text", "TIDE_PROGRESS_ROWS": "dense", "TIDE_RANK_BOARD": "sort", "TIDE_FISH_TABLES": "off", "TIDE_RX_INDEX": "hash", "TIDE_RX_DESC_REUSE": "off", "TIDE_RX_BUFFER_LAYOUT": "full", "TIDE_UDP_RCVBUF": "33554432", "TIDE_UDP_SNDBUF": "33554432", "TIDE_UDP_BUSY_POLL": "0", "TIDE_RX_BUDGET": "256", "TIDE_RX_POLL_MS": "20", "TIDE_GRID_PREFETCH": "0", "TIDE_RX_GRO": "off", "TIDE_RX_IDLE_INDEX": "off", "TIDE_RX_BATCH_CLOCK": "off", "TIDE_RX_READY_ONLY": "off", "TIDE_RX_FAST_FRAME": "off", "TIDE_RX_FAST_DATA": "off", "TIDE_RX_INBOX_SWAP": "off", "TIDE_RX_INBOX_BATCHES": "0", "TIDE_RX_REORDER_HINT": "off", "TIDE_GRID_PARALLEL": "0", "TIDE_WORD_FAST": "off"}
+# Newly registered keys use the historical Rust defaults when reading an old
+# tune.py configuration. Unknown keys and missing older keys still fail.
+RESEARCH_DEFAULTS = {
+    "TIDE_TILE_PREP": "reference",
+    "TIDE_TILE_HORIZON": "off",
+    "TIDE_TILE_BIN_LOOKUP": "off",
+    "TIDE_TX_PARTIAL_SCATTER": "0",
+    "TIDE_TX_SHARED_REUSE": "off",
+    "TIDE_FANOUT_COUNTERS": "0",
+}
+DEFAULT.update(RESEARCH_DEFAULTS)
 # These are mode selectors, not boolean toggles. Validate before the
 # server is spawned so a typo cannot waste an entire benchmark attempt.
 MODE_VALUES = {
+    "TIDE_TILE_PREP": {"reference", "certified"},
+    "TIDE_TILE_HORIZON": {"off", "stationary", "guarded"},
+    "TIDE_TILE_BIN_LOOKUP": {"off", "on"},
+    "TIDE_TX_PARTIAL_SCATTER": {"0", "1"},
+    "TIDE_TX_SHARED_REUSE": {"off", "repeat", "persistent"},
+    "TIDE_FANOUT_COUNTERS": {"0", "1"},
     "TIDE_REL_EVENT_MOVE": {"off", "single", "shared"},
     "TIDE_TX_SHARED_STATE": {"off", "copy", "scatter"},
     "TIDE_PIN_LAYOUT": {"off", "physical", "split"},
@@ -94,6 +111,9 @@ THRESHOLD, THRESHOLD_WORKERS, THRESHOLD_SENDERS = load_threshold()
 PROFILES = {
     "default": {},
     "threshold": THRESHOLD,
+    "threshold-reference": {**THRESHOLD, "TIDE_TILE_PREP": "reference", "TIDE_TILE_BIN_LOOKUP": "off"},
+    "threshold-certified": {**THRESHOLD, "TIDE_TILE_PREP": "certified", "TIDE_TILE_BIN_LOOKUP": "off"},
+    "threshold-bin": {**THRESHOLD, "TIDE_TILE_PREP": "certified", "TIDE_TILE_BIN_LOOKUP": "on"},
     "threshold-copy": {**THRESHOLD, "TIDE_TX_SHARED_STATE": "copy", "TIDE_TX_QUEUED_SCATTER": "off"},
     "threshold-no-shared": {**THRESHOLD, "TIDE_TX_SHARED_STATE": "off", "TIDE_TX_QUEUED_SCATTER": "off"},
     "threshold-no-tile": {**THRESHOLD, "TIDE_TILE_AOI": "0"},
@@ -562,8 +582,10 @@ def run_case(args, profile, seed, out):
     server = args.baseline_server if profile == "baseline" else args.server
     env = os.environ.copy()
     # Never let the caller's previous A/B settings leak into a new trial.
-    for k in DEFAULT:
-        env.pop(k, None)
+    # Unregistered server experiments must not leak in invisibly either.
+    for k in list(env):
+        if k.startswith("TIDE_"):
+            env.pop(k)
     anchor = {**DEFAULT, **args.config_settings}
     if profile == "baseline":
         settings = ({} if args.baseline_profile is None else
@@ -717,6 +739,18 @@ def run_case(args, profile, seed, out):
     stage_seconds = args.judgment_window if mode == "ramp" else args.secs
     server_text = (out / "server.log").read_text(errors="replace")
     row.update(stage_summary(server_text, stage_count, stage_seconds))
+    # Preserve raw samples in server.log; aggregate the tile preparation
+    # samples separately rather than treating their medians as tick p99.
+    tile_samples = [tuple(map(int, m.groups())) for m in re.finditer(
+        r"tile_prep_sample tick=(\d+) bin=(\d+) us=(\d+) eligible=(\d+) "
+        r"resolved=(\d+) mixed_pair_lanes=(\d+)", server_text)]
+    if tile_samples:
+        tail = tile_samples[-max(1, stage_seconds * 20 // 101):]
+        row.update(tile_samples=len(tail),
+                   tile_prep_sample_median_us=statistics.median(x[2] for x in tail),
+                   tile_bin_eligible=sum(x[3] for x in tail),
+                   tile_bin_resolved=sum(x[4] for x in tail),
+                   tile_mixed_pair_lanes=sum(x[5] for x in tail))
     if row["status"] == "startup-failed" or (server_exit is not None and server_exit > 0):
         print(f"Server exit={server_exit}; log: {out / 'server.log'}", flush=True)
         print("\n".join(server_text.splitlines()[-40:]) or "(empty server log)", flush=True)
@@ -746,11 +780,15 @@ def read_tuning_config(path):
     if not isinstance(cfg, dict) or set(cfg) != {"settings", "workers", "senders"}:
         raise ValueError("expected settings, workers and senders")
     settings = cfg["settings"]
-    if not isinstance(settings, dict) or set(settings) != set(DEFAULT):
+    if (not isinstance(settings, dict) or set(settings) - set(DEFAULT)
+            or set(DEFAULT) - set(settings) - set(RESEARCH_DEFAULTS)):
         raise ValueError("saved runtime registry differs from current registry")
+    settings = {**RESEARCH_DEFAULTS, **settings}
+    cfg = {**cfg, "settings": settings}
     for k, v in settings.items():
         if not isinstance(v, str) or not v or "\n" in v or "\r" in v:
             raise ValueError(f"invalid saved runtime setting: {k}")
+        validate_mode(k, v)
     for k, minimum in (("workers", 1), ("senders", 0)):
         if type(cfg[k]) is not int or cfg[k] < minimum:
             raise ValueError(f"invalid saved {k}")
