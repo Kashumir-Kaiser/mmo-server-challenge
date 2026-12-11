@@ -841,7 +841,7 @@ impl Cache{
 // Deterministic byte oracle for the grouped transport tests. Construct
 // the same exact frame keys without depending on cache admission/hashes.
 #[cfg(test)]
-pub(super) fn test_body(records:&[[u8;RECORD]],runs:&[Range<usize>],tick:u32,count:usize,
+pub(in crate::udp) fn test_body(records:&[[u8;RECORD]],runs:&[Range<usize>],tick:u32,count:usize,
     fresh_headers:bool)->Arc<SharedBody>{
     let mut cache=Cache::default();
     cache.make_keys(records.len(),runs,count).expect("test suffix frame keys");
