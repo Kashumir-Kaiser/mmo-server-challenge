@@ -77,6 +77,7 @@ impl HorizonMode{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[repr(u8)]
 enum Class { Outside, Full, Shell, Mixed }
 
 // Actual occupied bounding boxes are recomputed even on structurally
@@ -131,16 +132,76 @@ const fn class_table(outer:i32,entry:i32)->[[Class;BAND_DELTA+1];BAND_DELTA+1]{
 const NEAR_CLASS:[[Class;BAND_DELTA+1];BAND_DELTA+1]=class_table(2500,2500);
 const FAR_CLASS:[[Class;BAND_DELTA+1];BAND_DELTA+1]=class_table(24025,22500);
 #[inline]
-fn certified_class(subject:u32,viewer:u32,s:ViewerExtent,v:ViewerExtent,r2:f32)->Class{
+fn coarse_class(subject:u32,viewer:u32,r2:f32)->Class{
     let subject=subject as usize%(SIDE*SIDE);
     let viewer=viewer as usize;
     let dx=(subject%SIDE).abs_diff(viewer%SIDE);
     let dy=(subject/SIDE).abs_diff(viewer/SIDE);
     if dx<=BAND_DELTA&&dy<=BAND_DELTA{
         let fixed=if r2==24025.{FAR_CLASS[dy][dx]}else{NEAR_CLASS[dy][dx]};
-        if fixed!=Class::Mixed{return fixed;}
+        return fixed;
     }
-    classify(s,v,r2)
+    Class::Mixed
+}
+
+// Five-unit bins use integer truncation, not the rounded cell division.
+// Closed intervals [5*b,5*b+5] include the world endpoint in bin 1999.
+// The two 33x33 byte tables cover every axis delta <=32; at delta >=33
+// even the minimum separation exceeds the retention radius. Integer
+// endpoints, squares and sums are exactly representable in binary32.
+// As in classify(), this certificate assumes monotone RN-even native
+// subtraction, nonnegative multiplication and addition; no FMA.
+const BIN_DELTA:usize=32;
+type Bin=(u16,u16);
+#[inline]
+fn bin_axis(x:f32)->u16{
+    let (cell,part)=super::subcell(x);
+    (cell*SUB_SIDE+part) as u16
+}
+#[inline]
+fn occupied_bin(e:ViewerExtent)->Option<Bin>{
+    if !(e.min_x>=0. && e.min_x<=e.max_x && e.max_x<=10000.
+        && e.min_y>=0. && e.min_y<=e.max_y && e.max_y<=10000.){return None;}
+    let x=bin_axis(e.min_x);let y=bin_axis(e.min_y);
+    if x==bin_axis(e.max_x)&&y==bin_axis(e.max_y){Some((x,y))}else{None}
+}
+const fn bin_bounds(k:usize)->(i32,i32){
+    let d=5*k as i32;
+    (if d>=5{d-5}else{0},d+5)
+}
+const fn bin_table(outer:i32,entry:i32)->[[Class;BIN_DELTA+1];BIN_DELTA+1]{
+    let mut table=[[Class::Mixed;BIN_DELTA+1];BIN_DELTA+1];
+    let mut y=0;
+    while y<=BIN_DELTA{
+        let (yl,yh)=bin_bounds(y);
+        let mut x=0;
+        while x<=BIN_DELTA{
+            let (xl,xh)=bin_bounds(x);
+            let lo=xl*xl+yl*yl;let hi=xh*xh+yh*yh;
+            table[y][x]=if lo>outer{Class::Outside}
+                else if hi<=entry{Class::Full}
+                else if lo>entry&&hi<=outer{Class::Shell}
+                else{Class::Mixed};
+            x+=1;
+        }
+        y+=1;
+    }
+    table
+}
+static BIN_NEAR:[[Class;BIN_DELTA+1];BIN_DELTA+1]=bin_table(2500,2500);
+static BIN_FAR:[[Class;BIN_DELTA+1];BIN_DELTA+1]=bin_table(24025,22500);
+#[inline]
+fn bin_class(s:Bin,v:Bin,r2:f32)->Class{
+    let dx=s.0.abs_diff(v.0) as usize;let dy=s.1.abs_diff(v.1) as usize;
+    if dx>BIN_DELTA||dy>BIN_DELTA{return Class::Outside;}
+    if r2==24025.{BIN_FAR[dy][dx]}else{BIN_NEAR[dy][dx]}
+}
+fn bin_lookup_enabled()->bool{
+    static MODE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *MODE.get_or_init(||match std::env::var("TIDE_TILE_BIN_LOOKUP").as_deref().unwrap_or("off"){
+        "off"=>false,"on"=>true,
+        v=>panic!("unknown TIDE_TILE_BIN_LOOKUP={v}; use off or on"),
+    })
 }
 
 #[derive(Clone,Copy)]
@@ -173,6 +234,8 @@ pub(super) struct TileCache {
     pairs:Vec<TilePair>,
     common_runs:Vec<std::ops::Range<usize>>,
     subjects:Vec<SubjectTile>,
+    // Kept separate so the disabled candidate does not enlarge SubjectTile.
+    subject_bins:Vec<Option<Bin>>,
     row_tiles:Vec<usize>,
     words:Vec<TileWord>,
     dense_rows:Vec<u32>,
@@ -331,6 +394,11 @@ impl Grid {
         let mut c=std::mem::take(&mut self.tiles);
         c.tick=None;
         let certified=self.tile_preparation.0;
+        let bin_lookup=certified&&bin_lookup_enabled();
+        static COUNTERS:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let sampled=*COUNTERS.get_or_init(||std::env::var("TIDE_FANOUT_COUNTERS").as_deref()==Ok("1"))&&tick%101==0;
+        let started=sampled.then(std::time::Instant::now);
+        let (mut eligible,mut resolved,mut mixed_pair_lanes)=(0u64,0u64,0u64);
         if certified{
             // Only published keys can have a non-sentinel directory
             // entry. Clear those keys, including when the next tick is sparse.
@@ -357,9 +425,16 @@ impl Grid {
                 c.directory.fill(NO_PLAN);
             }
             c.temporal.clear_refs();
+            if let Some(start)=started{
+                eprintln!("tile_prep_sample tick={} bin={} us={} eligible=0 resolved=0 mixed_pair_lanes=0",tick,bin_lookup as u8,start.elapsed().as_micros());
+            }
             c.groups.clear();c.tick=Some(tick);self.tiles=c;return;
         }
         if !certified{c.rebuild_subjects(self);}
+        c.subject_bins.clear();
+        if bin_lookup{
+            c.subject_bins.extend(c.subjects.iter().map(|t|occupied_bin(t.extent)));
+        }
         if (self.tile_bulk.0||self.tile_symmetric.0||self.tile_horizon.enabled())&&(!certified||!c.dense_valid){c.rebuild_dense_rows(self);}
         c.directory.resize(SIDE*SIDE,NO_PLAN);
         if !certified{c.directory.fill(NO_PLAN);}
@@ -373,6 +448,7 @@ impl Grid {
             let Some(extent)=c.groups.remove(&key)else{continue;};
             if extent.count<threshold{continue;}
             if c.plans.len()>=MAX_SHARED_PLANS||c.pairs.len()>=MAX_PAIRS{break;}
+            let viewer_bin=if bin_lookup{occupied_bin(extent)}else{None};
             let start=c.pairs.len();
             let mut candidates=0usize;
             let mut overflow=false;
@@ -387,7 +463,24 @@ impl Grid {
                     let a=tiles.partition_point(|t|t.key as usize%SIDE<lower.lo);
                     let b=tiles.partition_point(|t|t.key as usize%SIDE<=upper.hi);
                     for (offset,t) in tiles[a..b].iter().enumerate() {
-                        let class=if certified{certified_class(t.key,key,t.extent,extent,r2)}else{classify(t.extent,extent,r2)};
+                        let mut class=if certified{coarse_class(t.key,key,r2)}else{Class::Mixed};
+                        if class==Class::Mixed{
+                            if let Some(v)=viewer_bin{
+                                if let Some(s)=c.subject_bins[base+a+offset]{
+                                    class=bin_class(s,v,r2);
+                                    if sampled{
+                                        eligible+=1;
+                                        resolved+=(class!=Class::Mixed) as u64;
+                                    }
+                                }
+                            }
+                            if class==Class::Mixed{class=classify(t.extent,extent,r2);}
+                        }
+                        if sampled&&class==Class::Mixed{
+                            // Upper bound on lane work represented by mixed
+                            // pairs, not actual lanes executed by the scanner.
+                            mixed_pair_lanes+=extent.count as u64*(t.end-t.start) as u64;
+                        }
                         if class==Class::Outside{continue;}
                         if c.pairs.len()==MAX_PAIRS{overflow=true;break 'phases;}
                         candidates+=t.end-t.start;
@@ -426,6 +519,9 @@ impl Grid {
             let mut symmetric=std::mem::take(&mut c.symmetric);
             symmetric.rebuild(&c,self,due);
             c.symmetric=symmetric;
+        }
+        if let Some(start)=started{
+            eprintln!("tile_prep_sample tick={} bin={} us={} eligible={} resolved={} mixed_pair_lanes={}",tick,bin_lookup as u8,start.elapsed().as_micros(),eligible,resolved,mixed_pair_lanes);
         }
         c.tick=Some(tick);self.tiles=c;
     }

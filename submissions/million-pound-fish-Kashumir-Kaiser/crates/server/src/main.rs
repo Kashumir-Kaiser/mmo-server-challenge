@@ -45,6 +45,7 @@
 //!   TIDE_TILE_AOI 0 (default) or 2..64 viewers per occupied 25-unit cell (exact tile join)
 //!   TIDE_TILE_BULK steady (default) or partial (bounded minority row enumeration)
 //!   TIDE_TILE_PREP reference (default) or certified (cell-pair classes and structural epoch reuse)
+//!   TIDE_TILE_BIN_LOOKUP off (default) or on (five-unit bounds for coarse mixed pairs, certified preparation only)
 //!   TIDE_TILE_HORIZON off (default), stationary, or guarded (bounded temporal mixed-tile masks; takes priority over symmetry)
 //!   TIDE_TILE_SYMMETRIC off (default) or on (bounded reciprocal mixed tile matrices)
 //!   TIDE_TILE_STATE_ORDER reference (default) or common-first (precomputed full-tile STATE prefix)
