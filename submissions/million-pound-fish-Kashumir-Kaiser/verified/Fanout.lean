@@ -533,7 +533,9 @@ theorem chooseCheaper_min (a b : ViewGeometryPlan) :
     · have hle : b.cost ≤ a.cost := Nat.le_of_lt hba
       simp [chooseCheaper, hab, hba, Nat.min_eq_right hle]
     · have heq : a.cost = b.cost := by omega
-      simp [chooseCheaper, hab, hba, heq]
+      by_cases hlen : a.representatives.length ≤ b.representatives.length
+      · simp [chooseCheaper, hab, hba, hlen, heq]
+      · simp [chooseCheaper, hab, hba, hlen, heq]
 
 def mergeChildren (children : List ViewGeometryPlan) (splitOverhead : Nat) :
     ViewGeometryPlan :=
