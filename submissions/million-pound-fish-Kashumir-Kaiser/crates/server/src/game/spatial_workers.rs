@@ -12,29 +12,72 @@ use std::{ops::Range,sync::atomic::{AtomicUsize,Ordering}};
 #[derive(Default)]
 struct ClaimCursor(AtomicUsize);
 
+#[derive(Clone,Copy)]
+struct ClaimPolicy<'a>{
+    width:usize,
+    // Immutable prefix for precisely this job publication; no live
+    // per-view estimate is read while another worker writes its View.
+    prefix:Option<&'a [u64]>,
+    budget:u64,
+}
+impl<'a> ClaimPolicy<'a>{
+    fn count(width:usize)->Self{Self{width,prefix:None,budget:0}}
+    fn weighted(width:usize,prefix:&'a [u64])->Self{
+        debug_assert!(!prefix.is_empty());
+        let count=prefix.len().saturating_sub(1).max(1) as u64;
+        let total=prefix.last().copied().unwrap_or(0);
+        let budget=total.div_ceil(count).saturating_mul(width as u64).max(1);
+        Self{width,prefix:Some(prefix),budget}
+    }
+    #[inline]
+    fn end(self,start:usize,stop:usize)->usize{
+        debug_assert!(start<stop&&self.width>0);
+        let upper=start.saturating_add(self.width).min(stop);
+        let Some(prefix)=self.prefix else{return upper;};
+        let cap=prefix[start].saturating_add(self.budget);
+        // The usual full-width case needs one comparison, not a search.
+        if prefix[upper]<=cap{return upper;}
+        let count=prefix[start..=upper].partition_point(|&sum|sum<=cap);
+        // An individually oversized viewer must still be processed once.
+        start+(count-1).max(1)
+    }
+    #[inline]
+    fn remaining(self,start:usize,stop:usize)->(u64,usize){
+        let count=stop.saturating_sub(start);
+        if count==0{return (0,0);}
+        // Count tie-break guarantees progress even with a saturated prefix.
+        let cost=self.prefix.map_or(count as u64,|p|p[stop]-p[start]);
+        (cost,count)
+    }
+}
+
 #[inline]
-fn claim(cursor:&ClaimCursor,end:usize,width:usize)->Option<Range<usize>>{
-    debug_assert!(width>0);
-    let start=cursor.0.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|at|{
-        (at<end).then(||at.saturating_add(width).min(end))
-    }).ok()?;
-    Some(start..start.saturating_add(width).min(end))
+fn claim(cursor:&ClaimCursor,end:usize,policy:ClaimPolicy<'_>)->Option<Range<usize>>{
+    let mut start=cursor.0.load(Ordering::Relaxed);
+    while start<end{
+        let stop=policy.end(start,end);
+        match cursor.0.compare_exchange_weak(start,stop,Ordering::Relaxed,Ordering::Relaxed){
+            Ok(_)=>return Some(start..stop),
+            Err(now)=>start=now,
+        }
+    }
+    None
 }
 
 // Always drain the home range first to retain spatial/packet cache locality.
-// Only an otherwise idle worker claims another range. A stale observation
-// may lose a race but cannot reserve overlapping work; retry the selection.
-fn next_claim(cursors:&[ClaimCursor],offsets:&[usize],home:usize,width:usize)->Option<Range<usize>>{
-    if let Some(range)=claim(&cursors[home],offsets[home+1],width){return Some(range);}
+// Only an otherwise idle worker claims another range. Select the greatest
+// remaining represented work, rather than assuming equal viewer costs.
+fn next_claim(cursors:&[ClaimCursor],offsets:&[usize],home:usize,policy:ClaimPolicy<'_>)->Option<Range<usize>>{
+    if let Some(range)=claim(&cursors[home],offsets[home+1],policy){return Some(range);}
     loop{
         let mut best=None;
-        let mut remaining=0usize;
+        let mut remaining=(0u64,0usize);
         for (owner,cursor) in cursors.iter().enumerate(){
-            let left=offsets[owner+1].saturating_sub(cursor.0.load(Ordering::Relaxed));
+            let left=policy.remaining(cursor.0.load(Ordering::Relaxed),offsets[owner+1]);
             if left>remaining{remaining=left;best=Some(owner);}
         }
         let owner=best?;
-        if let Some(range)=claim(&cursors[owner],offsets[owner+1],width){return Some(range);}
+        if let Some(range)=claim(&cursors[owner],offsets[owner+1],policy){return Some(range);}
     }
 }
 
@@ -117,6 +160,8 @@ pub(super) struct SpatialWorkers{
     partition:Partition,
     delta_order:bool,
     adaptive:bool,
+    phase_cost:bool,
+    weighted_steal:bool,
     steal_batch:usize,
     cursors:Vec<ClaimCursor>,
     delta_jobs:Vec<Job>,
@@ -148,6 +193,14 @@ impl Default for SpatialWorkers{
             "off"=>false,"on"=>true,
             v=>panic!("unknown TIDE_FAN_SPATIAL_ADAPTIVE={v}; use off or on"),
         };
+        plan.phase_cost=match std::env::var("TIDE_FAN_SPATIAL_COST").as_deref().unwrap_or("smoothed"){
+            "smoothed"=>false,"phase"=>true,
+            v=>panic!("unknown TIDE_FAN_SPATIAL_COST={v}; use smoothed or phase"),
+        };
+        plan.weighted_steal=match std::env::var("TIDE_FAN_SPATIAL_STEAL_COST").as_deref().unwrap_or("count"){
+            "count"=>false,"weighted"=>true,
+            v=>panic!("unknown TIDE_FAN_SPATIAL_STEAL_COST={v}; use count or weighted"),
+        };
         plan.steal_batch=std::env::var("TIDE_FAN_SPATIAL_STEAL").ok()
             .map(|v|v.parse::<usize>().expect("TIDE_FAN_SPATIAL_STEAL integer")).unwrap_or(0);
         assert!(matches!(plan.steal_batch,0|8|16|32|64|128),
@@ -158,13 +211,14 @@ impl Default for SpatialWorkers{
 impl SpatialWorkers{
     fn new(interval:u32)->Self{
         Self{interval,partition:Partition::Nearest,delta_order:false,adaptive:false,
-            steal_batch:0,cursors:Vec::new(),delta_jobs:Vec::new(),workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
+            phase_cost:false,weighted_steal:false,steal_batch:0,cursors:Vec::new(),delta_jobs:Vec::new(),workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
             cuts:Vec::new(),offsets:Vec::new(),prefix:Vec::new(),proposed:Vec::new(),
             proposed_offsets:Vec::new(),
             #[cfg(test)]
             rebuilds:0}
     }
     pub(super) fn interval(&self)->u32{self.interval}
+    pub(super) fn phase_cost(&self)->bool{self.phase_cost}
 
     fn publish_ranges(jobs:&[Job],cuts:&[(u32,usize)],offsets:&mut Vec<usize>){
         offsets.clear();offsets.push(0);
@@ -261,7 +315,10 @@ impl SpatialWorkers{
             {self.rebuilds+=1;}
         }
         let scheduled=reset||tick%self.interval==0;
-        if !scheduled&&!self.adaptive{return;}
+        let weighted_claims=self.weighted_steal&&self.steal_batch!=0&&workers>1;
+        // Weighted stealing requires a fresh prefix even when the owner
+        // cuts remain unchanged and adaptive rebalancing is disabled.
+        if !scheduled&&!self.adaptive&&!weighted_claims{return;}
         // Read current hints even between full rebalance ticks. A migration
         // or new cohort can otherwise leave a single range overloaded for
         // eight ticks. The maximum individual represented weight also
@@ -270,12 +327,12 @@ impl SpatialWorkers{
         let mut total=0u64;
         let mut largest=0u64;
         for job in &self.jobs{
-            let next=total.saturating_add(views[job.slot].work_hint.max(64));
+            let next=total.saturating_add(views[job.slot].spatial_work_hint(tick,self.phase_cost));
             largest=largest.max(next-total);
             total=next;
             self.prefix.push(total);
         }
-        if workers==1||self.jobs.is_empty(){return;}
+        if workers==1||self.jobs.is_empty()||(!scheduled&&!self.adaptive){return;}
         let ideal=total.div_ceil(workers as u64);
         let lower=ideal.max(largest);
         let old=Self::max_load(&self.prefix,&self.offsets);
@@ -338,6 +395,10 @@ impl SpatialWorkers{
         }
         let tiles=AffineTiles::new(views);
         let steal=self.steal_batch!=0&&self.workers>1;
+        let policy=if steal&&self.weighted_steal{
+            assert_eq!(self.prefix.len(),self.jobs.len()+1);
+            ClaimPolicy::weighted(self.steal_batch,&self.prefix)
+        }else{ClaimPolicy::count(self.steal_batch)};
         if steal{
             debug_assert_eq!(self.cursors.len(),self.workers);
             for (cursor,&start) in self.cursors.iter().zip(&self.offsets){
@@ -358,7 +419,7 @@ impl SpatialWorkers{
                 }
             };
             if steal{
-                while let Some(range)=next_claim(&self.cursors,&self.offsets,worker,self.steal_batch){
+                while let Some(range)=next_claim(&self.cursors,&self.offsets,worker,policy){
                     visit(range);
                 }
             }else{
@@ -391,7 +452,7 @@ mod tests{
                     let visits=&visits;
                     let offsets=&offsets;
                     scope.spawn(move||{
-                        while let Some(range)=next_claim(cursors,offsets,home,width){
+                        while let Some(range)=next_claim(cursors,offsets,home,ClaimPolicy::count(width)){
                             assert!(!range.is_empty()&&range.len()<=width);
                             assert!(offsets.windows(2).any(|w|w[0]<=range.start&&range.end<=w[1]));
                             for i in range{visits[i].fetch_add(1,Ordering::Relaxed);}
@@ -404,6 +465,92 @@ mod tests{
                 assert_eq!(cursor.0.load(Ordering::Relaxed),offsets[i+1]);
             }
         }
+    }
+
+    #[test]
+    fn phase_specific_cost_keeps_cold_fallback_and_resets(){
+        let mut v=View::default();
+        assert_eq!(v.spatial_work_hint(0,true),64);
+        v.record_spatial_work(0,100,true);
+        assert_eq!(v.spatial_work_hint(1,true),100);
+        v.record_spatial_work(1,500,true);
+        assert_eq!(v.spatial_work_hint(4,true),100);
+        assert_eq!(v.spatial_work_hint(5,true),500);
+        assert_eq!(v.spatial_work_hint(5,false),200);
+        v.record_spatial_work(5,u64::MAX,true);
+        assert_eq!(v.spatial_work_hint(1,true),u32::MAX as u64);
+        v=View::default();
+        assert_eq!(v.spatial_work_hint(1,true),64);
+    }
+
+    #[test]
+    fn weighted_spatial_claims_choose_cost_not_count_and_bound_width(){
+        let prefix=[0,1,2,3,4,5,6,7,8,108,208];
+        let offsets=[0,0,8,10];
+        let cursors:Vec<_>=offsets[..3].iter()
+            .map(|&start|ClaimCursor(AtomicUsize::new(start))).collect();
+        let policy=ClaimPolicy{width:4,prefix:Some(&prefix),budget:3};
+        // Eight cheap jobs lose to two heavy jobs; oversized jobs are alone.
+        assert_eq!(next_claim(&cursors,&offsets,0,policy),Some(8..9));
+        assert_eq!(next_claim(&cursors,&offsets,0,policy),Some(9..10));
+        assert_eq!(next_claim(&cursors,&offsets,0,policy),Some(0..3));
+        assert_eq!(next_claim(&cursors,&offsets,0,policy),Some(3..6));
+        assert_eq!(next_claim(&cursors,&offsets,0,policy),Some(6..8));
+        assert_eq!(next_claim(&cursors,&offsets,0,policy),None);
+        let saturated=[0,u64::MAX,u64::MAX,u64::MAX];
+        let p=ClaimPolicy::weighted(2,&saturated);
+        assert_eq!(p.end(1,3),3);
+        assert!(p.remaining(1,3)>(0,0));
+    }
+
+    #[test]
+    fn weighted_spatial_claims_cover_concurrent_skewed_jobs(){
+        let offsets=[0usize,0,5,31,31,520,521];
+        let mut prefix=vec![0u64];
+        for i in 0..521{
+            prefix.push(prefix.last().copied().unwrap()+if i%17==0{50000}else{64+(i%19) as u64});
+        }
+        for width in [8,16,32,64,128]{
+            let policy=ClaimPolicy::weighted(width,&prefix);
+            let cursors:Vec<_>=offsets[..offsets.len()-1].iter()
+                .map(|&start|ClaimCursor(AtomicUsize::new(start))).collect();
+            let visits:Vec<_>=(0..521).map(|_|AtomicUsize::new(0)).collect();
+            std::thread::scope(|scope|{
+                for home in 0..cursors.len(){
+                    let cursors=&cursors;
+                    let visits=&visits;
+                    let offsets=&offsets;
+                    let prefix=&prefix;
+                    scope.spawn(move||{
+                        while let Some(range)=next_claim(cursors,offsets,home,policy){
+                            assert!(!range.is_empty()&&range.len()<=width);
+                            assert!(offsets.windows(2).any(|w|w[0]<=range.start&&range.end<=w[1]));
+                            assert!(range.len()==1||prefix[range.end]-prefix[range.start]<=policy.budget);
+                            for i in range{visits[i].fetch_add(1,Ordering::Relaxed);}
+                        }
+                    });
+                }
+            });
+            assert!(visits.iter().all(|v|v.load(Ordering::Relaxed)==1));
+        }
+    }
+
+    #[test]
+    fn weighted_spatial_prefix_is_refreshed_without_adaptive_rebalance(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=8u32{w.join(i,peer.clone(),format!("W{i}"));}
+        let mut plan=SpatialWorkers::new(8);
+        plan.phase_cost=true;
+        plan.weighted_steal=true;
+        plan.steal_batch=8;
+        plan.prepare(&w.players,&w.views,0,2);
+        let cuts=plan.offsets.clone();
+        for v in &mut w.views{v.record_spatial_work(1,1000,true);}
+        plan.prepare(&w.players,&w.views,1,2);
+        assert_eq!(plan.offsets,cuts);
+        assert_eq!(plan.prefix.last().copied(),Some(8000));
+        assert_eq!(plan.prefix.len(),plan.jobs.len()+1);
     }
 
     #[test]
