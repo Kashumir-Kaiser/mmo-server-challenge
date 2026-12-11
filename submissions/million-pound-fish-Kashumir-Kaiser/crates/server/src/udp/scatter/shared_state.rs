@@ -25,6 +25,16 @@ const MAX_REPEAT_RUNS:usize=128;
 const MEMO_SLOTS:usize=256;
 const MAX_RECYCLED_FRAMES:usize=BLOCK_SLOTS;
 
+struct ResolveMode(bool);
+impl Default for ResolveMode{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TX_RESOLVE_ONCE").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TX_RESOLVE_ONCE={v}; use off or on"),
+        })
+    }
+}
+
 // Bound the memo independently of population. Only a fully owned
 // scatter body can be admitted, and exact runs are checked on every hit.
 struct MemoMode(bool);
@@ -233,6 +243,12 @@ pub(in crate::udp) struct Cache{
     frame_pool:FramePool,
     plans:Vec<Option<PlanEntry>>,
     keys:Vec<BlockKey>,
+    resolve_mode:ResolveMode,
+    // Indices into this producer's immutable-after-prepare bank.
+    // No additional Arc references or raw pointers are retained.
+    resolved:Vec<Option<usize>>,
+    resolved_hits:usize,
+    resolved_hash:Option<u64>,
     new_blocks:usize,
     new_plans:usize,
     partial: PartialScatter,
@@ -275,7 +291,7 @@ impl Cache{
             }
         }
         self.private_blocks=0;
-        self.keys.clear();self.new_blocks=0;self.new_plans=0;
+        self.keys.clear();self.clear_resolved();self.new_blocks=0;self.new_plans=0;
     }
     fn begin(&mut self,tick:u32,records:&[[u8;RECORD]]){
         let stamp=(tick,records.as_ptr() as usize,records.len());
@@ -318,6 +334,36 @@ impl Cache{
         let entry=self.entries[key.slot()].as_ref()?;
         if &entry.key!=key||
             (self.reuse==ReuseMode::Persistent&&entry.checked!=self.epoch){return None;}
+        entry.body.as_ref()
+    }
+    fn clear_resolved(&mut self){
+        self.resolved.clear();self.resolved_hits=0;self.resolved_hash=None;
+    }
+    fn resolve_keys(&mut self)->usize{
+        self.clear_resolved();
+        let mut hash=self.keys.len() as u64;
+        for i in 0..self.keys.len(){
+            let key=&self.keys[i];
+            let slot=self.find(key).map(|_|key.slot());
+            self.resolved.push(slot);
+            self.resolved_hits+=usize::from(slot.is_some());
+            hash=(hash^key.hash).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            hash^=hash>>31;
+        }
+        if self.resolved_hits==self.keys.len(){self.resolved_hash=Some(hash);}
+        self.resolved_hits
+    }
+    #[inline]
+    fn resolved_ready(&self)->bool{
+        self.resolve_mode.0&&self.resolved.len()==self.keys.len()
+    }
+    #[inline]
+    fn find_at(&self,index:usize,key:&BlockKey)->Option<&Arc<FrameBlock>>{
+        if !self.resolved_ready(){return self.find(key);}
+        let slot=self.resolved[index]?;
+        let entry=self.entries[slot].as_ref().expect("resolved entry remains published");
+        debug_assert!(&entry.key==key);
+        debug_assert!(self.reuse!=ReuseMode::Persistent||entry.checked==self.epoch);
         entry.body.as_ref()
     }
     fn observe(&mut self,key:BlockKey,records:&[[u8;RECORD]],tick:u32){
@@ -363,7 +409,7 @@ impl Cache{
                 // No frame-boundary reconstruction, block hashing or
                 // bank lookup. Arc owners survive direct-map eviction.
                 self.clear_repeat();
-                self.keys.clear();
+                self.keys.clear();self.clear_resolved();
                 self.last_plan=Some(body);
                 self.memo_hit=true;
                 return true;
@@ -381,13 +427,14 @@ impl Cache{
             self.clear_repeat();
         }
         self.last_plan = None;
+        self.clear_resolved();
         if self.make_keys(records.len(),runs,count).is_none(){return false;}
         for i in 0..self.keys.len(){
             let key=self.keys[i];self.observe(key,records,tick);
         }
         // Recheck exact keys after observation: another frame of the
         // same view might have evicted a colliding direct-map slot.
-        let hits=self.keys.iter().filter(|k|self.find(k).is_some()).count();
+        let hits=if self.resolve_mode.0{self.resolve_keys()}else{self.keys.iter().filter(|k|self.find(k).is_some()).count()};
         let ready=hits!=0&&hits*2>=self.keys.len();
         if ready&&self.reuse!=ReuseMode::Off&&runs.len()<=MAX_REPEAT_RUNS{
             self.last_runs.extend_from_slice(runs);self.last_count=Some(count);
@@ -397,8 +444,8 @@ impl Cache{
             && missing <= MAX_PRIVATE_BLOCKS - self.private_blocks
             && self.new_plans < MAX_NEW_PLANS
         {
-            let blocks = self.keys.iter().map(|key| {
-                self.find(key).cloned().unwrap_or_else(|| {
+            let blocks = self.keys.iter().enumerate().map(|(i,key)| {
+                self.find_at(i,key).cloned().unwrap_or_else(|| {
                     Arc::new(FrameBlock::new(key, records, tick))
                 })
             }).collect();
@@ -420,31 +467,36 @@ impl Cache{
             let n=self.last_plan.as_ref().expect("memo owns plan").blocks.len();
             return (n,n,self.private_blocks);
         }
-        let hits = self.keys.iter().filter(|k| self.find(k).is_some()).count();
+        let hits = if self.resolved_ready(){self.resolved_hits}else{self.keys.iter().filter(|k| self.find(k).is_some()).count()};
         (hits, self.keys.len(), self.private_blocks)
     }
     // A complete plan needs no snapshot Arc, no per-client run copy and
     // only one shared ownership increment on a whole-plan hit.
     pub(in crate::udp) fn plan(&mut self)->Option<Arc<SharedBody>>{
         if let Some(body)=&self.last_plan{return Some(Arc::clone(body));}
-        let mut hash=self.keys.len() as u64;
-        for key in &self.keys{
-            self.find(key)?;
-            hash=(hash^key.hash).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            hash^=hash>>31;
-        }
+        let hash=if self.resolved_ready(){
+            self.resolved_hash?
+        }else{
+            let mut hash=self.keys.len() as u64;
+            for key in &self.keys{
+                self.find(key)?;
+                hash=(hash^key.hash).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                hash^=hash>>31;
+            }
+            hash
+        };
         let slot=hash as usize&(PLAN_SLOTS-1);
         if let Some(entry)=&self.plans[slot]{
             if entry.hash==hash&&entry.body.blocks.len()==self.keys.len()&&
-                entry.body.blocks.iter().zip(&self.keys).all(|(a,k)|
-                    self.find(k).is_some_and(|b|Arc::ptr_eq(a,b))){
+                entry.body.blocks.iter().zip(&self.keys).enumerate().all(|(i,(a,k))|
+                    self.find_at(i,k).is_some_and(|b|Arc::ptr_eq(a,b))){
                 let body=Arc::clone(&entry.body);
                 if self.last_count.is_some(){self.last_plan=Some(Arc::clone(&body));}
                 return Some(body);
             }
         }
         if self.new_plans>=MAX_NEW_PLANS{return None;}
-        let blocks=self.keys.iter().map(|k|Arc::clone(self.find(k).expect("resident frame"))).collect();
+        let blocks=self.keys.iter().enumerate().map(|(i,k)|Arc::clone(self.find_at(i,k).expect("resident frame"))).collect();
         let body=Arc::new(SharedBody{blocks,fresh_headers:self.reuse==ReuseMode::Persistent});
         self.new_plans+=1;
         self.plans[slot]=Some(PlanEntry{hash,body:Arc::clone(&body)});
@@ -495,7 +547,7 @@ impl Cache{
         for i in 0..layout.segs{
             header[17]=i as u8;buf.extend_from_slice(&header);
             if let Some(key)=self.keys.get(i){
-                if let Some(block)=self.find(key){
+                if let Some(block)=self.find_at(i,key){
                     let len=if i+1==layout.segs{block.len}else{BODY_CAP};
                     let start=if self.reuse==ReuseMode::Persistent{
                         buf.extend_from_slice(&key.header(tick));STATE_HEADER
@@ -596,6 +648,55 @@ mod tests{
         cache.end_tick();
         assert!(!cache.prepare(&records,&a,2,count));
         assert_eq!(cache.repeated,1);
+    }
+
+    #[test]
+    fn resolved_slots_match_reference_with_collisions_and_publication_changes(){
+        let mut rows:Vec<[u8;RECORD]>=(0..8*FIT+BLOCK_SLOTS*4).map(|i|
+            std::array::from_fn(|j|((i*17+j*19)%251) as u8)).collect();
+        // Find two different full-frame keys with the same bank slot.
+        let mut starts=vec![None;BLOCK_SLOTS];
+        let mut pair=None;
+        for start in 0..=BLOCK_SLOTS{
+            let mut k=BlockKey::default();k.push(start,FIT).unwrap();k.finish();
+            if let Some(old)=starts[k.slot()]{pair=Some((old,start));break;}
+            starts[k.slot()]=Some(start);
+        }
+        let (a,b)=pair.expect("pigeonhole collision");
+        let collision=[a..a+FIT,b..b+FIT,3*FIT..4*FIT];
+        let ordinary=[0..3*FIT];
+        let reordered=[2*FIT..3*FIT,0..2*FIT];
+        for reuse in [ReuseMode::Off,ReuseMode::Repeat,ReuseMode::Persistent]{
+            let mut old=Cache{reuse,resolve_mode:ResolveMode(false),partial:PartialScatter(true),
+                memo_mode:MemoMode(false),..Cache::default()};
+            let mut new=Cache{reuse,resolve_mode:ResolveMode(true),partial:PartialScatter(true),
+                memo_mode:MemoMode(false),..Cache::default()};
+            let mut retained=Vec::new();
+            for tick in 1..=4{
+                rows[tick as usize][0]^=1;
+                let hdr=(17,22,tick,33);let t=tail(tick,44);
+                let layout=Layout::for_count(3*FIT,&t).unwrap();
+                for runs in [&ordinary[..],&ordinary[..],&collision[..],&collision[..],
+                    &reordered[..],&ordinary[..],&reordered[..],&reordered[..]]{
+                    let ready=old.prepare(&rows,runs,tick,3*FIT);
+                    assert_eq!(ready,new.prepare(&rows,runs,tick,3*FIT));
+                    assert_eq!(old.sampled_blocks(),new.sampled_blocks());
+                    if !ready{continue;}
+                    let want=reference(&rows,runs,hdr,&t).0;
+                    assert_eq!(new.copy_into(Vec::new(),hdr,layout,&rows,&t),want);
+                    let a=old.plan();let b=new.plan();
+                    assert_eq!(a.is_some(),b.is_some());
+                    if let Some(body)=b{
+                        let mut plan=CompactPlan::default();
+                        plan.fill_shared(hdr,layout,body,&t);
+                        assert_eq!(plan.materialize(),want);
+                        retained.push((plan,want));
+                    }
+                }
+                old.end_tick();new.end_tick();
+                for (plan,want) in &retained{assert_eq!(&plan.materialize(),want);}
+            }
+        }
     }
 
     #[test]
