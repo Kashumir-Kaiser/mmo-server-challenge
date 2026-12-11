@@ -13,6 +13,7 @@ import time
 from bench import DEFAULT, PROFILES, digest, runtime_setting
 from build_matrix import atomic_json, build_env
 from profile_training import evidence, profile_records, scene_arg, scenes_for
+from research_host import build_identity, training_context
 
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
@@ -148,8 +149,10 @@ def main():
                                  "--", "."], env),
         "rustc": version, "llvm_profdata": output([str(profdata),"--version"]),
         "compiler": compiler, "base_flags": flags, "args": vars(a),
+        "profile_build_identity": build_identity(output, env, compiler, a.features, version, host),
         "bot_sha256": digest(bot), "terrain_sha256": digest(a.terrain),
         "runtime_settings": runtime, "training_settings": train_runtime,
+        "training_context": training_context(a),
         "scenes": scenes, "builds": {}, "training": [],
         "note": "Local training only; timing misses do not constitute passing capacity.",
     }

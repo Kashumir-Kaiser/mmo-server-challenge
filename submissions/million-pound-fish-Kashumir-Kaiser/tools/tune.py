@@ -36,6 +36,15 @@ GROUPS = {
     "rx-descriptors": [{"TIDE_RX_DESC_REUSE": k} for k in ("off","on")],
     "rx-adaptive": [{"TIDE_RX_ADAPTIVE": k,"TIDE_RX_WIDTH": str(n)} for n in (16,32,64) for k in ("off","on")],
     "tx-shared-gso": [{"TIDE_TX_SHARED_GSO": k} for k in ("off","on")],
+    # Screen the complete sender paths, not a memcpy-only microbenchmark.
+    # Both choices use the same sender count; scatter requires queued
+    # snapshots and may need the original threshold sender settings.
+    "tx-shared-layout": [
+        {"TIDE_TX_SHARED_STATE": "copy", "TIDE_TX_QUEUED_SCATTER": "off",
+         "TIDE_TX_PARTIAL_SCATTER": "0"},
+        {"TIDE_TX_SHARED_STATE": "scatter", "TIDE_TX_QUEUED_SCATTER": "on",
+         "TIDE_TX_PARTIAL_SCATTER": "0"},
+    ],
     "tx-batch-classify": [{"TIDE_TX_BATCH_CLASSIFY": k} for k in ("off","on")],
     "tx-contiguous": [{"TIDE_TX_CONTIG_SEND": c,"TIDE_TX_SHARED_GSO": g} for c in ("off","on") for g in ("off","on")],
     "tx-desc": [{"TIDE_TX_DESC": d,"TIDE_TX_SHARED_GSO": g,"senders": 2} for d in ("stack","rearm","template") for g in ("off","on")],

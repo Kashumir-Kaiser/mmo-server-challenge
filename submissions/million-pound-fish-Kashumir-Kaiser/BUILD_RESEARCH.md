@@ -87,3 +87,120 @@ the exact linked baseline and its training profile, and compares only with
 that baseline. Retain the pre-rewrite executable in baseline/tide-server if
 instrumentation or rewriting fails. Use --input with an already linked
 relocatable ELF instead if desired. No ordinary submission artifact changes.
+
+## Budgeted build replay
+
+The ordinary build.sh is unchanged. The local budget driver reserves a
+compatible same-recipe control first, then optionally attempts a PGO build.
+Default planning budget: 600s; target 510s; publication reserve 5s; final
+candidate reserve 150s. Each external stage uses the remaining deadline and
+kills its whole process group on timeout. No evaluation hold is inside this
+timer. Actual stage times and target/budget compliance are recorded; OS,
+filesystem and process termination delays can still cause overrun.
+
+From the submission directory:
+```sh
+python3 tools/budget_build.py --recipe plain --variant generic-fat \
+  --out results/budget-control
+python3 tools/budget_build.py --recipe bounded-pgo --variant native-fat \
+  --train-count 500 --train-secs 30 --train-limit-secs 100 \
+  --out results/budget-fresh
+```
+
+For compatible saved-profile replay, first collect PGO **at the current clean
+commit** with matching flags, features, host and runtime settings, using the
+updated PGO driver. Profiles from older scripts lack the compatibility key.
+```sh
+python3 tools/budget_build.py --recipe saved-pgo --variant native-fat \
+  --saved-manifest results/pgo-hotspot/build-config.json \
+  --out results/budget-saved
+```
+The default profile path is merged.profdata next to the saved manifest.
+An explicit --saved-profile may locate a relocated copy with the same hash.
+The key is intentionally strict, including exact clean source commit,
+rustc/Cargo version, target cfg, host CPU, flags, feature string, build
+environment, runtime settings, explicit worker/sender/affinity requests
+and terrain hash. If the bot exists locally its hash must also match;
+otherwise the manifest explicitly records that it was not verified.
+It does not attest external Cargo config or linker/sysroot content;
+use identical toolchain and environment.
+The bounded 30-second smoke is not a claim to have trained dense hotspot
+phases. Set --min-periods and --min-records for a stronger evidence gate.
+Specify all matching settings, CPU allocation, features and terrain
+explicitly as with offline PGO. The only training-specific exception is
+diagnostic counters, which default to on.
+
+Outputs: manifest.json, per-stage logs, control/tide-server,
+candidate/tide-server if completed, selected/tide-server. Selection is
+atomic only after a successful build. A timeout or optional-stage failure
+retains the published control and records fallback-control (exit 0);
+no complete control means incomplete (exit 1). Inspect the selected recipe
+rather than interpreting exit 0 as a candidate win.
+Fresh isolated targets are the default. For a separate warm-target run, add
+--target-cache results/budget-target-cache and a **new** --out; repeat the
+same recipe and cache directory. An exclusive cache lock avoids concurrent
+writers. Cache state and individual stage wall times are recorded; a new
+target does not imply cold system caches. Fresh instrumented/PGO targets
+remain separate. Use saved-pgo with the same profile path for meaningful
+warm candidate comparisons.
+
+Owner-run matched hold, outside build time:
+```sh
+python3 tools/bench.py --profiles threshold baseline --baseline-profile threshold \
+  --server results/budget-saved/selected/tide-server \
+  --baseline-server results/budget-saved/control/tide-server \
+  --count 10000 --secs 300 --seeds 84 9182 --out results/budget-hold
+```
+If manifest says fallback-control, this is not a candidate comparison.
+
+## Hardware kernel screen and full sender load
+
+The exact release server can run an explicit, non-networked
+--research-kernel-probe. It calls the existing validated scalar, AVX2,
+AVX2-asm and AVX-512 dispatch paths, tests every fixed sparse/dense block
+against scalar before timing, rotates the repeated timings, and checks
+checksums. No normal server startup or dispatch changes. The Python wrapper
+caps process time, retains the control on incomplete/noisy results, and
+writes a proposal usable by tune.py. It requires both sparse and dense
+median gains beyond a configurable minimum (default 3%) and the observed
+IQR, with separated middle quartiles. This is deliberately conservative.
+
+Use the exact compiled binary you wish to evaluate, e.g.:
+```sh
+BIN="$PWD/results/budget-saved/selected/tide-server"
+python3 tools/kernel_probe.py --server "$BIN" --profile threshold \
+  --rounds 7 --passes 32 --timeout-secs 20 \
+  --cache-dir results/kernel-cache --out results/kernel-screen
+```
+Use --reuse-cache with the same binary/host/CPU set/config/parameters and
+a fresh output directory to reuse a prior complete sample. Optional --cpus
+pins this probe. Cache keys include CPU signatures, kernel, affinity,
+binary hash, runtime configuration and probe parameters. The probe measures
+isolated geometry kernels, not all-core sustained frequency, membership,
+or network cost; do not deploy the proposal without full-load evidence.
+control.json and candidate.json retain matching worker/sender settings.
+
+```sh
+MODE=$(python3 -c 'import json; print(json.load(open("results/kernel-screen/report.json"))["selected"])')
+python3 tools/bench.py --config results/kernel-screen/control.json \
+  --profiles default baseline --baseline-profile default \
+  --server "$BIN" --baseline-server "$BIN" --setting TIDE_AOI="$MODE" \
+  --count 10000 --secs 300 --seeds 84 9182 --out results/kernel-hold
+
+python3 tools/tune.py --config results/kernel-screen/candidate.json \
+  --start-profile default --server "$BIN" --groups tx-shared-layout \
+  --count 10000 --secs 90 --seeds 84 --final-seeds 9182 2029 \
+  --final-secs 300 --max-configs 3 --out results/sender-layout
+```
+
+The latter screens copy and queued scatter as complete sender paths.
+Use the same bot, terrain, CPU allocation and role pins for every side.
+If the selected kernel does not beat control under load, retain control
+instead of feeding it to subsequent tuning. Increase population toward
+12k, 16k and 20k only when independent five-minute holds justify it.
+No kernel or compiler speedup is claimed until the owner runs these checks.
+
+Owner-run helper tests (no compiler or server launch):
+```sh
+python3 tools/test_build_research.py
+```
