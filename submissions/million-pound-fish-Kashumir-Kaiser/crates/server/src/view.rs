@@ -1694,6 +1694,12 @@ pub struct Grid {
     layout_epoch:u64,
     wire_reuse:WireReuse,
     wire_changes:Vec<(usize,[u8;13])>,
+    // A certificate for this rebuild only, set after a complete
+    // incremental wire refresh. A skipped/dense rebuild is not a delta.
+    geometry_publication:u64,
+    geometry_delta_valid:bool,
+    view_delta:reuse::Delta,
+    view_bulk_replay:reuse::BulkReplay,
     #[cfg(test)]
     wire_quiet_reuses:usize,
     spatial_epoch:Option<u64>,
@@ -1776,6 +1782,12 @@ impl Grid {
         self.view_reuse=reuse::Mode::force(on);
         self.reuse_geometry.invalidate();
     }
+    #[cfg(test)]
+    pub(crate) fn force_geometry_delta(&mut self,on:bool){self.view_delta=reuse::Delta(on);}
+    #[cfg(test)]
+    pub(crate) fn force_bulk_replay(&mut self,on:bool){self.view_bulk_replay=reuse::BulkReplay(on);}
+    #[cfg(test)]
+    pub(crate) fn geometry_delta_publications(&self)->usize{self.reuse_geometry.delta_publications()}
     #[cfg(test)]
     pub(crate) fn neighborhood_revision(&self,x:f32,y:f32)->u64{self.reuse_geometry.revision(x,y)}
     pub(crate) fn aoi_batch_size(&self)->usize{self.aoi_batch.0}
@@ -2025,6 +2037,7 @@ impl Grid {
         #[cfg(test)]
         if self.wire_changes.is_empty(){self.wire_quiet_reuses+=1;}
         self.wire.patch_rows(&self.wire_changes);
+        self.geometry_delta_valid=true;
         true
     }
 
@@ -2092,6 +2105,8 @@ impl Grid {
     fn rebuild_rows<'a>(&mut self,players:&'a[Option<Player>],cold:&[Option<PlayerCold>],
                        live:impl Iterator<Item=(usize,&'a Player)>+Clone,live_count:Option<usize>,spatial:Option<&SpatialIndex>) {
         debug_assert_eq!(players.len(),cold.len());
+        self.geometry_publication=self.geometry_publication.checked_add(1).expect("geometry publication exhausted");
+        self.geometry_delta_valid=false;
         let event_source=if self.incremental_mode==IncrementalMode::Reuse&&matches!(self.record_mode,GridRecord::Incremental){spatial}else{None};
         let event_delta=event_source.filter(|s|self.structural_ready&&self.spatial_epoch==Some(s.previous_epoch()));
         self.spatial_epoch=event_source.map(SpatialIndex::epoch);
