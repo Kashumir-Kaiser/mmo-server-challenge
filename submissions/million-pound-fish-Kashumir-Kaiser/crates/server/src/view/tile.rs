@@ -630,23 +630,19 @@ impl Grid {
     // and pair-offset/dispatch bookkeeping. A split is used only when
     // this estimate beats the exact independent fallback.
     #[inline]
-    fn group_is_profitable(followers:usize,mixed_lanes:usize,
-                           unresolved:usize,pair_count:usize)->bool{
-        if mixed_lanes<64{return false;}
-        let independent=followers.saturating_mul(mixed_lanes);
-        let grouped=mixed_lanes.saturating_mul(3)
+    fn group_cost(followers:usize,mixed_lanes:usize,
+                  unresolved:usize,pair_count:usize)->usize{
+        mixed_lanes.saturating_mul(3)
             .saturating_add(unresolved.saturating_mul(followers))
             .saturating_add(pair_count.saturating_mul(2))
-            .saturating_add(followers.saturating_mul(4));
-        grouped<independent
+            .saturating_add(followers.saturating_mul(4))
     }
 
-    // For broad 25-unit cells, a whole-cell interval can mark too many
-    // edge lanes as uncertain. If that plan loses to exact evaluation,
-    // subdivide into four mutually exclusive 12.5-unit regions and
-    // independently accept only the subgroups with cheaper work.
-    // No subdivision broadens a bound; every subgroup is a subset of
-    // the original occupied extent, preserving all definite judgments.
+    // Compare independent, whole-cell and combined quadrant plans.
+    // The split is a disjoint partition of exactly the uncovered viewers.
+    // Prefer the unsplit plan on ties; never publish a partially built
+    // candidate. The modeled work is not a calibrated cycle count.
+    // Preparation/offset/block/plan caps limit the admitted search space.
     fn prepare_grouped_tile_masks(&self,c:&mut TileCache,due:usize){
         c.group_plans.clear();c.subgroup_plans.clear();
         c.group_offsets.clear();c.group_blocks.clear();
@@ -683,7 +679,7 @@ impl Grid {
         }
         let mut chosen=0usize;
         let mut prepared_lanes=0usize;
-        'plans: for index in 0..c.plans.len(){
+        for index in 0..c.plans.len(){
             if chosen>=MAX_GROUP_PLANS{break;}
             let plan=c.plans[index];
             let extent=if has_exact {
@@ -704,31 +700,101 @@ impl Grid {
             prepared_lanes+=potential;
             let Some((whole,mixed,unresolved))=
                 self.append_group_masks(c,plan,extent,due)else{continue;};
-            if Self::group_is_profitable(extent.count,mixed,unresolved,pair_count){
-                c.group_plans.insert(plan.key,whole);
-                chosen+=1;
-                continue;
-            }
-            Self::undo_group_masks(c,whole);
-            if extent.count<MIN_SPLIT_VIEWERS{continue;}
-            // Fall back to the original per-viewer exact path for small
-            // quarters: a partition is not a change in the visibility set.
-            for quadrant in 0..4u32{
-                if chosen>=MAX_GROUP_PLANS{break 'plans;}
-                let key=(plan.key<<2)|quadrant;
-                let Some(extent)=split_extents.get(&key).copied()else{continue;};
-                if extent.count<MIN_GROUP_VIEWERS{continue;}
-                if potential>MAX_GROUP_PREP_LANES.saturating_sub(prepared_lanes){
-                    break 'plans;
+            let base_offset=whole.offset_start;
+            let base_block=c.group_offsets[base_offset];
+            let independent=extent.count.saturating_mul(mixed);
+            let whole_cost=Self::group_cost(extent.count,mixed,unresolved,pair_count);
+            let keep_whole=whole_cost<independent;
+            let best=whole_cost.min(independent);
+            if !keep_whole{Self::undo_group_masks(c,whole);}
+            let child_offset=c.group_offsets.len();
+            let child_block=c.group_blocks.len();
+
+            // Compute the cheapest possible split before doing interval
+            // classification. Zero unresolved lanes is a lower bound.
+            // Charge one additional lookup per uncovered viewer.
+            let mut quarters=[None;4];
+            let mut covered=0usize;
+            let mut occupied=0usize;
+            let mut trials=0usize;
+            let mut lower=extent.count;
+            if split&&extent.count>=MIN_SPLIT_VIEWERS{
+                for q in 0..4u32{
+                    let key=(plan.key<<2)|q;
+                    let Some(e)=split_extents.get(&key).copied()else{continue;};
+                    quarters[q as usize]=Some((key,e));
+                    occupied+=1;
+                    covered+=e.count;
+                    let exact=e.count.saturating_mul(mixed);
+                    let cost=Self::group_cost(e.count,mixed,0,pair_count);
+                    let eligible=e.count>=MIN_GROUP_VIEWERS&&cost<exact;
+                    trials+=usize::from(eligible);
+                    lower=lower.saturating_add(if eligible{cost}else{exact});
                 }
-                prepared_lanes+=potential;
-                let Some((sub,mixed,unresolved))=
-                    self.append_group_masks(c,plan,extent,due)else{continue;};
-                if Self::group_is_profitable(extent.count,mixed,unresolved,pair_count){
+            }
+
+            let mut children=[None;4];
+            let mut child_count=0usize;
+            let mut split_cost=extent.count;
+            let mut complete=false;
+            // Only admit a full candidate comparison if the worst-case
+            // prep and number of resident child plans fit the remaining
+            // budget. Memory cap failures also reject the entire split.
+            if covered==extent.count&&occupied>=2&&trials!=0&&lower<best
+                &&trials<=MAX_GROUP_PLANS-chosen
+                &&potential.saturating_mul(trials)<=MAX_GROUP_PREP_LANES.saturating_sub(prepared_lanes){
+                complete=true;
+                for (key,e) in quarters.into_iter().flatten(){
+                    let exact=e.count.saturating_mul(mixed);
+                    if e.count<MIN_GROUP_VIEWERS||
+                        Self::group_cost(e.count,mixed,0,pair_count)>=exact{
+                        split_cost=split_cost.saturating_add(exact);
+                        continue;
+                    }
+                    prepared_lanes+=potential;
+                    let Some((sub,n,unknown))=self.append_group_masks(c,plan,e,due)else{
+                        complete=false;break;
+                    };
+                    debug_assert_eq!(n,mixed);
+                    let cost=Self::group_cost(e.count,n,unknown,pair_count);
+                    if cost<exact{
+                        children[child_count]=Some((key,sub));
+                        child_count+=1;
+                        split_cost=split_cost.saturating_add(cost);
+                    }else{
+                        Self::undo_group_masks(c,sub);
+                        split_cost=split_cost.saturating_add(exact);
+                    }
+                }
+            }
+
+            if complete&&child_count!=0&&split_cost<best{
+                // Children were built after the parent. If the parent
+                // loses, compact the temporary suffix once and repair
+                // its absolute block offsets. No recipient sees either
+                // candidate until all indices have been fixed.
+                let drop_offsets=child_offset-base_offset;
+                let drop_blocks=child_block-base_block;
+                if keep_whole{
+                    let end=c.group_offsets.len();
+                    c.group_offsets.copy_within(child_offset..end,base_offset);
+                    c.group_offsets.truncate(end-drop_offsets);
+                    for offset in &mut c.group_offsets[base_offset..]{*offset-=drop_blocks;}
+                    let end=c.group_blocks.len();
+                    c.group_blocks.copy_within(child_block..end,base_block);
+                    c.group_blocks.truncate(end-drop_blocks);
+                }
+                for (key,mut sub) in children.into_iter().flatten(){
+                    sub.offset_start-=drop_offsets;
                     c.subgroup_plans.insert(key,sub);
+                }
+                chosen+=child_count;
+            }else{
+                c.group_offsets.truncate(child_offset);
+                c.group_blocks.truncate(child_block);
+                if keep_whole{
+                    c.group_plans.insert(plan.key,whole);
                     chosen+=1;
-                }else{
-                    Self::undo_group_masks(c,sub);
                 }
             }
         }
