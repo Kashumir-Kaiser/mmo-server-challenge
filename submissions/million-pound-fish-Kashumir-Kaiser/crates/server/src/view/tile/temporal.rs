@@ -135,6 +135,9 @@ impl TemporalCache{
             let cell=a.key as usize%(SIDE*SIDE);
             let Some(plan)=c.directory.get(cell).and_then(|&i|c.plans.get(i as usize))
                 .filter(|p|p.key as usize==cell)else{continue;};
+            // Every covered viewer consumes the exact/grouped engine
+            // before reaching this cache. Never build an unused matrix.
+            if grid.tile_hybrid.0&&c.representative_covers(plan,grid,*a){continue;}
             let phase=a.key as usize/(SIDE*SIDE);
             for pi in plan.range.start..plan.range.end{
                 let pair=c.pairs[pi];
