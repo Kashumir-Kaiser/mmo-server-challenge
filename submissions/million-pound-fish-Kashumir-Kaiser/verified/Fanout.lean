@@ -693,4 +693,45 @@ theorem surviving_near_known (survives oldVisible currentNear : Bool)
     (currentNear && oldVisible) = (currentNear && survives) := by
   cases survives <;> cases currentNear <;> cases oldVisible <;> simp_all
 
+
+-- The bounded split comparison: a child either shares or evaluates
+-- independently. The sum of independently minimized child costs is
+-- no greater than any feasible combination of those choices.
+def bestChildCosts : List (Nat × Nat) → Nat
+  | [] => 0
+  | (a,b) :: rest => min a b + bestChildCosts rest
+
+def selectedChildCosts : List (Nat × Nat × Bool) → Nat
+  | [] => 0
+  | (a,b,shared) :: rest =>
+    (if shared then a else b) + selectedChildCosts rest
+
+theorem child_cost_minimal (a b : Nat) (shared : Bool) :
+    min a b ≤ (if shared then a else b) := by
+  cases shared
+  · exact Nat.min_le_right _ _
+  · exact Nat.min_le_left _ _
+
+theorem split_cost_minimal (choices : List (Nat × Nat × Bool)) :
+    bestChildCosts (choices.map (fun c => (c.1,c.2.1))) ≤
+      selectedChildCosts choices := by
+  induction choices with
+  | nil => decide
+  | cons c cs ih =>
+    rcases c with ⟨a,b,shared⟩
+    simp only [List.map_cons, bestChildCosts, selectedChildCosts]
+    exact Nat.add_le_add (child_cost_minimal a b shared) ih
+
+theorem split_lower_bound_prunes (lower actual best : Nat)
+    (bound : lower ≤ actual) (prune : best ≤ lower) :
+    best ≤ actual := Nat.le_trans prune bound
+
+theorem whole_split_independent_minimal (whole split independent : Nat) :
+    min (min whole independent) split ≤ whole ∧
+    min (min whole independent) split ≤ independent ∧
+    min (min whole independent) split ≤ split := by
+  exact ⟨Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _),
+    Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_right _ _),
+    Nat.min_le_right _ _⟩
+
 end MpfFanout
