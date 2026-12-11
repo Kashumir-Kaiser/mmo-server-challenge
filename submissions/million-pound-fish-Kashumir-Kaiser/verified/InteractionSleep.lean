@@ -357,4 +357,182 @@ theorem reused_generation_cannot_reuse_horizon
   have hg := congrArg CollisionOwner.generation h
   simp at hg
 
+
+/-! ## Incremental spatial publication and sparse span merge
+
+Model the journal over the authoritative structural row, including
+absence, identity and spatial key. Every join, close and key change is a
+write, even if a later write restores the previous cell. Direction-only
+changes do not change this structural row. Native hooks must refine
+these transitions; coordinates and flags are refreshed separately.
+-/
+structure SpatialJournal (α : Type) where
+  rows : Nat → α
+  dirty : Nat → Bool
+
+def journalWrite {α : Type} (s : SpatialJournal α) (edit : Nat × α) :
+    SpatialJournal α :=
+  { rows := fun i => if i = edit.1 then edit.2 else s.rows i
+    dirty := fun i => if i = edit.1 then true else s.dirty i }
+
+def journalClean {α : Type} (baseline : Nat → α) (s : SpatialJournal α) : Prop :=
+  ∀ i, s.dirty i = false → s.rows i = baseline i
+
+theorem journal_write_preserves {α : Type} (baseline : Nat → α)
+    (s : SpatialJournal α) (edit : Nat × α) (valid : journalClean baseline s) :
+    journalClean baseline (journalWrite s edit) := by
+  intro i clean
+  by_cases hit : i = edit.1
+  · simp [journalWrite, hit] at clean
+  · simp [journalWrite, hit] at clean ⊢
+    exact valid i clean
+
+theorem journal_trace_preserves {α : Type} (baseline : Nat → α)
+    (edits : List (Nat × α)) (s : SpatialJournal α)
+    (valid : journalClean baseline s) :
+    journalClean baseline (edits.foldl journalWrite s) := by
+  induction edits generalizing s with
+  | nil => exact valid
+  | cons e es ih =>
+    change journalClean baseline (es.foldl journalWrite (journalWrite s e))
+    exact ih (journalWrite s e) (journal_write_preserves baseline s e valid)
+
+theorem journal_trace_reconstruct {α : Type} (baseline : Nat → α)
+    (edits : List (Nat × α)) (i : Nat) :
+    let initial : SpatialJournal α := ⟨baseline, fun _ => false⟩
+    let final := edits.foldl journalWrite initial
+    (if final.dirty i then final.rows i else baseline i) = final.rows i := by
+  dsimp
+  have h : journalClean baseline
+      (edits.foldl journalWrite ⟨baseline, fun _ => false⟩) :=
+    journal_trace_preserves baseline edits _ (fun _ _ => rfl)
+  by_cases hit : (edits.foldl journalWrite ⟨baseline, fun _ => false⟩).dirty i = true
+  · simp [hit]
+  · have clean : (edits.foldl journalWrite
+        ⟨baseline, fun _ => false⟩).dirty i = false := by
+      cases b : (edits.foldl journalWrite ⟨baseline, fun _ => false⟩).dirty i
+      · rfl
+      · exact False.elim (hit b)
+    simp [clean, h i clean]
+
+-- Order of the dirty-slot journal is irrelevant: this list model
+-- prepends on the first mark; Rust appends. Membership is the dirty bit.
+def markJournalSlot (slot : Nat) (changed : List Nat) : List Nat :=
+  if slot ∈ changed then changed else slot :: changed
+
+theorem mark_journal_once (slot : Nat) (changed : List Nat) (unique : changed.Nodup) :
+    (markJournalSlot slot changed).Nodup := by
+  by_cases h : slot ∈ changed
+  · simp [markJournalSlot,h,unique]
+  · simp [markJournalSlot,h,unique]
+
+theorem mark_journal_membership (slot query : Nat) (changed : List Nat) :
+    query ∈ markJournalSlot slot changed ↔ query = slot ∨ query ∈ changed := by
+  by_cases h : slot ∈ changed
+  · simp only [markJournalSlot,if_pos h]
+    constructor
+    · exact Or.inr
+    · intro hm
+      rcases hm with eq | hm
+      · subst query
+        exact h
+      · exact hm
+  · simp [markJournalSlot,h]
+
+-- An epoch is the count of first marks (no wrap in Rust's checked u64).
+-- An intervening nonempty journal cannot have the old epoch.
+theorem journal_epoch_miss_rejected (old changes : Nat) (nonempty : 0 < changes) :
+    old + changes ≠ old := by omega
+
+-- Sparse merge performs upper-bound searches over sorted retained
+-- records. The following list specification proves exact output order,
+-- including the retained-first tie rule, not only set equality.
+def mergePrefix {α : Type} (key : α → Nat) (m : α) : List α → List α
+  | [] => []
+  | r :: rs => if key r ≤ key m then r :: mergePrefix key m rs else []
+
+def mergeSuffix {α : Type} (key : α → Nat) (m : α) : List α → List α
+  | [] => []
+  | r :: rs => if key r ≤ key m then mergeSuffix key m rs else r :: rs
+
+def scalarUntilMover {α : Type} (key : α → Nat) (m : α)
+    (next : List α → List α) : List α → List α
+  | [] => m :: next []
+  | r :: rs =>
+    if key r ≤ key m then r :: scalarUntilMover key m next rs
+    else m :: next (r :: rs)
+
+theorem merge_split_reconstruct {α : Type} (key : α → Nat) (m : α) (rs : List α) :
+    mergePrefix key m rs ++ mergeSuffix key m rs = rs := by
+  induction rs with
+  | nil => rfl
+  | cons r rest ih =>
+    by_cases h : key r ≤ key m
+    · simp [mergePrefix,mergeSuffix,h,ih]
+    · simp [mergePrefix,mergeSuffix,h]
+
+theorem scalar_until_mover_eq_span {α : Type} (key : α → Nat) (m : α)
+    (next : List α → List α) (rs : List α) :
+    scalarUntilMover key m next rs =
+      mergePrefix key m rs ++ (m :: next (mergeSuffix key m rs)) := by
+  induction rs with
+  | nil => rfl
+  | cons r rest ih =>
+    by_cases h : key r ≤ key m
+    · simp [scalarUntilMover,mergePrefix,mergeSuffix,h,ih]
+    · simp [scalarUntilMover,mergePrefix,mergeSuffix,h]
+
+-- The binary search is justified by an explicit prefix boundary:
+-- all prefix keys compare <= and the first suffix key compares >.
+-- Sortedness makes this the unique upper-bound cut.
+theorem merge_prefix_boundary {α : Type} (key : α → Nat) (m : α)
+    (pre post : List α)
+    (accepted : ∀ r ∈ pre, key r ≤ key m)
+    (rejected : ∀ r ∈ post, key m < key r) :
+    mergePrefix key m (pre ++ post) = pre ∧
+    mergeSuffix key m (pre ++ post) = post := by
+  induction pre with
+  | nil =>
+    cases post with
+    | nil => exact ⟨rfl,rfl⟩
+    | cons r rs =>
+      have h : ¬ key r ≤ key m := by
+        have hr := rejected r (by simp)
+        omega
+      simp [mergePrefix,mergeSuffix,h]
+  | cons r rs ih =>
+    have hr : key r ≤ key m := accepted r (by simp)
+    have rest : ∀ x ∈ rs, key x ≤ key m := by
+      intro x hx
+      exact accepted x (by simp [hx])
+    rcases ih rest with ⟨hp,hs⟩
+    simp [mergePrefix,mergeSuffix,hr,hp,hs]
+
+def scalarGridMerge {α : Type} (key : α → Nat) (movers : List α) :
+    List α → List α :=
+  movers.foldr (fun m next rs => scalarUntilMover key m next rs) id
+
+def spanGridMerge {α : Type} (key : α → Nat) (movers : List α) :
+    List α → List α :=
+  movers.foldr (fun m next rs =>
+    mergePrefix key m rs ++ (m :: next (mergeSuffix key m rs))) id
+
+theorem sparse_merge_refines_linear {α : Type} (key : α → Nat) (movers : List α) :
+    scalarGridMerge key movers = spanGridMerge key movers := by
+  induction movers with
+  | nil => rfl
+  | cons m ms ih =>
+    funext rs
+    change scalarUntilMover key m (scalarGridMerge key ms) rs =
+      mergePrefix key m rs ++ (m :: spanGridMerge key ms (mergeSuffix key m rs))
+    rw [ih]
+    exact scalar_until_mover_eq_span key m (spanGridMerge key ms) rs
+
+-- Native order is lexicographic (u32 key,u32 ID). A natural key
+-- preserves it without dropping any identity bits.
+theorem lex_grid_key_order (ka kb ia ib : Nat)
+    (iaBound : ia < 4294967296) (ibBound : ib < 4294967296) :
+    ka * 4294967296 + ia ≤ kb * 4294967296 + ib ↔
+      ka < kb ∨ (ka = kb ∧ ia ≤ ib) := by omega
+
 end MpfSleep
