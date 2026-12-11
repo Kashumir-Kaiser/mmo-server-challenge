@@ -139,3 +139,44 @@ python3 tools/bench.py --mode ramp --ramp-start 8000 --count 12000 --step-secs 6
 ~~~
 
 No Cargo, Lean or benchmark execution by the editing agent. No terrain, OPS, deployment profile or referee changes. The new code must be compiled and measured locally before any promotion.
+
+## Follow-up: reliable metadata recycling and exact cache-slot resolution
+
+All three experiments are disabled by default.
+
+### Reliable scatter metadata
+
+`TIDE_TX_REL_META_POOL=on` retains the run/segment descriptor vectors separately from the reliable prefix recycler. A reliable scatter plan owns its metadata until it is dropped or its prefix is recovered after send completion. The metadata destructor may return only cleared descriptor vectors to a bounded bin; no grid Arc, payload buffer, sequence state, raw iovec, or packet owner enters the bin. Failed admission also releases only the metadata and leaves the packer unchanged. The sixteen socket-index shards hold at most 32 entries each. Each retained vector has an independent capacity guard (2*MAX_IOVS run slots and 2*(MAX_SEGS+2) segment slots); the total retained descriptor capacity is bounded by the product of those limits and the native element sizes, plus bin metadata. A busy or full bin uses ordinary allocation/drop, not blocking, retries or delivery delay. The plan box and reliable prefix still have their existing allocation paths. This mode is a potential allocation/lock tradeoff and needs measurement; it is not a claim of zero allocation.
+
+### Resolve frame-bank slots once
+
+`TIDE_TX_RESOLVE_ONCE=on` validates each exact block key **after** all observations/insertions for the viewer. Same-view direct-map collisions therefore still cause misses. The result stores a slot index or miss, hit count, and complete plan hash (only when all blocks are present). Plan construction, shared-body pointer comparisons, sampled diagnostics and copy fallback consume this resolution without comparing the full key again. No raw pointers or extra Arc owners are held by the resolution table. The producer bank is unchanged between preparation and consumption; any new preparation or publication reset discards the table, except an already-certified consecutive repeat of the same view. Whole-plan memo hits use their owned immutable bodies independently. Persistent mode still performs the original payload revalidation at each publication.
+
+### Dirty cleanup
+
+`TIDE_TX_CACHE_DIRTY=on` marks ephemeral frame (1024), plan (128) and memo (256) slots upon the transition from empty to occupied. A fixed bitmap uses 22 u64 words in total. Clearing visits the set bits in ascending order; duplicate marks are idempotent. Producer-owned plans and memo owners are released before frame recycling. Persistent block and plan entries are not cleared or marked; memo slots remain publication-local in every mode. At low occupancy, cleanup is proportional to occupied slots plus a fixed scan of 22 bitmap words, instead of a full walk across all 1408 allocated entries. At high occupancy, marking and set-bit traversal can cost more. No visibility or reliable protocol change.
+
+### Isolated and combined profiles
+
+| Profile | Change |
+|---|---|
+| threshold-rel-meta-pool | nonblocking reliable metadata cache |
+| threshold-resolve-once | single block resolution per prepared view |
+| threshold-cache-dirty | bitmap-based ephemeral cleanup |
+| threshold-cache-resolved-dirty | both cache optimizations |
+| threshold-cache-full | both plus prior memo and frame pool |
+| threshold-tx-reuse-all | all above plus header reuse and reliable metadata pool |
+| threshold-inline-tx-reuse-all | same reuse modes on measured inline + owned snapshot |
+
+From the submission directory after pull/build:
+
+~~~sh
+cargo test --release -p tide-server reliable_metadata_pool
+cargo test --release -p tide-server resolved_slots_match
+cargo test --release -p tide-server dirty_slot_bitmap
+cargo test --release -p tide-server dirty_cache_cleanup
+(cd verified && lean Fanout.lean)
+python3 tools/bench.py --mode ramp --ramp-start 8000 --count 12000 --step-secs 60 --judgment-window 45 --seeds 739538577 42 --profiles threshold threshold-rel-meta-pool threshold-resolve-once threshold-cache-dirty threshold-cache-resolved-dirty
+~~~
+
+New Lean lemmas model stable slot reads, dirty clear completeness, idempotent marking, bounded metadata admission, and reconstruction independence. Native ownership, concurrent bin behavior, exact wire bytes and compilation remain user validation obligations. No Cargo, Lean or benchmark commands were run by the editing agent. No kernel transmit API or terrain changes were made.
