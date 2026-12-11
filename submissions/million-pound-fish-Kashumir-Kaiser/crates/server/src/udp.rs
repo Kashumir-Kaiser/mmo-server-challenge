@@ -91,6 +91,7 @@ struct UdpTuning {
     batch_bytes:usize,
     inline_snapshot:bool,
     inline_owner_bank:bool,
+    inline_body_bank:bool,
     contiguous_send:bool,
     compact_scatter:bool,
     compact_pool:bool,
@@ -172,6 +173,7 @@ impl UdpTuning {
             batch_bytes:integer("TIDE_TX_BATCH_BYTES",0,0,4<<20),
             inline_snapshot:flag("TIDE_TX_INLINE_SNAPSHOT"),
             inline_owner_bank:flag("TIDE_TX_INLINE_OWNER_BANK"),
+            inline_body_bank:flag("TIDE_TX_INLINE_BODY_BANK"),
             contiguous_send:flag("TIDE_TX_CONTIG_SEND"),
             ring_cache:flag("TIDE_TX_RING_CACHE"),
             ring_wake_gate:flag("TIDE_TX_RING_WAKE_GATE"),
@@ -3589,6 +3591,7 @@ impl Tx {
             // All synchronous queues have been consumed. No local token
             // escapes this producer; release publication owners only now.
             debug_assert!(self.queues.iter().all(Vec::is_empty));
+            self.shared_state.release_inline_bodies(&mut self.inline_sources.bodies);
             self.inline_sources.clear();
             self.shared_state.end_tick();
         }
@@ -4094,6 +4097,42 @@ mod send_batch_tests {
                 assert_eq!(source,tx.local_addr().unwrap());assert_eq!(&buf[..n],o.buf.bytes());
             }
         }
+    }
+
+    #[test]
+    fn inline_body_bank_sends_shared_and_plain_packets_without_gso(){
+        let socket=UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver=UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr=test_send_address(receiver.local_addr().unwrap());
+        let rows=vec![[17u8;13];4];let runs=[0..4];let tail=[1,0,tide::proto::S_TICK_END];
+        let layout=scatter::Layout::test_single(4,&tail);
+        let mut cache=scatter::SharedStateCache::default();
+        let mut sources=scatter::InlineSources::default();
+        let mut q=Vec::new();let mut expected=Vec::new();
+        for i in 0..12u32{
+            let h=(i+1,i+2,42,i+3);
+            let body=scatter::shared_state::test_body(&rows,&runs,h.2,4,i%2==0);
+            let body=if i%2==0{
+                // A real immutable body is held in the local directory.
+                sources.bodies.test_adopt(body)
+            }else{scatter::shared_state::BodyRef::Owned(body)};
+            let mut plan=Box::<scatter::CompactPlan>::default();
+            plan.fill_shared_source(h,layout,body,&tail);
+            expected.push(Packer::new(Vec::new(),h).finish_tick_mode(&rows,&runs,h.2,4,&tail,false,false,false).0);
+            q.push(Out::new(0,addr,PacketBuf::ScatterCompact(plan),1));
+        }
+        q.insert(3,Out::new(0,addr,PacketBuf::Own(vec![42;7]),1));
+        expected.insert(3,vec![42;7]);
+        assert_eq!(send_batch_in(&socket,&q,Some(&sources)),(0,expected.iter().map(Vec::len).sum()));
+        let mut buf=[0u8;DGRAM_MAX];
+        for want in expected{
+            let (n,source)=receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(source,socket.local_addr().unwrap());
+            assert_eq!(&buf[..n],&want);
+        }
+        drop(q);cache.release_inline_bodies(&mut sources.bodies);
+        assert!(sources.bodies.is_empty());sources.clear();
     }
 
     #[test]
@@ -4826,6 +4865,8 @@ pub(crate) fn send_tick(
     let options=tuning();
     #[cfg(target_os="linux")]
     let inline_owners=options.inline_owner_bank&&async_senders()==0;
+    #[cfg(target_os="linux")]
+    let inline_bodies=options.inline_body_bank&&async_senders()==0;
     let sampled = options.fanout_counters && tick % 101 == 0 && s.id % 64 == (tick / 101) % 64;
     let split=options.split_reliable;
     // The count is needed for exact STATE header packing anyway. Compute
@@ -4927,7 +4968,8 @@ pub(crate) fn send_tick(
                                 let count=group.suffix_rows();
                                 let body=if count!=0&&options.shared_state==scatter::SharedStateMode::Scatter&&
                                     tx.shared_state.prepare(records,runs,tick,count){
-                                    tx.shared_state.plan_for(runs,count)
+                                    tx.shared_state.plan_source(runs,count,
+                                        inline_bodies.then_some(&mut tx.inline_sources.bodies))
                                 }else{None};
                                 let mut plan=tx.compact_plan(s.sock);
                                 plan.fill_group_in(hdr,group,groups.wire,snapshot,group.tail(groups.wire,unrel),
@@ -5012,12 +5054,13 @@ pub(crate) fn send_tick(
                     let tx=&mut *tx.borrow_mut();
                     let build_start = sampled.then(Instant::now);
                     let shared=if options.shared_state==scatter::SharedStateMode::Scatter{
-                        tx.shared_state.plan_for(runs,state_count)
+                        tx.shared_state.plan_source(runs,state_count,
+                            inline_bodies.then_some(&mut tx.inline_sources.bodies))
                     }else{None};
                     let scatter = shared.is_some();
                     let buf=if let Some(body)=shared{
                         let mut plan=tx.compact_plan(s.sock);
-                        plan.fill_shared(hdr,layout,body,unrel);
+                        plan.fill_shared_source(hdr,layout,body,unrel);
                         PacketBuf::ScatterCompact(plan)
                     }else{
                         let need=if options.size_classes{layout.total}else{0};
