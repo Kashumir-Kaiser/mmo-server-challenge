@@ -3,6 +3,40 @@
 //! departed viewer cells require a rebuilt order. The owner schedule is
 //! not the subject grid and never limits any viewer's AOI.
 use super::{add_totals,AffineTiles,Player,View,spatial_index::SpatialIndex};
+use std::{ops::Range,sync::atomic::{AtomicUsize,Ordering}};
+
+// Each cache-line-separated cursor owns the unclaimed suffix of one
+// immutable Morton range. The successful CAS is the claim's linearization
+// point; no viewer ownership or borrowed data moves between workers.
+#[repr(align(64))]
+#[derive(Default)]
+struct ClaimCursor(AtomicUsize);
+
+#[inline]
+fn claim(cursor:&ClaimCursor,end:usize,width:usize)->Option<Range<usize>>{
+    debug_assert!(width>0);
+    let start=cursor.0.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|at|{
+        (at<end).then(||at.saturating_add(width).min(end))
+    }).ok()?;
+    Some(start..start.saturating_add(width).min(end))
+}
+
+// Always drain the home range first to retain spatial/packet cache locality.
+// Only an otherwise idle worker claims another range. A stale observation
+// may lose a race but cannot reserve overlapping work; retry the selection.
+fn next_claim(cursors:&[ClaimCursor],offsets:&[usize],home:usize,width:usize)->Option<Range<usize>>{
+    if let Some(range)=claim(&cursors[home],offsets[home+1],width){return Some(range);}
+    loop{
+        let mut best=None;
+        let mut remaining=0usize;
+        for (owner,cursor) in cursors.iter().enumerate(){
+            let left=offsets[owner+1].saturating_sub(cursor.0.load(Ordering::Relaxed));
+            if left>remaining{remaining=left;best=Some(owner);}
+        }
+        let owner=best?;
+        if let Some(range)=claim(&cursors[owner],offsets[owner+1],width){return Some(range);}
+    }
+}
 
 const ABSENT:u32=u32::MAX;
 const RADIX:usize=512; // two 9-bit passes cover all 400x400 cells
@@ -82,6 +116,9 @@ pub(super) struct SpatialWorkers{
     interval:u32,
     partition:Partition,
     delta_order:bool,
+    adaptive:bool,
+    steal_batch:usize,
+    cursors:Vec<ClaimCursor>,
     delta_jobs:Vec<Job>,
     workers:usize,
     keys:Vec<u32>,
@@ -107,12 +144,21 @@ impl Default for SpatialWorkers{
             "off"=>false,"on"=>true,
             v=>panic!("unknown TIDE_FAN_SPATIAL_DELTA={v}; use off or on"),
         };
+        plan.adaptive=match std::env::var("TIDE_FAN_SPATIAL_ADAPTIVE").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_FAN_SPATIAL_ADAPTIVE={v}; use off or on"),
+        };
+        plan.steal_batch=std::env::var("TIDE_FAN_SPATIAL_STEAL").ok()
+            .map(|v|v.parse::<usize>().expect("TIDE_FAN_SPATIAL_STEAL integer")).unwrap_or(0);
+        assert!(matches!(plan.steal_batch,0|8|16|32|64|128),
+            "TIDE_FAN_SPATIAL_STEAL must be 0,8,16,32,64 or 128");
         plan
     }
 }
 impl SpatialWorkers{
     fn new(interval:u32)->Self{
-        Self{interval,partition:Partition::Nearest,delta_order:false,delta_jobs:Vec::new(),workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
+        Self{interval,partition:Partition::Nearest,delta_order:false,adaptive:false,
+            steal_batch:0,cursors:Vec::new(),delta_jobs:Vec::new(),workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
             cuts:Vec::new(),offsets:Vec::new(),prefix:Vec::new(),proposed:Vec::new(),
             proposed_offsets:Vec::new(),
             #[cfg(test)]
@@ -197,6 +243,7 @@ impl SpatialWorkers{
         }
         if reset{
             self.cuts.clear();self.cuts.resize(workers-1,END);
+            self.cursors.resize_with(workers,ClaimCursor::default);
         }
         if dirty{
             if merge{
@@ -213,21 +260,31 @@ impl SpatialWorkers{
             #[cfg(test)]
             {self.rebuilds+=1;}
         }
-        if !reset&&tick%self.interval!=0{return;}
-        // Previous smoothed measured work hints represent both geometry
-        // and serialization. The cost of a new viewer is nonzero.
+        let scheduled=reset||tick%self.interval==0;
+        if !scheduled&&!self.adaptive{return;}
+        // Read current hints even between full rebalance ticks. A migration
+        // or new cohort can otherwise leave a single range overloaded for
+        // eight ticks. The maximum individual represented weight also
+        // bounds any contiguous schedule.
         self.prefix.clear();self.prefix.push(0);
         let mut total=0u64;
+        let mut largest=0u64;
         for job in &self.jobs{
-            total=total.saturating_add(views[job.slot].work_hint.max(64));
+            let next=total.saturating_add(views[job.slot].work_hint.max(64));
+            largest=largest.max(next-total);
+            total=next;
             self.prefix.push(total);
         }
         if workers==1||self.jobs.is_empty(){return;}
         let ideal=total.div_ceil(workers as u64);
+        let lower=ideal.max(largest);
         let old=Self::max_load(&self.prefix,&self.offsets);
+        // On intervening ticks, avoid searching/churning ownership for
+        // small estimated imbalances. The periodic exact pass is retained.
+        if !scheduled&&old<=lower.saturating_add(lower/8){return;}
         if self.partition==Partition::Minimax{
-            // Skip even the search if the average lower bound is met.
-            if !reset&&old==ideal{return;}
+            // Skip the search whenever either necessary lower bound is met.
+            if !reset&&old==lower{return;}
             let best=minimax_offsets(&self.prefix,workers,old,&mut self.proposed_offsets);
             if reset||best<old{
                 self.proposed.clear();
@@ -280,15 +337,32 @@ impl SpatialWorkers{
             assert!(visited.iter().zip(&self.keys).all(|(&seen,&key)| seen == (key != ABSENT)));
         }
         let tiles=AffineTiles::new(views);
+        let steal=self.steal_batch!=0&&self.workers>1;
+        if steal{
+            debug_assert_eq!(self.cursors.len(),self.workers);
+            for (cursor,&start) in self.cursors.iter().zip(&self.offsets){
+                cursor.0.store(start,Ordering::Relaxed);
+            }
+        }
         rayon::broadcast(|ctx|{
             let worker=ctx.index();
             let mut totals=(0,0);
-            for job in &self.jobs[self.offsets[worker]..self.offsets[worker+1]]{
-                // SAFETY: prepare enumerates each live slot exactly once;
-                // stable radix only permutes jobs. Disjoint contiguous
-                // job ranges are assigned to unique broadcast indices.
-                // No borrow survives visit(), and the broadcast joins.
-                totals=add_totals(totals,unsafe{tiles.visit(job.slot,1,process)});
+            let mut visit=|range:Range<usize>|{
+                for job in &self.jobs[range]{
+                    // SAFETY: prepare enumerates each live slot exactly once.
+                    // Static ranges are disjoint; in steal mode successful
+                    // monotone CAS claims partition each immutable range.
+                    // No borrow survives visit(), and broadcast joins before
+                    // any new publication or cursor reset.
+                    totals=add_totals(totals,unsafe{tiles.visit(job.slot,1,process)});
+                }
+            };
+            if steal{
+                while let Some(range)=next_claim(&self.cursors,&self.offsets,worker,self.steal_batch){
+                    visit(range);
+                }
+            }else{
+                visit(self.offsets[worker]..self.offsets[worker+1]);
             }
             finish();
             totals
@@ -304,6 +378,68 @@ mod tests{
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize,Ordering};
     use tide::map::TerrainMap;
+    #[test]
+    fn spatial_steal_claims_cover_skewed_ranges_without_duplicates(){
+        let offsets=[0usize,0,3,3,7,503,521];
+        for width in [8,16,32,64,128]{
+            let cursors:Vec<_>=offsets[..offsets.len()-1].iter()
+                .map(|&start|ClaimCursor(AtomicUsize::new(start))).collect();
+            let visits:Vec<_>=(0..521).map(|_|AtomicUsize::new(0)).collect();
+            std::thread::scope(|scope|{
+                for home in 0..cursors.len(){
+                    let cursors=&cursors;
+                    let visits=&visits;
+                    let offsets=&offsets;
+                    scope.spawn(move||{
+                        while let Some(range)=next_claim(cursors,offsets,home,width){
+                            assert!(!range.is_empty()&&range.len()<=width);
+                            assert!(offsets.windows(2).any(|w|w[0]<=range.start&&range.end<=w[1]));
+                            for i in range{visits[i].fetch_add(1,Ordering::Relaxed);}
+                        }
+                    });
+                }
+            });
+            assert!(visits.iter().all(|v|v.load(Ordering::Relaxed)==1));
+            for (i,cursor) in cursors.iter().enumerate(){
+                assert_eq!(cursor.0.load(Ordering::Relaxed),offsets[i+1]);
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_spatial_rebalances_before_periodic_tick_and_visits_once(){
+        let mut w=World::new(42,TerrainMap::open());
+        let mut plan=SpatialWorkers::new(8);
+        plan.partition=Partition::Minimax;
+        plan.adaptive=true;
+        plan.steal_batch=16;
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(||{
+            plan.prepare(&w.players,&w.views,0,4);
+            let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+            for i in 0..128u32{
+                w.join(i+1,peer.clone(),format!("A{i}"));
+                let p=w.players[i as usize].as_mut().unwrap();
+                p.x=5000.;p.y=5000.;
+            }
+            // The initial empty publication left all cuts at END.
+            // Rebalance immediately rather than wait for tick 8.
+            plan.prepare(&w.players,&w.views,1,4);
+            assert_eq!(plan.offsets,[0,32,64,96,128]);
+            let visits:Vec<_>=(0..128).map(|_|AtomicUsize::new(0)).collect();
+            let finishes=AtomicUsize::new(0);
+            for _ in 0..2{
+                let totals=plan.run(&mut w.views,&|slot,_|{
+                    visits[slot].fetch_add(1,Ordering::Relaxed);
+                    (1,1)
+                },&||{finishes.fetch_add(1,Ordering::Relaxed);});
+                assert_eq!(totals,(128,128));
+            }
+            assert!(visits.iter().all(|v|v.load(Ordering::Relaxed)==2));
+            assert_eq!(finishes.load(Ordering::Relaxed),8);
+        });
+    }
+
     #[test]
     fn minimax_spatial_partition_matches_exhaustive_small_oracle(){
         // Enumerate every contiguous cut, including empty owners.
