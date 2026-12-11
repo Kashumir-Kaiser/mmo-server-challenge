@@ -11,9 +11,9 @@ const MIN_BULK_ROWS:usize=8;
 // Exact-position geometry is valuable only when multiple viewers reuse it.
 // Bound preparation, snapshot memory and per-publication representative count.
 const MIN_EXACT_VIEWERS:usize=4;
-const MAX_EXACT_PLANS:usize=256;
-const MAX_EXACT_BLOCKS:usize=262_144;
-const MAX_EXACT_OFFSETS:usize=262_144;
+const MAX_EXACT_PLANS:usize=128;
+const MAX_EXACT_BLOCKS:usize=65_536;
+const MAX_EXACT_OFFSETS:usize=65_536;
 // Prefix bytes are per immutable publication and bounded even for
 // adversarially crowded configurations.
 const MAX_COMMON_PREFIX_BYTES:usize=8*1024*1024;
@@ -22,6 +22,7 @@ const MIN_GROUP_VIEWERS:usize=16;
 const MAX_GROUP_PLANS:usize=256;
 const MAX_GROUP_BLOCKS:usize=262_144;
 const MAX_GROUP_OFFSETS:usize=262_144;
+const MAX_GROUP_PREP_LANES:usize=131_072;
 
 pub(super) struct TileThreshold(pub(super) usize);
 impl Default for TileThreshold {
@@ -513,11 +514,22 @@ impl Grid {
     fn prepare_grouped_tile_masks(&self,c:&mut TileCache,due:usize){
         c.group_plans.clear();c.group_offsets.clear();c.group_blocks.clear();
         let mut chosen=0usize;
+        let mut prepared_lanes=0usize;
         for plan in c.plans.iter().copied(){
             if chosen>=MAX_GROUP_PLANS{break;}
             if plan.extent.count<MIN_GROUP_VIEWERS{continue;}
             let pair_count=plan.range.end-plan.range.start;
             if pair_count+1>MAX_GROUP_OFFSETS.saturating_sub(c.group_offsets.len()){continue;}
+            let potential=c.pairs[plan.range.start..plan.range.end].iter()
+                .filter(|pair|pair.class==Class::Mixed)
+                .map(|pair|{
+                    let t=c.subjects[pair.tile as usize];
+                    t.end-t.start
+                }).sum::<usize>();
+            if potential<64{continue;}
+            if potential>MAX_GROUP_PREP_LANES.saturating_sub(prepared_lanes){break;}
+            // Charge even rejected plans: CPU preparation has already run.
+            prepared_lanes+=potential;
             let offset_start=c.group_offsets.len();
             let block_start=c.group_blocks.len();
             let mut mixed_lanes=0usize;
@@ -1224,4 +1236,28 @@ mod tests{
         }
         assert!(seen.into_iter().all(|s|s));
     }
+    #[test]
+    fn grouped_fringe_masks_match_exact_native_geometry(){
+        let mut grid=Grid::default();
+        grid.xs=vec![100.25,100.75,145.,149.5,150.5,151.,152.,154.5,
+                     155.,155.5,248.,249.,250.5,253.,255.,256.];
+        grid.ys=vec![100.;16];
+        let mut extent=ViewerExtent::new(100.25,100.);
+        extent.add(100.75,100.);
+        for (phase,tick,r2) in [(0u8,0u32,24025.0f32),(1u8,0u32,2500.0)]{
+            let block=GeometryBlock{
+                base:0,len:16,phase,outer:0,entry:0,use_group:false
+            };
+            let group=GroupBlock::classify(block,false,extent,
+                &grid.xs,&grid.ys,r2);
+            for vx in [100.25f32,100.5,100.75]{
+                let got=group.resolve(&grid,vx,100.,tick);
+                let expected=grid.kernel.masks(&grid.xs,&grid.ys,vx,100.,r2);
+                assert_eq!((got.outer,got.entry),expected,
+                    "phase={phase} x={vx} uncertain={}",group.uncertain);
+            }
+        }
+    }
+
+
 }

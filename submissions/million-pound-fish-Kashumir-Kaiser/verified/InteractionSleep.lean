@@ -285,8 +285,7 @@ theorem core_only_trace_never_wakes (s : Nat) (trace : List CoreOnlyInput) :
   induction trace generalizing s with
   | nil => rfl
   | cons h t ih =>
-    simp [List.foldl_cons, dormantInput]
-    exact ih s
+    simpa [List.foldl, dormantInput] using ih s
 
 structure SparseDependency where
   sourceActive : Bool
