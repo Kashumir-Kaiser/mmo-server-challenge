@@ -18,6 +18,8 @@ use tide::{
 };
 
 mod spatial_workers;
+mod port_phase;
+use port_phase::PortPhase;
 pub(crate) mod spatial_index;
 use spatial_workers::SpatialWorkers;
 use spatial_index::SpatialIndex;
@@ -250,14 +252,14 @@ fn step_cached_tile(tile:&mut crate::movement::MoveTile,rows:&mut[Option<Player>
 // Weighted splits preserve contiguous ownership and require no unsafe
 // aliasing, job queue locks or per-viewer task allocation.
 #[derive(Clone,Copy,Debug)]
-enum FanoutMode { Rayon, Fine, Weighted, Spatial, Affine, AffineBalanced, SpatialOwned }
+enum FanoutMode { Rayon, Fine, Weighted, Spatial, Affine, AffineBalanced, SpatialOwned, PortPhase }
 impl Default for FanoutMode {
     fn default()->Self {
         match std::env::var("TIDE_FANOUT").as_deref().unwrap_or("rayon") {
             "rayon"=>Self::Rayon,"fine"=>Self::Fine,"weighted"=>Self::Weighted,"spatial"=>Self::Spatial,
             "affine"=>Self::Affine,"affine-balanced"=>Self::AffineBalanced,
-            "spatial-owned"=>Self::SpatialOwned,
-            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine, weighted, spatial, affine, affine-balanced or spatial-owned"),
+            "spatial-owned"=>Self::SpatialOwned,"port-phase"=>Self::PortPhase,
+            value=>panic!("unknown TIDE_FANOUT={value}; use rayon, fine, weighted, spatial, affine, affine-balanced, spatial-owned or port-phase"),
         }
     }
 }
@@ -737,6 +739,7 @@ pub struct World {
     fanout_prefix: Vec<u64>,
     affine_plan:AffinePlan,
     spatial_workers:SpatialWorkers,
+    port_phase:PortPhase,
     big: HotspotPath,
     grid: Grid,
     fish: Worker,
@@ -830,6 +833,7 @@ impl World {
             fanout_prefix:Vec::new(),
             affine_plan,
             spatial_workers,
+            port_phase:PortPhase::default(),
             big,
             grid,
             fish: Worker::new(
@@ -889,6 +893,10 @@ impl World {
         if self.simd_movement&&self.sim_iteration.persistent() {
             self.motion_tiles.ensure(slot);self.motion_tiles.clear(slot);
         }
+        if matches!(self.fanout_mode,FanoutMode::PortPhase){
+            let Peer::Udp(session)=&peer else{panic!("port-phase requires UDP")};
+            self.port_phase.join(slot,session.sock);
+        }
         self.cold[slot]=Some(PlayerCold{name,shared:peer,use_total:0,last_use:None,chat_attempt:None});
         self.players[slot] = Some(Player {
             id,
@@ -922,6 +930,7 @@ impl World {
                     if let Some(spatial)=self.spatial_index.as_mut(){spatial.close(slot);}
                     let p = self.players[slot].take().unwrap();
                     self.cold[slot].take().expect("live cold row");
+                    if matches!(self.fanout_mode,FanoutMode::PortPhase){self.port_phase.close(slot);}
                     self.ids.remove(&p.id);
                     self.grid.survey_retire(p.id,self.tick);
                     self.fish.push(Input::Disconnect(p.id));
@@ -1304,7 +1313,7 @@ impl World {
                         v.work_hint.saturating_mul(3).saturating_add(cost)/4
                     };
                 }
-                if sample_tick && !matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned) { mark_finish(); }
+                if sample_tick && !matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) { mark_finish(); }
                 (bytes,candidates)
         };
         let totals=match mode {
@@ -1313,6 +1322,10 @@ impl World {
             FanoutMode::Fine=>self.views.par_iter_mut().with_max_len(32).enumerate()
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
             FanoutMode::Spatial=>spatial_fanout(players,&mut self.views,&process),
+            FanoutMode::PortPhase=>{
+                self.port_phase.prepare(players,tick);
+                self.port_phase.run(&mut self.views,tick,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
+            }
             FanoutMode::SpatialOwned=>{
                 if let Some(spatial)=self.spatial_index.as_ref(){
                     self.spatial_workers.prepare_indexed(players,&self.views,tick,rayon::current_num_threads(),spatial);
@@ -1349,7 +1362,7 @@ impl World {
             }
         };
         let flush_start = sample_tick.then(Instant::now);
-        if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned) {
+        if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) {
             crate::udp::finish_affine_tick(stats);
         }else{crate::udp::flush_workers(stats);}
         if let (Some(wait), Some(flush)) = (previous_wait, flush_start) {

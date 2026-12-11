@@ -3468,6 +3468,12 @@ impl Tx {
 
 /// Flush only the current producer. Affine broadcast calls this on each
 /// actual Rayon worker before the joined fan-out completes.
+pub(crate) fn flush_current_port(port:usize,stats:&NetStats) {
+    // The port-phase fanout assigns one exclusive producer to each socket.
+    // Flush before taking another port; no asynchronous owner transfer.
+    debug_assert_eq!(async_senders(),0);
+    TX.with(|tx|tx.borrow_mut().flush_one(port,stats));
+}
 pub(crate) fn flush_current_worker(stats:&NetStats) {
     TX.with(|tx|tx.borrow_mut().flush_all(stats));
 }

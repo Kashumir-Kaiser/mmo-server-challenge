@@ -274,6 +274,9 @@ fn main() {
         .map(|s| s.parse().expect("senders must be a nonnegative integer"))
         .unwrap_or(0);
 
+    if std::env::var("TIDE_FANOUT").as_deref()==Ok("port-phase") {
+        assert!(udp&&senders==0,"TIDE_FANOUT=port-phase requires UDP and TIDE_SENDERS=0 (or --senders 0)");
+    }
     raise_fd_limit();
     crate::training::init();
     let io_threads=if udp{udp::io_groups(nports as usize)}else{io};
