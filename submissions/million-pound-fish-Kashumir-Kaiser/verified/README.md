@@ -106,3 +106,7 @@ boundary transitions, AOI grouped/quarter predicates, and owned UDP
 packing across reliable-prefix and datagram boundaries. They must be
 run and reviewed locally by the branch owner. No reported throughput,
 p99, or organizer score is implied by these source-level changes.
+
+## Publication-wide temporal certificate
+
+The survey backend packs aligned surviving identities once per publication, reads the old viewer from the aligned coordinates, and hoists the measured near-only guard across every viewer of an age when shift <= 24. Larger shifts keep the existing per-viewer fallback. `history_trace_refines` models membership induction, and `shared_survey_guard` justifies hoisting the existing guard. Native f32/identity and byte-level refinement remain separate obligations. Existing presets are unchanged.
