@@ -34,6 +34,13 @@ pub(super) struct Layout {
     pub(super) total:usize,
 }
 impl Layout {
+    // Exercise synchronous scatter descriptor plumbing on loopback
+    // without requiring kernel GSO support or relaxing production admission.
+    #[cfg(test)]
+    pub(super) fn test_single(count:usize,tail:&[u8])->Self{
+        assert!(count>0&&DATA_HDR+STATE_HEADER+RECORD*count+tail.len()<=DGRAM_MAX);
+        Self{count,segs:1,total:DATA_HDR+STATE_HEADER+RECORD*count+tail.len()}
+    }
     pub(super) fn new(count:usize,runs:&[Range<usize>],tail:&[u8])->Option<Self>{
         if runs.len()>MAX_RUNS{return None;}
         Self::for_count(count,tail)
