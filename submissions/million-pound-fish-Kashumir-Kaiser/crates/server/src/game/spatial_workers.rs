@@ -13,6 +13,59 @@ impl Job{
 }
 const END:(u32,usize)=(u32::MAX,usize::MAX);
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Partition{Nearest,Minimax}
+impl Partition{
+    fn configured()->Self{
+        match std::env::var("TIDE_FAN_SPATIAL_PARTITION").as_deref().unwrap_or("nearest"){
+            "nearest"=>Self::Nearest,"minimax"=>Self::Minimax,
+            v=>panic!("unknown TIDE_FAN_SPATIAL_PARTITION={v}; use nearest or minimax"),
+        }
+    }
+}
+
+// Farthest feasible prefix endpoint. The prefix is nondecreasing;
+// binary search avoids scanning all N jobs for every tested capacity.
+fn greedy_end(prefix:&[u64],start:usize,limit:u64)->usize{
+    let cap=prefix[start].saturating_add(limit);
+    prefix.partition_point(|&sum|sum<=cap)-1
+}
+fn feasible(prefix:&[u64],workers:usize,limit:u64)->bool{
+    let n=prefix.len()-1;
+    let mut start=0;
+    for _ in 0..workers{
+        if start==n{return true;}
+        let end=greedy_end(prefix,start,limit);
+        if end==start{return false;}
+        start=end;
+    }
+    start==n
+}
+
+// Exact minimum of the maximum contiguous estimated load, with at
+// most workers nonempty ranges. Empty ranges are valid owners too.
+// O(N + workers * log(N) * log(total)) time, O(workers) output storage.
+// The previous feasible partition provides an upper bound.
+fn minimax_offsets(prefix:&[u64],workers:usize,upper:u64,out:&mut Vec<usize>)->u64{
+    assert!(workers>0&&!prefix.is_empty());
+    let total=*prefix.last().unwrap();
+    let largest=prefix.windows(2).map(|w|w[1]-w[0]).max().unwrap_or(0);
+    let mut lo=largest.max(total.div_ceil(workers as u64));
+    let mut hi=upper.min(total);
+    debug_assert!(lo<=hi&&feasible(prefix,workers,hi));
+    while lo<hi{
+        let mid=lo+(hi-lo)/2;
+        if feasible(prefix,workers,mid){hi=mid;}else{lo=mid+1;}
+    }
+    out.clear();out.push(0);
+    for _ in 0..workers{
+        let start=*out.last().unwrap();
+        out.push(greedy_end(prefix,start,lo));
+    }
+    debug_assert_eq!(out.last().copied(),Some(prefix.len()-1));
+    lo
+}
+
 fn radix(input:&[Job],output:&mut[Job],shift:usize){
     debug_assert_eq!(input.len(),output.len());
     let mut next=[0usize;RADIX];
@@ -27,6 +80,7 @@ fn radix(input:&[Job],output:&mut[Job],shift:usize){
 
 pub(super) struct SpatialWorkers{
     interval:u32,
+    partition:Partition,
     workers:usize,
     keys:Vec<u32>,
     indexed_epoch:Option<u64>,
@@ -45,12 +99,14 @@ impl Default for SpatialWorkers{
         let interval=std::env::var("TIDE_FAN_SPATIAL_REBALANCE").ok().map(|v|v.parse::<u32>()
             .expect("TIDE_FAN_SPATIAL_REBALANCE integer")).unwrap_or(8);
         assert!(matches!(interval,4|8|16|32),"TIDE_FAN_SPATIAL_REBALANCE must be 4,8,16 or 32");
-        Self::new(interval)
+        let mut plan=Self::new(interval);
+        plan.partition=Partition::configured();
+        plan
     }
 }
 impl SpatialWorkers{
     fn new(interval:u32)->Self{
-        Self{interval,workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
+        Self{interval,partition:Partition::Nearest,workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
             cuts:Vec::new(),offsets:Vec::new(),prefix:Vec::new(),proposed:Vec::new(),
             proposed_offsets:Vec::new(),
             #[cfg(test)]
@@ -130,6 +186,21 @@ impl SpatialWorkers{
         if workers==1||self.jobs.is_empty(){return;}
         let ideal=total.div_ceil(workers as u64);
         let old=Self::max_load(&self.prefix,&self.offsets);
+        if self.partition==Partition::Minimax{
+            // Skip even the search if the average lower bound is met.
+            if !reset&&old==ideal{return;}
+            let best=minimax_offsets(&self.prefix,workers,old,&mut self.proposed_offsets);
+            if reset||best<old{
+                self.proposed.clear();
+                self.proposed.extend(self.proposed_offsets[1..workers].iter()
+                    .map(|&pos|self.jobs.get(pos).map_or(END,|j|j.order())));
+                debug_assert_eq!(Self::max_load(&self.prefix,&self.proposed_offsets),best);
+                std::mem::swap(&mut self.cuts,&mut self.proposed);
+                std::mem::swap(&mut self.offsets,&mut self.proposed_offsets);
+            }
+            // Retain the existing assignment on ties; no pointless migration.
+            return;
+        }
         if !reset&&old<=ideal.saturating_add(ideal/4){return;}
         // Contiguous ranges preserve spatial locality; a dense cell
         // can still be split by stable ascending slot order. Pick the
@@ -194,6 +265,50 @@ mod tests{
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize,Ordering};
     use tide::map::TerrainMap;
+    #[test]
+    fn minimax_spatial_partition_matches_exhaustive_small_oracle(){
+        // Enumerate every contiguous cut, including empty owners.
+        fn oracle(prefix:&[u64],start:usize,workers:usize)->u64{
+            let n=prefix.len()-1;
+            if workers==1{return prefix[n]-prefix[start];}
+            (start..=n).map(|end|(prefix[end]-prefix[start]).max(
+                oracle(prefix,end,workers-1))).min().unwrap()
+        }
+        for n in 0..=6usize{
+            for code in 0..3usize.pow(n as u32){
+                let mut c=code;
+                let mut prefix=vec![0u64];
+                for _ in 0..n{
+                    let next=*prefix.last().unwrap()+(c%3+1) as u64;
+                    prefix.push(next);c/=3;
+                }
+                let total=*prefix.last().unwrap();
+                for workers in 1..=5{
+                    let mut offsets=Vec::new();
+                    let best=minimax_offsets(&prefix,workers,total,&mut offsets);
+                    assert_eq!(best,oracle(&prefix,0,workers));
+                    assert_eq!(offsets.len(),workers+1);
+                    assert_eq!(offsets[0],0);
+                    assert_eq!(*offsets.last().unwrap(),n);
+                    assert!(offsets.windows(2).all(|w|w[0]<=w[1]));
+                    assert_eq!(SpatialWorkers::max_load(&prefix,&offsets),best);
+                    assert!(feasible(&prefix,workers,best));
+                    if best>0{assert!(!feasible(&prefix,workers,best-1));}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minimax_spatial_partition_handles_saturation_and_existing_upper_bound(){
+        let prefix=[0,1,u64::MAX-1,u64::MAX,u64::MAX];
+        let mut offsets=Vec::new();
+        let best=minimax_offsets(&prefix,3,u64::MAX,&mut offsets);
+        assert_eq!(best,u64::MAX-2);
+        assert_eq!(minimax_offsets(&prefix,3,best,&mut offsets),best);
+        assert_eq!(SpatialWorkers::max_load(&prefix,&offsets),best);
+    }
+
     #[test]
     fn spatial_owned_radix_matches_stable_morton_order(){
         let mut rng=tide::rng::SplitMix64(7821);
