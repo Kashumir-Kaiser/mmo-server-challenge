@@ -293,6 +293,25 @@ impl AxisTable {
         }
         table
     }
+    // A spatial journal already owns the previous base cell. Validate
+    // its exact rounded-division interval before computing a fresh key.
+    // This path is independent of the movement/collision certificate:
+    // stale hints and teleports always fall back to the reference cell
+    // function, and non-finite inputs cannot satisfy both comparisons.
+    #[inline]
+    pub(crate) fn spatial_cell(&self,key:u32,x:f32,y:f32)->u32{
+        let k=key as usize;
+        if k<GRID*GRID{
+            let row=k/GRID;
+            let col=k%GRID;
+            if self.lower[col]<=x&&x<self.lower[col+1]&&
+                self.lower[row]<=y&&y<self.lower[row+1]{
+                debug_assert_eq!(key,crate::view::base_cell(x,y));
+                return key;
+            }
+        }
+        crate::view::base_cell(x,y)
+    }
     // Exact rounded-division cell thresholds are already available
     // from AxisTable::new. On ordinary movement a coordinate either
     // stays or advances in the commanded direction (including slides
@@ -710,6 +729,32 @@ mod tests {
             }
         }
         assert_eq!(table.locate(0.),0);assert_eq!(table.locate(SIZE),GRID-1);
+    }
+
+    #[test]
+    fn spatial_cell_hint_matches_rounded_grid_including_stale_hints(){
+        let table=AxisTable::new();
+        let mut rng=SplitMix64(0x5639);
+        for c in 1..GRID{
+            let boundary=table.lower[c].to_bits();
+            for bits in boundary-8..=boundary+8{
+                let x=f32::from_bits(bits);
+                let y=f32::from_bits(table.lower[GRID-c].to_bits());
+                let want=crate::view::base_cell(x,y);
+                for hint in [want,want.saturating_sub(1),want+1,
+                    want.saturating_sub(GRID as u32),want+GRID as u32,
+                    rng.below((GRID*GRID) as u32),u32::MAX]{
+                    assert_eq!(table.spatial_cell(hint,x,y),want);
+                }
+            }
+        }
+        for x in [-1.,-0.,0.,SIZE,SIZE+1.,f32::INFINITY,f32::NEG_INFINITY,f32::NAN]{
+            for y in [0.,SIZE,f32::NAN]{
+                let want=crate::view::base_cell(x,y);
+                assert_eq!(table.spatial_cell(want,x,y),want);
+                assert_eq!(table.spatial_cell(u32::MAX,x,y),want);
+            }
+        }
     }
 
     #[test]
