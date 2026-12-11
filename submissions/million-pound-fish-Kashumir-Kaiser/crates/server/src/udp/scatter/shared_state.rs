@@ -25,6 +25,17 @@ const MAX_REPEAT_RUNS:usize=128;
 const MEMO_SLOTS:usize=256;
 const MAX_RECYCLED_FRAMES:usize=BLOCK_SLOTS;
 
+// Only slots transitioning from empty to occupied enter the lists.
+// Replacement of an occupied slot is not another publication event.
+struct DirtyMode(bool);
+impl Default for DirtyMode{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TX_CACHE_DIRTY").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TX_CACHE_DIRTY={v}; use off or on"),
+        })
+    }
+}
 struct ResolveMode(bool);
 impl Default for ResolveMode{
     fn default()->Self{
@@ -244,6 +255,10 @@ pub(in crate::udp) struct Cache{
     plans:Vec<Option<PlanEntry>>,
     keys:Vec<BlockKey>,
     resolve_mode:ResolveMode,
+    dirty_mode:DirtyMode,
+    dirty_entries:Vec<usize>,
+    dirty_plans:Vec<usize>,
+    dirty_memo:Vec<usize>,
     // Indices into this producer's immutable-after-prepare bank.
     // No additional Arc references or raw pointers are retained.
     resolved:Vec<Option<usize>>,
@@ -278,16 +293,33 @@ impl Cache{
         // Release producer-owned complete plans first so unshared frame
         // allocations can become uniquely owned before recycling.
         if self.reuse!=ReuseMode::Persistent{
-            for plan in &mut self.plans{*plan=None;}
+            if self.dirty_mode.0{
+                for slot in self.dirty_plans.drain(..){self.plans[slot]=None;}
+            }else{
+                for plan in &mut self.plans{*plan=None;}
+            }
         }
         self.clear_repeat();
         // Even persistent block reuse must revalidate payloads in the
         // next publication. The whole-plan memo never crosses a stamp.
-        for entry in &mut self.memo{*entry=None;}
+        if self.dirty_mode.0{
+            for slot in self.dirty_memo.drain(..){self.memo[slot]=None;}
+        }else{
+            for entry in &mut self.memo{*entry=None;}
+        }
         self.memo_key=None;self.memo_hit=false;
         if self.reuse!=ReuseMode::Persistent{
-            for entry in &mut self.entries{
-                if let Some(body)=entry.take().and_then(|e|e.body){self.frame_pool.recycle(body);}
+            if self.dirty_mode.0{
+                // Keep the historical ascending slot recycle order. The
+                // lists contain at most BLOCK_SLOTS unique indices.
+                self.dirty_entries.sort_unstable();
+                for slot in self.dirty_entries.drain(..){
+                    if let Some(body)=self.entries[slot].take().and_then(|e|e.body){self.frame_pool.recycle(body);}
+                }
+            }else{
+                for entry in &mut self.entries{
+                    if let Some(body)=entry.take().and_then(|e|e.body){self.frame_pool.recycle(body);}
+                }
             }
         }
         self.private_blocks=0;
@@ -367,7 +399,11 @@ impl Cache{
         entry.body.as_ref()
     }
     fn observe(&mut self,key:BlockKey,records:&[[u8;RECORD]],tick:u32){
-        let slot=&mut self.entries[key.slot()];
+        let index=key.slot();
+        let slot=&mut self.entries[index];
+        if self.dirty_mode.0&&self.reuse!=ReuseMode::Persistent&&slot.is_none(){
+            self.dirty_entries.push(index);
+        }
         if let Some(entry)=slot.as_mut(){
             if entry.key==key{
                 if self.reuse==ReuseMode::Persistent&&entry.checked!=self.epoch{
@@ -499,6 +535,9 @@ impl Cache{
         let blocks=self.keys.iter().enumerate().map(|(i,k)|Arc::clone(self.find_at(i,k).expect("resident frame"))).collect();
         let body=Arc::new(SharedBody{blocks,fresh_headers:self.reuse==ReuseMode::Persistent});
         self.new_plans+=1;
+        if self.dirty_mode.0&&self.reuse!=ReuseMode::Persistent&&self.plans[slot].is_none(){
+            self.dirty_plans.push(slot);
+        }
         self.plans[slot]=Some(PlanEntry{hash,body:Arc::clone(&body)});
         if self.last_count.is_some(){self.last_plan=Some(Arc::clone(&body));}
         Some(body)
@@ -510,7 +549,9 @@ impl Cache{
         if let Some(hash)=self.memo_key.filter(|_|!self.memo_hit){
             debug_assert_eq!(hash,memo_hash(runs,count));
             debug_assert!(runs.len()<=MAX_REPEAT_RUNS);
-            let slot=&mut self.memo[memo_slot(hash)];
+            let index=memo_slot(hash);
+            let slot=&mut self.memo[index];
+            if self.dirty_mode.0&&slot.is_none(){self.dirty_memo.push(index);}
             if let Some(entry)=slot.as_mut(){
                 // Reuse the bounded run allocation on a slot replacement.
                 entry.hash=hash;entry.count=count;entry.runs.clear();
@@ -648,6 +689,53 @@ mod tests{
         cache.end_tick();
         assert!(!cache.prepare(&records,&a,2,count));
         assert_eq!(cache.repeated,1);
+    }
+
+    #[test]
+    fn dirty_cache_cleanup_matches_full_bank_and_retains_no_stale_memo(){
+        let rows:Vec<[u8;RECORD]>=(0..12*FIT).map(|i|[i as u8;RECORD]).collect();
+        for reuse in [ReuseMode::Off,ReuseMode::Repeat,ReuseMode::Persistent]{
+            let mut a=Cache{reuse,dirty_mode:DirtyMode(false),memo_mode:MemoMode(true),
+                resolve_mode:ResolveMode(true),partial:PartialScatter(false),..Cache::default()};
+            let mut b=Cache{reuse,dirty_mode:DirtyMode(true),memo_mode:MemoMode(true),
+                resolve_mode:ResolveMode(true),partial:PartialScatter(false),..Cache::default()};
+            for tick in 1..=4{
+                let hdr=(1,2,tick,3);let t=tail(tick,4);
+                let layout=Layout::for_count(3*FIT,&t).unwrap();
+                for start in [0,0,1,1,0,2,2,1,0]{
+                    let runs=[start*FIT..(start+3)*FIT];
+                    let ready=a.prepare(&rows,&runs,tick,3*FIT);
+                    assert_eq!(ready,b.prepare(&rows,&runs,tick,3*FIT));
+                    assert_eq!(a.sampled_memo_hit(),b.sampled_memo_hit());
+                    if ready{
+                        let aa=a.plan_for(&runs,3*FIT);
+                        let bb=b.plan_for(&runs,3*FIT);
+                        assert_eq!(aa.is_some(),bb.is_some());
+                        if let Some(body)=bb{
+                            let mut plan=CompactPlan::default();
+                            plan.fill_shared(hdr,layout,body,&t);
+                            assert_eq!(plan.materialize(),reference(&rows,&runs,hdr,&t).0);
+                        }
+                    }
+                }
+                assert_eq!(b.dirty_memo.len(),b.memo.iter().filter(|v|v.is_some()).count());
+                if reuse!=ReuseMode::Persistent{
+                    assert_eq!(b.dirty_entries.len(),b.entries.iter().filter(|v|v.is_some()).count());
+                    assert_eq!(b.dirty_plans.len(),b.plans.iter().filter(|v|v.is_some()).count());
+                }
+                a.end_tick();b.end_tick();
+                assert!(b.dirty_entries.is_empty()&&b.dirty_plans.is_empty()&&b.dirty_memo.is_empty());
+                assert!(b.memo.iter().all(Option::is_none));
+                for (x,y) in a.entries.iter().zip(&b.entries){
+                    assert_eq!(x.is_some(),y.is_some());
+                }
+                for (x,y) in a.plans.iter().zip(&b.plans){
+                    assert_eq!(x.is_some(),y.is_some());
+                }
+                // Repeated flushes do not double-release the owners.
+                b.end_tick();
+            }
+        }
     }
 
     #[test]
