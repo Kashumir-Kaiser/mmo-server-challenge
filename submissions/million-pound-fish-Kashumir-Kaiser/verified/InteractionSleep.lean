@@ -272,7 +272,7 @@ These lemmas are conditional specifications of the native guards. A
 first legitimate Act/Chat wakes the Worker, and an incoming dependency
 must still receive Leave/Disconnect once the worker exists. -/
 inductive CoreOnlyInput
-  | hello | move | use | layer
+  | hello | move | coreUse | layer
   deriving DecidableEq, Repr
 
 def dormantInput (state : Nat) (_ : CoreOnlyInput) : Nat := state
