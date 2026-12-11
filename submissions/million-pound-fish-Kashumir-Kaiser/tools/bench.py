@@ -82,6 +82,8 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_PLAN_MEMO": "off",
     "TIDE_TX_HEADER_REUSE": "off",
     "TIDE_TX_FRAME_POOL": "off",
+    "TIDE_TX_SHARED_BODY_POOL": "off",
+    "TIDE_TX_INLINE_LOCAL_POOL": "off",
     "TIDE_TX_REL_META_POOL": "off",
     "TIDE_TX_RESOLVE_ONCE": "off",
     "TIDE_TX_CACHE_DIRTY": "off",
@@ -121,6 +123,8 @@ MODE_VALUES = {
     "TIDE_TX_PLAN_MEMO": {"off", "on"},
     "TIDE_TX_HEADER_REUSE": {"off", "on"},
     "TIDE_TX_FRAME_POOL": {"off", "on"},
+    "TIDE_TX_SHARED_BODY_POOL": {"off", "on"},
+    "TIDE_TX_INLINE_LOCAL_POOL": {"off", "on"},
     "TIDE_TX_REL_META_POOL": {"off", "on"},
     "TIDE_TX_RESOLVE_ONCE": {"off", "on"},
     "TIDE_TX_CACHE_DIRTY": {"off", "on"},
@@ -213,6 +217,9 @@ PROFILES = {
     "threshold-active-no-grouped": {**THRESHOLD, "TIDE_TX_GROUPED_SCATTER": "off"},
     "threshold-active-no-group-shape": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off"},
     "threshold-active-no-hot-plan": {**THRESHOLD, "TIDE_TX_PLAN_HOT_REUSE": "off"},
+    "threshold-active-no-body-pool": {**THRESHOLD, "TIDE_TX_SHARED_BODY_POOL": "off"},
+    "threshold-active-small-inline-pool": {**THRESHOLD, "TIDE_TX_INLINE_LOCAL_POOL": "off"},
+    "threshold-active-old-owner-pools": {**THRESHOLD, "TIDE_TX_SHARED_BODY_POOL": "off", "TIDE_TX_INLINE_LOCAL_POOL": "off"},
     "threshold-active-old-plan-metadata": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off", "TIDE_TX_PLAN_HOT_REUSE": "off"},
     "threshold-active-no-steal": {**THRESHOLD, "TIDE_FAN_SPATIAL_STEAL": "0"},
     "threshold-active-count-steal": {**THRESHOLD, "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
@@ -997,6 +1004,8 @@ def self_test():
     assert THRESHOLD["TIDE_TX_GROUPED_SCATTER"] == "on"
     assert THRESHOLD["TIDE_TX_GROUP_SHAPE_REUSE"] == "on"
     assert THRESHOLD["TIDE_TX_PLAN_HOT_REUSE"] == "on"
+    assert THRESHOLD["TIDE_TX_SHARED_BODY_POOL"] == "on"
+    assert THRESHOLD["TIDE_TX_INLINE_LOCAL_POOL"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_DELTA"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_ADAPTIVE"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_STEAL"] == "32"
