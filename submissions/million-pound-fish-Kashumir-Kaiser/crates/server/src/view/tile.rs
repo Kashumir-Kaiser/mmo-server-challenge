@@ -452,7 +452,16 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
-    pub(crate) fn tile_representatives_name(&self)->&'static str{RepresentativeMode::configured().name()}
+    fn effective_tile_representatives(&self)->RepresentativeMode{
+        if self.view_reuse==super::reuse::Mode::Partial {
+            RepresentativeMode::Off
+        }else{
+            RepresentativeMode::configured()
+        }
+    }
+    pub(crate) fn tile_representatives_name(&self)->&'static str{
+        self.effective_tile_representatives().name()
+    }
     pub(crate) fn tile_subgroup_name(&self)->&'static str{if split_groups_enabled(){"auto"}else{"off"}}
     pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
     pub(crate) fn tile_state_order_name(&self)->&'static str{if self.tile_state_order.0{"common-first"}else{"reference"}}
@@ -861,11 +870,7 @@ impl Grid {
         // plans on top of that cache does duplicate work and prevents the
         // unchanged-word path from ever being exercised. Keep these
         // alternative geometry engines mutually exclusive.
-        let representatives=if self.view_reuse==super::reuse::Mode::Partial {
-            RepresentativeMode::Off
-        }else{
-            RepresentativeMode::configured()
-        };
+        let representatives=self.effective_tile_representatives();
         if representatives.exact(){self.prepare_exact_tile_masks(&mut c,due);}
         if representatives.grouped(){self.prepare_grouped_tile_masks(&mut c,due);}
         if sampled{
