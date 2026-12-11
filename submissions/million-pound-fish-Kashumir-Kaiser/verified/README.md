@@ -69,8 +69,9 @@ direct Rust audit separately:
 
     cargo test --release -p tide-server native_binary32_exhaustive -- --ignored
 
-The default verify-core.sh now includes the sampled C audit and both
-Lean files; passing --exhaustive selects the exhaustive C audit.
+The default verify-core.sh includes the sampled C audit and all three
+Lean theorem files; passing --exhaustive selects the exhaustive coordinate
+C audit.
 
 ## Optimization-branch visibility research
 
@@ -88,8 +89,9 @@ launcher or the default competition settings:
   uncertain lanes use the native exact kernel.
 - `TIDE_TILE_SUBGROUP=off|auto` (default `auto`).
   This partitions eligible **uncovered** viewers within one tile into
-  disjoint quadrants *only after* whole-cell reuse loses the modeled cost
-  comparison. Each subgroup must beat independent exact evaluation.
+  disjoint quadrants when their combined modeled cost can beat both
+  whole-cell reuse and independent exact evaluation. Lower-bound pruning,
+  resident plan/offset/block limits, and preparation caps bound the search.
 - Both caches retain independent viewer identity, INFO/LEAVE processing,
   reliable history, phase scheduling, and own-player exclusions. The
   snapshot is immutable during fanout, and all caches are discarded or
@@ -110,3 +112,47 @@ p99, or organizer score is implied by these source-level changes.
 ## Publication-wide temporal certificate
 
 The survey backend packs aligned surviving identities once per publication, reads the old viewer from the aligned coordinates, and hoists the measured near-only guard across every viewer of an age when shift <= 24. Larger shifts keep the existing per-viewer fallback. `history_trace_refines` models membership induction, and `shared_survey_guard` justifies hoisting the existing guard. Native f32/identity and byte-level refinement remain separate obligations. Existing presets are unchanged.
+
+## Additional refinement and bounded runtime shortcuts
+
+The research branch now has the following additional theorem sources
+and reference tests. These are intended for local verification; a commit
+does not establish a successful Lean kernel check or a passing Rust test.
+
+- `InteractionSleep.lean`: inductive journal completeness, uniqueness
+  of changed-slot membership, epoch rejection, exact retained-first
+  sparse span merge, and lexicographic key/identity order.
+  `view.rs` uses upper-bound searches and bulk copies for sparse mover
+  sets (at most 128 movers and at least 32 retained rows per mover);
+  the original linear merge handles dense changes.
+- `Fanout.lean`: bit-vector (32-bit) resend age wrap and signed AVX2
+  comparison equivalence; minimum-deadline soundness under ACK prefix
+  removal; due suffix equivalence and monotonic, clamped cumulative ACKs.
+  These are word-level and abstract queue proofs, not a proof of native
+  atomics or a new protocol for wrapping reliable sequence numbers.
+- `NativeBounds.lean`: finite binary32 dyadic magnitude decoding,
+  normalization of a 24-bit significand, representable signed coarse
+  grid witnesses, nearest-rounding monotonicity and error bounds,
+  and a six-unit movement envelope derived from those bounds. The
+  nearest-rounding interface remains a premise about native arithmetic.
+  This does not formally verify LLVM, arbitrary floating point flags,
+  normalization, or the complete Rust/SIMD implementation.
+- `movement.rs` / `game/spatial_index.rs`: when a horizon is absent,
+  exact validated rounded-division thresholds can certify that the
+  current coordinate remains in its cached cell, without two new
+  coordinate divisions. Failed checks use the original cell function.
+- `check_native.c`: independent finite-format decoding and sampled
+  movement rounding and temporal AOI pair checks, in addition to the
+  existing coordinate pass. The extra pair audit is bounded even in
+  exhaustive-coordinate mode; it is not exhaustive over operand pairs.
+- `udp/scatter.rs`: reliable prefix scatter reuses the immutable
+  queued STATE snapshot, with exact reference fallback for oversized
+  or fragmented snapshots. The authoritative reliable prefix is still
+  copied. The current admission requires the existing queued-scatter
+  snapshot path, and avoids recipient-side STATE copies, not kernel
+  copying or network bytes. `udp.rs` shares one quiet scan across the
+  scatter candidates and retains a conservative resend deadline.
+
+All operating presets, launchers, and deployment settings remain
+unchanged. The local owner should run the ordinary and competition-feature
+Cargo suites and `sh tools/verify-core.sh` before benchmarking.
