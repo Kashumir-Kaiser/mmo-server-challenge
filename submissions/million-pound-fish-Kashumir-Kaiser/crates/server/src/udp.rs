@@ -2877,15 +2877,18 @@ enum PacketBuf {
     #[cfg(target_os="linux")]
     Scatter(Box<scatter::OwnedPlan>),
     #[cfg(target_os="linux")]
+    ScatterReliable(Box<scatter::ReliablePlan>),
+    #[cfg(target_os="linux")]
     ScatterCompact(Box<scatter::CompactPlan>),
 }
 impl PacketBuf {
     #[cfg(target_os="linux")]
-    fn is_scatter(&self)->bool{matches!(self,Self::Scatter(_)|Self::ScatterCompact(_))}
+    fn is_scatter(&self)->bool{matches!(self,Self::Scatter(_)|Self::ScatterCompact(_)|Self::ScatterReliable(_))}
     #[cfg(target_os="linux")]
     fn materialize_scatter(&self)->Option<Vec<u8>>{
         match self{
             Self::Scatter(plan)=>Some(plan.materialize()),
+            Self::ScatterReliable(plan)=>Some(plan.materialize()),
             Self::ScatterCompact(plan)=>Some(plan.materialize()),
             _=>None,
         }
@@ -2896,7 +2899,7 @@ impl PacketBuf {
             Self::Own(v) => v,
             Self::Shared { bytes,range } => &bytes[range.clone()],
             #[cfg(target_os="linux")]
-            Self::Scatter(_)|Self::ScatterCompact(_)=>unreachable!("scatter is not contiguous"),
+            Self::Scatter(_)|Self::ScatterCompact(_)|Self::ScatterReliable(_)=>unreachable!("scatter is not contiguous"),
         }
     }
     fn recycle(self) -> Option<Vec<u8>> {
@@ -2905,6 +2908,8 @@ impl PacketBuf {
             // Exactly one owner can recover the original allocation, even
             // if chunks are completed concurrently by different workers.
             Self::Shared { bytes,.. } => Arc::into_inner(bytes),
+            #[cfg(target_os="linux")]
+            Self::ScatterReliable(plan)=>Some(plan.into_prefix()),
             #[cfg(target_os="linux")]
             Self::Scatter(_)|Self::ScatterCompact(_)=>None,
         }
@@ -3606,7 +3611,7 @@ impl BatchKinds{
         let mut result=Self::default();
         for o in q {
             match &o.buf{
-                PacketBuf::Scatter(_)=>result.scatter+=1,
+                PacketBuf::Scatter(_)|PacketBuf::ScatterReliable(_)=>result.scatter+=1,
                 PacketBuf::ScatterCompact(_)=>{result.scatter+=1;result.compact+=1;}
                 _=>{}
             }
@@ -3727,6 +3732,7 @@ fn send_chunk_storage<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
             });
             match &o.buf {
                 PacketBuf::Scatter(plan)=>plan.parts(emit),
+                PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
                 PacketBuf::ScatterCompact(plan)=>plan.parts(header_iter.next().expect("compact headers"),emit),
                 _=>continue,
             }
@@ -4769,6 +4775,23 @@ pub(crate) fn send_tick(
         // All reliable bytes and sequence/ack state are now copied into
         // the owned packer. STATE and tail use immutable tick data only.
         // In the experimental path RX can progress during the large copy.
+        #[cfg(target_os="linux")]
+        if let Some(snapshot)=queued_snapshot {
+            if options.queued_scatter {
+                // The same authoritative reliable prefix is already
+                // encoded. Admission does not modify it on failure.
+                if let Some(plan)=scatter::ReliablePlan::new(&mut pk,snapshot,runs,tick,state_count,unrel){
+                    drop(st);
+                    let total=plan.total as u64;
+                    let segs=plan.segs;
+                    if sampled {
+                        eprintln!("udp_pack_sample tick={tick} session={} path=reliable_scatter state_records={state_count} datagrams={segs} contiguous_bytes_written={}",s.id,plan.prefix_bytes());
+                    }
+                    tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterReliable(Box::new(plan)),segs),stats);
+                    return total;
+                }
+            }
+        }
         let (buf,segs)=if options.early_unlock {
             drop(st);
             pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix)
