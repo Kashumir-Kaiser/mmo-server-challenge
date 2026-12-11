@@ -1,7 +1,8 @@
 //! Inline scatter/gather for dense, steady-state snapshots. Borrow the
 //! immutable grid for one synchronous sendmsg; never queue borrowed data
 //! beyond the tick. Exact same segment packing as Packer with no reliable
-//! prefix. Fragmented, oversized and reliable snapshots use Packer.
+//! prefix. ReliablePlan retains a Packer-produced prefix and shares the
+//! immutable STATE rows. Oversized or too fragmented plans use Packer.
 use super::*;
 use std::{mem::size_of,os::fd::AsRawFd,ops::Range,ptr};
 
@@ -232,6 +233,124 @@ impl OwnedPlan {
     }
 }
 
+// Reliable frames are still encoded once by the authoritative Packer.
+// Its completed segments and last partial segment become one owned
+// prefix. The rest of the message references the immutable STATE
+// snapshot, small private headers, static padding and a private tail.
+// No raw pointers are retained; sender-side descriptors borrow this
+// owner only for the duration of the synchronous sendmmsg call.
+struct ReliableSegment {
+    header:[u8;DATA_HDR+STATE_HEADER],
+    header_len:usize,
+    count:usize,
+    pad:usize,
+}
+pub(super) struct ReliablePlan {
+    prefix:Vec<u8>,
+    records:Arc<Vec<[u8;RECORD]>>,
+    runs:Vec<Range<usize>>,
+    segments:Vec<ReliableSegment>,
+    tail:[u8;QUEUED_TAIL],
+    tail_len:usize,
+    pub(super) segs:usize,
+    pub(super) total:usize,
+}
+impl ReliablePlan {
+    // On failure the Packer remains byte-for-byte untouched, including
+    // its reliable frontier. No resend bookkeeping is repeated.
+    pub(super) fn new(pk:&mut Packer,records:&Arc<Vec<[u8;RECORD]>>,
+                      runs:&[Range<usize>],tick:u32,count:usize,tail:&[u8])->Option<Self>{
+        if count<MIN_RECORDS||count>MAX_SEGS*FIT||runs.len()>MAX_IOVS||
+            (pk.n==0&&pk.segs==1)||pk.segs==0||pk.segs>MAX_SEGS||
+            tail.len()<3||tail.len()>QUEUED_TAIL||
+            tail[2]!=tide::proto::S_TICK_END||
+            2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return None;}
+        if pk.start!=(pk.segs-1)*DGRAM_MAX||pk.nrel_at!=pk.start+DATA_HDR-2{return None;}
+        let used=pk.buf.len().checked_sub(pk.start)?;
+        if !(DATA_HDR..=DGRAM_MAX).contains(&used){return None;}
+        let mut rows=0usize;
+        let mut nonempty=0usize;
+        for r in runs{
+            if r.start>r.end||r.end>records.len(){return None;}
+            rows=rows.checked_add(r.len())?;
+            nonempty+=usize::from(!r.is_empty());
+        }
+        if rows!=count{return None;}
+
+        let mut remaining=count;
+        let mut index=pk.segs-1;
+        let mut segments=Vec::with_capacity(count.div_ceil(FIT)+2);
+        let total=loop{
+            let first=index==pk.segs-1;
+            let used=if first{used}else{DATA_HDR};
+            let room=DGRAM_MAX-used;
+            let n=remaining.min(room.saturating_sub(STATE_HEADER)/RECORD);
+            let mut header=[0u8;DATA_HDR+STATE_HEADER];
+            let mut len=if first{0}else{DATA_HDR};
+            if !first{
+                header[..DATA_HDR].copy_from_slice(&pk.header);
+                header[17]=index as u8;
+            }
+            if n!=0{
+                header[len..len+2].copy_from_slice(&((7+RECORD*n) as u16).to_le_bytes());
+                header[len+2]=tide::proto::S_STATE;
+                header[len+3..len+7].copy_from_slice(&tick.to_le_bytes());
+                header[len+7..len+9].copy_from_slice(&(n as u16).to_le_bytes());
+                len+=STATE_HEADER;
+            }
+            remaining-=n;
+            let occupied=used+if n!=0{STATE_HEADER+RECORD*n}else{0};
+            let done=remaining==0&&tail.len()<=DGRAM_MAX-occupied;
+            let pad=if done{0}else{DGRAM_MAX-occupied};
+            segments.push(ReliableSegment{header,header_len:len,count:n,pad});
+            if done{break index*DGRAM_MAX+occupied+tail.len();}
+            index+=1;
+            if index>=MAX_SEGS{return None;}
+        };
+        let segs=index+1;
+        // At most one header and padding per generated segment, one
+        // record span per run plus every intervening segment boundary,
+        // and one prefix and tail. Check before taking ownership.
+        if 3*segs+nonempty+2>MAX_IOVS{return None;}
+        for seg in segments.iter_mut().skip(1){seg.header[NSEG_AT]=segs as u8;}
+        let mut prefix=std::mem::take(&mut pk.buf);
+        set_nrel(&mut prefix,pk.nrel_at,pk.n);
+        for i in 0..pk.segs{prefix[i*DGRAM_MAX+NSEG_AT]=segs as u8;}
+        let mut owned_tail=[0;QUEUED_TAIL];
+        owned_tail[..tail.len()].copy_from_slice(tail);
+        Some(Self{prefix,records:Arc::clone(records),
+            runs:runs.iter().filter(|r|!r.is_empty()).cloned().collect(),
+            segments,tail:owned_tail,tail_len:tail.len(),segs,total})
+    }
+    pub(super) fn prefix_bytes(&self)->usize{self.prefix.len()}
+    pub(super) fn into_prefix(self)->Vec<u8>{self.prefix}
+    pub(super) fn parts<'a>(&'a self,mut emit:impl FnMut(&'a[u8])){
+        emit(&self.prefix);
+        let mut spans=self.runs.iter().cloned();
+        let mut run=spans.next();
+        for seg in &self.segments{
+            if seg.header_len!=0{emit(&seg.header[..seg.header_len]);}
+            let mut left=seg.count;
+            while left!=0{
+                let span=run.as_mut().expect("reliable scatter record count");
+                let n=left.min(span.len());
+                emit(self.records[span.start..span.start+n].as_flattened());
+                span.start+=n;left-=n;
+                if std::ops::Range::is_empty(span){run=spans.next();}
+            }
+            if seg.pad!=0{emit(&ZEROES[..seg.pad]);}
+        }
+        debug_assert!(run.is_none());
+        emit(&self.tail[..self.tail_len]);
+    }
+    pub(super) fn materialize(&self)->Vec<u8>{
+        let mut out=Vec::with_capacity(self.total);
+        self.parts(|bytes|out.extend_from_slice(bytes));
+        debug_assert_eq!(out.len(),self.total);
+        out
+    }
+}
+
 // Compact queue metadata: no 40-element segment header/count arrays.
 // Keep full session, ACK, tick and reliable frontier values. The u32
 // range endpoints are used only after checked conversion; otherwise
@@ -311,6 +430,65 @@ impl CompactPlan {
 mod tests {
     use super::*;
     use tide::proto::S_TICK_END;
+    #[test]
+    fn reliable_scatter_matches_reference_at_every_residual_boundary(){
+        let records=Arc::new((0..MAX_SEGS*FIT+32).map(|i|
+            std::array::from_fn(|j|((i*17+j*31)%251) as u8)).collect::<Vec<_>>());
+        let hdr=(11,22,33,44);
+        let mut tail=vec![19,0,S_TICK_END];
+        tail.extend_from_slice(&33u32.to_le_bytes());
+        tail.extend_from_slice(&7u32.to_le_bytes());
+        tail.extend_from_slice(&1f32.to_le_bytes());tail.extend_from_slice(&2f32.to_le_bytes());
+        tail.extend_from_slice(&[0,0]);
+        for room in 0..=DGRAM_MAX-DATA_HDR-REL_HDR-1{
+            for count in [256,3*FIT-1,3*FIT,3*FIT+1,MAX_SEGS*FIT-5]{
+                let runs=[0..count/3,count/3..count/3,count/3+7..count+7];
+                let len=DGRAM_MAX-DATA_HDR-REL_HDR-room;
+                let body=vec![0x6a;len];
+                let mut old=Packer::new(Vec::new(),hdr);
+                let mut new=Packer::new(Vec::new(),hdr);
+                // Every seventh case also contains a completed
+                // reliable-only segment before the partial segment.
+                if room%7==0&&len>16{
+                    let first=vec![0x44;DGRAM_MAX-DATA_HDR-REL_HDR];
+                    old.rel(1,&first);new.rel(1,&first);
+                }
+                old.rel(2,&body);new.rel(2,&body);
+                let before=new.buf.clone();
+                let plan=ReliablePlan::new(&mut new,&records,&runs,hdr.2,count,&tail);
+                old.state_counted(&records,&runs,hdr.2,count,false);old.unrel(&tail);
+                let (expected,segs)=old.finish();
+                if let Some(plan)=plan{
+                    let mut parts=0;
+                    plan.parts(|_|parts+=1);
+                    assert!(parts<=MAX_IOVS);
+                    assert_eq!(plan.segs,segs);
+                    assert_eq!(plan.total,expected.len());
+                    assert_eq!(plan.materialize(),expected,"room={room} count={count}");
+                    assert_eq!(Arc::strong_count(&records),2);
+                    assert_eq!(plan.into_prefix().len(),before.len());
+                    assert_eq!(Arc::strong_count(&records),1);
+                }else{
+                    assert_eq!(new.buf,before);
+                    assert!(segs>MAX_SEGS,"unexpected rejection room={room} count={count}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reliable_scatter_rejects_excess_fragmentation_without_mutation(){
+        let records=Arc::new(vec![[0;RECORD];512]);
+        let hdr=(1,2,3,4);
+        let mut pk=Packer::new(Vec::new(),hdr);
+        pk.rel(1,&[7;12]);
+        let before=pk.buf.clone();
+        let tail=[1,0,S_TICK_END];
+        let runs:Vec<_>=(0..256).map(|i|2*i..2*i+1).collect();
+        assert!(ReliablePlan::new(&mut pk,&records,&runs,hdr.2,256,&tail).is_none());
+        assert_eq!(pk.buf,before);
+    }
+
     #[test]
     fn compact_scatter_matches_full_headers_and_releases_snapshot_on_reset(){
         let records=Arc::new((0..MAX_SEGS*FIT+64).map(|i|
