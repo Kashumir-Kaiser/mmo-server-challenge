@@ -116,6 +116,8 @@ mod tests {
         assert!(map.allowed_at(ABYSS_CENTER.0,ABYSS_CENTER.1,2));
         assert!(!map.allowed_at(ABYSS_CENTER.0,ABYSS_CENTER.1,0));
         assert!(!map.allowed_at(5000.,5000.,2));
+        assert!(map.allowed_at(6762.5,7937.5,1));assert!(map.allowed_at(6762.5,7937.5,2));
+        assert!(!map.is_free(2));
         assert_eq!(islands().len(),4);
         for i in islands() {
             let (x,y,l)=arrival(i.id).unwrap();assert_eq!(l,3);assert_eq!(port_at(x,y,l),Some(i.id));

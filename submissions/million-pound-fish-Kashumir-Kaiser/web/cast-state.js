@@ -2,9 +2,10 @@
 // feedback. Only the server can accept a cast and create a fight.
 import { starterFishingAt,coastalFishingAt } from './world-layout.js';
 import { centralPier } from './central-islands.js';
+import { practiceReefAt } from './depth-ecology.js';
 export const CAST_REPLY_LIMIT=8000;
 export function castAvailability(x,y,layer,moving=false){
-  if(!Number.isFinite(x)||!Number.isFinite(y))return 'location';
+  if(!Number.isFinite(x)||!Number.isFinite(y)||(layer===2&&practiceReefAt(x,y)))return 'location';
   if(layer!==1&&layer!==2&&!(layer===0&&starterFishingAt(x,y))&&!(layer===3&&(centralPier(x,y)||coastalFishingAt(x,y,3))))return 'location';
   return moving?'moving':'ready';
 }

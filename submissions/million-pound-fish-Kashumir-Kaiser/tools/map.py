@@ -11,6 +11,8 @@ RIDGE_PEAKS = [[296,279,12,15],[292,300,12,16],[305,321,11,16],[294,344,13,16],[
 DEPTHS = json.loads((root / 'web' / 'depths.json').read_text())
 ABYSS_X, ABYSS_Y = DEPTHS['center']
 ABYSS_RADIUS = DEPTHS['radius']
+PRACTICE_X, PRACTICE_Y = DEPTHS['practice']['center']
+PRACTICE_RADIUS = DEPTHS['practice']['radius']
 TOWN = json.loads((root / 'web' / 'starter-town.json').read_text())
 BLOCKED = {tuple(c[:2]) for c in TOWN['props'] if c[2] in ('home','cottage','tree','well','stall')} | {tuple(c[:2]) for c in TOWN['forest']}
 TOWN_PROPS = {tuple(c[:2]) for c in TOWN['props']}
@@ -92,7 +94,8 @@ def terrain(x, y):
     if any(x == d['end'] and y == d['row']+1 for d in DOCKS): return 3
     if mainland(x,y):
         return 0 if ridge_height(x,y)>=10 or palm_cell(x,y) else 1
-    return 6 if (x-ABYSS_X)**2+(y-ABYSS_Y)**2 <= ABYSS_RADIUS**2 else 2
+    return 6 if ((x-ABYSS_X)**2+(y-ABYSS_Y)**2 <= ABYSS_RADIUS**2 or
+                 (x-PRACTICE_X)**2+(y-PRACTICE_Y)**2 <= PRACTICE_RADIUS**2) else 2
 
 rows = [''.join(format(terrain(x, y), 'X') for x in range(400)) for y in range(400)]
 # Keep the authored collision/visual masks as the source of truth. Widen
