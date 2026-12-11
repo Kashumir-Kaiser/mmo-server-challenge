@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Static service sites, server-owned survey purchases and provision stock.
 import rules from './taverns.json' with {type:'json'};
 import {FIELD_GROUNDS,groundPosition,groundKnown,groundRequirement,migrationView,migrationLabel} from './field-ui.js';
@@ -21,20 +22,20 @@ export function validFavor(b){
 export function favorState(d,b,m){
  if(!d||!b)return {ready:false,abandon:false,reason:'Reading friendship records…'};
  const [stage,active,count,revision]=b.favor,f=d.favors[stage],mine=active===d.id;
- const reason=!f?'All personal stories completed':!m?.boat?'Earn the skiff license':mine?(count>=f.goal?'Ready to claim':'Complete the fishing favor'):active!==7?'Active favor at '+INNS[active].name:b.standing<f.standing?'Earn '+f.standing+' local standing':'Ready to accept';
- return {stage,active,count,revision,f,ready:reason==='Ready to claim'||reason==='Ready to accept',action:mine?'claim':'accept',abandon:!!m?.boat&&!!f&&mine,reason};
+ const reason=!f?'All personal stories completed':!progressionReady(m)?'Earn the first-catch tutorial':mine?(count>=f.goal?'Ready to claim':'Complete the fishing favor'):active!==7?'Active favor at '+INNS[active].name:b.standing<f.standing?'Earn '+f.standing+' local standing':'Ready to accept';
+ return {stage,active,count,revision,f,ready:reason==='Ready to claim'||reason==='Ready to accept',action:mine?'claim':'accept',abandon:!!progressionReady(m)&&!!f&&mine,reason};
 }
 export function chartState(d,b,m){
  if(!d?.region)return {ready:false,reason:'No survey for starter waters'};
  if(!b)return {ready:false,reason:'Reading inn records…'};
  const c=INN_CHAPTERS[d.region],g=FIELD_GROUNDS[d.region-1],known=groundKnown(g,b.grounds),charted=groundKnown(g,b.charts);
- const reason=known?'Ground discovered':charted?'Survey already owned':!m?.boat?'Earn the skiff license':b.standing<rules.chart_standing?'Earn 3 local standing':(m.cash??0)<c.chart_cost?'Not enough coins':'Purchase permanent survey';
- return {ready:!known&&!charted&&!!m?.boat&&b.standing>=rules.chart_standing&&(m.cash??0)>=c.chart_cost,known,charted,reason};
+ const reason=known?'Ground discovered':charted?'Survey already owned':!progressionReady(m)?'Earn the first-catch tutorial':b.standing<rules.chart_standing?'Earn 3 local standing':(m.cash??0)<c.chart_cost?'Not enough coins':'Purchase permanent survey';
+ return {ready:!known&&!charted&&!!progressionReady(m)&&b.standing>=rules.chart_standing&&(m.cash??0)>=c.chart_cost,known,charted,reason};
 }
 export function mealState(d,b,m,stock){
  if(!b||!d)return {ready:false,reason:'Reading inn records…'};
  const p=INN_CHAPTERS[d.region].meal;
- const reason=b.served?'Already served this window':!m?.boat?'Earn the skiff license':(m.kit?.[3]??0)<p.rank?'Requires cultivation rank '+(p.rank+1):(m.cash??0)<p.coins?'Not enough coins':!validStock(stock)?'Synchronizing supplies':stock.stock[p.item-1]+p.quantity>STOCK_MAX?'Supply stack is full':'Pack expedition provisions';
+ const reason=b.served?'Already served this window':!progressionReady(m)?'Earn the first-catch tutorial':(m.kit?.[3]??0)<p.rank?'Requires cultivation rank '+(p.rank+1):(m.cash??0)<p.coins?'Not enough coins':!validStock(stock)?'Synchronizing supplies':stock.stock[p.item-1]+p.quantity>STOCK_MAX?'Supply stack is full':'Pack expedition provisions';
  return {ready:reason==='Pack expedition provisions',reason};
 }
 export function innRumor(d,tick){
@@ -62,7 +63,7 @@ export function createTavernUI($,send,clock=()=>performance.now()){
  }
  function render(){
   if(!active)return;
-  const c=INN_CHAPTERS[active.region],key=JSON.stringify([active.id,board,inventory?.boat,inventory?.cash,inventory?.kit?.[3],stock,!!pending]);
+  const c=INN_CHAPTERS[active.region],key=JSON.stringify([active.id,board,progressionReady(inventory),inventory?.cash,inventory?.kit?.[3],stock,!!pending]);
   if(key===stamp)return;stamp=key;
   $('inn-title').textContent=active.name;$('inn-host').textContent=active.host+' · Innkeeper';
   const p=c.meal,item=supplyById(p.item),meal=mealState(active,board,inventory,stock);

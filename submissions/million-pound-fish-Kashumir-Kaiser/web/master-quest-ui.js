@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Compact authoritative quest snapshots. Data definitions are shared with Rust.
 import data from './quests.json' with {type:'json'};
 import {skillById} from './skill-catalog.js';
@@ -56,7 +57,7 @@ export function schoolRequirements(q){
   const parts=q.prerequisites.map(id=>questById(id)?.title).filter(Boolean);
   if(q.min_blank)parts.push('Rod blank level '+(q.min_blank+1));
   if(q.min_line)parts.push('Fishing line level '+(q.min_line+1));
-  return parts.length?'Requires · '+parts.join(' · '):'Requires · Skiff license';
+  return parts.length?'Requires · '+parts.join(' · '):'Requires · First-catch tutorial';
 }
 export function schoolReward(q){
   const candidate=skillById(q.id);
@@ -75,7 +76,7 @@ export function guestSummary(inventory,guest,tick=0){
 }
 export function earnedTitle(inventory){return QUESTS.find(q=>q.title_reward&&schoolProgress(inventory,q)?.state==='complete')?.title_reward??null;}
 export function supplyAvailability(inventory,near=true,fishing=false,pending=false){
-  if(!inventory?.boat||schoolProgress(inventory,questById(37))?.state!=='complete')return {ready:false,reason:'Complete Mountain Road Trial to unlock stock.'};
+  if(!progressionReady(inventory)||schoolProgress(inventory,questById(37))?.state!=='complete')return {ready:false,reason:'Complete Mountain Road Trial to unlock stock.'};
   if(!near||fishing)return {ready:false,reason:'Stand beside Fishing Emperor He outside fishing encounters.'};
   if(pending)return {ready:false,reason:'Awaiting server confirmation…'};
   if(!Number.isInteger(inventory.supply_orders)||inventory.supply_orders<0||inventory.supply_orders>=0xffffffff)return {ready:false,reason:'Stock unavailable.'};

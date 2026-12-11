@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 // Scheduled sightings are derived from server ticks, not simulated fish entities.
 // The server alone decides whether a window is still unclaimed and may be hooked.
 import data from './roamers.json' with {type:'json'};
@@ -25,7 +26,7 @@ export function roamerNear(x,y,layer,tick){
 }
 export function roamerGate(h,inventory,record){
   if(!h)return {ready:false,reason:'No sighting'};
-  if(!inventory?.boat)return {ready:false,reason:'Skiff license required'};
+  if(!progressionReady(inventory))return {ready:false,reason:'First-catch tutorial required'};
   if(((inventory.boss_cleared??0)&h.cleared)!==h.cleared)return {ready:false,reason:'Clear required regional guardians'};
   if((record?.rank??0)<h.rank)return {ready:false,reason:progression.ranks[h.rank].name+' required'};
   if((inventory.blank??0)<h.blank||(inventory.line??0)<h.line)return {ready:false,reason:'Blank '+(h.blank+1)+' and line '+(h.line+1)+' required'};

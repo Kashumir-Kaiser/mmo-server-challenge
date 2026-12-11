@@ -1,3 +1,4 @@
+import {progressionReady} from './progression-gate.js';
 import data from './skiff.json' with {type:'json'};
 export const SKIFF_ITEMS=data;
 export const skiffById=id=>SKIFF_ITEMS[id-1]?.id===id?SKIFF_ITEMS[id-1]:null;
@@ -7,7 +8,7 @@ export function validSkiff(r){
 }
 export function skiffState(inventory,record,item){
   const known=validSkiff(record),owned=known&&!!(record[0]&(1<<(item.id-1))),equipped=known&&record[item.slot+1]===item.id;
-  const access=!!inventory?.boat&&inventory.ferry_ticket==null;
+  const access=!!progressionReady(inventory)&&inventory.ferry_ticket==null;
   const rank=(inventory?.kit?.[3]??0)>=item.min_rank;
   const affordable=!!inventory&&inventory.cash>=item.coins&&inventory.material>=item.materials;
   return {owned,equipped,access,rank,affordable,canBuy:known&&!owned&&access&&rank&&affordable,canEquip:known&&owned&&!equipped&&access};
@@ -19,24 +20,24 @@ export function createSkiffUI($,send,clock=()=>performance.now()){
     const next=text+(utility?' · '+utility.description:'');if(next!==summaryStamp){summaryStamp=next;$('skiff-summary').textContent=next;}
   }
   function request(op,slot,id){
-    if(!record||pending||!inventory?.boat||inventory.ferry_ticket!=null)return false;
+    if(!record||pending||!progressionReady(inventory)||inventory.ferry_ticket!=null)return false;
     pending={op,slot,id,revision:record[3],at:clock()};$('skiff-feedback').textContent='Requesting skiff transaction…';
     const args=op==='buy_skiff_item'?{item:id,revision:record[3]}:{slot,item:id,revision:record[3]};
     render();send(op,args);return true;
   }
   function render(){
     summary();
-    const next=JSON.stringify([record,inventory?.boat,inventory?.kit?.[3],inventory?.cash,inventory?.material,inventory?.ferry_ticket,!!pending]);if(next===stamp)return;stamp=next;
+    const next=JSON.stringify([record,progressionReady(inventory),inventory?.kit?.[3],inventory?.cash,inventory?.material,inventory?.ferry_ticket,!!pending]);if(next===stamp)return;stamp=next;
     $('skiff-list').replaceChildren(...[0,1].map(slot=>{
       const section=document.createElement('section'),heading=document.createElement('h4'),remove=document.createElement('button');
       section.className='tackle-slot';heading.textContent=slot===0?'Utility module · one active':'Hull paint · cosmetic';section.append(heading);
-      remove.type='button';remove.textContent=slot===0?'Remove utility':'Restore natural timber';remove.disabled=!record?.[slot+1]||!!pending||!inventory?.boat||inventory.ferry_ticket!=null;
+      remove.type='button';remove.textContent=slot===0?'Remove utility':'Restore natural timber';remove.disabled=!record?.[slot+1]||!!pending||!progressionReady(inventory)||inventory.ferry_ticket!=null;
       remove.onclick=()=>{if(!remove.disabled)request('equip_skiff_item',slot,0);};section.append(remove);
       for(const d of SKIFF_ITEMS.filter(d=>d.slot===slot)){
         const s=skiffState(inventory,record,d),card=document.createElement('article'),title=document.createElement('strong'),desc=document.createElement('p'),requirements=document.createElement('small'),btn=document.createElement('button');
         card.className='fitting-card tackle-card';card.dataset.rarity=d.rarity.toLowerCase();card.dataset.state=s.equipped?'equipped':s.owned?'owned':'locked';
         title.textContent=d.name;if(d.color)title.style.color=d.color;desc.textContent=d.description;
-        requirements.textContent=s.owned?(s.equipped?'Installed':'Owned · install at any market'):[d.coins+' coins'+(d.materials?' + '+d.materials+' materials':''),'Rank '+(d.min_rank+1),!record?'Synchronizing skiff':!s.access?'Skiff license and no pending ferry ticket required':!s.rank?'Cultivation locked':!s.affordable?'Insufficient supplies':'Ready to purchase'].join(' · ');
+        requirements.textContent=s.owned?(s.equipped?'Installed':'Owned · install at any market'):[d.coins+' coins'+(d.materials?' + '+d.materials+' materials':''),'Rank '+(d.min_rank+1),!record?'Synchronizing skiff':!s.access?'First-catch tutorial and no pending ferry ticket required':!s.rank?'Cultivation locked':!s.affordable?'Insufficient supplies':'Ready to purchase'].join(' · ');
         btn.type='button';btn.textContent=s.equipped?'Installed':s.owned?'Install':'Purchase';btn.disabled=!!pending||!(s.canBuy||s.canEquip);
         btn.onclick=()=>{if(!btn.disabled)request(s.owned?'equip_skiff_item':'buy_skiff_item',slot,d.id);};
         card.append(title,desc,requirements,btn);section.append(card);
