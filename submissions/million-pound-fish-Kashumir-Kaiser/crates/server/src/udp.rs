@@ -4712,7 +4712,7 @@ pub(crate) fn send_tick(
     runs: &[std::ops::Range<usize>],
     state_count_hint:Option<usize>,
     queued_snapshot:Option<&Arc<Vec<[u8;13]>>>,
-    common_prefix:Option<&[u8]>,
+    common_prefix:Option<crate::view::CommonPrefix<'_>>,
     tick: u32,
     stats: &NetStats,
 ) -> u64 {
@@ -4781,6 +4781,37 @@ pub(crate) fn send_tick(
     // compute the next safe resend deadline, avoiding future rescans.
     #[cfg(target_os="linux")]
     let mut scatter_wait:Option<Option<u32>>=None;
+    #[cfg(target_os="linux")]
+    if let (Some(prefix),Some(snapshot))=(common_prefix.as_ref(),queued_snapshot){
+        if let (Some(owner),Some(layout))=(prefix.owner,scatter::Layout::for_count(state_count,unrel)){
+            // Trim the shared prefix before admitting the compact suffix.
+            let mut suffix=Vec::new();
+            if prefix.rows<=state_count&&prefix.bytes.len()==prefix.rows*13&&
+                scatter::CompactPlan::prefix_suffix(runs,prefix.rows,&mut suffix)&&
+                scatter::CompactPlan::fits(&suffix,unrel){
+                let deadline=*scatter_wait.get_or_insert_with(||{
+                    st.as_ref().map_or(Some(next_wait),|st|
+                        st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
+                            .map(|wait|wait.min(next_wait)))
+                });
+                if let Some(wait)=deadline{
+                    if let Some(st)=st.as_mut(){
+                        if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
+                        if options.resend_hint{st.resend.record(tick,wait);}
+                        quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
+                    }
+                    drop(st);
+                    TX.with(|tx|{
+                        let tx=&mut *tx.borrow_mut();
+                        let mut plan=tx.compact_plan(s.sock);
+                        plan.fill_prefix(hdr,layout,snapshot,&suffix,unrel,owner,prefix.start,prefix.rows);
+                        tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),layout.segs),stats);
+                    });
+                    return layout.total as u64;
+                }
+            }
+        }
+    }
     #[cfg(target_os="linux")]
     if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
         if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
@@ -4951,9 +4982,9 @@ pub(crate) fn send_tick(
         }
         let (buf,segs)=if options.early_unlock {
             drop(st);
-            pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix)
+            pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix.as_ref().map(|p|p.bytes))
         }else{
-            let packed=pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix);
+            let packed=pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix.as_ref().map(|p|p.bytes));
             drop(st);
             packed
         };
