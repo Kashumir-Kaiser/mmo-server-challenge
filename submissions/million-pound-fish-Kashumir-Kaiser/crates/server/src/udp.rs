@@ -4838,7 +4838,8 @@ impl Packer {
         #[cfg(debug_assertions)]
         {
             let mut matched=0usize;
-            for run in runs{
+            // Empty runs carry no records and cannot end the shared prefix.
+            for run in runs.iter().filter(|r|!r.is_empty()){
                 let n=(prefix_rows-matched).min(run.len());
                 if n==0{break;}
                 debug_assert_eq!(
@@ -6480,7 +6481,8 @@ mod packing_tests {
         }
         for (lane,ptr,_p) in owners{
             let mut pool=pools[lane].lock().unwrap();
-            assert_eq!(pool.batch().unwrap().as_ptr(),ptr);
+            let batch=pool.batch().unwrap();
+            assert_eq!(batch.as_ptr(),ptr);
             assert_eq!(pool.bytes,2048);
             assert!(pool.batch().is_none());
         }
@@ -7017,6 +7019,7 @@ mod packing_tests {
                     vec![0..total],
                     vec![0..common/2,common/2..total],
                     vec![0..0,0..total],
+                    vec![0..common/2,common/2..common/2,common/2..total],
                 ];
                 for runs in variants{
                     for rel_len in [3usize,24,1280]{

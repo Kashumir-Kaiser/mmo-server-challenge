@@ -215,7 +215,11 @@ def finiteDyadic (value : Int) : Prop :=
 def worldUnit : Int := 713623846352979940529142984724747568191373312
 def coarseQuantum : Int := 696898287454081973172991196020261297061888
 
+-- Large closed Int powers need more reduction depth in Lean 4.19.
+-- Keep kernel-checked decide and scope the larger limit to these two facts.
+set_option maxRecDepth 8192 in
 theorem world_unit_scale : worldUnit = (2:Int)^149 := by decide
+set_option maxRecDepth 8192 in
 theorem coarse_quantum_scale : coarseQuantum = (2:Int)^139 := by decide
 theorem quantum_ratio : 1024*coarseQuantum = worldUnit := by decide
 
@@ -239,7 +243,7 @@ theorem finite_coarse_grid_point (k : Int)
     have mb : m < 16777216 := by omega
     refine ⟨m*2^139,finite_magnitude_normalize m 139 mb (by decide),Or.inr ?_⟩
     rw [magnitude_grid_cast,hm]
-    simp
+    simp only [coarseQuantum] <;> omega
 
 -- Equivalent to the closed-ball consequence of nearest rounding:
 -- if any finite candidate is within radius of the exact input,

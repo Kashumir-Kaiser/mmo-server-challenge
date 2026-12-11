@@ -85,7 +85,15 @@ impl ScatterGroup{
     pub(super) fn runs(&self)->&[Range<usize>]{&self.runs}
     pub(super) fn suffix_rows(&self)->usize{self.layout.count-self.prefix_rows}
     pub(super) fn tail<'a>(&self,wire:usize,tail:&'a[u8])->&'a[u8]{
-        if self.first+self.layout.segs==wire{tail}else{&ZEROES[..FULL_PAD]}
+        if self.first+self.layout.segs==wire{return tail;}
+        // The last STATE segment can be partial even in a nonfinal GSO
+        // group: a TICK_END that does not fit may start its own group.
+        // Pad the actual remaining record slots, not just a full frame.
+        // Admission limits the tail to QUEUED_TAIL, so a partial frame
+        // followed by a separate tail needs strictly less than that cap.
+        let padding=FULL_PAD+RECORD*(self.layout.segs*FIT-self.layout.count);
+        debug_assert!(padding<=QUEUED_TAIL);
+        &ZEROES[..padding]
     }
 }
 // Geometry contains only ordinal row ranges and lengths; it can be
@@ -158,7 +166,7 @@ impl ScatterGroups{
                         }
                     }
                     run.start+=k;left-=k;
-                    if run.is_empty(){current=spans.next();}
+                    if run.start==run.end{current=spans.next();}
                 }
             }
             consumed+=n;self.used+=1;
@@ -843,7 +851,7 @@ impl CompactPlan {
                     let n=left.min(span.len());
                     emit(records[span.start..span.start+n].as_flattened());
                     span.start+=n;left-=n;
-                    if span.is_empty(){run=spans.next();}
+                    if span.start==span.end{run=spans.next();}
                 }
                 if i+1==headers.segs{emit(&self.tail[..self.tail_len as usize]);}
                 else{let pad=DGRAM_MAX-head_len-body_len;if pad!=0{emit(&ZEROES[..pad]);}}
@@ -876,7 +884,8 @@ mod tests {
         let hdr=(19,23,42,57);
         // Include separate tail-only group when the final state segment
         // fills the entire last GSO group; also test the u8 ceiling.
-        for count in [MIN_RECORDS,MAX_SEGS*FIT-1,MAX_SEGS*FIT,
+        for count in [MIN_RECORDS,MAX_SEGS*FIT-5,MAX_SEGS*FIT-4,
+            MAX_SEGS*FIT-2,MAX_SEGS*FIT-1,MAX_SEGS*FIT,
             MAX_SEGS*FIT+1,2*MAX_SEGS*FIT,254*FIT,255*FIT-1]{
             let runs=[0..count/2,count/2+3..count+3];
             for tail_len in [3usize,21,QUEUED_TAIL]{
@@ -914,11 +923,43 @@ mod tests {
                             let mut exact=Vec::new();
                             plan.parts(&fused,|part|exact.extend_from_slice(part));
                             assert_eq!(exact,actual[base..]);
-                            assert_eq!(actual.len()-base,group.layout.total);
+                            assert_eq!(actual.len()-base,group.layout.total,
+                                "count={count} tail={tail_len} prefix={prefix_rows} first={} cached={cached:?}",group.first);
                             plan.reset();
                         }
                         assert_eq!(actual,expected);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_tail_padding_covers_every_residual_at_gso_boundary(){
+        let mut scratch=ScatterGroups::default();
+        let mut tail=[0u8;QUEUED_TAIL];
+        tail[2]=S_TICK_END;
+        for missing in 0..FIT{
+            let count=MAX_SEGS*FIT-missing;
+            let runs=[0..count];
+            let pad=FULL_PAD+missing*RECORD;
+            for tail_len in 3..=QUEUED_TAIL{
+                tail[..2].copy_from_slice(&((tail_len-2) as u16).to_le_bytes());
+                let tail=&tail[..tail_len];
+                scratch.prepare(count,&runs,count,0,tail).unwrap();
+                let groups=scratch.groups();
+                let separate=tail_len>pad;
+                assert_eq!(scratch.wire,MAX_SEGS+usize::from(separate));
+                assert_eq!(groups.len(),1+usize::from(separate));
+                if separate{
+                    assert_eq!(groups[0].layout.total,MAX_SEGS*DGRAM_MAX);
+                    assert_eq!(groups[0].tail(scratch.wire,tail),&ZEROES[..pad]);
+                    assert_eq!(groups[1].layout.count,0);
+                    assert_eq!(groups[1].layout.total,DATA_HDR+tail_len);
+                    assert_eq!(groups[1].tail(scratch.wire,tail),tail);
+                }else{
+                    assert_eq!(groups[0].layout.total,MAX_SEGS*DGRAM_MAX-pad+tail_len);
+                    assert_eq!(groups[0].tail(scratch.wire,tail),tail);
                 }
             }
         }
