@@ -227,13 +227,13 @@ PROFILES = {
     "threshold-active-old-plan-metadata": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off", "TIDE_TX_PLAN_HOT_REUSE": "off"},
     "threshold-active-spatial-only": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off"},
     "threshold-active-port-dynamic": {**THRESHOLD, "TIDE_PORT_PARTITION": "dynamic"},
-    "threshold-active-no-steal": {**THRESHOLD, "TIDE_FAN_SPATIAL_STEAL": "0"},
-    "threshold-active-count-steal": {**THRESHOLD, "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
-    "threshold-active-smoothed-cost": {**THRESHOLD, "TIDE_FAN_SPATIAL_COST": "smoothed"},
-    "threshold-active-old-cost": {**THRESHOLD, "TIDE_FAN_SPATIAL_COST": "smoothed", "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
-    "threshold-active-no-adaptive": {**THRESHOLD, "TIDE_FAN_SPATIAL_ADAPTIVE": "off"},
-    "threshold-active-static-ranges": {**THRESHOLD, "TIDE_FAN_SPATIAL_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL": "0"},
-    "threshold-active-no-delta": {**THRESHOLD, "TIDE_FAN_SPATIAL_DELTA": "off"},
+    "threshold-active-no-steal": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL": "0"},
+    "threshold-active-count-steal": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
+    "threshold-active-smoothed-cost": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_COST": "smoothed"},
+    "threshold-active-old-cost": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_COST": "smoothed", "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
+    "threshold-active-no-adaptive": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_ADAPTIVE": "off"},
+    "threshold-active-static-ranges": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_STEAL": "0"},
+    "threshold-active-no-delta": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off", "TIDE_FAN_SPATIAL_DELTA": "off"},
     "threshold-legacy": LEGACY_THRESHOLD,
     "threshold-inline-active": ACTIVE_INLINE,
     "threshold-survey-active": ACTIVE_SURVEY,
@@ -1020,6 +1020,8 @@ def self_test():
     assert THRESHOLD["TIDE_FAN_PORT_ADAPTIVE"] == "on"
     assert THRESHOLD["TIDE_PORT_PARTITION"] == "bounded"
     assert ACTIVE_ASYNC["TIDE_FAN_PORT_ADAPTIVE"] == "off"
+    assert PROFILES["threshold-active-spatial-only"]["TIDE_FAN_PORT_ADAPTIVE"] == "off"
+    assert PROFILES["threshold-active-no-steal"]["TIDE_FAN_PORT_ADAPTIVE"] == "off"
     assert THRESHOLD["TIDE_REL_EVENT_MOVE"] == "shared"
     assert LEGACY_WORKERS == 4 and LEGACY_SENDERS == 2
     assert LEGACY_THRESHOLD["TIDE_TX_BATCH_WIDTH"] == "32"
