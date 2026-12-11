@@ -594,4 +594,44 @@ theorem survey_disjoint_enter_leave (oldVisible fresh current : Bool) :
     (surveyEnter oldVisible fresh current && surveyLeave oldVisible fresh current) = false := by
   cases oldVisible <;> cases fresh <;> cases current <;> decide
 
+
+/-! Own-tile first-touch repair. Native summaries store words in strictly
+increasing first-row order and record the second occurrence once. A
+self deletion affects only the containing word. The rest of the list
+does not need sorting. -/
+def repairInsert (key : Nat) : List Nat → List Nat
+  | [] => [key]
+  | x :: xs => if key < x then key :: x :: xs else x :: repairInsert key xs
+
+theorem repairInsert_membership (key x : Nat) (xs : List Nat) :
+    x ∈ repairInsert key xs ↔ x = key ∨ x ∈ xs := by
+  induction xs with
+  | nil => simp [repairInsert]
+  | cons y ys ih =>
+    by_cases h : key < y
+    · simp [repairInsert,h]
+    · simp [repairInsert,h,ih,or_comm,or_left_comm,or_assoc]
+
+theorem first_touch_other_word_unchanged
+    (self : Nat) (wordRows : List Nat) (notIn : self ∉ wordRows) :
+    wordRows.filter (fun row => decide (row ≠ self)) = wordRows := by
+  induction wordRows with
+  | nil => rfl
+  | cons r rs ih =>
+    have hr : r ≠ self := by
+      intro h
+      apply notIn
+      simp [h]
+    have hs : self ∉ rs := by
+      intro h
+      apply notIn
+      simp [h]
+    simp [List.filter,hr,ih hs]
+
+theorem first_touch_removed_first (self second : Nat) (rest : List Nat)
+    (different : second ≠ self) (absent : self ∉ rest) :
+    ((self :: second :: rest).filter (fun row => decide (row ≠ self))).head? =
+      some second := by
+  simp [List.filter,different]
+
 end MpfFanout

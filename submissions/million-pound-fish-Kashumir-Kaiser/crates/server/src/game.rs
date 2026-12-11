@@ -150,7 +150,6 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
 // then scatter only those rows. Sparse tiles use the scalar path instead.
 fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::movement::AxisTable) {
     use crate::movement::{MoveTile,Movement,MOVE_LANES,NO_CELL};
-    let mut unused=NO_CELL;
     for chunk in players.chunks_mut(MOVE_LANES) {
         let mut tile=MoveTile::default();
         for (i,p) in chunk.iter_mut().enumerate() {
@@ -158,7 +157,9 @@ fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::moveme
             if p.dir==(0.,0.){continue;}
             #[cfg(feature="devtools")]
             if crate::dev::enabled()&&p.dev_speed>1&&!p.ferry {
-                step_player(p,map,Movement::Specialized,table,&mut unused);
+                // A developer override owns no persistent certificate here.
+                let mut scratch=NO_CELL;
+                step_player(p,map,Movement::Specialized,table,&mut scratch);
                 continue;
             }
             tile.set(i,p.x,p.y,p.dir.0,p.dir.1,p.layer);
@@ -177,7 +178,9 @@ fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::moveme
             for (i,p) in chunk.iter_mut().enumerate() {
                 if tile.active&(1<<i)!=0 {
                     let p=p.as_mut().unwrap();
-                    step_player(p,map,Movement::Specialized,table,&mut unused);
+                    // Sparse SIMD fallback has no per-slot clearance storage.
+                    // Never issue/reuse a horizon through a shared scratch word.
+                    (p.x,p.y)=crate::movement::step(map,p.x,p.y,p.dir.0,p.dir.1,p.layer);
                 }
             }
         }
@@ -1170,9 +1173,13 @@ impl World {
                 if let Some(p)=p {if p.dir!=(0.,0.){step_player(p,map,movement,table,cache);}}
             }
         }else{
-            let mut unused=crate::movement::NO_CELL;
             for p in self.players.iter_mut().flatten() {
-                if p.dir!=(0.,0.){step_player(p,map,movement,table,&mut unused);}
+                if p.dir!=(0.,0.){
+                    // Even a future stateful mode cannot share a certificate
+                    // across two players through this scratch-only path.
+                    let mut scratch=crate::movement::NO_CELL;
+                    step_player(p,map,movement,table,&mut scratch);
+                }
             }
         }
         if self.tick > 0 && self.tick % 1200 == 0 {
@@ -2771,6 +2778,40 @@ mod tests {
                 assert_eq!(sum,((n as u64)*((n as u64).saturating_sub(1))/2,n));
                 for (i,v) in views.iter().enumerate(){assert_eq!(v.work_hint,i as u64+1);}
             }
+        }
+    }
+
+    // The old Specialized scan and sparse SIMD fallback shared a scratch
+    // horizon: an open-water player could certify the next blocked player.
+    #[test]
+    fn specialized_scan_and_sparse_simd_never_share_clearance(){
+        use crate::movement::{AxisTable,Movement,NO_CELL};
+        let map=TerrainMap::from_cells((0..160000).map(|i|
+            if i%400==200{0}else{1}).collect());
+        let mut w=World::new(42,map);
+        w.movement=Movement::Specialized;
+        w.axis_table=AxisTable::for_map(&w.map,w.movement);
+        w.spatial_index=None;
+        w.sim_iteration=SimIteration::Scan;
+        w.simd_movement=false;
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        w.join(1,peer.clone(),"Open".into());
+        w.join(2,peer,"Blocked".into());
+        for i in 0..2{
+            let p=w.players[i].as_mut().unwrap();
+            p.x=if i==0{1000.}else{4997.};
+            p.y=5000.;p.dir=(1.,0.);p.layer=0;
+        }
+        w.terrain_cache.fill(NO_CELL);
+        w.simulate();
+        assert_eq!(w.players[0].as_ref().unwrap().x,1005.);
+        assert_eq!(w.players[1].as_ref().unwrap().x,4997.);
+        if crate::movement::avx2_available(){
+            w.terrain_cache.fill(NO_CELL);
+            w.sim_iteration=SimIteration::Simd;w.simd_movement=true;
+            w.simulate();
+            assert_eq!(w.players[0].as_ref().unwrap().x,1010.);
+            assert_eq!(w.players[1].as_ref().unwrap().x,4997.);
         }
     }
 

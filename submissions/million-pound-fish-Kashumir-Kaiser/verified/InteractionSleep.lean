@@ -320,4 +320,41 @@ theorem checked_transition_equivalent
     collisionDecision storedFull storedX storedY := by
   rw [hf,hx,hy]
 
+
+/-! Collision certificate ownership. The numeric clearance theorem
+does not license borrowing another player's remaining steps. Model the
+slot lifetime explicitly; a scratch path starts empty for every row. -/
+structure CollisionOwner where
+  slot : Nat
+  generation : Nat
+  layer : Nat
+  deriving DecidableEq
+
+def usableHorizon (owner : CollisionOwner) (stored : Option (CollisionOwner × Nat)) : Nat :=
+  match stored with
+  | none => 0
+  | some (key, steps) => if key = owner then steps else 0
+
+theorem foreign_collision_certificate_rejected
+    (owner other : CollisionOwner) (steps : Nat) (different : other ≠ owner) :
+    usableHorizon owner (some (other,steps)) = 0 := by
+  simp [usableHorizon,different]
+
+theorem scratch_horizon_is_empty (owner : CollisionOwner) :
+    usableHorizon owner none = 0 := rfl
+
+theorem same_owner_consumes_exactly_one
+    (owner : CollisionOwner) (steps : Nat) :
+    usableHorizon owner (some (owner,steps+1)) - 1 = steps := by
+  simp [usableHorizon]
+
+theorem reused_generation_cannot_reuse_horizon
+    (slot generation layer steps : Nat) :
+    usableHorizon ⟨slot,generation+1,layer⟩
+      (some (⟨slot,generation,layer⟩,steps)) = 0 := by
+  apply foreign_collision_certificate_rejected
+  intro h
+  have hg := congrArg CollisionOwner.generation h
+  simp at hg
+
 end MpfSleep

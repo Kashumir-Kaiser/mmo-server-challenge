@@ -297,6 +297,9 @@ pub(super) struct TileCache {
     subject_bins:Vec<Option<Bin>>,
     row_tiles:Vec<usize>,
     words:Vec<TileWord>,
+    // Second row per word, aligned with words. Only the word whose
+    // first row is self can change order in the all-known own-tile path.
+    word_seconds:Vec<u32>,
     dense_rows:Vec<u32>,
     exact_counts:HashMap<u64,usize>,
     exact_plans:HashMap<u64,ExactTileMasks>,
@@ -344,10 +347,11 @@ impl TileCache {
     fn rebuild_subjects(&mut self,grid:&Grid) {
         self.layout_epoch=Some(grid.layout_epoch);self.dense_valid=false;
         self.subjects.clear();
-        self.words.clear();
+        self.words.clear();self.word_seconds.clear();
         let mut masks=[0u64;DENSE_WORDS];
         let mut touched=[0u16;DENSE_WORDS];
         let mut first=[0u32;DENSE_WORDS];
+        let mut second=[u32::MAX;DENSE_WORDS];
         let mut start=0;
         while start<grid.keys.len(){
             let key=grid.keys[start];
@@ -364,7 +368,16 @@ impl TileCache {
                 for (offset,&id) in grid.ids[start..end].iter().enumerate() {
                     if id>=DENSE_IDS{dense=false;break;}
                     let (w,bit)=Membership::dense_location(id);
-                    if masks[w]==0{touched[n]=w as u16;n+=1;first[w]=(start+offset) as u32;}
+                    // Certify once at construction that every row maps
+                    // to a distinct bit in its phase. Malformed/repeated
+                    // identities cannot obtain a bulk summary.
+                    if masks[w]&bit!=0{dense=false;break;}
+                    if masks[w]==0{
+                        touched[n]=w as u16;n+=1;
+                        first[w]=(start+offset) as u32;second[w]=u32::MAX;
+                    }else if second[w]==u32::MAX{
+                        second[w]=(start+offset) as u32;
+                    }
                     masks[w]|=bit;
                 }
                 // Only store summaries when at least two subject records
@@ -372,6 +385,7 @@ impl TileCache {
                 if dense&&n*2<=end-start {
                     for &w in &touched[..n] {
                         self.words.push(TileWord{word:w,first:first[w as usize],bits:masks[w as usize]});
+                        self.word_seconds.push(second[w as usize]);
                     }
                 }
                 for &w in &touched[..n]{masks[w as usize]=0;}
@@ -971,41 +985,44 @@ impl View {
             self.known[phase].layout!=WordLayout::Dense||
             self.due_next.layout!=WordLayout::Dense{return false;}
         let words=&grid.tiles.words[t.word_start..t.word_end];
-        if words.iter().map(|w|w.bits.count_ones() as usize).sum::<usize>()!=t.end-t.start {
-            return false;
-        }
+        // rebuild_subjects certifies distinct bits and records first
+        // and second occurrence in increasing row order. Layout epoch
+        // reuse retains exactly those IDs and row ranges. No per-viewer
+        // population count, scratch array or comparison sort is needed.
+        debug_assert_eq!(words.iter().map(|w|w.bits.count_ones() as usize).sum::<usize>(),t.end-t.start);
         let (own_word,own_bit)=Membership::dense_location(self_id);
-        let mut has_self=false;
-        let mut pending=[TileWord{word:0,first:0,bits:0};DENSE_WORDS];
-        let mut used=0usize;
-        for w in words{
+        let mut own=None;
+        for (i,w) in words.iter().enumerate(){
             let word=w.word as usize;
-            let mut accepted=w.bits;
-            if word==own_word{
-                if accepted&own_bit==0{return false;}
-                has_self=true;
-                accepted&=!own_bit;
-                if self.known[phase].bits.get(word).copied().unwrap_or(0)&own_bit!=0{
-                    return false;
-                }
-            }
-            if self.known[phase].bits.get(word).copied().unwrap_or(0)&accepted!=accepted {
-                return false;
-            }
-            if accepted==0||phase!=due{continue;}
-            let first=if w.first as usize==self_row{
-                let mut first=u32::MAX;
-                grid.tiles.word_rows(phase,word,accepted,|row|first=first.min(row));
-                first
-            }else{w.first};
-            pending[used]=TileWord{word:w.word,first,bits:accepted};
-            used+=1;
+            let known=self.known[phase].bits.get(word).copied().unwrap_or(0);
+            let accepted=if word==own_word{
+                if w.bits&own_bit==0||known&own_bit!=0{return false;}
+                own=Some(i);w.bits&!own_bit
+            }else{w.bits};
+            if known&accepted!=accepted{return false;}
         }
-        if !has_self{return false;}
+        let Some(i)=own else{return false;};
         if phase==due{
-            pending[..used].sort_unstable_by_key(|w|w.first);
-            for w in &pending[..used]{
+            let w=words[i];
+            let bits=w.bits&!own_bit;
+            let first=if w.first as usize==self_row{
+                grid.tiles.word_seconds[t.word_start+i]
+            }else{w.first};
+            debug_assert!(bits==0||first!=u32::MAX);
+            // All unaffected first-touch keys are already increasing.
+            // Remove the self word, then insert its repaired key once.
+            // A word containing only self disappears altogether.
+            let mut repair=if bits!=0{Some((first,w.word as usize,bits))}else{None};
+            for (j,w) in words.iter().enumerate(){
+                if j==i{continue;}
+                if repair.is_some_and(|(first,_,_)|first<w.first){
+                    let (_,word,bits)=repair.take().unwrap();
+                    self.due_next.insert_dense_word(word,bits);
+                }
                 self.due_next.insert_dense_word(w.word as usize,w.bits);
+            }
+            if let Some((_,word,bits))=repair{
+                self.due_next.insert_dense_word(word,bits);
             }
         }
         measure_view!(self,run_ns,{

@@ -29,7 +29,7 @@ impl Movement {
     pub fn name(self)->&'static str {
         match self {Self::Reference=>"reference",Self::Specialized=>"specialized",Self::Table=>"table",Self::Cached=>"cached",Self::Region=>"region",Self::Certified=>"certified"}
     }
-    pub fn cached(self)->bool {matches!(self,Self::Cached|Self::Region|Self::Certified)}
+    pub fn cached(self)->bool {matches!(self,Self::Specialized|Self::Cached|Self::Region|Self::Certified)}
 }
 
 pub fn configured() -> Movement {
