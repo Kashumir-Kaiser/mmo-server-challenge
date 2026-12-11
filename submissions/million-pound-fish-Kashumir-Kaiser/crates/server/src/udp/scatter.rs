@@ -495,14 +495,17 @@ impl CompactPlan {
     }
     // A publication-owned prefix replaces the first ordered STATE rows.
     // Only suffix runs are retained; packet boundaries remain unchanged.
-    pub(super) fn prefix_suffix(runs:&[Range<usize>],mut rows:usize,out:&mut Vec<Range<usize>>)->bool{
-        out.clear();
+    pub(super) fn prefix_suffix(runs:&[Range<usize>],mut rows:usize,out:&mut [Range<usize>;MAX_RUNS])->Option<usize>{
+        let mut used=0;
         for r in runs{
             let n=rows.min(r.len());rows-=n;
-            if n<r.len(){out.push(r.start+n..r.end);}
+            if n<r.len(){
+                *out.get_mut(used)?=r.start+n..r.end;used+=1;
+            }
         }
-        rows==0&&out.len()<=MAX_RUNS
+        (rows==0).then_some(used)
     }
+    pub(super) fn suffix_scratch()->[Range<usize>;MAX_RUNS]{std::array::from_fn(|_|0..0)}
     pub(super) fn fill_prefix(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
         records:&Arc<Vec<[u8;RECORD]>>,suffix:&[Range<usize>],tail:&[u8],
         owner:&Arc<Vec<u8>>,start:usize,rows:usize){
@@ -569,6 +572,31 @@ impl CompactPlan {
 mod tests {
     use super::*;
     use tide::proto::S_TICK_END;
+    #[test]
+    fn common_prefix_scatter_matches_regular_scatter_at_segment_boundaries(){
+        let rows=Arc::new((0..1200).map(|i|[i as u8;RECORD]).collect::<Vec<_>>());
+        let runs=[0..200,250..450,500..900];
+        let count=800;
+        let tail=[1,0,S_TICK_END];
+        let layout=Layout::for_count(count,&tail).unwrap();
+        let hdr=(12,34,56,78);
+        let mut plain=CompactPlan::default();
+        plain.fill(hdr,layout,&rows,&runs,&tail);
+        let expected=plain.materialize();
+        for n in [1,FIT-1,FIT,FIT+1,199,200,201,400,799,800]{
+            let mut bytes=vec![0x77;17];
+            for row in runs.iter().flat_map(|r|r.clone()).take(n){bytes.extend_from_slice(&rows[row]);}
+            let owner=Arc::new(bytes);
+            let mut scratch=CompactPlan::suffix_scratch();
+            let used=CompactPlan::prefix_suffix(&runs,n,&mut scratch).unwrap();
+            let mut plan=CompactPlan::default();
+            plan.fill_prefix(hdr,layout,&rows,&scratch[..used],&tail,&owner,17,n);
+            drop(owner);
+            assert_eq!(plan.materialize(),expected);
+            plan.reset();assert!(plan.prefix.is_none());
+        }
+    }
+
     #[test]
     fn retained_header_bank_matches_fresh_prefix_for_all_admitted_counts(){
         let mut bank=Plan::from_layout((1,2,3,4),Layout{count:FIT*MAX_SEGS,segs:MAX_SEGS,total:0});
