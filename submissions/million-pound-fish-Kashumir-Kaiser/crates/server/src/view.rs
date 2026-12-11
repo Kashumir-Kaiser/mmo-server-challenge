@@ -19,6 +19,7 @@ macro_rules! measure_view {
 }
 mod tile;
 mod reuse;
+mod survey;
 
 const SIDE: usize = 400;
 const PHASES: usize = 4;
@@ -1700,6 +1701,7 @@ pub struct Grid {
     view_reuse:reuse::Mode,
     reuse_geometry:reuse::Geometry,
     tiles:tile::TileCache,
+    survey:survey::SurveyGrid,
     word_blocks: Vec<WordBlock>,
     word_runs: Vec<WordRun>,
     word_run_layout:WordRunLayout,
@@ -2894,6 +2896,7 @@ pub struct View {
     pub tail: Vec<u8>,
     partial_masks: Option<Box<tile::PartialMasks>>,
     reuse_plans:Option<Box<reuse::Plans>>,
+    survey:survey::SurveyView,
     #[cfg(test)]
     pub(crate) reuse_hits:usize,
 }
@@ -2912,7 +2915,16 @@ impl View {
 impl Grid {
     #[cfg(test)]
     pub(crate) fn force_partial_reuse(&mut self) { self.view_reuse = reuse::Mode::Partial; }
+    pub(crate) fn survey_name(&self)->&'static str{if self.survey.enabled(){"survey"}else{"off"}}
+    pub(crate) fn survey_retire(&mut self,id:u32,tick:u32){self.survey.retire(id,tick);}
+    pub(crate) fn survey_id_retired(&self,id:u32,tick:u32)->bool{self.survey.retired_recently(id,tick)}
+    #[cfg(test)]
+    pub(crate) fn force_survey(&mut self,on:bool){self.survey=survey::SurveyGrid::new(on);}
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
+        if self.survey.enabled(){
+            self.survey.prepare(&self.keys,&self.xs,&self.ys,&self.ids,&self.slots,tick);
+            return;
+        }
         self.prepare_exact(tick);
         self.prepare_grouped(tick);
         self.prepare_tiles(tick);
@@ -3233,6 +3245,12 @@ impl View {
         self.state_count=0;
         self.common_prefix=None;
         self.tail.clear();
+        if grid.survey.enabled(){
+            let candidates=survey::build::<COUNT>(self,p,cold,grid,tick);
+            self.write_tail(p,tick);
+            debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
+            return candidates;
+        }
         if grid.view_reuse.enabled(){
             if let Some(candidates)=self.reuse_begin::<COUNT>(p,grid,tick){
                 // Membership is already at the fixed point. Only

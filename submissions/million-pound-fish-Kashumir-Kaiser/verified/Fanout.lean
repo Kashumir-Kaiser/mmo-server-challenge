@@ -553,4 +553,45 @@ theorem chooseNode_min (shared : ViewGeometryPlan) (children : List ViewGeometry
       min shared.cost (min (mergeChildren children splitOverhead).cost independent.cost) := by
   simp only [chooseNode, chooseCheaper_min]
 
+
+/-! ## Viewer-phased shared survey history
+The native backend reconstructs the old full survey from actual prior
+coordinates in the current row order. New near arrivals are exceptions;
+retired identities are checked at their last survey position.
+These lemmas describe the abstract relation and movement envelope,
+not a proof of Rust memory safety or IEEE operations. -/
+
+theorem near_previous_survey_inside
+    (now previous age : Nat)
+    (near : now ≤ 50) (cadence : age ≤ 3)
+    (displacement : previous ≤ now + 10 * age) :
+    previous ≤ 150 := by omega
+
+theorem prior_member_in_expanded_axis_window
+    (center old now delta : Int)
+    (low : center - 150 ≤ old) (high : old ≤ center + 150)
+    (movedLow : old - delta ≤ now) (movedHigh : now ≤ old + delta) :
+    center - (150 + delta) ≤ now ∧ now ≤ center + (150 + delta) := by omega
+
+def surveyKnown (oldVisible fresh : Bool) : Bool := oldVisible || fresh
+def surveyEnter (oldVisible fresh current : Bool) : Bool :=
+  current && !(surveyKnown oldVisible fresh)
+def surveyLeave (oldVisible fresh current : Bool) : Bool :=
+  surveyKnown oldVisible fresh && !current
+
+theorem survey_enter_leave_reconstruct_membership
+    (oldVisible fresh current : Bool) :
+    ((surveyKnown oldVisible fresh && !surveyLeave oldVisible fresh current) ||
+      surveyEnter oldVisible fresh current) = current := by
+  cases oldVisible <;> cases fresh <;> cases current <;> decide
+
+theorem survey_no_duplicate_info (oldVisible fresh : Bool)
+    (known : surveyKnown oldVisible fresh = true) :
+    surveyEnter oldVisible fresh true = false := by
+  simp [surveyEnter, known]
+
+theorem survey_disjoint_enter_leave (oldVisible fresh current : Bool) :
+    (surveyEnter oldVisible fresh current && surveyLeave oldVisible fresh current) = false := by
+  cases oldVisible <;> cases fresh <;> cases current <;> decide
+
 end MpfFanout

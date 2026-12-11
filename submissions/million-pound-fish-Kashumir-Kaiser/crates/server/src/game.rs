@@ -782,6 +782,7 @@ impl World {
         let big = HotspotPath::new(seed, &map);
         let grid = Grid::default();
         let (aoi, sort, lookup, membership) = grid.configuration();
+        eprintln!("aoi_history={}",grid.survey_name());
         eprintln!("visibility aoi={aoi} grid_sort={sort} grid_lookup={lookup} membership={membership} cell_bounds={} grid_record={} info_cache={} mem_storage={} prefetch={} snapshot_parallel_threshold={} shared_aoi_threshold={} group_aoi_threshold={} tile_aoi_threshold={} tile_bulk={} tile_symmetric={} tile_state_order={} tile_representatives={} tile_subgroup={} aoi_batch={} incremental={} dirty_rows={} word_run_layout={}",grid.cell_bounds_name(),grid.record_name(),grid.info_cache_name(),grid.storage_name(),grid.prefetch_distance(),grid.parallel_threshold(),grid.shared_threshold(),grid.group_threshold(),grid.tile_threshold(),grid.tile_bulk_name(),grid.tile_sym_name(),grid.tile_state_order_name(),grid.tile_representatives_name(),grid.tile_subgroup_name(),grid.aoi_batch_size(),grid.incremental_name(),grid.dirty_rows_name(),grid.word_run_layout_name());
         let movement=crate::movement::configured();
         let axis_table=crate::movement::AxisTable::for_map(&map,movement);
@@ -854,7 +855,7 @@ impl World {
         // A wrapped cursor must never assign zero or an ID still in use.
         let mut id = self.next_id.max(1);
         let first = id;
-        while self.ids.get(&id).is_some() {
+        while self.ids.get(&id).is_some()||self.grid.survey_id_retired(id,self.tick) {
             id = id.wrapping_add(1).max(1);
             if id == first { peer.kill(); return; }
         }
@@ -922,6 +923,7 @@ impl World {
                     let p = self.players[slot].take().unwrap();
                     self.cold[slot].take().expect("live cold row");
                     self.ids.remove(&p.id);
+                    self.grid.survey_retire(p.id,self.tick);
                     self.fish.push(Input::Disconnect(p.id));
                     self.views[slot] = View::default();
                     if let Some(live)=self.live_slots.as_mut(){live.set(slot,false);}
@@ -2013,6 +2015,69 @@ mod tests {
             if tick >= 4 && b.partial_counts().0 > 0 { hit_after_move = true; }
         }
         assert!(hit_after_move);
+    }
+
+    // Independent protocol-semantic oracle: the new mode deliberately
+    // uses viewer phase and a 150-unit exit, so do not compare byte order
+    // with the old subject-phase/155-retention engine.
+    #[test]
+    fn history_survey_matches_oracle_through_joins_retires_and_teleports(){
+        use std::collections::BTreeSet;
+        let mut w=World::new(77,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=160u32{w.join(i,peer.clone(),format!("H{i}"));}
+        w.grid.force_survey(true);w.grid.force_state_count(true);
+        let mut views:Vec<_>=(0..16).map(|_|View::default()).collect();
+        let mut known:Vec<BTreeSet<u32>>=(0..16).map(|_|BTreeSet::new()).collect();
+        let mut last=[None;16];
+        for tick in 0..40u32{
+            w.tick=tick;
+            if tick==7||tick==19{
+                w.event(NetEv::Close{conn:100});
+                w.join(100,peer.clone(),"Replacement".into());
+            }
+            if tick==9{w.event(NetEv::Close{conn:110});}
+            for (i,p) in w.players.iter_mut().enumerate(){
+                let Some(p)=p.as_mut()else{continue;};
+                let center=if tick>=17&&(i%5==0){8000.}else{5000.};
+                p.x=center+((i*13)%350) as f32+(tick%7) as f32*3.;
+                p.y=center+((i*19)%117) as f32;
+                p.layer=(i%4) as u8;
+            }
+            w.grid.rebuild(&w.players,&w.cold);w.grid.prepare_shared(tick);
+            for i in 0..16{
+                let p=w.players[i].as_ref().unwrap();
+                let is_survey=last[i].is_none_or(|t:u32|tick.wrapping_sub(t)>=4)||tick%4==p.id%4;
+                let r2=if is_survey{22500.}else{2500.};
+                let expected:BTreeSet<_>=w.players.iter().flatten().filter(|q|{
+                    let dx=q.x-p.x;let dy=q.y-p.y;
+                    q.id!=p.id&&dx*dx+dy*dy<=r2
+                }).map(|q|q.id).collect();
+                let old=known[i].clone();
+                if is_survey{known[i]=expected.clone();last[i]=Some(tick);}
+                else{known[i].extend(expected.iter().copied());}
+                let v=&mut views[i];v.events.clear();
+                v.build(p,&w.cold,&w.grid,tick);
+                let mut actual=BTreeSet::new();
+                for row in v.runs.iter().flat_map(|r|r.clone()){
+                    assert!(actual.insert(u32::from_le_bytes(w.grid.wire[row][..4].try_into().unwrap())));
+                }
+                assert_eq!(actual,expected,"tick {tick} viewer {i}");
+                assert_eq!(v.state_count,expected.len());
+                let(mut info,mut leave)=(BTreeSet::new(),BTreeSet::new());
+                for_each_frame(&v.events,|op,body|{
+                    match op{
+                        S_INFO=>{assert!(info.insert(u32::from_le_bytes(body[..4].try_into().unwrap())));}
+                        S_LEAVE=>{for bytes in body[6..].chunks_exact(4){
+                            assert!(leave.insert(u32::from_le_bytes(bytes.try_into().unwrap())));
+                        }}
+                        _=>panic!("unexpected view event {op}"),
+                    }true
+                }).unwrap();
+                assert_eq!(info,known[i].difference(&old).copied().collect());
+                assert_eq!(leave,old.difference(&known[i]).copied().collect());
+            }
+        }
     }
 
     #[test]
