@@ -1313,4 +1313,16 @@ theorem inline_body_append_preserves {R : Type} (bank extra : List R)
 theorem inline_body_cap (used cap : Nat) (room : used < cap) :
     used + 1 ≤ cap := by omega
 
+/-- Count model for ordered source spans split at segment boundaries:
+    at most one header and padding per segment, one tail and at most
+    one additional prefix span. Native layout admission is separate. -/
+theorem scatter_fragment_bound (segments runs headers pads payload tails : Nat)
+    (h : headers ≤ segments) (p : pads ≤ segments)
+    (b : payload ≤ runs + segments + 1) (t : tails ≤ 1) :
+    headers + pads + payload + tails ≤ 3 * segments + runs + 2 := by omega
+
+theorem scatter_shared_fragment_bound (segments headers bodies tails : Nat)
+    (h : headers ≤ segments) (b : bodies ≤ segments) (t : tails ≤ 1) :
+    headers + bodies + tails ≤ 2 * segments + 1 := by omega
+
 end MpfFanout
