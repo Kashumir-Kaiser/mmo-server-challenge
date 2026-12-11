@@ -15,8 +15,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
-from bench import DEFAULT, PROFILES
+from bench import DEFAULT, PROFILES, runtime_setting
 
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
@@ -109,7 +110,10 @@ def main():
     p.add_argument("--native-cpu", help="replace native with an explicit LLVM CPU name")
     p.add_argument("--run", action="store_true", help="run local holds after building")
     p.add_argument("--profile", choices=[x for x in PROFILES if x != "baseline"],
-                   default="default", help="same runtime settings for every binary")
+                   default="threshold", help="same runtime settings for every binary")
+    p.add_argument("--features", default="", help="same Cargo features for every binary")
+    p.add_argument("--setting", type=runtime_setting, action="append", default=[])
+    p.add_argument("--terrain", type=Path, default=ENTRY / "terrain.txt")
     p.add_argument("--count", type=positive, default=2000)
     p.add_argument("--secs", type=positive, default=300)
     p.add_argument("--seeds", nargs="+", type=positive, default=[42, 617])
@@ -145,6 +149,9 @@ def main():
     a.bot = a.bot.resolve()
     if a.run and not a.bot.is_file():
         p.error(f"build the unmodified upstream tide-bot first: {a.bot}")
+    a.terrain = a.terrain.resolve()
+    if a.run and not a.terrain.is_file():
+        p.error(f"missing terrain: {a.terrain}")
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     env = os.environ.copy()
@@ -162,7 +169,10 @@ def main():
         "host": host,
         "uname": list(os.uname()),
         "args": vars(a),
-        "runtime_settings": {**DEFAULT, **PROFILES[a.profile]},
+        "runtime_settings": {**DEFAULT, **PROFILES[a.profile], **dict(a.setting)},
+        "bot_sha256": digest(a.bot) if a.bot.is_file() else None,
+        "terrain_sha256": digest(a.terrain) if a.terrain.is_file() else None,
+        "timing_note": "New target directories; compiler/shared caches may still be warm.",
         "builds": {},
         "note": "Unscored local A/B; no official competition capacity claim.",
     }
@@ -175,9 +185,14 @@ def main():
         binary = out / "bin" / name / "tide-server"
         result = {"settings": settings}
         manifest["builds"][name] = result
+        started = time.monotonic()
         try:
-            run(["cargo", "build", "--release", "--locked", "--target", host,
-                 "-p", "tide-server"], build)
+            cmd = ["cargo", "build", "--release", "--locked", "--target", host,
+                   "-p", "tide-server"]
+            if a.features:
+                cmd += ["--features", a.features]
+            run(cmd, build)
+            result["build_wall_seconds"] = time.monotonic() - started
             src = target / host / "release/tide-server"
             binary.parent.mkdir(parents=True)
             shutil.copy2(src, binary)
@@ -186,16 +201,18 @@ def main():
             if not a.keep_targets:
                 shutil.rmtree(target)
         except (OSError, subprocess.CalledProcessError) as exc:
-            result.update(status="build-failed", error=str(exc))
+            result.update(status="build-failed", error=str(exc),
+                          build_wall_seconds=time.monotonic() - started)
             print(f"{name}: {exc}", file=sys.stderr, flush=True)
         atomic_json(out / "manifest.json", manifest)
     failed = any(v["status"] != "built" for v in manifest["builds"].values())
     if not a.run:
         return int(failed)
 
-    common = [sys.executable, str(BENCH), "--bot", str(a.bot),
+    common = [sys.executable, str(BENCH), "--bot", str(a.bot), "--terrain", str(a.terrain),
               "--profiles", a.profile, "--count", str(a.count),
               "--secs", str(a.secs), "--port", str(a.port)]
+    common += [arg for k, v in a.setting for arg in ("--setting", f"{k}={v}")]
     for field in ("workers", "senders", "bot_threads", "server_cpus", "bot_cpus",
                   "pin_fan", "pin_io", "pin_send", "pin_sim", "pin_fish"):
         val = getattr(a, field)

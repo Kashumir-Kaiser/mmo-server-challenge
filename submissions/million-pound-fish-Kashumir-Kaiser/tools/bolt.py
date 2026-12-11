@@ -16,7 +16,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
+from profile_training import evidence, profile_records
 from bench import DEFAULT, PROFILES, digest, positive, runtime_setting
 from build_matrix import build_env
 
@@ -60,8 +62,14 @@ def main():
     p.add_argument("--lto",choices=["fat","thin","off"],default="fat")
     p.add_argument("--codegen-units",type=positive,default=1)
     p.add_argument("--opt-level",type=int,choices=[2,3],default=3)
-    p.add_argument("--layouts",nargs="+",choices=LAYOUTS,default=["functions","split"])
-    p.add_argument("--runtime-profile",choices=[x for x in PROFILES if x!="baseline"],default="default")
+    p.add_argument("--layouts",nargs="+",choices=LAYOUTS,default=["functions"])
+    p.add_argument("--runtime-profile",choices=[x for x in PROFILES if x!="baseline"],default="threshold")
+    p.add_argument("--features",default="",help="Cargo features for a new linked baseline")
+    p.add_argument("--train-warmup",choices=["instant","ramp"],default="instant")
+    p.add_argument("--train-step-secs",type=positive,default=10)
+    p.add_argument("--train-counters",choices=["0","1"],default="1")
+    p.add_argument("--min-periods",type=int,default=0)
+    p.add_argument("--min-records",type=int,default=0)
     p.add_argument("--setting",type=runtime_setting,action="append",default=[])
     p.add_argument("--train-count",type=positive,default=500)
     p.add_argument("--train-secs",type=positive,default=90)
@@ -85,8 +93,10 @@ def main():
     a=p.parse_args()
     if not sys.platform.startswith("linux") or platform.machine()!="x86_64":
         p.error("use the Linux x86_64 target or compatible host")
-    if a.input and a.pgo_profile:
-        p.error("--pgo-profile is for a new build; --input is an already linked binary")
+    if a.input and (a.pgo_profile or a.features):
+        p.error("--pgo-profile/--features are for a new build; --input is already linked")
+    if min(a.min_periods, a.min_records) < 0 or (a.min_records and a.train_counters != "1"):
+        p.error("invalid workload evidence requirements")
     if a.port>65520 or (a.senders is not None and a.senders<0) or a.eval_secs<300:
         p.error("invalid port, senders, or evaluation hold shorter than 300 seconds")
     if len(set(a.layouts))!=len(a.layouts):
@@ -116,7 +126,9 @@ def main():
               "bot_sha256":digest(a.bot),"terrain_sha256":digest(a.terrain),
               "runtime_settings":{**DEFAULT,**PROFILES[a.runtime_profile],**dict(a.setting)},
               "note":"Unscored post-link experiment; requires native validation.",
-              "builds":{}}
+              "training_settings":{**DEFAULT,**PROFILES[a.runtime_profile],**dict(a.setting),
+                                   "TIDE_FANOUT_COUNTERS":a.train_counters},
+              "training":[],"builds":{}}
     save(out/"manifest.json",manifest)
     baseline=out/"baseline"/"tide-server"
     baseline.parent.mkdir()
@@ -134,8 +146,11 @@ def main():
         save(out/"manifest.json",manifest)
         # Relocations only on the final server executable, no manifest or
         # source changes. Symbols must survive for BOLT's function mapping.
-        run(["cargo","rustc","--release","--locked","--target",host,"-p","tide-server",
-             "--","-C","link-arg=-Wl,--emit-relocs"],benv,out/"build.log")
+        cmd=["cargo","rustc","--release","--locked","--target",host,"-p","tide-server"]
+        if a.features:cmd+=["--features",a.features]
+        started=time.monotonic()
+        run(cmd+["--","-C","link-arg=-Wl,--emit-relocs"],benv,out/"build.log")
+        manifest["baseline_build_wall_seconds"]=time.monotonic()-started
         shutil.copy2(target/host/"release/tide-server",baseline)
     sections=capture([a.readelf,"-SW",baseline],env)
     (out/"baseline-sections.txt").write_text(sections+"\n")
@@ -159,14 +174,34 @@ def main():
         v=getattr(a,field)
         if v is not None:common+=["--"+field.replace("_","-"),str(v)]
     settings=[arg for k,v in a.setting for arg in ("--setting",f"{k}={v}")]
+    scene=dict(name="bolt",count=a.train_count,seconds=a.train_secs,warmup=a.train_warmup,
+               weight=1,min_periods=a.min_periods,min_records_per_viewer=a.min_records)
+    profiles=[]
     for seed in a.train_seeds:
         old=set(raw.iterdir())
-        run(common+settings+["--server",str(instrumented),"--profiles",a.runtime_profile,
+        trial=out/"training"/str(seed)
+        cmd=common+settings+["--setting",f"TIDE_FANOUT_COUNTERS={a.train_counters}",
+             "--server",str(instrumented),"--profiles",a.runtime_profile,
              "--count",str(a.train_count),"--secs",str(a.train_secs),"--seeds",str(seed),
-             "--normal-exit","--shutdown-timeout","60","--out",str(out/"training"/str(seed))],env)
-        new=[f for f in set(raw.iterdir())-old if f.is_file() and f.stat().st_size>0]
-        if not new:raise RuntimeError(f"training seed {seed} produced no new BOLT profile")
-    profiles=sorted(f for f in raw.iterdir() if f.is_file() and f.stat().st_size>0)
+             "--warmup",a.train_warmup,"--step-secs",str(a.train_step_secs),
+             "--normal-exit","--shutdown-timeout","60","--out",str(trial)]
+        started=time.monotonic()
+        print("+ "+shlex.join(cmd),flush=True)
+        code=subprocess.run(cmd,cwd=ENTRY,env=env).returncode
+        item=evidence(trial/f"{seed}-{a.runtime_profile}",scene,code)
+        new=sorted(f for f in set(raw.iterdir())-old if f.is_file())
+        item.update(seed=seed,wall_seconds=time.monotonic()-started,
+                    baseline_sha256=manifest["baseline_sha256"],
+                    instrumented_sha256=manifest["instrumented_sha256"],profiles=profile_records(new))
+        if not new or any(f.stat().st_size==0 for f in new):
+            item.update(accepted=False,profile_status="missing-or-empty")
+        else:item["profile_status"]="present"
+        manifest["training"].append(item)
+        save(out/"manifest.json",manifest)
+        if not item["accepted"]:
+            raise RuntimeError(f"training seed {seed} rejected: {item['training_status']}; "
+                               f"profile={item['profile_status']}")
+        profiles.extend(new)
     merged=out/"merged.fdata"
     # merge-fdata writes the combined text profile to stdout.
     with merged.open("wb") as f, (out/"merge.log").open("wb") as err:
@@ -174,10 +209,13 @@ def main():
                        stdout=f,stderr=err,check=True)
     if not merged.stat().st_size:raise RuntimeError("empty merged BOLT profile")
     manifest["profile_sha256"]=digest(merged)
+    if digest(baseline)!=manifest["baseline_sha256"]:
+        raise RuntimeError("BOLT input changed after collecting its profile")
     save(out/"manifest.json",manifest)
     failed=False
     for layout in a.layouts:
         binary=out/layout/"tide-server";binary.parent.mkdir()
+        started=time.monotonic()
         try:
             run([a.bolt,baseline,"-data="+str(merged),"-o",binary,
                  *LAYOUTS[layout],"-dyno-stats"],env,out/layout/"rewrite.log")
@@ -186,6 +224,7 @@ def main():
         except (OSError,subprocess.CalledProcessError) as exc:
             manifest["builds"][layout]={"status":"rewrite-failed","error":str(exc)}
             failed=True
+        manifest["builds"][layout]["wall_seconds"]=time.monotonic()-started
         save(out/"manifest.json",manifest)
     if not a.skip_eval:
         baseline_settings=[arg for k,v in a.setting for arg in ("--baseline-setting",f"{k}={v}")]
