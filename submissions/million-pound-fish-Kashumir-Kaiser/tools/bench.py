@@ -97,6 +97,7 @@ RESEARCH_DEFAULTS = {
     "TIDE_VIEW_DELTA": "off",
     "TIDE_VIEW_REPLAY": "reference",
     "TIDE_WIRE_REUSE": "off",
+    "TIDE_WIRE_DENSE_SUFFIX": "off",
     "TIDE_SPATIAL_EVENTS": "off",
     "TIDE_PENDING_EXPIRY": "scan",
     "TIDE_TX_QUIET": "off",
@@ -146,6 +147,7 @@ MODE_VALUES = {
     "TIDE_VIEW_DELTA": {"off", "on"},
     "TIDE_VIEW_REPLAY": {"reference", "bulk"},
     "TIDE_WIRE_REUSE": {"off", "on"},
+    "TIDE_WIRE_DENSE_SUFFIX": {"off", "on"},
     "TIDE_SPATIAL_EVENTS": {"off", "event", "horizon"},
     "TIDE_PENDING_EXPIRY": {"scan", "indexed"},
     "TIDE_TX_QUIET": {"off", "empty", "deadline"},
@@ -241,6 +243,7 @@ PROFILES = {
     "threshold-active-old-plan-metadata": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off", "TIDE_TX_PLAN_HOT_REUSE": "off"},
     "threshold-active-spatial-only": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off"},
     "threshold-active-no-view-delta": {**THRESHOLD, "TIDE_VIEW_DELTA": "off"},
+    "threshold-active-wire-restart": {**THRESHOLD, "TIDE_WIRE_DENSE_SUFFIX": "off"},
     "threshold-active-reference-replay": {**THRESHOLD, "TIDE_VIEW_REPLAY": "reference"},
     "threshold-active-old-view-prep": {**THRESHOLD, "TIDE_VIEW_DELTA": "off", "TIDE_VIEW_REPLAY": "reference"},
     "threshold-active-port-dynamic": {**THRESHOLD, "TIDE_PORT_PARTITION": "dynamic"},
@@ -1040,6 +1043,7 @@ def self_test():
     assert THRESHOLD["TIDE_FAN_PORT_ADAPTIVE"] == "on"
     assert THRESHOLD["TIDE_PORT_PARTITION"] == "bounded"
     assert THRESHOLD["TIDE_VIEW_DELTA"] == "on"
+    assert THRESHOLD["TIDE_WIRE_DENSE_SUFFIX"] == "on"
     assert THRESHOLD["TIDE_VIEW_REPLAY"] == "bulk"
     assert ACTIVE_ASYNC["TIDE_FAN_PORT_ADAPTIVE"] == "off"
     assert PROFILES["threshold-active-spatial-only"]["TIDE_FAN_PORT_ADAPTIVE"] == "off"
