@@ -29,6 +29,15 @@ const MIN_SPLIT_VIEWERS:usize=64;
 const MAX_UNION_WORDS:usize=262_144;
 const MAX_UNION_GROUPS:usize=65_536;
 
+pub(super) struct HybridMode(pub(super) bool);
+impl Default for HybridMode{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_HYBRID").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TILE_HYBRID={v}; use off or on"),
+        })
+    }
+}
 pub(super) struct BulkUnionMode(pub(super) bool);
 impl Default for BulkUnionMode{
     fn default()->Self{
@@ -416,6 +425,23 @@ impl TileCache {
         self.bulk_unions.get(index).copied()
     }
 
+    // A temporal matrix is unnecessary if every actual viewer of
+    // this tile will take an exact-position or interval representative.
+    // Check the same ordered-pair identity as the consumer, not merely
+    // a parent cell key. No membership or wire bytes are inferred.
+    fn representative_covers(&self,plan:&TilePlan,grid:&Grid,t:SubjectTile)->bool{
+        let same=|start:usize,count:usize|start==plan.range.start&&count==plan.range.end-plan.range.start;
+        if self.group_plans.get(&plan.key).is_some_and(|p|same(p.pair_start,p.pair_count)){
+            return true; // covers all residual viewers; exact plans cover the rest
+        }
+        if self.exact_plans.is_empty()&&self.subgroup_plans.is_empty(){return false;}
+        (t.start..t.end).all(|row|{
+            let x=grid.xs[row];let y=grid.ys[row];
+            self.exact_plans.get(&position_key(x,y)).is_some_and(|p|same(p.pair_start,p.pair_count))||
+            self.subgroup_plans.get(&viewer_quadrant_key(x,y)).is_some_and(|p|same(p.pair_start,p.pair_count))
+        })
+    }
+
     // Stable IDs are not slots. Only live snapshot rows are read,
     // either from the current tile's bitmap or with identity validation.
     fn rebuild_dense_rows(&mut self,grid:&Grid){
@@ -563,7 +589,7 @@ impl Grid {
     pub(crate) fn force_tile_preparation(&mut self,on:bool){self.tile_preparation=Preparation(on);self.tiles.invalidate();}
     pub(crate) fn tile_bulk_name(&self)->&'static str{if self.tile_bulk.0{"partial"}else{"steady"}}
     fn effective_tile_representatives(&self)->RepresentativeMode{
-        if self.view_reuse==super::reuse::Mode::Partial {
+        if self.view_reuse==super::reuse::Mode::Partial&&!self.tile_hybrid.0 {
             RepresentativeMode::Off
         }else{
             RepresentativeMode::configured()
@@ -575,6 +601,8 @@ impl Grid {
     pub(crate) fn tile_subgroup_name(&self)->&'static str{if split_groups_enabled(){"auto"}else{"off"}}
     pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
     pub(crate) fn tile_state_order_name(&self)->&'static str{if self.tile_state_order.0{"common-first"}else{"reference"}}
+    #[cfg(test)]
+    pub(crate) fn force_tile_hybrid(&mut self,on:bool){self.tile_hybrid=HybridMode(on);self.tiles.invalidate();}
     #[cfg(test)]
     pub(crate) fn force_tile_bulk_union(&mut self,on:bool){self.tile_bulk_union=BulkUnionMode(on);self.tiles.invalidate();}
     #[cfg(test)]
@@ -1047,11 +1075,9 @@ impl Grid {
         }
         c.groups.clear();
         if self.tile_bulk_union.0&&self.tile_state_order.0{c.prepare_bulk_unions();}
-        // Partial view reuse already retains exact mixed-lane masks by
-        // spatial word revision. Rebuilding the new per-tick representative
-        // plans on top of that cache does duplicate work and prevents the
-        // unchanged-word path from ever being exercised. Keep these
-        // alternative geometry engines mutually exclusive.
+        // Historical partial mode selected one engine globally. The
+        // hybrid mode uses cost-admitted representatives for covered
+        // cohorts and temporal/word certificates only as fallbacks.
         let representatives=self.effective_tile_representatives();
         if representatives.exact(){self.prepare_exact_tile_masks(&mut c,due);}
         if representatives.grouped(){self.prepare_grouped_tile_masks(&mut c,due);}
@@ -1505,6 +1531,29 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn representative_coverage_checks_exact_pair_identity(){
+        let mut grid=Grid::default();
+        grid.xs=vec![100.,100.,101.,102.];grid.ys=vec![100.;4];
+        let extent=ViewerExtent::new(100.,100.);
+        let key=viewer_cell(100.,100.);
+        let plan=TilePlan{key,range:GeometryPlan{start:3,end:8,candidates:20},extent,
+            common_start:0,common_end:0,prefix_start:0,prefix_end:0,prefix_rows:0};
+        let t=SubjectTile{key,start:0,end:4,extent,word_start:0,word_end:0};
+        assert!(!grid.tiles.representative_covers(&plan,&grid,t));
+        grid.tiles.exact_plans.insert(position_key(100.,100.),ExactTileMasks{
+            pair_start:3,pair_count:5,offset_start:0});
+        assert!(!grid.tiles.representative_covers(&plan,&grid,t));
+        grid.tiles.subgroup_plans.insert(viewer_quadrant_key(101.,100.),GroupedTileMasks{
+            pair_start:3,pair_count:5,offset_start:0});
+        assert!(grid.tiles.representative_covers(&plan,&grid,t));
+        grid.tiles.subgroup_plans.clear();
+        grid.tiles.group_plans.insert(key,GroupedTileMasks{pair_start:2,pair_count:5,offset_start:0});
+        assert!(!grid.tiles.representative_covers(&plan,&grid,t));
+        grid.tiles.group_plans.insert(key,GroupedTileMasks{pair_start:3,pair_count:5,offset_start:0});
+        assert!(grid.tiles.representative_covers(&plan,&grid,t));
+    }
+
     #[test]
     fn bulk_union_preserves_first_touch_order_and_rejects_missing_ids(){
         let mut grid=Grid::default();
