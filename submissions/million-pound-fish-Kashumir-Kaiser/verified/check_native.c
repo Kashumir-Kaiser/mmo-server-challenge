@@ -69,6 +69,77 @@ static void check_tables(void) {
     }
     assert((9*25-27)>155);
 }
+
+/* Decode the actual exponent/significand fields independently of
+   native arithmetic. Every binary32 value is exact in binary64. */
+static double decode_finite(uint32_t b) {
+    unsigned e=(b>>23)&255u;
+    uint32_t frac=b&UINT32_C(0x7fffff);
+    assert(e!=255u);
+    uint32_t m=e?frac+UINT32_C(0x800000):frac;
+    double v=ldexp((double)m,e?(int)e-150:-149);
+    return (b&UINT32_C(0x80000000))?-v:v;
+}
+static uint32_t audit_rng=UINT32_C(0x92b47601);
+static uint32_t audit_next(void) {
+    audit_rng^=audit_rng<<13;
+    audit_rng^=audit_rng>>17;
+    audit_rng^=audit_rng<<5;
+    return audit_rng;
+}
+static float world_clamp(float x) {
+    return x<0.0f?0.0f:x>SIZE?SIZE:x;
+}
+static float uniform_world(void) {
+    return (float)(audit_next()%UINT32_C(10000001))/1000.0f;
+}
+static float offset(float radius) {
+    return ((float)(audit_next()%UINT32_C(20001))-10000.0f)*(radius/10000.0f);
+}
+static float distance_squared(float sx,float sy,float vx,float vy) {
+    float dx=sx-vx,dy=sy-vy;
+    return dx*dx+dy*dy;
+}
+static void check_nearest_and_temporal_pairs(void) {
+    const double coarse=1.0/1024.0;
+    unsigned certified=0;
+    /* These are independent sampled native checks, not a universal
+       pair enumeration. The exhaustive coordinate pass below remains
+       unchanged in complexity. The exact format/nearest-neighbor
+       lemmas in NativeBounds.lean establish the mathematical bound. */
+    for(unsigned i=0;i<131072u;++i) {
+        uint32_t xb=audit_next()%(bits(SIZE)+1u);
+        uint32_t db=audit_next()%(bits(DIR_LIMIT)+1u);
+        if(audit_next()&1u)db|=UINT32_C(0x80000000);
+        float x=value(xb),d=value(db);
+        assert(decode_finite(xb)==(double)x);
+        assert(decode_finite(db)==(double)d);
+        float p=d*STEP,s=x+p;
+        assert(fabs((double)p-5.0*(double)d)<=coarse);
+        assert(fabs((double)s-((double)x+(double)p))<=coarse);
+        assert(fabs((double)proposal(x,d)-(double)x)<=6.0);
+        float y=value(audit_next()%(bits(SIZE)+1u));
+        assert(fabs((double)(x-y)-((double)x-(double)y))<=coarse);
+
+        float vx=uniform_world(),vy=uniform_world();
+        float sx=world_clamp(vx+offset(55.0f));
+        float sy=world_clamp(vy+offset(55.0f));
+        float ovx=world_clamp(vx+offset(25.0f));
+        float ovy=world_clamp(vy+offset(25.0f));
+        float osx=world_clamp(sx+offset(25.0f));
+        float osy=world_clamp(sy+offset(25.0f));
+        float subject=fmaxf(fabsf(sx-osx),fabsf(sy-osy));
+        float viewer=fmaxf(fabsf(vx-ovx),fabsf(vy-ovy));
+        if(2.0f*(subject+viewer)<=99.0f &&
+           distance_squared(sx,sy,vx,vy)<=2500.0f) {
+            assert(distance_squared(osx,osy,ovx,ovy)<=22500.0f);
+            ++certified;
+        }
+    }
+    assert(certified>1000u);
+    printf("Native finite-format and temporal pair audit: %u certified pairs\n",certified);
+}
+
 int main(int argc,char **argv) {
     assert(sizeof(float)==4 && FLT_RADIX==2 && FLT_MANT_DIG==24);
     assert(FLT_MAX_EXP==128 && FLT_EVAL_METHOD==0);
@@ -76,6 +147,7 @@ int main(int argc,char **argv) {
     assert(bits(1.0f)==UINT32_C(0x3f800000));
     assert(value(1)>0.0f);
     thresholds(); check_tables();
+    check_nearest_and_temporal_pairs();
     int full=argc==2 && strcmp(argv[1],"--exhaustive")==0;
     assert(argc==1 || full);
     uint32_t last=bits(SIZE), stride=full?1u:257u;
