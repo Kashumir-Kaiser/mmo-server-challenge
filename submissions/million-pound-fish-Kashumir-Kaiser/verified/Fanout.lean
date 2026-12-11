@@ -1370,4 +1370,99 @@ theorem tile_span_disjoint (a b c d row : Nat)
     (ordered : b ≤ c) (left : a ≤ row ∧ row < b)
     (right : c ≤ row ∧ row < d) : False := by omega
 
+/-- Count occupied columns strictly below the requested column.
+    This models BitmapRow's prefix-popcount rank; occupancy completeness
+    and the bitmap representation are native construction invariants. -/
+def extentColumnRank (col : Nat) : List Nat → Nat
+  | [] => 0
+  | x :: xs => (if x < col then 1 else 0) + extentColumnRank col xs
+
+theorem extent_rank_append (col : Nat) (left right : List Nat) :
+    extentColumnRank col (left ++ right) =
+      extentColumnRank col left + extentColumnRank col right := by
+  induction left with
+  | nil => simp [extentColumnRank]
+  | cons head tail ih => simp [extentColumnRank, ih, Nat.add_assoc]
+
+theorem extent_rank_all_below (col : Nat) (xs : List Nat)
+    (below : ∀ x, x ∈ xs → x < col) :
+    extentColumnRank col xs = xs.length := by
+  induction xs with
+  | nil => rfl
+  | cons head tail ih =>
+    have hh : head < col := below head (by simp)
+    have ht : ∀ x, x ∈ tail → x < col := by
+      intro x hx
+      exact below x (by simp [hx])
+    simp [extentColumnRank, hh, ih ht, Nat.add_comm]
+
+theorem extent_rank_none_below (col : Nat) (xs : List Nat)
+    (above : ∀ x, x ∈ xs → col ≤ x) :
+    extentColumnRank col xs = 0 := by
+  induction xs with
+  | nil => rfl
+  | cons head tail ih =>
+    have hh : ¬ head < col := Nat.not_lt_of_ge (above head (by simp))
+    have ht : ∀ x, x ∈ tail → col ≤ x := by
+      intro x hx
+      exact above x (by simp [hx])
+    simp [extentColumnRank, hh, ih ht]
+
+/-- Within a strictly ordered occupied row, the number of occupied
+    columns below col is exactly the ordinal of its subject tile.
+    Preceding phase rows contribute precisely rowBase. -/
+theorem extent_rank_tile_exact (rowBase col : Nat) (before after : List Nat)
+    (lower : ∀ x, x ∈ before → x < col)
+    (upper : ∀ x, x ∈ after → col ≤ x) :
+    rowBase + extentColumnRank col (before ++ col :: after) =
+      rowBase + before.length := by
+  rw [extent_rank_append, extent_rank_all_below col before lower]
+  simp [extentColumnRank, extent_rank_none_below col after upper]
+
+/-- A prefix-popcount decomposition is additive over disjoint,
+    ordered occupied columns. -/
+theorem extent_prefix_rank_exact (col : Nat) (earlier word later : List Nat)
+    (lower : ∀ x, x ∈ earlier → x < col)
+    (upper : ∀ x, x ∈ later → col ≤ x) :
+    extentColumnRank col (earlier ++ word ++ later) =
+      earlier.length + extentColumnRank col word := by
+  simp only [extent_rank_append, extent_rank_all_below col earlier lower,
+    extent_rank_none_below col later upper, Nat.add_zero]
+
+/-- Exact integer crossover, with positive worst-case binary search
+    level count. No rounding or overflow in the division formulation. -/
+theorem extent_crossover_exact (tiles affected levels : Nat)
+    (positive : 0 < levels) :
+    affected ≤ tiles / levels ↔ affected * levels ≤ tiles := by
+  exact Nat.le_div_iff_mul_le positive
+
+theorem extent_adaptive_fallback_minimum (tiles affected levels : Nat)
+    (positive : 0 < levels) :
+    (if affected ≤ tiles / levels then affected * levels else tiles) =
+      min (affected * levels) tiles := by
+  by_cases h : affected ≤ tiles / levels
+  · have h' := (extent_crossover_exact tiles affected levels positive).mp h
+    simp [h, Nat.min_eq_left h']
+  · have h' : ¬ affected * levels ≤ tiles :=
+      fun bound => h ((extent_crossover_exact tiles affected levels positive).mpr bound)
+    have upper : tiles ≤ affected * levels := by omega
+    simp [h, Nat.min_eq_right upper]
+
+/-- With no index-construction charge, a constant-time rank query
+    per affected tile is never more logical lookups than either
+    worst-case alternative. This is NOT a CPU-cycle lower bound. -/
+theorem extent_existing_rank_dominates (tiles affected levels : Nat)
+    (fits : affected ≤ tiles) (positive : 0 < levels) :
+    affected ≤ min (affected * levels) tiles := by
+  have mulBound : affected * 1 ≤ affected * levels :=
+    Nat.mul_le_mul_left affected (Nat.succ_le_of_lt positive)
+  exact Nat.le_min.mpr ⟨by simpa using mulBound, fits⟩
+
+/-- Different lookup implementations that select the same unique
+    containing span have identical native extent-reduction inputs. -/
+theorem extent_lookup_same_reduction {R E : Type}
+    (a b : Nat) (spans : Nat → List R) (reduce : List R → E)
+    (same : a = b) :
+    reduce (spans a) = reduce (spans b) := by rw [same]
+
 end MpfFanout
