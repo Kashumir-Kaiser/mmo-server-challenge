@@ -225,3 +225,11 @@ Ablations: threshold-active-no-steal, threshold-active-no-adaptive, threshold-ac
 
 Local validation: cargo test --release -p tide-server spatial_steal_claims; cargo test --release -p tide-server adaptive_spatial_rebalances; (cd verified && lean Fanout.lean); python3 tools/bench.py --self-test. The Lean lemmas model claim bounds, disjointness and interval union, not native atomic memory semantics. No checks or benchmark runs executed by the editing agent.
 
+
+## Phase-specific spatial estimates and weight-bounded claims
+
+The active threshold profile now also selects TIDE_FAN_SPATIAL_COST=phase and TIDE_FAN_SPATIAL_STEAL_COST=weighted. The former stores four compact latest same-phase estimates (16 bytes per View); a cold phase uses the aggregate hint. The cost formula remains 64 + candidates + bytes/32, not measured wall-clock time. Samples are clamped into u32 and are cleared by View replacement. Prediction is heuristic; no authoritative state or output cadence depends on it.
+
+For weighted claims, prepare publishes a fresh immutable monotone prefix of the current Morton jobs even on unscheduled ticks with adaptive cuts disabled. Each claim uses at most the configured viewer width and an estimated-work budget of ceil(total represented work / live viewers) * width (saturating arithmetic). The full-width fast case checks one prefix endpoint; otherwise a bounded binary search finds the largest fitting prefix. An individually oversized viewer is claimed alone. An idle worker selects the largest remaining estimated work, using remaining count to break ties and retain progress for saturated prefix differences. CAS reserves exactly the returned interval. This does not change the set of viewer jobs or per-worker inline flush obligations, and does not prove a real CPU makespan bound.
+
+Ablations: threshold-active-count-steal, threshold-active-smoothed-cost, threshold-active-old-cost. Tests added: phase_specific_cost_, weighted_spatial_claims_, weighted_spatial_prefix_. Lean models the count/work bound, progress and modulo phase index; native concurrency and actual compilation remain local validation obligations. No Cargo, Lean or benchmark execution by editing agent. No organizer OPS, terrain, protocol or referee changes.
