@@ -441,7 +441,8 @@ impl Grid {
         if bin_lookup{
             c.subject_bins.extend(c.subjects.iter().map(|t|occupied_bin(t.extent)));
         }
-        if (self.tile_bulk.0||self.tile_symmetric.0||self.tile_horizon.enabled())&&(!certified||!c.dense_valid){c.rebuild_dense_rows(self);}
+        // The own-cell steady-state path also needs an exact ID-to-row index.
+        if !certified||!c.dense_valid{c.rebuild_dense_rows(self);}
         c.directory.resize(SIDE*SIDE,NO_PLAN);
         if !certified{c.directory.fill(NO_PLAN);}
         let due=tick as usize%PHASES;
@@ -583,6 +584,64 @@ impl PartialMasks {
 }
 
 impl View {
+    // Own-cell geometry is fully accepted: padded cell diagonal 1458 < 2500.
+    // Avoid a lane walk when all other identities are already known. The
+    // self record must be omitted from STATE, due membership and INFO.
+    // Ordering of a word first touched by the self row is repaired using
+    // the first remaining row, preserving subsequent LEAVE order.
+    #[inline]
+    fn bulk_own_full<const COUNT:bool>(&mut self,t:SubjectTile,phase:usize,
+            grid:&Grid,due:usize,self_id:u32,self_row:usize)->bool{
+        if t.word_start==t.word_end||self_row<t.start||self_row>=t.end||
+            grid.ids.get(self_row)!=Some(&self_id)||
+            self.known[phase].layout!=WordLayout::Dense||
+            self.due_next.layout!=WordLayout::Dense{return false;}
+        let words=&grid.tiles.words[t.word_start..t.word_end];
+        if words.iter().map(|w|w.bits.count_ones() as usize).sum::<usize>()!=t.end-t.start {
+            return false;
+        }
+        let (own_word,own_bit)=Membership::dense_location(self_id);
+        let mut has_self=false;
+        let mut pending=[TileWord{word:0,first:0,bits:0};DENSE_WORDS];
+        let mut used=0usize;
+        for w in words{
+            let word=w.word as usize;
+            let mut accepted=w.bits;
+            if word==own_word{
+                if accepted&own_bit==0{return false;}
+                has_self=true;
+                accepted&=!own_bit;
+                if self.known[phase].bits.get(word).copied().unwrap_or(0)&own_bit!=0{
+                    return false;
+                }
+            }
+            if self.known[phase].bits.get(word).copied().unwrap_or(0)&accepted!=accepted {
+                return false;
+            }
+            if accepted==0||phase!=due{continue;}
+            let first=if w.first as usize==self_row{
+                let mut first=u32::MAX;
+                grid.tiles.word_rows(phase,word,accepted,|row|first=first.min(row));
+                first
+            }else{w.first};
+            pending[used]=TileWord{word:w.word,first,bits:accepted};
+            used+=1;
+        }
+        if !has_self{return false;}
+        if phase==due{
+            pending[..used].sort_unstable_by_key(|w|w.first);
+            for w in &pending[..used]{
+                self.due_next.insert_dense_word(w.word as usize,w.bits);
+            }
+        }
+        measure_view!(self,run_ns,{
+            if t.start<self_row{append_run(&mut self.runs,t.start,self_row);}
+            if self_row+1<t.end{append_run(&mut self.runs,self_row+1,t.end);}
+        });
+        if COUNT{self.state_count+=t.end-t.start-1;}
+        true
+    }
+
     // The steady-state dense fast path avoids visiting any subject ID
     // individually. If a fresh ID exists, use ordinary ordered membership
     // and INFO emission. If a shell tile has no known IDs, skip all of it.
@@ -718,7 +777,7 @@ impl View {
         let due=tick as usize%PHASES;
         let vc=viewer_cell(p.x,p.y);
         let own_key=(p.id%PHASES as u32)*((SIDE*SIDE) as u32)+vc;
-        let viewer_row=if grid.tile_symmetric.0||grid.tile_horizon.enabled(){
+        let viewer_row=if grid.tiles.dense_valid{
             let r=grid.tiles.dense_row(p.id);
             if grid.ids.get(r)==Some(&p.id){r}else{usize::MAX}
         }else{usize::MAX};
@@ -728,6 +787,14 @@ impl View {
             let phase=t.key as usize/(SIDE*SIDE);
             let r2=if phase==due{24025.}else{2500.};
             let common=COMMON&&is_common(pair.class,t.key,vc);
+            if t.key==own_key&&pair.class==Class::Full&&viewer_row!=usize::MAX{
+                let started=PROFILE.then(std::time::Instant::now);
+                let done=self.bulk_own_full::<COUNT>(t,phase,grid,due,p.id,viewer_row);
+                if let Some(started)=started{
+                    self.tile_sample.as_mut().unwrap().membership_ns+=started.elapsed().as_nanos() as u64;
+                }
+                if done{continue;}
+            }
             if t.key!=own_key{
                 let started = PROFILE.then(std::time::Instant::now);
                 let done=if common{

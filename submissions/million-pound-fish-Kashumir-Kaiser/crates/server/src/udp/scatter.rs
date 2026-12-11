@@ -102,9 +102,9 @@ impl Plan {
         result
     }
 
-    fn parts<'a>(&'a self,records:&'a [[u8;RECORD]],runs:&[Range<usize>],
+    fn parts<'a>(&'a self,records:&'a [[u8;RECORD]],runs:impl IntoIterator<Item=Range<usize>>,
                  tail:&'a [u8],mut emit:impl FnMut(&'a [u8])) {
-        let mut spans=runs.iter().cloned().filter(|r|!r.is_empty());
+        let mut spans=runs.into_iter().filter(|r|!r.is_empty());
         let mut run=spans.next();
         for i in 0..self.segs {
             let mut left=self.counts[i];
@@ -133,7 +133,7 @@ impl Plan {
         let mut iovs=[const {libc::iovec{iov_base:ptr::null_mut(),iov_len:0}};MAX_IOVS];
         let mut n=0usize;
         let mut total=0usize;
-        self.parts(records,runs,tail,|bytes|{
+        self.parts(records,runs.iter().cloned(),tail,|bytes|{
             iovs[n]=libc::iovec{iov_base:bytes.as_ptr() as *mut _,iov_len:bytes.len()};
             n+=1;total+=bytes.len();
         });
@@ -222,7 +222,7 @@ impl OwnedPlan {
     pub(super) fn segs(&self)->usize{self.plan.segs}
     pub(super) fn total(&self)->usize{self.plan.total}
     pub(super) fn parts<'a>(&'a self,emit:impl FnMut(&'a[u8])){
-        self.plan.parts(&self.records,&self.runs[..self.run_count],&self.tail[..self.tail_len],emit);
+        self.plan.parts(&self.records,self.runs[..self.run_count].iter().cloned(),&self.tail[..self.tail_len],emit);
     }
     pub(super) fn materialize(&self)->Vec<u8>{
         let mut buf=Vec::with_capacity(self.total());
@@ -294,10 +294,9 @@ impl CompactPlan {
             shared.parts(headers,&self.tail[..self.tail_len as usize],emit);return;
         }
         let records=self.records.as_ref().expect("live compact scatter");
-        let runs:[Range<usize>;MAX_RUNS]=std::array::from_fn(|i|{
-            let (start,end)=self.runs[i];start as usize..end as usize
-        });
-        headers.parts(records,&runs[..self.run_count as usize],&self.tail[..self.tail_len as usize],emit);
+        let runs=self.runs[..self.run_count as usize].iter()
+            .map(|&(start,end)|start as usize..end as usize);
+        headers.parts(records,runs,&self.tail[..self.tail_len as usize],emit);
     }
     pub(super) fn materialize(&self)->Vec<u8>{
         let headers=self.headers();

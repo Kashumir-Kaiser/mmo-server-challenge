@@ -3896,14 +3896,23 @@ struct WorkBatch {
     recycled:ReplyStorage,
 }
 pub struct Worker {
-    send:std::sync::mpsc::Sender<WorkBatch>,
-    receive:std::sync::mpsc::Receiver<Reply>,
+    send:Option<std::sync::mpsc::Sender<WorkBatch>>,
+    receive:Option<std::sync::mpsc::Receiver<Reply>>,
+    seed:u64,
     pub inputs:Vec<Input>,
     deadline:Option<u32>,
     recycled:ReplyStorage,
 }
 impl Worker {
-    pub fn new(seed: u64) -> Self {
+    // Core-only worlds allocate no worker channels or species tables. The
+    // seed is captured at world creation to preserve the original RNG stream.
+    pub fn new(seed:u64)->Self {
+        Self{send:None,receive:None,seed,inputs:Vec::new(),deadline:None,
+            recycled:ReplyStorage::default()}
+    }
+    fn start(&mut self) {
+        if self.send.is_some(){return;}
+        let seed=self.seed;
         let (send,commands)=std::sync::mpsc::channel::<WorkBatch>();
         let (results, receive) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -3954,13 +3963,18 @@ impl Worker {
                 }
             })
             .expect("start fishery");
-        Self {
-            send,
-            receive,
-            inputs:vec![],
-            deadline:None,
-            recycled:ReplyStorage::default(),
+        self.send=Some(send);
+        self.receive=Some(receive);
+    }
+    // Leave/disconnect before the first extension event have no fishery
+    // account, role, invitation or pending fight to clean up. After the
+    // worker starts, forward EVERY input, including incoming-target cleanup.
+    pub fn push(&mut self,input:Input) {
+        if self.send.is_none(){
+            if !matches!(&input,Input::Act(..)|Input::Chat(..)){return;}
+            self.start();
         }
+        self.inputs.push(input);
     }
     // Called only after the world has copied all frames and applied flags.
     // Returned capacity travels with the next ordinary input/deadline batch;
@@ -3969,7 +3983,7 @@ impl Worker {
         if recycle_replies(){self.recycled.accept(reply);}
     }
     pub fn reply(&mut self) -> Option<Reply> {
-        let mut r = self.receive.try_recv().ok()?;
+        let mut r = self.receive.as_ref()?.try_recv().ok()?;
         self.deadline = r.deadline;
         // Keep the larger empty allocation when possible. A pending command
         // batch must never be overwritten or reordered.
@@ -3979,11 +3993,12 @@ impl Worker {
         Some(r)
     }
     pub fn flush(&mut self, tick: u32) {
+        if self.send.is_none(){return;}
         if self.inputs.is_empty() && !self.deadline.is_some_and(|t| t <= tick) {
             return;
         }
         self.deadline = None;
-        self.send
+        self.send.as_ref().expect("started fishery")
             .send(WorkBatch{tick,inputs:std::mem::take(&mut self.inputs),
                 recycled:std::mem::take(&mut self.recycled)})
             .expect("fishery worker exited")

@@ -133,7 +133,7 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
     use crate::movement::Movement;
     (p.x,p.y)=match movement {
         Movement::Reference=>step_terrain(map,p.x,p.y,p.dir.0,p.dir.1,p.layer),
-        Movement::Specialized=>crate::movement::step(map,p.x,p.y,p.dir.0,p.dir.1,p.layer),
+        Movement::Specialized=>crate::movement::step_certified(map,table,cache,p.x,p.y,p.dir.0,p.dir.1,p.layer),
         Movement::Table|Movement::Cached=>crate::movement::step_indexed(
             map,table,cache,movement.cached(),p.x,p.y,p.dir.0,p.dir.1,p.layer),
         Movement::Region=>crate::movement::step_region(
@@ -922,7 +922,7 @@ impl World {
                     let p = self.players[slot].take().unwrap();
                     self.cold[slot].take().expect("live cold row");
                     self.ids.remove(&p.id);
-                    self.fish.inputs.push(Input::Disconnect(p.id));
+                    self.fish.push(Input::Disconnect(p.id));
                     self.views[slot] = View::default();
                     if let Some(live)=self.live_slots.as_mut(){live.set(slot,false);}
                     self.free.push(slot);
@@ -953,7 +953,7 @@ impl World {
                 let wake=self.sim_iteration.indexed()&&(!self.sim_iteration.sleeping()||changed);
                 if changed{
                     if let Some(spatial)=self.spatial_index.as_mut(){spatial.direction_changed(slot);}
-                    if matches!(self.movement,crate::movement::Movement::Certified){
+                    if matches!(self.movement,crate::movement::Movement::Certified|crate::movement::Movement::Specialized){
                         crate::movement::collision_direction_changed(&mut self.terrain_cache[slot],dir);
                     }
                 }
@@ -962,7 +962,7 @@ impl World {
                 if wake{self.movers.set(slot,p.dir!=(0.,0.));}
                 p.seq = seq;
                 if (p.armed||p.role!=0) && p.dir != (0., 0.) {
-                    self.fish.inputs.push(Input::Leave(p.id));
+                    self.fish.push(Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0
                 }
@@ -989,11 +989,11 @@ impl World {
                     return reject(out, C_LAYER, 17);
                 }
                 if p.layer != layer {
-                    self.fish.inputs.push(Input::Leave(p.id));
+                    self.fish.push(Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0;
                     p.layer = layer;
-                    if matches!(self.movement,crate::movement::Movement::Certified){self.terrain_cache[slot]=crate::movement::NO_CELL;}
+                    if matches!(self.movement,crate::movement::Movement::Certified|crate::movement::Movement::Specialized){self.terrain_cache[slot]=crate::movement::NO_CELL;}
                     if self.sim_iteration.sleeping(){self.movers.set(slot,p.dir!=(0.,0.));}
                     if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
                 }
@@ -1013,7 +1013,7 @@ impl World {
                     let nearby=if channel==crate::chat::Channel::Local{
                         self.grid.chat_near(&self.players,id,place.x,place.y,place.layer)
                     }else{Vec::new()};
-                    self.fish.inputs.push(Input::Chat(crate::chat::Submission{sender:id,name,channel,party,request,text,nearby}));
+                    self.fish.push(Input::Chat(crate::chat::Submission{sender:id,name,channel,party,request,text,nearby}));
                     return;
                 }
                 #[cfg(feature="devtools")]
@@ -1049,12 +1049,12 @@ impl World {
                         end(out,i);return;
                     }
                     // This is deliberately compiled out of scored builds.
-                    self.fish.inputs.push(Input::Leave(id));
+                    self.fish.push(Input::Leave(id));
                     p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
                     self.terrain_cache[slot]=crate::movement::NO_CELL;
                     self.motion_tiles.clear(slot);
                     self.movers.remove(slot);
-                    self.fish.inputs.push(Input::Act(id,p.place(),None,action,false));
+                    self.fish.push(Input::Act(id,p.place(),None,action,false));
                     return;
                 }
                 if matches!(
@@ -1076,9 +1076,7 @@ impl World {
                 let shoal = place.layer!=2 && matches!(&action,
                     crate::fish::Action::Cast | crate::fish::Action::CastAccess{boss:None,species:None,window:None,..})
                     && (place.x - self.big.x as f32).hypot(place.y - self.big.y as f32) <= 200.;
-                self.fish
-                    .inputs
-                    .push(Input::Act(id, place, target, action, shoal));
+                self.fish.push(Input::Act(id, place, target, action, shoal));
             }
             CMsg::Hello { .. } => reject(out, C_HELLO, 1),
             CMsg::Ext => {}

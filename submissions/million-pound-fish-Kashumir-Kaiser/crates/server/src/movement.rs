@@ -214,7 +214,7 @@ impl AxisTable {
     pub fn for_map(map:&TerrainMap,mode:Movement)->Self {
         let mut table=Self::new();
         if matches!(mode,Movement::Region){table.regions=Some(RegionMasks::new(map));}
-        if matches!(mode,Movement::Certified){table.clearance=Some(Clearance::new(map));}
+        if matches!(mode,Movement::Certified|Movement::Specialized){table.clearance=Some(Clearance::new(map));}
         table
     }
     // Exact rounded-division cell thresholds are already available
