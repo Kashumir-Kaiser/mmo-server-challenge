@@ -24,6 +24,8 @@ const BODY_CAP:usize=DGRAM_MAX-DATA_HDR;
 const MAX_REPEAT_RUNS:usize=128;
 const MEMO_SLOTS:usize=256;
 const MAX_RECYCLED_FRAMES:usize=BLOCK_SLOTS;
+const MAX_RECYCLED_BODIES:usize=MAX_NEW_PLANS;
+const MAX_RECYCLED_BODY_CAPACITY:usize=2*MAX_SEGS;
 
 // Fixed bitmap avoids allocation, sorting and duplicate indices. Its
 // ascending set-bit iteration preserves the original recycle order.
@@ -290,6 +292,42 @@ impl SharedBody{
         }
     }
 }
+// Retain only empty, uniquely owned wrappers and block-vector capacity.
+// No plan in this free list may retain a publication or a frame owner.
+struct BodyPool{
+    enabled:bool,
+    free:Vec<Arc<SharedBody>>,
+}
+impl Default for BodyPool{
+    fn default()->Self{
+        let enabled=match std::env::var("TIDE_TX_SHARED_BODY_POOL").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TX_SHARED_BODY_POOL={v}; use off or on"),
+        };
+        Self{enabled,free:Vec::new()}
+    }
+}
+impl BodyPool{
+    fn take(&mut self,fresh_headers:bool)->Arc<SharedBody>{
+        if let Some(mut body)=self.free.pop(){
+            let empty=Arc::get_mut(&mut body).expect("exclusive empty shared body");
+            debug_assert!(empty.blocks.is_empty());
+            empty.fresh_headers=fresh_headers;
+            return body;
+        }
+        Arc::new(SharedBody{blocks:Vec::new(),fresh_headers})
+    }
+    fn give(&mut self,mut body:Arc<SharedBody>,frames:&mut FramePool){
+        if !self.enabled{return;}
+        // Strong OR weak outside observers reject mutation. Queued
+        // plans remain immutable even when all cache entries are evicted.
+        let Some(empty)=Arc::get_mut(&mut body)else{return;};
+        for frame in empty.blocks.drain(..){frames.recycle(frame);}
+        if self.free.len()<MAX_RECYCLED_BODIES&&empty.blocks.capacity()<=MAX_RECYCLED_BODY_CAPACITY{
+            self.free.push(body);
+        }
+    }
+}
 struct PlanEntry{hash:u64,body:Arc<SharedBody>}
 struct MemoEntry{hash:u64,count:usize,runs:Vec<Range<usize>>,body:Arc<SharedBody>}
 
@@ -298,6 +336,7 @@ pub(in crate::udp) struct Cache{
     stamp:Option<(u32,usize,usize)>,
     entries:Vec<Option<Entry>>,
     frame_pool:FramePool,
+    body_pool:BodyPool,
     plans:Vec<Option<PlanEntry>>,
     keys:Vec<BlockKey>,
     resolve_mode:ResolveMode,
@@ -331,16 +370,26 @@ pub(in crate::udp) struct Cache{
     persistent_hits:usize,
 }
 impl Cache{
+    fn release_body(&mut self,body:Arc<SharedBody>){
+        self.body_pool.give(body,&mut self.frame_pool);
+    }
+    fn clear_last_plan(&mut self){
+        if let Some(body)=self.last_plan.take(){self.release_body(body);}
+    }
     fn clear_repeat(&mut self){
-        self.last_count=None;self.last_runs.clear();self.last_plan=None;
+        self.last_count=None;self.last_runs.clear();self.clear_last_plan();
+    }
+    fn clear_plan_slot(&mut self,index:usize){
+        if let Some(entry)=self.plans[index].take(){self.release_body(entry.body);}
     }
     fn clear_memo_slot(&mut self,index:usize){
-        if let Some(MemoEntry{mut runs,..})=self.memo[index].take(){
+        if let Some(MemoEntry{mut runs,body,..})=self.memo[index].take(){
             if self.hot_reuse.0&&self.memo_run_pool.len()<MEMO_SLOTS&&
                 runs.capacity()<=2*MAX_REPEAT_RUNS{
                 runs.clear();
                 self.memo_run_pool.push(runs);
             }
+            self.release_body(body);
         }
     }
     // Only the producer can mutate this bank. Outstanding plans have
@@ -351,9 +400,9 @@ impl Cache{
         // allocations can become uniquely owned before recycling.
         if self.reuse!=ReuseMode::Persistent{
             if self.dirty_mode.0{
-                for slot in self.dirty_plans.take(){self.plans[slot]=None;}
+                for slot in self.dirty_plans.take(){self.clear_plan_slot(slot);}
             }else{
-                for plan in &mut self.plans{*plan=None;}
+                for slot in 0..self.plans.len(){self.clear_plan_slot(slot);}
             }
         }
         self.clear_repeat();
@@ -531,7 +580,7 @@ impl Cache{
             }
             self.clear_repeat();
         }
-        self.last_plan = None;
+        self.clear_last_plan();
         self.clear_resolved();
         if self.make_keys(records.len(),runs,count).is_none(){return false;}
         for i in 0..self.keys.len(){
@@ -549,17 +598,21 @@ impl Cache{
             && missing <= MAX_PRIVATE_BLOCKS - self.private_blocks
             && self.new_plans < MAX_NEW_PLANS
         {
-            let blocks = self.keys.iter().enumerate().map(|(i,key)| {
-                self.find_at(i,key).cloned().unwrap_or_else(|| {
-                    Arc::new(FrameBlock::new(key, records, tick))
-                })
-            }).collect();
+            let mut body=self.body_pool.take(self.reuse==ReuseMode::Persistent);
+            let blocks=&mut Arc::get_mut(&mut body).expect("new exclusive shared body").blocks;
+            blocks.reserve(self.keys.len());
+            for i in 0..self.keys.len(){
+                let key=self.keys[i];
+                let frame=match self.find_at(i,&key).cloned(){
+                    Some(frame)=>frame,
+                    None if self.body_pool.enabled=>self.frame_pool.make(&key,records,tick),
+                    None=>Arc::new(FrameBlock::new(&key,records,tick)),
+                };
+                blocks.push(frame);
+            }
             self.private_blocks += missing;
             self.new_plans += 1;
-            self.last_plan = Some(Arc::new(SharedBody {
-                blocks,
-                fresh_headers: self.reuse == ReuseMode::Persistent,
-            }));
+            self.last_plan = Some(body);
         }
         ready
     }
@@ -601,13 +654,19 @@ impl Cache{
             }
         }
         if self.new_plans>=MAX_NEW_PLANS{return None;}
-        let blocks=self.keys.iter().enumerate().map(|(i,k)|Arc::clone(self.find_at(i,k).expect("resident frame"))).collect();
-        let body=Arc::new(SharedBody{blocks,fresh_headers:self.reuse==ReuseMode::Persistent});
+        let mut body=self.body_pool.take(self.reuse==ReuseMode::Persistent);
+        let blocks=&mut Arc::get_mut(&mut body).expect("new exclusive shared body").blocks;
+        blocks.reserve(self.keys.len());
+        for (i,key) in self.keys.iter().enumerate(){
+            blocks.push(Arc::clone(self.find_at(i,key).expect("resident frame")));
+        }
         self.new_plans+=1;
         if self.dirty_mode.0&&self.reuse!=ReuseMode::Persistent&&self.plans[slot].is_none(){
             self.dirty_plans.mark(slot);
         }
-        self.plans[slot]=Some(PlanEntry{hash,body:Arc::clone(&body)});
+        if let Some(old)=self.plans[slot].replace(PlanEntry{hash,body:Arc::clone(&body)}){
+            self.release_body(old.body);
+        }
         if self.last_count.is_some(){self.last_plan=Some(Arc::clone(&body));}
         Some(body)
     }
@@ -621,10 +680,11 @@ impl Cache{
             let index=memo_slot(hash);
             let slot=&mut self.memo[index];
             if self.dirty_mode.0&&slot.is_none(){self.dirty_memo.mark(index);}
-            if let Some(entry)=slot.as_mut(){
+            let old_body=if let Some(entry)=slot.as_mut(){
                 // Reuse the bounded run allocation on a slot replacement.
                 entry.hash=hash;entry.count=count;entry.runs.clear();
-                entry.runs.extend_from_slice(runs);entry.body=Arc::clone(&body);
+                entry.runs.extend_from_slice(runs);
+                Some(std::mem::replace(&mut entry.body,Arc::clone(&body)))
             }else{
                 let mut saved=if self.hot_reuse.0{
                     self.memo_run_pool.pop().unwrap_or_default()
@@ -632,7 +692,9 @@ impl Cache{
                 debug_assert!(saved.is_empty());
                 saved.extend_from_slice(runs);
                 *slot=Some(MemoEntry{hash,count,runs:saved,body:Arc::clone(&body)});
-            }
+                None
+            };
+            if let Some(old)=old_body{self.release_body(old);}
         }
         Some(body)
     }
@@ -941,6 +1003,76 @@ mod tests{
         cache.end_tick();
         assert_eq!(cache.frame_pool.free.len(),3);
         assert_eq!(queued.materialize(),expected);
+    }
+
+    #[test]
+    fn shared_body_pool_reuses_exclusive_wrapper_and_frames_only(){
+        let mut rows:Vec<[u8;RECORD]>=(0..4*FIT).map(|i|[i as u8;RECORD]).collect();
+        let runs=[0..3*FIT];let count=3*FIT;
+        for dirty in [false,true]{
+            let mut cache=Cache{reuse:ReuseMode::Repeat,partial:PartialScatter(false),
+                memo_mode:MemoMode(true),dirty_mode:DirtyMode(dirty),hot_reuse:HotReuse(true),
+                body_pool:BodyPool{enabled:true,free:Vec::new()},
+                frame_pool:FramePool{enabled:true,free:Vec::new(),reused:0,allocated:0},..Cache::default()};
+            assert!(!cache.prepare(&rows,&runs,1,count));
+            assert!(cache.prepare(&rows,&runs,1,count));
+            let first=cache.plan_for(&runs,count).unwrap();
+            let ptr=Arc::as_ptr(&first);
+            let blocks=first.blocks.as_ptr();
+            drop(first);
+            cache.end_tick();
+            assert_eq!(cache.body_pool.free.len(),1);
+            assert!(cache.body_pool.free[0].blocks.is_empty());
+            assert_eq!(Arc::as_ptr(&cache.body_pool.free[0]),ptr);
+            assert_eq!(cache.frame_pool.free.len(),3);
+            rows[0][0]^=1;
+            assert!(!cache.prepare(&rows,&runs,2,count));
+            assert!(cache.prepare(&rows,&runs,2,count));
+            let next=cache.plan_for(&runs,count).unwrap();
+            assert_eq!(Arc::as_ptr(&next),ptr);
+            assert_eq!(next.blocks.as_ptr(),blocks);
+            let h=(1,2,2,4);let t=tail(h.2,5);
+            let mut queued=CompactPlan::default();
+            queued.fill_shared(h,Layout::for_count(count,&t).unwrap(),next,&t);
+            let expected=reference(&rows,&runs,h,&t).0;
+            cache.end_tick();
+            assert!(cache.body_pool.free.is_empty()&&cache.frame_pool.free.is_empty());
+            rows[0][0]^=1;
+            assert!(!cache.prepare(&rows,&runs,3,count));
+            assert!(cache.prepare(&rows,&runs,3,count));
+            let fresh=cache.plan_for(&runs,count).unwrap();
+            assert_ne!(Arc::as_ptr(&fresh),ptr);
+            assert_eq!(queued.materialize(),expected);
+            let weak=Arc::downgrade(&fresh);
+            drop(fresh);cache.end_tick();
+            assert!(weak.upgrade().is_none());
+            assert!(cache.body_pool.free.is_empty());
+        }
+    }
+
+    #[test]
+    fn shared_body_pool_capacity_and_private_frame_reclamation(){
+        let rows=vec![[7u8;RECORD];FIT];
+        let mut key=BlockKey::default();key.push(0,FIT).unwrap();key.finish();
+        let mut frames=FramePool{enabled:true,free:Vec::new(),reused:0,allocated:0};
+        let mut pool=BodyPool{enabled:true,free:Vec::new()};
+        let mut body=pool.take(false);
+        Arc::get_mut(&mut body).unwrap().blocks.push(frames.make(&key,&rows,1));
+        pool.give(body,&mut frames);
+        assert_eq!(frames.free.len(),1);
+        let reused=pool.take(true);
+        assert!(reused.fresh_headers&&reused.blocks.is_empty());
+        pool.give(reused,&mut frames);
+        let mut large=Arc::new(SharedBody{blocks:Vec::with_capacity(MAX_RECYCLED_BODY_CAPACITY+1),fresh_headers:false});
+        Arc::get_mut(&mut large).unwrap().blocks.push(frames.make(&key,&rows,2));
+        pool.give(large,&mut frames);
+        assert_eq!(pool.free.len(),1);
+        assert_eq!(frames.free.len(),1);
+        for _ in 0..MAX_RECYCLED_BODIES+5{
+            pool.give(Arc::new(SharedBody{blocks:Vec::new(),fresh_headers:false}),&mut frames);
+        }
+        assert_eq!(pool.free.len(),MAX_RECYCLED_BODIES);
+        assert!(pool.free.iter().all(|b|b.blocks.is_empty()));
     }
 
     #[test]
