@@ -89,6 +89,17 @@ impl Default for MemoMode{
         Self(on&&Mode::configured()==Mode::Scatter)
     }
 }
+// Prefer an already owned exact consecutive body over hashing the
+// same runs again; retain only empty run vectors across publications.
+struct HotReuse(bool);
+impl Default for HotReuse{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TX_PLAN_HOT_REUSE").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TX_PLAN_HOT_REUSE={v}; use off or on"),
+        })
+    }
+}
 fn memo_hash(runs:&[Range<usize>],count:usize)->u64{
     let mut h=count as u64;
     for run in runs{
@@ -309,6 +320,8 @@ pub(in crate::udp) struct Cache{
     last_count:Option<usize>,
     last_plan:Option<Arc<SharedBody>>,
     memo_mode:MemoMode,
+    hot_reuse:HotReuse,
+    memo_run_pool:Vec<Vec<Range<usize>>>,
     memo:Vec<Option<MemoEntry>>,
     memo_key:Option<u64>,
     memo_hit:bool,
@@ -320,6 +333,15 @@ pub(in crate::udp) struct Cache{
 impl Cache{
     fn clear_repeat(&mut self){
         self.last_count=None;self.last_runs.clear();self.last_plan=None;
+    }
+    fn clear_memo_slot(&mut self,index:usize){
+        if let Some(MemoEntry{mut runs,..})=self.memo[index].take(){
+            if self.hot_reuse.0&&self.memo_run_pool.len()<MEMO_SLOTS&&
+                runs.capacity()<=2*MAX_REPEAT_RUNS{
+                runs.clear();
+                self.memo_run_pool.push(runs);
+            }
+        }
     }
     // Only the producer can mutate this bank. Outstanding plans have
     // their own Arcs, so clearing a tick cannot invalidate queued data.
@@ -338,9 +360,9 @@ impl Cache{
         // Even persistent block reuse must revalidate payloads in the
         // next publication. The whole-plan memo never crosses a stamp.
         if self.dirty_mode.0{
-            for slot in self.dirty_memo.take(){self.memo[slot]=None;}
+            for slot in self.dirty_memo.take(){self.clear_memo_slot(slot);}
         }else{
-            for entry in &mut self.memo{*entry=None;}
+            for slot in 0..self.memo.len(){self.clear_memo_slot(slot);}
         }
         self.memo_key=None;self.memo_hit=false;
         if self.reuse!=ReuseMode::Persistent{
@@ -468,6 +490,16 @@ impl Cache{
                                   tick:u32,count:usize)->bool{
         self.begin(tick,records);
         self.memo_hit=false;self.memo_key=None;
+        // A complete consecutive body already owns its immutable
+        // payload. A successful repeat requires no hash, block-bank
+        // read, memo rewrite or additional run allocation.
+        if self.hot_reuse.0&&self.memo_mode.0&&self.reuse!=ReuseMode::Off&&
+            self.last_count==Some(count)&&self.last_runs.as_slice()==runs&&self.last_plan.is_some(){
+            #[cfg(test)]
+            {self.repeated+=1;}
+            self.memo_hit=true;
+            return true;
+        }
         if self.memo_mode.0&&runs.len()<=MAX_REPEAT_RUNS{
             let hash=memo_hash(runs,count);
             self.memo_key=Some(hash);
@@ -480,6 +512,10 @@ impl Cache{
                 self.clear_repeat();
                 self.keys.clear();self.clear_resolved();
                 self.last_plan=Some(body);
+                if self.hot_reuse.0&&self.reuse!=ReuseMode::Off{
+                    self.last_runs.extend_from_slice(runs);
+                    self.last_count=Some(count);
+                }
                 self.memo_hit=true;
                 return true;
             }
@@ -590,7 +626,12 @@ impl Cache{
                 entry.hash=hash;entry.count=count;entry.runs.clear();
                 entry.runs.extend_from_slice(runs);entry.body=Arc::clone(&body);
             }else{
-                *slot=Some(MemoEntry{hash,count,runs:runs.to_vec(),body:Arc::clone(&body)});
+                let mut saved=if self.hot_reuse.0{
+                    self.memo_run_pool.pop().unwrap_or_default()
+                }else{Vec::new()};
+                debug_assert!(saved.is_empty());
+                saved.extend_from_slice(runs);
+                *slot=Some(MemoEntry{hash,count,runs:saved,body:Arc::clone(&body)});
             }
         }
         Some(body)
@@ -900,6 +941,51 @@ mod tests{
         cache.end_tick();
         assert_eq!(cache.frame_pool.free.len(),3);
         assert_eq!(queued.materialize(),expected);
+    }
+
+    #[test]
+    fn hot_plan_reuse_skips_rehash_and_recycles_only_empty_runs(){
+        let mut rows:Vec<[u8;RECORD]>=(0..12*FIT).map(|i|[i as u8;RECORD]).collect();
+        let runs=[0..2*FIT,3*FIT..4*FIT];
+        let count=3*FIT;
+        for dirty in [false,true]{
+            let mut cache=Cache{reuse:ReuseMode::Repeat,memo_mode:MemoMode(true),
+                hot_reuse:HotReuse(true),dirty_mode:DirtyMode(dirty),
+                partial:PartialScatter(false),..Cache::default()};
+            let h=(17,19,42,23);let t=tail(h.2,99);
+            let layout=Layout::for_count(count,&t).unwrap();
+            assert!(!cache.prepare(&rows,&runs,h.2,count));
+            assert!(cache.prepare(&rows,&runs,h.2,count));
+            let first=cache.plan_for(&runs,count).unwrap();
+            let mut queued=CompactPlan::default();
+            queued.fill_shared(h,layout,Arc::clone(&first),&t);
+            let expected=reference(&rows,&runs,h,&t).0;
+            assert_eq!(queued.materialize(),expected);
+            let slot=memo_slot(memo_hash(&runs,count));
+            let saved_ptr=cache.memo[slot].as_ref().unwrap().runs.as_ptr();
+            assert!(cache.prepare(&rows,&runs,h.2,count));
+            assert!(cache.memo_hit&&cache.memo_key.is_none());
+            assert!(Arc::ptr_eq(&first,&cache.plan_for(&runs,count).unwrap()));
+            assert_eq!(cache.memo[slot].as_ref().unwrap().runs.as_ptr(),saved_ptr);
+            assert_eq!(cache.copy_into(Vec::new(),h,layout,&rows,&t),expected);
+            cache.end_tick();
+            assert!(cache.memo.iter().all(Option::is_none));
+            assert_eq!(cache.memo_run_pool.len(),1);
+            assert!(cache.memo_run_pool[0].is_empty());
+            assert_eq!(cache.memo_run_pool[0].as_ptr(),saved_ptr);
+            // Recycle run storage but never reuse the old body across ticks.
+            rows[1][0]^=1;
+            let h2=(71,91,43,32);let t2=tail(h2.2,7);
+            assert!(!cache.prepare(&rows,&runs,h2.2,count));
+            assert!(cache.prepare(&rows,&runs,h2.2,count));
+            let next=cache.plan_for(&runs,count).unwrap();
+            assert!(!Arc::ptr_eq(&first,&next));
+            assert_eq!(cache.memo[slot].as_ref().unwrap().runs.as_ptr(),saved_ptr);
+            let mut fresh=CompactPlan::default();
+            fresh.fill_shared(h2,Layout::for_count(count,&t2).unwrap(),next,&t2);
+            assert_eq!(fresh.materialize(),reference(&rows,&runs,h2,&t2).0);
+            assert_eq!(queued.materialize(),expected);
+        }
     }
 
     #[test]
