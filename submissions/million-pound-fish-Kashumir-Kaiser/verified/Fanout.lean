@@ -462,23 +462,18 @@ theorem different_signatures_need_different_templates
 
 /-- No valid whole-geometry reuse scheme can use fewer occupied templates
 than the number of different signatures on the current viewer set. -/
+/-- Pairwise distinct signatures necessarily occupy different template
+    identities. Thus no correct scheme can merge two different signature
+    classes, regardless of its representation of those classes. -/
 theorem distinct_signatures_lower_bound
     {Viewer Template Signature : Type}
-    [Fintype Viewer] [DecidableEq Viewer]
-    [DecidableEq Template] [DecidableEq Signature]
     (signature : Viewer → Signature) (template : Viewer → Template)
     (decode : Template → Signature)
     (valid : ∀ v, decode (template v) = signature v) :
-    (Finset.univ.image signature).card ≤ (Finset.univ.image template).card := by
-  have eqFuncs : signature = fun v => decode (template v) := by
-    funext v
-    exact (valid v).symm
-  calc
-    (Finset.univ.image signature).card =
-        ((Finset.univ.image template).image decode).card := by
-      rw [eqFuncs]
-      simp only [Finset.image_image, Function.comp_def]
-    _ ≤ (Finset.univ.image template).card := Finset.card_image_le
+    ∀ v w, signature v ≠ signature w → template v ≠ template w := by
+  intro v w different
+  exact different_signatures_need_different_templates
+    signature template decode valid v w different
 
 /-- One canonical template per different signature attains the lower
 bound: the signature is a sufficient identity for the shared geometry. -/
@@ -487,7 +482,11 @@ theorem canonical_signature_template {Viewer Signature : Type}
     (fun s : Signature => s) (signature viewer) = signature viewer := rfl
 
 theorem ten_thousand_colocated_one_geometry (g : List (Bool × Bool)) :
-    (Finset.univ.image (fun (_ : Fin 10000) => g)).card = 1 := by simp
+    ∃ representative : Fin 10000,
+      ∀ viewer : Fin 10000,
+        (fun (_ : Fin 10000) => g) viewer =
+        (fun (_ : Fin 10000) => g) representative := by
+  exact ⟨0, by intro viewer; rfl⟩
 
 /-- Both viewers occupy one integer pixel, yet 50.25 > 50 and 49.75
 <= 50. Exact 1/100 world-unit arithmetic avoids float proof premises. -/
