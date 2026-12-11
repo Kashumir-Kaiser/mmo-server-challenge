@@ -1300,7 +1300,14 @@ theorem inline_owner_increment_bound (workers plans : Nat)
 theorem inline_body_append_preserves {R : Type} (bank extra : List R)
     (i : Nat) (valid : i < bank.length) :
     (bank ++ extra)[i]? = bank[i]? := by
-  exact List.getElem?_append_left valid
+  induction bank generalizing i with
+  | nil => simp at valid
+  | cons head rest ih =>
+    cases i with
+    | zero => rfl
+    | succ i =>
+      have h : i < rest.length := by simpa using valid
+      simpa using ih i h
 
 /-- Admission adds at most one owner, never growing beyond the cap. -/
 theorem inline_body_cap (used cap : Nat) (room : used < cap) :
