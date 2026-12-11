@@ -60,6 +60,8 @@ RESEARCH_DEFAULTS = {
     "TIDE_TILE_HYBRID": "off",
     "TIDE_TX_COMMON_SCATTER": "off",
     "TIDE_TX_GROUPED_SCATTER": "off",
+    "TIDE_TX_GROUP_SHAPE_REUSE": "off",
+    "TIDE_TX_PLAN_HOT_REUSE": "off",
     "TIDE_FAN_SPATIAL_DELTA": "off",
     "TIDE_FAN_SPATIAL_ADAPTIVE": "off",
     "TIDE_FAN_SPATIAL_STEAL": "0",
@@ -99,6 +101,8 @@ MODE_VALUES = {
     "TIDE_TILE_HYBRID": {"off", "on"},
     "TIDE_TX_COMMON_SCATTER": {"off", "on"},
     "TIDE_TX_GROUPED_SCATTER": {"off", "on"},
+    "TIDE_TX_GROUP_SHAPE_REUSE": {"off", "on"},
+    "TIDE_TX_PLAN_HOT_REUSE": {"off", "on"},
     "TIDE_FAN_SPATIAL_DELTA": {"off", "on"},
     "TIDE_FAN_SPATIAL_ADAPTIVE": {"off", "on"},
     "TIDE_FAN_SPATIAL_STEAL": {"0", "8", "16", "32", "64", "128"},
@@ -207,6 +211,9 @@ PROFILES = {
     "threshold-active": THRESHOLD,
     "threshold-async-active": ACTIVE_ASYNC,
     "threshold-active-no-grouped": {**THRESHOLD, "TIDE_TX_GROUPED_SCATTER": "off"},
+    "threshold-active-no-group-shape": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off"},
+    "threshold-active-no-hot-plan": {**THRESHOLD, "TIDE_TX_PLAN_HOT_REUSE": "off"},
+    "threshold-active-old-plan-metadata": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off", "TIDE_TX_PLAN_HOT_REUSE": "off"},
     "threshold-active-no-steal": {**THRESHOLD, "TIDE_FAN_SPATIAL_STEAL": "0"},
     "threshold-active-count-steal": {**THRESHOLD, "TIDE_FAN_SPATIAL_STEAL_COST": "count"},
     "threshold-active-smoothed-cost": {**THRESHOLD, "TIDE_FAN_SPATIAL_COST": "smoothed"},
@@ -988,6 +995,8 @@ def self_test():
     assert profile_threads("threshold-legacy", LEGACY_THRESHOLD) == (4, 2)
     assert profile_threads("threshold-inline-active", ACTIVE_INLINE) == (6, 0)
     assert THRESHOLD["TIDE_TX_GROUPED_SCATTER"] == "on"
+    assert THRESHOLD["TIDE_TX_GROUP_SHAPE_REUSE"] == "on"
+    assert THRESHOLD["TIDE_TX_PLAN_HOT_REUSE"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_DELTA"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_ADAPTIVE"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_STEAL"] == "32"
