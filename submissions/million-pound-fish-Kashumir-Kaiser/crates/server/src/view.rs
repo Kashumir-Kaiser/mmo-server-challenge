@@ -1665,6 +1665,14 @@ impl Default for StateCount {
     }
 }
 
+// Borrowed publication certificate. Queued UDP plans clone the owner,
+// never a borrowed slice. The contiguous fallback still uses bytes.
+pub(crate) struct CommonPrefix<'a>{
+    pub(crate) bytes:&'a[u8],
+    pub(crate) owner:Option<&'a Arc<Vec<u8>>>,
+    pub(crate) start:usize,
+    pub(crate) rows:usize,
+}
 #[derive(Default)]
 pub struct Grid {
     // Sort scratch (cold to the viewer scan).
@@ -1717,6 +1725,7 @@ pub struct Grid {
     tile_bulk:tile::BulkMode,
     tile_bulk_union:tile::BulkUnionMode,
     tile_hybrid:tile::HybridMode,
+    tile_common_scatter:tile::CommonScatterMode,
     tile_symmetric:tile::SymMode,
     tile_state_order:tile::StateOrder,
     tile_preparation:tile::Preparation,
