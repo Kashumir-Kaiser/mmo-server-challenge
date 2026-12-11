@@ -284,11 +284,55 @@ struct ReliableSegment {
     count:usize,
     pad:usize,
 }
+// Metadata contains only owned value arrays, never snapshot references,
+// payload buffers or kernel pointers. Separate from the existing prefix
+// recycler so all completion/error paths return only what they own.
+const REL_META_SHARDS:usize=16;
+const REL_META_PER_SHARD:usize=32;
+const REL_META_RUN_CAP:usize=2*MAX_IOVS;
+const REL_META_SEG_CAP:usize=2*(MAX_SEGS+2);
+
+#[derive(Default)]
+struct ReliableBuffers{
+    runs:Vec<Range<usize>>,
+    segments:Vec<ReliableSegment>,
+}
+type ReliableBin=std::sync::Mutex<Vec<ReliableBuffers>>;
+fn reliable_bin(socket:usize)->&'static ReliableBin{
+    static POOL:std::sync::OnceLock<[ReliableBin;REL_META_SHARDS]>=std::sync::OnceLock::new();
+    &POOL.get_or_init(||std::array::from_fn(|_|std::sync::Mutex::new(Vec::new())))[socket%REL_META_SHARDS]
+}
+struct ReliableMetadata{
+    buffers:ReliableBuffers,
+    pool:Option<&'static ReliableBin>,
+}
+impl ReliableMetadata{
+    fn acquire(pool:Option<&'static ReliableBin>,segments:usize)->Self{
+        let mut buffers=pool.and_then(|bin|bin.try_lock().ok().and_then(|mut bin|bin.pop())).unwrap_or_default();
+        debug_assert!(buffers.runs.is_empty()&&buffers.segments.is_empty());
+        buffers.segments.reserve(segments);
+        Self{buffers,pool}
+    }
+}
+impl Drop for ReliableMetadata{
+    fn drop(&mut self){
+        let Some(bin)=self.pool else{return;};
+        // Bound both descriptor count and retained capacity. A busy/full
+        // bin merely loses a reuse opportunity; it cannot delay delivery.
+        if self.buffers.runs.capacity()>REL_META_RUN_CAP||
+            self.buffers.segments.capacity()>REL_META_SEG_CAP{return;}
+        if let Ok(mut entries)=bin.try_lock(){
+            if entries.len()<REL_META_PER_SHARD{
+                self.buffers.runs.clear();self.buffers.segments.clear();
+                entries.push(std::mem::take(&mut self.buffers));
+            }
+        }
+    }
+}
 pub(super) struct ReliablePlan {
     prefix:Vec<u8>,
     records:Arc<Vec<[u8;RECORD]>>,
-    runs:Vec<Range<usize>>,
-    segments:Vec<ReliableSegment>,
+    metadata:ReliableMetadata,
     tail:[u8;QUEUED_TAIL],
     tail_len:usize,
     pub(super) segs:usize,
@@ -297,8 +341,18 @@ pub(super) struct ReliablePlan {
 impl ReliablePlan {
     // On failure the Packer remains byte-for-byte untouched, including
     // its reliable frontier. No resend bookkeeping is repeated.
+    #[cfg(test)]
     pub(super) fn new(pk:&mut Packer,records:&Arc<Vec<[u8;RECORD]>>,
                       runs:&[Range<usize>],tick:u32,count:usize,tail:&[u8])->Option<Self>{
+        Self::new_inner(pk,records,runs,tick,count,tail,None)
+    }
+    pub(super) fn new_configured(pk:&mut Packer,records:&Arc<Vec<[u8;RECORD]>>,
+                      runs:&[Range<usize>],tick:u32,count:usize,tail:&[u8],socket:usize,pool:bool)->Option<Self>{
+        Self::new_inner(pk,records,runs,tick,count,tail,pool.then(||reliable_bin(socket)))
+    }
+    fn new_inner(pk:&mut Packer,records:&Arc<Vec<[u8;RECORD]>>,
+                      runs:&[Range<usize>],tick:u32,count:usize,tail:&[u8],
+                      pool:Option<&'static ReliableBin>)->Option<Self>{
         if count<MIN_RECORDS||count>MAX_SEGS*FIT||runs.len()>MAX_IOVS||
             (pk.n==0&&pk.segs==1)||pk.segs==0||pk.segs>MAX_SEGS||
             tail.len()<3||tail.len()>QUEUED_TAIL||
@@ -318,7 +372,8 @@ impl ReliablePlan {
 
         let mut remaining=count;
         let mut index=pk.segs-1;
-        let mut segments=Vec::with_capacity(count.div_ceil(FIT)+2);
+        let mut metadata=ReliableMetadata::acquire(pool,count.div_ceil(FIT)+2);
+        let segments=&mut metadata.buffers.segments;
         let total=loop{
             let first=index==pk.segs-1;
             let used=if first{used}else{DATA_HDR};
@@ -357,17 +412,17 @@ impl ReliablePlan {
         for i in 0..pk.segs{prefix[i*DGRAM_MAX+NSEG_AT]=segs as u8;}
         let mut owned_tail=[0;QUEUED_TAIL];
         owned_tail[..tail.len()].copy_from_slice(tail);
-        Some(Self{prefix,records:Arc::clone(records),
-            runs:runs.iter().filter(|r|!r.is_empty()).cloned().collect(),
-            segments,tail:owned_tail,tail_len:tail.len(),segs,total})
+        metadata.buffers.runs.extend(runs.iter().filter(|r|!r.is_empty()).cloned());
+        Some(Self{prefix,records:Arc::clone(records),metadata,
+            tail:owned_tail,tail_len:tail.len(),segs,total})
     }
     pub(super) fn prefix_bytes(&self)->usize{self.prefix.len()}
     pub(super) fn into_prefix(self)->Vec<u8>{self.prefix}
     pub(super) fn parts<'a>(&'a self,mut emit:impl FnMut(&'a[u8])){
         emit(&self.prefix);
-        let mut spans=self.runs.iter().cloned();
+        let mut spans=self.metadata.buffers.runs.iter().cloned();
         let mut run=spans.next();
-        for seg in &self.segments{
+        for seg in &self.metadata.buffers.segments{
             if seg.header_len!=0{emit(&seg.header[..seg.header_len]);}
             let mut left=seg.count;
             while left!=0{
@@ -542,6 +597,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reliable_metadata_pool_preserves_bytes_and_reuses_only_released_storage(){
+        static BIN:ReliableBin=std::sync::Mutex::new(Vec::new());
+        let rows=Arc::new((0..MAX_SEGS*FIT+20).map(|i|[i as u8;RECORD]).collect::<Vec<_>>());
+        let tail=[1,0,S_TICK_END];
+        let hdr=(17,99,42,5);
+        let make=|count:usize,rel_len:usize,pooled:bool|{
+            let runs=[0..count/2,count/2..count/2,count/2+7..count+7];
+            let mut pk=Packer::new(Vec::new(),hdr);
+            pk.rel(1,&vec![0xa5;rel_len]);
+            let mut want=Packer::new(Vec::new(),hdr);
+            want.rel(1,&vec![0xa5;rel_len]);
+            want.state_counted(&rows,&runs,hdr.2,count,false);want.unrel(&tail);
+            let expected=want.finish().0;
+            let plan=ReliablePlan::new_inner(&mut pk,&rows,&runs,hdr.2,count,&tail,
+                if pooled{Some(&BIN)}else{None}).unwrap();
+            assert_eq!(plan.materialize(),expected);
+            plan
+        };
+        let first=make(8*FIT,100,true);
+        let saved=first.materialize();
+        let old_runs=first.metadata.buffers.runs.as_ptr();
+        let old_segments=first.metadata.buffers.segments.as_ptr();
+        let second=make(3*FIT,500,true);
+        assert_ne!(second.metadata.buffers.runs.as_ptr(),old_runs);
+        assert_eq!(first.materialize(),saved);
+        drop(second);
+        // Return the first plan only after all its parts are finished.
+        let _prefix=first.into_prefix();
+        assert_eq!(BIN.lock().unwrap().len(),2);
+        let third=make(3*FIT,10,true);
+        assert_eq!(third.metadata.buffers.runs.as_ptr(),old_runs);
+        assert_eq!(third.metadata.buffers.segments.as_ptr(),old_segments);
+        let fresh=make(3*FIT,10,false);
+        assert_eq!(third.materialize(),fresh.materialize());
+        drop(third);drop(fresh);
+        assert_eq!(Arc::strong_count(&rows),1);
+        // Failed admission after constructing segments returns metadata
+        // without consuming the reliable Packer's bytes.
+        let mut pk=Packer::new(Vec::new(),hdr);
+        pk.rel(1,&[0x44;128]);
+        let before=pk.buf.clone();
+        let count=MAX_SEGS*FIT;
+        assert!(ReliablePlan::new_inner(&mut pk,&rows,&[0..count],hdr.2,count,&tail,Some(&BIN)).is_none());
+        assert_eq!(pk.buf,before);
+        assert_eq!(BIN.lock().unwrap().len(),2);
+    }
+
+    #[test]
+    fn reliable_metadata_pool_never_waits_for_busy_bin(){
+        static BIN:ReliableBin=std::sync::Mutex::new(Vec::new());
+        let guard=BIN.lock().unwrap();
+        let mut meta=ReliableMetadata::acquire(Some(&BIN),4);
+        meta.buffers.runs.push(0..1);
+        drop(meta);
+        assert!(guard.is_empty());
     }
 
     #[test]
