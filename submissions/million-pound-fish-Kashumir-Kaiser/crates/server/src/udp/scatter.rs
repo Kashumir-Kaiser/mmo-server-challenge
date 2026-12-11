@@ -14,9 +14,13 @@ const STATE_HEADER:usize=9;
 const FIT:usize=(DGRAM_MAX-DATA_HDR-STATE_HEADER)/RECORD;
 pub(super) const MIN_RECORDS:usize=256;
 const MAX_RUNS:usize=32;
+const MAX_GROUP_RUNS:usize=128;
+const WIRE_SEGS:usize=u8::MAX as usize;
+const GROUPS:usize=WIRE_SEGS.div_ceil(MAX_SEGS);
+const FULL_PAD:usize=DGRAM_MAX-DATA_HDR-STATE_HEADER-FIT*RECORD;
 // Each segment has one header, at most one ordinary record span plus
 // extra splits across run boundaries, and optional padding. Tail once.
-pub(super) const MAX_IOVS:usize=3*MAX_SEGS+MAX_RUNS+2;
+pub(super) const MAX_IOVS:usize=3*MAX_SEGS+MAX_GROUP_RUNS+2;
 pub(super) const QUEUED_TAIL:usize=64;
 static ZEROES:[u8;DGRAM_MAX]=[0;DGRAM_MAX];
 
@@ -35,7 +39,11 @@ impl Layout {
         Self::for_count(count,tail)
     }
     pub(super) fn for_count(count:usize,tail:&[u8])->Option<Self>{
-        if count<MIN_RECORDS||count>MAX_SEGS*FIT{return None;}
+        let layout=Self::wire_layout(count,tail)?;
+        (layout.segs<=MAX_SEGS).then_some(layout)
+    }
+    fn wire_layout(count:usize,tail:&[u8])->Option<Self>{
+        if count<MIN_RECORDS||count>WIRE_SEGS*FIT{return None;}
         if tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR||
             tail[2]!=tide::proto::S_TICK_END||
             2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return None;}
@@ -44,11 +52,90 @@ impl Layout {
         let last_len=DATA_HDR+STATE_HEADER+RECORD*last_count;
         let separate=tail.len()>DGRAM_MAX-last_len;
         let segs=state_segs+usize::from(separate);
-        if segs>MAX_SEGS{return None;}
+        if segs>WIRE_SEGS{return None;}
         let final_len=if separate{DATA_HDR+tail.len()}else{last_len+tail.len()};
         Some(Self{count,segs,total:(segs-1)*DGRAM_MAX+final_len})
     }
 }
+// Validate the complete scatter partition before enqueuing ANY group.
+// The one-byte segment count is a wire limit, not a GSO message limit.
+// Every nonfinal group contains exactly MAX_SEGS padded datagrams.
+pub(super) struct ScatterGroup{
+    pub(super) layout:Layout,
+    pub(super) first:usize,
+    pub(super) prefix_rows:usize,
+    pub(super) prefix_offset:usize,
+    runs:[Range<usize>;MAX_GROUP_RUNS],
+    used:usize,
+}
+impl Default for ScatterGroup{
+    fn default()->Self{Self{layout:Layout::default(),first:0,prefix_rows:0,prefix_offset:0,
+        runs:std::array::from_fn(|_|0..0),used:0}}
+}
+impl ScatterGroup{
+    pub(super) fn runs(&self)->&[Range<usize>]{&self.runs[..self.used]}
+    pub(super) fn suffix_rows(&self)->usize{self.layout.count-self.prefix_rows}
+    pub(super) fn tail<'a>(&self,wire:usize,tail:&'a[u8])->&'a[u8]{
+        if self.first+self.layout.segs==wire{tail}else{&ZEROES[..FULL_PAD]}
+    }
+}
+pub(super) struct ScatterGroups{
+    groups:[ScatterGroup;GROUPS],
+    used:usize,
+    pub(super) wire:usize,
+    pub(super) total:usize,
+}
+impl ScatterGroups{
+    pub(super) fn prepare(count:usize,runs:&[Range<usize>],rows:usize,
+        prefix_rows:usize,tail:&[u8])->Option<Self>{
+        let whole=Layout::wire_layout(count,tail)?;
+        if tail.len()>QUEUED_TAIL||prefix_rows>count||prefix_rows%FIT!=0{return None;}
+        let mut sum=0usize;
+        for r in runs{
+            if r.start>r.end||r.end>rows||u32::try_from(r.end).is_err(){return None;}
+            sum=sum.checked_add(r.len())?;
+        }
+        if sum!=count{return None;}
+        let mut result=Self{groups:std::array::from_fn(|_|ScatterGroup::default()),
+            used:0,wire:whole.segs,total:whole.total};
+        let mut spans=runs.iter().filter(|r|!r.is_empty()).cloned();
+        let mut current=spans.next();
+        let mut consumed=0;
+        for first in (0..whole.segs).step_by(MAX_SEGS){
+            let segs=(whole.segs-first).min(MAX_SEGS);
+            let n=(count-consumed).min(segs*FIT);
+            let shared=prefix_rows.saturating_sub(consumed).min(n);
+            let group=&mut result.groups[result.used];
+            group.first=first;group.prefix_rows=shared;group.prefix_offset=consumed.min(prefix_rows);
+            let total=if first+segs==whole.segs{whole.total-first*DGRAM_MAX}else{segs*DGRAM_MAX};
+            group.layout=Layout{count:n,segs,total};
+            // Consume the prefix and suffix from the SAME ordered cursor.
+            // A shared prefix need not store any of its source ranges.
+            for (mut left,store) in [(shared,false),(n-shared,true)]{
+                while left!=0{
+                    let run=current.as_mut()?;
+                    let k=left.min(run.len());
+                    if store{
+                        if group.used!=0&&group.runs[group.used-1].end==run.start{
+                            group.runs[group.used-1].end=run.start+k;
+                        }else{
+                            *group.runs.get_mut(group.used)?=run.start..run.start+k;
+                            group.used+=1;
+                        }
+                    }
+                    run.start+=k;left-=k;
+                    if run.is_empty(){current=spans.next();}
+                }
+            }
+            consumed+=n;result.used+=1;
+        }
+        if consumed!=count||current.is_some(){return None;}
+        Some(result)
+    }
+    pub(super) fn groups(&self)->&[ScatterGroup]{&self.groups[..self.used]}
+    pub(super) fn aligned_prefix(rows:usize)->usize{rows/FIT*FIT}
+}
+
 pub(super) struct Plan {
     headers:[[u8;DATA_HDR+STATE_HEADER];MAX_SEGS],
     counts:[usize;MAX_SEGS],
@@ -455,6 +542,9 @@ pub(super) struct CompactPlan {
     records:Option<Arc<Vec<[u8;RECORD]>>>,
     shared:Option<Arc<shared_state::SharedBody>>,
     prefix:Option<(Arc<Vec<u8>>,usize,usize)>,
+    wide_runs:Vec<(u32,u32)>,
+    wire_first:u8,
+    wire_count:u8,
     runs:[(u32,u32);MAX_RUNS],
     run_count:u8,
     tail:[u8;QUEUED_TAIL],
@@ -462,7 +552,7 @@ pub(super) struct CompactPlan {
 }
 impl Default for CompactPlan {
     fn default()->Self{
-        Self{hdr:(0,0,0,0),layout:Layout::default(),records:None,shared:None,prefix:None,
+        Self{hdr:(0,0,0,0),layout:Layout::default(),records:None,shared:None,prefix:None,wide_runs:Vec::new(),wire_first:0,wire_count:0,
             runs:[(0,0);MAX_RUNS],run_count:0,tail:[0;QUEUED_TAIL],tail_len:0}
     }
 }
@@ -512,28 +602,83 @@ impl CompactPlan {
         self.fill(hdr,layout,records,suffix,tail);
         self.prefix=Some((Arc::clone(owner),start,rows*RECORD));
     }
+    // Global wire numbering is independent of local GSO group size.
+    // All shared suffix bodies start on a full STATE-frame boundary.
+    pub(super) fn fill_group(&mut self,hdr:(u32,u32,u32,u32),group:&ScatterGroup,wire:usize,
+        records:&Arc<Vec<[u8;RECORD]>>,tail:&[u8],prefix:Option<(&Arc<Vec<u8>>,usize)>,
+        body:Option<Arc<shared_state::SharedBody>>){
+        debug_assert!(self.records.is_none()&&self.shared.is_none()&&self.prefix.is_none());
+        self.hdr=hdr;self.layout=group.layout;
+        self.wire_first=group.first as u8;self.wire_count=wire as u8;
+        self.tail[..tail.len()].copy_from_slice(tail);self.tail_len=tail.len() as u8;
+        if group.prefix_rows!=0{
+            let (owner,start)=prefix.expect("validated publication prefix");
+            self.prefix=Some((Arc::clone(owner),start+group.prefix_offset*RECORD,group.prefix_rows*RECORD));
+        }
+        if let Some(body)=body{self.shared=Some(body);return;}
+        let runs=group.runs();
+        if runs.len()<=MAX_RUNS{
+            for (dest,r) in self.runs.iter_mut().zip(runs){*dest=(r.start as u32,r.end as u32);}
+            self.run_count=runs.len() as u8;
+        }else{
+            self.wide_runs.extend(runs.iter().map(|r|(r.start as u32,r.end as u32)));
+        }
+        self.records=Some(Arc::clone(records));
+    }
+    fn wire_headers(&self,bank:&mut Plan){
+        if self.wire_count!=0{
+            for (i,h) in bank.headers[..bank.segs].iter_mut().enumerate(){
+                h[17]=self.wire_first+i as u8;h[NSEG_AT]=self.wire_count;
+            }
+        }
+    }
     // The pool owns no snapshot reference. Logical lengths are reset;
     // stale unused range/tail bytes are never consumed.
     pub(super) fn reset(&mut self){
         self.records=None;self.shared=None;self.prefix=None;self.run_count=0;self.tail_len=0;
+        self.wide_runs.clear();self.wire_first=0;self.wire_count=0;
     }
     pub(super) fn total(&self)->usize{self.layout.total}
     pub(super) fn rearm_headers(&self,bank:&mut Plan){
-        let data_only=self.shared.as_ref().is_some_and(|body|!body.fresh_headers());
-        bank.rearm(self.hdr,self.layout,data_only);
+        let data_only=self.prefix.is_none()&&self.shared.as_ref().is_some_and(|body|!body.fresh_headers());
+        bank.rearm(self.hdr,self.layout,data_only);self.wire_headers(bank);
     }
     pub(super) fn headers(&self)->Plan{
-        if self.shared.as_ref().is_some_and(|body|!body.fresh_headers()){
+        let mut bank=if self.prefix.is_none()&&self.shared.as_ref().is_some_and(|body|!body.fresh_headers()){
             Plan::data_only(self.hdr,self.layout)
-        }else{Plan::from_layout(self.hdr,self.layout)}
+        }else{Plan::from_layout(self.hdr,self.layout)};
+        self.wire_headers(&mut bank);bank
     }
     pub(super) fn parts<'a>(&'a self,headers:&'a Plan,emit:impl FnMut(&'a[u8])){
         if let Some(shared)=&self.shared{
-            shared.parts(headers,&self.tail[..self.tail_len as usize],emit);return;
+            if let Some((owner,start,len))=&self.prefix{
+                let mut prefix=&owner[*start..*start+*len];
+                let mut block=0;
+                let mut emit=emit;
+                for i in 0..headers.segs{
+                    let n=headers.counts[i];
+                    let head_len=DATA_HDR+if n!=0{STATE_HEADER}else{0};
+                    emit(&headers.headers[i][..head_len]);
+                    if n!=0{
+                        if !prefix.is_empty(){
+                            debug_assert_eq!(n,FIT);
+                            emit(&prefix[..n*RECORD]);prefix=&prefix[n*RECORD..];
+                        }else{
+                            let bytes=shared.payload(block);
+                            debug_assert_eq!(bytes.len(),n*RECORD);
+                            emit(bytes);block+=1;
+                        }
+                    }
+                    if i+1==headers.segs{emit(&self.tail[..self.tail_len as usize]);}
+                    else{let pad=DGRAM_MAX-head_len-n*RECORD;if pad!=0{emit(&ZEROES[..pad]);}}
+                }
+                debug_assert!(prefix.is_empty());
+            }else{shared.parts(headers,&self.tail[..self.tail_len as usize],emit);}
+            return;
         }
         let records=self.records.as_ref().expect("live compact scatter");
-        let runs=self.runs[..self.run_count as usize].iter()
-            .map(|&(start,end)|start as usize..end as usize);
+        let ranges=if self.wide_runs.is_empty(){&self.runs[..self.run_count as usize]}else{self.wide_runs.as_slice()};
+        let runs=ranges.iter().map(|&(start,end)|start as usize..end as usize);
         if let Some((owner,start,len))=&self.prefix{
             let mut prefix=&owner[*start..*start+*len];
             let mut spans=runs.filter(|r|!r.is_empty());
