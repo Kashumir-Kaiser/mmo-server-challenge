@@ -24,6 +24,20 @@ const MAX_GROUP_BLOCKS:usize=262_144;
 const MAX_GROUP_OFFSETS:usize=262_144;
 const MAX_GROUP_PREP_LANES:usize=131_072;
 const MIN_SPLIT_VIEWERS:usize=64;
+// Bound the publication-only union directory and shared word arena.
+// No additional membership storage is retained per viewer.
+const MAX_UNION_WORDS:usize=262_144;
+const MAX_UNION_GROUPS:usize=65_536;
+
+pub(super) struct BulkUnionMode(pub(super) bool);
+impl Default for BulkUnionMode{
+    fn default()->Self{
+        Self(match std::env::var("TIDE_TILE_BULK_UNION").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TILE_BULK_UNION={v}; use off or on"),
+        })
+    }
+}
 
 fn split_groups_enabled()->bool{
     static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
@@ -280,6 +294,11 @@ struct ExactTileMasks {pair_start:usize,pair_count:usize,offset_start:usize}
 #[derive(Clone,Copy)]
 struct GroupedTileMasks {pair_start:usize,pair_count:usize,offset_start:usize}
 
+// Covers consecutive full, non-own tiles of one subject phase.
+// Words are coalesced in first appearance order, not numerical order.
+#[derive(Clone,Copy)]
+struct BulkUnion{end:usize,phase:usize,start_word:usize,end_word:usize,rows:usize}
+
 #[derive(Default)]
 pub(super) struct TileCache {
     tick:Option<u32>,
@@ -292,6 +311,9 @@ pub(super) struct TileCache {
     pairs:Vec<TilePair>,
     common_runs:Vec<std::ops::Range<usize>>,
     common_bytes:Vec<u8>,
+    bulk_index:Vec<u32>,
+    bulk_unions:Vec<BulkUnion>,
+    bulk_words:Vec<TileWord>,
     subjects:Vec<SubjectTile>,
     // Kept separate so the disabled candidate does not enlarge SubjectTile.
     subject_bins:Vec<Option<Bin>>,
@@ -319,6 +341,80 @@ pub(super) struct TileCache {
 }
 impl TileCache {
     pub(super) fn invalidate(&mut self){self.tick=None;}
+
+    fn clear_bulk_unions(&mut self){
+        self.bulk_index.clear();self.bulk_unions.clear();self.bulk_words.clear();
+    }
+
+    // Merge only consecutive pairs so first-touch membership order
+    // relative to mixed, shell and own-cell tiles is unchanged.
+    // Admission requires real savings and rejects any duplicate ID.
+    fn prepare_bulk_unions(&mut self){
+        self.clear_bulk_unions();
+        if self.words.is_empty(){return;}
+        self.bulk_index.resize(self.pairs.len(),NO_PLAN);
+        let mut slots=[0u16;DENSE_WORDS];
+        for plan in &self.plans{
+            let mut start=plan.range.start;
+            while start<plan.range.end{
+                let first=self.pairs[start];
+                let tile=self.subjects[first.tile as usize];
+                if !is_common(first.class,tile.key,plan.key)||tile.word_start==tile.word_end{
+                    start+=1;continue;
+                }
+                let phase=tile.key as usize/(SIDE*SIDE);
+                let mut end=start+1;
+                while end<plan.range.end{
+                    let p=self.pairs[end];let t=self.subjects[p.tile as usize];
+                    if !is_common(p.class,t.key,plan.key)||t.word_start==t.word_end||
+                        t.key as usize/(SIDE*SIDE)!=phase{break;}
+                    end+=1;
+                }
+                if end-start<2{start=end;continue;}
+                if self.bulk_unions.len()>=MAX_UNION_GROUPS{return;}
+                let base=self.bulk_words.len();
+                let mut original_words=0usize;
+                let mut rows=0usize;
+                let mut exact=true;
+                for p in &self.pairs[start..end]{
+                    let t=self.subjects[p.tile as usize];
+                    rows+=t.end-t.start;
+                    for &w in &self.words[t.word_start..t.word_end]{
+                        original_words+=1;
+                        let slot=&mut slots[w.word as usize];
+                        if *slot==0{
+                            if self.bulk_words.len()==MAX_UNION_WORDS{exact=false;break;}
+                            self.bulk_words.push(w);
+                            *slot=(self.bulk_words.len()-base) as u16;
+                        }else{
+                            let dst=&mut self.bulk_words[base+*slot as usize-1];
+                            if dst.bits&w.bits!=0{exact=false;break;}
+                            dst.bits|=w.bits;
+                        }
+                    }
+                    if !exact{break;}
+                }
+                // The temporary directory is empty again even after a
+                // failed/capacity-limited group. Never expose partial work.
+                for w in &self.bulk_words[base..]{slots[w.word as usize]=0;}
+                let merged=self.bulk_words.len()-base;
+                if exact&&merged<original_words{
+                    debug_assert_eq!(self.bulk_words[base..].iter()
+                        .map(|w|w.bits.count_ones() as usize).sum::<usize>(),rows);
+                    self.bulk_index[start]=self.bulk_unions.len() as u32;
+                    self.bulk_unions.push(BulkUnion{end,phase,start_word:base,end_word:self.bulk_words.len(),rows});
+                }else{self.bulk_words.truncate(base);}
+                start=end;
+                if self.bulk_words.len()>=MAX_UNION_WORDS{return;}
+            }
+        }
+    }
+
+    #[inline]
+    fn bulk_union(&self,pair:usize)->Option<BulkUnion>{
+        let index=*self.bulk_index.get(pair)? as usize;
+        self.bulk_unions.get(index).copied()
+    }
 
     // Stable IDs are not slots. Only live snapshot rows are read,
     // either from the current tile's bitmap or with identity validation.
@@ -479,6 +575,10 @@ impl Grid {
     pub(crate) fn tile_subgroup_name(&self)->&'static str{if split_groups_enabled(){"auto"}else{"off"}}
     pub(crate) fn tile_sym_name(&self)->&'static str{if self.tile_symmetric.0{"on"}else{"off"}}
     pub(crate) fn tile_state_order_name(&self)->&'static str{if self.tile_state_order.0{"common-first"}else{"reference"}}
+    #[cfg(test)]
+    pub(crate) fn force_tile_bulk_union(&mut self,on:bool){self.tile_bulk_union=BulkUnionMode(on);self.tiles.invalidate();}
+    #[cfg(test)]
+    pub(crate) fn tile_bulk_union_count(&self)->usize{self.tiles.bulk_unions.len()}
     #[cfg(test)]
     pub(crate) fn force_tile_state_order(&mut self,on:bool){self.tile_state_order=StateOrder(on);self.tiles.invalidate();}
     #[cfg(test)]
@@ -821,6 +921,7 @@ impl Grid {
             for plan in &c.plans{c.directory[plan.key as usize]=NO_PLAN;}
         }
         c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.common_bytes.clear();c.symmetric.clear();
+        c.clear_bulk_unions();
         c.exact_plans.clear();c.exact_blocks.clear();c.exact_offsets.clear();
         c.group_plans.clear();c.subgroup_plans.clear();
         c.group_blocks.clear();c.group_offsets.clear();
@@ -945,6 +1046,7 @@ impl Grid {
                 prefix_start,prefix_end:c.common_bytes.len(),prefix_rows});
         }
         c.groups.clear();
+        if self.tile_bulk_union.0&&self.tile_state_order.0{c.prepare_bulk_unions();}
         // Partial view reuse already retains exact mixed-lane masks by
         // spatial word revision. Rebuilding the new per-tick representative
         // plans on top of that cache does duplicate work and prevents the
@@ -1038,6 +1140,26 @@ impl PartialMasks {
 }
 
 impl View {
+    // Fast all-known group: one validation per unique membership word.
+    // The complete group is checked BEFORE touching due_next. On a miss
+    // the ordinary tile loop handles all INFO and retention transitions.
+    #[inline]
+    fn apply_known_union<const COUNT:bool>(&mut self,group:BulkUnion,grid:&Grid,due:usize)->bool{
+        let known=&self.known[group.phase];
+        if known.layout!=WordLayout::Dense||self.due_next.layout!=WordLayout::Dense{return false;}
+        let words=&grid.tiles.bulk_words[group.start_word..group.end_word];
+        if !words.iter().all(|w|known.bits.get(w.word as usize).copied().unwrap_or(0)&w.bits==w.bits){
+            return false;
+        }
+        if group.phase==due{
+            for w in words{self.due_next.insert_dense_word(w.word as usize,w.bits);}
+        }
+        // All group's STATE ranges are already in the shared common
+        // prefix. Only count them, not append another copy.
+        if COUNT{self.state_count+=group.rows;}
+        true
+    }
+
     // Own-cell geometry is fully accepted: padded cell diagonal 1458 < 2500.
     // Avoid a lane walk when all other identities are already known. The
     // self record must be omitted from STATE, due membership and INFO.
@@ -1250,7 +1372,20 @@ impl View {
         let grouped=grid.tiles.group_plans.get(&vc)
             .or_else(||grid.tiles.subgroup_plans.get(&viewer_quadrant_key(p.x,p.y)))
             .filter(|plan|plan.pair_start==pair_start&&plan.pair_count==pairs.len());
+        let mut skip_until=0;
         for (offset,pair) in pairs.iter().enumerate() {
+            if COMMON&&grid.tile_bulk_union.0{
+                let absolute=pair_start+offset;
+                if absolute<skip_until{continue;}
+                if let Some(group)=grid.tiles.bulk_union(absolute){
+                    let started=PROFILE.then(std::time::Instant::now);
+                    let done=self.apply_known_union::<COUNT>(group,grid,due);
+                    if let Some(started)=started{
+                        self.tile_sample.as_mut().unwrap().membership_ns+=started.elapsed().as_nanos() as u64;
+                    }
+                    if done{skip_until=group.end;continue;}
+                }
+            }
             let t=grid.tiles.subjects[pair.tile as usize];
             let phase=t.key as usize/(SIDE*SIDE);
             let r2=if phase==due{24025.}else{2500.};
@@ -1370,6 +1505,56 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn bulk_union_preserves_first_touch_order_and_rejects_missing_ids(){
+        let mut grid=Grid::default();
+        let extent=ViewerExtent::new(100.,100.);
+        let t=|key,start,end,word_start,word_end|SubjectTile{key,start,end,extent,word_start,word_end};
+        grid.tiles.subjects=vec![t(1,0,3,0,2),t(2,3,6,2,4),t(3,6,9,4,6)];
+        grid.tiles.words=vec![
+            TileWord{word:7,first:0,bits:1},TileWord{word:2,first:1,bits:3},
+            TileWord{word:2,first:3,bits:4},TileWord{word:9,first:4,bits:3},
+            TileWord{word:7,first:6,bits:2},TileWord{word:9,first:7,bits:12},
+        ];
+        grid.tiles.pairs=(0..3).map(|tile|TilePair{tile,class:Class::Full}).collect();
+        grid.tiles.plans.push(TilePlan{key:0,range:GeometryPlan{start:0,end:3,candidates:9},
+            extent,common_start:0,common_end:0,prefix_start:0,prefix_end:0,prefix_rows:0});
+        grid.tiles.prepare_bulk_unions();
+        assert_eq!(grid.tiles.bulk_unions.len(),1);
+        let group=grid.tiles.bulk_union(0).unwrap();
+        assert_eq!(group.end,3);
+        assert_eq!(grid.tiles.bulk_words.iter().map(|w|(w.word,w.bits)).collect::<Vec<_>>(),
+            vec![(7,3),(2,7),(9,15)]);
+        assert!(grid.tiles.bulk_union(1).is_none());
+        let mut view=View::default();
+        view.known[0]=Membership::new(WordLayout::Dense);
+        view.due_next=Membership::new(WordLayout::Dense);
+        view.known[0].insert_dense_word(7,3);
+        view.known[0].insert_dense_word(2,7);
+        view.known[0].insert_dense_word(9,7); // one missing bit
+        view.due_next.insert_dense_word(5,1);
+        assert!(!view.apply_known_union::<true>(group,&grid,0));
+        assert_eq!(view.due_next.active_words,vec![5]);
+        assert_eq!(view.state_count,0);
+        view.known[0].insert_dense_word(9,8);
+        let mut reference=Membership::new(WordLayout::Dense);
+        reference.insert_dense_word(5,1);
+        for w in &grid.tiles.words{reference.insert_dense_word(w.word as usize,w.bits);}
+        assert!(view.apply_known_union::<true>(group,&grid,0));
+        assert_eq!(view.due_next.bits,reference.bits);
+        assert_eq!(view.due_next.active_words,reference.active_words);
+        assert_eq!(view.state_count,9);
+        // Different subject phase or own cell breaks a group.
+        grid.tiles.subjects[1].key=0;
+        grid.tiles.prepare_bulk_unions();
+        assert!(grid.tiles.bulk_unions.is_empty());
+        // Duplicate membership across adjacent tiles is not certified.
+        grid.tiles.subjects[1].key=2;
+        grid.tiles.words[2].bits=1;
+        grid.tiles.prepare_bulk_unions();
+        assert!(grid.tiles.bulk_unions.is_empty());
+    }
+
     #[test]
     fn five_bin_certificates_bound_native_masks(){
         assert_eq!(std::mem::size_of_val(&BIN_NEAR)+std::mem::size_of_val(&BIN_FAR),2178);
