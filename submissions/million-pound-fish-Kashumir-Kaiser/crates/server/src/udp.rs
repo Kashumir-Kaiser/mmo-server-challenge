@@ -4785,10 +4785,11 @@ pub(crate) fn send_tick(
     if let (Some(prefix),Some(snapshot))=(common_prefix.as_ref(),queued_snapshot){
         if let (Some(owner),Some(layout))=(prefix.owner,scatter::Layout::for_count(state_count,unrel)){
             // Trim the shared prefix before admitting the compact suffix.
-            let mut suffix=Vec::new();
-            if prefix.rows<=state_count&&prefix.bytes.len()==prefix.rows*13&&
-                scatter::CompactPlan::prefix_suffix(runs,prefix.rows,&mut suffix)&&
-                scatter::CompactPlan::fits(&suffix,unrel){
+            let mut scratch=scatter::CompactPlan::suffix_scratch();
+            let used=scatter::CompactPlan::prefix_suffix(runs,prefix.rows,&mut scratch);
+            if let Some(suffix)=used.map(|n|&scratch[..n]).filter(|suffix|
+                prefix.rows<=state_count&&prefix.bytes.len()==prefix.rows*13&&
+                scatter::CompactPlan::fits(suffix,unrel)){
                 let deadline=*scatter_wait.get_or_insert_with(||{
                     st.as_ref().map_or(Some(next_wait),|st|
                         st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
@@ -4804,7 +4805,7 @@ pub(crate) fn send_tick(
                     TX.with(|tx|{
                         let tx=&mut *tx.borrow_mut();
                         let mut plan=tx.compact_plan(s.sock);
-                        plan.fill_prefix(hdr,layout,snapshot,&suffix,unrel,owner,prefix.start,prefix.rows);
+                        plan.fill_prefix(hdr,layout,snapshot,suffix,unrel,owner,prefix.start,prefix.rows);
                         tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),layout.segs),stats);
                     });
                     return layout.total as u64;
