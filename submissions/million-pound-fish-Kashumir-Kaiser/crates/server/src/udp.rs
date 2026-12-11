@@ -425,12 +425,19 @@ fn rel_quiet(sent:u32,tick:u32)->bool {
 
 #[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
 #[target_feature(enable="avx2")]
-unsafe fn rel_quiet_slice(rows:&[RelMeta],tick:u32)->bool{
+unsafe fn rel_quiet_slice(rows:&[RelMeta],tick:u32,track:bool)->Option<u32>{
+    let mut wait=RESEND_TICKS;
     let mut blocks=rows.chunks_exact(4);
     for block in &mut blocks {
-        if unsafe{rel_masks4(block,tick,false)}.0!=15{return false;}
+        let (quiet,max_age)=unsafe{rel_masks4(block,tick,track)};
+        if quiet!=15{return None;}
+        if track{wait=wait.min(RESEND_TICKS-max_age);}
     }
-    blocks.remainder().iter().all(|m|rel_quiet(m.sent_tick,tick))
+    for m in blocks.remainder(){
+        if !rel_quiet(m.sent_tick,tick){return None;}
+        if track{wait=wait.min(RESEND_TICKS-tick.wrapping_sub(m.sent_tick));}
+    }
+    Some(wait)
 }
 
 #[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
@@ -522,23 +529,45 @@ impl RelQueue {
         #[cfg(feature="udp-queue-soa")]
         {self.meta.clear();self.bodies.clear();}
     }
+    // Return the earliest remaining deadline, or reject if any suffix
+    // row is due. A newly appended NEVER tail makes the whole suffix
+    // ineligible immediately; there is no need to scan its old prefix.
+    // The caller separately accounts for the already certified prefix.
     #[inline]
-    fn all_quiet(&self,skip:usize,tick:u32,vector:bool)->bool{
+    fn quiet_wait(&self,skip:usize,tick:u32,vector:bool,track:bool)->Option<u32>{
+        if skip>=self.len(){return Some(RESEND_TICKS);}
+        #[cfg(not(feature="udp-queue-soa"))]
+        let last=self.entries.back().unwrap().sent_tick;
+        #[cfg(feature="udp-queue-soa")]
+        let last=self.meta.back().unwrap().sent_tick;
+        if !rel_quiet(last,tick){return None;}
         #[cfg(all(feature="udp-queue-soa",target_arch="x86_64"))]
         if vector {
             let (a,b)=self.meta.as_slices();
-            let a=&a[skip.min(a.len())..];
-            // Compute the second slice's skip from the full first slice.
-            let first=self.meta.as_slices().0.len();
+            let first=a.len();
+            let a=&a[skip.min(first)..];
             let b=&b[skip.saturating_sub(first).min(b.len())..];
             // Startup detection (or the explicit test guard) is required.
-            return unsafe{rel_quiet_slice(a,tick)&&rel_quiet_slice(b,tick)};
+            return unsafe{
+                Some(rel_quiet_slice(a,tick,track)?.min(rel_quiet_slice(b,tick,track)?))
+            };
         }
         let _=vector;
         #[cfg(not(feature="udp-queue-soa"))]
-        {self.entries.iter().skip(skip).all(|m|rel_quiet(m.sent_tick,tick))}
+        let rows=self.entries.iter().skip(skip).map(|m|m.sent_tick);
         #[cfg(feature="udp-queue-soa")]
-        {self.meta.iter().skip(skip).all(|m|rel_quiet(m.sent_tick,tick))}
+        let rows=self.meta.iter().skip(skip).map(|m|m.sent_tick);
+        let mut wait=RESEND_TICKS;
+        for sent in rows{
+            if !rel_quiet(sent,tick){return None;}
+            if track{wait=wait.min(RESEND_TICKS-tick.wrapping_sub(sent));}
+        }
+        Some(wait)
+    }
+    #[cfg(test)]
+    #[inline]
+    fn all_quiet(&self,skip:usize,tick:u32,vector:bool)->bool{
+        self.quiet_wait(skip,tick,vector,false).is_some()
     }
     #[inline]
     fn emit_due(&mut self,skip:usize,tick:u32,track:bool,next_wait:&mut u32,
@@ -4634,11 +4663,22 @@ pub(crate) fn send_tick(
     };
     #[cfg(not(target_os="linux"))]
     let _=queued_snapshot;
+    // Both scatter candidates use the same immutable queue and skip
+    // prefix. Cache both success and rejection, but evaluate only if
+    // the packet geometry needs the predicate. Successful scans also
+    // compute the next safe resend deadline, avoiding future rescans.
+    #[cfg(target_os="linux")]
+    let mut scatter_wait:Option<Option<u32>>=None;
     #[cfg(target_os="linux")]
     if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
         if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
             let prepare_start = sampled.then(Instant::now);
-            let eligible = st.as_ref().is_none_or(|st|st.out.all_quiet(skip,tick,options.rel_scan_avx2));
+            let deadline=*scatter_wait.get_or_insert_with(||{
+                st.as_ref().map_or(Some(next_wait),|st|
+                    st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
+                        .map(|wait|wait.min(next_wait)))
+            });
+            let eligible=deadline.is_some();
             let ready = eligible && TX.with(|tx| tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count));
             if sampled && eligible {
                 let prepare_ns = prepare_start.unwrap().elapsed().as_nanos();
@@ -4649,8 +4689,7 @@ pub(crate) fn send_tick(
                 if let Some(st)=st.as_mut(){
                     if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
                     if options.resend_hint{
-                        let wait=if skip==st.out.len(){next_wait}else{0};
-                        st.resend.record(tick,wait);
+                        st.resend.record(tick,deadline.expect("quiet shared snapshot"));
                     }
                     quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
                 }
@@ -4684,15 +4723,16 @@ pub(crate) fn send_tick(
     #[cfg(target_os="linux")]
     if (options.scatter&&async_senders()==0||
         queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&
-        st.as_ref().is_none_or(|st|st.out.all_quiet(skip,tick,options.rel_scan_avx2)) {
+        scatter_wait.get_or_insert_with(||{
+            st.as_ref().map_or(Some(next_wait),|st|
+                st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
+                    .map(|wait|wait.min(next_wait)))
+        }).is_some() {
         if let Some(layout)=scatter::Layout::new(state_count,runs,unrel) {
             if let Some(st)=st.as_mut(){
                 if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
                 if options.resend_hint {
-                    // If scatter had to inspect any old entries, conservatively
-                    // invalidate the hint; the next owned scan rebuilds it.
-                    let wait=if skip==st.out.len(){next_wait}else{0};
-                    st.resend.record(tick,wait);
+                    st.resend.record(tick,scatter_wait.flatten().expect("quiet scatter snapshot"));
                 }
                 quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
             }
@@ -6370,6 +6410,37 @@ mod packing_tests {
             }
             assert!(skipped>0&&empty_hits>0);
             if mode==QuietMode::Deadline{assert!(deadline_hits>0);}
+        }
+    }
+
+    #[test]
+    fn quiet_scatter_wait_matches_full_scan_with_wrap_and_ack_removal(){
+        let mut q=RelQueue::default();
+        let mut rng=tide::rng::SplitMix64(0x7719);
+        for tick in [0,1,4,5,100,NEVER-4,NEVER-1,NEVER]{
+            for _ in 0..400{
+                q.clear();
+                for seq in 0..24{
+                    let sent=if rng.below(9)==0{NEVER}
+                        else{tick.wrapping_sub(rng.below(8))};
+                    q.push_back(RelOut{seq,sent_tick:sent,
+                        body:Body::copy(&seq.to_le_bytes(),BodyMode::Inline)});
+                }
+                for _ in 0..rng.below(8){q.pop_front();}
+                for skip in 0..=q.len()+1{
+                    let mut expected=Some(RESEND_TICKS);
+                    for (_,sent,_) in q.iter().skip(skip){
+                        if !rel_quiet(sent,tick){expected=None;break;}
+                        expected=expected.map(|w|w.min(RESEND_TICKS-tick.wrapping_sub(sent)));
+                    }
+                    assert_eq!(q.quiet_wait(skip,tick,false,true),expected);
+                    assert_eq!(q.quiet_wait(skip,tick,false,false).is_some(),expected.is_some());
+                    if rel_avx2_available(){
+                        assert_eq!(q.quiet_wait(skip,tick,true,true),expected);
+                        assert_eq!(q.quiet_wait(skip,tick,true,false).is_some(),expected.is_some());
+                    }
+                }
+            }
         }
     }
 
