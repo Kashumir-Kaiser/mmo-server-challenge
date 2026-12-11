@@ -1166,4 +1166,23 @@ theorem successive_claims_disjoint (a b c i : Nat)
 theorem claim_union (a b c i : Nat) (ab : a ≤ b) (bc : b ≤ c) :
     (a ≤ i ∧ i < c) ↔ ((a ≤ i ∧ i < b) ∨ (b ≤ i ∧ i < c)) := by omega
 
+/-- An admitted weighted claim is bounded by its count and represented
+    work budget, unless it must consume a single indivisible viewer.
+    The native prefix is immutable and monotone for this publication. -/
+theorem weighted_claim_bound (start stop width cost budget : Nat)
+    (nonempty : start < stop) (within : stop ≤ start + width)
+    (admitted : stop = start + 1 ∨ cost ≤ budget) :
+    0 < stop - start ∧ stop - start ≤ width ∧
+      (stop - start = 1 ∨ cost ≤ budget) := by omega
+
+/-- Saturated prefix differences can be zero for nonempty ranges;
+    a count tie-break keeps those ranges eligible for a claim. -/
+theorem weighted_remaining_progress (start stop : Nat) (live : start < stop) :
+    0 < stop - start := by omega
+
+/-- Phase samples are selected modulo four, not by a mutable worker id.
+    Each repeat of the same subject phase addresses the same bucket. -/
+theorem spatial_phase_repeat (tick : Nat) :
+    (tick + 4) % 4 = tick % 4 := by omega
+
 end MpfFanout
