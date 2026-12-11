@@ -8,6 +8,12 @@ mod temporal;
 const NO_PLAN:u32=u32::MAX;
 const MAX_PAIRS:usize=1_048_576;
 const MIN_BULK_ROWS:usize=8;
+// Exact-position geometry is valuable only when multiple viewers reuse it.
+// Bound preparation, snapshot memory and per-publication representative count.
+const MIN_EXACT_VIEWERS:usize=4;
+const MAX_EXACT_PLANS:usize=256;
+const MAX_EXACT_BLOCKS:usize=262_144;
+const MAX_EXACT_OFFSETS:usize=262_144;
 
 pub(super) struct TileThreshold(pub(super) usize);
 impl Default for TileThreshold {
@@ -227,6 +233,11 @@ struct SubjectTile {
 pub(super) struct TilePair {tile:u32,class:Class}
 #[derive(Clone,Copy)]
 struct TilePlan {key:u32,range:GeometryPlan,extent:ViewerExtent,common_start:usize,common_end:usize}
+// A plan's offset table is one longer than its number of tile pairs.
+// Only mixed pairs have blocks. Coordinates are keyed by their exact f32
+// bit patterns; an occupied cell alone does not establish mask equality.
+#[derive(Clone,Copy)]
+struct ExactTileMasks {pair_start:usize,pair_count:usize,offset_start:usize}
 
 #[derive(Default)]
 pub(super) struct TileCache {
@@ -245,6 +256,10 @@ pub(super) struct TileCache {
     row_tiles:Vec<usize>,
     words:Vec<TileWord>,
     dense_rows:Vec<u32>,
+    exact_counts:HashMap<u64,usize>,
+    exact_plans:HashMap<u64,ExactTileMasks>,
+    exact_offsets:Vec<usize>,
+    exact_blocks:Vec<GeometryBlock>,
     symmetric:symmetric::SymCache,
     temporal:temporal::TemporalCache,
 }
@@ -394,6 +409,72 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn tile_bulk_ready(&self)->bool{!self.tiles.words.is_empty()}
 
+    // Precompute authoritative mixed masks for repeated bit-identical
+    // viewer positions. Full/shell regions already have the tile
+    // certificates; there is no reason to recalculate their predicates.
+    // The snapshot, phase, row order, IDs and coordinates are fresh each
+    // publication. Nothing from this cache survives into the next tick.
+    fn prepare_exact_tile_masks(&self,c:&mut TileCache,due:usize){
+        c.exact_counts.clear();
+        c.exact_plans.clear();
+        c.exact_offsets.clear();
+        c.exact_blocks.clear();
+        if c.plans.iter().map(|p|p.extent.count).sum::<usize>()<256{return;}
+        for (&x,&y) in self.xs.iter().zip(&self.ys){
+            let cell=viewer_cell(x,y) as usize;
+            let Some(&index)=c.directory.get(cell)else{continue;};
+            let Some(plan)=c.plans.get(index as usize)else{continue;};
+            if plan.key as usize!=cell||!plan.extent.contains(x,y){continue;}
+            *c.exact_counts.entry(position_key(x,y)).or_insert(0)+=1;
+        }
+        let mut repeated:Vec<(usize,u64)>=c.exact_counts.iter()
+            .filter_map(|(&key,&count)|(count>=MIN_EXACT_VIEWERS).then_some((count,key)))
+            .collect();
+        repeated.sort_unstable_by(|a,b|b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for &(_,key) in repeated.iter().take(MAX_EXACT_PLANS){
+            let x=f32::from_bits((key>>32) as u32);
+            let y=f32::from_bits(key as u32);
+            let cell=viewer_cell(x,y) as usize;
+            let index=c.directory[cell] as usize;
+            let plan=c.plans[index];
+            let pair_count=plan.range.end-plan.range.start;
+            if pair_count+1>MAX_EXACT_OFFSETS-c.exact_offsets.len(){continue;}
+            // Avoid both the allocation and the lookup in groups without
+            // mixed geometry: these are already bulk accepted or rejected.
+            if !c.pairs[plan.range.start..plan.range.end].iter()
+                .any(|pair|pair.class==Class::Mixed){continue;}
+            let offset_start=c.exact_offsets.len();
+            let block_start=c.exact_blocks.len();
+            let mut overflow=false;
+            for pair in &c.pairs[plan.range.start..plan.range.end]{
+                c.exact_offsets.push(c.exact_blocks.len());
+                if pair.class!=Class::Mixed{continue;}
+                let subject=c.subjects[pair.tile as usize];
+                let phase=subject.key as usize/(SIDE*SIDE);
+                let radius_sq=if phase==due{24025.0}else{2500.0};
+                self.walk_blocks(subject.start,subject.end,phase,|mut block|{
+                    if overflow{return;}
+                    self.classify_block(&mut block,false,x,y,radius_sq);
+                    if block.outer!=0{
+                        if c.exact_blocks.len()==MAX_EXACT_BLOCKS{overflow=true;}
+                        else{c.exact_blocks.push(block);}
+                    }
+                });
+                if overflow{break;}
+            }
+            if overflow{
+                c.exact_offsets.truncate(offset_start);
+                c.exact_blocks.truncate(block_start);
+                continue;
+            }
+            c.exact_offsets.push(c.exact_blocks.len());
+            c.exact_plans.insert(key,ExactTileMasks{
+                pair_start:plan.range.start,pair_count,offset_start
+            });
+        }
+        c.exact_counts.clear();
+    }
+
     pub(super) fn prepare_tiles(&mut self,tick:u32) {
         let threshold=self.tile_threshold.0;
         if threshold==0{return;}
@@ -411,6 +492,7 @@ impl Grid {
             for plan in &c.plans{c.directory[plan.key as usize]=NO_PLAN;}
         }
         c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.symmetric.clear();
+        c.exact_plans.clear();c.exact_blocks.clear();c.exact_offsets.clear();
         if certified{
             if c.layout_epoch==Some(self.layout_epoch){
                 c.refresh_subject_extents(self);
@@ -516,6 +598,11 @@ impl Grid {
                 common_start,common_end:c.common_runs.len()});
         }
         c.groups.clear();
+        self.prepare_exact_tile_masks(&mut c,due);
+        if sampled{
+            eprintln!("tile_exact_sample tick={tick} representatives={} blocks={} pair_offsets={}",
+                c.exact_plans.len(),c.exact_blocks.len(),c.exact_offsets.len());
+        }
         if self.tile_horizon.enabled(){
             // Independent A/B modes: avoid building a second mixed
             // matrix cache on top of temporal certificates.
@@ -782,11 +869,27 @@ impl View {
             if grid.ids.get(r)==Some(&p.id){r}else{usize::MAX}
         }else{usize::MAX};
         let viewer_phase=p.id as usize%PHASES;
+        let exact=grid.tiles.exact_plans.get(&position_key(p.x,p.y))
+            .filter(|plan|plan.pair_start==pair_start&&plan.pair_count==pairs.len());
         for (offset,pair) in pairs.iter().enumerate() {
             let t=grid.tiles.subjects[pair.tile as usize];
             let phase=t.key as usize/(SIDE*SIDE);
             let r2=if phase==due{24025.}else{2500.};
             let common=COMMON&&is_common(pair.class,t.key,vc);
+            if pair.class==Class::Mixed {
+                if let Some(plan)=exact{
+                    let at=plan.offset_start+offset;
+                    let start=grid.tiles.exact_offsets[at];
+                    let stop=grid.tiles.exact_offsets[at+1];
+                    if PROFILE{
+                        self.tile_sample.as_mut().unwrap().shared_exact_lanes+=(t.end-t.start) as u64;
+                    }
+                    for &block in &grid.tiles.exact_blocks[start..stop]{
+                        self.apply_geometry::<COUNT>(p.id,cold,grid,tick,block);
+                    }
+                    continue;
+                }
+            }
             if t.key==own_key&&pair.class==Class::Full&&viewer_row!=usize::MAX{
                 let started=PROFILE.then(std::time::Instant::now);
                 let done=self.bulk_own_full::<COUNT>(t,phase,grid,due,p.id,viewer_row);
