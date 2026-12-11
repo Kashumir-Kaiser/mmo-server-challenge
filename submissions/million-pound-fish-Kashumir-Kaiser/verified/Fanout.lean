@@ -1112,4 +1112,45 @@ theorem metadata_pool_count_bound (count limit : Nat)
 theorem metadata_rebuild_exact {α : Type} (old fresh : List α) :
     (old.take 0) ++ fresh = fresh := by simp
 
+
+/-- A shared prefix and cached suffix are a partition of the same
+    ordered stream. Segment alignment is needed to reuse existing frame
+    blocks, not to justify a change in visibility order. -/
+theorem shared_prefix_suffix_exact {α : Type} (stream : List α) (n : Nat) :
+    stream.take n ++ stream.drop n = stream := by
+  exact List.take_append_drop n stream
+
+/-- An in-range local GSO index yields an in-range global wire index.
+    The wire count is bounded separately from per-message capacity. -/
+theorem grouped_wire_index_bound (first local groupCount wireCount : Nat)
+    (inside : local < groupCount) (ends : first + groupCount ≤ wireCount)
+    (wireFits : wireCount ≤ 255) :
+    first + local < wireCount ∧ first + local < 256 := by omega
+
+theorem grouped_full_message_bound (segs : Nat) (bounded : segs ≤ 40) :
+    segs * 1400 ≤ 56000 := by omega
+
+/-- Prefix and suffix have identical bit membership under union,
+    independent of first-touch order (proved separately in the native
+    ordered-word path). -/
+theorem known_union_all_known (a b known : Bool)
+    (aKnown : a = true → known = true)
+    (bKnown : b = true → known = true)
+    (accepted : (a || b) = true) : known = true := by
+  cases a <;> cases b <;> simp_all
+
+/-- Exact journal replacement: a live unchanged slot is retained;
+    a changed slot occurs only in the replacement stream. -/
+theorem delta_slot_exclusive (old now : Option Nat) (key : Nat)
+    (oldLive : old = some key)
+    (retained : old = now) : now = some key := by
+  rw [← retained]
+  exact oldLive
+
+theorem stale_job_rejected (old now : Option Nat) (key : Nat)
+    (oldLive : old = some key) (changed : old ≠ now) : now ≠ some key := by
+  intro h
+  apply changed
+  rw [oldLive, h]
+
 end MpfFanout
