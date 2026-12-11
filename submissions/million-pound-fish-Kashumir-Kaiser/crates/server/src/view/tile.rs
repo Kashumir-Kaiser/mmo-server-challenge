@@ -660,8 +660,9 @@ impl Grid {
         }
         let mut chosen=0usize;
         let mut prepared_lanes=0usize;
-        'plans: for plan in c.plans.iter().copied(){
+        'plans: for index in 0..c.plans.len(){
             if chosen>=MAX_GROUP_PLANS{break;}
+            let plan=c.plans[index];
             let extent=if has_exact {
                 let Some(e)=residual.get(&plan.key).copied()else{continue;};
                 e

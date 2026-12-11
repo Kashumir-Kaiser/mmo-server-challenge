@@ -460,11 +460,9 @@ theorem different_signatures_need_different_templates
   intro same
   exact different (one_template_requires_equal_geometry signature template decode valid v w same)
 
-/-- No valid whole-geometry reuse scheme can use fewer occupied templates
-than the number of different signatures on the current viewer set. -/
 /-- Pairwise distinct signatures necessarily occupy different template
-    identities. Thus no correct scheme can merge two different signature
-    classes, regardless of its representation of those classes. -/
+    identities. Thus no correct whole-geometry reuse scheme can merge
+    two different signature classes, whatever its representation. -/
 theorem distinct_signatures_lower_bound
     {Viewer Template Signature : Type}
     (signature : Viewer → Signature) (template : Viewer → Template)
@@ -528,8 +526,14 @@ def chooseCheaper (a b : ViewGeometryPlan) : ViewGeometryPlan :=
 
 theorem chooseCheaper_min (a b : ViewGeometryPlan) :
     (chooseCheaper a b).cost = min a.cost b.cost := by
-  unfold chooseCheaper
-  split_ifs <;> omega
+  by_cases hab : a.cost < b.cost
+  · have hle : a.cost ≤ b.cost := Nat.le_of_lt hab
+    simp [chooseCheaper, hab, Nat.min_eq_left hle]
+  · by_cases hba : b.cost < a.cost
+    · have hle : b.cost ≤ a.cost := Nat.le_of_lt hba
+      simp [chooseCheaper, hab, hba, Nat.min_eq_right hle]
+    · have heq : a.cost = b.cost := by omega
+      simp [chooseCheaper, hab, hba, heq]
 
 def mergeChildren (children : List ViewGeometryPlan) (splitOverhead : Nat) :
     ViewGeometryPlan :=

@@ -4441,7 +4441,7 @@ impl Packer {
             let run=next.as_mut().expect("common STATE run ordinal");
             let n=skip.min(run.len());
             run.start+=n;skip-=n;
-            if run.is_empty(){next=spans.next();}
+            if run.start==run.end{next=spans.next();}
         }
         #[cfg(debug_assertions)]
         {
@@ -4480,7 +4480,7 @@ impl Packer {
                 let n=private.min(run.len());
                 self.buf.extend_from_slice(records[run.start..run.start+n].as_flattened());
                 run.start+=n;private-=n;
-                if run.is_empty(){next=spans.next();}
+                if run.start==run.end{next=spans.next();}
             }
             remaining-=count;
         }

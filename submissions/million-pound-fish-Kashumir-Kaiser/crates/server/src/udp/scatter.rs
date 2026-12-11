@@ -386,7 +386,7 @@ mod tests {
                 let hdr=(1,2,10,3);
                 let Some(plan)=Plan::new(hdr,n,&runs,&tail) else{continue;};
                 let mut actual=Vec::new();
-                plan.parts(&records,&runs,&tail,|bytes|actual.extend_from_slice(bytes));
+                plan.parts(&records,runs.iter().cloned(),&tail,|bytes|actual.extend_from_slice(bytes));
                 let mut pk=Packer::new(Vec::new(),hdr);
                 pk.state_counted(&records,&runs,10,n,false);pk.unrel(&tail);
                 let (expected,segs)=pk.finish();

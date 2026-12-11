@@ -639,8 +639,8 @@ mod tests {
         assert!(skipped>0&&checked>0);
         let open=TerrainMap::open();
         let table=AxisTable::for_map(&open,Movement::Certified);
-        assert!(table.clearance.as_ref().unwrap().safe_steps(5000.,5000.,0)>1000);
-        assert_eq!(table.clearance.as_ref().unwrap().safe_steps(5000.,5000.,1),0);
+        assert!(table.clearance.as_ref().unwrap().safe_steps_cell(cell(5000.),cell(5000.),0)>1000);
+        assert_eq!(table.clearance.as_ref().unwrap().safe_steps_cell(cell(5000.),cell(5000.),1),0);
     }
 
     #[test]
