@@ -1153,4 +1153,17 @@ theorem stale_job_rejected (old now : Option Nat) (key : Nat)
   apply changed
   rw [oldLive, h]
 
+/-- A successful cursor claim consumes a nonempty prefix of its remaining
+    range. Two sequential successful claims cannot overlap. The Rust CAS
+    linearization and unique job directory are separate obligations. -/
+theorem claim_partition (start stop width : Nat)
+    (live : start < stop) (positive : 0 < width) :
+    start < min (start + width) stop ∧ min (start + width) stop ≤ stop := by omega
+
+theorem successive_claims_disjoint (a b c i : Nat)
+    (first : a ≤ i ∧ i < b) (second : b ≤ i ∧ i < c) : False := by omega
+
+theorem claim_union (a b c i : Nat) (ab : a ≤ b) (bc : b ≤ c) :
+    (a ≤ i ∧ i < c) ↔ ((a ≤ i ∧ i < b) ∨ (b ≤ i ∧ i < c)) := by omega
+
 end MpfFanout
