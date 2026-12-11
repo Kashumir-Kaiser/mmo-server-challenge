@@ -57,6 +57,7 @@ DEFAULT = {"TIDE_AOI": "auto", "TIDE_AOI_BATCH": "0", "TIDE_STATE_COUNT": "runs"
 RESEARCH_DEFAULTS = {
     "TIDE_TILE_PREP": "reference",
     "TIDE_TILE_EXTENT_DELTA": "off",
+    "TIDE_TILE_EXTENT_LOOKUP": "binary",
     "TIDE_TILE_BULK_UNION": "off",
     "TIDE_TILE_HYBRID": "off",
     "TIDE_TX_COMMON_SCATTER": "off",
@@ -109,6 +110,7 @@ DEFAULT.update(RESEARCH_DEFAULTS)
 MODE_VALUES = {
     "TIDE_TILE_PREP": {"reference", "certified"},
     "TIDE_TILE_EXTENT_DELTA": {"off", "on"},
+    "TIDE_TILE_EXTENT_LOOKUP": {"binary", "adaptive"},
     "TIDE_TILE_BULK_UNION": {"off", "on"},
     "TIDE_TILE_HYBRID": {"off", "on"},
     "TIDE_TX_COMMON_SCATTER": {"off", "on"},
@@ -246,6 +248,7 @@ PROFILES = {
     "threshold-active-spatial-only": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off"},
     "threshold-active-no-view-delta": {**THRESHOLD, "TIDE_VIEW_DELTA": "off"},
     "threshold-active-full-extents": {**THRESHOLD, "TIDE_TILE_EXTENT_DELTA": "off"},
+    "threshold-active-binary-extents": {**THRESHOLD, "TIDE_TILE_EXTENT_LOOKUP": "binary"},
     "threshold-active-wire-restart": {**THRESHOLD, "TIDE_WIRE_DENSE_SUFFIX": "off"},
     "threshold-active-reference-replay": {**THRESHOLD, "TIDE_VIEW_REPLAY": "reference"},
     "threshold-active-old-view-prep": {**THRESHOLD, "TIDE_VIEW_DELTA": "off", "TIDE_VIEW_REPLAY": "reference"},
@@ -1048,6 +1051,7 @@ def self_test():
     assert THRESHOLD["TIDE_VIEW_DELTA"] == "on"
     assert THRESHOLD["TIDE_WIRE_DENSE_SUFFIX"] == "on"
     assert THRESHOLD["TIDE_TILE_EXTENT_DELTA"] == "on"
+    assert THRESHOLD["TIDE_TILE_EXTENT_LOOKUP"] == "adaptive"
     assert THRESHOLD["TIDE_VIEW_REPLAY"] == "bulk"
     assert ACTIVE_ASYNC["TIDE_FAN_PORT_ADAPTIVE"] == "off"
     assert PROFILES["threshold-active-spatial-only"]["TIDE_FAN_PORT_ADAPTIVE"] == "off"
