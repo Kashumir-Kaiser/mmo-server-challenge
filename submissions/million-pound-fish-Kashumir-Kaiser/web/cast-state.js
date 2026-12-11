@@ -1,11 +1,11 @@
 // Mirror the server's Place::dock and still requirements for immediate
 // feedback. Only the server can accept a cast and create a fight.
-import { starterFishingAt } from './world-layout.js';
+import { starterFishingAt,coastalFishingAt } from './world-layout.js';
 import { centralPier } from './central-islands.js';
 export const CAST_REPLY_LIMIT=8000;
 export function castAvailability(x,y,layer,moving=false){
   if(!Number.isFinite(x)||!Number.isFinite(y))return 'location';
-  if(layer!==1&&layer!==2&&!(layer===0&&starterFishingAt(x,y))&&!(layer===3&&centralPier(x,y)))return 'location';
+  if(layer!==1&&layer!==2&&!(layer===0&&starterFishingAt(x,y))&&!(layer===3&&(centralPier(x,y)||coastalFishingAt(x,y,3))))return 'location';
   return moving?'moving':'ready';
 }
 export const castNotice={

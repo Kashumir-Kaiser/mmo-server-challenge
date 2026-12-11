@@ -8,7 +8,7 @@ const states={
   available:['Available','Accept quest','Welcome to the green. Would you bring me news of your first catch? You can cast from the beach or the local fishing pier.'],
   active:['In progress','Quest in progress','Stand at the shore or on a fishing pier, cast with Space and land a fish. Then come tell me how it went.'],
   ready:['Ready to report','Report catch & claim reward','You landed one! Tell me about it and take a crafting material. The fish stays in your pack.'],
-  complete:['Completed','Quest completed','The village has another angler! Your skiff license is unlocked. Sail from the slip, or pay a local ferry captain for passage to one of the four central islands.']
+  complete:['Completed','Quest completed','The village has another angler! Your first-catch tutorial is complete. Your starter skiff was available from the beginning; launch from any shore.']
 };
 const keys=Object.keys(states);
 export function createQuestUI(find,send,near,now){
@@ -31,7 +31,7 @@ export function createQuestUI(find,send,near,now){
   function receive(value){
     const previous=state;state=Object.hasOwn(states,value)?value:null;
     if(pending&&state!==pending.from){
-      message=state==='complete'?'Reward received: 1 crafting material and your skiff license.':state==='active'||state==='ready'?'Quest accepted.':'Quest state updated.';
+      message=state==='complete'?'Reward received: 1 crafting material. Advanced progression unlocked.':state==='active'||state==='ready'?'Quest accepted.':'Quest state updated.';
       pending=null;
     }else if(!pending&&previous!==state){message='';}
     render();

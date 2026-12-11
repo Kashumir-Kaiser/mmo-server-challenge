@@ -1,3 +1,4 @@
+import {visualTerrainMask} from '../web/world-layout.js';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createWorldArt, CAST_MS} from '../web/art.js';
@@ -38,7 +39,7 @@ const finite=(...args)=>assert(args.every(Number.isFinite));
 const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,closePath:noop,fill:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(1024,y+h);v++)for(let u=Math.max(0,x);u<Math.min(512,x+w);u++)coastPixels[v*512+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===512&&a[0]?.height===1280&&a[3]===28&&a[4]===24)gullPaints.push(a.slice(5));if(a[0]?.width===512&&a[0]?.height===1024)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
 globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===512&&c.height===1024){shoreCanvases++;return fake(true);}return fake(false,c.width===512&&c.height===1280);}};return c}};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
-const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return parseInt(terrain[y][x],16);};
+const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return visualTerrainMask(parseInt(terrain[y][x],16),x,y);};
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
 for(const [x,y,kind] of STARTER_TOWN.props){
  if(kind==='lamp'){assert.equal(mask(x,y),1);assert(!arterialRoad(x,y));assert([[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy])=>arterialRoad(x+dx,y+dy)));}
