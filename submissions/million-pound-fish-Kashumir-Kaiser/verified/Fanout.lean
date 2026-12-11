@@ -734,4 +734,55 @@ theorem whole_split_independent_minimal (whole split independent : Nat) :
     Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_right _ _),
     Nat.min_le_right _ _⟩
 
+
+/-! Reliable scatter uses the same greedy frame sizes as the owned
+packer. The private prefix ends at its actual residual capacity; the
+record source is a sequence of immutable slices. These integer and
+list lemmas do not claim kernel or Rust lifetime verification. -/
+def frameCapacity (room : Nat) : Nat := (room - 9) / 13
+
+theorem frame_capacity_fits (room : Nat) (h : 9 ≤ room) :
+    9 + 13 * frameCapacity room ≤ room := by
+  unfold frameCapacity
+  omega
+
+theorem frame_capacity_maximal (room : Nat) :
+    room < 9 + 13 * (frameCapacity room + 1) := by
+  unfold frameCapacity
+  omega
+
+theorem full_segment_capacity : frameCapacity (1400-21) = 105 := by decide
+
+theorem scatter_fragment_budget (segs runs : Nat)
+    (bounded : 3*segs + runs + 2 ≤ 154) :
+    1 + segs + (runs+segs) + segs + 1 ≤ 154 := by omega
+
+theorem borrowed_record_bytes {α : Type} (rows : List (List α)) :
+    (rows.take 1 ++ rows.drop 1).flatten = rows.flatten := by
+  rw [List.take_append_drop]
+
+theorem private_prefix_scatter_bytes {α : Type}
+    (prefix header records padding tail : List α) :
+    prefix ++ (header ++ records) ++ (padding ++ tail) =
+      prefix ++ header ++ records ++ padding ++ tail := by
+  simp only [List.append_assoc]
+
+-- Abstract ownership partition: the directory is frozen throughout
+-- fanout, and each slot has one registered port and each port one claim.
+-- These are explicit premises, not axioms about the native scheduler.
+theorem exclusive_port_owner
+    (portOf workerOf : Nat → Nat) (slot portA portB workerA workerB : Nat)
+    (a : portOf slot = portA) (b : portOf slot = portB)
+    (wa : workerOf portA = workerA) (wb : workerOf portB = workerB) :
+    workerA = workerB := by
+  have hp : portA = portB := a.symm.trans b
+  exact wa.symm.trans ((congrArg workerOf hp).trans wb)
+
+theorem distinct_claims_disjoint
+    (portOf workerOf : Nat → Nat) (slot workerA workerB : Nat)
+    (a : workerOf (portOf slot) = workerA)
+    (b : workerOf (portOf slot) = workerB)
+    (different : workerA ≠ workerB) : False :=
+  different (a.symm.trans b)
+
 end MpfFanout
