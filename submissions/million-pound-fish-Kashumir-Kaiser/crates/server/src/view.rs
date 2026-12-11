@@ -2545,8 +2545,23 @@ impl Membership {
         self.insert_dense_word(word,bits)
     }
     fn clear(&mut self) {
+        static ADAPTIVE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let adaptive=*ADAPTIVE.get_or_init(||match std::env::var("TIDE_MEM_CLEAR").as_deref().unwrap_or("reference"){
+            "reference"=>false,"adaptive"=>true,
+            v=>panic!("unknown TIDE_MEM_CLEAR={v}; use reference or adaptive"),
+        });
+        self.clear_with(adaptive);
+    }
+    fn clear_with(&mut self,adaptive:bool) {
         if self.layout==WordLayout::Dense {
-            for &word in &self.active_words{self.bits[word as usize]=0;}
+            // Dense words not listed in active_words are already zero.
+            // When enough words are live, prefer a contiguous zero-fill
+            // instead of scattered stores plus active-word index loads.
+            if adaptive&&!self.bits.is_empty()&&self.active_words.len()>=self.bits.len().div_ceil(2){
+                self.bits.fill(0);
+            }else{
+                for &word in &self.active_words{self.bits[word as usize]=0;}
+            }
         }else if self.layout==WordLayout::Tagged {
             // A generation is advanced only after nonempty dense use.
             // Before reusing a tag value, invalidate every old tag.
@@ -2570,12 +2585,26 @@ impl Membership {
         self.active_words.clear();self.sparse.clear();
     }
     fn departures(&self,next:&Self,phase:usize,out:&mut Vec<u32>) {
-        static DIRECT:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-        let direct=*DIRECT.get_or_init(||match std::env::var("TIDE_MEM_DEPARTURES").as_deref().unwrap_or("reference"){
-            "reference"=>false,"direct"=>true,
-            v=>panic!("unknown TIDE_MEM_DEPARTURES={v}; use reference or direct"),
+        static MODE:std::sync::OnceLock<u8>=std::sync::OnceLock::new();
+        let mode=*MODE.get_or_init(||match std::env::var("TIDE_MEM_DEPARTURES").as_deref().unwrap_or("reference"){
+            "reference"=>0,"direct"=>1,"equal"=>2,
+            v=>panic!("unknown TIDE_MEM_DEPARTURES={v}; use reference, direct or equal"),
         });
-        self.departures_with(next,phase,out,direct);
+        if mode==2{self.departures_equal(next,phase,out);}
+        else{self.departures_with(next,phase,out,mode==1);}
+    }
+    fn departures_equal(&self,next:&Self,phase:usize,out:&mut Vec<u32>){
+        // Equality of all dense words proves there are no dense
+        // departures, independently of their first-insertion order.
+        // Only try a contiguous comparison for a sufficiently dense
+        // set; sparse sets keep the active-word walk.
+        if self.layout==WordLayout::Dense&&next.layout==WordLayout::Dense&&
+            self.bits.len()>=16&&self.active_words.len()>=self.bits.len().div_ceil(2)&&
+            self.active_words.len()==next.active_words.len()&&self.bits==next.bits{
+            out.extend(self.sparse.difference(&next.sparse).copied());
+            return;
+        }
+        self.departures_with(next,phase,out,true);
     }
     #[inline]
     fn emit_left(word:usize,mut left:u64,phase:usize,out:&mut Vec<u32>){
@@ -3969,6 +3998,37 @@ mod tests {
             for word in 0..DENSE_WORDS{assert_eq!(set.word(word),0);}
             assert!((1..=255).contains(&set.first_word));
             if tick%7==0{let gen=set.first_word;set.clear();assert_eq!(gen,set.first_word);}
+        }
+    }
+
+    #[test]
+    fn adaptive_dense_clear_and_equal_departures_match_reference(){
+        for span in [1usize,16,32,DENSE_WORDS]{
+            for stride in [1usize,2,7]{
+                let mut old=Membership::new(WordLayout::Dense);
+                let mut next=Membership::new(WordLayout::Dense);
+                for w in (0..span).rev().step_by(stride){old.insert_word(w,0x1001);}
+                for w in (0..span).rev().step_by(stride){next.insert_word(w,0x1001);}
+                old.insert(DENSE_IDS+1);next.insert(DENSE_IDS+2);
+                for phase in 0..PHASES{
+                    let mut want=vec![123];let mut actual=want.clone();
+                    old.departures_with(&next,phase,&mut want,false);
+                    old.departures_equal(&next,phase,&mut actual);
+                    assert_eq!(actual,want);
+                }
+                // A changed word must take the ordered reference path.
+                next.insert_word(span-1,0x80);
+                let mut want=Vec::new();let mut actual=Vec::new();
+                old.departures_with(&next,0,&mut want,false);
+                old.departures_equal(&next,0,&mut actual);
+                assert_eq!(actual,want);
+                old.clear_with(true);next.clear_with(false);
+                assert!(old.bits.iter().all(|&w|w==0));
+                assert!(next.bits.iter().all(|&w|w==0));
+                assert!(old.active_words.is_empty()&&old.sparse.is_empty());
+                assert!(next.active_words.is_empty()&&next.sparse.is_empty());
+                assert_eq!(old.insert_word(span-1,0x80),0x80);
+            }
         }
     }
 
