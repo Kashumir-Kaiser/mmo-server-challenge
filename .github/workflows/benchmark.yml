@@ -5,14 +5,18 @@ name: Official benchmark
 # Two fresh AWS boxes run the official ramp and 5-minute hold (docs/CORE.md -> Scoring),
 # the score is posted on the PR, and the boxes are terminated.
 #
-# This file always runs from main, and the PR's code is never checked out here:
-# it only runs on the throwaway server box.
+# Official runs use main. The optional screening mode uses a reviewed branch's
+# harness with the same separate AWS server and load generator.
 on:
   workflow_dispatch:
     inputs:
       pr:
         description: "PR number to benchmark (blank = Tidepool on main)"
         required: false
+      screening:
+        description: "Screen with 1,000-player steps every 45 seconds, up to 20,000"
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -39,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ inputs.screening && github.sha || github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Pick the entry
@@ -49,9 +53,10 @@ jobs:
       - name: Say it started
         if: env.PR != ''
         run: |
-          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "Official benchmark started for \`${SHA:0:7}\` ([live log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)). It takes 30 to 120 minutes; the score lands here."
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "$BENCHMARK_TITLE started for \`${SHA:0:7}\` ([live log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)). It takes 30 to 120 minutes; the score lands here."
         env:
           SHA: ${{ steps.pick.outputs.sha }}
+          BENCHMARK_TITLE: ${{ inputs.screening && 'AWS screening' || 'Official benchmark' }}
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -66,6 +71,7 @@ jobs:
           BASE_SHA: ${{ github.sha }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
           OUT: bench-out
+          BENCH_SCREENING: ${{ inputs.screening }}
         run: bash ops/bench/launch.sh
 
       - name: Terminate the boxes

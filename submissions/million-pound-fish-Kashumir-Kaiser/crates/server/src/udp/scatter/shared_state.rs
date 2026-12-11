@@ -373,3 +373,308 @@ impl Cache{
         buf
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use tide::proto::{begin,end,Put,S_TICK_END};
+    fn tail(tick:u32,seq:u32)->Vec<u8>{
+        let mut b=Vec::new();let at=begin(&mut b,S_TICK_END);
+        b.u32(tick).u32(seq).f32(1.).f32(2.).u8(0).u8(0);end(&mut b,at);b
+    }
+    fn reference(records:&[[u8;RECORD]],runs:&[Range<usize>],hdr:(u32,u32,u32,u32),tail:&[u8])->(Vec<u8>,usize){
+        Packer::new(Vec::new(),hdr).finish_tick_mode(records,runs,hdr.2,
+            runs.iter().map(|r|r.len()).sum(),tail,false,false,false)
+    }
+    #[test]
+    fn persistent_payloads_keep_fresh_headers_and_old_queued_plans(){
+        let mut records:Vec<[u8;RECORD]>=(0..2000usize).map(|i|
+            std::array::from_fn(|j|((i*11+j*19)%253) as u8)).collect();
+        let runs=[0..2*FIT,3*FIT..4*FIT];
+        let count=3*FIT;
+        let mut cache=Cache{reuse:ReuseMode::Persistent,..Cache::default()};
+        let h=(17,19,42,23);let t=tail(h.2,99);
+        let layout=Layout::for_count(count,&t).unwrap();
+        assert!(!cache.prepare(&records,&runs,h.2,count));
+        assert!(cache.prepare(&records,&runs,h.2,count));
+        let first=cache.plan().expect("complete plan");
+        let old_want=reference(&records,&runs,h,&t).0;
+        let mut old=CompactPlan::default();
+        old.fill_shared(h,layout,first.clone(),&t);
+        assert_eq!(old.materialize(),old_want);
+        assert!(cache.prepare(&records,&runs,h.2,count));
+        assert!(Arc::ptr_eq(&cache.plan().unwrap(),&first));
+        assert_eq!(cache.repeated,1);
+
+        cache.end_tick();
+        let h2=(71,91,43,32);let t2=tail(h2.2,7);
+        assert!(cache.prepare(&records,&runs,h2.2,count));
+        assert_eq!(cache.new_blocks,0);
+        assert_eq!(cache.persistent_hits,3);
+        let second=cache.plan().unwrap();
+        assert!(Arc::ptr_eq(&first,&second));
+        let mut fresh=CompactPlan::default();
+        fresh.fill_shared(h2,layout,second,&t2);
+        assert_eq!(fresh.materialize(),reference(&records,&runs,h2,&t2).0);
+        assert_eq!(cache.copy_into(Vec::new(),h2,layout,&records,&t2),fresh.materialize());
+
+        // Same addresses, count and run keys, different actual bytes.
+        // Only the modified block is replaced.
+        cache.end_tick();
+        records[FIT+1][12]^=0x0f;
+        let h3=(3,4,44,5);let t3=tail(h3.2,6);
+        assert!(cache.prepare(&records,&runs,h3.2,count));
+        assert_eq!(cache.new_blocks,1);
+        let third=cache.plan().unwrap();
+        assert!(!Arc::ptr_eq(&first,&third));
+        assert!(Arc::ptr_eq(&first.blocks[0],&third.blocks[0]));
+        assert!(!Arc::ptr_eq(&first.blocks[1],&third.blocks[1]));
+        assert!(Arc::ptr_eq(&first.blocks[2],&third.blocks[2]));
+        let mut now=CompactPlan::default();
+        now.fill_shared(h3,layout,third,&t3);
+        assert_eq!(now.materialize(),reference(&records,&runs,h3,&t3).0);
+        assert_eq!(old.materialize(),old_want);
+        assert_eq!(cache.copy_into(Vec::new(),h3,layout,&records,&t3),now.materialize());
+    }
+    #[test]
+    fn repeat_path_requires_exact_order_and_current_snapshot(){
+        let records:Vec<[u8;RECORD]>=(0..2000usize).map(|i|[i as u8;RECORD]).collect();
+        let mut cache=Cache{reuse:ReuseMode::Repeat,..Cache::default()};
+        let a=[0..2*FIT,3*FIT..4*FIT];
+        let b=[3*FIT..4*FIT,0..2*FIT];
+        let count=3*FIT;
+        assert!(!cache.prepare(&records,&a,1,count));
+        assert!(cache.prepare(&records,&a,1,count));
+        let first=cache.plan().unwrap();
+        assert!(cache.prepare(&records,&a,1,count));
+        assert_eq!(cache.repeated,1);
+        assert!(Arc::ptr_eq(&first,&cache.plan().unwrap()));
+        assert!(cache.prepare(&records,&b,1,count));
+        assert_eq!(cache.repeated,1);
+        let h=(1,2,1,3);let t=tail(1,4);let layout=Layout::for_count(count,&t).unwrap();
+        assert_eq!(cache.copy_into(Vec::new(),h,layout,&records,&t),reference(&records,&b,h,&t).0);
+        cache.end_tick();
+        assert!(!cache.prepare(&records,&a,2,count));
+        assert_eq!(cache.repeated,1);
+    }
+
+    #[test]
+    fn shared_state_frame_copy_and_scatter_preserve_exact_bytes(){
+        let records:Vec<[u8;RECORD]>=(0..8000usize).map(|i|
+            std::array::from_fn(|j|((i*17+j*31)%251) as u8)).collect();
+        for count in [MIN_RECORDS,3*FIT,3*FIT+1,8*FIT-2,8*FIT,12*FIT]{
+            let mut runs=Vec::new();
+            let mut left=count;let mut at=0;
+            while left!=0{
+                let k=(6+at%7).min(left);
+                runs.push(at..at+k);runs.push(at+k..at+k);
+                at+=k+3;left-=k;
+            }
+            assert!(runs.len()>MAX_RUNS);
+            let mut cache=Cache{reuse:ReuseMode::Off,..Cache::default()};
+            let h=(17,19,42,23);let t=tail(h.2,99);
+            let layout=Layout::for_count(count,&t).unwrap();
+            assert!(!cache.prepare(&records,&runs,h.2,count));
+            // Keys can collide in a direct-mapped bank, so test copy
+            // even if not all blocks are resident.
+            assert!(cache.prepare(&records,&runs,h.2,count));
+            let want=reference(&records,&runs,h,&t);
+            assert_eq!(layout.segs,want.1);
+            assert_eq!(cache.copy_into(Vec::new(),h,layout,&records,&t),want.0);
+            if let Some(body)=cache.plan(){
+                let same=cache.plan().unwrap();assert!(Arc::ptr_eq(&same,&body));
+                let mut plan=CompactPlan::default();
+                plan.fill_shared(h,layout,body,&t);
+                assert_eq!(plan.materialize(),want.0);
+                // A later publication cannot change a queued template.
+                cache.end_tick();
+                assert_eq!(plan.materialize(),want.0);
+                plan.reset();assert!(plan.shared.is_none());
+            }
+        }
+    }
+    #[test]
+    fn shared_state_reuses_segments_across_distinct_views_and_releases_epoch(){
+        let records:Vec<[u8;RECORD]>=(0..2000usize).map(|i|
+            std::array::from_fn(|j|((i*11+j*19)%253) as u8)).collect();
+        let a=[0..3*FIT];let b=[0..2*FIT,4*FIT..5*FIT];
+        let mut cache=Cache{reuse:ReuseMode::Off,..Cache::default()};
+        assert!(!cache.prepare(&records,&a,17,3*FIT));
+        assert!(cache.prepare(&records,&a,17,3*FIT));
+        let first=cache.new_blocks;
+        assert!(cache.prepare(&records,&b,17,3*FIT));
+        assert!(cache.new_blocks-first<3);
+        let h=(1,2,17,3);let t=tail(h.2,1);let layout=Layout::for_count(3*FIT,&t).unwrap();
+        assert_eq!(cache.copy_into(Vec::new(),h,layout,&records,&t),reference(&records,&b,h,&t).0);
+        cache.end_tick();
+        assert!(!cache.prepare(&records,&b,17,3*FIT));
+        assert_eq!(cache.new_blocks,0);
+    }
+    #[test]
+    fn partial_scatter_owns_private_frames_until_sender_release() {
+        let mut records: Vec<[u8; RECORD]> = (0..6*FIT).map(|i| [i as u8; RECORD]).collect();
+        let seed = [0..3*FIT];
+        let mixed = [0..2*FIT, 4*FIT..5*FIT];
+        let mut cache = Cache { partial: PartialScatter(true), reuse: ReuseMode::Off, ..Cache::default() };
+        let count = 3*FIT;
+        let hdr = (1, 2, 17, 3);
+        let tail = tail(17, 4);
+        assert!(!cache.prepare(&records, &seed, 17, count));
+        assert!(cache.prepare(&records, &seed, 17, count));
+        assert!(cache.prepare(&records, &mixed, 17, count));
+        assert_eq!(cache.private_blocks, 1);
+        let expected = reference(&records, &mixed, hdr, &tail).0;
+        let mut queued = CompactPlan::default();
+        queued.fill_shared(hdr, Layout::for_count(count, &tail).unwrap(), cache.plan().unwrap(), &tail);
+        cache.end_tick();
+        records.fill([0; RECORD]);
+        assert_eq!(queued.materialize(), expected);
+    }
+
+    #[test]
+    fn mixed_persistent_plan_uses_new_headers_and_falls_back_at_private_budget() {
+        let count = 3*FIT;
+        let mut rows: Vec<[u8; RECORD]> = (0..7*FIT).map(|i| [i as u8; RECORD]).collect();
+        let seed = [0..3*FIT];
+        let mixed = [0..2*FIT,4*FIT..5*FIT];
+        let mut c = Cache { partial: PartialScatter(true), reuse: ReuseMode::Persistent, ..Cache::default() };
+        assert!(!c.prepare(&rows,&seed,8,count));
+        assert!(c.prepare(&rows,&seed,8,count));
+        c.end_tick();
+        let hdr = (55,27,9,111);
+        let t = tail(9,72);
+        let layout = Layout::for_count(count,&t).unwrap();
+        assert!(c.prepare(&rows,&mixed,9,count));
+        assert_eq!(c.private_blocks,1);
+        let mut queued = CompactPlan::default();
+        queued.fill_shared(hdr,layout,c.plan().unwrap(),&t);
+        let expected = reference(&rows,&mixed,hdr,&t).0;
+        c.end_tick();
+        rows[4*FIT][3] ^= 0xff;
+        let other = [0..2*FIT,5*FIT..6*FIT];
+        c.begin(10,&rows);
+        c.private_blocks = MAX_PRIVATE_BLOCKS;
+        assert!(c.prepare(&rows,&other,10,count));
+        assert!(c.plan().is_none());
+        let next = (12,94,10,36);
+        let nt = tail(10,73);
+        assert_eq!(c.copy_into(Vec::new(),next,layout,&rows,&nt),reference(&rows,&other,next,&nt).0);
+        assert_eq!(queued.materialize(),expected);
+    }
+
+    #[test]
+    fn client_decodes_mixed_plan_after_reliable_gap_and_reverse_delivery() {
+        use tide::proto::{for_each_frame, S_INFO, S_STATE, S_WELCOME};
+        use tide::udp::{ClientConn, K_ACCEPT, K_CHALLENGE, parse_data, put_data_header, put_rel, set_nrel};
+        let mut client = ClientConn::new(9);
+        let mut stream = Vec::new();
+        let mut challenge = vec![K_CHALLENGE];
+        challenge.u64(9).u64(123);
+        client.on_datagram(&challenge, &mut stream);
+        let mut accept = vec![K_ACCEPT];
+        accept.u64(9).u32(55);
+        client.on_datagram(&accept, &mut stream);
+
+        let mut welcome = Vec::new();
+        let at = begin(&mut welcome,S_WELCOME);
+        welcome.u32(1).u32(1).f32(1.).f32(2.).str("Viewer");
+        end(&mut welcome,at);
+        let mut infos = Vec::new();
+        let rows: Vec<[u8; RECORD]> = (0..6*FIT).map(|i| {
+            let mut row = [0; RECORD];
+            row[..4].copy_from_slice(&(i as u32+2).to_le_bytes());
+            row[4..8].copy_from_slice(&(i as f32+0.25).to_le_bytes());
+            row[8..12].copy_from_slice(&(i as f32+0.5).to_le_bytes());
+            row[12]=(i%4) as u8;
+            row
+        }).collect();
+        let seed = [0..3*FIT];
+        let mixed = [0..2*FIT,4*FIT..5*FIT];
+        let expected: Vec<_> = mixed.iter().flat_map(|r| rows[r.clone()].iter().copied()).collect();
+        let mut sequence = 2;
+        let reliable = |seq: u32, body: &[u8]| {
+            let mut d = Vec::new();
+            let h = put_data_header(&mut d,55,1,1,seq+1,0,1);
+            put_rel(&mut d,seq,body);
+            set_nrel(&mut d,h,1);
+            assert!(d.len()<=DGRAM_MAX);
+            d
+        };
+        for group in expected.chunks(32) {
+            let mut chunk = Vec::new();
+            for row in group {
+                let at = begin(&mut chunk,S_INFO);
+                chunk.u32(u32::from_le_bytes(row[..4].try_into().unwrap())).str("Subject");
+                end(&mut chunk,at);
+            }
+            let packet = reliable(sequence,&chunk);
+            client.on_datagram(&packet,&mut stream);
+            client.on_datagram(&packet,&mut stream);
+            infos.extend_from_slice(&chunk);
+            sequence += 1;
+        }
+        assert!(stream.is_empty());
+        client.on_datagram(&reliable(1,&welcome),&mut stream);
+        client.on_datagram(&reliable(1,&welcome),&mut stream);
+        let mut prefix=welcome;
+        prefix.extend_from_slice(&infos);
+        assert_eq!(stream,prefix);
+        stream.clear();
+
+        let hdr=(55,17,9,sequence);
+        let end_frame=tail(9,72);
+        let count=expected.len();
+        let layout=Layout::for_count(count,&end_frame).unwrap();
+        let mut cache=Cache { partial:PartialScatter(true),reuse:ReuseMode::Persistent,..Cache::default() };
+        assert!(!cache.prepare(&rows,&seed,8,count));
+        assert!(cache.prepare(&rows,&seed,8,count));
+        cache.end_tick();
+        assert!(cache.prepare(&rows,&mixed,9,count));
+        let mut queued=CompactPlan::default();
+        queued.fill_shared(hdr,layout,cache.plan().unwrap(),&end_frame);
+        cache.end_tick();
+        drop(rows);
+        let bytes=queued.materialize();
+        let packets:Vec<_>=bytes.chunks(DGRAM_MAX).collect();
+        for (i,packet) in packets.iter().enumerate().rev() {
+            let data=parse_data(packet).unwrap();
+            assert_eq!((data.session,data.ack,data.tick,data.rel_next),hdr);
+            assert_eq!((data.seg as usize,data.nseg as usize),(i,packets.len()));
+            let mut stale=packet.to_vec();
+            stale[1..5].copy_from_slice(&54u32.to_le_bytes());
+            client.on_datagram(&stale,&mut stream);
+            client.on_datagram(packet,&mut stream);
+            client.on_datagram(packet,&mut stream);
+        }
+        let mut records=Vec::new();
+        let mut ends=0;
+        let consumed=for_each_frame(&stream,|op,body|{
+            assert_eq!(ends,0,"frame after TICK_END");
+            match op {
+                S_STATE=>{
+                    assert_eq!(&body[..4],&9u32.to_le_bytes());
+                    let n=u16::from_le_bytes(body[4..6].try_into().unwrap()) as usize;
+                    assert_eq!(body.len(),6+n*RECORD);
+                    records.extend(body[6..].chunks_exact(RECORD).map(|r| <[u8;RECORD]>::try_from(r).unwrap()));
+                }
+                S_TICK_END=>{assert_eq!(body,&end_frame[3..]);ends+=1;}
+                _=>panic!("unexpected frame {op}"),
+            }
+            true
+        }).unwrap();
+        assert_eq!(consumed,stream.len());
+        assert_eq!(ends,1);
+        assert_eq!(records,expected);
+    }
+
+    #[test]
+    fn shared_state_rejects_unbounded_fragmentation_and_bad_counts(){
+        let records=vec![[0u8;RECORD];1000];
+        let runs:Vec<_>=(0..300).map(|i|2*i..2*i+1).collect();
+        let mut c=Cache{reuse:ReuseMode::Off,..Cache::default()};
+        assert!(!c.prepare(&records,&runs,1,300));
+        assert_eq!(c.new_blocks,0);
+        assert!(!c.prepare(&records,&[0..300],1,301));
+        assert!(!c.prepare(&records,&[0..1001],1,1001));
+    }
+}

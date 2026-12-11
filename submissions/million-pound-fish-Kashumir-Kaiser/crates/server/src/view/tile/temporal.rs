@@ -264,3 +264,54 @@ pub(super) fn resolve(row:&[GuardWord],offset:usize,xs:&[f32],ys:&[f32],
     }
     (outer,entry)
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn guard_covers_real_positions_and_exact_boundary_masks(){
+        let kernel=Dispatch::select("scalar").unwrap();
+        let mut rng=tide::rng::SplitMix64(0x418d);
+        let mut stable=0;
+        let mut ambiguous=0;
+        for origin in [0.,5000.,9800.]{
+            for r2 in [2500.,24025.]{
+                for _ in 0..64{
+                    let v=AnchorRow{id:1,x:origin+10.,y:origin+10.};
+                    let subjects:Vec<_>=(0..137).map(|i|{
+                        let d=if i%3==0{50.}else if i%3==1{150.}else{155.};
+                        AnchorRow{id:i as u32+2,x:v.x+d+(rng.below(2401) as f32-1200.)/100.,
+                            y:v.y+(rng.below(2001) as f32-1000.)/100.}
+                    }).collect();
+                    let words:Vec<_>=subjects.chunks(64).map(|s|guard_word(v,s,r2)).collect();
+                    stable+=words.iter().map(|w|w.valid.count_ones()).sum::<u32>();
+                    ambiguous+=subjects.len() as u32-words.iter().map(|w|w.valid.count_ones()).sum::<u32>();
+                    let px=v.x+(rng.below(201) as f32-100.)/100.;
+                    let py=v.y+(rng.below(201) as f32-100.)/100.;
+                    let xs:Vec<_>=subjects.iter().map(|s|s.x+(rng.below(201) as f32-100.)/100.).collect();
+                    let ys:Vec<_>=subjects.iter().map(|s|s.y+(rng.below(201) as f32-100.)/100.).collect();
+                    // Filter only in-envelope offsets after f32 rounding.
+                    if !v.matches(v.id,px,py,HorizonMode::Guarded)||
+                        !subjects.iter().enumerate().all(|(i,s)|s.matches(s.id,xs[i],ys[i],HorizonMode::Guarded)){
+                        continue;
+                    }
+                    for i in (0..xs.len()).step_by(3){
+                        let end=(i+16).min(xs.len());
+                        assert_eq!(resolve(&words,i,&xs[i..end],&ys[i..end],px,py,r2,kernel),
+                            kernel.masks(&xs[i..end],&ys[i..end],px,py,r2));
+                    }
+                }
+            }
+        }
+        assert!(stable>0&&ambiguous>0);
+    }
+    #[test]
+    fn identity_and_envelope_changes_invalidate_anchor(){
+        let a=AnchorRow{id:7,x:5000.,y:5000.};
+        assert!(a.matches(7,5000.,5000.,HorizonMode::Stationary));
+        assert!(!a.matches(7,5000.5,5000.,HorizonMode::Stationary));
+        assert!(a.matches(7,5001.,4999.,HorizonMode::Guarded));
+        assert!(!a.matches(7,5001.25,5000.,HorizonMode::Guarded));
+        assert!(!a.matches(8,5000.,5000.,HorizonMode::Guarded));
+    }
+}

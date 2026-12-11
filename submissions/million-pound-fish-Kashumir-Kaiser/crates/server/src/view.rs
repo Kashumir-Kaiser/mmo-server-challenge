@@ -2904,6 +2904,8 @@ impl View {
     }
 }
 impl Grid {
+    #[cfg(test)]
+    pub(crate) fn force_partial_reuse(&mut self) { self.view_reuse = reuse::Mode::Partial; }
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         self.prepare_exact(tick);
         self.prepare_grouped(tick);
@@ -3302,6 +3304,28 @@ mod tests {
                 assert_eq!(actual,expected);
             }
         }
+    }
+
+    #[test]
+    fn wire_delta_preserves_unchanged_publication_and_old_queued_bytes(){
+        let mut wire=WireRows::default();
+        wire.rows=(0..512).map(|i|[i as u8;13]).collect();
+        let old=wire.publish();
+        wire.patch_rows(&[]);
+        let same=wire.publish();
+        assert!(Arc::ptr_eq(&old,&same));
+        drop(same);
+        wire.patch_rows(&[(3,[99;13]),(511,[17;13])]);
+        assert_eq!(old[3],[3;13]);assert_eq!(old[511],[255;13]);
+        assert_eq!(wire[3],[99;13]);assert_eq!(wire[511],[17;13]);
+        assert_eq!(wire[4],[4;13]);
+        let next=wire.publish();
+        assert!(!Arc::ptr_eq(&old,&next));
+        drop(old);drop(next);
+        wire.patch_rows(&[(4,[21;13])]);
+        assert_eq!(wire[4],[21;13]);
+        assert_eq!(wire[3],[99;13]);
+        assert!(wire.retired.len()<=RETIRED_WIRE_LIMIT);
     }
 
     #[test]

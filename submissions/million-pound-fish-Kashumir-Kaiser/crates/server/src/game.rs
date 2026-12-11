@@ -851,8 +851,14 @@ impl World {
         }
     }
     fn join(&mut self, conn: u32, peer: Peer, raw: String) {
-        let id = self.next_id;
-        self.next_id += 1;
+        // A wrapped cursor must never assign zero or an ID still in use.
+        let mut id = self.next_id.max(1);
+        let first = id;
+        while self.ids.get(&id).is_some() {
+            id = id.wrapping_add(1).max(1);
+            if id == first { peer.kill(); return; }
+        }
+        self.next_id = id.wrapping_add(1).max(1);
         let mut name: String = raw
             .trim()
             .chars()
@@ -964,7 +970,7 @@ impl World {
             CMsg::Use { seq } => {
                 let c=self.cold[slot].as_mut().unwrap();
                 if c.last_use
-                    .is_some_and(|last| self.tick - last < core().use_.cooldown_ticks)
+                    .is_some_and(|last| self.tick.wrapping_sub(last) < core().use_.cooldown_ticks)
                 {
                     return reject(out, C_USE, 15);
                 }
@@ -1431,6 +1437,96 @@ mod tests {
     use super::*;
     use crate::net::ConnShared;
     #[test]
+    fn pending_deadlines_match_scan_for_replacement_close_and_tick_wrap(){
+        let mut a=PendingHandshakes::new(false);
+        let mut b=PendingHandshakes::new(true);
+        let mut rng=SplitMix64(0x5e44);
+        let mut peers=Vec::new();
+        let mut tick=u32::MAX-1000;
+        for step in 0..2000{
+            tick=tick.wrapping_add(1);
+            for _ in 0..rng.below(8){
+                let conn=rng.below(300);
+                if rng.below(3)==0{
+                    let x=a.remove(&conn);let y=b.remove(&conn);
+                    assert_eq!(x.map(|(_,t)|t),y.map(|(_,t)|t));
+                }else{
+                    let x=Arc::new(ConnShared{out:Default::default(),kill:Default::default()});
+                    let y=Arc::new(ConnShared{out:Default::default(),kill:Default::default()});
+                    a.insert(conn,Peer::Tcp(x.clone()),tick);
+                    b.insert(conn,Peer::Tcp(y.clone()),tick);
+                    peers.push((x,y));
+                }
+            }
+            if tick%20==0{
+                a.expire(tick);b.expire(tick);
+                assert_eq!(a.entries.len(),b.entries.len(),"step={step}");
+                for (conn,(_,at)) in &a.entries{assert_eq!(b.entries.get(conn).map(|e|e.1),Some(*at));}
+                for (x,y) in &peers{
+                    assert_eq!(x.kill.load(Ordering::Relaxed),y.kill.load(Ordering::Relaxed));
+                }
+                if let Some(index)=&b.opened{assert_eq!(index.len(),b.entries.len());}
+            }
+        }
+    }
+
+    #[test]
+    fn event_spatial_grid_matches_scan_with_turns_boundaries_and_reuse(){
+        for mode in [spatial_index::Mode::Event,spatial_index::Mode::Horizon]{
+            let mut w=World::new(42,TerrainMap::open());
+            w.spatial_index=Some(SpatialIndex::new(mode));
+            w.sim_iteration=SimIteration::Active;
+            w.simd_movement=false;
+            w.movement=crate::movement::Movement::Specialized;
+            let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+            for conn in 1..=96u32{w.join(conn,peer.clone(),format!("E{conn}"));}
+            let mut a=Grid::default();let mut b=Grid::default();
+            for g in [&mut a,&mut b]{
+                g.force_record("incremental");g.force_persistent_lookup();g.force_dirty_rows(true);
+                g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(0);
+                assert!(g.force_membership("mask"));
+            }
+            a.force_incremental("reference");b.force_incremental("reuse");
+            let mut va=View::default();let mut vb=View::default();
+            for tick in 0..72u32{
+                w.tick=tick;
+                if tick==20{
+                    w.event(NetEv::Close{conn:12});
+                    w.join(1000,peer.clone(),"Replacement".into());
+                }
+                if tick==37{w.event(NetEv::Close{conn:25});}
+                if tick==48{w.join(1001,peer.clone(),"Later".into());}
+                if tick==4||tick==12||tick==28||tick==52||tick==60{
+                    for slot in 0..w.players.len(){
+                        if w.players[slot].is_none(){continue;}
+                        let (dx,dy)=match tick{
+                            4=>(1.,0.),12=>(-1.,0.125),28=>(0.,0.),
+                            52=>(0.,-1.),_ =>(0.,0.)
+                        };
+                        if slot%3==0{w.handle(slot,CMsg::Move{seq:tick,dx,dy});}
+                    }
+                }
+                w.simulate();
+                let spatial=w.spatial_index.as_ref().unwrap();
+                for (slot,p) in w.players.iter().enumerate(){
+                    assert_eq!(spatial.base_cell(slot),p.as_ref().map(|p|crate::view::base_cell(p.x,p.y)));
+                }
+                a.rebuild(&w.players,&w.cold);b.rebuild_indexed(&w.players,&w.cold,None,spatial);
+                assert_eq!(a.wire.as_slice(),b.wire.as_slice(),"mode={mode:?} tick={tick}");
+                let p=w.players[0].as_ref().unwrap();
+                va.events.clear();vb.events.clear();
+                assert_eq!(va.build(p,&w.cold,&a,tick),vb.build(p,&w.cold,&b,tick));
+                assert_eq!(va.events,vb.events);
+                assert_eq!(va.runs,vb.runs);
+                assert_eq!(va.tail,vb.tail);
+                w.spatial_index.as_mut().unwrap().finish_tick();
+            }
+            assert!(b.event_reuses()>0);
+            if mode==spatial_index::Mode::Horizon{assert!(w.spatial_index.as_ref().unwrap().skipped()>0);}
+        }
+    }
+
+    #[test]
     fn live_slots_cache_is_sorted_and_tracks_join_close_and_reuse() {
         let mut live=LiveSlots::default();
         for slot in [8193,65,64,0,63,255,1] {live.set(slot,true);}
@@ -1706,6 +1802,535 @@ mod tests {
                         assert_eq!(cached[i].runs,exact[i].runs);
                         assert_eq!(cached[i].tail,exact[i].tail);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wire_delta_matches_full_refresh_with_flags_movement_and_churn(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=256u32{w.join(i,peer.clone(),format!("W{i}"));}
+        let mut a=Grid::default();let mut b=Grid::default();
+        for g in [&mut a,&mut b]{
+            g.force_record("incremental");g.force_incremental("reuse");
+            g.force_persistent_lookup();g.force_dirty_rows(true);
+            g.force_info_cache(true);g.force_parallel(0);
+            g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(0);
+            assert!(g.force_membership("mask"));
+        }
+        a.force_wire_reuse(false);b.force_wire_reuse(true);
+        let mut old:Vec<(Arc<Vec<[u8;13]>>,Vec<[u8;13]>)>=Vec::new();
+        let mut va=View::default();let mut vb=View::default();
+        for tick in 0..32u32{
+            if tick==11{
+                w.event(NetEv::Close{conn:31});
+                w.join(1000,peer.clone(),"Replacement".into());
+            }
+            if tick==18{w.event(NetEv::Close{conn:40});}
+            for (i,p) in w.players.iter_mut().enumerate(){
+                let Some(p)=p else{continue;};
+                p.x=5001.+(i%7) as f32;
+                p.y=5001.+(i%3) as f32;
+                if tick>=7&&i%5==0{p.x+=0.5;}
+                if tick>=14&&i%7==0{p.x+=25.;}
+                p.layer=if tick>=9{(i%4) as u8}else{0};
+                p.role=if tick>=21&&i%4==0{1}else{0};
+                p.ferry=tick>=23&&i%3==0;
+                p.seq=tick; // seq is not a STATE-record field
+            }
+            a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+            assert_eq!(a.wire.as_slice(),b.wire.as_slice(),"tick={tick}");
+            va.events.clear();vb.events.clear();
+            let viewer=w.players[0].as_ref().unwrap();
+            assert_eq!(va.build(viewer,&w.cold,&a,tick),vb.build(viewer,&w.cold,&b,tick));
+            assert_eq!(va.events,vb.events);assert_eq!(va.runs,vb.runs);assert_eq!(va.tail,vb.tail);
+            let current=b.wire.publish();
+            if tick==1{assert!(Arc::ptr_eq(&old[0].0,&current));}
+            for (snapshot,expected) in &old{
+                assert_eq!(snapshot.as_slice(),expected.as_slice());
+            }
+            if tick%2==0{old.push((current,a.wire.to_vec()));}
+        }
+        assert!(b.wire_quiet_reuses()>0);
+    }
+
+    #[test]
+    fn stationary_membership_reuses_local_runs_and_rebases_distant_changes(){
+        for common in [false,true]{
+            let mut w=World::new(42,TerrainMap::open());
+            let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+            for i in 0..256u32{w.join(i+1,peer.clone(),format!("R{i}"));}
+            let mut a=Grid::default();let mut b=Grid::default();
+            for g in [&mut a,&mut b]{
+                g.force_record("incremental");g.force_incremental("reuse");
+                g.force_persistent_lookup();g.force_dirty_rows(true);
+                g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(4);
+                g.force_tile_bulk(true);g.force_tile_state_order(common);
+                g.force_tile_symmetric(false);g.force_tile_horizon("off");
+                g.force_tile_preparation(true);g.force_state_count(true);
+                assert!(g.force_membership("mask"));
+            }
+            a.force_view_reuse(false);b.force_partial_reuse();
+            let mut va:Vec<_>=(0..32).map(|_|View::default()).collect();
+            let mut vb:Vec<_>=(0..32).map(|_|View::default()).collect();
+            let mut quiet_revision=0;
+            for tick in 0..40u32{
+                if tick==18{
+                    // A distant close changes sorted row offsets but
+                    // must not invalidate the local membership plans.
+                    w.event(NetEv::Close{conn:241});
+                }
+                if tick==24{
+                    // A local identity change does invalidate all
+                    // relevant cached geometry before INFO/LEAVE.
+                    w.event(NetEv::Close{conn:100});
+                    w.join(1000,peer.clone(),"NewLocal".into());
+                }
+                for (i,row) in w.players.iter_mut().enumerate(){
+                    let Some(p)=row else{continue;};
+                    p.x=if i<64{5001.+(i%5) as f32}
+                        else if i<128{5050.+(i%9) as f32}
+                        else if i<192{5147.+(i%11) as f32}
+                        else if i<224{1000.+(tick%12) as f32*25.}
+                        else{9000.+(tick%9) as f32*25.};
+                    p.y=if i<192{5001.+(i%7) as f32/4.}
+                        else if i<224{1000.+(tick%4) as f32*25.}
+                        else{9000.-(tick%4) as f32*25.};
+                    if tick>=30&&i==42{p.x+=50.;}
+                    p.layer=((i as u32+tick)%4) as u8;
+                    p.seq=tick; // live wire/tail must never be cached
+                }
+                a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+                a.prepare_shared(tick);b.prepare_shared(tick);
+                if tick==0{quiet_revision=b.neighborhood_revision(5000.,5000.);}
+                if (1..24).contains(&tick){assert_eq!(b.neighborhood_revision(5000.,5000.),quiet_revision);}
+                if tick==24{assert_ne!(b.neighborhood_revision(5000.,5000.),quiet_revision);}
+                for i in 0..32{
+                    let p=w.players[i].as_ref().unwrap();
+                    va[i].events.clear();vb[i].events.clear();
+                    // Existing reliable event bytes must survive cache hits.
+                    va[i].events.extend_from_slice(&[1,2,3]);vb[i].events.extend_from_slice(&[1,2,3]);
+                    let ca=va[i].build(p,&w.cold,&a,tick);
+                    let cb=vb[i].build(p,&w.cold,&b,tick);
+                    assert_eq!(ca,cb,"common={common} tick={tick} viewer={i}");
+                    assert_eq!(va[i].events,vb[i].events);
+                    assert_eq!(va[i].runs,vb[i].runs);
+                    assert_eq!(va[i].tail,vb[i].tail);
+                    assert_eq!(va[i].state_count,vb[i].state_count);
+                }
+                if tick==16{assert!(vb.iter().any(|v| v.partial_counts().0 > 0));}
+                if tick==16{assert!(vb.iter().map(|v|v.reuse_hits).sum::<usize>()>0);}
+            }
+        }
+    }
+
+    #[test]
+    fn moving_lane_in_a_dense_cell_repairs_one_word_and_reuses_its_neighbors() {
+        let mut world = World::new(53,TerrainMap::open());
+        let peer = Peer::Tcp(Arc::new(ConnShared { out: Default::default(), kill: Default::default() }));
+        for conn in 1..=384 {
+            world.join(conn,peer.clone(),format!("W{conn}"));
+        }
+        let mut scalar = Grid::default();
+        let mut cached = Grid::default();
+        for grid in [&mut scalar,&mut cached] {
+            grid.force_shared(0);
+            grid.force_group_aoi(0);
+            grid.force_tile_aoi(4);
+            grid.force_tile_bulk(true);
+            grid.force_tile_symmetric(false);
+            grid.force_tile_horizon("off");
+            grid.force_state_count(true);
+        }
+        scalar.force_view_reuse(false);
+        cached.force_partial_reuse();
+        let (mut a,mut b)=(View::default(),View::default());
+        let mut hit_after_move = false;
+        let mut known = std::collections::BTreeSet::new();
+        for tick in 0..24 {
+            if tick == 11 {
+                world.event(NetEv::Close { conn: 26 });
+                world.join(2000,peer.clone(),"Replacement".into());
+            }
+            for (slot,p) in world.players.iter_mut().flatten().enumerate() {
+                p.x = if slot < 8 { 5001.0 } else { 5050.0 + (slot % 7) as f32 };
+                p.y = 5001.0;
+                p.layer = ((tick as usize + slot) % 4) as u8;
+                if slot == 0 && tick >= 17 { p.x += 25.0; }
+                if slot == 27 { p.x = 5149.0 + (tick % 10) as f32; }
+                if slot == 24 { p.x = if tick % 2 == 0 {5050.0} else {5054.0}; }
+            }
+            let p=world.players[0].as_ref().unwrap();
+            for (grid,view) in [(&mut scalar,&mut a),(&mut cached,&mut b)] {
+                grid.rebuild(&world.players,&world.cold);
+                grid.prepare_shared(tick);
+                view.events.clear();
+                view.build(p,&world.cold,grid,tick);
+            }
+            let previous = known.clone();
+            let mut expected = std::collections::BTreeSet::new();
+            known.retain(|id: &u32| id % 4 != tick % 4);
+            for other in world.players.iter().flatten().filter(|q| q.id != p.id) {
+                let dx = other.x - p.x;
+                let dy = other.y - p.y;
+                let d = dx*dx + dy*dy;
+                let visible = if other.id % 4 == tick % 4 {
+                    d <= 22500.0 || (previous.contains(&other.id) && d <= 24025.0)
+                } else { d <= 2500.0 };
+                if visible { expected.insert(other.id); known.insert(other.id); }
+            }
+            let mut actual = std::collections::BTreeSet::new();
+            for row in b.runs.iter().flat_map(|r| r.clone()) {
+                let id = u32::from_le_bytes(cached.wire[row][..4].try_into().unwrap());
+                assert!(actual.insert(id), "duplicate STATE at tick {tick}");
+            }
+            assert_eq!(actual,expected);
+            let mut joins = std::collections::BTreeSet::new();
+            let mut leaves = std::collections::BTreeSet::new();
+            for_each_frame(&b.events,|op,body| {
+                match op {
+                    S_INFO => { assert!(joins.insert(u32::from_le_bytes(body[..4].try_into().unwrap()))); }
+                    S_LEAVE => {
+                        assert_eq!(body.len(),6+4*usize::from(u16::from_le_bytes(body[4..6].try_into().unwrap())));
+                        for bytes in body[6..].chunks_exact(4) {
+                            assert!(leaves.insert(u32::from_le_bytes(bytes.try_into().unwrap())));
+                        }
+                    }
+                    _ => panic!("unexpected view event {op}"),
+                }
+                true
+            }).unwrap();
+            assert_eq!(joins,known.difference(&previous).copied().collect());
+            assert_eq!(leaves,previous.difference(&known).copied().collect());
+            assert_eq!(a.events,b.events);
+            assert_eq!(a.runs,b.runs);
+            assert_eq!(a.state_count,b.state_count);
+            assert_eq!(a.tail,b.tail);
+            if tick >= 4 && b.partial_counts().0 > 0 { hit_after_move = true; }
+        }
+        assert!(hit_after_move);
+    }
+
+    #[test]
+    fn temporal_tile_masks_match_reference_across_phases_movement_and_churn(){
+        for mode in ["stationary","guarded"]{
+            let mut w=World::new(42,TerrainMap::open());
+            let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+            for i in 0..256u32{w.join(i+1,peer.clone(),format!("H{i}"));}
+            let mut a=Grid::default();let mut b=Grid::default();
+            for g in [&mut a,&mut b]{
+                g.force_record("incremental");g.force_incremental("reuse");
+                g.force_persistent_lookup();g.force_dirty_rows(true);
+                g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(4);
+                g.force_tile_bulk(true);g.force_tile_state_order(true);
+                g.force_tile_symmetric(false);g.force_tile_preparation(true);
+                g.force_state_count(true);g.force_aoi_batch(64);
+                assert!(g.force_membership("mask"));
+            }
+            a.force_tile_horizon("off");b.force_tile_horizon(mode);
+            let mut va:Vec<_>=(0..32).map(|_|View::default()).collect();
+            let mut vb:Vec<_>=(0..32).map(|_|View::default()).collect();
+            for tick in 0..24u32{
+                if tick==10{
+                    w.event(NetEv::Close{conn:100});
+                    w.join(1000,peer.clone(),"Replacement".into());
+                }
+                for (i,p) in w.players.iter_mut().enumerate(){
+                    let Some(p)=p.as_mut()else{continue;};
+                    let shift=if tick>=14&&i<128{3.}else{0.};
+                    let drift=if mode=="guarded"{(tick%4) as f32/4.}else{0.};
+                    p.x=if i<64{
+                        if (i/4)%2==0{5003.}else{5020.}
+                    }else if i<128{
+                        if (i/4)%2==0{5062.}else{5070.}
+                    }else if i<192{
+                        if (i/4)%2==0{5157.}else{5170.}
+                    }else{8000.+(tick%8) as f32*25.+(i%4) as f32};
+                    if i<192{p.x+=shift+drift;}
+                    p.y=5004.+(i%3) as f32/8.+drift;
+                    p.layer=((i as u32+tick)%4) as u8; // wire changes, geometry does not
+                }
+                a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+                a.prepare_shared(tick);b.prepare_shared(tick);
+                for i in 0..32{
+                    let p=w.players[i].as_ref().unwrap();
+                    va[i].events.clear();vb[i].events.clear();
+                    let ca=va[i].build(p,&w.cold,&a,tick);
+                    let cb=vb[i].build(p,&w.cold,&b,tick);
+                    assert_eq!(ca,cb,"mode={mode} tick={tick} viewer={i}");
+                    assert_eq!(va[i].events,vb[i].events);
+                    assert_eq!(va[i].runs,vb[i].runs);
+                    assert_eq!(va[i].tail,vb[i].tail);
+                    assert_eq!(va[i].state_count,vb[i].state_count);
+                }
+            }
+            assert!(b.tile_horizon_hits()>0,"no cached geometry reused: {mode}");
+        }
+    }
+
+    #[test]
+    fn certified_tile_preparation_matches_reference_across_reuse_and_churn(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 0..256u32{w.join(i+1,peer.clone(),format!("T{i}"));}
+        let mut a=Grid::default();let mut b=Grid::default();
+        for g in [&mut a,&mut b]{
+            g.force_record("incremental");g.force_incremental("reuse");
+            g.force_persistent_lookup();g.force_dirty_rows(true);
+            g.force_shared(0);g.force_group_aoi(0);g.force_tile_aoi(4);
+            g.force_tile_bulk(true);g.force_tile_state_order(true);
+            g.force_tile_symmetric(false);g.force_state_count(true);
+            assert!(g.force_membership("mask"));
+        }
+        a.force_tile_preparation(false);b.force_tile_preparation(true);
+        let mut va:Vec<_>=(0..32).map(|_|View::default()).collect();
+        let mut vb:Vec<_>=(0..32).map(|_|View::default()).collect();
+        for tick in 0..20u32{
+            if tick==8{
+                w.event(NetEv::Close{conn:81});
+                w.join(1000,peer.clone(),"Replacement".into());
+            }
+            for (i,row) in w.players.iter_mut().enumerate(){
+                let p=row.as_mut().unwrap();
+                let shift=if tick>=12{25.}else{0.};
+                p.x=if tick==10{(i%100) as f32*75.}else{5001.+(i%10) as f32*25.+(tick%4) as f32/4.+shift};
+                p.y=if tick==10{(i/100) as f32*75.}else{5001.+(i%7) as f32/4.};
+                p.layer=(i%4) as u8;
+            }
+            a.rebuild(&w.players,&w.cold);b.rebuild(&w.players,&w.cold);
+            a.prepare_shared(tick);b.prepare_shared(tick);
+            assert_eq!(a.tile_plan_count(),b.tile_plan_count());
+            for i in 0..32{
+                let p=w.players[i].as_ref().unwrap();
+                va[i].events.clear();vb[i].events.clear();
+                let ca=va[i].build(p,&w.cold,&a,tick);
+                let cb=vb[i].build(p,&w.cold,&b,tick);
+                assert_eq!(ca,cb,"tick={tick} viewer={i}");
+                assert_eq!(va[i].events,vb[i].events);
+                assert_eq!(va[i].runs,vb[i].runs);
+                assert_eq!(va[i].tail,vb[i].tail);
+                assert_eq!(va[i].state_count,vb[i].state_count);
+            }
+        }
+        assert!(b.structural_reuses()>0);
+    }
+
+    #[test]
+    fn tile_common_first_preserves_state_set_reliable_order_and_shared_prefix(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 0..640u32{w.join(i,peer.clone(),format!("T{i}"));}
+        w.grid.force_cell_bounds(false);
+        w.grid.force_group_aoi(0);
+        w.grid.force_shared(0);
+        w.grid.force_state_count(true);
+        w.grid.force_tile_aoi(4);
+        for mode in ["lanes","mask","word-runs"]{
+            if !w.grid.force_membership(mode){continue;}
+            for bulk in [false,true]{
+                w.grid.force_tile_bulk(bulk);
+                let mut exact:Vec<_>=(0..32).map(|_|View::default()).collect();
+                let mut fast:Vec<_>=(0..32).map(|_|View::default()).collect();
+                for tick in 0..12u32{
+                    for (i,p) in w.players.iter_mut().enumerate(){
+                        let p=p.as_mut().unwrap();
+                        p.y=5001.+(i%7) as f32/4.;
+                        p.x=if i<32{5001.+(i%8) as f32/4.}
+                        else if i<320{5026.+(i%9) as f32/8.}
+                        else if i<420{5049.+(i%11) as f32/4.}
+                        else if i<550{5148.+(i%17) as f32/4.}
+                        else{5300.+(i%17) as f32/8.};
+                        if i>=320&&i%37==0&&tick%3==0{p.x+=25.;}
+                        p.layer=(i%4) as u8;
+                    }
+                    w.grid.force_tile_state_order(false);
+                    w.grid.rebuild(&w.players,&w.cold);
+                    w.grid.prepare_shared(tick);
+                    for i in 0..32{
+                        exact[i].events.clear();
+                        exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    }
+                    w.grid.force_tile_state_order(true);
+                    w.grid.prepare_shared(tick);
+                    let mut prefix:Option<Vec<usize>>=None;
+                    for i in 0..32{
+                        fast[i].events.clear();
+                        let p=w.players[i].as_ref().unwrap();
+                        fast[i].build(p,&w.cold,&w.grid,tick);
+                        let common=w.grid.tile_common_count(p.x,p.y,tick);
+                        assert!(common>=210,"test must exercise several shared frames");
+                        let mut got:Vec<_>=fast[i].runs.iter().flat_map(|r|r.clone()).collect();
+                        let common_rows=got[..common].to_vec();
+                        if let Some(expected)=prefix.as_ref(){assert_eq!(&common_rows,expected);}
+                        else{prefix=Some(common_rows);}
+                        let mut want:Vec<_>=exact[i].runs.iter().flat_map(|r|r.clone()).collect();
+                        got.sort_unstable();want.sort_unstable();
+                        assert_eq!(got,want,"state set {mode} {bulk} {tick} {i}");
+                        assert_eq!(fast[i].events,exact[i].events,"event order {mode} {bulk} {tick} {i}");
+                        assert_eq!(fast[i].tail,exact[i].tail);
+                        assert_eq!(fast[i].state_count,exact[i].state_count);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_symmetric_matches_reference_across_ticks(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        // Large tiles straddling near/far thresholds, with dimensions
+        // spanning multiple 64-bit mask words and all subject phases.
+        let n=1152usize;
+        for i in 0..n{w.join(i as u32,peer.clone(),format!("T{i}"));}
+        w.grid.force_cell_bounds(false);
+        w.grid.force_group_aoi(0);
+        w.grid.force_shared(0);
+        w.grid.force_state_count(true);
+        w.grid.force_aoi_batch(64);
+        for mode in ["mask","word-runs"]{
+            if !w.grid.force_membership(mode){continue;}
+            let mut exact:Vec<_>=(0..n).map(|_|View::default()).collect();
+            let mut fast:Vec<_>=(0..n).map(|_|View::default()).collect();
+            let mut matrices=0;
+            for tick in 0..8u32{
+                for (i,p) in w.players.iter_mut().enumerate(){
+                    let p=p.as_mut().unwrap();
+                    let dx=[0.,50.,150.,175.][i/288];
+                    p.x=5000.+dx+(i%23) as f32;
+                    p.y=5001.+(i%17) as f32/2.;
+                    if tick>=4&&i%53==0{p.x+=if tick%2==0{26.}else{-26.};}
+                    p.layer=(i%4) as u8;
+                }
+                w.grid.force_tile_aoi(0);
+                w.grid.rebuild(&w.players,&w.cold);
+                for i in 0..n{
+                    exact[i].events.clear();
+                    exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                }
+                w.grid.force_tile_aoi(4);
+                w.grid.force_tile_bulk(true);
+                w.grid.force_tile_symmetric(true);
+                w.grid.prepare_shared(tick);
+                matrices+=w.grid.tile_sym_count();
+                for i in 0..n{
+                    fast[i].events.clear();
+                    fast[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    assert_eq!(fast[i].runs,exact[i].runs,"runs {mode} {tick} {i}");
+                    assert_eq!(fast[i].events,exact[i].events,"events {mode} {tick} {i}");
+                    assert_eq!(fast[i].tail,exact[i].tail);
+                    assert_eq!(fast[i].state_count,exact[i].state_count);
+                }
+            }
+            assert!(matrices>0,"test must exercise reciprocal geometry");
+        }
+    }
+
+    #[test]
+    fn tile_partial_bulk_matches_reference_with_changing_membership(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 0..384u32{w.join(i,peer.clone(),format!("T{i}"));}
+        w.grid.force_cell_bounds(false);
+        w.grid.force_group_aoi(0);
+        w.grid.force_shared(0);
+        w.grid.force_state_count(true);
+        for mode in ["mask","word-runs"]{
+            if !w.grid.force_membership(mode){continue;}
+            let mut exact:Vec<_>=(0..32).map(|_|View::default()).collect();
+            let mut fast:Vec<_>=(0..32).map(|_|View::default()).collect();
+            for tick in 0..24u32{
+                for (i,p) in w.players.iter_mut().enumerate(){
+                    let p=p.as_mut().unwrap();
+                    p.y=5001.+(i%5) as f32/16.;
+                    p.x=if i<32{5001.+(i%8) as f32/32.}
+                    else if i<224{
+                        // A mostly known full tile with a changing
+                        // minority entering from a different cell.
+                        if i%29==0&&tick%3==0{5180.}else{5026.+(i%9) as f32/16.}
+                    }else{
+                        // A retention-only tile with both sparse and
+                        // dense accepted sets on later due ticks.
+                        let initially_near=if tick<4{i%19!=0}
+                            else if (tick/4)%2==0{i%19==0}else{false};
+                        if initially_near{5149.}else{5153.+(i%7) as f32/32.}
+                    };
+                    p.layer=(i%4) as u8;
+                }
+                w.grid.force_tile_aoi(0);
+                w.grid.rebuild(&w.players,&w.cold);
+                for i in 0..32{
+                    exact[i].events.clear();
+                    exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                }
+                w.grid.force_tile_aoi(4);
+                w.grid.force_tile_bulk(true);
+                w.grid.prepare_shared(tick);
+                assert!(w.grid.tile_plan_count()>0&&w.grid.tile_bulk_ready());
+                for i in 0..32{
+                    fast[i].events.clear();
+                    fast[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    assert_eq!(fast[i].runs,exact[i].runs,"runs {mode} {tick} {i}");
+                    assert_eq!(fast[i].events,exact[i].events,"events {mode} {tick} {i}");
+                    assert_eq!(fast[i].tail,exact[i].tail);
+                    assert_eq!(fast[i].state_count,exact[i].state_count);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_join_preserves_dense_views_across_movement_and_sparse_ids(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 0..520u32{
+            if i==512{w.next_id=65_536;}
+            w.join(i,peer.clone(),format!("Test{i}"));
+        }
+        w.grid.force_cell_bounds(false);
+        w.grid.force_shared(0);
+        w.grid.force_group_aoi(0);
+        w.grid.force_state_count(true);
+        for mode in ["lanes","mask","grouped","word","word-runs"]{
+            if !w.grid.force_membership(mode){continue;}
+            let mut exact:Vec<_>=(0..32).map(|_|View::default()).collect();
+            let mut tiled:Vec<_>=(0..32).map(|_|View::default()).collect();
+            for tick in 0..20u32{
+                w.grid.force_aoi_batch(if tick%2==0{0}else{64});
+                for (i,p) in w.players.iter_mut().enumerate(){
+                    let p=p.as_mut().unwrap();
+                    let origin=if tick<12{5000.}else{9820.};
+                    if i<32{
+                        p.x=origin+1.+(i%8) as f32*2.5;
+                        p.y=5001.+(i/8) as f32*4.;
+                    }else{
+                        // Dense complete cells plus crossing near, entry,
+                        // retention and world-edge boundaries.
+                        let d=match (i/64)%7{0=>5.,1=>25.,2=>50.,3=>145.,4=>150.,5=>155.,_=>180.};
+                        p.x=(origin+d+(i%13) as f32/4.-tick as f32/8.).clamp(0.,10000.);
+                        p.y=5002.+(i%11) as f32/4.;
+                    }
+                    p.layer=(i%4) as u8;
+                }
+                w.grid.force_tile_aoi(0);
+                w.grid.rebuild(&w.players,&w.cold);
+                for i in 0..32{
+                    exact[i].events.clear();
+                    exact[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                }
+                w.grid.force_tile_aoi(4);
+                w.grid.prepare_shared(tick);
+                assert!(w.grid.tile_plan_count()>0);
+                assert!(w.grid.tile_bulk_ready());
+                for i in 0..32{
+                    tiled[i].events.clear();
+                    tiled[i].build(w.players[i].as_ref().unwrap(),&w.cold,&w.grid,tick);
+                    assert_eq!(tiled[i].runs,exact[i].runs,"runs {mode} {tick} {i}");
+                    assert_eq!(tiled[i].events,exact[i].events,"events {mode} {tick} {i}");
+                    assert_eq!(tiled[i].tail,exact[i].tail);
+                    assert_eq!(tiled[i].state_count,exact[i].state_count);
                 }
             }
         }
@@ -2112,6 +2737,45 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature="devtools"))]
+    #[test]
+    fn sleeping_movers_preserve_fixed_points_and_wake_on_direction_layer_and_reuse() {
+        let mut map=TerrainMap::open();
+        map.cells.fill(3);map.layers=2;map.free=3;map.hot=3;map.open=false;
+        let mut w=World::new(42,map);
+        w.sim_iteration=SimIteration::Sleeping;
+        w.simd_movement=false;
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        w.join(1,peer.clone(),"Sleeper".into());
+        {let p=w.players[0].as_mut().unwrap();p.x=10000.;p.y=5000.;}
+        w.handle(0,CMsg::Move{seq:1,dx:1.,dy:0.});
+        assert_eq!(w.movers.dense.len(),1);
+        w.simulate();
+        assert!(w.movers.dense.is_empty());
+        for seq in 2..20 {
+            w.handle(0,CMsg::Move{seq,dx:1.,dy:0.});
+            w.simulate();
+            let p=w.players[0].as_ref().unwrap();
+            assert_eq!((p.x,p.y,p.dir,p.seq),(10000.,5000.,(1.,0.),seq));
+            assert!(w.movers.dense.is_empty());
+            assert!(!p.place().still);
+        }
+        w.players[0].as_mut().unwrap().boat=true;
+        w.handle(0,CMsg::Layer{seq:20,layer:1});
+        assert_eq!(w.players[0].as_ref().unwrap().layer,1);
+        assert_eq!(w.movers.dense.len(),1);
+        w.simulate();
+        assert!(w.movers.dense.is_empty());
+        w.handle(0,CMsg::Move{seq:21,dx:-1.,dy:0.});
+        w.simulate();
+        assert_eq!(w.players[0].as_ref().unwrap().x,9995.);
+        w.event(NetEv::Close{conn:1});
+        w.join(2,peer,"Replacement".into());
+        assert!(w.movers.dense.is_empty());
+        w.handle(0,CMsg::Move{seq:1,dx:1.,dy:0.});
+        assert_eq!(w.movers.dense.len(),1);
+    }
+
     #[test]
     fn mover_index_follows_start_stop_disconnect_and_slot_reuse() {
         let mut w=World::new(42,TerrainMap::open());
@@ -2133,6 +2797,96 @@ mod tests {
             let expected=if i==0||i==3 {crate::movement::step(&w.map,x,y,1.,0.,p.layer)}else{(x,y)};
             assert_eq!((p.x.to_bits(),p.y.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
         }
+    }
+
+    #[test]
+    fn wrapped_join_cursor_skips_live_ids_and_announces_the_seeded_hotspot() {
+        for seed in [0, 7, u64::MAX] {
+            let mut w = World::new(seed, TerrainMap::open());
+            let peer = Peer::Tcp(Arc::new(ConnShared { out: Default::default(), kill: Default::default() }));
+            let mut oracle = HotspotPath::new(seed, &w.map);
+            w.join(10,peer.clone(),"First".into());
+            w.next_id = u32::MAX;
+            w.join(11,peer.clone(),"Last".into());
+            w.join(12,peer.clone(),"Wrapped".into());
+            assert_eq!(w.players[0].as_ref().unwrap().id,1);
+            assert_eq!(w.players[1].as_ref().unwrap().id,u32::MAX);
+            assert_eq!(w.players[2].as_ref().unwrap().id,2);
+            let mut expected = Vec::new();
+            hotspot(&mut expected,0,&oracle);
+            for (slot, name) in ["First","Last","Wrapped"].into_iter().enumerate() {
+                let p = w.players[slot].as_ref().unwrap();
+                assert_eq!(p.layer,0);
+                let mut frames = Vec::new();
+                let at = begin(&mut frames,S_WELCOME);
+                frames.u32(p.id).u32(0).f32(p.x).f32(p.y).str(name);
+                end(&mut frames,at);
+                frames.extend_from_slice(&expected);
+                assert_eq!(w.views[slot].events,frames);
+            }
+            for period in 1..=3 {
+                oracle.advance(&w.map);
+                w.tick = period * core().hotspot.every_ticks;
+                w.broadcast.clear();
+                w.simulate();
+                expected.clear();
+                hotspot(&mut expected,w.tick,&oracle);
+                assert_eq!(w.broadcast,expected);
+            }
+        }
+    }
+
+    #[test]
+    fn early_use_preserves_the_reward_stream_across_tick_wrap_with_extension_input() {
+        let mut control = World::new(73, TerrainMap::open());
+        let mut probe = World::new(73, TerrainMap::open());
+        for world in [&mut control, &mut probe] {
+            world.rng = SplitMix64(73);
+            for conn in 1..=2 {
+                let peer = Peer::Tcp(Arc::new(ConnShared { out: Default::default(), kill: Default::default() }));
+                world.join(conn, peer, format!("Test{conn}"));
+            }
+            world.tick = u32::MAX - 9;
+            world.handle(0, CMsg::Use { seq: 7 });
+            world.handle(1, CMsg::Game(br#"{"op":"safety_board","request":1}"#.to_vec()));
+            assert!(matches!(world.fish.inputs.last(), Some(Input::Act(_,_,_,crate::fish::Action::SafetyBoard { request: 1 },_))));
+            world.views[0].events.clear();
+        }
+        let balance = probe.cold[0].as_ref().unwrap().use_total;
+        probe.tick = 9;
+        probe.handle(0, CMsg::Use { seq: 8 });
+        let mut rejection = Vec::new();
+        reject(&mut rejection, C_USE, 15);
+        assert_eq!(probe.views[0].events, rejection);
+        assert_eq!(probe.cold[0].as_ref().unwrap().use_total, balance);
+        probe.views[0].events.clear();
+        for world in [&mut control, &mut probe] {
+            world.tick = 10;
+            world.handle(0, CMsg::Use { seq: 9 });
+            assert!(world.cold[0].as_ref().unwrap().use_total > balance);
+        }
+        assert_eq!(probe.views[0].events, control.views[0].events);
+        assert_eq!(probe.rng.f64().to_bits(), control.rng.f64().to_bits());
+        probe.views[1].events.clear();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut received = false;
+        while !received && Instant::now() < deadline {
+            probe.simulate();
+            for_each_frame(&probe.views[1].events, |op,body| {
+                if op == 0xb1 {
+                    let message: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    received |= message["type"] == "safety_board" && message["request"] == 1;
+                }
+                true
+            }).unwrap();
+            if !received { std::thread::sleep(Duration::from_millis(1)); }
+        }
+        assert!(received, "extension worker did not return its request");
+        let extension = probe.views[1].events.clone();
+        probe.grid.rebuild(&probe.players,&probe.cold);
+        probe.grid.prepare_shared(probe.tick);
+        probe.views[1].build(probe.players[1].as_ref().unwrap(),&probe.cold,&probe.grid,probe.tick);
+        assert!(probe.views[1].events.starts_with(&extension));
     }
 
     #[test]

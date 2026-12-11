@@ -1,0 +1,418 @@
+import Lean
+
+namespace MpfFanout
+
+/-- For one directed pair. Distance flags come from the native rounded kernel.
+    A missing subject on its due phase must still run this transition. -/
+structure Lane where
+  live : Bool
+  sameId : Bool
+  due : Bool
+  near : Bool
+  entry : Bool
+  keep : Bool
+  deriving DecidableEq
+
+structure Effect where
+  emit : Bool
+  known : Bool
+  info : Bool
+  leave : Bool
+  deriving DecidableEq
+
+def transition (g : Lane) (old : Bool) : Effect :=
+  let emit := g.live && !g.sameId &&
+    (if g.due then g.keep && (g.entry || old) else g.near)
+  let known := if g.due then emit else old || emit
+  ⟨emit, known, emit && !old, old && !known⟩
+
+def trace (old : Bool) : List Lane → List Effect
+  | [] => []
+  | lane :: rest =>
+    let e := transition lane old
+    e :: trace e.known rest
+
+/-- Models PartialMasks::resolve followed by apply_geometry. A clean key
+    certifies ordered subject rows and viewer bits. Near/due and self are
+    directed. The caller supplies current identity/liveness. -/
+def repair (dirty : Bool) (cached exact : Lane) : Lane :=
+  if dirty then exact else cached
+
+theorem repair_trace (dirty : Nat → Bool) (cached exact : Nat → Lane)
+    (clean : ∀ t, dirty t = false → cached t = exact t)
+    (ticks : List Nat) (old : Bool) :
+    trace old (ticks.map (fun t => repair (dirty t) (cached t) (exact t))) =
+    trace old (ticks.map exact) := by
+  have h : (fun t => repair (dirty t) (cached t) (exact t)) = exact := by
+    funext t
+    cases hd : dirty t with
+    | false => simpa [repair, hd] using clean t hd
+    | true => simp [repair, hd]
+  rw [h]
+
+/-- Capture the actual pure operation behind the cache hit guard. -/
+theorem mask_hit {α β : Type} (kernel : α → β) (saved now : α)
+    (sameInputs : saved = now) : kernel saved = kernel now := by rw [sameInputs]
+
+/-- A partial packet plan chooses an ordered list of resident or freshly
+    encoded frame bodies. current includes framing, padding and tail placement. -/
+def body (blocks : List Nat) (encode : Nat → List UInt8) : List UInt8 :=
+  blocks.flatMap encode
+
+theorem partial_body_bytes (blocks : List Nat) (resident : Nat → Bool)
+    (cached current : Nat → List UInt8)
+    (validated : ∀ i, resident i = true → cached i = current i) :
+    body blocks (fun i => if resident i then cached i else current i) =
+    body blocks current := by
+  have h : (fun i => if resident i then cached i else current i) = current := by
+    funext i
+    cases hr : resident i with
+    | false => simp [hr]
+    | true => simpa [hr] using validated i hr
+  rw [h]
+
+theorem current_headers_and_tail {α : Type} (header events payload tail : List α)
+    (optimized : List α) (h : optimized = payload) :
+    header ++ events ++ optimized ++ tail = header ++ events ++ payload ++ tail := by rw [h]
+
+/-- Successful sendmmsg returns a prefix length; retry its remaining suffix. -/
+theorem retry_suffix {α : Type} (packets : List α) (sent : Nat) :
+    packets.take sent ++ packets.drop sent = packets := by simp
+
+/-- Disjoint ownership in weighted_fanout at each recursive split. -/
+theorem split_ownership (slot split stop : Nat) (live : slot < stop) :
+    (slot < split ∨ split ≤ slot ∧ slot < stop) ∧
+    ¬ (slot < split ∧ split ≤ slot ∧ slot < stop) := by omega
+
+theorem crowd_record_bytes (players : Nat) :
+    (players * (players - 1)) * 13 = players * ((players - 1) * 13) := Nat.mul_assoc _ _ _
+
+/-- A receiver delivers the expected reliable sequence once. In-order retry
+    progress presumes the expected frame and a subsequent ACK eventually arrive. -/
+def receive (expected sequence : Nat) : Nat × Bool :=
+  if sequence = expected then (expected + 1, true) else (expected, false)
+
+theorem duplicate_after_delivery (expected : Nat) :
+    receive (receive expected expected).1 expected = (expected + 1, false) := by
+  simp [receive]
+
+def useStep (elapsed balance rng : Nat) (draw : Nat → Nat × Nat) : Nat × Nat × Nat :=
+  if elapsed < 20 then (15, balance, rng)
+  else (0, balance + (draw rng).1, (draw rng).2)
+
+theorem early_use_quiet (elapsed balance rng : Nat) (draw : Nat → Nat × Nat)
+    (early : elapsed < 20) : useStep elapsed balance rng draw = (15,balance,rng) := by
+  simp [useStep, early]
+
+theorem legal_use_once (elapsed balance rng : Nat) (draw : Nat → Nat × Nat)
+    (ready : 20 ≤ elapsed) :
+    useStep elapsed balance rng draw = (0,balance + (draw rng).1,(draw rng).2) := by
+  simp [useStep, Nat.not_lt.mpr ready]
+
+def layerReason (valid terrain unlocked : Bool) : Nat :=
+  if !valid || !terrain then 16 else if unlocked then 0 else 17
+
+theorem terrain_before_unlock (valid unlocked : Bool) :
+    layerReason valid false unlocked = 16 := by cases valid <;> cases unlocked <;> rfl
+
+theorem locked_layer : layerReason true true false = 17 := rfl
+
+/-- A word is interpreted only on its valid lanes. The width bound removes
+    padded tail bits before enumerating IDs (append_mask / apply_geometry). -/
+def lanes (width : Nat) (bit : Nat → Bool) : List Nat :=
+  (List.range width).filter bit
+
+theorem lane_membership (width i : Nat) (bit : Nat → Bool) :
+    i ∈ lanes width bit ↔ i < width ∧ bit i = true := by
+  simp [lanes]
+
+theorem each_lane_once (width : Nat) (bit : Nat → Bool) :
+    (lanes width bit).Nodup := List.Pairwise.filter bit List.nodup_range
+
+def admitted (outer entry known self : Bool) : Bool :=
+  !self && outer && (known || entry)
+def departed (old next : Bool) : Bool := old && !next
+
+theorem departure_bit (old next : Bool) :
+    departed old next = true ↔ old = true ∧ next = false := by
+  cases old <;> cases next <;> decide
+
+/-- Word-lane and scalar due-phase predicates agree including self. -/
+theorem due_lane (outer entry known self : Bool) :
+    (transition ⟨true,self,true,false,entry,outer⟩ known).emit =
+    admitted outer entry known self := by
+  cases outer <;> cases entry <;> cases known <;> cases self <;> rfl
+
+theorem near_between_due (entry keep : Bool) :
+    transition ⟨true,false,false,true,entry,keep⟩ false =
+      ⟨true,true,true,false⟩ := rfl
+
+theorem retention_band (near : Bool) (known : Bool) :
+    (transition ⟨true,false,true,near,false,true⟩ known).emit = known := by
+  cases known <;> rfl
+
+/-- The only data-dependent choice for a guarded coordinate block.
+    native distance comparisons, with inclusive thresholds. -/
+def classify (lo hi r exact : Nat) : Bool :=
+  if hi ≤ r then true else if r < lo then false else decide (exact ≤ r)
+
+theorem certified_or_exact (lo hi r exact : Nat) (bounds : lo ≤ exact ∧ exact ≤ hi) :
+    classify lo hi r exact = decide (exact ≤ r) := by
+  by_cases inside : hi ≤ r
+  · have h : exact ≤ r := by omega
+    simp [classify,inside,h]
+  · by_cases outside : r < lo
+    · have h : ¬ exact ≤ r := by omega
+      simp [classify,inside,outside,h]
+    · simp [classify,inside,outside]
+
+/-- Finite ordered runs of STATE rows flatten to precisely the scalar byte
+    sequence when adjoining ranges are coalesced without gaps. -/
+theorem coalesce_records {α : Type} (left right : List α) (encode : α → List UInt8) :
+    (left ++ right).flatMap encode = left.flatMap encode ++ right.flatMap encode := by
+  simp
+
+def packetRoom (reliable tail : Nat) := 1400 - (21 + 9 + reliable + tail)
+
+theorem with_headers_fits (reliable tail records : Nat)
+    (headersFit : 21 + 9 + reliable + tail ≤ 1400)
+    (fits : records ≤ packetRoom reliable tail / 13) :
+    21 + 9 + reliable + tail + 13 * records ≤ 1400 := by
+  unfold packetRoom at fits
+  omega
+
+inductive Frame where
+  | event (bytes : List UInt8)
+  | state (bytes : List UInt8)
+  | tickEnd (bytes : List UInt8)
+  deriving DecidableEq
+
+def snapshot (events states : List (List UInt8)) (tail : List UInt8) : List Frame :=
+  events.map Frame.event ++ states.map Frame.state ++ [Frame.tickEnd tail]
+
+theorem exactly_one_end (events states : List (List UInt8)) (tail : List UInt8) :
+    (snapshot events states tail).filter (fun f => match f with
+      | .tickEnd _ => true | _ => false) = [Frame.tickEnd tail] := by
+  induction events with
+  | cons _ _ ih => simpa [snapshot, List.cons_append] using ih
+  | nil =>
+    induction states with
+    | nil => rfl
+    | cons _ _ ih => simpa [snapshot, List.cons_append] using ih
+
+/-- Slot reuse is safe only under this publication guard or equivalent
+    ownership. IDs here represent distinct live sessions, independent of slot. -/
+def publish (owner current last tick : Nat) := decide (owner = current ∧ last < tick)
+theorem stale_session_blocked (owner current last tick : Nat) (changed : owner ≠ current) :
+    publish owner current last tick = false := by simp [publish, changed]
+theorem publication_advances (owner current last tick : Nat)
+    (ok : publish owner current last tick = true) : last < tick := by
+  have h : owner = current ∧ last < tick := by simpa [publish] using ok
+  exact h.2
+
+def pickStep {α : Type} (full xOnly yOnly stay : α) (valid : α → Bool) : α :=
+  if valid full then full else if valid xOnly then xOnly else if valid yOnly then yOnly else stay
+
+theorem slide_x_precedes_y {α : Type} (full xOnly yOnly stay : α) (valid : α → Bool)
+    (blocked : valid full = false) (xok : valid xOnly = true) :
+    pickStep full xOnly yOnly stay valid = xOnly := by simp [pickStep,blocked,xok]
+
+theorem ack_at_rest {α : Type} (position : α) (seq : Nat) :
+    ((position,seq) : α × Nat).1 = position ∧
+    ((position,seq) : α × Nat).2 = seq := ⟨rfl,rfl⟩
+
+
+/-- Geometry::prepare compares the full ordered rows, including IDs and
+    coordinate bits, before carrying a word revision to its new location. -/
+def newEpoch {α : Type} [DecidableEq α] (before after : α) (old clock : Nat) :=
+  if before = after then old else clock
+
+theorem two_word_guard {α : Type} [DecidableEq α]
+    (a b a' b' : α) (ra rb clock : Nat) (fresh : max ra rb < clock)
+    (hit : max (newEpoch a a' ra clock) (newEpoch b b' rb clock) = max ra rb) :
+    a = a' ∧ b = b' := by
+  by_cases ha : a = a' <;> by_cases hb : b = b'
+  · exact ⟨ha,hb⟩
+  · simp [newEpoch,ha,hb] at hit
+    omega
+  · simp [newEpoch,ha,hb] at hit
+    omega
+  · simp [newEpoch,ha,hb] at hit
+    omega
+
+theorem word_guard_masks {α β κ : Type} [DecidableEq α]
+    (kernel : κ → α → α → β) (viewer : κ) (a b a' b' : α)
+    (ra rb clock : Nat) (fresh : max ra rb < clock)
+    (hit : max (newEpoch a a' ra clock) (newEpoch b b' rb clock) = max ra rb) :
+    kernel viewer a b = kernel viewer a' b' := by
+  obtain ⟨ha,hb⟩ := two_word_guard a b a' b' ra rb clock fresh hit
+  rw [ha,hb]
+
+/-- Per-recipient headers are fresh even when an older frame block is resident.
+    The record bytes are owned by the queued plan until consumption. -/
+def replaceHeader (oldHeader currentHeader payload : List UInt8) :=
+  currentHeader ++ (oldHeader ++ payload).drop oldHeader.length
+
+theorem persistent_frame (oldHeader currentHeader cached current : List UInt8)
+    (validated : cached = current) :
+    replaceHeader oldHeader currentHeader cached = currentHeader ++ current := by
+  simp [replaceHeader,validated]
+
+/-- Ordered scatter iovecs can be combined without changing a datagram's bytes. -/
+def packet (data state records padding tail : List UInt8) : List UInt8 :=
+  data ++ state ++ records ++ padding ++ tail
+
+theorem scatter_packet (data oldState state cached current padding tail : List UInt8)
+    (validated : cached = current) :
+    data ++ replaceHeader oldState state cached ++ padding ++ tail =
+    packet data state current padding tail := by
+  rw [persistent_frame oldState state cached current validated]
+  simp [packet,List.append_assoc]
+
+def consentLayer (layer valid free unlocked : Bool) : Bool :=
+  layer && valid && (free || unlocked)
+
+theorem free_only_account (layer valid free : Bool) :
+    consentLayer layer valid free false = (layer && valid && free) := by
+  cases layer <;> cases valid <;> cases free <;> rfl
+
+/-- Determinism of the seeded generator is sufficient when joins and period
+    broadcasts both read the same oracle; no second RNG consumes the seed. -/
+def periods {α : Type} (advance : α → α) : Nat → α → α
+  | 0, state => state
+  | n+1, state => advance (periods advance n state)
+
+theorem hotspot_same_oracle {α : Type} (advance : α → α) (seed : α) (period : Nat) :
+    periods advance (period+1) seed = advance (periods advance period seed) := rfl
+
+theorem mandatory_near (entry keep due : Bool) (withinEntry : entry = true)
+    (withinKeep : keep = true) (known : Bool) :
+    (transition ⟨true,false,due,true,entry,keep⟩ known).emit = true := by
+  subst entry
+  subst keep
+  cases due <;> cases known <;> rfl
+
+/-- Applying the same loss selection to equal datagrams produces equal
+    observations, including missing unreliable STATE packets. -/
+theorem same_loss_trace {α : Type} (optimized scalar : List α) (h : optimized = scalar)
+    (received : List Nat) :
+    received.filterMap (fun i => optimized[i]?) =
+    received.filterMap (fun i => scalar[i]?) := by rw [h]
+
+theorem future_reliable_waits (expected later : Nat) (future : expected < later) :
+    receive expected later = (expected,false) := by
+  have h : later ≠ expected := by omega
+  simp [receive,h]
+
+theorem retry_delivers_expected (expected : Nat) :
+    receive expected expected = (expected+1,true) := by simp [receive]
+
+/-- A bounded cache can always return its reference implementation. -/
+def fallback {α : Type} (candidate : Option α) (scalar : α) := candidate.getD scalar
+theorem exhaustion_exact {α : Type} (scalar : α) : fallback none scalar = scalar := rfl
+
+theorem wrap_nonzero (cursor : Nat) : 0 < 1 + cursor % 4294967295 := by omega
+
+def nextPos {α : Type} (step : α → α) (p : α) (n : Nat) := periods step n p
+
+theorem sleeping_all_observations {α : Type} (step : α → α) (p : α)
+    (fixed : step p = p) (n : Nat) : nextPos step p n = p := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    change step (nextPos step p n) = p
+    rw [ih,fixed]
+
+/-- SpatialWorkers publishes cumulative offsets. Adjacent offsets give the
+    sizes consumed here. Repeated cuts consume zero jobs. The final worker
+    owns the remainder, including when there is only one worker. -/
+def distribute {α : Type} : List Nat → List α → List (List α)
+  | [], jobs => [jobs]
+  | width :: widths, jobs => jobs.take width :: distribute widths (jobs.drop width)
+
+theorem flatten_workers {α : Type} (widths : List Nat) (jobs : List α) :
+    (distribute widths jobs).flatten = jobs := by
+  induction widths generalizing jobs with
+  | nil => simp [distribute]
+  | cons w ws ih => simp [distribute, ih]
+
+theorem rebalanced_live_jobs {α : Type} (live old newJobs : List α)
+    (oldCuts newCuts : List Nat) (unique : live.Nodup)
+    (oldOrder : old.Perm live) (newOrder : newJobs.Perm live) :
+    ((distribute oldCuts old).flatten).Perm ((distribute newCuts newJobs).flatten) ∧
+    ((distribute newCuts newJobs).flatten).Nodup := by
+  rw [flatten_workers, flatten_workers]
+  exact ⟨oldOrder.trans newOrder.symm, newOrder.symm.nodup_iff.mp unique⟩
+
+/-- UDP frame prefix in little endian. The length counts the opcode and
+    payload. The suffix can contain another frame or datagram padding. -/
+def lengthPrefix (n : Nat) : List Nat := [n % 256, n / 256 % 256]
+def decodeOne : List Nat → Option (List Nat × List Nat)
+  | lo :: hi :: bytes =>
+    let n := lo + 256 * hi
+    if n = 0 ∨ bytes.length < n then none else some (bytes.take n, bytes.drop n)
+  | _ => none
+
+theorem frame_roundtrip (body rest : List Nat) (nonempty : 0 < body.length)
+    (bounded : body.length < 65536) :
+    decodeOne (lengthPrefix body.length ++ body ++ rest) = some (body,rest) := by
+  have size : body.length % 256 + 256 * (body.length / 256 % 256) = body.length := by omega
+  simp [lengthPrefix, decodeOne, size, Nat.ne_of_gt nonempty]
+
+/-- A decoded reliable prefix must match consecutive sequence numbers.
+    A future sequence stays buffered until its gap closes. The bound is
+    the number of available entries plus the current delivered input. -/
+def drainSeq (buffered : Nat → Bool) : Nat → Nat → List Nat
+  | 0, _ => []
+  | fuel+1, expected =>
+    if buffered expected then expected :: drainSeq buffered fuel (expected+1) else []
+
+def consecutive : Nat → Nat → List Nat
+  | _, 0 => []
+  | start, length+1 => start :: consecutive (start+1) length
+
+theorem consecutive_append (start left right : Nat) :
+    consecutive start left ++ consecutive (start+left) right =
+    consecutive start (left+right) := by
+  induction left generalizing start with
+  | zero => simp [consecutive]
+  | succ n ih =>
+    simp only [Nat.succ_add, consecutive, List.cons_append]
+    have shift : start + (n+1) = start+1+n := by omega
+    rw [shift, ih]
+
+theorem drain_sequence (buffered : Nat → Bool) (fuel expected : Nat) :
+    drainSeq buffered fuel expected =
+      consecutive expected (drainSeq buffered fuel expected).length := by
+  induction fuel generalizing expected with
+  | zero => rfl
+  | succ n ih =>
+    cases h : buffered expected with
+    | false => simp [drainSeq,h,consecutive]
+    | true =>
+      simpa [drainSeq,h,consecutive] using congrArg (List.cons expected) (ih (expected+1))
+
+def receiveTrace : List (Nat × (Nat → Bool)) → Nat → List Nat
+  | [], _ => []
+  | (fuel, available) :: rest, expected =>
+    let delivered := drainSeq available fuel expected
+    delivered ++ receiveTrace rest (expected + delivered.length)
+
+theorem trace_contiguous (steps : List (Nat × (Nat → Bool))) (expected : Nat) :
+    receiveTrace steps expected = consecutive expected (receiveTrace steps expected).length := by
+  induction steps generalizing expected with
+  | nil => rfl
+  | cons step rest ih =>
+    obtain ⟨fuel,available⟩ := step
+    let delivered := drainSeq available fuel expected
+    let later := receiveTrace rest (expected + delivered.length)
+    change delivered ++ later = consecutive expected (delivered ++ later).length
+    calc
+      delivered ++ later =
+          consecutive expected delivered.length ++ consecutive (expected + delivered.length) later.length :=
+        (congrArg (fun xs => xs ++ later) (drain_sequence available fuel expected)).trans
+          (congrArg (fun ys => consecutive expected delivered.length ++ ys) (ih (expected+delivered.length)))
+      _ = consecutive expected (delivered.length + later.length) := consecutive_append .. 
+      _ = consecutive expected (delivered ++ later).length := by rw [List.length_append]
+
+end MpfFanout

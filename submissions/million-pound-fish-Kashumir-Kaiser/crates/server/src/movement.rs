@@ -441,6 +441,115 @@ mod tests {
     use super::*;
     use tide::{core::{step_terrain, unit_dir}, rng::SplitMix64};
 
+    fn check_binary32_coordinate(table:&AxisTable,bits:u32){
+        let x=f32::from_bits(bits);
+        let c=cell(x);
+        assert_eq!(table.locate(x),c);
+        assert!(x>=table.lower[c]&&x<table.lower[c+1]);
+        assert!(f64::from(x)>=c as f64*25.-1.);
+        assert!(f64::from(x)<=(c+1) as f64*25.+1.);
+        let low=(x-CERT_DIR_LIMIT*STEP).clamp(0.,SIZE);
+        let high=(x+CERT_DIR_LIMIT*STEP).clamp(0.,SIZE);
+        assert!(low<=x&&x<=high);
+        assert!(f64::from(x)-f64::from(low)<=6.);
+        assert!(f64::from(high)-f64::from(x)<=6.);
+        assert_eq!((x+0.*STEP).clamp(0.,SIZE),x);
+    }
+
+    #[test]
+    fn native_binary32_sampled(){
+        let table=AxisTable::new();
+        for b in (0..=SIZE.to_bits()).step_by(65537){check_binary32_coordinate(&table,b);}
+        check_binary32_coordinate(&table,SIZE.to_bits());
+        for c in 1..GRID{
+            let b=table.lower[c].to_bits();
+            for x in b-32..=b+32{check_binary32_coordinate(&table,x);}
+        }
+        // Numeric bounds deliberately ignore signed-zero representation.
+        // Actual proposal parity is still checked bitwise below.
+        assert_eq!(cell(-0.),0);
+    }
+
+    #[test]
+    #[ignore = "1.176 billion coordinates; run only in release audit"]
+    fn native_binary32_exhaustive(){
+        let table=AxisTable::new();
+        for b in 0..=SIZE.to_bits(){check_binary32_coordinate(&table,b);}
+    }
+
+    #[test]
+    fn exceptional_direction_invalidates_clearance_and_spatial_certificates(){
+        let map=TerrainMap::open();
+        let table=AxisTable::for_map(&map,Movement::Certified);
+        let mut cache=NO_CELL;
+        let first=step_certified(&map,&table,&mut cache,5000.,5000.,1.,0.,0);
+        assert!(cache&0xffff>0);
+        for dir in [(0.,-1.),(CERT_DIR_LIMIT,0.),(-CERT_DIR_LIMIT,CERT_DIR_LIMIT)]{
+            let old=cache;
+            collision_direction_changed(&mut cache,dir);
+            assert_eq!(cache,old);
+        }
+        let invalid=f32::from_bits(CERT_DIR_LIMIT.to_bits()+1);
+        for dir in [(invalid,0.),(0.,-invalid),(f32::MAX,0.)]{
+            cache=123;
+            collision_direction_changed(&mut cache,dir);
+            assert_eq!(cache,NO_CELL);
+            let actual=step_certified(&map,&table,&mut cache,first.0,first.1,dir.0,dir.1,0);
+            let expected=step_terrain(&map,first.0,first.1,dir.0,dir.1,0);
+            assert_eq!((actual.0.to_bits(),actual.1.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
+            assert_eq!(cache&0xffff,0);
+            let key=(cell(first.1)*GRID+cell(first.0)) as u32;
+            assert_eq!(table.spatial_horizon(key,first.0,first.1,dir),0);
+        }
+        assert!(!certifiable_direction((f32::NAN,0.)));
+        assert!(!certifiable_direction((0.,f32::INFINITY)));
+        let mut rng=SplitMix64(0x4543);
+        for _ in 0..100_000{
+            let dir=unit_dir(f32::from_bits(rng.below(u32::MAX)),f32::from_bits(rng.below(u32::MAX)));
+            assert!(certifiable_direction(dir));
+        }
+    }
+
+    #[test]
+    fn clearance_horizon_matches_exact_movement_across_turns_layers_and_resets(){
+        let map=TerrainMap::from_cells((0..GRID*GRID).map(|i|{
+            let (x,y)=(i%GRID,i/GRID);
+            if x==180||(120..145).contains(&y)&&(50..180).contains(&x){3}
+            else if x>370{12}else if y>350{1}else{15}
+        }).collect());
+        let table=AxisTable::for_map(&map,Movement::Certified);
+        let mut rng=SplitMix64(5532);
+        let mut skipped=0;
+        let mut checked=0;
+        for trial in 0..96{
+            let (mut x,mut y)=if trial%3==0{(4000.,5000.)}
+                else{(rng.below(401) as f32*25.,rng.below(401) as f32*25.)};
+            let mut cache=NO_CELL;
+            let mut layer=(trial%4) as u8;
+            for tick in 0..2400{
+                if tick%311==0{layer=(layer+1)%4;}
+                if tick%787==0{
+                    x=rng.below(401) as f32*25.;
+                    y=rng.below(401) as f32*25.;
+                    cache=NO_CELL; // authoritative discontinuity
+                }
+                let (dx,dy)=if tick%29<20{unit_dir(1.,1.)}
+                    else{unit_dir(rng.f64() as f32*2.-1.,rng.f64() as f32*2.-1.)};
+                if cache>>16==u32::from(layer)&&(cache&0xffff)!=0{skipped+=1;}else{checked+=1;}
+                let a=step_certified(&map,&table,&mut cache,x,y,dx,dy,layer);
+                let b=step_terrain(&map,x,y,dx,dy,layer);
+                assert_eq!((a.0.to_bits(),a.1.to_bits()),(b.0.to_bits(),b.1.to_bits()),
+                    "trial={trial} tick={tick} layer={layer} cache={cache}");
+                (x,y)=a;
+            }
+        }
+        assert!(skipped>0&&checked>0);
+        let open=TerrainMap::open();
+        let table=AxisTable::for_map(&open,Movement::Certified);
+        assert!(table.clearance.as_ref().unwrap().safe_steps(5000.,5000.,0)>1000);
+        assert_eq!(table.clearance.as_ref().unwrap().safe_steps(5000.,5000.,1),0);
+    }
+
     #[test]
     fn region_masks_match_reference_even_with_stale_hints_and_partial_edges() {
         let mut rng=SplitMix64(194);

@@ -297,3 +297,23 @@ impl View{
         plans.phases[due].capture(grid,&self.runs,count,candidates);
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn neighborhood_padding_encloses_every_relevant_cell_pair(){
+        // The existing f32 cell proof pads both cell bounds by one.
+        // Along any axis a 155-unit candidate has at most eight
+        // base-cell indices of separation. Coarse invalidation is
+        // deliberately larger, including world-edge clipped blocks.
+        for a in 0..SIDE{
+            for b in 0..SIDE{
+                let (lo,_)=axis_bounds(a.abs_diff(b) as i32);
+                if lo<=155{
+                    assert!((a/4).abs_diff(b/4)<=GUARD);
+                }
+            }
+        }
+    }
+}

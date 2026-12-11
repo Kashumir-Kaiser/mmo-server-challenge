@@ -5524,6 +5524,29 @@ mod packing_tests {
     }
 
     #[test]
+    fn round_drain_waits_for_completion_on_every_lane_and_sender(){
+        use std::cell::Cell;
+        // Simulate independently finishing lanes; repeated checks must
+        // retire only those completed through their captured target.
+        let mut pending=vec![
+            DrainTarget{sender:0,lane:0,target:4},
+            DrainTarget{sender:0,lane:1,target:9},
+            DrainTarget{sender:1,lane:0,target:3},
+        ];
+        let polls=Cell::new([0usize;3]);
+        let notifications=Cell::new([0usize;2]);
+        drain_rounds(&mut pending,|p|{
+            let index=if p.sender==0{p.lane}else{2};
+            let mut n=polls.get();n[index]+=1;polls.set(n);
+            n[index]>=p.target
+        },|sender|{
+            let mut n=notifications.get();n[sender]+=1;notifications.set(n);
+        });
+        assert!(pending.is_empty());
+        assert_eq!(polls.get(),[4,9,3]);
+        assert!(notifications.get().into_iter().all(|n|n>=1&&n<9));
+    }
+    #[test]
     fn ring_wake_gate_handles_publication_before_and_after_arm(){
         // Deterministic race-order cases plus a two-thread handshake.
         let wake=RingWake::default();
@@ -6129,6 +6152,102 @@ mod packing_tests {
                 if step==100{assert!(sessions.get(&reused).is_some(),"exact 5s boundary");}
                 if step==101{assert!(sessions.get(&reused).is_none());}
             }
+        }
+    }
+
+    #[test]
+    fn quiet_certificate_empty_deadline_ack_gap_and_wrap(){
+        let mut q=QuietTx::default();
+        let mut st=SessState{next_seq:7,..Default::default()};
+        assert_eq!(q.resume(1,||panic!("invalid certificate read ACK")),None);
+        q.record(QuietMode::Empty,&st,None,1,true);
+        assert_eq!(q.resume(2,||panic!("empty queue read ACK")),Some(7));
+        assert_eq!(q.resume(4,||0),None); // missing publication
+        let body=Body::copy(&[1,2,3],BodyMode::Inline);
+        st.out_bytes=3;
+        st.out.push_back(RelOut{seq:6,body,sent_tick:10});
+        st.resend.record(10,RESEND_TICKS);
+        q.record(QuietMode::Deadline,&st,Some(6),10,true);
+        assert_eq!(q.resume(11,||6),Some(7));
+        assert_eq!(q.resume(12,||7),None); // ACK changed
+        q.record(QuietMode::Deadline,&st,Some(6),10,true);
+        for tick in 11..15{assert_eq!(q.resume(tick,||6),Some(7));}
+        assert_eq!(q.resume(15,||6),None); // exact resend boundary
+        q.record(QuietMode::Empty,&st,Some(6),10,true);
+        assert_eq!(q.resume(11,||6),None);
+        st.resend.record(20,0);
+        q.record(QuietMode::Deadline,&st,Some(6),20,true);
+        assert_eq!(q.resume(21,||6),None);
+        st.out.clear();st.out_bytes=0;
+        q.record(QuietMode::Empty,&st,None,NEVER,true);
+        assert_eq!(q.resume(0,||panic!("empty queue read ACK")),Some(7));
+        q.invalidate();
+        assert_eq!(q.resume(1,||0),None);
+    }
+
+    #[test]
+    fn quiet_certificate_matches_reference_reliable_queue_under_loss_and_churn(){
+        for mode in [QuietMode::Empty,QuietMode::Deadline]{
+            let mut q=QuietTx::default();
+            let mut a=SessState{next_seq:1,..Default::default()};
+            let mut b=SessState{next_seq:1,..Default::default()};
+            let mut rng=tide::rng::SplitMix64(0x81a4);
+            let mut ack=1;
+            let mut tick=NEVER-100;
+            let mut skipped=0;
+            let mut empty_hits=0;
+            let mut deadline_hits=0;
+            for _ in 0..20_000{
+                tick=tick.wrapping_add(if rng.below(11)==0{2}else{1});
+                if rng.below(6)==0{ack=a.next_seq;}
+                let new=if rng.below(13)==0{rng.below(4)+1}else{0};
+                let mut expected=Vec::new();
+                a.acknowledge_mode(ack,false);
+                for _ in 0..new{
+                    let seq=a.next_seq;a.next_seq+=1;
+                    let bytes=seq.to_le_bytes();
+                    let body=Body::copy(&bytes,BodyMode::Inline);
+                    a.out_bytes+=bytes.len();
+                    a.out.push_back(RelOut{seq,body,sent_tick:NEVER});
+                }
+                let mut wait=RESEND_TICKS;
+                a.out.emit_due(0,tick,true,&mut wait,false,|seq,bytes|expected.push((seq,bytes.to_vec())));
+                a.resend.record(tick,wait);
+                let mut actual=Vec::new();
+                let empty=b.out.is_empty();
+                let hit=if new==0{q.resume(tick,||ack)}else{None};
+                if let Some(next)=hit{
+                    assert_eq!(next,b.next_seq);
+                    assert_eq!(next,a.next_seq);
+                    skipped+=1;
+                    if empty{empty_hits+=1;}else{deadline_hits+=1;}
+                    assert!(b.out.all_quiet(0,tick,false));
+                }else{
+                    q.invalidate();
+                    b.acknowledge_mode(ack,true);
+                    let old_len=b.out.len();
+                    let remaining=b.resend.remaining(tick);
+                    let skip=if remaining>0{old_len}else{0};
+                    let mut wait=if skip>0{remaining}else{RESEND_TICKS};
+                    for _ in 0..new{
+                        let seq=b.next_seq;b.next_seq+=1;
+                        let bytes=seq.to_le_bytes();
+                        let body=Body::copy(&bytes,BodyMode::Inline);
+                        b.out_bytes+=bytes.len();
+                        b.out.push_back(RelOut{seq,body,sent_tick:NEVER});
+                    }
+                    b.out.emit_due(skip,tick,true,&mut wait,false,|seq,bytes|actual.push((seq,bytes.to_vec())));
+                    b.resend.record(tick,wait);
+                    q.record(mode,&b,Some(ack),tick,true);
+                }
+                assert_eq!(expected,actual,"mode={mode:?} tick={tick}");
+                assert_eq!(a.next_seq,b.next_seq);
+                assert_eq!(a.out_bytes,b.out_bytes);
+                assert_eq!(a.out.iter().map(|(s,t,b)|(s,t,b.bytes().to_vec())).collect::<Vec<_>>(),
+                           b.out.iter().map(|(s,t,b)|(s,t,b.bytes().to_vec())).collect::<Vec<_>>());
+            }
+            assert!(skipped>0&&empty_hits>0);
+            if mode==QuietMode::Deadline{assert!(deadline_hits>0);}
         }
     }
 

@@ -2,3 +2,4 @@ target/
 *.log
 results/
 /web/terrain.txt
+__pycache__/

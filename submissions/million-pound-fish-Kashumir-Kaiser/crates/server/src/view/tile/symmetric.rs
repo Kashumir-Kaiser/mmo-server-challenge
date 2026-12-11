@@ -149,3 +149,41 @@ pub(super) fn slice_masks(row:&[MaskWord],offset:usize,len:usize)->(u16,u16){
     let valid=all_lanes(len);
     (outer as u16&valid,entry as u16&valid)
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn tile_symmetric_transpose_matches_lsb_reference(){
+        let mut rng=tide::rng::SplitMix64(77543);
+        for side in [1usize,2,4,8,16,32,64]{
+            for _ in 0..100{
+                let mut rows=[0u64;64];
+                let mut want=[0u64;64];
+                for i in 0..side{
+                    for j in 0..side{
+                        if rng.below(2)==0{rows[i]|=1u64<<j;want[j]|=1u64<<i;}
+                    }
+                }
+                transpose(&mut rows,side);
+                assert_eq!(rows,want,"side={side}");
+            }
+        }
+    }
+    #[test]
+    fn tile_symmetric_mask_slices_cross_word_boundaries(){
+        let row=[MaskWord{outer:0x76f3_b121_5834_120a,entry:0x0441_0020_0004_1000},
+                 MaskWord{outer:0x32aa_67f3_aa55_cc23,entry:0x0020_2001_0005_0021}];
+        for offset in 0..128{
+            for len in 1..=16.min(128-offset){
+                let (mut outer,mut entry)=(0,0);
+                for lane in 0..len{
+                    let i=offset+lane;
+                    outer|=(((row[i/64].outer>>(i%64))&1) as u16)<<lane;
+                    entry|=(((row[i/64].entry>>(i%64))&1) as u16)<<lane;
+                }
+                assert_eq!(slice_masks(&row,offset,len),(outer,entry));
+            }
+        }
+    }
+}

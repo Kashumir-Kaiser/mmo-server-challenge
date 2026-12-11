@@ -218,6 +218,38 @@ pub fn pin(role: Role, index: usize) {
 mod tests {
     use super::*;
     #[test]
+    fn cpu_layout_uses_reported_smt_groups_not_adjacent_numbers(){
+        let allowed=[2,4,6,8,10,12,14,16];
+        let groups=sibling_groups(&allowed,|cpu|Ok(match cpu{
+            2|10=>"2,10,100",4|12=>"4,12",6|14=>"6,14",8|16=>"8,16",
+            _=>unreachable!(),
+        }.into())).unwrap();
+        assert_eq!(groups,vec![vec![2,10],vec![4,12],vec![6,14],vec![8,16]]);
+        let cfg=automatic(&groups,Layout::Physical,1,4,2,1).unwrap();
+        assert_eq!(cfg[0],vec![2,4,6,8]);
+        for cpu in cfg[1..].iter().flatten(){assert!([10,12,14,16].contains(cpu));}
+        let split=automatic(&groups,Layout::Split,1,5,2,1).unwrap();
+        assert_eq!(split[0],vec![2,4,6,10,12]);
+        for cpu in split[1..].iter().flatten(){assert!([8,16].contains(cpu));}
+        assert!(automatic(&groups,Layout::Split,1,7,2,1).is_err());
+        assert!(automatic(&groups,Layout::Split,4,4,2,1).is_err());
+        assert!(sibling_groups(&[2,10],|cpu|Ok(if cpu==2{"2,10"}else{"10"}.into())).is_err());
+        assert_eq!(siblings_in_mask("0-16,1000",&[2,10]).unwrap(),vec![2,10]);
+        assert!(siblings_in_mask("16-0",&allowed).is_err());
+    }
+    #[test]
+    fn cpu_layout_handles_partial_smt_masks_and_oversubscribed_services(){
+        let groups=vec![vec![2],vec![4,12],vec![6,14],vec![16]];
+        assert_eq!(spread(&groups),vec![2,4,6,16,12,14]);
+        let cfg=automatic(&groups,Layout::Physical,1,6,16,2).unwrap();
+        assert_eq!(cfg[0],vec![2,4,6,16,12,14]);
+        assert_eq!(cfg[1].len(),6);
+        assert_eq!(cfg[2].len(),2);
+        assert_eq!(cfg[3].len(),1);
+        assert_eq!(cfg[4].len(),1);
+        assert!(automatic(&groups,Layout::Physical,1,7,2,1).is_err());
+    }
+    #[test]
     fn cpu_lists_respect_noncontiguous_allowed_set() {
         let allowed = [2,3,4,8,11];
         assert_eq!(parse_list("8,2-4,11",&allowed).unwrap(),vec![8,2,3,4,11]);
