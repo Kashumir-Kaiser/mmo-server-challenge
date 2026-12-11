@@ -1715,6 +1715,7 @@ pub struct Grid {
     grouped:GroupGeometry,
     tile_threshold:tile::TileThreshold,
     tile_bulk:tile::BulkMode,
+    tile_bulk_union:tile::BulkUnionMode,
     tile_symmetric:tile::SymMode,
     tile_state_order:tile::StateOrder,
     tile_preparation:tile::Preparation,
