@@ -93,6 +93,7 @@ struct UdpTuning {
     contiguous_send:bool,
     compact_scatter:bool,
     compact_pool:bool,
+    inline_local_pool:bool,
     ack_fast:bool,
     scatter:bool,
     batch_stats:bool,
@@ -207,6 +208,7 @@ impl UdpTuning {
             lazy_queue:flag("TIDE_TX_LAZY_QUEUE"),
             compact_scatter:flag("TIDE_TX_SCATTER_COMPACT"),
             compact_pool:flag("TIDE_TX_SCATTER_POOL"),
+            inline_local_pool:flag("TIDE_TX_INLINE_LOCAL_POOL"),
             ack_fast:flag("TIDE_REL_ACK_FAST"),
             ack_owner:flag("TIDE_REL_ACK_OWNER"),
             ack_clear:flag("TIDE_REL_ACK_CLEAR"),
@@ -3168,6 +3170,13 @@ struct Tx {
 /// Maximum descriptors per sendmmsg and recycling record. Runtime width
 /// defaults to the historical 32; a byte budget may flush earlier.
 const BATCH: usize = 64;
+// The inline producer may have a partially filled batch on every
+// socket. Keep enough empty compact plans for the observed queue
+// footprint, bounded independently of population and port count.
+#[cfg(target_os="linux")]
+fn local_compact_limit(ports:usize,width:usize,inline:bool)->usize{
+    if inline{BATCH.max(ports.clamp(1,32)*width.min(BATCH))}else{BATCH}
+}
 /// UDP GSO allows at most 64 segments (and 64 KB) per message.
 const MAX_SEGS: usize = 40;
 
@@ -3298,6 +3307,9 @@ impl Tx {
             let rounded=SizePool::rounded(need);
             let class=SizePool::capacity_class(rounded);
             if let Some(buf)=class.and_then(|i|self.sizes.take_class(i)){return buf;}
+            // Inline owns every completed buffer locally. No sender
+            // return endpoint or shared recycler can refill this miss.
+            if cfg.inline_local_pool&&async_senders()==0{return Vec::with_capacity(rounded);}
             if self.drain_return(sock){
                 // Returned owners entered the local size classes directly.
             }else if let Some(pool)=self.pool_for(sock).filter(|_|cfg.shared_classes){
@@ -3324,14 +3336,22 @@ impl Tx {
         if tuning().size_classes{self.sizes.give(buf);}
         else if self.pool.len()<256{self.pool.push(buf);}
     }
-    // Inline sends previously discarded compact scatter boxes. Reuse
-    // the same producer-local pool as the asynchronous return path.
+    #[cfg(target_os="linux")]
+    fn keep_local_compact(&mut self,mut plan:Box<scatter::CompactPlan>,limit:usize){
+        plan.reset();
+        if self.compact.len()<limit{self.compact.push(plan);}
+    }
+    // The inline cache owns only reset boxes. A bounded expansion
+    // avoids discarding the excess of multi-port partial batches at
+    // each tick boundary and immediately reallocating the same boxes.
     fn recycle_out(&mut self,buf:PacketBuf){
         #[cfg(target_os="linux")]
         let buf=match buf{
-            PacketBuf::ScatterCompact(mut plan) if tuning().compact_pool=>{
-                plan.reset();
-                if self.compact.len()<BATCH{self.compact.push(plan);}
+            PacketBuf::ScatterCompact(plan) if tuning().compact_pool=>{
+                let cfg=tuning();
+                let limit=local_compact_limit(self.queues.len(),cfg.batch_width,
+                    cfg.inline_local_pool&&async_senders()==0);
+                self.keep_local_compact(plan,limit);
                 return;
             }
             other=>other,
@@ -3340,8 +3360,10 @@ impl Tx {
     }
     #[cfg(target_os="linux")]
     fn compact_plan(&mut self,sock:usize)->Box<scatter::CompactPlan>{
-        if tuning().compact_pool {
-            if self.compact.is_empty()&&!self.drain_return(sock){
+        let cfg=tuning();
+        if cfg.compact_pool {
+            if let Some(plan)=self.compact.pop(){return plan;}
+            if !(cfg.inline_local_pool&&async_senders()==0)&&!self.drain_return(sock){
                 if let Some(pool)=self.pool_for(sock){
                     if let Ok(mut pool)=pool.try_lock(){pool.refill_compact(&mut self.compact);}
                 }
@@ -5647,6 +5669,40 @@ mod packing_tests {
     }
 
     #[cfg(target_os="linux")]
+    #[cfg(target_os="linux")]
+    #[test]
+    fn inline_compact_pool_covers_multi_port_batches_and_releases_owners(){
+        assert_eq!(local_compact_limit(0,64,true),BATCH);
+        assert_eq!(local_compact_limit(16,32,true),512);
+        assert_eq!(local_compact_limit(16,64,true),1024);
+        assert_eq!(local_compact_limit(usize::MAX,usize::MAX,true),2048);
+        assert_eq!(local_compact_limit(16,64,false),BATCH);
+        let rows=Arc::new(vec![[0;13];300]);
+        let runs=[0..300];let tail=[1,0,tide::proto::S_TICK_END];
+        let layout=scatter::Layout::new(300,&runs,&tail).unwrap();
+        let mut tx=Tx::default();
+        let limit=local_compact_limit(16,64,true);
+        let mut live=Vec::new();
+        for _ in 0..limit+17{
+            let mut plan=Box::<scatter::CompactPlan>::default();
+            plan.fill((1,2,3,4),layout,&rows,&runs,&tail);
+            live.push(plan);
+        }
+        assert_eq!(Arc::strong_count(&rows),limit+18);
+        for plan in live{tx.keep_local_compact(plan,limit);}
+        assert_eq!(tx.compact.len(),limit);
+        assert_eq!(Arc::strong_count(&rows),1);
+        let mut plan=tx.compact.pop().unwrap();
+        let ptr=&*plan as *const scatter::CompactPlan;
+        plan.fill((9,8,7,6),layout,&rows,&runs,&tail);
+        let expected=Packer::new(Vec::new(),(9,8,7,6))
+            .finish_tick_mode(&rows,&runs,7,300,&tail,false,false,false).0;
+        assert_eq!(plan.materialize(),expected);
+        tx.keep_local_compact(plan,limit);
+        assert_eq!(Arc::strong_count(&rows),1);
+        assert_eq!(&**tx.compact.last().unwrap() as *const scatter::CompactPlan,ptr);
+    }
+
     #[test]
     fn compact_plan_pool_bounds_and_reuses_boxes_without_snapshot_refs(){
         let mut pool=RecyclePool::new(4096);
