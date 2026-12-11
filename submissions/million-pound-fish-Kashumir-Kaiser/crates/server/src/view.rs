@@ -4017,7 +4017,8 @@ mod tests {
                     assert_eq!(actual,want);
                 }
                 // A changed word must take the ordered reference path.
-                next.insert_word(span-1,0x80);
+                old.insert_word(span-1,0x80);
+                next.insert_word(span-1,0x40);
                 let mut want=Vec::new();let mut actual=Vec::new();
                 old.departures_with(&next,0,&mut want,false);
                 old.departures_equal(&next,0,&mut actual);
