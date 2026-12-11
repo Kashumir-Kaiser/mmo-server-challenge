@@ -62,6 +62,10 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_SHARED_REUSE": "off",
     "TIDE_FANOUT_COUNTERS": "0",
     "TIDE_AOI_HISTORY": "off",
+    "TIDE_TX_BATCH_WIDTH": "32",
+    "TIDE_TX_BATCH_BYTES": "0",
+    "TIDE_TX_INLINE_SNAPSHOT": "off",
+    "TIDE_PORT_COST": "work",
 }
 DEFAULT.update(RESEARCH_DEFAULTS)
 # These are mode selectors, not boolean toggles. Validate before the
@@ -74,6 +78,8 @@ MODE_VALUES = {
     "TIDE_TX_SHARED_REUSE": {"off", "repeat", "persistent"},
     "TIDE_FANOUT_COUNTERS": {"0", "1"},
     "TIDE_AOI_HISTORY": {"off", "survey"},
+    "TIDE_TX_INLINE_SNAPSHOT": {"off", "on"},
+    "TIDE_PORT_COST": {"work", "elapsed"},
     "TIDE_REL_EVENT_MOVE": {"off", "single", "shared"},
     "TIDE_TX_SHARED_STATE": {"off", "copy", "scatter"},
     "TIDE_PIN_LAYOUT": {"off", "physical", "split"},
@@ -87,6 +93,11 @@ MODE_VALUES = {
 }
 
 def validate_mode(key, value):
+    limits = {"TIDE_TX_BATCH_WIDTH": (1, 64), "TIDE_TX_BATCH_BYTES": (0, 4 << 20)}
+    if key in limits:
+        lo, hi = limits[key]
+        if not value.isascii() or not value.isdecimal() or not lo <= int(value) <= hi:
+            raise ValueError(f"{key}={value}: expected integer in {lo}..{hi}")
     if key in MODE_VALUES and value not in MODE_VALUES[key]:
         raise ValueError(f"{key}={value}: expected one of {', '.join(sorted(MODE_VALUES[key]))}")
 
@@ -110,9 +121,29 @@ def load_threshold():
     return pairs, workers, senders
 
 THRESHOLD, THRESHOLD_WORKERS, THRESHOLD_SENDERS = load_threshold()
+# Inline variants retain the same authoritative grid and protocol.
+# Ring-only controls are explicitly disabled to isolate the delivery path.
+INLINE_PORT = {**THRESHOLD, "TIDE_FANOUT": "port-phase",
+               "TIDE_PIN_LAYOUT": "off", "TIDE_TX_RING": "0",
+               "TIDE_TX_QUEUED_SCATTER": "off", "TIDE_TX_TICK_BARRIER": "end",
+               "TIDE_TX_RECYCLE_REVERSE": "0", "TIDE_TX_RING_PUBLISH": "1"}
+INLINE_WIDE = {**INLINE_PORT, "TIDE_TX_BATCH_WIDTH": "64"}
+INLINE_BOUNDED = {**INLINE_WIDE, "TIDE_TX_BATCH_BYTES": "262144"}
+INLINE_MEASURED = {**INLINE_BOUNDED, "TIDE_PORT_COST": "elapsed"}
 PROFILES = {
     "default": {},
     "threshold": THRESHOLD,
+    "threshold-inline": INLINE_PORT,
+    "threshold-inline-wide": INLINE_WIDE,
+    "threshold-inline-bounded": INLINE_BOUNDED,
+    "threshold-inline-measured": INLINE_MEASURED,
+    "threshold-inline-history": {**INLINE_MEASURED, "TIDE_AOI_HISTORY": "survey"},
+    "threshold-inline-snapshot": {**INLINE_MEASURED, "TIDE_TX_INLINE_SNAPSHOT": "on",
+                                  "TIDE_TX_QUEUED_SCATTER": "on"},
+    "threshold-inline-copy": {**INLINE_MEASURED, "TIDE_TX_SHARED_STATE": "copy"},
+    "threshold-async-wide": {**THRESHOLD, "TIDE_TX_BATCH_WIDTH": "64"},
+    "threshold-async-bounded": {**THRESHOLD, "TIDE_TX_BATCH_WIDTH": "64",
+                                "TIDE_TX_BATCH_BYTES": "262144"},
     "threshold-history": {**THRESHOLD, "TIDE_AOI_HISTORY": "survey"},
     "threshold-port-phase": {**THRESHOLD, "TIDE_FANOUT": "port-phase"},
     "threshold-history-port-phase": {**THRESHOLD, "TIDE_AOI_HISTORY": "survey", "TIDE_FANOUT": "port-phase"},
@@ -810,6 +841,15 @@ def self_test():
     assert PROFILES["threshold"] == THRESHOLD
     assert THRESHOLD_WORKERS == 4 and THRESHOLD_SENDERS == 2
     assert THRESHOLD["TIDE_REL_EVENT_MOVE"] == "shared"
+    assert INLINE_MEASURED["TIDE_PORT_COST"] == "elapsed"
+    assert INLINE_MEASURED["TIDE_TX_RING"] == "0"
+    for key, value in (("TIDE_TX_BATCH_WIDTH", "65"), ("TIDE_TX_BATCH_BYTES", "-1")):
+        try:
+            validate_mode(key, value)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid batch setting accepted: {key}")
     try:
         runtime_setting("TIDE_REL_EVENT_MOVE=on")
     except argparse.ArgumentTypeError:
