@@ -958,4 +958,60 @@ theorem port_schedule_preserves_jobs {α : Type} (jobs scheduled : List α)
     (h : scheduled.Perm jobs) (job : α) :
     job ∈ scheduled ↔ job ∈ jobs := h.mem_iff
 
+
+/-- Abstract farthest-prefix scheduler. Each prefix value is accumulated
+    estimated work, not measured CPU time. The native partition_point is
+    required to implement the maximal feasible endpoint contract. -/
+def greedyReach (step : Nat → Nat) (start : Nat) : Nat → Nat
+  | 0 => start
+  | n+1 => step (greedyReach step start n)
+
+/-- After the same number of cuts, the farthest feasible-prefix strategy
+    reaches at least as far as every other feasible ordered partition.
+    This is the key greedy feasibility argument for nonnegative weights. -/
+theorem greedy_prefix_dominates
+    (prefix : Nat → Nat) (mono : ∀ a b, a ≤ b → prefix a ≤ prefix b)
+    (limit : Nat) (step : Nat → Nat)
+    (forward : ∀ a, a ≤ step a)
+    (maximal : ∀ a b, a ≤ b → prefix b ≤ prefix a + limit → b ≤ step a)
+    (cuts : Nat → Nat) (start : cuts 0 = 0)
+    (budget : ∀ n, prefix (cuts (n+1)) ≤ prefix (cuts n) + limit) :
+    ∀ n, cuts n ≤ greedyReach step 0 n := by
+  intro n
+  induction n with
+  | zero => simp [greedyReach, start]
+  | succ n ih =>
+    change cuts (n+1) ≤ step (greedyReach step 0 n)
+    by_cases h : cuts (n+1) ≤ greedyReach step 0 n
+    · exact Nat.le_trans h (forward _)
+    · have hn : greedyReach step 0 n ≤ cuts (n+1) := by omega
+      have hp := mono _ _ ih
+      have hb := budget n
+      exact maximal _ _ hn (by omega)
+
+/-- The first feasible integer capacity is the global minimum when
+    feasibility is monotone. This states the search's postcondition,
+    not a hardware scheduling or Rust binary-search refinement proof. -/
+theorem minimum_from_predecessor
+    (valid : Nat → Prop) (mono : ∀ a b, a ≤ b → valid a → valid b)
+    (best : Nat) (ok : valid best)
+    (reject : 0 < best → ¬ valid (best-1)) :
+    valid best ∧ ∀ k, valid k → best ≤ k := by
+  refine ⟨ok, ?_⟩
+  intro k hk
+  by_contra h
+  have positive : 0 < best := by omega
+  have below : k ≤ best-1 := by omega
+  exact reject positive (mono k (best-1) below hk)
+
+/-- A whole-plan memo is sound only for the identical ordered runs and
+    immutable publication. Per-client headers/tail are built separately.
+    Hash equality alone cannot establish either hypothesis. -/
+theorem publication_memo_bytes
+    (saved requested : List Nat) (oldRows currentRows : Nat → List UInt8)
+    (cached : List UInt8) (stored : cached = body saved oldRows)
+    (sameRuns : saved = requested) (samePublication : oldRows = currentRows) :
+    cached = body requested currentRows := by
+  simpa [sameRuns, samePublication] using stored
+
 end MpfFanout
