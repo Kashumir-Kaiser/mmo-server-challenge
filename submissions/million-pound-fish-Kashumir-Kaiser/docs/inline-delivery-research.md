@@ -5,7 +5,7 @@ Research only; no result claimed. Official 10k hold failed latency (433 ms p99);
 ## Implemented
 
 - Runtime TIDE_TX_BATCH_WIDTH (1..64, default 32); descriptor control and grouped failure boundaries use u64. Storage/recycling ceiling is now 64, including for the 32-entry control. This is not an identical historical binary control.
-- TIDE_TX_BATCH_BYTES (0 disables, up to 4 MiB): flush FIFO prefix before exceeding byte budget, or immediately at count/byte limit. Oversized indivisible message is transmitted alone; no truncation or new drop policy. Scatter bytes conservatively use segment count times DGRAM_MAX, contiguous bytes exact. Grouped async sends honor both limits.
+- TIDE_TX_BATCH_BYTES (0 disables, up to 4 MiB): flush FIFO prefix before exceeding byte budget, or immediately at count/byte limit. Oversized indivisible message is transmitted alone; no truncation or new drop policy. Scatter bytes initially used a conservative segment-count bound; the follow-up below uses exact packed lengths for every representation. Grouped async sends honor both limits.
 - TIDE_TX_INLINE_SNAPSHOT=on with TIDE_TX_QUEUED_SCATTER=on allows existing immutable snapshot ownership and batched scatter in inline mode instead of requiring asynchronous senders. Shared record ownership and fallback remain unchanged.
 - Port flush tolerates an unallocated socket queue (immediate-only send or no queued output).
 - TIDE_PORT_COST=elapsed sorts ports by the previous same-phase measured duration, including synchronous flush, scaled for current population. Cold ports use a 2us/viewer estimate; this is a heuristic, not an optimal schedule theorem. Default work mode remains available.
@@ -98,3 +98,44 @@ python3 tools/bench.py --mode ramp --ramp-start 8000 --count 12000 --step-secs 6
 ~~~
 
 The agent did not run Cargo, Lean, or benchmark commands. No measured performance improvement is claimed.
+
+## Follow-up: retained header banks, shared frame allocation reuse, and dense membership fast paths
+
+All new mode selectors default to the historical path.
+
+- `TIDE_TX_HEADER_REUSE=on`: retain initialized compact-plan header arrays in sender-local scratch. Rebuild only live segment rows, copy one full STATE template, patch the per-segment index and partial count, and explicitly rebuild a tail-only row. Existing session/ACK/tick/frontier and reliable fields remain fresh. There are no new unsafe operations or borrowed packet pointers retained across calls. Pair with `TIDE_TX_IOV_REUSE=on` for cross-call retention. At most 64 banks per scratch instance.
+- Byte-budget accounting now reads exact packed length from each scatter representation's existing layout/total, rather than rounding up its last segment. This is an unconditional correction to the opt-in byte-budget path, not a change to the default disabled budget.
+- `TIDE_TX_FRAME_POOL=on`: retain at most 1024 uniquely owned frame allocations per producer, roughly 1.4 MiB of frame payload storage plus owner/metadata overhead. After clearing producer-owned plans, use Arc::get_mut to admit frames to the free pool; any outstanding strong or weak observer prevents recycling. Evicted or invalidated resident frames can also be recycled when exclusively owned. Rewriting replaces the entire meaningful prefix and explicitly zeroes the padding. Original two-hit admission and frame creation bounds still apply. Partial private frames still use the original allocation path. If asynchronous ownership prevents reclamation, allocate normally rather than wait.
+- `TIDE_MEM_CLEAR=adaptive`: for dense membership only, use contiguous zero-fill when at least half the backing words are active; otherwise clear the original active list. The invariant that inactive dense words are already zero gives equivalence. The half-density crossover is an unmeasured heuristic.
+- `TIDE_MEM_DEPARTURES=equal`: for dense sets with at least 16 words and at least half the span active, skip the dense departure walk only on exact full-vector equality. Continue to process sparse IDs. On mismatch or another storage layout, use the existing direct ordered departure path. This is not a change to AOI membership, hysteresis, visibility radius or update cadence.
+
+New tests cover every admitted compact header count with multiple tail sizes and changing header fields, reuse of previously longer headers, unique/shared/weak frame ownership, zero padding, outstanding queued plan lifetime, and dense membership reset/departure equivalence. The added Lean lemmas model the active header byte selection, prefix/padding rewrite, equivalence of sparse and dense reset, and exact dense equality. Rust ownership and the native implementation remain validation obligations.
+
+The sampled udp_plan_sample line includes cumulative per-producer frame_reused_total, frame_allocated_total and frame_free. Do not sum cumulative samples as if they were per-tick deltas. Use separate diagnostic runs; none of these counters establish performance improvement on their own.
+
+### Isolated candidates
+
+| Profile | Change |
+|---|---|
+| threshold-header-reuse | sender header bank |
+| threshold-frame-pool | exclusive frame recycling |
+| threshold-buffer-reuse | both |
+| threshold-mem-clear | adaptive dense reset |
+| threshold-mem-direct-control | direct departures without equality |
+| threshold-mem-equal | direct departures plus equality fast path |
+| threshold-mem-bulk | dense reset and equality |
+| threshold-buffer-memo | both buffer modes and previous memo |
+| threshold-inline-buffer-reuse | both buffer modes on measured inline |
+
+From the submission directory, after pulling and building:
+
+~~~sh
+cargo test --release -p tide-server retained_header_bank
+cargo test --release -p tide-server frame_pool_
+cargo test --release -p tide-server adaptive_dense_clear
+(cd verified && lean Fanout.lean)
+python3 tools/bench.py --mode ramp --ramp-start 8000 --count 12000 --step-secs 60 --judgment-window 45 --seeds 739538577 42 --profiles threshold threshold-header-reuse threshold-frame-pool threshold-buffer-reuse
+python3 tools/bench.py --mode ramp --ramp-start 8000 --count 12000 --step-secs 60 --judgment-window 45 --seeds 739538577 42 --profiles threshold threshold-mem-direct-control threshold-mem-equal threshold-mem-clear threshold-mem-bulk
+~~~
+
+No Cargo, Lean or benchmark execution by the editing agent. No terrain, OPS, deployment profile or referee changes. The new code must be compiled and measured locally before any promotion.
