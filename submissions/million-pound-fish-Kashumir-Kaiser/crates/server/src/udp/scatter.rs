@@ -576,9 +576,13 @@ impl ReliablePlan {
 pub(super) struct InlineSources{
     records:Option<Arc<Vec<[u8;RECORD]>>>,
     prefix:Option<Arc<Vec<u8>>>,
+    pub(super) bodies:shared_state::BodyBank,
 }
 impl InlineSources{
-    pub(super) fn clear(&mut self){self.records=None;self.prefix=None;}
+    pub(super) fn clear(&mut self){
+        debug_assert!(self.bodies.is_empty());
+        self.records=None;self.prefix=None;
+    }
 }
 enum Source<T>{
     Owned(Arc<T>),
@@ -610,7 +614,7 @@ pub(super) struct CompactPlan {
     hdr:(u32,u32,u32,u32),
     layout:Layout,
     records:Option<Source<Vec<[u8;RECORD]>>>,
-    shared:Option<Arc<shared_state::SharedBody>>,
+    shared:Option<shared_state::BodyRef>,
     prefix:Option<(Source<Vec<u8>>,usize,usize)>,
     wide_runs:Vec<(u32,u32)>,
     wire_first:u8,
@@ -651,8 +655,13 @@ impl CompactPlan {
         self.tail_len=tail.len() as u8;
         self.records=Some(Source::acquire(records,sources.map(|s|&mut s.records)));
     }
+    #[cfg(test)]
     pub(super) fn fill_shared(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
                               shared:Arc<shared_state::SharedBody>,tail:&[u8]){
+        self.fill_shared_source(hdr,layout,shared_state::BodyRef::Owned(shared),tail);
+    }
+    pub(super) fn fill_shared_source(&mut self,hdr:(u32,u32,u32,u32),layout:Layout,
+                              shared:shared_state::BodyRef,tail:&[u8]){
         assert!(tail.len()<=QUEUED_TAIL);
         debug_assert!(self.records.is_none()&&self.shared.is_none());
         self.hdr=hdr;self.layout=layout;self.run_count=0;
@@ -690,11 +699,11 @@ impl CompactPlan {
     pub(super) fn fill_group(&mut self,hdr:(u32,u32,u32,u32),group:&ScatterGroup,wire:usize,
         records:&Arc<Vec<[u8;RECORD]>>,tail:&[u8],prefix:Option<(&Arc<Vec<u8>>,usize)>,
         body:Option<Arc<shared_state::SharedBody>>){
-        self.fill_group_in(hdr,group,wire,records,tail,prefix,body,None);
+        self.fill_group_in(hdr,group,wire,records,tail,prefix,body.map(shared_state::BodyRef::Owned),None);
     }
     pub(super) fn fill_group_in(&mut self,hdr:(u32,u32,u32,u32),group:&ScatterGroup,wire:usize,
         records:&Arc<Vec<[u8;RECORD]>>,tail:&[u8],prefix:Option<(&Arc<Vec<u8>>,usize)>,
-        body:Option<Arc<shared_state::SharedBody>>,mut sources:Option<&mut InlineSources>){
+        body:Option<shared_state::BodyRef>,mut sources:Option<&mut InlineSources>){
         debug_assert!(self.records.is_none()&&self.shared.is_none()&&self.prefix.is_none());
         self.hdr=hdr;self.layout=group.layout;
         self.wire_first=group.first as u8;self.wire_count=wire as u8;
@@ -746,7 +755,13 @@ impl CompactPlan {
         self.parts_in(headers,None,emit);
     }
     pub(super) fn parts_in<'a>(&'a self,headers:&'a Plan,sources:Option<&'a InlineSources>,emit:impl FnMut(&'a[u8])){
+        self.parts_with_bodies(headers,sources,sources.map(|s|&s.bodies),emit);
+    }
+    // Body bank is separately injectable for exact cache-eviction tests.
+    fn parts_with_bodies<'a>(&'a self,headers:&'a Plan,sources:Option<&'a InlineSources>,
+        bodies:Option<&'a shared_state::BodyBank>,emit:impl FnMut(&'a[u8])){
         if let Some(shared)=&self.shared{
+            let shared=shared.resolve(bodies);
             if let Some((owner,start,len))=&self.prefix{
                 let mut prefix=&owner.resolve(sources.and_then(|s|s.prefix.as_ref()))[*start..*start+*len];
                 let mut block=0;
@@ -928,7 +943,8 @@ mod tests {
         for (i,group) in groups.groups().iter().enumerate(){
             let body=(i==0&&group.suffix_rows()!=0).then(||shared_state::test_body(&rows,group.runs(),hdr.2,group.suffix_rows(),false));
             let mut plan=CompactPlan::default();
-            plan.fill_group_in(hdr,group,groups.wire,&rows,group.tail(groups.wire,&tail),Some((&prefix,11)),body,Some(&mut sources));
+            plan.fill_group_in(hdr,group,groups.wire,&rows,group.tail(groups.wire,&tail),Some((&prefix,11)),
+                body.map(shared_state::BodyRef::Owned),Some(&mut sources));
             actual.extend_from_slice(&plan.materialize_in(Some(&sources)));
         }
         assert_eq!(actual,expected);
