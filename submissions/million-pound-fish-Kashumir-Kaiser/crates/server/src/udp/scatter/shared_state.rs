@@ -23,6 +23,7 @@ const MAX_SPANS:usize=24;
 const BODY_CAP:usize=DGRAM_MAX-DATA_HDR;
 const MAX_REPEAT_RUNS:usize=128;
 const MEMO_SLOTS:usize=256;
+const MAX_RECYCLED_FRAMES:usize=BLOCK_SLOTS;
 
 // Bound the memo independently of population. Only a fully owned
 // scatter body can be admitted, and exact runs are checked on every hit.
@@ -129,14 +130,21 @@ struct FrameBlock{bytes:[u8;BODY_CAP],len:usize}
 impl FrameBlock{
     fn new(key:&BlockKey,records:&[[u8;RECORD]],tick:u32)->Self{
         let mut block=Self{bytes:[0;BODY_CAP],len:STATE_HEADER};
-        block.bytes[..STATE_HEADER].copy_from_slice(&key.header(tick));
-        key.parts(records,|part|{
-            let end=block.len+part.len();
-            block.bytes[block.len..end].copy_from_slice(part);
-            block.len=end;
-        });
-        debug_assert_eq!(block.len,STATE_HEADER+key.count*RECORD);
+        block.rewrite(key,records,tick);
         block
+    }
+    fn rewrite(&mut self,key:&BlockKey,records:&[[u8;RECORD]],tick:u32){
+        self.len=STATE_HEADER;
+        self.bytes[..STATE_HEADER].copy_from_slice(&key.header(tick));
+        key.parts(records,|part|{
+            let end=self.len+part.len();
+            self.bytes[self.len..end].copy_from_slice(part);
+            self.len=end;
+        });
+        // A partial final STATE can become a full padded segment when
+        // its recipient has a separate TICK_END. Never expose stale bytes.
+        self.bytes[self.len..].fill(0);
+        debug_assert_eq!(self.len,STATE_HEADER+key.count*RECORD);
     }
 
     // A cached block's header may refer to a previous tick. Validate
@@ -152,6 +160,36 @@ impl FrameBlock{
             at = end;
         }
         at == self.len
+    }
+}
+// Cache storage only: never retain an outstanding sender's allocation
+// for mutation. get_mut checks both strong and weak ownership. If a
+// queued plan still owns the frame, dropping our Arc leaves it intact.
+struct FramePool{
+    enabled:bool,
+    free:Vec<Arc<FrameBlock>>,
+}
+impl Default for FramePool{
+    fn default()->Self{
+        let enabled=match std::env::var("TIDE_TX_FRAME_POOL").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TX_FRAME_POOL={v}; use off or on"),
+        };
+        Self{enabled,free:Vec::new()}
+    }
+}
+impl FramePool{
+    fn recycle(&mut self,mut body:Arc<FrameBlock>){
+        if self.enabled&&self.free.len()<MAX_RECYCLED_FRAMES&&Arc::get_mut(&mut body).is_some(){
+            self.free.push(body);
+        }
+    }
+    fn make(&mut self,key:&BlockKey,records:&[[u8;RECORD]],tick:u32)->Arc<FrameBlock>{
+        if let Some(mut body)=self.free.pop(){
+            Arc::get_mut(&mut body).expect("exclusively owned recycled frame").rewrite(key,records,tick);
+            return body;
+        }
+        Arc::new(FrameBlock::new(key,records,tick))
     }
 }
 struct Entry{key:BlockKey,body:Option<Arc<FrameBlock>>,checked:u64}
@@ -185,6 +223,7 @@ struct MemoEntry{hash:u64,count:usize,runs:Vec<Range<usize>>,body:Arc<SharedBody
 pub(in crate::udp) struct Cache{
     stamp:Option<(u32,usize,usize)>,
     entries:Vec<Option<Entry>>,
+    frame_pool:FramePool,
     plans:Vec<Option<PlanEntry>>,
     keys:Vec<BlockKey>,
     new_blocks:usize,
@@ -213,8 +252,9 @@ impl Cache{
     // their own Arcs, so clearing a tick cannot invalidate queued data.
     pub(in crate::udp) fn end_tick(&mut self){
         if self.stamp.take().is_none(){return;}
+        // Release producer-owned complete plans first so unshared frame
+        // allocations can become uniquely owned before recycling.
         if self.reuse!=ReuseMode::Persistent{
-            for entry in &mut self.entries{*entry=None;}
             for plan in &mut self.plans{*plan=None;}
         }
         self.clear_repeat();
@@ -222,6 +262,11 @@ impl Cache{
         // next publication. The whole-plan memo never crosses a stamp.
         for entry in &mut self.memo{*entry=None;}
         self.memo_key=None;self.memo_hit=false;
+        if self.reuse!=ReuseMode::Persistent{
+            for entry in &mut self.entries{
+                if let Some(body)=entry.take().and_then(|e|e.body){self.frame_pool.recycle(body);}
+            }
+        }
         self.private_blocks=0;
         self.keys.clear();self.new_blocks=0;self.new_plans=0;
     }
@@ -277,7 +322,7 @@ impl Cache{
                         if !body.payload_matches(&key,records){
                             // Outstanding plans own the old block; never
                             // rewrite it, even if a new tick uses this key.
-                            entry.body=None;
+                            if let Some(body)=entry.body.take(){self.frame_pool.recycle(body);}
                         }else{
                             #[cfg(test)]
                             {self.persistent_hits+=1;}
@@ -288,12 +333,13 @@ impl Cache{
                 // Two-hit admission: do not copy cold one-off blocks
                 // merely to populate the cache.
                 if entry.body.is_none()&&self.new_blocks<MAX_NEW_BLOCKS{
-                    entry.body=Some(Arc::new(FrameBlock::new(&key,records,tick)));
+                    entry.body=Some(self.frame_pool.make(&key,records,tick));
                     self.new_blocks+=1;
                 }
                 return;
             }
         }
+        if let Some(body)=slot.take().and_then(|e|e.body){self.frame_pool.recycle(body);}
         *slot=Some(Entry{key,body:None,checked:self.epoch});
     }
     pub(in crate::udp) fn prepare(&mut self,records:&[[u8;RECORD]],runs:&[Range<usize>],
@@ -540,6 +586,67 @@ mod tests{
         cache.end_tick();
         assert!(!cache.prepare(&records,&a,2,count));
         assert_eq!(cache.repeated,1);
+    }
+
+    #[test]
+    fn frame_pool_reuses_unique_storage_and_zeroes_padding(){
+        let rows:Vec<[u8;RECORD]>=(0..FIT+2).map(|i|[(i%251+1) as u8;RECORD]).collect();
+        let mut full=BlockKey::default();full.push(0,FIT).unwrap();full.finish();
+        let mut small=BlockKey::default();small.push(1,1).unwrap();small.finish();
+        let mut pool=FramePool{enabled:true,free:Vec::new()};
+        let frame=pool.make(&full,&rows,1);
+        let ptr=Arc::as_ptr(&frame);
+        pool.recycle(frame);
+        assert_eq!(pool.free.len(),1);
+        let mut frame=pool.make(&small,&rows,2);
+        assert_eq!(Arc::as_ptr(&frame),ptr);
+        let want=FrameBlock::new(&small,&rows,2);
+        assert_eq!(frame.len,want.len);
+        assert_eq!(frame.bytes,want.bytes);
+        assert!(frame.bytes[frame.len..].iter().all(|&b|b==0));
+        // A live queued owner must not enter the mutable free pool.
+        let queued=Arc::clone(&frame);
+        pool.recycle(frame);
+        assert!(pool.free.is_empty());
+        frame=pool.make(&full,&rows,3);
+        assert!(!Arc::ptr_eq(&frame,&queued));
+        assert_eq!(queued.bytes,want.bytes);
+        pool.recycle(frame);
+        // A weak observer is also sufficient to reject recycling.
+        let frame=pool.make(&small,&rows,4);
+        let weak=Arc::downgrade(&frame);
+        pool.recycle(frame);
+        assert!(pool.free.is_empty());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn frame_pool_publication_cleanup_preserves_outstanding_plan(){
+        let mut rows:Vec<[u8;RECORD]>=(0..4*FIT).map(|i|[i as u8;RECORD]).collect();
+        let runs=[0..3*FIT];let count=3*FIT;
+        let mut cache=Cache{reuse:ReuseMode::Off,partial:PartialScatter(false),
+            memo_mode:MemoMode(false),frame_pool:FramePool{enabled:true,free:Vec::new()},..Cache::default()};
+        let h=(1,2,3,4);let t=tail(h.2,5);
+        let layout=Layout::for_count(count,&t).unwrap();
+        assert!(!cache.prepare(&rows,&runs,h.2,count));
+        assert!(cache.prepare(&rows,&runs,h.2,count));
+        let mut queued=CompactPlan::default();
+        queued.fill_shared(h,layout,cache.plan().unwrap(),&t);
+        let expected=queued.materialize();
+        cache.end_tick();
+        assert!(cache.frame_pool.free.is_empty());
+        rows[0][0]^=1;
+        let h2=(6,7,4,8);let t2=tail(h2.2,9);
+        assert!(!cache.prepare(&rows,&runs,h2.2,count));
+        assert!(cache.prepare(&rows,&runs,h2.2,count));
+        let mut current=CompactPlan::default();
+        current.fill_shared(h2,layout,cache.plan().unwrap(),&t2);
+        assert_eq!(current.materialize(),reference(&rows,&runs,h2,&t2).0);
+        assert_eq!(queued.materialize(),expected);
+        drop(current);
+        cache.end_tick();
+        assert_eq!(cache.frame_pool.free.len(),3);
+        assert_eq!(queued.materialize(),expected);
     }
 
     #[test]
