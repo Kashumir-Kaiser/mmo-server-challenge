@@ -1268,6 +1268,7 @@ static RING_SENDERS:OnceLock<Vec<RingSender>>=OnceLock::new();
 fn async_senders()->usize {
     RING_SENDERS.get().map(|v|v.len()).or_else(||SENDERS.get().map(|v|v.len())).unwrap_or(0)
 }
+pub(crate) fn inline_fanout_available()->bool{async_senders()==0}
 
 // Recycling is optional caching, not delivery. A failed try_lock
 // discards only ownership of an already-processed allocation; the
