@@ -1185,4 +1185,21 @@ theorem weighted_remaining_progress (start stop : Nat) (live : start < stop) :
 theorem spatial_phase_repeat (tick : Nat) :
     (tick + 4) % 4 = tick % 4 := by omega
 
+/-- A pure grouping function may reuse its result only after all
+    shape inputs agree. Current payload bytes and recipient headers
+    are not part of the cached shape. -/
+theorem group_shape_reuse_exact {R S : Type}
+    (group : Nat → Nat → Nat → Nat → List R → S)
+    (oldCount newCount oldRows newRows oldPrefix newPrefix oldTail newTail : Nat)
+    (oldRuns newRuns : List R)
+    (hc : oldCount = newCount) (hr : oldRows = newRows)
+    (hp : oldPrefix = newPrefix) (ht : oldTail = newTail)
+    (hs : oldRuns = newRuns) :
+    group oldCount oldRows oldPrefix oldTail oldRuns =
+      group newCount newRows newPrefix newTail newRuns := by
+  rw [hc, hr, hp, ht, hs]
+
+theorem recycled_run_storage_exact {R : Type} (old fresh : List R) :
+    old.take 0 ++ fresh = fresh := by simp
+
 end MpfFanout
