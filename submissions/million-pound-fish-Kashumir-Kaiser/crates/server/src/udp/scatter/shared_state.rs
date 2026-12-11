@@ -22,6 +22,30 @@ impl Default for PartialScatter {
 const MAX_SPANS:usize=24;
 const BODY_CAP:usize=DGRAM_MAX-DATA_HDR;
 const MAX_REPEAT_RUNS:usize=128;
+const MEMO_SLOTS:usize=256;
+
+// Bound the memo independently of population. Only a fully owned
+// scatter body can be admitted, and exact runs are checked on every hit.
+struct MemoMode(bool);
+impl Default for MemoMode{
+    fn default()->Self{
+        let on=match std::env::var("TIDE_TX_PLAN_MEMO").as_deref().unwrap_or("off"){
+            "off"=>false,"on"=>true,
+            v=>panic!("unknown TIDE_TX_PLAN_MEMO={v}; use off or on"),
+        };
+        Self(on&&Mode::configured()==Mode::Scatter)
+    }
+}
+fn memo_hash(runs:&[Range<usize>],count:usize)->u64{
+    let mut h=count as u64;
+    for run in runs{
+        h=(h^run.start as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h=(h^run.end as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h^=h>>31;
+    }
+    h
+}
+fn memo_slot(hash:u64)->usize{hash as usize&(MEMO_SLOTS-1)}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(in crate::udp) enum Mode{Off,Copy,Scatter}
@@ -155,6 +179,7 @@ impl SharedBody{
     }
 }
 struct PlanEntry{hash:u64,body:Arc<SharedBody>}
+struct MemoEntry{hash:u64,count:usize,runs:Vec<Range<usize>>,body:Arc<SharedBody>}
 
 #[derive(Default)]
 pub(in crate::udp) struct Cache{
@@ -171,6 +196,10 @@ pub(in crate::udp) struct Cache{
     last_runs:Vec<Range<usize>>,
     last_count:Option<usize>,
     last_plan:Option<Arc<SharedBody>>,
+    memo_mode:MemoMode,
+    memo:Vec<Option<MemoEntry>>,
+    memo_key:Option<u64>,
+    memo_hit:bool,
     #[cfg(test)]
     repeated:usize,
     #[cfg(test)]
@@ -189,6 +218,10 @@ impl Cache{
             for plan in &mut self.plans{*plan=None;}
         }
         self.clear_repeat();
+        // Even persistent block reuse must revalidate payloads in the
+        // next publication. The whole-plan memo never crosses a stamp.
+        for entry in &mut self.memo{*entry=None;}
+        self.memo_key=None;self.memo_hit=false;
         self.private_blocks=0;
         self.keys.clear();self.new_blocks=0;self.new_plans=0;
     }
@@ -202,6 +235,7 @@ impl Cache{
         }
         self.entries.resize_with(BLOCK_SLOTS,||None);
         self.plans.resize_with(PLAN_SLOTS,||None);
+        if self.memo_mode.0{self.memo.resize_with(MEMO_SLOTS,||None);}
     }
     // Split the exact ordered record stream at the reference packet
     // boundaries. Coalesce adjacent pieces, including empty-run gaps.
@@ -265,6 +299,23 @@ impl Cache{
     pub(in crate::udp) fn prepare(&mut self,records:&[[u8;RECORD]],runs:&[Range<usize>],
                                   tick:u32,count:usize)->bool{
         self.begin(tick,records);
+        self.memo_hit=false;self.memo_key=None;
+        if self.memo_mode.0&&runs.len()<=MAX_REPEAT_RUNS{
+            let hash=memo_hash(runs,count);
+            self.memo_key=Some(hash);
+            let hit=self.memo[memo_slot(hash)].as_ref().filter(|entry|
+                entry.hash==hash&&entry.count==count&&entry.runs.as_slice()==runs)
+                .map(|entry|Arc::clone(&entry.body));
+            if let Some(body)=hit{
+                // No frame-boundary reconstruction, block hashing or
+                // bank lookup. Arc owners survive direct-map eviction.
+                self.clear_repeat();
+                self.keys.clear();
+                self.last_plan=Some(body);
+                self.memo_hit=true;
+                return true;
+            }
+        }
         if self.reuse!=ReuseMode::Off{
             // Adjacent viewers frequently share the complete ordered
             // visibility stream. Reuse only after exact run equality
@@ -308,6 +359,10 @@ impl Cache{
         ready
     }
     pub(in crate::udp) fn sampled_blocks(&self) -> (usize,usize,usize) {
+        if self.memo_hit{
+            let n=self.last_plan.as_ref().expect("memo owns plan").blocks.len();
+            return (n,n,self.private_blocks);
+        }
         let hits = self.keys.iter().filter(|k| self.find(k).is_some()).count();
         (hits, self.keys.len(), self.private_blocks)
     }
@@ -339,11 +394,39 @@ impl Cache{
         if self.last_count.is_some(){self.last_plan=Some(Arc::clone(&body));}
         Some(body)
     }
+    // Publish only after the ordinary planner has produced a complete
+    // owned body, outside the session lock. A hit already owns it.
+    pub(in crate::udp) fn plan_for(&mut self,runs:&[Range<usize>],count:usize)->Option<Arc<SharedBody>>{
+        let body=self.plan()?;
+        if let Some(hash)=self.memo_key.filter(|_|!self.memo_hit){
+            debug_assert_eq!(hash,memo_hash(runs,count));
+            debug_assert!(runs.len()<=MAX_REPEAT_RUNS);
+            let slot=&mut self.memo[memo_slot(hash)];
+            if let Some(entry)=slot.as_mut(){
+                // Reuse the bounded run allocation on a slot replacement.
+                entry.hash=hash;entry.count=count;entry.runs.clear();
+                entry.runs.extend_from_slice(runs);entry.body=Arc::clone(&body);
+            }else{
+                *slot=Some(MemoEntry{hash,count,runs:runs.to_vec(),body:Arc::clone(&body)});
+            }
+        }
+        Some(body)
+    }
     // Contiguous A/B backend. A partially shared view copies its cached
     // frames as single spans, and writes uncached frames straight from
     // the authoritative rows. Never materialize a cold frame twice.
     pub(in crate::udp) fn copy_into(&self,mut buf:Vec<u8>,hdr:(u32,u32,u32,u32),layout:Layout,
                                    records:&[[u8;RECORD]],tail:&[u8])->Vec<u8>{
+        // A memo hit is only selected by the scatter backend. Keep the
+        // contiguous fallback total as well, with fresh per-client headers.
+        if self.memo_hit{
+            let body=self.last_plan.as_ref().expect("memo owns plan");
+            let headers=if body.fresh_headers(){Plan::from_layout(hdr,layout)}else{Plan::data_only(hdr,layout)};
+            buf.clear();buf.reserve(layout.total);
+            body.parts(&headers,tail,|part|buf.extend_from_slice(part));
+            debug_assert_eq!(buf.len(),layout.total);
+            return buf;
+        }
         let mut header=[0u8;DATA_HDR];
         let (session,ack,tick,rel_next)=hdr;
         header[0]=K_DATA;header[1..5].copy_from_slice(&session.to_le_bytes());
@@ -456,6 +539,57 @@ mod tests{
         cache.end_tick();
         assert!(!cache.prepare(&records,&a,2,count));
         assert_eq!(cache.repeated,1);
+    }
+
+    #[test]
+    fn nonconsecutive_plan_memo_is_exact_and_publication_local(){
+        let mut records:Vec<[u8;RECORD]>=(0..2000usize).map(|i|
+            std::array::from_fn(|j|((i*11+j*19)%253) as u8)).collect();
+        let mut cache=Cache{reuse:ReuseMode::Off,memo_mode:MemoMode(true),..Cache::default()};
+        let a=[0..2*FIT,3*FIT..4*FIT];
+        let b=[3*FIT..4*FIT,0..2*FIT];
+        let count=3*FIT;
+        let h=(17,19,42,23);let t=tail(h.2,99);
+        let layout=Layout::for_count(count,&t).unwrap();
+        assert!(!cache.prepare(&records,&a,h.2,count));
+        assert!(cache.prepare(&records,&a,h.2,count));
+        let first=cache.plan_for(&a,count).unwrap();
+        assert!(cache.prepare(&records,&b,h.2,count));
+        assert!(!cache.memo_hit);
+        // The same blocks in a different order are a different body.
+        let second=cache.plan_for(&b,count).unwrap();
+        assert!(!Arc::ptr_eq(&first,&second));
+        // Reinstall a if the two memo slots collided; then simulate a
+        // nonconsecutive lookup without depending on hash distribution.
+        let hash=memo_hash(&a,count);
+        if memo_slot(hash)==memo_slot(memo_hash(&b,count)){
+            cache.memo[memo_slot(hash)]=Some(MemoEntry{hash,count,runs:a.to_vec(),body:Arc::clone(&first)});
+        }
+        assert!(cache.prepare(&records,&a,h.2,count));
+        assert!(cache.memo_hit&&cache.keys.is_empty());
+        assert!(Arc::ptr_eq(&first,&cache.plan_for(&a,count).unwrap()));
+        let old=reference(&records,&a,h,&t);
+        assert_eq!(cache.copy_into(Vec::new(),h,layout,&records,&t),old.0);
+        // Force a matching hash with the wrong ordered run list.
+        cache.memo[memo_slot(hash)]=Some(MemoEntry{hash,count,runs:b.to_vec(),body:second});
+        assert!(cache.prepare(&records,&a,h.2,count));
+        assert!(!cache.memo_hit);
+        let again=cache.plan_for(&a,count).unwrap();
+        let mut queued=CompactPlan::default();
+        queued.fill_shared(h,layout,again,&t);
+        assert_eq!(queued.materialize(),old.0);
+        // Same allocation and run list, different publication and bytes.
+        records[1][12]^=1;
+        let h2=(71,91,43,32);let t2=tail(h2.2,7);
+        assert!(!cache.prepare(&records,&a,h2.2,count));
+        assert!(!cache.memo_hit);
+        assert!(cache.prepare(&records,&a,h2.2,count));
+        let fresh=cache.plan_for(&a,count).unwrap();
+        assert!(!Arc::ptr_eq(&first,&fresh));
+        let mut now=CompactPlan::default();
+        now.fill_shared(h2,layout,fresh,&t2);
+        assert_eq!(now.materialize(),reference(&records,&a,h2,&t2).0);
+        assert_eq!(queued.materialize(),old.0);
     }
 
     #[test]
