@@ -634,4 +634,63 @@ theorem first_touch_removed_first (self second : Nat) (rest : List Nat)
       some second := by
   simp [List.filter,different]
 
+
+/-! Publication-wide displacement and history-membership refinement.
+The native alignment validates identities before publishing the bitmap.
+Integer bounds here refine the existing guarded shortcut, rather than
+claiming a proof of IEEE arithmetic or the Rust execution. -/
+
+theorem shared_survey_guard (shift viewer : Nat)
+    (shared : shift ≤ 24) (included : viewer ≤ shift) :
+    2 * (shift + viewer) ≤ 99 := by omega
+
+theorem ordinary_survey_axis_budget (age subject viewer : Nat)
+    (cadence : age ≤ 3) (s : subject ≤ 6 * age)
+    (v : viewer ≤ 6 * age) :
+    2 * (subject + viewer) ≤ 72 := by omega
+
+structure HistoryMember where
+  base : Bool
+  fresh : Bool
+  deriving DecidableEq
+
+def HistoryMember.known (s : HistoryMember) : Bool := s.base || s.fresh
+
+def historyStep (s : HistoryMember) (event : Bool × Bool) : HistoryMember :=
+  if event.1 then ⟨event.2,false⟩
+  else ⟨s.base,s.fresh || (event.2 && !s.base)⟩
+
+def referenceHistoryStep (known : Bool) (event : Bool × Bool) : Bool :=
+  if event.1 then event.2 else known || event.2
+
+theorem history_step_refines (s : HistoryMember) (event : Bool × Bool) :
+    (historyStep s event).known = referenceHistoryStep s.known event := by
+  rcases s with ⟨base,fresh⟩
+  rcases event with ⟨full,current⟩
+  cases base <;> cases fresh <;> cases full <;> cases current <;> decide
+
+theorem history_trace_refines (events : List (Bool × Bool)) (s : HistoryMember) :
+    (events.foldl historyStep s).known =
+      events.foldl referenceHistoryStep s.known := by
+  induction events generalizing s with
+  | nil => rfl
+  | cons e es ih =>
+    simp only [List.foldl_cons]
+    rw [ih, history_step_refines]
+
+theorem history_exact_enter (s : HistoryMember) (current : Bool) :
+    surveyEnter s.base s.fresh current = (current && !s.known) := rfl
+
+theorem history_full_departure (s : HistoryMember) (current : Bool) :
+    surveyLeave s.base s.fresh current =
+      (s.known && !(historyStep s (true,current)).known) := by
+  rcases s with ⟨base,fresh⟩
+  cases base <;> cases fresh <;> cases current <;> decide
+
+theorem surviving_near_known (survives oldVisible currentNear : Bool)
+    (certificate : survives = true → currentNear = true → oldVisible = true)
+    (absent : survives = false → oldVisible = false) :
+    (currentNear && oldVisible) = (currentNear && survives) := by
+  cases survives <;> cases currentNear <;> cases oldVisible <;> simp_all
+
 end MpfFanout
