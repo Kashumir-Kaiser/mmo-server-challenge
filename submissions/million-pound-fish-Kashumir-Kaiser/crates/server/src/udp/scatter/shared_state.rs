@@ -26,6 +26,8 @@ const MEMO_SLOTS:usize=256;
 const MAX_RECYCLED_FRAMES:usize=BLOCK_SLOTS;
 const MAX_RECYCLED_BODIES:usize=MAX_NEW_PLANS;
 const MAX_RECYCLED_BODY_CAPACITY:usize=2*MAX_SEGS;
+// Current-tick construction budget plus preexisting persistent plan slots.
+const MAX_INLINE_BODIES:usize=MAX_NEW_PLANS+PLAN_SLOTS;
 
 // Fixed bitmap avoids allocation, sorting and duplicate indices. Its
 // ascending set-bit iteration preserves the original recycle order.
@@ -291,6 +293,80 @@ impl SharedBody{
             if i+1==headers.segs{emit(tail);}
         }
     }
+}
+// A synchronous queue can share one immutable owner per distinct body.
+// A token is an index plus allocation identity, not an unsafe pointer.
+// Keeping an Arc in the bank prevents allocator address reuse even after
+// every direct-map/cache entry referring to that body has been evicted.
+pub(in crate::udp) enum BodyRef{
+    Owned(Arc<SharedBody>),
+    Local{index:usize,identity:usize,fresh_headers:bool},
+}
+impl BodyRef{
+    pub(in crate::udp) fn fresh_headers(&self)->bool{
+        match self{
+            Self::Owned(body)=>body.fresh_headers(),
+            Self::Local{fresh_headers,..}=>*fresh_headers,
+        }
+    }
+    pub(in crate::udp) fn resolve<'a>(&'a self,bank:Option<&'a BodyBank>)->&'a SharedBody{
+        match self{
+            Self::Owned(body)=>body,
+            Self::Local{index,identity,fresh_headers}=>{
+                let body=&bank.expect("live inline body bank").owners[*index];
+                assert_eq!(Arc::as_ptr(body) as usize,*identity,"inline shared body identity");
+                debug_assert_eq!(body.fresh_headers(),*fresh_headers);
+                body
+            }
+        }
+    }
+}
+#[derive(Default)]
+pub(in crate::udp) struct BodyBank{
+    owners:Vec<Arc<SharedBody>>,
+    // Exact allocation identity; a hit is checked against the actual
+    // retained owner. Consecutive hits avoid even the directory lookup.
+    indices:std::collections::HashMap<usize,usize>,
+    last:Option<(usize,usize)>,
+}
+impl BodyBank{
+    fn lookup(&mut self,identity:usize)->Option<usize>{
+        if let Some((saved,index))=self.last{
+            if saved==identity{return Some(index);}
+        }
+        let index=*self.indices.get(&identity)?;
+        self.last=Some((identity,index));
+        Some(index)
+    }
+    fn token(&self,index:usize,identity:usize)->BodyRef{
+        let body=&self.owners[index];
+        debug_assert_eq!(Arc::as_ptr(body) as usize,identity);
+        BodyRef::Local{index,identity,fresh_headers:body.fresh_headers()}
+    }
+    fn insert(&mut self,body:Arc<SharedBody>,identity:usize)->BodyRef{
+        debug_assert!(self.owners.len()<MAX_INLINE_BODIES);
+        let index=self.owners.len();
+        self.owners.push(body);
+        debug_assert!(!self.indices.contains_key(&identity));
+        self.indices.insert(identity,index);
+        self.last=Some((identity,index));
+        self.token(index,identity)
+    }
+    fn acquire(&mut self,body:&Arc<SharedBody>)->BodyRef{
+        let identity=Arc::as_ptr(body) as usize;
+        if let Some(index)=self.lookup(identity){return self.token(index,identity);}
+        if self.owners.len()>=MAX_INLINE_BODIES{return BodyRef::Owned(Arc::clone(body));}
+        self.insert(Arc::clone(body),identity)
+    }
+    fn adopt(&mut self,body:Arc<SharedBody>)->BodyRef{
+        let identity=Arc::as_ptr(&body) as usize;
+        if let Some(index)=self.lookup(identity){return self.token(index,identity);}
+        if self.owners.len()>=MAX_INLINE_BODIES{return BodyRef::Owned(body);}
+        self.insert(body,identity)
+    }
+    pub(in crate::udp) fn is_empty(&self)->bool{self.owners.is_empty()}
+    #[cfg(test)]
+    pub(in crate::udp) fn test_adopt(&mut self,body:Arc<SharedBody>)->BodyRef{self.adopt(body)}
 }
 // Retain only empty, uniquely owned wrappers and block-vector capacity.
 // No plan in this free list may retain a publication or a frame owner.
@@ -698,6 +774,25 @@ impl Cache{
         }
         Some(body)
     }
+    // The hot exact-repeat/memo-hit path already owns a complete plan.
+    // Avoid plan()'s Arc clone entirely when no memo insertion is due.
+    // Misses retain the reference planner and move its returned owner
+    // into the bank, rather than incrementing ownership a second time.
+    pub(in crate::udp) fn plan_source(&mut self,runs:&[Range<usize>],count:usize,
+        bank:Option<&mut BodyBank>)->Option<BodyRef>{
+        let Some(bank)=bank else{return self.plan_for(runs,count).map(BodyRef::Owned);};
+        if (self.memo_hit||self.memo_key.is_none())&&self.last_plan.is_some(){
+            return Some(bank.acquire(self.last_plan.as_ref().unwrap()));
+        }
+        self.plan_for(runs,count).map(|body|bank.adopt(body))
+    }
+    // Called only after all synchronous queues are drained. An evicted
+    // body may now be uniquely owned and eligible for the existing pool.
+    // Remaining cache references are released by ordinary end_tick().
+    pub(in crate::udp) fn release_inline_bodies(&mut self,bank:&mut BodyBank){
+        bank.last=None;bank.indices.clear();
+        for body in bank.owners.drain(..){self.release_body(body);}
+    }
     // Contiguous A/B backend. A partially shared view copies its cached
     // frames as single spans, and writes uncached frames straight from
     // the authoritative rows. Never materialize a cold frame twice.
@@ -1003,6 +1098,76 @@ mod tests{
         cache.end_tick();
         assert_eq!(cache.frame_pool.free.len(),3);
         assert_eq!(queued.materialize(),expected);
+    }
+
+    #[test]
+    fn inline_shared_body_bank_avoids_per_plan_owners_and_survives_eviction(){
+        let rows:Vec<[u8;RECORD]>=(0..8*FIT).map(|i|[i as u8;RECORD]).collect();
+        let runs=[0..3*FIT];let count=3*FIT;
+        let mut cache=Cache{reuse:ReuseMode::Repeat,partial:PartialScatter(false),
+            memo_mode:MemoMode(true),hot_reuse:HotReuse(true),
+            body_pool:BodyPool{enabled:true,free:Vec::new()},..Cache::default()};
+        let mut bank=BodyBank::default();
+        assert!(!cache.prepare(&rows,&runs,1,count));
+        assert!(cache.prepare(&rows,&runs,1,count));
+        let first=cache.plan_source(&runs,count,Some(&mut bank)).unwrap();
+        assert!(matches!(&first,BodyRef::Local{..}));
+        let ptr=Arc::as_ptr(&bank.owners[0]);
+        let refs=Arc::strong_count(&bank.owners[0]);
+        let mut queued=Vec::new();
+        for i in 0..64u32{
+            assert!(cache.prepare(&rows,&runs,1,count));
+            let body=cache.plan_source(&runs,count,Some(&mut bank)).unwrap();
+            let h=(i+1,2,1,4);let t=tail(h.2,i);
+            let mut plan=CompactPlan::default();
+            plan.fill_shared_source(h,Layout::for_count(count,&t).unwrap(),body,&t);
+            queued.push((plan,reference(&rows,&runs,h,&t).0));
+        }
+        assert_eq!(bank.owners.len(),1);
+        assert_eq!(Arc::strong_count(&bank.owners[0]),refs);
+        // Explicit cache eviction cannot reclaim or overwrite the bank's
+        // retained body, even if a new publication starts before drain.
+        cache.end_tick();
+        assert_eq!(Arc::strong_count(&bank.owners[0]),1);
+        assert_eq!(Arc::as_ptr(&bank.owners[0]),ptr);
+        let next_rows=vec![[99u8;RECORD];rows.len()];
+        assert!(!cache.prepare(&next_rows,&runs,2,count));
+        assert!(cache.prepare(&next_rows,&runs,2,count));
+        let next=cache.plan_source(&runs,count,Some(&mut bank)).unwrap();
+        assert_eq!(bank.owners.len(),2);
+        assert!(!std::ptr::eq(first.resolve(Some(&bank)),next.resolve(Some(&bank))));
+        for (mut plan,expected) in queued{
+            let headers=plan.headers();
+            let mut actual=Vec::new();
+            plan.parts_with_bodies(&headers,None,Some(&bank),|part|actual.extend_from_slice(part));
+            assert_eq!(actual,expected);plan.reset();
+        }
+        drop(first);drop(next);
+        cache.release_inline_bodies(&mut bank);
+        assert!(bank.is_empty()&&bank.indices.is_empty()&&bank.last.is_none());
+        cache.end_tick();
+        assert_eq!(cache.body_pool.free.len(),2);
+    }
+
+    #[test]
+    fn inline_shared_body_bank_capacity_falls_back_to_owned(){
+        let mut bank=BodyBank::default();
+        let mut tokens=Vec::new();
+        for _ in 0..MAX_INLINE_BODIES{
+            let body=Arc::new(SharedBody{blocks:Vec::new(),fresh_headers:true});
+            tokens.push(bank.adopt(body));
+        }
+        let overflow=Arc::new(SharedBody{blocks:Vec::new(),fresh_headers:false});
+        let token=bank.acquire(&overflow);
+        assert!(matches!(&token,BodyRef::Owned(_)));
+        assert_eq!(Arc::strong_count(&overflow),2);
+        let first=Arc::clone(&bank.owners[0]);
+        let again=bank.acquire(&first);
+        assert!(matches!(&again,BodyRef::Local{index:0,..}));
+        assert_eq!(bank.owners.len(),MAX_INLINE_BODIES);
+        assert!(std::ptr::eq(again.resolve(Some(&bank)),first.as_ref()));
+        assert!(!token.resolve(None).fresh_headers());
+        assert!(tokens.iter().all(|token|token.resolve(Some(&bank)).fresh_headers()));
     }
 
     #[test]
