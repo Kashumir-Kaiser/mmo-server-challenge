@@ -86,6 +86,7 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_FRAME_POOL": "off",
     "TIDE_TX_SHARED_BODY_POOL": "off",
     "TIDE_TX_INLINE_LOCAL_POOL": "off",
+    "TIDE_TX_INLINE_OWNER_BANK": "off",
     "TIDE_TX_REL_META_POOL": "off",
     "TIDE_TX_RESOLVE_ONCE": "off",
     "TIDE_TX_CACHE_DIRTY": "off",
@@ -131,6 +132,7 @@ MODE_VALUES = {
     "TIDE_TX_FRAME_POOL": {"off", "on"},
     "TIDE_TX_SHARED_BODY_POOL": {"off", "on"},
     "TIDE_TX_INLINE_LOCAL_POOL": {"off", "on"},
+    "TIDE_TX_INLINE_OWNER_BANK": {"off", "on"},
     "TIDE_TX_REL_META_POOL": {"off", "on"},
     "TIDE_TX_RESOLVE_ONCE": {"off", "on"},
     "TIDE_TX_CACHE_DIRTY": {"off", "on"},
@@ -227,6 +229,7 @@ PROFILES = {
     "threshold-active-no-hot-plan": {**THRESHOLD, "TIDE_TX_PLAN_HOT_REUSE": "off"},
     "threshold-active-no-body-pool": {**THRESHOLD, "TIDE_TX_SHARED_BODY_POOL": "off"},
     "threshold-active-small-inline-pool": {**THRESHOLD, "TIDE_TX_INLINE_LOCAL_POOL": "off"},
+    "threshold-active-no-inline-owner-bank": {**THRESHOLD, "TIDE_TX_INLINE_OWNER_BANK": "off"},
     "threshold-active-old-owner-pools": {**THRESHOLD, "TIDE_TX_SHARED_BODY_POOL": "off", "TIDE_TX_INLINE_LOCAL_POOL": "off"},
     "threshold-active-old-plan-metadata": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off", "TIDE_TX_PLAN_HOT_REUSE": "off"},
     "threshold-active-spatial-only": {**THRESHOLD, "TIDE_FAN_PORT_ADAPTIVE": "off"},
@@ -1019,6 +1022,7 @@ def self_test():
     assert THRESHOLD["TIDE_TX_PLAN_HOT_REUSE"] == "on"
     assert THRESHOLD["TIDE_TX_SHARED_BODY_POOL"] == "on"
     assert THRESHOLD["TIDE_TX_INLINE_LOCAL_POOL"] == "on"
+    assert THRESHOLD["TIDE_TX_INLINE_OWNER_BANK"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_DELTA"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_ADAPTIVE"] == "on"
     assert THRESHOLD["TIDE_FAN_SPATIAL_STEAL"] == "32"
