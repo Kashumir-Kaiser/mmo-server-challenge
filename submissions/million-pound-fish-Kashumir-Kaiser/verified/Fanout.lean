@@ -1325,4 +1325,24 @@ theorem scatter_shared_fragment_bound (segments headers bodies tails : Nat)
     (h : headers ≤ segments) (b : bodies ≤ segments) (t : tails ≤ 1) :
     headers + bodies + tails ≤ 2 * segments + 1 := by omega
 
+/-- A validated prefix and fully refreshed suffix reconstruct exactly
+    the authoritative current publication. No incomplete delta is
+    admitted as a geometry certificate. -/
+theorem dense_suffix_refresh_exact {R : Type}
+    (prefix : Nat) (validated fresh current : Nat → R)
+    (hp : ∀ i, i < prefix → validated i = current i)
+    (hs : ∀ i, prefix ≤ i → fresh i = current i) :
+    (fun i => if i < prefix then validated i else fresh i) = current := by
+  funext i
+  by_cases h : i < prefix
+  · simp [h, hp i h]
+  · simp [h, hs i (Nat.le_of_not_gt h)]
+
+/-- The dense restart used prefix + total row visits; continuation visits
+    the already checked prefix and only the unvisited suffix. -/
+theorem dense_suffix_visit_count (prefix total : Nat)
+    (within : prefix ≤ total) :
+    prefix + (total - prefix) = total ∧
+    total ≤ prefix + total := by omega
+
 end MpfFanout
