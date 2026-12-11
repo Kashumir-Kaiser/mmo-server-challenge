@@ -1228,6 +1228,9 @@ impl World {
                 let candidates = v.build(p, cold, grid, tick);
                 let peer=&cold[i].as_ref().expect("live cold row").shared;
                 let built = sample.then(Instant::now);
+                let shared_prefix=v.common_prefix.and_then(|(key,rows)|
+                    grid.tile_common_prefix(key,tick)
+                        .and_then(|(bytes,count)|(rows==count).then_some(bytes)));
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
@@ -1240,6 +1243,7 @@ impl World {
                         &v.runs,
                         grid.counts_state().then_some(v.state_count),
                         queued_snapshot.as_ref(),
+                        shared_prefix,
                         tick,
                         stats,
                     ),

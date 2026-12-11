@@ -4422,6 +4422,86 @@ impl Packer {
         true
     }
 
+    // Share immutable, current-tick STATE source bytes across clients
+    // whose reliable queues differ. The first N records in runs were
+    // already copied from the identical tile-plan common prefix.
+    // Slice by *record ordinal*, not run count: a private adjacent run
+    // can coalesce with the last shared run.
+    fn state_prefixed(&mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
+                      tick:u32,mut remaining:usize,prefix:&[u8]){
+        let prefix_rows=prefix.len()/13;
+        debug_assert_eq!(prefix.len()%13,0);
+        debug_assert!(prefix_rows<=remaining);
+        let mut spans=runs.iter().cloned().filter(|r|!r.is_empty());
+        let mut next=spans.next();
+        let mut skip=prefix_rows;
+        // Seek only once to the private suffix, however many packets it
+        // takes to send the shared prefix at the recipient's live offsets.
+        while skip!=0{
+            let run=next.as_mut().expect("common STATE run ordinal");
+            let n=skip.min(run.len());
+            run.start+=n;skip-=n;
+            if run.is_empty(){next=spans.next();}
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut matched=0usize;
+            for run in runs{
+                let n=(prefix_rows-matched).min(run.len());
+                if n==0{break;}
+                debug_assert_eq!(
+                    records[run.start..run.start+n].as_flattened(),
+                    &prefix[matched*13..(matched+n)*13],
+                    "common prefix differs from current publication");
+                matched+=n;
+            }
+            debug_assert_eq!(matched,prefix_rows);
+        }
+        let mut common_at=0usize;
+        let mut header=[0u8;9];
+        header[2]=tide::proto::S_STATE;
+        header[3..7].copy_from_slice(&tick.to_le_bytes());
+        while remaining!=0{
+            let capacity=self.room().saturating_sub(9)/13;
+            if capacity==0{self.next();continue;}
+            let count=remaining.min(capacity);
+            header[..2].copy_from_slice(&(7+13*count as u16).to_le_bytes());
+            header[7..9].copy_from_slice(&(count as u16).to_le_bytes());
+            self.buf.reserve(9+13*count);
+            self.buf.extend_from_slice(&header);
+            let common=(prefix_rows-common_at).min(count);
+            if common!=0{
+                self.buf.extend_from_slice(&prefix[common_at*13..(common_at+common)*13]);
+                common_at+=common;
+            }
+            let mut private=count-common;
+            while private!=0{
+                let run=next.as_mut().expect("private STATE run ordinal");
+                let n=private.min(run.len());
+                self.buf.extend_from_slice(records[run.start..run.start+n].as_flattened());
+                run.start+=n;private-=n;
+                if run.is_empty(){next=spans.next();}
+            }
+            remaining-=count;
+        }
+        debug_assert_eq!(common_at,prefix_rows);
+        debug_assert!(next.is_none());
+    }
+
+    fn finish_tick_prefixed(mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
+                   tick:u32,count:usize,tail:&[u8],direct:bool,planned:bool,
+                   prefix:Option<&[u8]>)->(Vec<u8>,usize){
+        // Quiet cases keep their dedicated single/planned/scatter paths.
+        // This is for a true per-recipient reliable prefix only.
+        let Some(prefix)=prefix.filter(|p|p.len()>=64*13&&p.len()%13==0
+            &&p.len()/13<=count&&(self.n!=0||self.segs>1))else{
+            return self.finish_tick(records,runs,tick,count,tail,direct,planned);
+        };
+        self.state_prefixed(records,runs,tick,count,prefix);
+        self.unrel(tail);
+        self.finish()
+    }
+
     fn finish_tick(self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
                    tick:u32,count:usize,tail:&[u8],direct:bool,planned:bool)->(Vec<u8>,usize) {
         self.finish_tick_mode(records,runs,tick,count,tail,direct,planned,tuning().single_pack)
@@ -4479,6 +4559,7 @@ pub(crate) fn send_tick(
     runs: &[std::ops::Range<usize>],
     state_count_hint:Option<usize>,
     queued_snapshot:Option<&Arc<Vec<[u8;13]>>>,
+    common_prefix:Option<&[u8]>,
     tick: u32,
     stats: &NetStats,
 ) -> u64 {
@@ -4684,9 +4765,9 @@ pub(crate) fn send_tick(
         // In the experimental path RX can progress during the large copy.
         let (buf,segs)=if options.early_unlock {
             drop(st);
-            pk.finish_tick(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack)
+            pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix)
         }else{
-            let packed=pk.finish_tick(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack);
+            let packed=pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix);
             drop(st);
             packed
         };

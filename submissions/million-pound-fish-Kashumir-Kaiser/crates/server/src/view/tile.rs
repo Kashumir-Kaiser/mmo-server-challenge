@@ -14,6 +14,10 @@ const MIN_EXACT_VIEWERS:usize=4;
 const MAX_EXACT_PLANS:usize=256;
 const MAX_EXACT_BLOCKS:usize=262_144;
 const MAX_EXACT_OFFSETS:usize=262_144;
+// Prefix bytes are per immutable publication and bounded even for
+// adversarially crowded configurations.
+const MAX_COMMON_PREFIX_BYTES:usize=8*1024*1024;
+const MIN_COMMON_PREFIX_ROWS:usize=64;
 
 pub(super) struct TileThreshold(pub(super) usize);
 impl Default for TileThreshold {
@@ -232,7 +236,11 @@ struct SubjectTile {
 #[derive(Clone,Copy)]
 pub(super) struct TilePair {tile:u32,class:Class}
 #[derive(Clone,Copy)]
-struct TilePlan {key:u32,range:GeometryPlan,extent:ViewerExtent,common_start:usize,common_end:usize}
+struct TilePlan {
+    key:u32,range:GeometryPlan,extent:ViewerExtent,
+    common_start:usize,common_end:usize,
+    prefix_start:usize,prefix_end:usize,prefix_rows:usize,
+}
 // A plan's offset table is one longer than its number of tile pairs.
 // Only mixed pairs have blocks. Coordinates are keyed by their exact f32
 // bit patterns; an occupied cell alone does not establish mask equality.
@@ -250,6 +258,7 @@ pub(super) struct TileCache {
     plans:Vec<TilePlan>,
     pairs:Vec<TilePair>,
     common_runs:Vec<std::ops::Range<usize>>,
+    common_bytes:Vec<u8>,
     subjects:Vec<SubjectTile>,
     // Kept separate so the disabled candidate does not enlarge SubjectTile.
     subject_bins:Vec<Option<Bin>>,
@@ -491,7 +500,7 @@ impl Grid {
             // entry. Clear those keys, including when the next tick is sparse.
             for plan in &c.plans{c.directory[plan.key as usize]=NO_PLAN;}
         }
-        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.symmetric.clear();
+        c.groups.clear();c.plans.clear();c.pairs.clear();c.common_runs.clear();c.common_bytes.clear();c.symmetric.clear();
         c.exact_plans.clear();c.exact_blocks.clear();c.exact_offsets.clear();
         if certified{
             if c.layout_epoch==Some(self.layout_epoch){
@@ -593,9 +602,25 @@ impl Grid {
                     }else{c.common_runs.push(t.start..t.end);}
                 }
             }
+            // Copy the common STATE records once for the publication.
+            // Each viewer may have a different reliable prefix and packet
+            // offset, but its first common_rows STATE ordinals are equal.
+            let prefix_start=c.common_bytes.len();
+            let mut prefix_rows=0usize;
+            if extent.count>=8{
+                let rows=c.common_runs[common_start..].iter().map(|r|r.len()).sum::<usize>();
+                if rows>=MIN_COMMON_PREFIX_ROWS &&
+                    rows<=MAX_COMMON_PREFIX_BYTES.saturating_sub(prefix_start)/13 {
+                    for run in &c.common_runs[common_start..]{
+                        c.common_bytes.extend_from_slice(self.wire[run.clone()].as_flattened());
+                    }
+                    prefix_rows=rows;
+                }
+            }
             c.directory[key as usize]=c.plans.len() as u32;
             c.plans.push(TilePlan{key,range:GeometryPlan{start,end:c.pairs.len(),candidates},extent,
-                common_start,common_end:c.common_runs.len()});
+                common_start,common_end:c.common_runs.len(),
+                prefix_start,prefix_end:c.common_bytes.len(),prefix_rows});
         }
         c.groups.clear();
         self.prepare_exact_tile_masks(&mut c,due);
@@ -618,6 +643,17 @@ impl Grid {
             eprintln!("tile_prep_sample tick={} bin={} us={} eligible={} resolved={} mixed_pair_lanes={}",tick,bin_lookup as u8,start.elapsed().as_micros(),eligible,resolved,mixed_pair_lanes);
         }
         c.tick=Some(tick);self.tiles=c;
+    }
+
+    // The key is resolved after View::build commits a tile plan; callers
+    // additionally validate its exact number of common STATE ordinals.
+    #[inline]
+    pub(crate) fn tile_common_prefix(&self,key:u32,tick:u32)->Option<(&[u8],usize)>{
+        if self.tiles.tick!=Some(tick){return None;}
+        let index=*self.tiles.directory.get(key as usize)? as usize;
+        let plan=self.tiles.plans.get(index)?;
+        if plan.key!=key||plan.prefix_rows==0{return None;}
+        Some((&self.tiles.common_bytes[plan.prefix_start..plan.prefix_end],plan.prefix_rows))
     }
 
     #[inline]
@@ -855,6 +891,11 @@ impl View {
             // One ordered run-list copy instead of reconstructing the
             // shared prefix for each viewer. No new per-view allocation.
             measure_view!(self, cached_run_ns, self.runs.extend_from_slice(common));
+            let key=viewer_cell(p.x,p.y);
+            let rows=common.iter().map(|r|r.len()).sum::<usize>();
+            if grid.tile_common_prefix(key,tick).is_some_and(|(_,count)|count==rows){
+                self.common_prefix=Some((key,rows));
+            }
             if self.tile_sample.is_some() { self.apply_tiles_mode::<COUNT,true,true>(p,cold,grid,tick,pair_start,pairs); }
             else { self.apply_tiles_mode::<COUNT,true,false>(p,cold,grid,tick,pair_start,pairs); }
         }

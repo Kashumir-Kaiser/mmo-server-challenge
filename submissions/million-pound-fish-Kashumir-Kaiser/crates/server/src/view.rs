@@ -2886,6 +2886,9 @@ pub struct View {
     pub events: Vec<u8>,
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) state_count:usize,
+    // Only set by the tile path after its common run prefix has been
+    // appended. Reset before replay and every build/slot replacement.
+    pub(crate) common_prefix:Option<(u32,usize)>,
     pub tail: Vec<u8>,
     partial_masks: Option<Box<tile::PartialMasks>>,
     reuse_plans:Option<Box<reuse::Plans>>,
@@ -3226,6 +3229,7 @@ impl View {
                                     grid:&Grid,tick:u32)->usize {
         self.runs.clear();
         self.state_count=0;
+        self.common_prefix=None;
         self.tail.clear();
         if grid.view_reuse.enabled(){
             if let Some(candidates)=self.reuse_begin::<COUNT>(p,grid,tick){
