@@ -717,6 +717,83 @@ mod tests {
     use super::*;
     use tide::proto::S_TICK_END;
     #[test]
+    fn grouped_scatter_matches_reference_across_gso_and_wire_boundaries(){
+        let rows=Arc::new((0..WIRE_SEGS*FIT+512).map(|i|
+            std::array::from_fn(|j|((i*17+j*29)%251) as u8)).collect::<Vec<[u8;RECORD]>>());
+        let mut scratch=ScatterGroups::default();
+        let mut plan=CompactPlan::default();
+        let mut bank=Plan::from_layout((0,0,0,0),Layout{count:FIT,segs:1,total:DGRAM_MAX});
+        let hdr=(19,23,42,57);
+        // Include separate tail-only group when the final state segment
+        // fills the entire last GSO group; also test the u8 ceiling.
+        for count in [MIN_RECORDS,MAX_SEGS*FIT-1,MAX_SEGS*FIT,
+            MAX_SEGS*FIT+1,2*MAX_SEGS*FIT,254*FIT,255*FIT-1]{
+            let runs=[0..count/2,count/2+3..count+3];
+            for tail_len in [3usize,21,QUEUED_TAIL]{
+                let mut tail=vec![0;tail_len];
+                tail[..2].copy_from_slice(&((tail_len-2) as u16).to_le_bytes());
+                tail[2]=S_TICK_END;
+                let (expected,segs)=Packer::new(Vec::new(),hdr)
+                    .finish_tick_mode(&rows,&runs,hdr.2,count,&tail,false,false,false);
+                for requested in [0,FIT,MAX_SEGS*FIT-FIT,MAX_SEGS*FIT, count]{
+                    let prefix_rows=ScatterGroups::aligned_prefix(requested.min(count));
+                    let mut prefix=vec![0x77;11];
+                    for row in runs.iter().flat_map(|r|r.clone()).take(prefix_rows){
+                        prefix.extend_from_slice(&rows[row]);
+                    }
+                    let prefix=Arc::new(prefix);
+                    let admitted=scratch.prepare(count,&runs,rows.len(),prefix_rows,&tail);
+                    if segs>WIRE_SEGS{assert!(admitted.is_none());continue;}
+                    admitted.unwrap();
+                    assert_eq!(scratch.wire,segs);
+                    assert_eq!(scratch.total,expected.len());
+                    for cached in [None,Some(false),Some(true)]{
+                        let mut actual=Vec::new();
+                        for group in scratch.groups(){
+                            assert!(group.layout.segs<=MAX_SEGS);
+                            let body=cached.filter(|_|group.suffix_rows()!=0).map(|fresh|
+                                shared_state::test_body(&rows,group.runs(),hdr.2,group.suffix_rows(),fresh));
+                            plan.fill_group(hdr,group,scratch.wire,&rows,group.tail(scratch.wire,&tail),
+                                Some((&prefix,11)),body);
+                            plan.rearm_headers(&mut bank);
+                            let mut n=0;let base=actual.len();
+                            plan.parts(&bank,|part|{n+=1;actual.extend_from_slice(part);});
+                            assert!(n<=MAX_IOVS);
+                            assert_eq!(actual.len()-base,group.layout.total);
+                            plan.reset();
+                        }
+                        assert_eq!(actual,expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_scatter_wide_runs_and_preflight_rejection(){
+        let rows=Arc::new((0..1000).map(|i|[i as u8;RECORD]).collect::<Vec<_>>());
+        let hdr=(1,2,3,4);let tail=[1,0,S_TICK_END];
+        let runs:Vec<_>=(0..100).map(|i|i*4..i*4+3).collect();
+        let mut scratch=ScatterGroups::default();
+        scratch.prepare(300,&runs,rows.len(),0,&tail).unwrap();
+        let mut plan=CompactPlan::default();
+        let group=&scratch.groups()[0];
+        plan.fill_group(hdr,group,scratch.wire,&rows,&tail,None,None);
+        assert_eq!(plan.wide_runs.len(),100);
+        assert_eq!(plan.materialize(),Packer::new(Vec::new(),hdr)
+            .finish_tick_mode(&rows,&runs,hdr.2,300,&tail,false,false,false).0);
+        plan.reset();
+        assert!(plan.wide_runs.is_empty());
+        let too_many:Vec<_>=(0..MAX_GROUP_RUNS+1).map(|i|i*3..i*3+2).collect();
+        assert!(scratch.prepare(2*too_many.len(),&too_many,rows.len(),0,&tail).is_none());
+        assert!(scratch.prepare(301,&runs,rows.len(),0,&tail).is_none());
+        assert!(scratch.prepare(300,&runs,rows.len(),1,&tail).is_none());
+        // A rejected partial plan cannot poison the next preparation.
+        scratch.prepare(300,&runs,rows.len(),0,&tail).unwrap();
+        assert_eq!(scratch.groups().len(),1);
+    }
+
+    #[test]
     fn common_prefix_scatter_matches_regular_scatter_at_segment_boundaries(){
         let rows=Arc::new((0..1200).map(|i|[i as u8;RECORD]).collect::<Vec<_>>());
         let runs=[0..200,250..450,500..900];
