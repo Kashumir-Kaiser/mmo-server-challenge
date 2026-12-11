@@ -607,7 +607,7 @@ impl Grid {
             // offset, but its first common_rows STATE ordinals are equal.
             let prefix_start=c.common_bytes.len();
             let mut prefix_rows=0usize;
-            if extent.count>=8{
+            if extent.count>=32{
                 let rows=c.common_runs[common_start..].iter().map(|r|r.len()).sum::<usize>();
                 if rows>=MIN_COMMON_PREFIX_ROWS &&
                     rows<=MAX_COMMON_PREFIX_BYTES.saturating_sub(prefix_start)/13 {

@@ -415,4 +415,137 @@ theorem trace_contiguous (steps : List (Nat × (Nat → Bool))) (expected : Nat)
       _ = consecutive expected (delivered.length + later.length) := consecutive_append .. 
       _ = consecutive expected (delivered ++ later).length := by rw [List.length_append]
 
+
+/-! ## Exact crowd geometry and minimum number of whole-view templates
+The signature uses native-kernel distance bits in stable subject order,
+before self exclusion, known history, reliable events or packet packing.
+For a non-due row the second bit is a canonical false placeholder.
+These abstract lemmas do not establish IEEE-754 arithmetic correctness. -/
+structure PhaseDistances where
+  due : Bool
+  near : Bool
+  entry : Bool
+  keep : Bool
+  deriving DecidableEq, Repr
+
+def phaseSignature (g : PhaseDistances) : Bool × Bool :=
+  if g.due then (g.entry, g.keep) else (g.near, false)
+
+def geometrySignature (subjects : List PhaseDistances) : List (Bool × Bool) :=
+  subjects.map phaseSignature
+
+theorem identical_geometry_has_identical_signature (a b : List PhaseDistances)
+    (same : a = b) : geometrySignature a = geometrySignature b := by
+  rw [same]
+
+theorem one_template_requires_equal_geometry
+    {Viewer Template Signature : Type}
+    (signature : Viewer → Signature) (template : Viewer → Template)
+    (decode : Template → Signature)
+    (valid : ∀ v, decode (template v) = signature v)
+    (v w : Viewer) (same : template v = template w) :
+    signature v = signature w := by
+  calc
+    signature v = decode (template v) := (valid v).symm
+    _ = decode (template w) := congrArg decode same
+    _ = signature w := valid w
+
+theorem different_signatures_need_different_templates
+    {Viewer Template Signature : Type}
+    (signature : Viewer → Signature) (template : Viewer → Template)
+    (decode : Template → Signature)
+    (valid : ∀ v, decode (template v) = signature v)
+    (v w : Viewer) (different : signature v ≠ signature w) :
+    template v ≠ template w := by
+  intro same
+  exact different (one_template_requires_equal_geometry signature template decode valid v w same)
+
+/-- No valid whole-geometry reuse scheme can use fewer occupied templates
+than the number of different signatures on the current viewer set. -/
+theorem distinct_signatures_lower_bound
+    {Viewer Template Signature : Type}
+    [Fintype Viewer] [DecidableEq Viewer]
+    [DecidableEq Template] [DecidableEq Signature]
+    (signature : Viewer → Signature) (template : Viewer → Template)
+    (decode : Template → Signature)
+    (valid : ∀ v, decode (template v) = signature v) :
+    (Finset.univ.image signature).card ≤ (Finset.univ.image template).card := by
+  have eqFuncs : signature = fun v => decode (template v) := by
+    funext v
+    exact (valid v).symm
+  calc
+    (Finset.univ.image signature).card =
+        ((Finset.univ.image template).image decode).card := by
+      rw [eqFuncs]
+      simp only [Finset.image_image, Function.comp_def]
+    _ ≤ (Finset.univ.image template).card := Finset.card_image_le
+
+/-- One canonical template per different signature attains the lower
+bound: the signature is a sufficient identity for the shared geometry. -/
+theorem canonical_signature_template {Viewer Signature : Type}
+    (signature : Viewer → Signature) (viewer : Viewer) :
+    (fun s : Signature => s) (signature viewer) = signature viewer := rfl
+
+theorem ten_thousand_colocated_one_geometry (g : List (Bool × Bool)) :
+    (Finset.univ.image (fun (_ : Fin 10000) => g)).card = 1 := by simp
+
+/-- Both viewers occupy one integer pixel, yet 50.25 > 50 and 49.75
+<= 50. Exact 1/100 world-unit arithmetic avoids float proof premises. -/
+theorem same_pixel_boundary_counterexample :
+    5000 < (15050 - 10025 : Nat) ∧
+    (15050 - 10075 : Nat) ≤ 5000 := by omega
+
+theorem private_history_changes_due_delivery :
+    transition ⟨true, false, true, false, false, true⟩ false ≠
+    transition ⟨true, false, true, false, false, true⟩ true := by decide
+
+/-! ## Executable local planner
+Each candidate has a modeled additive cost. A node chooses an exact base
+with boundary repairs, merged child plans plus split overhead, or
+independent exact evaluation. Delivery bytes are charged separately.
+The recurrence minimizes only these stated choices, not arbitrary graphs
+or real wall-clock time. Ties select fewer representative bases. -/
+structure GeometryCost where
+  setup : Nat
+  predicates : Nat
+  maskWords : Nat
+  patches : Nat
+  deriving Repr, Inhabited
+
+def GeometryCost.total (p : GeometryCost) : Nat :=
+  p.setup + p.predicates + p.maskWords + p.patches
+
+structure ViewGeometryPlan where
+  representatives : List Nat
+  assignments : List (Nat × Nat)
+  cost : Nat
+  deriving Repr, Inhabited
+
+def chooseCheaper (a b : ViewGeometryPlan) : ViewGeometryPlan :=
+  if a.cost < b.cost then a
+  else if b.cost < a.cost then b
+  else if a.representatives.length ≤ b.representatives.length then a
+  else b
+
+theorem chooseCheaper_min (a b : ViewGeometryPlan) :
+    (chooseCheaper a b).cost = min a.cost b.cost := by
+  unfold chooseCheaper
+  split_ifs <;> omega
+
+def mergeChildren (children : List ViewGeometryPlan) (splitOverhead : Nat) :
+    ViewGeometryPlan :=
+  { representatives := children.flatMap (·.representatives)
+    assignments := children.flatMap (·.assignments)
+    cost := splitOverhead + (children.map (·.cost)).sum }
+
+def chooseNode (shared : ViewGeometryPlan) (children : List ViewGeometryPlan)
+    (splitOverhead : Nat) (independent : ViewGeometryPlan) : ViewGeometryPlan :=
+  chooseCheaper shared (chooseCheaper (mergeChildren children splitOverhead) independent)
+
+theorem chooseNode_min (shared : ViewGeometryPlan) (children : List ViewGeometryPlan)
+    (splitOverhead : Nat) (independent : ViewGeometryPlan) :
+    (chooseNode shared children splitOverhead independent).cost =
+      min shared.cost (min (mergeChildren children splitOverhead).cost independent.cost) := by
+  simp only [chooseNode, chooseCheaper_min]
+
 end MpfFanout

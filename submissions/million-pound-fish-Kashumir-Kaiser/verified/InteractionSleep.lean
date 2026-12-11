@@ -266,4 +266,59 @@ theorem opening_cutoff_exact (opened now limit : Nat)
     (positive : 0 < limit) (enough : limit ≤ now) :
     now-opened ≥ limit ↔ opened ≤ now-limit := by omega
 
+
+/-! ## Dormant extension and complete collision priority
+These lemmas are conditional specifications of the native guards. A
+first legitimate Act/Chat wakes the Worker, and an incoming dependency
+must still receive Leave/Disconnect once the worker exists. -/
+inductive CoreOnlyInput
+  | hello | move | use | layer
+  deriving DecidableEq, Repr
+
+def dormantInput (state : Nat) (_ : CoreOnlyInput) : Nat := state
+
+theorem dormant_input_is_identity (s : Nat) (m : CoreOnlyInput) :
+    dormantInput s m = s := rfl
+
+theorem core_only_trace_never_wakes (s : Nat) (trace : List CoreOnlyInput) :
+    trace.foldl dormantInput s = s := by
+  induction trace generalizing s with
+  | nil => rfl
+  | cons h t ih =>
+    simp [List.foldl_cons, dormantInput]
+    exact ih s
+
+structure SparseDependency where
+  sourceActive : Bool
+  targetPending : Bool
+  deriving DecidableEq
+
+def acceptIncoming (s : SparseDependency) : SparseDependency :=
+  { s with targetPending := true }
+
+def disconnectTarget (s : SparseDependency) : SparseDependency :=
+  { s with targetPending := false }
+
+theorem incoming_then_disconnect_has_no_target_dependency (s : SparseDependency) :
+    (disconnectTarget (acceptIncoming s)).targetPending = false := rfl
+
+def collisionDecision (full xSlide ySlide : Bool) : Nat :=
+  if full then 0 else if xSlide then 1 else if ySlide then 2 else 3
+
+theorem collision_full_precedes_slides (xSlide ySlide : Bool) :
+    collisionDecision true xSlide ySlide = 0 := rfl
+
+theorem collision_x_precedes_y (ySlide : Bool) :
+    collisionDecision false true ySlide = 1 := rfl
+
+theorem collision_y_or_stay (ySlide : Bool) :
+    collisionDecision false false ySlide = (if ySlide then 2 else 3) := rfl
+
+theorem checked_transition_equivalent
+    (full xSlide ySlide storedFull storedX storedY : Bool)
+    (hf : full = storedFull) (hx : xSlide = storedX) (hy : ySlide = storedY) :
+    collisionDecision full xSlide ySlide =
+    collisionDecision storedFull storedX storedY := by
+  rw [hf,hx,hy]
+
 end MpfSleep
