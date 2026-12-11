@@ -1246,4 +1246,30 @@ theorem admitted_port_schedule_bound (makespan average : Nat)
     (admitted : makespan * 8 ≤ average * 9) :
     makespan ≤ average + average / 8 := by omega
 
+/-- A complete delta provides the current value on changed rows, and
+    the previous value everywhere else. A missing publication is not
+    admitted to this model by the native publication-generation guard. -/
+theorem certified_geometry_delta_exact {R : Type}
+    (old current : Nat → R) (changed : Nat → Bool)
+    (unchanged : ∀ i, changed i = false → old i = current i) :
+    (fun i => if changed i then current i else old i) = current := by
+  funext i
+  cases h : changed i with
+  | false => simp [h, unchanged i h]
+  | true => simp [h]
+
+/-- A flags-only wire delta need not invalidate a geometry epoch when
+    the entire geometry record is equal. -/
+theorem geometry_equal_delta_preserves_epoch {R : Type} [DecidableEq R]
+    (old fresh : R) (epoch clock : Nat) (same : old = fresh) :
+    (if old = fresh then epoch else clock) = epoch := by
+  classical
+  simp [same]
+
+theorem geometry_word_contains_row (row start lanes : Nat)
+    (within : start ≤ row) (positive : 0 < lanes) :
+    start + (row - start) / lanes * lanes ≤ row := by
+  have h := Nat.div_mul_le_self (row - start) lanes
+  omega
+
 end MpfFanout
