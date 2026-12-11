@@ -1,4 +1,5 @@
 import Lean
+import Std.Tactic.BVDecide
 
 namespace MpfFanout
 
@@ -784,5 +785,143 @@ theorem distinct_claims_disjoint
     (b : workerOf (portOf slot) = workerB)
     (different : workerA ≠ workerB) : False :=
   different (a.symm.trans b)
+
+
+/-! ## Reliable quiet-suffix and cumulative ACK refinement
+
+The five-tick resend delay uses a wrapping u32 timestamp, with MAX
+reserved as NEVER. Sequence ordering, in contrast, is ordinary
+non-wrapping cumulative ordering within a session. The bit-vector
+lemmas describe actual 32-bit arithmetic and signed SIMD comparison;
+they do not model the CPU instruction decoder or atomic memory model.
+-/
+
+theorem resend_signed_bias_exact (age : BitVec 32) :
+    age.ult 5 = (age ^^^ 0x80000000).slt 0x80000005 := by
+  bv_decide
+
+theorem resend_native_lane_exact (tick sent : BitVec 32) :
+    (!(sent == 0xffffffff) && (tick-sent).ult 5) =
+      (!(sent == 0xffffffff) &&
+        ((tick-sent) ^^^ 0x80000000).slt 0x80000005) := by
+  bv_decide
+
+theorem resend_wrapping_age_progress (tick sent elapsed : BitVec 32)
+    (young : (tick-sent).ult 5 = true)
+    (before : elapsed.ult (5-(tick-sent)) = true) :
+    ((tick+elapsed)-sent).ult 5 = true := by
+  bv_decide
+
+theorem resend_wrapping_age_at_deadline (tick sent : BitVec 32)
+    (young : (tick-sent).ult 5 = true) :
+    (((tick+(5-(tick-sent)))-sent).ult 5) = false := by
+  bv_decide
+
+-- None is an unsent/NEVER entry. Zero is the invalid/expired hint.
+-- For a real timestamp, use the already decoded unsigned age.
+def resendRowWait : Option Nat → Nat
+  | none => 0
+  | some age => 5-age
+
+def resendQueueWait : List (Option Nat) → Nat
+  | [] => 5
+  | row :: rows => min (resendRowWait row) (resendQueueWait rows)
+
+theorem resend_queue_wait_le (queue : List (Option Nat)) (row : Option Nat)
+    (member : row ∈ queue) : resendQueueWait queue ≤ resendRowWait row := by
+  induction queue with
+  | nil => simp at member
+  | cons head rest ih =>
+    rcases List.mem_cons.mp member with equal | tail
+    · subst row
+      exact Nat.min_le_left _ _
+    · exact Nat.le_trans (Nat.min_le_right _ _) (ih tail)
+
+theorem resend_row_wait_safe (row : Option Nat) (elapsed : Nat)
+    (before : elapsed < resendRowWait row) :
+    ∃ age, row = some age ∧ age+elapsed < 5 := by
+  cases row with
+  | none => simp [resendRowWait] at before
+  | some age =>
+    refine ⟨age,rfl,?_⟩
+    simp only [resendRowWait] at before
+    omega
+
+theorem resend_queue_wait_safe (queue : List (Option Nat)) (row : Option Nat)
+    (elapsed : Nat) (member : row ∈ queue)
+    (before : elapsed < resendQueueWait queue) :
+    ∃ age, row = some age ∧ age+elapsed < 5 :=
+  resend_row_wait_safe row elapsed
+    (Nat.lt_of_lt_of_le before (resend_queue_wait_le queue row member))
+
+-- ACK removal removes only a prefix. Its old minimum deadline stays
+-- conservative for every surviving row, even if the oldest was ACKed.
+theorem resend_ack_prefix_wait (removed retained : List (Option Nat)) :
+    resendQueueWait (removed ++ retained) ≤ resendQueueWait retained := by
+  induction removed with
+  | nil => exact Nat.le_refl _
+  | cons row rows ih =>
+    exact Nat.le_trans (Nat.min_le_right _ _) ih
+
+-- The newest entry is checked first by quiet_wait. If it is NEVER,
+-- the whole suffix is due regardless of the earlier timestamps.
+theorem resend_new_tail_rejects (prefix : List (Option Nat)) :
+    resendQueueWait (prefix ++ [none]) = 0 := by
+  induction prefix with
+  | nil => rfl
+  | cons row rows ih =>
+    simp [resendQueueWait,resendRowWait,ih]
+
+def dueAfter (elapsed : Nat) : Option Nat → Bool
+  | none => true
+  | some age => decide (5 ≤ age+elapsed)
+
+theorem resend_quiet_prefix_empty (prefix : List (Option Nat)) (elapsed : Nat)
+    (before : elapsed < resendQueueWait prefix) :
+    prefix.filter (dueAfter elapsed) = [] := by
+  induction prefix with
+  | nil => rfl
+  | cons row rows ih =>
+    have one : elapsed < resendRowWait row :=
+      Nat.lt_of_lt_of_le before (Nat.min_le_left _ _)
+    have rest : elapsed < resendQueueWait rows :=
+      Nat.lt_of_lt_of_le before (Nat.min_le_right _ _)
+    rcases resend_row_wait_safe row elapsed one with ⟨age,eq,young⟩
+    subst row
+    have nd : ¬ 5 ≤ age+elapsed := by omega
+    simp [dueAfter,nd,ih rest]
+
+-- Exact output order is preserved when the old certified prefix is
+-- skipped: all due entries in the appended suffix are still visited.
+theorem resend_skip_prefix_exact (prefix suffix : List (Option Nat))
+    (elapsed : Nat) (before : elapsed < resendQueueWait prefix) :
+    (prefix ++ suffix).filter (dueAfter elapsed) =
+      suffix.filter (dueAfter elapsed) := by
+  simp [List.filter_append,resend_quiet_prefix_empty prefix elapsed before]
+
+def cumulativeAck (old incoming published : Nat) : Nat :=
+  max old (min incoming published)
+
+theorem cumulative_ack_monotone (old incoming published : Nat) :
+    old ≤ cumulativeAck old incoming published := by
+  exact Nat.le_max_left _ _
+
+theorem cumulative_ack_never_future (old incoming published : Nat)
+    (valid : old ≤ published) :
+    cumulativeAck old incoming published ≤ published := by
+  unfold cumulativeAck
+  exact Nat.max_le.mpr ⟨valid,Nat.min_le_right _ _⟩
+
+theorem cumulative_ack_duplicate_or_stale (old incoming published : Nat)
+    (stale : incoming ≤ old) :
+    cumulativeAck old incoming published = old := by
+  unfold cumulativeAck
+  exact Nat.max_eq_left (Nat.le_trans (Nat.min_le_left _ _) stale)
+
+theorem cumulative_ack_duplicate_idempotent (old incoming published : Nat) :
+    cumulativeAck (cumulativeAck old incoming published) incoming published =
+      cumulativeAck old incoming published := by
+  unfold cumulativeAck
+  exact Nat.max_eq_left (Nat.le_max_right _ _)
 
 end MpfFanout
