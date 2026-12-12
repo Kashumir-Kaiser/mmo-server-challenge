@@ -288,7 +288,8 @@ impl SharedBody{
             }else{emit(&headers.headers[i][..DATA_HDR]);}
             if let Some(block)=block{
                 let start=if self.fresh_headers{STATE_HEADER}else{0};
-                let end=if i+1==headers.segs{block.len}else{BODY_CAP};
+                let end=if i+1==headers.segs{block.len}
+                    else{headers.stride.saturating_sub(DATA_HDR).min(BODY_CAP)};
                 emit(&block.bytes[start..end]);
             }
             if i+1==headers.segs{emit(tail);}
@@ -865,7 +866,8 @@ impl Cache{
             header[17]=i as u8;buf.extend_from_slice(&header);
             if let Some(key)=self.keys.get(i){
                 if let Some(block)=self.find_at(i,key){
-                    let len=if i+1==layout.segs{block.len}else{BODY_CAP};
+                    let len=if i+1==layout.segs{block.len}
+                        else{layout.stride.saturating_sub(DATA_HDR).min(BODY_CAP)};
                     let start=if self.reuse==ReuseMode::Persistent{
                         buf.extend_from_slice(&key.header(tick));STATE_HEADER
                     }else{0};
@@ -876,7 +878,7 @@ impl Cache{
                 }
             }
             if i+1==layout.segs{buf.extend_from_slice(tail);}
-            else{buf.resize((i+1)*DGRAM_MAX,0);}
+            else{buf.resize((i+1)*layout.stride,0);}
         }
         debug_assert_eq!(buf.len(),layout.total);
         buf

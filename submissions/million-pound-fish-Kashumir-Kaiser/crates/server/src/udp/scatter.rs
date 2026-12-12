@@ -54,16 +54,23 @@ impl Layout {
     }
     pub(super) fn new_optimized(count:usize,runs:&[Range<usize>],tail:&[u8])->Option<Self>{
         if runs.len()>MAX_RUNS{return None;}
+        Self::optimized_for_count(count,tail)
+    }
+    pub(super) fn optimized_for_count(count:usize,tail:&[u8])->Option<Self>{
+        let layout=Self::optimized_wire_layout(count,tail)?;
+        (layout.segs<=MAX_SEGS).then_some(layout)
+    }
+    fn optimized_wire_layout(count:usize,tail:&[u8])->Option<Self>{
         let wide=Self::wire_layout(count,tail);
         let tight=Self::wire_layout_stride(count,tail,DGRAM_MAX-FULL_PAD);
-        let layout=match (wide,tight){
+        Some(match (wide,tight){
             (Some(wide),Some(tight)) if tight.segs<=wide.segs=>tight,
             (Some(wide),_)=>wide,
             (None,Some(tight))=>tight,
             (None,None)=>return None,
-        };
-        (layout.segs<=MAX_SEGS).then_some(layout)
+        })
     }
+    pub(super) fn stride(self)->usize{self.stride}
     pub(super) fn for_count(count:usize,tail:&[u8])->Option<Self>{
         let layout=Self::wire_layout(count,tail)?;
         (layout.segs<=MAX_SEGS).then_some(layout)
@@ -113,7 +120,7 @@ impl ScatterGroup{
 // reused across ticks when the entire input shape matches. No payload,
 // Arc owner, recipient header or tail bytes enter the shape key.
 #[derive(Clone,Copy,PartialEq,Eq)]
-struct GroupShape{count:usize,rows:usize,prefix_rows:usize,tail_len:usize}
+struct GroupShape{count:usize,rows:usize,prefix_rows:usize,tail_len:usize,stride:usize}
 #[derive(Default)]
 pub(super) struct ScatterGroups{
     groups:Vec<ScatterGroup>,
@@ -131,13 +138,23 @@ impl ScatterGroups{
     }
     pub(super) fn prepare_reusing(&mut self,count:usize,runs:&[Range<usize>],rows:usize,
         prefix_rows:usize,tail:&[u8],reuse:bool)->Option<()>{
+        self.prepare_with_layout(count,runs,rows,prefix_rows,tail,reuse,false)
+    }
+    pub(super) fn prepare_optimized_reusing(&mut self,count:usize,runs:&[Range<usize>],rows:usize,
+        prefix_rows:usize,tail:&[u8],reuse:bool)->Option<()>{
+        self.prepare_with_layout(count,runs,rows,prefix_rows,tail,reuse,true)
+    }
+    fn prepare_with_layout(&mut self,count:usize,runs:&[Range<usize>],rows:usize,
+        prefix_rows:usize,tail:&[u8],reuse:bool,optimized:bool)->Option<()>{
         // Validate the current tail independently on every attempt.
-        let Some(whole)=Layout::wire_layout(count,tail).filter(|_|
+        let candidate=if optimized{Layout::optimized_wire_layout(count,tail)}
+            else{Layout::wire_layout(count,tail)};
+        let Some(whole)=candidate.filter(|_|
             tail.len()<=QUEUED_TAIL&&prefix_rows<=count&&prefix_rows%FIT==0)else{
             self.used=0;self.last_shape=None;self.last_runs.clear();
             return None;
         };
-        let shape=GroupShape{count,rows,prefix_rows,tail_len:tail.len()};
+        let shape=GroupShape{count,rows,prefix_rows,tail_len:tail.len(),stride:whole.stride};
         if reuse&&self.last_shape==Some(shape)&&self.last_runs.as_slice()==runs{
             debug_assert_eq!((self.wire,self.total),(whole.segs,whole.total));
             return Some(());

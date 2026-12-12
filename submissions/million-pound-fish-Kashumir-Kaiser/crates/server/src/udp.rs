@@ -2934,6 +2934,7 @@ thread_local! {
 // share one immutable allocation across non-overlapping GSO slices.
 enum PacketBuf {
     Own(Vec<u8>),
+    OwnStride { bytes:Vec<u8>, stride:usize },
     Shared { bytes: Arc<Vec<u8>>, range: std::ops::Range<usize> },
     #[cfg(target_os="linux")]
     Scatter(Box<scatter::OwnedPlan>),
@@ -2944,6 +2945,7 @@ enum PacketBuf {
 }
 impl PacketBuf {
     fn gso_stride(&self)->usize{
+        if let Self::OwnStride{stride,..}=self{return *stride;}
         #[cfg(target_os="linux")]
         match self{
             Self::Scatter(plan)=>plan.stride(),
@@ -2970,6 +2972,7 @@ impl PacketBuf {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Own(v) => v,
+            Self::OwnStride{bytes,..}=>bytes,
             Self::Shared { bytes,range } => &bytes[range.clone()],
             #[cfg(target_os="linux")]
             Self::Scatter(_)|Self::ScatterCompact(_)|Self::ScatterReliable(_)=>unreachable!("scatter is not contiguous"),
@@ -2978,6 +2981,7 @@ impl PacketBuf {
     fn recycle(self) -> Option<Vec<u8>> {
         match self {
             Self::Own(v) => Some(v),
+            Self::OwnStride{bytes,..}=>Some(bytes),
             // Exactly one owner can recover the original allocation, even
             // if chunks are completed concurrently by different workers.
             Self::Shared { bytes,.. } => Arc::into_inner(bytes),
@@ -3043,6 +3047,7 @@ impl Out{
     fn batch_bytes(&self)->usize{
         match &self.buf{
             PacketBuf::Own(v)=>v.len(),
+            PacketBuf::OwnStride{bytes,..}=>bytes.len(),
             PacketBuf::Shared{range,..}=>range.len(),
             #[cfg(target_os="linux")]
             PacketBuf::Scatter(plan)=>plan.total(),
@@ -3304,6 +3309,10 @@ impl Tx {
                 PacketBuf::Own(buf)=>{
                     if classified{self.sizes.give(buf);}
                     else if self.pool.len()<256{self.pool.push(buf);}
+                }
+                PacketBuf::OwnStride{bytes,..}=>{
+                    if classified{self.sizes.give(bytes);}
+                    else if self.pool.len()<256{self.pool.push(bytes);}
                 }
                 #[cfg(target_os="linux")]
                 PacketBuf::ScatterCompact(plan)=>{
@@ -4142,17 +4151,28 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 let err=std::io::Error::last_os_error();
                 if err.kind()==ErrorKind::Interrupted{continue;}
                 // sendmmsg with zero progress cannot have sent the
-                // failing message. On a layout-specific kernel rejection,
-                // retry only that scatter message as contiguous bytes.
+                // failing message. On a layout-specific rejection, retry
+                // only that message with its ordinary 1,400-byte layout.
                 // EAGAIN and other errors keep the original drop policy.
-                if MIXED&&matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
+                if matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
                     let row=q[done].as_ref();
-                    if let Some(payload)=row.buf.materialize_scatter(sources,row.segment_count()) {
+                    if let PacketBuf::OwnStride{bytes:source,stride}=&row.buf{
+                        let payload=expand_gso_stride(source.clone(),row.segment_count(),*stride);
                         let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
-                        // Contiguous retry cannot require any scatter
-                        // descriptors and cannot reborrow the TLS vector.
-                        let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()),None);
+                        let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
+                            &mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()),None);
                         if d==0{bytes+=b;done+=1;continue;}
+                    }
+                    if MIXED{
+                        if let Some(payload)=row.buf.materialize_scatter(sources,row.segment_count()) {
+                            let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
+                            // Contiguous retry cannot require scatter
+                            // descriptors or reborrow the TLS vector.
+                            let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
+                                &mut ScatterScratch::default(),shared_gso,
+                                kinds.map(|_|BatchKinds::default()),None);
+                            if d==0{bytes+=b;done+=1;continue;}
+                        }
                     }
                 }
             }
@@ -5250,7 +5270,7 @@ pub(crate) fn send_tick(
                 });
                 if let Some(wait)=deadline{
                     let mut groups=TX.with(|tx|std::mem::take(&mut tx.borrow_mut().grouped_scratch));
-                    if groups.prepare_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
+                    if groups.prepare_optimized_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
                         if let Some(st)=st.as_mut(){
                             if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
                             if options.resend_hint{st.resend.record(tick,wait);}
@@ -5319,7 +5339,7 @@ pub(crate) fn send_tick(
     }}
     #[cfg(target_os="linux")]
     if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
-        if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
+        if let Some(layout)=scatter::Layout::optimized_for_count(state_count,unrel){
             let prepare_start = sampled.then(Instant::now);
             let deadline=*scatter_wait.get_or_insert_with(||{
                 st.as_ref().map_or(Some(next_wait),|st|
@@ -5368,7 +5388,10 @@ pub(crate) fn send_tick(
                     }else{
                         let need=if options.size_classes{layout.total}else{0};
                         let buf=tx.buf(s.sock,need);
-                        PacketBuf::Own(tx.shared_state.copy_into(buf,hdr,layout,records,unrel))
+                        PacketBuf::OwnStride{
+                            bytes:tx.shared_state.copy_into(buf,hdr,layout,records,unrel),
+                            stride:layout.stride(),
+                        }
                     };
                     let enqueue_start = sampled.then(Instant::now);
                     tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
