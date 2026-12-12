@@ -187,12 +187,7 @@ fn spawn_cells()->&'static[SpawnCell]{
         }).collect()
     })
 }
-fn spawn_membership_at(x:f32,y:f32)->(usize,[u16;2]){
-    let (min_x,min_y,max_x,max_y)=spawn_bounds();
-    if x<min_x||x>max_x||y<min_y||y>max_y{
-        return (NO_SPAWN_CELL,[0;2]);
-    }
-    let cell_index=spawn_cell_index(x,y);
+fn spawn_membership_in_cell(x:f32,y:f32,cell_index:usize)->[u16;2]{
     let cell=spawn_cells()[cell_index];
     let mut near=cell.near_full;let mut far=cell.far_full;
     let mut edge=cell.edge;
@@ -204,7 +199,44 @@ fn spawn_membership_at(x:f32,y:f32)->(usize,[u16;2]){
         if distance<=2500.{near|=bit;}
         else if distance<=22500.{far|=bit;}
     }
-    (cell_index,[near,far])
+    [near,far]
+}
+fn update_spawn_membership(loads:&mut[[usize;2]],membership:&mut Vec<[u16;2]>,
+                           cells:&mut Vec<usize>,positions:&mut Vec<[u32;2]>,
+                           slot:usize,x:f32,y:f32){
+    if membership.len()<=slot{
+        membership.resize(slot+1,[0;2]);
+        cells.resize(slot+1,NO_SPAWN_CELL);
+        positions.resize(slot+1,[u32::MAX;2]);
+    }
+    let position=[x.to_bits(),y.to_bits()];
+    if positions[slot]==position{return;}
+    let (min_x,min_y,max_x,max_y)=spawn_bounds();
+    let cell=if x<min_x||x>max_x||y<min_y||y>max_y{NO_SPAWN_CELL}
+        else{spawn_cell_index(x,y)};
+    let old_cell=cells[slot];
+    if old_cell==cell&&(cell==NO_SPAWN_CELL||!spawn_cells()[cell].ambiguous()){
+        cells[slot]=cell;positions[slot]=position;return;
+    }
+    let next=if cell==NO_SPAWN_CELL{[0;2]}else{spawn_membership_in_cell(x,y,cell)};
+    let previous=membership[slot];
+    if previous!=next{
+        for band in 0..2{
+            let mut changed=previous[band]^next[band];
+            while changed!=0{
+                let index=changed.trailing_zeros() as usize;
+                changed&=changed-1;
+                let bit=1u16<<index;
+                if next[band]&bit==0{
+                    loads[index][band]=loads[index][band].saturating_sub(1);
+                }else{
+                    loads[index][band]+=1;
+                }
+            }
+        }
+        membership[slot]=next;
+    }
+    cells[slot]=cell;positions[slot]=position;
 }
 
 #[derive(Clone,Copy,Debug)]
@@ -1115,41 +1147,8 @@ impl World {
         crate::harbor::spawn(best.1)
     }
     fn update_spawn_position(&mut self,slot:usize,x:f32,y:f32){
-        if self.spawn_membership.len()<=slot{
-            self.spawn_membership.resize(slot+1,[0;2]);
-            self.spawn_cell.resize(slot+1,NO_SPAWN_CELL);
-            self.spawn_position.resize(slot+1,[u32::MAX;2]);
-        }
-        let position=[x.to_bits(),y.to_bits()];
-        if self.spawn_position[slot]==position{return;}
-        let (cell,next)=spawn_membership_at(x,y);
-        let old_cell=self.spawn_cell[slot];
-        let previous=self.spawn_membership[slot];
-        if previous==next{
-            self.spawn_cell[slot]=cell;
-            self.spawn_position[slot]=position;
-            return;
-        }
-        if old_cell==cell&&!spawn_cells()[cell].ambiguous(){
-            self.spawn_position[slot]=position;
-            return;
-        }
-        for band in 0..2{
-            let mut changed=previous[band]^next[band];
-            while changed!=0{
-                let index=changed.trailing_zeros() as usize;
-                changed&=changed-1;
-                let bit=1u16<<index;
-                if next[band]&bit==0{
-                    self.spawn_loads[index][band]=self.spawn_loads[index][band].saturating_sub(1);
-                }else{
-                    self.spawn_loads[index][band]+=1;
-                }
-            }
-        }
-        self.spawn_membership[slot]=next;
-        self.spawn_cell[slot]=cell;
-        self.spawn_position[slot]=position;
+        update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
+            &mut self.spawn_cell,&mut self.spawn_position,slot,x,y);
     }
     fn remove_spawn_position(&mut self,slot:usize){
         let Some(previous)=self.spawn_membership.get_mut(slot)else{return;};
@@ -1183,7 +1182,7 @@ impl World {
                 }
                 p.dir=dir;
                 if self.simd_movement&&self.sim_iteration.persistent(){self.motion_tiles.sync(slot,p);}
-                if wake{self.movers.set(slot,p.dir!=(0.,0.));}
+                if wake||!self.sim_iteration.indexed(){self.movers.set(slot,p.dir!=(0.,0.));}
                 p.seq = seq;
                 if (p.armed||p.role!=0) && p.dir != (0., 0.) {
                     self.fish.push(Input::Leave(p.id));
@@ -1314,6 +1313,7 @@ impl World {
         let map=&self.map;
         let movement=self.movement;
         let table=&self.axis_table;
+        let mut spawn_updated=false;
         if let Some(spatial)=self.spatial_index.as_mut(){
             // Event mode is restricted to scalar traversal. All ordinary
             // movement passes this hook; stationary rows need no spatial
@@ -1326,6 +1326,8 @@ impl World {
                     let old=(p.x.to_bits(),p.y.to_bits());
                     step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
                     spatial.after_step(slot,p,table);
+                    update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
+                        &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
                     if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
                 }
             }else if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()){
@@ -1333,6 +1335,8 @@ impl World {
                     let p=self.players[slot].as_mut().expect("active movement slot");
                     step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
                     spatial.after_step(slot,p,table);
+                    update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
+                        &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
                 }
             }else{
                 for (slot,(p,cache)) in self.players.iter_mut().zip(&mut self.terrain_cache).enumerate(){
@@ -1340,10 +1344,13 @@ impl World {
                         if p.dir!=(0.,0.){
                             step_player(p,map,movement,table,cache);
                             spatial.after_step(slot,p,table);
+                            update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
+                                &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
                         }
                     }
                 }
             }
+            spawn_updated=true;
         }else if self.sim_iteration.sleeping() {
             // Static terrain and an unchanged normalized direction make an
             // exact blocked step a fixed point. Do not scan sleeping slots.
@@ -1355,14 +1362,20 @@ impl World {
                 debug_assert_ne!(p.dir,(0.,0.));
                 let old=(p.x.to_bits(),p.y.to_bits());
                 step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
+                update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
+                    &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
                 if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
             }
+            spawn_updated=true;
         }else if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()) {
             for &slot in &self.movers.dense {
                 let p=self.players[slot].as_mut().expect("active movement slot");
                 debug_assert_ne!(p.dir,(0.,0.));
                 step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
+                update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
+                    &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
             }
+            spawn_updated=true;
         }else if self.simd_movement&&self.sim_iteration.persistent() {
             self.motion_tiles.simulate(&mut self.players,map,self.sim_iteration.parallel());
         }else if self.simd_movement {
@@ -1380,24 +1393,36 @@ impl World {
                 }
             });
         }else if movement.cached() {
-            for (p,cache) in self.players.iter_mut().zip(&mut self.terrain_cache) {
-                if let Some(p)=p {if p.dir!=(0.,0.){step_player(p,map,movement,table,cache);}}
+            for (slot,(p,cache)) in self.players.iter_mut().zip(&mut self.terrain_cache).enumerate() {
+                if let Some(p)=p {if p.dir!=(0.,0.){
+                    step_player(p,map,movement,table,cache);
+                    update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
+                        &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                }}
             }
+            spawn_updated=true;
         }else{
-            for p in self.players.iter_mut().flatten() {
-                if p.dir!=(0.,0.){
-                    // Even a future stateful mode cannot share a certificate
-                    // across two players through this scratch-only path.
-                    let mut scratch=crate::movement::NO_CELL;
-                    step_player(p,map,movement,table,&mut scratch);
+            for (slot,player) in self.players.iter_mut().enumerate(){
+                if let Some(p)=player{
+                    if p.dir!=(0.,0.){
+                        // Even a future stateful mode cannot share a certificate
+                        // across two players through this scratch-only path.
+                        let mut scratch=crate::movement::NO_CELL;
+                        step_player(p,map,movement,table,&mut scratch);
+                        update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
+                            &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                    }
                 }
             }
+            spawn_updated=true;
         }
-        for index in 0..self.movers.dense.len(){
-            let slot=self.movers.dense[index];
-            if let Some(p)=self.players[slot].as_ref(){
-                let (x,y)=(p.x,p.y);
-                self.update_spawn_position(slot,x,y);
+        if !spawn_updated{
+            for index in 0..self.movers.dense.len(){
+                let slot=self.movers.dense[index];
+                if let Some(p)=self.players[slot].as_ref(){
+                    let (x,y)=(p.x,p.y);
+                    self.update_spawn_position(slot,x,y);
+                }
             }
         }
         if self.tick > 0 && self.tick % 1200 == 0 {
