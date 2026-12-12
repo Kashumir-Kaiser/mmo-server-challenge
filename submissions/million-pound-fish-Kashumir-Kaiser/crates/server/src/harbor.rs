@@ -82,6 +82,51 @@ mod tests {
     use super::*;
     use tide::map::TerrainMap;
     #[test]
+    fn every_walkable_water_neighbor_allows_casting_and_skiff_access() {
+        let map = TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
+        for cell in 0..map.cells.len() {
+            let layer = if map.allowed(cell, 0) { 0 } else if map.allowed(cell, 3) { 3 } else { continue };
+            let (col, row) = (cell % map.grid, cell / map.grid);
+            // Dual-layer beaches and docks must not extend access farther inland.
+            let coast = (row.saturating_sub(1)..=(row+1).min(map.grid-1)).any(|r| {
+                (col.saturating_sub(1)..=(col+1).min(map.grid-1)).any(|c| {
+                    let n = r * map.grid + c;
+                    map.allowed(n, 1) && !map.allowed(n, 0) && !map.allowed(n, 3)
+                })
+            });
+            let (x, y) = map.centre(cell);
+            assert_eq!(map.allowed(cell, 1), coast, "skiff at ({col},{row})");
+            assert_eq!(coastal_access(x, y, layer), coast, "coast at ({col},{row})");
+            if coast {
+                let cast = if layer == 0 { fishing_spot(x, y) } else { central_fishing_spot(x, y) };
+                assert!(cast, "cast at ({col},{row})");
+            }
+        }
+    }
+    #[test]
+    fn every_dock_and_slip_supports_fishing_and_boarding() {
+        let map = TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
+        let check = |col, row, layer| {
+            let (x, y) = center(col, row);
+            assert!(map.allowed_at(x, y, layer) && map.allowed_at(x, y, 1), "boarding at ({col},{row})");
+            let cast = if layer == 0 { fishing_spot(x, y) } else { central_fishing_spot(x, y) };
+            assert!(cast, "cast at ({col},{row})");
+        };
+        for dock in &town().docks {
+            for col in dock.start..=dock.end {
+                check(col, dock.row, 0);
+            }
+            check(dock.end, dock.row + 1, 0);
+        }
+        for island in islands() {
+            let end = island.cx + island.edge + 5;
+            for col in end-4..=end {
+                check(col, island.cy, 3);
+            }
+            check(end, island.cy + 1, 3);
+        }
+    }
+    #[test]
     fn starter_map_follows_core_contract() {
         let map=TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
         map.validate().expect("starter island satisfies official validator");
