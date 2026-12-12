@@ -82,12 +82,13 @@ fn bounded_assignment_with_history(weights:&[u64],workers:usize,budget:usize,
     let mut exhausted=false;
     let mut current=[0usize;MAX_PORT_JOBS];
     loads.fill(0);
-    // Search for a smaller makespan first, then reduce migrations on ties.
+    // Stop once the completion-time lower bound is reached. The seeded
+    // prior-owner assignment remains the tie preference at that bound.
     fn search(weights:&[u64],i:usize,loads:&mut[u128],
         current:&mut[usize;MAX_PORT_JOBS],best_owner:&mut[usize;MAX_PORT_JOBS],
         best:&mut u128,best_migrations:&mut usize,lower:u128,remaining:&mut usize,
         exhausted:&mut bool,previous_owner:Option<&[usize]>,migrations:usize){
-        if *best==lower&&*best_migrations==0{return;}
+        if *best==lower{return;}
         if *remaining==0{*exhausted=true;return;}
         *remaining-=1;
         if i==weights.len(){
@@ -121,10 +122,10 @@ fn bounded_assignment_with_history(weights:&[u64],workers:usize,budget:usize,
             search(weights,i+1,loads,current,best_owner,best,best_migrations,lower,remaining,
                 exhausted,previous_owner,migrations+usize::from(moved));
             loads[j]=old;
-            if (*best==lower&&*best_migrations==0)||*exhausted{return;}
+            if *best==lower||*exhausted{return;}
         }
     }
-    if best>lower||has_history&&best_migrations!=0{
+    if best>lower{
         search(weights,0,&mut loads[..m],&mut current,&mut best_owner,
             &mut best,&mut best_migrations,lower,&mut remaining,&mut exhausted,
             previous_owner,0);
