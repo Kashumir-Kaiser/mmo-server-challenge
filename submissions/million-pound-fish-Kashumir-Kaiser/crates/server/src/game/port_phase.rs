@@ -547,7 +547,8 @@ mod tests{
         for i in 0..12usize{
             world.join((i+1) as u32,peer.clone(),format!("P{i}"));
             plan.join(i,i%6);
-            world.views[i].record_spatial_work(1,100,true);
+            world.views[i].record_port_work(1,100);
+            plan.apply_work_deltas(1,&[(i%6,world.views[i].take_port_work_delta())]);
         }
         let pool=rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         pool.install(||{
@@ -556,17 +557,23 @@ mod tests{
             // All views and each nonempty port must be processed exactly once.
             let hits:[AtomicUsize;12]=Default::default();
             let flushed:[AtomicUsize;6]=Default::default();
-            let totals=plan.run(&mut world.views,1,&|slot,_|{
+            let totals=plan.run(&mut world.views,1,&|slot,view|{
+                view.record_port_work(1,65);
                 hits[slot].fetch_add(1,Ordering::Relaxed);
                 (1,1)
             },&|port|{flushed[port].fetch_add(1,Ordering::Relaxed);},&||{});
             assert_eq!(totals,(12,12));
             assert!(hits.iter().all(|n|n.load(Ordering::Relaxed)==1));
             assert!(flushed.iter().all(|n|n.load(Ordering::Relaxed)==1));
-            world.views[0].record_spatial_work(17,10000,true);
+            // Spatial workers feed phase-specific changes back to the port scheduler.
+            world.views[0].record_port_work(17,10000);
+            plan.apply_work_deltas(17%4,&[(0,world.views[0].take_port_work_delta())]);
             assert!(!plan.prepare_adaptive(&world.players,17,3));
             assert_eq!(plan.last_sort,Some(1));
-            for v in &mut world.views{v.record_spatial_work(18,100,true);}
+            for (i,v) in world.views.iter_mut().enumerate(){
+                v.record_port_work(18,100);
+                plan.apply_work_deltas(18%4,&[(i%6,v.take_port_work_delta())]);
+            }
             plan.close(0,world.views[0].port_work_contributions());plan.join(0,5);
             assert!(plan.prepare_adaptive(&world.players,18,3));
             assert_eq!(plan.last_sort,Some(18));

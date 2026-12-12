@@ -3213,8 +3213,8 @@ pub struct View {
     left: Vec<u32>,
     pub events: Vec<u8>,
     pub runs: Vec<std::ops::Range<usize>>,
-    selection:Vec<StateSelection>,
-    selection_mode:bool,
+    pub(crate) selection:Vec<StateSelection>,
+    pub(crate) selection_mode:bool,
     selected_count:usize,
     pub(crate) state_count:usize,
     // Only set by the tile path after its common run prefix has been

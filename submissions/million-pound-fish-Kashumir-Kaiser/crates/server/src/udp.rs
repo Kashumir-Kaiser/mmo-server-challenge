@@ -4779,8 +4779,8 @@ impl Packer {
             let mut left=count;
             while left!=0{
                 let run=cursor.take(left).expect("selection population count");
-                self.buf.extend_from_slice(records[run].as_flattened());
                 left-=run.len();
+                self.buf.extend_from_slice(records[run].as_flattened());
             }
             remaining-=count;
         }
@@ -4991,8 +4991,9 @@ impl Packer {
         {
             let mut matched=0usize;
             for run in runs{
+                if matched==prefix_rows{break;}
+                if run.is_empty(){continue;}
                 let n=(prefix_rows-matched).min(run.len());
-                if n==0{break;}
                 debug_assert_eq!(
                     records[run.start..run.start+n].as_flattened(),
                     &prefix[matched*13..(matched+n)*13],

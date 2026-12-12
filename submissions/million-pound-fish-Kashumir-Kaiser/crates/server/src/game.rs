@@ -1443,6 +1443,8 @@ impl World {
                 let shared_prefix=v.common_prefix.and_then(|(key,rows)|
                     grid.tile_owned_prefix(key,tick)
                         .filter(|prefix|rows==prefix.rows));
+                // Borrow only the selection so UDP can mutate the disjoint transmit buffers.
+                let selection=v.selection_mode.then_some(v.selection.as_slice());
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
@@ -1453,8 +1455,8 @@ impl World {
                         &v.tail,
                         &grid.wire,
                         &v.runs,
-                        v.selection(),
-                        v.selection().map(crate::view::StateSelection::count)
+                        selection,
+                        selection.map(crate::view::StateSelection::count)
                             .or_else(||grid.counts_state().then_some(v.state_count)),
                         queued_snapshot.as_ref(),
                         shared_prefix,
@@ -1474,7 +1476,7 @@ impl World {
                                 end(&mut buf, i);
                             }
                         };
-                        if let Some(selection)=v.selection(){
+                        if let Some(selection)=selection{
                             crate::view::StateSelection::for_each_run(selection,&mut append_state);
                         }else{
                             for run in &v.runs{append_state(run.clone());}

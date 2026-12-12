@@ -226,7 +226,7 @@ impl SurveyGrid {
 #[derive(Default)]
 pub(super) struct SurveyView {
     last:Option<u32>,
-    phase:Option<u8>,
+    pub(super) phase:Option<u8>,
     // Only subjects not known at last survey, announced immediately
     // by the near path. Ordinary existing subjects require no set.
     fresh:HashMap<u32,usize>,
@@ -381,9 +381,9 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                         let i=start+enter.trailing_zeros() as usize;
                         enter&=enter-1;
                         let id=grid.ids[i];
-                        if !state.fresh.contains_key(&id){
-                            state.info_rows.push(i);
-                            if !survey{state.fresh.insert(id,grid.slots[i]);}
+                        if !view.survey.fresh.contains_key(&id){
+                            view.survey.info_rows.push(i);
+                            if !survey{view.survey.fresh.insert(id,grid.slots[i]);}
                         }
                     }
                     if survey{
@@ -410,8 +410,8 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
         for id in ids{view.events.u32(*id);}
         end(&mut view.events,at);
     }
-    for &row in &state.info_rows{grid.append_info(cold,row,&mut view.events);}
-    if survey{state.fresh.clear();state.last=Some(tick);}
+    for &row in &view.survey.info_rows{grid.append_info(cold,row,&mut view.events);}
+    if survey{view.survey.fresh.clear();view.survey.last=Some(tick);}
     candidates
 }
 
