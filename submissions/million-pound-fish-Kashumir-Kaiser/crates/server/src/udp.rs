@@ -5318,7 +5318,7 @@ pub(crate) fn send_tick(
         }
     }}
     #[cfg(target_os="linux")]
-    if direct_selection.is_none()&&options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
+    if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
         if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
             let prepare_start = sampled.then(Instant::now);
             let deadline=*scatter_wait.get_or_insert_with(||{
@@ -5327,7 +5327,12 @@ pub(crate) fn send_tick(
                         .map(|wait|wait.min(next_wait)))
             });
             let eligible=deadline.is_some();
-            let ready = eligible && TX.with(|tx| tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count));
+            let ready = eligible && TX.with(|tx|{
+                let mut tx=tx.borrow_mut();
+                if let Some(selection)=direct_selection{
+                    tx.shared_state.prepare_selection(records,selection,tick,state_count)
+                }else{tx.shared_state.prepare(records,runs,tick,state_count)}
+            });
             if sampled && eligible {
                 let prepare_ns = prepare_start.unwrap().elapsed().as_nanos();
                 let (hits,blocks,private_so_far,memo_hit,frame_reused,frame_allocated,frame_free) = TX.with(|tx| {
@@ -5351,8 +5356,9 @@ pub(crate) fn send_tick(
                     let tx=&mut *tx.borrow_mut();
                     let build_start = sampled.then(Instant::now);
                     let shared=if options.shared_state==scatter::SharedStateMode::Scatter{
-                        tx.shared_state.plan_source(runs,state_count,
-                            inline_bodies.then_some(&mut tx.inline_sources.bodies))
+                        let bank=inline_bodies.then_some(&mut tx.inline_sources.bodies);
+                        if direct_selection.is_some(){tx.shared_state.plan_source_current(bank)}
+                        else{tx.shared_state.plan_source(runs,state_count,bank)}
                     }else{None};
                     let scatter = shared.is_some();
                     let buf=if let Some(body)=shared{
