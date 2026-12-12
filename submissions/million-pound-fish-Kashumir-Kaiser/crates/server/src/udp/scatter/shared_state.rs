@@ -701,7 +701,7 @@ impl Cache{
         // Recheck exact keys after observation: another frame of the
         // same view might have evicted a colliding direct-map slot.
         let hits=if self.resolve_mode.0{self.resolve_keys()}else{self.keys.iter().filter(|k|self.find(k).is_some()).count()};
-        let ready=hits!=0&&hits*2>=self.keys.len();
+        let ready=hits!=0&&(!self.partial.0||hits*2>=self.keys.len());
         if ready&&self.reuse!=ReuseMode::Off{
             if let Some(runs)=repeat_runs.filter(|runs|runs.len()<=MAX_REPEAT_RUNS){
                 self.last_runs.extend_from_slice(runs);self.last_count=Some(count);
