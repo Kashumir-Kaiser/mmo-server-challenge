@@ -2133,11 +2133,12 @@ impl Grid {
     // the next rebuild. Bound even pathological crowds before sorting.
     pub fn chat_near(&self,players:&[Option<Player>],sender:u32,x:f32,y:f32,layer:u8)->Vec<u32>{
         use crate::chat::{LOCAL_RADIUS as R,LOCAL_LIMIT,CANDIDATE_LIMIT};
-        if self.rows.len()!=1601{return Vec::new();}
+        let phases=if self.survey.enabled(){1}else{PHASES};
+        if self.rows.len()!=phases*SIDE+1{return Vec::new();}
         let mut found=Vec::new();let mut examined=0;
-        'phases:for phase in 0..4{
+        'phases:for phase in 0..phases{
             for cy in cell(y-R)..=cell(y+R){
-                let row=phase*400+cy as usize;
+                let row=phase*SIDE+cy as usize;
                 let (a,b)=self.range(row,cell(x-R) as usize,cell(x+R) as usize);
                 for i in a..b {
                     if examined>=CANDIDATE_LIMIT{break 'phases;}
@@ -2382,7 +2383,8 @@ impl Grid {
         let dirty_update=self.dirty_rows.0.is_some()&&self.structural_ready
             &&self.incremental_mode==IncrementalMode::Reuse
             &&matches!(self.record_mode,GridRecord::Incremental)
-            &&matches!(self.lookup,GridLookup::Persistent)&&self.persistent.initialized;
+            &&matches!(self.lookup,GridLookup::Persistent)&&self.persistent.initialized
+            &&!self.survey.enabled();
         let mut packed_active=false;
         if matches!(self.record_mode,GridRecord::Packed) {
             self.packed.clear();
@@ -2535,7 +2537,8 @@ impl Grid {
         }else{
             self.rows.clear();
             let mut at = 0;
-            for row in 0..=PHASES * SIDE {
+            let row_count=if self.survey.enabled(){SIDE}else{PHASES*SIDE};
+            for row in 0..=row_count {
                 while at < self.keys.len() && self.keys[at] < (row * SIDE) as u32 {
                     at += 1;
                 }
