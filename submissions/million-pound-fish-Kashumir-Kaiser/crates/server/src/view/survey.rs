@@ -296,16 +296,26 @@ fn append_except(runs:&mut Vec<std::ops::Range<usize>>,a:usize,b:usize,own:usize
     b-a-1
 }
 fn select_except(runs:&mut Vec<std::ops::Range<usize>>,selection:&mut Vec<super::StateSelection>,
-                 selected_count:&mut usize,a:usize,b:usize,own:usize)->usize{
+                 stats:&mut super::SelectionStats,selected_count:&mut usize,
+                 a:usize,b:usize,own:usize)->usize{
     #[cfg(test)]
     let count=append_except(runs,a,b,own);
     #[cfg(not(test))]
     let count=if own<a||own>=b{b-a}else{b-a-1};
     if own<a||own>=b{
-        if a<b{selection.push(super::StateSelection{base:a,end:b,bits:0});}
+        if a<b{
+            selection.push(super::StateSelection{base:a,end:b,bits:0});
+            stats.push_span(a,b,crate::udp::STATE_RECORDS_PER_DGRAM);
+        }
     }else{
-        if a<own{selection.push(super::StateSelection{base:a,end:own,bits:0});}
-        if own+1<b{selection.push(super::StateSelection{base:own+1,end:b,bits:0});}
+        if a<own{
+            selection.push(super::StateSelection{base:a,end:own,bits:0});
+            stats.push_span(a,own,crate::udp::STATE_RECORDS_PER_DGRAM);
+        }
+        if own+1<b{
+            selection.push(super::StateSelection{base:own+1,end:b,bits:0});
+            stats.push_span(own+1,b,crate::udp::STATE_RECORDS_PER_DGRAM);
+        }
     }
     *selected_count+=count;
     count
@@ -325,7 +335,7 @@ fn union_columns(a:Window,b:Option<Window>,row:usize)->Option<(usize,usize)>{
 // viewer cohort surveys at least once in every four consecutive ticks.
 pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>],
                                      grid:&Grid,slot:usize,tick:u32)->usize{
-    let View{survey:state,left,runs,selection,selected_count,state_count,events,..}=view;
+    let View{survey:state,left,runs,selection,selection_stats,selected_count,state_count,events,..}=view;
     let g=&grid.survey;
     assert_eq!(g.tick,Some(tick),"temporal history must be published before fanout");
     let own=g.slot_rows.get(slot).copied()
@@ -394,7 +404,7 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                 // Steady interiors: no per-lane distance evaluation,
                 // membership access, or INFO/LEAVE bookkeeping at all.
                 if curr==Class::Full&&prev==Class::Full{
-                    let count=select_except(runs,selection,selected_count,c.start,c.end,own);
+                    let count=select_except(runs,selection,selection_stats,selected_count,c.start,c.end,own);
                     if COUNT{*state_count+=count;}
                     continue;
                 }
@@ -429,6 +439,7 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                     }
                     if current!=0{
                         selection.push(super::StateSelection{base:start,end,bits:current});
+                        selection_stats.push_mask(start,end,current,crate::udp::STATE_RECORDS_PER_DGRAM);
                         #[cfg(test)]
                         append_bits(runs,start,current);
                         let selected=current.count_ones() as usize;

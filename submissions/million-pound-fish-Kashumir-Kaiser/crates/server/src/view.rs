@@ -1833,6 +1833,52 @@ impl StateSelection{
     }
 }
 
+// Gather selection geometry as the survey emits spans and masks. Packet
+// dispatch then reuses these totals instead of walking all mask runs again.
+#[derive(Default)]
+pub(crate) struct SelectionStats{
+    runs:usize,
+    frame_used:usize,
+    frame_runs:usize,
+    max_frame_runs:usize,
+    last_end:Option<usize>,
+}
+impl SelectionStats{
+    fn push_run(&mut self,start:usize,end:usize,capacity:usize){
+        if start>=end{return;}
+        let continued=self.last_end==Some(start);
+        if !continued{self.runs+=1;}
+        let mut at=start;
+        while at<end{
+            if self.frame_used==0||!continued&&at==start{self.frame_runs+=1;}
+            let take=(end-at).min(capacity-self.frame_used);
+            at+=take;self.frame_used+=take;
+            if self.frame_used==capacity{
+                self.max_frame_runs=self.max_frame_runs.max(self.frame_runs);
+                self.frame_used=0;self.frame_runs=0;
+            }
+        }
+        self.last_end=Some(end);
+    }
+    pub(crate) fn push_span(&mut self,start:usize,end:usize,capacity:usize){
+        self.push_run(start,end,capacity);
+    }
+    pub(crate) fn push_mask(&mut self,base:usize,end:usize,mut bits:u64,capacity:usize){
+        while bits!=0{
+            let first=bits.trailing_zeros() as usize;
+            let len=(bits>>first).trailing_ones() as usize;
+            let start=base+first;
+            self.push_run(start,(start+len).min(end),capacity);
+            let stop=first+len;
+            bits=if stop==64{0}else{bits&(u64::MAX<<stop)};
+        }
+    }
+    pub(crate) fn run_count(&self)->usize{self.runs}
+    pub(crate) fn max_runs_per_frame(&self)->usize{
+        self.max_frame_runs.max(self.frame_runs)
+    }
+}
+
 // Borrowed publication certificate. Queued UDP plans clone the owner,
 // never a borrowed slice. The contiguous fallback still uses bytes.
 pub(crate) struct CommonPrefix<'a>{
@@ -3213,6 +3259,7 @@ pub struct View {
     pub events: Vec<u8>,
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) selection:Vec<StateSelection>,
+    pub(crate) selection_stats:SelectionStats,
     pub(crate) selection_mode:bool,
     pub(crate) selected_count:usize,
     pub(crate) selection_run_count:usize,
@@ -3231,10 +3278,18 @@ pub struct View {
 impl View {
     pub(crate) fn selection(&self)->Option<&[StateSelection]>{self.selection_mode.then_some(&self.selection)}
     fn select_span(&mut self,start:usize,end:usize){
-        if start<end{self.selection.push(StateSelection{base:start,end,bits:0});}
+        if start<end{
+            self.selection_stats.push_span(start,end,crate::udp::STATE_RECORDS_PER_DGRAM);
+            self.selected_count+=end-start;
+            self.selection.push(StateSelection{base:start,end,bits:0});
+        }
     }
     fn select_mask(&mut self,base:usize,end:usize,bits:u64){
-        if bits!=0{self.selection.push(StateSelection{base,end,bits});}
+        if bits!=0{
+            self.selection_stats.push_mask(base,end,bits,crate::udp::STATE_RECORDS_PER_DGRAM);
+            self.selected_count+=bits.count_ones() as usize;
+            self.selection.push(StateSelection{base,end,bits});
+        }
     }
     pub(crate) fn set_survey_phase(&mut self,phase:u8){
         assert!((phase as usize)<PHASES);
@@ -3621,6 +3676,7 @@ impl View {
                                     grid:&Grid,tick:u32)->usize {
         self.runs.clear();
         self.selection.clear();
+        self.selection_stats=SelectionStats::default();
         self.selection_mode=grid.survey.enabled();
         self.selected_count=0;
         self.selection_run_count=0;
@@ -3630,9 +3686,9 @@ impl View {
         self.tail.clear();
         if grid.survey.enabled(){
             let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick);
-            let (runs,max_frame_runs)=StateSelection::classify(&self.selection,crate::udp::STATE_RECORDS_PER_DGRAM);
-            self.selection_run_count=runs;
-            self.direct_selection=runs>32&&max_frame_runs>24;
+            self.selection_run_count=self.selection_stats.run_count();
+            self.direct_selection=self.selection_run_count>32&&
+                self.selection_stats.max_runs_per_frame()>24;
             #[cfg(not(test))]
             if !self.direct_selection{
                 StateSelection::expand(&self.selection,&mut self.runs);
