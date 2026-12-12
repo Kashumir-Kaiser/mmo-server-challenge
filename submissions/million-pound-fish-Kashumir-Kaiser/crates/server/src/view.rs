@@ -190,13 +190,15 @@ struct CompactRecord {
 }
 impl CompactRecord {
     #[inline]
-    fn new(slot:usize,p:&Player)->Self {
-        let row=(p.id%PHASES as u32)*SIDE as u32+cell(p.y);
-        Self{key:row*SIDE as u32+cell(p.x),id:p.id,slot}
+    fn new(slot:usize,p:&Player,phased:bool)->Self {
+        let base=cell(p.y)*SIDE as u32+cell(p.x);
+        let key=if phased{(p.id%PHASES as u32)*(SIDE*SIDE) as u32+base}else{base};
+        Self{key,id:p.id,slot}
     }
     #[inline]
-    fn from_cell(slot:usize,p:&Player,base:u32)->Self{
-        Self{key:(p.id%PHASES as u32)*(SIDE*SIDE) as u32+base,id:p.id,slot}
+    fn from_cell(slot:usize,p:&Player,base:u32,phased:bool)->Self{
+        let key=if phased{(p.id%PHASES as u32)*(SIDE*SIDE) as u32+base}else{base};
+        Self{key,id:p.id,slot}
     }
     #[inline]
     fn order(self)->(u32,u32) {(self.key,self.id)}
@@ -261,11 +263,12 @@ impl IncrementalMode {
 struct IncrementalScratch {
     retained: Vec<CompactRecord>,
     moved: Vec<CompactRecord>,
+    removed_rows:Vec<usize>,
     seen: Vec<bool>,
 }
 impl IncrementalScratch {
     fn rebuild<'a>(&mut self, records:&mut Vec<CompactRecord>, players:&'a[Option<Player>],
-                   live:impl Iterator<Item=(usize,&'a Player)>) {
+                   live:impl Iterator<Item=(usize,&'a Player)>,phased:bool) {
         self.retained.clear();self.moved.clear();
         self.seen.resize(players.len(),false);
         self.seen.fill(false);
@@ -273,12 +276,12 @@ impl IncrementalScratch {
             let Some(p)=players.get(old.slot).and_then(Option::as_ref) else {continue;};
             if p.id!=old.id {continue;}
             self.seen[old.slot]=true;
-            let new=CompactRecord::new(old.slot,p);
+            let new=CompactRecord::new(old.slot,p,phased);
             if old.key==new.key {self.retained.push(new);}
             else {self.moved.push(new);}
         }
         for (slot,p) in live {
-            if !self.seen[slot] {self.moved.push(CompactRecord::new(slot,p));}
+            if !self.seen[slot] {self.moved.push(CompactRecord::new(slot,p,phased));}
         }
         self.merge(records);
     }
@@ -291,12 +294,12 @@ impl IncrementalScratch {
     fn rebuild_lazy<'a>(&mut self,records:&mut Vec<CompactRecord>,
                         players:&'a[Option<Player>],
                         live:impl Iterator<Item=(usize,&'a Player)>+Clone,
-                        live_count:Option<usize>,mut changes:Option<&mut RowChanges>)->bool {
+                        live_count:Option<usize>,mut changes:Option<&mut RowChanges>,phased:bool)->bool {
         let count=live_count.unwrap_or_else(||live.clone().count());
         let mut prefix=0;
         for &old in records.iter(){
             let Some(p)=players.get(old.slot).and_then(Option::as_ref)else{break;};
-            if p.id!=old.id||CompactRecord::new(old.slot,p).key!=old.key{break;}
+            if p.id!=old.id||CompactRecord::new(old.slot,p,phased).key!=old.key{break;}
             prefix+=1;
         }
         if prefix==records.len()&&prefix==count {
@@ -311,7 +314,7 @@ impl IncrementalScratch {
                 if let Some(changes)=changes.as_deref_mut(){changes.mark(old.key,-1);}
                 continue;
             };
-            let new=CompactRecord::new(old.slot,p);
+            let new=CompactRecord::new(old.slot,p,phased);
             if old.key==new.key{self.retained.push(new);}
             else{
                 if let Some(changes)=changes.as_deref_mut(){
@@ -330,7 +333,7 @@ impl IncrementalScratch {
             for r in self.retained.iter().chain(&self.moved){self.seen[r.slot]=true;}
             for (slot,p) in live {
                 if !self.seen[slot]{
-                    let new=CompactRecord::new(slot,p);
+                    let new=CompactRecord::new(slot,p,phased);
                     if let Some(changes)=changes.as_deref_mut(){changes.mark(new.key,1);}
                     self.moved.push(new);
                 }
@@ -347,20 +350,38 @@ impl IncrementalScratch {
     // Only dirty slots are dereferenced and rebuilt. A quiet publication
     // need not even traverse the old record array.
     fn rebuild_events(&mut self,records:&mut Vec<CompactRecord>,players:&[Option<Player>],
-                      spatial:&SpatialIndex,mut changes:Option<&mut RowChanges>)->bool{
+                      spatial:&SpatialIndex,mut changes:Option<&mut RowChanges>,phased:bool,
+                      slot_rows:Option<&[usize]>)->bool{
         if spatial.changed().is_empty(){return true;}
         if let Some(changes)=changes.as_deref_mut(){changes.clear();}
         self.retained.clear();self.moved.clear();
-        for &old in records.iter(){
-            if spatial.is_dirty(old.slot){
-                if let Some(changes)=changes.as_deref_mut(){changes.mark(old.key,-1);}
-            }else{self.retained.push(old);}
+        if let Some(slot_rows)=slot_rows{
+            self.removed_rows.clear();
+            for &slot in spatial.changed(){
+                let Some(&row)=slot_rows.get(slot)else{continue;};
+                if row<records.len()&&records[row].slot==slot{self.removed_rows.push(row);}
+            }
+            self.removed_rows.sort_unstable();
+            let mut start=0;
+            for &row in &self.removed_rows{
+                if row<start{continue;}
+                if let Some(changes)=changes.as_deref_mut(){changes.mark(records[row].key,-1);}
+                self.retained.extend_from_slice(&records[start..row]);
+                start=row+1;
+            }
+            self.retained.extend_from_slice(&records[start..]);
+        }else{
+            for &old in records.iter(){
+                if spatial.is_dirty(old.slot){
+                    if let Some(changes)=changes.as_deref_mut(){changes.mark(old.key,-1);}
+                }else{self.retained.push(old);}
+            }
         }
         for &slot in spatial.changed(){
             if let Some(p)=players[slot].as_ref(){
                 let base=spatial.base_cell(slot).expect("indexed live slot");
-                let new=CompactRecord::from_cell(slot,p,base);
-                debug_assert_eq!(new.key,CompactRecord::new(slot,p).key);
+                let new=CompactRecord::from_cell(slot,p,base,phased);
+                debug_assert_eq!(new.key,CompactRecord::new(slot,p,phased).key);
                 if let Some(changes)=changes.as_deref_mut(){changes.mark(new.key,1);}
                 self.moved.push(new);
             }else{debug_assert_eq!(spatial.base_cell(slot),None);}
@@ -1342,6 +1363,65 @@ fn encode_state_record(p:Record)->[u8;13] {
     wire
 }
 
+#[inline]
+fn reusable_wire_row(old:&[u8;13],record:CompactRecord,p:&Player)->bool{
+    u32::from_le_bytes([old[0],old[1],old[2],old[3]])==record.id&&
+        u32::from_le_bytes([old[4],old[5],old[6],old[7]])==p.x.to_bits()&&
+        u32::from_le_bytes([old[8],old[9],old[10],old[11]])==p.y.to_bits()&&
+        old[12]==p.flags()
+}
+
+fn publish_incremental_delta(compact:&[CompactRecord],players:&[Option<Player>],cold:&[Option<PlayerCold>],
+    prior_slots:&[usize],prior_wire:&[[u8;13]],info_enabled:bool,info:&mut Vec<InfoFrame>,
+    keys:&mut Vec<u32>,xs:&mut Vec<f32>,ys:&mut Vec<f32>,ids:&mut Vec<u32>,slots:&mut Vec<usize>,
+    wire:&mut Vec<[u8;13]>,parallel:bool){
+    let n=compact.len();
+    if parallel{
+        keys.resize(n,0);xs.resize(n,0.);ys.resize(n,0.);
+        ids.resize(n,0);slots.resize(n,0);wire.resize(n,[0;13]);
+        (compact,keys.as_mut_slice(),xs.as_mut_slice(),ys.as_mut_slice(),ids.as_mut_slice(),
+            slots.as_mut_slice(),wire.as_mut_slice())
+            .into_par_iter().with_min_len(512)
+            .for_each(|(&r,key,x,y,id,slot,bytes)|{
+                let p=players[r.slot].as_ref().expect("live snapshot row");
+                let old=prior_slots.get(r.slot).and_then(|&row|prior_wire.get(row))
+                    .filter(|old|reusable_wire_row(old,r,p));
+                *key=r.key;*x=p.x;*y=p.y;*id=r.id;*slot=r.slot;
+                *bytes=old.copied().unwrap_or_else(||encode_state_record(Record{
+                    key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()}));
+            });
+        if info_enabled{
+            info.resize_with(players.len(),InfoFrame::default);
+            info.par_iter_mut().zip(players.par_iter()).zip(cold.par_iter())
+                .with_min_len(512).for_each(|((frame,p),c)|{
+                    if let Some(p)=p{
+                        if frame.id!=p.id||frame.len==0{
+                            frame.refresh(p.id,&c.as_ref().expect("live cold row").name);
+                        }
+                    }
+                });
+        }
+        return;
+    }
+    keys.clear();xs.clear();ys.clear();ids.clear();slots.clear();wire.clear();
+    keys.reserve(n);xs.reserve(n);ys.reserve(n);ids.reserve(n);slots.reserve(n);wire.reserve(n);
+    if info_enabled{info.resize_with(players.len(),InfoFrame::default);}
+    for &r in compact{
+        let p=players[r.slot].as_ref().expect("live snapshot row");
+        let old=prior_slots.get(r.slot).and_then(|&row|prior_wire.get(row))
+            .filter(|old|reusable_wire_row(old,r,p));
+        keys.push(r.key);xs.push(p.x);ys.push(p.y);ids.push(r.id);slots.push(r.slot);
+        wire.push(old.copied().unwrap_or_else(||encode_state_record(Record{
+            key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()})));
+        if info_enabled{
+            let frame=&mut info[r.slot];
+            if frame.id!=r.id||frame.len==0{
+                frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
+            }
+        }
+    }
+}
+
 // Geometry depends on coordinates, the immutable subject snapshot, and
 // the due phase, not the viewer's identity or previous membership.
 // Share only bit-identical coordinates: no quantization or fuzzy reuse.
@@ -2189,7 +2269,13 @@ impl Grid {
         self.geometry_publication=self.geometry_publication.checked_add(1).expect("geometry publication exhausted");
         self.geometry_delta_valid=false;
         let event_source=if self.incremental_mode==IncrementalMode::Reuse&&matches!(self.record_mode,GridRecord::Incremental){spatial}else{None};
-        let event_delta=event_source.filter(|s|self.structural_ready&&self.spatial_epoch==Some(s.previous_epoch()));
+        let event_delta=event_source.filter(|s|self.structural_ready&&
+            self.spatial_epoch==Some(s.previous_epoch())&&
+            !s.changed().is_empty()&&
+            s.changed().len().saturating_mul(4)<self.compact.len());
+        let prior_wire=if event_delta.is_some()&&self.survey.prior_slot_rows().is_some(){
+            Some(self.wire.publish())
+        }else{None};
         self.spatial_epoch=event_source.map(SpatialIndex::epoch);
         self.shared.tick=None;self.grouped.tick=None;self.tiles.invalidate();self.reuse_geometry.invalidate();
         let mut unchanged=false;
@@ -2204,7 +2290,7 @@ impl Grid {
             self.packed.clear();
             packed_active=true;
             for (slot,p) in live.clone() {
-                if let Some(word)=pack_record(CompactRecord::new(slot,p)) {
+                if let Some(word)=pack_record(CompactRecord::new(slot,p,!self.survey.enabled())) {
                     self.packed.push(word);
                 } else {
                     // Whole-snapshot fallback avoids merging incompatible
@@ -2214,6 +2300,7 @@ impl Grid {
             }
             if packed_active {
                 match self.sort {
+                    _ if self.survey.enabled()=>self.packed.par_sort_unstable(),
                     // Key-only stable radix is sufficient for ordinary
                     // masks. BMI2 needs ascending identity in each cell.
                     GridSort::Radix if !self.membership.ordered()=>
@@ -2234,10 +2321,12 @@ impl Grid {
             GridRecord::Full=>{
                 self.records.clear();
                 for (slot,p) in live.clone() {
-                    let r=CompactRecord::new(slot,p);
+                    let r=CompactRecord::new(slot,p,!self.survey.enabled());
                     self.records.push(Record{key:r.key,slot,id:r.id,x:p.x,y:p.y,flags:p.flags()});
                 }
-                match self.sort {
+                if self.survey.enabled(){
+                    self.records.par_sort_unstable_by_key(|p|(p.key,p.id));
+                }else{match self.sort {
                     GridSort::Comparison if self.membership.ordered()=>
                         self.records.par_sort_unstable_by_key(|p|(p.key,p.id)),
                     GridSort::Comparison=>self.records.par_sort_unstable_by_key(|p|p.key),
@@ -2246,15 +2335,17 @@ impl Grid {
                     GridSort::Hierarchical=>hierarchical_sort(&mut self.records,&mut self.radix_scratch,|p|p.key),
                     GridSort::RadixParallel=>self.parallel_sort.radix(&mut self.records,&mut self.radix_scratch,|p|p.key),
                     GridSort::HierarchicalParallel=>self.parallel_sort.hierarchical(&mut self.records,&mut self.radix_scratch,|p|p.key),
-                }
+                }}
             }
             GridRecord::Packed if packed_active=>{},
             GridRecord::Compact|GridRecord::Packed=>{
                 self.compact.clear();
                 for (slot,p) in live.clone() {
-                    self.compact.push(CompactRecord::new(slot,p));
+                    self.compact.push(CompactRecord::new(slot,p,!self.survey.enabled()));
                 }
-                match self.sort {
+                if self.survey.enabled(){
+                    self.compact.par_sort_unstable_by_key(|p|p.order());
+                }else{match self.sort {
                     GridSort::Comparison if self.membership.ordered()=>
                         self.compact.par_sort_unstable_by_key(|p|p.order()),
                     GridSort::Comparison=>self.compact.par_sort_unstable_by_key(|p|p.key),
@@ -2263,21 +2354,23 @@ impl Grid {
                     GridSort::Hierarchical=>hierarchical_sort(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                     GridSort::RadixParallel=>self.parallel_sort.radix(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                     GridSort::HierarchicalParallel=>self.parallel_sort.hierarchical(&mut self.compact,&mut self.compact_scratch,|p|p.key),
-                }
+                }}
             }
             GridRecord::Incremental=>{
+                let phased=!self.survey.enabled();
                 if self.incremental_mode==IncrementalMode::Reference {
-                    self.incremental.rebuild(&mut self.compact,players,live);
+                    self.incremental.rebuild(&mut self.compact,players,live,phased);
                 }else{
                     let changes=if dirty_update{self.dirty_rows.0.as_deref_mut()}else{None};
                     if let Some(spatial)=event_delta{
-                        unchanged=self.incremental.rebuild_events(&mut self.compact,players,spatial,changes);
+                        unchanged=self.incremental.rebuild_events(&mut self.compact,players,spatial,changes,phased,
+                            self.survey.prior_slot_rows());
                         #[cfg(test)]
                         if unchanged{self.event_reuses+=1;}
                     }else{
                         // First publication or missed journal: the existing
                         // exact scan establishes a fresh structural baseline.
-                        unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes);
+                        unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes,phased);
                     }
                 }
             }
@@ -2297,16 +2390,28 @@ impl Grid {
             GridRecord::Packed if packed_active=>self.packed.len(),
             _=>self.compact.len(),
         };
+        let prior_slots=prior_wire.as_ref().and_then(|_|self.survey.prior_slot_rows());
         self.wire.begin_rebuild();
         if self.snapshot_parallel.0!=0&&n>=self.snapshot_parallel.0 {
-            self.publish_parallel(players,cold,packed_active);
+            if let (Some(old_wire),Some(prior_slots))=(prior_wire.as_ref(),prior_slots){
+                publish_incremental_delta(&self.compact,players,cold,prior_slots,old_wire,
+                    self.info_cache.enabled(),&mut self.info,&mut self.keys,&mut self.xs,&mut self.ys,
+                    &mut self.ids,&mut self.slots,&mut self.wire.rows,true);
+            }else{self.publish_parallel(players,cold,packed_active);}
         }else{
         self.keys.clear();self.xs.clear();self.ys.clear();
         self.ids.clear();self.slots.clear();self.wire.rows.clear();
         if self.info_cache.enabled() {
             self.info.resize_with(players.len(),InfoFrame::default);
         }
-        match self.record_mode {
+        let incremental_delta=matches!(self.record_mode,GridRecord::Incremental)&&
+            prior_wire.as_ref().is_some()&&prior_slots.is_some();
+        if incremental_delta{
+            publish_incremental_delta(&self.compact,players,cold,prior_slots.unwrap(),
+                prior_wire.as_ref().unwrap(),self.info_cache.enabled(),&mut self.info,
+                &mut self.keys,&mut self.xs,&mut self.ys,&mut self.ids,&mut self.slots,
+                &mut self.wire.rows,false);
+        }else{match self.record_mode {
             GridRecord::Full=>{
                 for i in 0..self.records.len() {
                     let p=self.records[i];
@@ -2321,7 +2426,7 @@ impl Grid {
                 if self.gather_prefetch.0==0 {self.gather_sorted::<false,false>(players,cold);}
                 else{self.gather_sorted::<false,true>(players,cold);}
             }
-        }
+        }}
         } // sequential publication
         if dirty_update{
             let changes=self.dirty_rows.0.as_deref().expect("dirty row journal");
@@ -3064,6 +3169,10 @@ pub struct View {
     pub(crate) reuse_hits:usize,
 }
 impl View {
+    pub(crate) fn set_survey_phase(&mut self,phase:u8){
+        assert!((phase as usize)<PHASES);
+        self.survey.phase=Some(phase);
+    }
     #[inline]
     pub(crate) fn record_spatial_work(&mut self,tick:u32,cost:u64,phase_specific:bool){
         if phase_specific{
@@ -3412,22 +3521,23 @@ impl View {
     }
     pub(crate) fn build(
         &mut self,
+        slot:usize,
         p: &Player,
         cold:&[Option<PlayerCold>],
         grid: &Grid,
         tick: u32,
     ) -> usize {
-        if grid.counts_state(){self.build_mode::<true>(p,cold,grid,tick)}
-        else{self.build_mode::<false>(p,cold,grid,tick)}
+        if grid.counts_state(){self.build_mode::<true>(slot,p,cold,grid,tick)}
+        else{self.build_mode::<false>(slot,p,cold,grid,tick)}
     }
-    fn build_mode<const COUNT:bool>(&mut self,p:&Player,cold:&[Option<PlayerCold>],
+    fn build_mode<const COUNT:bool>(&mut self,slot:usize,p:&Player,cold:&[Option<PlayerCold>],
                                     grid:&Grid,tick:u32)->usize {
         self.runs.clear();
         self.state_count=0;
         self.common_prefix=None;
         self.tail.clear();
         if grid.survey.enabled(){
-            let candidates=survey::build::<COUNT>(self,p,cold,grid,tick);
+            let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick);
             self.write_tail(p,tick);
             debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
             return candidates;

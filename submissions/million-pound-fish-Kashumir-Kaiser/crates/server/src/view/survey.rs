@@ -94,7 +94,9 @@ pub(super) struct SurveyGrid {
     aligned:[Aligned;AGES],
     cells:Vec<CellRun>,
     row_starts:Vec<usize>,
-    id_rows:HashMap<u32,usize>,
+    // Direct authoritative slot lookup; the row identity is checked by
+    // the viewer before the index is trusted.
+    slot_rows:Vec<usize>,
     // No wire identity can be reassigned while a past survey can refer
     // to it, even if the u32 allocator wraps immediately after retirement.
     recent_ids:HashMap<u32,u32>,
@@ -116,9 +118,12 @@ impl Default for SurveyGrid {
 impl SurveyGrid {
     pub(super) fn new(enabled:bool)->Self{
         Self{enabled,tick:None,cursor:0,frames:Default::default(),aligned:Default::default(),
-            cells:Vec::new(),row_starts:Vec::new(),id_rows:HashMap::new(),recent_ids:HashMap::new()}
+            cells:Vec::new(),row_starts:Vec::new(),slot_rows:Vec::new(),recent_ids:HashMap::new()}
     }
     pub(super) fn enabled(&self)->bool{self.enabled}
+    pub(super) fn prior_slot_rows(&self)->Option<&[usize]>{
+        self.tick.map(|_|self.slot_rows.as_slice())
+    }
     pub(super) fn retire(&mut self,id:u32,tick:u32){
         if self.enabled{self.recent_ids.insert(id,tick);}
     }
@@ -140,10 +145,11 @@ impl SurveyGrid {
             let cap=slots.iter().copied().max().map_or(0,|s|s+1);
             current.points.resize(cap,Point::default());
             current.points.fill(Point::default());
-            self.id_rows.clear();
+            self.slot_rows.resize(cap,usize::MAX);
+            self.slot_rows.fill(usize::MAX);
             for row in 0..n{
                 current.points[slots[row]]=Point{id:ids[row],x:xs[row],y:ys[row]};
-                self.id_rows.insert(ids[row],row);
+                self.slot_rows[slots[row]]=row;
             }
         }
         let current=&self.frames[self.cursor];
@@ -176,9 +182,9 @@ impl SurveyGrid {
         // independent actual-coordinate extrema are enough to prove
         // all-inside/all-outside without visiting any lane.
         self.cells.clear();self.row_starts.clear();
-        self.row_starts.resize(PHASES*SIDE+1,0);
+        self.row_starts.resize(SIDE+1,0);
         let mut row=0;
-        for grid_row in 0..PHASES*SIDE{
+        for grid_row in 0..SIDE{
             self.row_starts[grid_row]=self.cells.len();
             while row<n&&keys[row] as usize/SIDE==grid_row{
                 let start=row;let key=keys[row];
@@ -195,7 +201,7 @@ impl SurveyGrid {
                 self.cells.push(CellRun{col:key as usize%SIDE,start,end:row,now,old});
             }
         }
-        self.row_starts[PHASES*SIDE]=self.cells.len();
+        self.row_starts[SIDE]=self.cells.len();
         debug_assert_eq!(row,n);
     }
 }
@@ -203,6 +209,7 @@ impl SurveyGrid {
 #[derive(Default)]
 pub(super) struct SurveyView {
     last:Option<u32>,
+    phase:Option<u8>,
     // Only subjects not known at last survey, announced immediately
     // by the near path. Ordinary existing subjects require no set.
     fresh:HashMap<u32,usize>,
@@ -253,13 +260,16 @@ fn union_columns(a:Window,b:Option<Window>,row:usize)->Option<(usize,usize)>{
 // publication. Cold joins perform a complete survey. The same stable
 // viewer cohort surveys at least once in every four consecutive ticks.
 pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>],
-                                     grid:&Grid,tick:u32)->usize{
+                                     grid:&Grid,slot:usize,tick:u32)->usize{
     let g=&grid.survey;
     assert_eq!(g.tick,Some(tick),"temporal history must be published before fanout");
-    let own=g.id_rows[&p.id];
+    let own=g.slot_rows.get(slot).copied()
+        .filter(|&row|row<grid.ids.len()&&grid.slots[row]==slot&&grid.ids[row]==p.id)
+        .expect("viewer slot must identify its current spatial row");
     let state=&mut view.survey;
     let age=state.last.map(|t|tick.wrapping_sub(t) as usize);
-    let survey=age.is_none_or(|a|a>=4)||tick%4==p.id%4;
+    let phase=state.phase.unwrap_or((p.id%PHASES as u32) as u8);
+    let survey=age.is_none_or(|a|a>=4)||tick%4==u32::from(phase);
     let prior=age.map(|a|{
         assert!((1..=AGES).contains(&a),"live viewer missed temporal publication");
         let stamp=tick.wrapping_sub(a as u32);
@@ -300,11 +310,9 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
     let y0=before.map_or(now.ly,|w|w.ly.min(now.ly)) as usize;
     let y1=before.map_or(now.hy,|w|w.hy.max(now.hy)) as usize;
     let mut candidates=0usize;
-    for phase in 0..PHASES{
-        for y in y0..=y1{
+    for y in y0..=y1{
             let Some((lo,hi))=union_columns(now,before,y)else{continue;};
-            let r=phase*SIDE+y;
-            let row=&g.cells[g.row_starts[r]..g.row_starts[r+1]];
+            let row=&g.cells[g.row_starts[y]..g.row_starts[y+1]];
             let a=row.partition_point(|c|c.col<lo);
             let b=row.partition_point(|c|c.col<=hi);
             for c in &row[a..b]{
@@ -359,7 +367,6 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                     if COUNT{view.state_count+=current.count_ones() as usize;}
                 }
             }
-        }
     }
     for ids in view.left.chunks(300){
         let at=begin(&mut view.events,S_LEAVE);

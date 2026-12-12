@@ -14,11 +14,11 @@ fn measured()->bool{
     })
 }
 
-// Compare measured per-view cost from the same phase. Scale by current
-// population so join/leave churn does not leave a permanently stale weight.
-fn elapsed_weight(sample:u64,previous:usize,current:usize,fallback:u64)->u64{
-    if sample==0||previous==0{return fallback;}
-    ((sample as u128*current as u128)/previous as u128).min(u64::MAX as u128) as u64
+fn elapsed_weight(sample_ns:u64,sample_work:u64,current_work:u64,fallback_ns:u64,age:u32)->u64{
+    if sample_ns==0||sample_work==0||age>=64{return fallback_ns;}
+    let measured=((sample_ns as u128*current_work as u128)/sample_work as u128).min(u64::MAX as u128) as u64;
+    let old=age as u128;
+    (((measured as u128*(64-old))+(fallback_ns as u128*old))/64).min(u64::MAX as u128) as u64
 }
 
 const MAX_PORT_JOBS:usize=24;
@@ -42,7 +42,7 @@ fn bounded_assignment(weights:&[u64],workers:usize,budget:usize)->PortAssignment
     if weights.is_empty(){return PortAssignment{homes:[0;MAX_PORT_JOBS],makespan:0,lower:0,exact:true};}
     let m=workers.min(weights.len());
     let sum=weights.iter().map(|&w|w as u128).sum::<u128>();
-    let lower=(weights[0] as u128).max(sum.div_ceil(m as u128));
+    let lower=partition_lower_bound(weights,m,sum);
     let mut loads=[0u128;MAX_PORT_JOBS];
     let mut best_owner=[0usize;MAX_PORT_JOBS];
     for (i,&weight) in weights.iter().enumerate(){
@@ -94,6 +94,22 @@ fn bounded_assignment(weights:&[u64],workers:usize,budget:usize)->PortAssignment
     PortAssignment{homes,makespan:best,lower,exact:best==lower||!exhausted}
 }
 
+fn partition_lower_bound(weights:&[u64],workers:usize,total:u128)->u128{
+    if weights.is_empty(){return 0;}
+    let m=workers.min(weights.len());
+    let mut lower=(weights[0] as u128).max(total.div_ceil(m as u128));
+    // Among the heaviest m*k+1 jobs, some worker receives at least
+    // k+1. The lightest k+1 jobs in that prefix give a valid bound.
+    for k in 1..{
+        let end=m*k+1;
+        if end>weights.len(){break;}
+        let start=end-(k+1);
+        let bound=weights[start..end].iter().map(|&w|w as u128).sum();
+        lower=lower.max(bound);
+    }
+    lower
+}
+
 fn claim_port(pending:&AtomicU64,home:u64)->Option<usize>{
     let mut old=pending.load(Ordering::Relaxed);
     while old!=0{
@@ -114,7 +130,7 @@ fn balanced_enough(makespan:u128,total:u128,workers:usize)->bool{
     // Admit port ownership only when predicted imbalance over the
     // divisible-work average is <=12.5%. An oversized individual port
     // does not get to inflate this admission threshold.
-    makespan*8<=total.div_ceil(workers as u128)*9
+    makespan.saturating_mul(8).saturating_mul(workers as u128)<=total.saturating_mul(9)
 }
 fn bounded_configured()->bool{
     static ENABLED:OnceLock<bool>=OnceLock::new();
@@ -131,9 +147,11 @@ pub(super) struct PortPhase{
     weights:Vec<[u64;4]>,
     observed:Vec<AtomicU64>,
     elapsed:Vec<[u64;4]>,
-    sampled_population:Vec<[usize;4]>,
+    sampled_work:Vec<[u64;4]>,
+    elapsed_tick:Vec<[Option<u32>;4]>,
     elapsed_observed:Vec<AtomicU64>,
     order:Vec<usize>,
+    previous_rank:Vec<usize>,
     ranked:Vec<(usize,u64)>,
     registered:usize,
     last_sort:Option<u32>,
@@ -162,7 +180,8 @@ impl PortPhase{
             self.weights.resize(port+1,[0;4]);
             self.observed.resize_with(port+1,AtomicU64::default);
             self.elapsed.resize(port+1,[0;4]);
-            self.sampled_population.resize(port+1,[0;4]);
+            self.sampled_work.resize(port+1,[0;4]);
+            self.elapsed_tick.resize(port+1,[None;4]);
             self.elapsed_observed.resize_with(port+1,AtomicU64::default);
         }
         if self.locations.len()<=slot{self.locations.resize(slot+1,None);}
@@ -170,6 +189,7 @@ impl PortPhase{
         let pos=self.ports[port].len();
         self.ports[port].push(slot);
         self.locations[slot]=Some((port,pos));
+        for phase in 0..4{self.weights[port][phase]=self.weights[port][phase].saturating_add(64);}
         self.registered+=1;
     }
     pub(super) fn contains(&self,slot:usize)->bool{
@@ -182,7 +202,12 @@ impl PortPhase{
         let list=&mut self.ports[port];
         assert_eq!(list.swap_remove(pos),slot);
         if pos<list.len(){self.locations[list[pos]]=Some((port,pos));}
-        if list.is_empty(){self.weights[port]=[0;4];self.elapsed[port]=[0;4];self.sampled_population[port]=[0;4];}
+        if list.is_empty(){
+            self.weights[port]=[0;4];self.elapsed[port]=[0;4];
+            self.sampled_work[port]=[0;4];self.elapsed_tick[port]=[None;4];
+        }else{
+            for phase in 0..4{self.weights[port][phase]=self.weights[port][phase].saturating_sub(64);}
+        }
     }
     fn resort(&mut self,players:&[Option<Player>],tick:u32,first:bool){
         // Adaptive ownership may skip the scheduled modulo-16 tick.
@@ -202,8 +227,11 @@ impl PortPhase{
         self.last_sort=Some(tick);
     }
     fn order_ranked(&mut self){
-        let ports=&self.ports;
-        self.ranked.sort_unstable_by_key(|&(p,cost)|Reverse((cost,ports[p].len(),p)));
+        self.previous_rank.resize(self.ports.len(),usize::MAX);
+        self.previous_rank.fill(usize::MAX);
+        for (rank,&port) in self.order.iter().enumerate(){self.previous_rank[port]=rank;}
+        let previous_rank=&self.previous_rank;
+        self.ranked.sort_unstable_by_key(|&(p,cost)|(Reverse(cost),previous_rank[p],p));
         self.order.clear();self.order.extend(self.ranked.iter().map(|&(p,_)|p));
         self.assignment=None;
     }
@@ -216,46 +244,54 @@ impl PortPhase{
         for (dest,&(_,cost)) in weights.iter_mut().zip(&self.ranked){*dest=cost;}
         Some(bounded_assignment(&weights[..self.ranked.len()],workers,budget))
     }
+    fn estimated_cost(&self,port:usize,phase:usize,tick:u32,work:u64)->u64{
+        if !measured(){return work;}
+        let fallback=work.saturating_mul(2000);
+        let age=self.elapsed_tick[port][phase].map_or(64,|at|tick.wrapping_sub(at));
+        elapsed_weight(self.elapsed[port][phase],self.sampled_work[port][phase],work,
+            fallback,age)
+    }
     pub(super) fn prepare(&mut self,players:&[Option<Player>],tick:u32){
         self.resort(players,tick,false);
         let phase=(tick%4) as usize;
         self.ranked.clear();
-        let use_elapsed=measured();
         for (p,slots) in self.ports.iter().enumerate(){
             if slots.is_empty(){continue;}
             let n=slots.len();
             let cold=(n as u64).saturating_mul(64);
             let work=self.weights[p][phase].max(cold);
-            // Cold estimate uses 2 microseconds per viewer, in the same
-            // units as measured samples. Never mix nanoseconds and bytes.
-            let cost=if use_elapsed{elapsed_weight(self.elapsed[p][phase],self.sampled_population[p][phase],n,(n as u64).saturating_mul(2000))}else{work};
+            let cost=self.estimated_cost(p,phase,tick,work);
             self.ranked.push((p,cost));
         }
         self.order_ranked();
-        if bounded_configured(){
-            self.assignment=self.build_assignment(rayon::current_num_threads(),PORT_SEARCH_NODES);
-        }
+        let budget=if bounded_configured(){PORT_SEARCH_NODES}else{0};
+        self.assignment=self.build_assignment(rayon::current_num_threads(),budget);
         self.reset_observation();
     }
     // Same phase/candidate/byte units as the spatial scheduler. This
     // estimates a lower-cost-model alternative before running either
     // scheduler; no benchmark client or map-specific behavior is used.
-    pub(super) fn prepare_adaptive(&mut self,players:&[Option<Player>],views:&[View],tick:u32,workers:usize,phase_cost:bool)->bool{
+    pub(super) fn prepare_adaptive(&mut self,players:&[Option<Player>],tick:u32,workers:usize)->bool{
         self.ranked.clear();
         if workers<2{return false;}
+        let phase=(tick%4) as usize;
         for (p,slots) in self.ports.iter().enumerate(){
             if slots.is_empty(){continue;}
-            let cost=slots.iter().fold(0u64,|sum,&slot|
-                sum.saturating_add(views[slot].spatial_work_hint(tick,phase_cost)));
+            let work=self.weights[p][phase].max((slots.len() as u64).saturating_mul(64));
+            let cost=self.estimated_cost(p,phase,tick,work);
             self.ranked.push((p,cost));
         }
         if self.ranked.len()<workers||self.ranked.len()>MAX_PORT_JOBS{return false;}
         self.order_ranked();
         let use_bounded=bounded_configured();
-        let Some(plan)=self.build_assignment(workers,if use_bounded{PORT_SEARCH_NODES}else{0})else{return false;};
         let total=self.ranked.iter().map(|&(_,cost)|cost as u128).sum::<u128>();
+        let mut weights=[0u64;MAX_PORT_JOBS];
+        for (dest,&(_,cost)) in weights.iter_mut().zip(&self.ranked){*dest=cost;}
+        let lower=partition_lower_bound(&weights[..self.ranked.len()],workers,total);
+        if !balanced_enough(lower,total,workers){return false;}
+        let Some(plan)=self.build_assignment(workers,if use_bounded{PORT_SEARCH_NODES}else{0})else{return false;};
         if !balanced_enough(plan.makespan,total,workers){return false;}
-        if use_bounded{self.assignment=Some(plan);}
+        self.assignment=Some(plan);
         self.resort(players,tick,true);
         self.reset_observation();
         true
@@ -312,10 +348,10 @@ impl PortPhase{
         for &p in &self.order{
             self.weights[p][phase]=self.observed[p].load(Ordering::Relaxed);
             if use_elapsed{
-                // Latest same-phase measurement reacts to hotspot migration.
-                // Each port is claimed once and the broadcast joins first.
+                // Include the complete port flush in elapsed work.
                 self.elapsed[p][phase]=self.elapsed_observed[p].load(Ordering::Relaxed);
-                self.sampled_population[p][phase]=self.ports[p].len();
+                self.sampled_work[p][phase]=self.weights[p][phase];
+                self.elapsed_tick[p][phase]=Some(tick);
             }
         }
         totals
@@ -423,7 +459,7 @@ mod tests{
         }
         let pool=rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         pool.install(||{
-            assert!(plan.prepare_adaptive(&world.players,&world.views,1,3,true));
+            assert!(plan.prepare_adaptive(&world.players,1,3));
             assert_eq!(plan.last_sort,Some(1));
             // All views and each nonempty port must be processed exactly once.
             let hits:[AtomicUsize;12]=Default::default();
@@ -436,11 +472,11 @@ mod tests{
             assert!(hits.iter().all(|n|n.load(Ordering::Relaxed)==1));
             assert!(flushed.iter().all(|n|n.load(Ordering::Relaxed)==1));
             world.views[0].record_spatial_work(17,10000,true);
-            assert!(!plan.prepare_adaptive(&world.players,&world.views,17,3,true));
+            assert!(!plan.prepare_adaptive(&world.players,17,3));
             assert_eq!(plan.last_sort,Some(1));
             for v in &mut world.views{v.record_spatial_work(18,100,true);}
             plan.close(0);plan.join(0,5);
-            assert!(plan.prepare_adaptive(&world.players,&world.views,18,3,true));
+            assert!(plan.prepare_adaptive(&world.players,18,3));
             assert_eq!(plan.last_sort,Some(18));
             assert_eq!(plan.registered(),12);
             for (port,slots) in plan.ports.iter().enumerate(){
@@ -483,11 +519,12 @@ mod tests{
     }
     #[test]
     fn elapsed_cost_scales_and_saturates(){
-        assert_eq!(elapsed_weight(1000,10,20,5),2000);
-        assert_eq!(elapsed_weight(1000,10,5,5),500);
-        assert_eq!(elapsed_weight(0,10,20,5),5);
-        assert_eq!(elapsed_weight(1000,0,20,5),5);
-        assert_eq!(elapsed_weight(u64::MAX,1,2,5),u64::MAX);
+        assert_eq!(elapsed_weight(1000,10,20,5,0),2000);
+        assert_eq!(elapsed_weight(1000,10,5,5,0),500);
+        assert_eq!(elapsed_weight(0,10,20,5,0),5);
+        assert_eq!(elapsed_weight(1000,0,20,5,0),5);
+        assert_eq!(elapsed_weight(u64::MAX,1,2,5,0),u64::MAX);
+        assert_eq!(elapsed_weight(1000,10,20,5,64),5);
     }
     #[test]
     fn morton_key_distinguishes_all_cells(){

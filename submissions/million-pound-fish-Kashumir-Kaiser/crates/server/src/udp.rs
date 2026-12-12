@@ -2942,13 +2942,23 @@ enum PacketBuf {
     ScatterCompact(Box<scatter::CompactPlan>),
 }
 impl PacketBuf {
+    fn gso_stride(&self)->usize{
+        #[cfg(target_os="linux")]
+        match self{
+            Self::Scatter(plan)=>plan.stride(),
+            Self::ScatterCompact(plan)=>plan.stride(),
+            _=>DGRAM_MAX,
+        }
+        #[cfg(not(target_os="linux"))]
+        {DGRAM_MAX}
+    }
     #[cfg(target_os="linux")]
     fn is_scatter(&self)->bool{matches!(self,Self::Scatter(_)|Self::ScatterCompact(_)|Self::ScatterReliable(_))}
     #[cfg(target_os="linux")]
     fn materialize_scatter(&self,sources:Option<&scatter::InlineSources>)->Option<Vec<u8>>{
         match self{
             Self::Scatter(plan)=>Some(plan.materialize()),
-            Self::ScatterReliable(plan)=>Some(plan.materialize()),
+            Self::ScatterReliable(plan)=>Some(plan.materialize_in(sources)),
             Self::ScatterCompact(plan)=>Some(plan.materialize_in(sources)),
             _=>None,
         }
@@ -3023,6 +3033,8 @@ impl Out{
     #[inline]
     #[cfg_attr(not(target_os="linux"),allow(dead_code))]
     fn segment_count(&self)->usize{self.segs as usize}
+    #[inline]
+    fn gso_stride(&self)->usize{self.buf.gso_stride()}
 }
 
 #[cfg(target_os="linux")]
@@ -3038,7 +3050,7 @@ const CLASS_MIN_LOG:u32=11;
 const CLASS_MAX_LOG:u32=19;
 const CLASS_COUNT:usize=(CLASS_MAX_LOG-CLASS_MIN_LOG+1) as usize;
 const LOCAL_CLASS_BUDGET:usize=8<<20;
-const CLASS_LIMIT:usize=32;
+const CLASS_LIMIT:usize=64;
 
 #[cfg(feature="udp-class-bitmap")]
 struct ClassBits(u16);
@@ -3166,6 +3178,8 @@ struct Tx {
     sizes: SizePool,
     #[cfg(target_os="linux")]
     compact:Vec<Box<scatter::CompactPlan>>,
+    #[cfg(target_os="linux")]
+    reliable:Vec<Box<scatter::ReliablePlan>>,
     #[cfg(target_os="linux")]
     shared_state:scatter::SharedStateCache,
     #[cfg(target_os="linux")]
@@ -3363,6 +3377,14 @@ impl Tx {
                 self.keep_local_compact(plan,limit);
                 return;
             }
+            PacketBuf::ScatterReliable(mut plan)
+                if tuning().inline_local_pool&&async_senders()==0=>{
+                    let (prefix,metadata)=plan.recycle_inline();
+                    self.recycle(prefix);
+                    self.inline_sources.keep_reliable_metadata(metadata);
+                    if self.reliable.len()<BATCH{self.reliable.push(plan);}
+                    return;
+                }
             other=>other,
         };
         if let Some(buf)=buf.recycle(){self.recycle(buf);}
@@ -3380,6 +3402,25 @@ impl Tx {
             if let Some(plan)=self.compact.pop(){return plan;}
         }
         Box::default()
+    }
+    #[cfg(target_os="linux")]
+    fn reliable_plan(&mut self,pk:&mut Packer,records:&Arc<Vec<[u8;13]>>,
+        runs:&[std::ops::Range<usize>],tick:u32,count:usize,tail:&[u8],socket:usize,
+        metadata_pool:bool,inline_owners:bool)->Option<Box<scatter::ReliablePlan>>{
+        let mut reusable=inline_owners.then(||self.reliable.pop()).flatten();
+        if let Some(plan)=reusable.as_mut(){
+            let (prefix,metadata)=plan.recycle_inline();
+            self.recycle(prefix);
+            self.inline_sources.keep_reliable_metadata(metadata);
+        }
+        let next=scatter::ReliablePlan::new_configured(pk,records,runs,tick,count,tail,socket,
+            metadata_pool,inline_owners.then_some(&mut self.inline_sources));
+        match (next,reusable){
+            (Some(plan),Some(mut slot))=>{*slot=plan;Some(slot)}
+            (Some(plan),None)=>Some(Box::new(plan)),
+            (None,Some(slot))=>{if self.reliable.len()<BATCH{self.reliable.push(slot);}None}
+            (None,None)=>None,
+        }
     }
     fn replacement_batch(&mut self,sock:usize)->Vec<Out>{
         let cfg=tuning();
@@ -3872,6 +3913,13 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
         addrs,
         iovs,cmsgs,shared_control,msgs,control_ready,shared_ready,
     }=bank;
+    let mut batch_stride=None;
+    let common_stride=q.iter().map(|o|o.as_ref()).filter(|o|o.segment_count()>1).all(|o|{
+        let stride=o.gso_stride();
+        if batch_stride.is_some_and(|old|old!=stride){false}
+        else{batch_stride=Some(stride);true}
+    });
+    let shared_gso=shared_gso&&common_stride;
     let shared_ptr=shared_control.as_mut_ptr();
     let mut shared_len:libc::size_t=0;
     // The normal contiguous batch keeps its original stack iovecs. For
@@ -3901,7 +3949,7 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 });
                 match &o.buf{
                     PacketBuf::Scatter(plan)=>plan.parts(emit),
-                    PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
+                    PacketBuf::ScatterReliable(plan)=>plan.parts_in(sources,emit),
                     PacketBuf::ScatterCompact(plan)=>{
                         let row=rows.next().expect("compact header count");
                         plan.rearm_headers_fused(row);
@@ -3950,7 +3998,7 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                     });
                     match &o.buf{
                         PacketBuf::Scatter(plan)=>plan.parts(emit),
-                        PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
+                        PacketBuf::ScatterReliable(plan)=>plan.parts_in(sources,emit),
                         PacketBuf::ScatterCompact(plan)=>plan.parts_in(header_iter.next().expect("compact headers"),sources,emit),
                         _=>continue,
                     }
@@ -4053,11 +4101,13 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                         (*c).cmsg_level=SOL_UDP;
                         (*c).cmsg_type=UDP_SEGMENT;
                         (*c).cmsg_len=libc::CMSG_LEN(2) as _;
-                        ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,DGRAM_MAX as u16);
                         if REARM&&template{
                             if shared_gso{*shared_ready=true;}else{*control_ready|=bit;}
                         }
                     }
+                    let c=libc::CMSG_FIRSTHDR(&*h);
+                    assert!(!c.is_null());
+                    ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,o.gso_stride() as u16);
                     if shared_gso{shared_len=space as _;}
                 }
             }
@@ -5115,7 +5165,9 @@ pub(crate) fn send_tick(
         }
     }
     #[cfg(target_os="linux")]
-    if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
+    const SHARED_RUN_LIMIT:usize=24;
+    if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL&&
+        runs.len()<=SHARED_RUN_LIMIT{
         if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
             let prepare_start = sampled.then(Instant::now);
             let deadline=*scatter_wait.get_or_insert_with(||{
@@ -5172,14 +5224,14 @@ pub(crate) fn send_tick(
         }
     }
     #[cfg(target_os="linux")]
-    if (options.scatter&&async_senders()==0||
+    if state_count>=scatter::MIN_RECORDS&&(options.scatter&&async_senders()==0||
         queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&
         scatter_wait.get_or_insert_with(||{
             st.as_ref().map_or(Some(next_wait),|st|
                 st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
                     .map(|wait|wait.min(next_wait)))
         }).is_some() {
-        if let Some(layout)=scatter::Layout::new(state_count,runs,unrel) {
+        if let Some(layout)=scatter::Layout::new_optimized(state_count,runs,unrel) {
             if let Some(st)=st.as_mut(){
                 if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
                 if options.resend_hint {
@@ -5272,14 +5324,15 @@ pub(crate) fn send_tick(
             if options.queued_scatter {
                 // The same authoritative reliable prefix is already
                 // encoded. Admission does not modify it on failure.
-                if let Some(plan)=scatter::ReliablePlan::new_configured(&mut pk,snapshot,runs,tick,state_count,unrel,s.sock,options.reliable_meta_pool){
+                if let Some(plan)=tx.reliable_plan(&mut pk,snapshot,runs,tick,state_count,unrel,
+                    s.sock,options.reliable_meta_pool,inline_owners){
                     drop(st);
                     let total=plan.total as u64;
                     let segs=plan.segs;
                     if sampled {
                         eprintln!("udp_pack_sample tick={tick} session={} path=reliable_scatter state_records={state_count} datagrams={segs} contiguous_bytes_written={}",s.id,plan.prefix_bytes());
                     }
-                    tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterReliable(Box::new(plan)),segs),stats);
+                    tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterReliable(plan),segs),stats);
                     return total;
                 }
             }

@@ -6,7 +6,6 @@ use super::*;
 const COARSE:usize=100; // 4x4 base cells, 100 units per axis
 const COARSE_COUNT:usize=COARSE*COARSE;
 const GUARD:usize=3; // includes all 155-unit candidates and viewer tile
-const MAX_DIRTY:usize=128;
 const MAX_RUNS:usize=128; // per due phase, including row splits
 const MAX_CACHE_ID:u32=65_536; // cap allocations independently of churn
 
@@ -68,8 +67,8 @@ pub(super) struct Geometry{
     clock:u64,
     floor:u64,
     revisions:Vec<u64>,
-    marked:Vec<u64>,
-    dirty:Vec<usize>,
+    changed_rows:Vec<u128>,
+    expanded_rows:Vec<u128>,
     // Shared current cell starts. Stale entries are harmless: consumers
     // validate the key against the current sorted grid before use.
     starts:Vec<u32>,
@@ -89,16 +88,14 @@ impl Geometry{
     #[inline]
     fn mark(&mut self,key:u32){
         let cell=coarse(key);
-        if self.marked[cell]!=self.clock{
-            self.marked[cell]=self.clock;
-            self.dirty.push(cell);
-        }
+        self.changed_rows[cell/COARSE]|=1u128<<(cell%COARSE);
     }
     pub(super) fn prepare(&mut self,grid:&Grid,tick:u32){
         self.clock=self.clock.checked_add(1).expect("neighborhood epoch exhausted");
         self.revisions.resize(COARSE_COUNT,0);
-        self.marked.resize(COARSE_COUNT,0);
-        self.dirty.clear();
+        self.changed_rows.resize(COARSE,0);
+        self.changed_rows.fill(0);
+        self.expanded_rows.resize(COARSE,0);
         let layout_changed=self.layout!=Some(grid.layout_epoch);
         let partial=grid.view_reuse==Mode::Partial;
         // A successful wire-delta refresh proves the complete ordered
@@ -180,17 +177,25 @@ impl Geometry{
         self.finish_publication(grid,tick);
     }
     fn publish_revisions(&mut self){
-        // A conservative global invalidation bounds transition cost:
-        // never paint thousands of overlapping dirty neighborhoods.
-        if self.dirty.len()>MAX_DIRTY{
-            self.floor=self.clock;
-        }else{
-            for &cell in &self.dirty{
-                let x=cell%COARSE;let y=cell/COARSE;
-                let x0=x.saturating_sub(GUARD);let x1=(x+GUARD).min(COARSE-1);
-                for row in y.saturating_sub(GUARD)..=(y+GUARD).min(COARSE-1){
-                    self.revisions[row*COARSE+x0..row*COARSE+x1+1].fill(self.clock);
-                }
+        // Expand changed cells as row bitmaps so dense movement does not
+        // invalidate unrelated neighborhoods or revisit overlaps.
+        self.expanded_rows.fill(0);
+        let valid=(1u128<<COARSE)-1;
+        for (y,&changed) in self.changed_rows.iter().enumerate(){
+            if changed==0{continue;}
+            let mut horizontal=changed;
+            for shift in 1..=GUARD{horizontal|=(changed<<shift)|(changed>>shift);}
+            horizontal&=valid;
+            for row in y.saturating_sub(GUARD)..=(y+GUARD).min(COARSE-1){
+                self.expanded_rows[row]|=horizontal;
+            }
+        }
+        for (y,&row_bits) in self.expanded_rows.iter().enumerate(){
+            let mut bits=row_bits;
+            while bits!=0{
+                let x=bits.trailing_zeros() as usize;
+                bits&=bits-1;
+                self.revisions[y*COARSE+x]=self.clock;
             }
         }
     }
