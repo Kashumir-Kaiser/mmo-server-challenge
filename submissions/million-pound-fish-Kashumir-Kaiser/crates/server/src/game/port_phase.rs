@@ -60,16 +60,33 @@ fn bounded_assignment_with_history(weights:&[u64],workers:usize,budget:usize,
             .count());
     let has_history=previous_owner.is_some_and(|previous|
         previous.iter().take(weights.len()).any(|&worker|worker!=usize::MAX));
+    if has_history{
+        let mut loads=[0u128;MAX_PORT_JOBS];
+        let mut owners=[usize::MAX;MAX_PORT_JOBS];
+        let mut migrations=0;
+        for (i,&weight) in weights.iter().enumerate(){
+            let preferred=previous_owner.and_then(|p|p.get(i)).copied()
+                .filter(|&worker|worker<m).unwrap_or_else(||{
+                    (0..m).min_by_key(|&worker|(loads[worker],worker)).unwrap()
+                });
+            owners[i]=preferred;loads[preferred]+=weight as u128;
+            if previous_owner.and_then(|p|p.get(i))
+                .is_some_and(|&old|old!=usize::MAX&&old!=preferred){migrations+=1;}
+        }
+        let makespan=loads[..m].iter().copied().max().unwrap_or(0);
+        if makespan<best||makespan==best&&migrations<best_migrations{
+            best=makespan;best_owner=owners;best_migrations=migrations;
+        }
+    }
     let mut remaining=budget;
     let mut exhausted=false;
     let mut current=[0usize;MAX_PORT_JOBS];
     loads.fill(0);
-    // Only schedules strictly below the incumbent matter. A completed
-    // search covers all non-symmetric improving assignments.
+    // Search for a smaller makespan first, then reduce migrations on ties.
     fn search(weights:&[u64],i:usize,loads:&mut[u128],
         current:&mut[usize;MAX_PORT_JOBS],best_owner:&mut[usize;MAX_PORT_JOBS],
         best:&mut u128,best_migrations:&mut usize,lower:u128,remaining:&mut usize,
-        exhausted:&mut bool,previous_owner:Option<&[usize]>,has_history:bool,migrations:usize){
+        exhausted:&mut bool,previous_owner:Option<&[usize]>,migrations:usize){
         if *best==lower&&*best_migrations==0{return;}
         if *remaining==0{*exhausted=true;return;}
         *remaining-=1;
@@ -85,18 +102,24 @@ fn bounded_assignment_with_history(weights:&[u64],workers:usize,budget:usize,
         let mut order=[0usize;MAX_PORT_JOBS];
         for (j,dest) in order[..loads.len()].iter_mut().enumerate(){*dest=j;}
         order[..loads.len()].sort_unstable_by_key(|&j|(loads[j],j));
-        let mut previous_load=None;
-        for &j in &order[..loads.len()]{
+        for (position,&j) in order[..loads.len()].iter().enumerate(){
             let old=loads[j];
-            if !has_history&&previous_load==Some(old){continue;}
-            previous_load=Some(old);
+            let symmetric=order[..position].iter().any(|&other|{
+                if loads[other]!=old{return false;}
+                (i..weights.len()).all(|job|{
+                    let owner=previous_owner.and_then(|owners|owners.get(job))
+                        .copied().unwrap_or(usize::MAX);
+                    (owner==j)==(owner==other)
+                })
+            });
+            if symmetric{continue;}
             let next=old+weights[i] as u128;
             if next>*best{continue;}
             loads[j]=next;current[i]=j;
             let moved=previous_owner.and_then(|owners|owners.get(i))
                 .is_some_and(|&owner|owner!=usize::MAX&&owner!=j);
             search(weights,i+1,loads,current,best_owner,best,best_migrations,lower,remaining,
-                exhausted,previous_owner,has_history,migrations+usize::from(moved));
+                exhausted,previous_owner,migrations+usize::from(moved));
             loads[j]=old;
             if (*best==lower&&*best_migrations==0)||*exhausted{return;}
         }
@@ -104,7 +127,7 @@ fn bounded_assignment_with_history(weights:&[u64],workers:usize,budget:usize,
     if best>lower||has_history&&best_migrations!=0{
         search(weights,0,&mut loads[..m],&mut current,&mut best_owner,
             &mut best,&mut best_migrations,lower,&mut remaining,&mut exhausted,
-            previous_owner,has_history,0);
+            previous_owner,0);
     }
     let mut homes=[0u64;MAX_PORT_JOBS];
     for (i,&worker) in best_owner[..weights.len()].iter().enumerate(){homes[worker]|=1u64<<i;}
@@ -162,6 +185,7 @@ pub(super) struct PortPhase{
     ports:Vec<Vec<usize>>,
     locations:Vec<Option<(usize,usize)>>,
     weights:Vec<[u64;4]>,
+    actual_owner:Vec<AtomicUsize>,
     observed:Vec<AtomicU64>,
     observed_variable:Vec<AtomicU64>,
     elapsed:Vec<[u64;4]>,
@@ -200,6 +224,7 @@ impl PortPhase{
         if self.ports.len()<=port{
             self.ports.resize_with(port+1,Vec::new);
             self.weights.resize(port+1,[0;4]);
+            self.actual_owner.resize_with(port+1,||AtomicUsize::new(usize::MAX));
             self.observed.resize_with(port+1,AtomicU64::default);
             self.observed_variable.resize_with(port+1,AtomicU64::default);
             self.elapsed.resize(port+1,[0;4]);
@@ -231,6 +256,7 @@ impl PortPhase{
         if list.is_empty(){
             self.weights[port]=[0;4];self.elapsed[port]=[0;4];
             self.sampled_work[port]=[0;4];self.elapsed_tick[port]=[None;4];
+            self.actual_owner[port].store(usize::MAX,Ordering::Relaxed);
         }else{
             for (weight,old) in self.weights[port].iter_mut().zip(contribution){
                 *weight=weight.saturating_sub(old);
@@ -239,6 +265,13 @@ impl PortPhase{
     }
     pub(super) fn apply_work_deltas(&mut self,phase:usize,deltas:&[(usize,i64)]){
         for &(port,delta) in deltas{
+            let weight=&mut self.weights[port][phase];
+            if delta>=0{*weight=weight.saturating_add(delta as u64);}
+            else{*weight=weight.saturating_sub(delta.unsigned_abs());}
+        }
+    }
+    pub(super) fn apply_inline_work_deltas(&mut self,phase:usize,deltas:&[i64]){
+        for (port,&delta) in deltas.iter().take(self.weights.len()).enumerate(){
             let weight=&mut self.weights[port][phase];
             if delta>=0{*weight=weight.saturating_add(delta as u64);}
             else{*weight=weight.saturating_sub(delta.unsigned_abs());}
@@ -263,19 +296,10 @@ impl PortPhase{
     }
     fn order_ranked(&mut self){
         self.previous_owner.resize(self.ports.len(),usize::MAX);
-        self.previous_owner.fill(usize::MAX);
-        if let Some(plan)=self.assignment.take(){
-            for (worker,&home) in plan.homes.iter().enumerate(){
-                let mut owned=home;
-                while owned!=0{
-                    let rank=owned.trailing_zeros() as usize;
-                    owned&=owned-1;
-                    if let Some(&port)=self.order.get(rank){
-                        self.previous_owner[port]=worker;
-                    }
-                }
-            }
+        for (port,owner) in self.previous_owner.iter_mut().enumerate(){
+            *owner=self.actual_owner[port].load(Ordering::Relaxed);
         }
+        self.assignment=None;
         self.previous_rank.resize(self.ports.len(),usize::MAX);
         self.previous_rank.fill(usize::MAX);
         for (rank,&port) in self.order.iter().enumerate(){self.previous_rank[port]=rank;}
@@ -372,6 +396,7 @@ impl PortPhase{
         }
         let ports=&self.ports;
         let order=&self.order;
+        let actual_owner=&self.actual_owner;
         let observed=&self.observed;
         let observed_variable=&self.observed_variable;
         let elapsed_observed=&self.elapsed_observed;
@@ -385,6 +410,7 @@ impl PortPhase{
                     job
                 }else{next.fetch_add(1,Ordering::Relaxed)};
                 let Some(&port)=order.get(job)else{break};
+                actual_owner[port].store(ctx.index(),Ordering::Relaxed);
                 let started=use_elapsed.then(Instant::now);
                 let mut cost=(0,0);
                 let mut work=0u64;
@@ -414,6 +440,7 @@ impl PortPhase{
             total
         }).into_iter().fold((0,0),add_totals);
         let phase=(tick%4) as usize;
+        let mut publication=[0.0f64;5];
         for &p in &self.order{
             self.weights[p][phase]=self.observed[p].load(Ordering::Relaxed);
             if use_elapsed{
@@ -424,20 +451,28 @@ impl PortPhase{
                 let n=self.ports[p].len() as f64;
                 let v=observed_variable[p].load(Ordering::Relaxed) as f64;
                 let t=self.elapsed[p][phase] as f64;
-                let [n2,nv,v2,nt,vt]=&mut self.calibration;
-                *n2=*n2*0.875+n*n;
-                *nv=*nv*0.875+n*v;
-                *v2=*v2*0.875+v*v;
-                *nt=*nt*0.875+n*t;
-                *vt=*vt*0.875+v*t;
+                publication[0]+=n*n;
+                publication[1]+=n*v;
+                publication[2]+=v*v;
+                publication[3]+=n*t;
+                publication[4]+=v*t;
             }
         }
         if use_elapsed{
+            for (total,sample) in self.calibration.iter_mut().zip(publication){
+                *total=*total*0.875+sample;
+            }
             let [n2,nv,v2,nt,vt]=self.calibration;
-            let determinant=n2*v2-nv*nv;
+            let ridge_n=n2.max(1.0)*0.01;
+            let ridge_v=v2.max(1.0)*0.01;
+            let n_prior=nt+ridge_n*2000.0;
+            let v_prior=vt+ridge_v*31.0;
+            let determinant=(n2+ridge_n)*(v2+ridge_v)-nv*nv;
             if determinant>1.0{
-                let fixed=((nt*v2-vt*nv)/determinant).clamp(1.0,1_000_000.0);
-                let variable=((vt*n2-nt*nv)/determinant).clamp(1.0,1_000_000.0);
+                let fixed=(n_prior*(v2+ridge_v)-v_prior*nv)/determinant;
+                let variable=(v_prior*(n2+ridge_n)-n_prior*nv)/determinant;
+                let fixed=fixed.clamp(1.0,1_000_000.0);
+                let variable=variable.clamp(1.0,1_000_000.0);
                 self.global_ns_per_viewer=if self.global_ns_per_viewer>0.0{
                     self.global_ns_per_viewer*0.75+fixed*0.25
                 }else{fixed};

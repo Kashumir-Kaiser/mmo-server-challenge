@@ -130,21 +130,34 @@ impl Movers {
 #[derive(Clone,Copy,Default)]
 struct SpawnCell {
     near_full:u16,
-    near_edge:u16,
     far_full:u16,
-    far_edge:u16,
+    edge:u16,
 }
 impl SpawnCell {
     #[inline]
-    fn ambiguous(self)->bool{(self.near_edge|self.far_edge)!=0}
+    fn ambiguous(self)->bool{self.edge!=0}
 }
 const SPAWN_GRID:usize=400;
 const SPAWN_CELL: f32=25.;
 const NO_SPAWN_CELL:usize=usize::MAX;
 fn spawn_cell_index(x:f32,y:f32)->usize{
-    let column=(x/SPAWN_CELL).floor().clamp(0.,(SPAWN_GRID-1) as f32) as usize;
-    let row=(y/SPAWN_CELL).floor().clamp(0.,(SPAWN_GRID-1) as f32) as usize;
+    let column=cell(x) as usize;
+    let row=cell(y) as usize;
     row*SPAWN_GRID+column
+}
+fn spawn_bounds()->(f32,f32,f32,f32){
+    static BOUNDS:std::sync::OnceLock<(f32,f32,f32,f32)>=std::sync::OnceLock::new();
+    *BOUNDS.get_or_init(||{
+        let count=crate::harbor::spawn_count();
+        let (x,y)=crate::harbor::spawn(0);
+        let mut bounds=(x-150.,y-150.,x+150.,y+150.);
+        for index in 1..count{
+            let (x,y)=crate::harbor::spawn(index);
+            bounds.0=bounds.0.min(x-150.);bounds.1=bounds.1.min(y-150.);
+            bounds.2=bounds.2.max(x+150.);bounds.3=bounds.3.max(y+150.);
+        }
+        bounds
+    })
 }
 fn spawn_cells()->&'static[SpawnCell]{
     static CELLS:std::sync::OnceLock<Vec<SpawnCell>>=std::sync::OnceLock::new();
@@ -166,19 +179,23 @@ fn spawn_cells()->&'static[SpawnCell]{
                 let max=dx_max*dx_max+dy_max*dy_max;
                 let bit=1u16<<spawn;
                 if max<=2500.{cell.near_full|=bit;}
-                else if min<=2500.{cell.near_edge|=bit;}
+                else if min<=2500.{cell.edge|=bit;}
                 if min>2500.&&max<=22500.{cell.far_full|=bit;}
-                else if min<=22500.&&max>2500.{cell.far_edge|=bit;}
+                else if min<=22500.&&max>2500.{cell.edge|=bit;}
             }
             cell
         }).collect()
     })
 }
 fn spawn_membership_at(x:f32,y:f32)->(usize,[u16;2]){
+    let (min_x,min_y,max_x,max_y)=spawn_bounds();
+    if x<min_x||x>max_x||y<min_y||y>max_y{
+        return (NO_SPAWN_CELL,[0;2]);
+    }
     let cell_index=spawn_cell_index(x,y);
     let cell=spawn_cells()[cell_index];
     let mut near=cell.near_full;let mut far=cell.far_full;
-    let mut edge=cell.near_edge|cell.far_edge;
+    let mut edge=cell.edge;
     while edge!=0{
         let index=edge.trailing_zeros() as usize;edge&=edge-1;
         let (sx,sy)=crate::harbor::spawn(index);
@@ -1107,17 +1124,25 @@ impl World {
         if self.spawn_position[slot]==position{return;}
         let (cell,next)=spawn_membership_at(x,y);
         let old_cell=self.spawn_cell[slot];
+        let previous=self.spawn_membership[slot];
+        if previous==next{
+            self.spawn_cell[slot]=cell;
+            self.spawn_position[slot]=position;
+            return;
+        }
         if old_cell==cell&&!spawn_cells()[cell].ambiguous(){
             self.spawn_position[slot]=position;
             return;
         }
-        let previous=self.spawn_membership[slot];
-        for index in 0..self.spawn_loads.len(){
-            let bit=1u16<<index;
-            for band in 0..2{
-                if previous[band]&bit!=0&&next[band]&bit==0{
+        for band in 0..2{
+            let mut changed=previous[band]^next[band];
+            while changed!=0{
+                let index=changed.trailing_zeros() as usize;
+                changed&=changed-1;
+                let bit=1u16<<index;
+                if next[band]&bit==0{
                     self.spawn_loads[index][band]=self.spawn_loads[index][band].saturating_sub(1);
-                }else if previous[band]&bit==0&&next[band]&bit!=0{
+                }else{
                     self.spawn_loads[index][band]+=1;
                 }
             }
@@ -1443,8 +1468,10 @@ impl World {
                 let shared_prefix=v.common_prefix.and_then(|(key,rows)|
                     grid.tile_owned_prefix(key,tick)
                         .filter(|prefix|rows==prefix.rows));
-                // Borrow only the selection so UDP can mutate the disjoint transmit buffers.
-                let selection=v.selection_mode.then_some(v.selection.as_slice());
+                let selection=if v.selection_mode{Some(v.selection.as_slice())}else{None};
+                let selected_count=v.selected_count;
+                let selected_runs=v.selection_run_count;
+                let direct_selection=v.direct_selection;
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
@@ -1456,7 +1483,8 @@ impl World {
                         &grid.wire,
                         &v.runs,
                         selection,
-                        selection.map(crate::view::StateSelection::count)
+                        direct_selection,
+                        selection.map(|_|selected_count)
                             .or_else(||grid.counts_state().then_some(v.state_count)),
                         queued_snapshot.as_ref(),
                         shared_prefix,
@@ -1494,11 +1522,9 @@ impl World {
                 if let (Some(start), Some(built), Some(before)) = (start, built, before) {
                     let send_ns = built.elapsed().as_nanos() as u64;
                     let after = v.partial_counts();
-                    let records = v.selection().map(crate::view::StateSelection::count)
-                        .map(|n|n as u64)
+                    let records = selection.map(|_|selected_count as u64)
                         .unwrap_or_else(||v.runs.iter().map(|r| r.len() as u64).sum());
-                    let run_count=v.selection().map(crate::view::StateSelection::run_count)
-                        .unwrap_or(v.runs.len());
+                    let run_count=selection.map(|_|selected_runs).unwrap_or(v.runs.len());
                     let detail = v.tile_sample.take().unwrap();
                     let near = v.near_records(p, grid) as u64;
                     let build_ns = built.duration_since(start).as_nanos() as u64;

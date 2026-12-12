@@ -84,6 +84,7 @@ fn next_claim(cursors:&[ClaimCursor],offsets:&[usize],home:usize,policy:ClaimPol
 
 const ABSENT:u32=u32::MAX;
 const RADIX:usize=512; // two 9-bit passes cover all 400x400 cells
+const INLINE_PORT_DELTAS:usize=16;
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
 struct Job{key:u32,slot:usize}
 impl Job{
@@ -415,7 +416,8 @@ impl SpatialWorkers{
         let workers=rayon::broadcast(|ctx|{
             let worker=ctx.index();
             let mut totals=(0,0);
-            let mut port_deltas=Vec::<(usize,i64)>::new();
+            let mut port_deltas=[0i64;INLINE_PORT_DELTAS];
+            let mut overflow_deltas=Vec::<(usize,i64)>::new();
             let mut visit=|range:Range<usize>|{
                 for job in &self.jobs[range]{
                     // SAFETY: prepare enumerates each live slot exactly once.
@@ -427,9 +429,11 @@ impl SpatialWorkers{
                     let delta=unsafe{tiles.take_port_work_delta(job.slot)};
                     if delta!=0{
                         if let Some(port)=port_lookup.and_then(|p|p.port_for_slot(job.slot)){
-                            if let Some((_,value))=port_deltas.iter_mut().find(|(at,_)|*at==port){
+                            if let Some(value)=port_deltas.get_mut(port){
                                 *value=value.saturating_add(delta);
-                            }else{port_deltas.push((port,delta));}
+                            }else if let Some((_,value))=overflow_deltas.iter_mut().find(|(at,_)|*at==port){
+                                *value=value.saturating_add(delta);
+                            }else{overflow_deltas.push((port,delta));}
                         }
                     }
                 }
@@ -442,14 +446,15 @@ impl SpatialWorkers{
                 visit(self.offsets[worker]..self.offsets[worker+1]);
             }
             finish();
-            (totals,port_deltas)
+            (totals,port_deltas,overflow_deltas)
         });
         drop(port_lookup);
         let mut totals=(0,0);
-        for (worker_totals,deltas) in workers{
+        for (worker_totals,deltas,overflow) in workers{
             totals=add_totals(totals,worker_totals);
             if let Some(ports)=port_phase.as_deref_mut(){
-                ports.apply_work_deltas(phase,&deltas);
+                ports.apply_inline_work_deltas(phase,&deltas);
+                ports.apply_work_deltas(phase,&overflow);
             }
         }
         totals

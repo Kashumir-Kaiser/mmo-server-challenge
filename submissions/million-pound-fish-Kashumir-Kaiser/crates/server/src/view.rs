@@ -1804,28 +1804,26 @@ impl StateSelection{
     pub(crate) fn count(items:&[Self])->usize{
         items.iter().map(|item|if item.bits==0{item.end-item.base}else{item.bits.count_ones() as usize}).sum()
     }
-    pub(crate) fn run_count(items:&[Self])->usize{
-        let mut count=0;let mut end=None;
+    pub(crate) fn classify(items:&[Self],frame_capacity:usize)->(usize,usize){
+        assert!(frame_capacity>0);
+        let mut total_runs=0;let mut last_end=None;
+        let mut frame_used=0;let mut frame_runs=0;let mut maximum=0;
         Self::for_each_run(items,|run|{
-            if end!=Some(run.start){count+=1;}
-            end=Some(run.end);
-        });
-        count
-    }
-    pub(crate) fn max_runs_per_frame(items:&[Self],frame_capacity:usize)->usize{
-        let mut used=0;let mut runs=0;let mut maximum=0;
-        Self::for_each_run(items,|run|{
-            let mut left=run.len();
-            while left!=0{
-                let take=left.min(frame_capacity-used);
-                runs+=1;used+=take;left-=take;
-                if used==frame_capacity{maximum=maximum.max(runs);used=0;runs=0;}
+            let continued=last_end==Some(run.start);
+            if !continued{total_runs+=1;}
+            let mut at=run.start;
+            while at<run.end{
+                if frame_used==0||!continued&&at==run.start{frame_runs+=1;}
+                let take=(run.end-at).min(frame_capacity-frame_used);
+                at+=take;frame_used+=take;
+                if frame_used==frame_capacity{
+                    maximum=maximum.max(frame_runs);
+                    frame_used=0;frame_runs=0;
+                }
             }
+            last_end=Some(run.end);
         });
-        maximum.max(runs)
-    }
-    pub(crate) fn direct_gather(items:&[Self],frame_capacity:usize)->bool{
-        Self::run_count(items)>32&&Self::max_runs_per_frame(items,frame_capacity)>24
+        (total_runs,maximum.max(frame_runs))
     }
     pub(crate) fn expand(items:&[Self],runs:&mut Vec<std::ops::Range<usize>>){
         Self::for_each_run(items,|run|{
@@ -2326,7 +2324,8 @@ impl Grid {
         let event_delta=event_source.filter(|s|self.structural_ready&&
             self.spatial_epoch==Some(s.previous_epoch())&&
             (s.changed().is_empty()||s.changed().len().saturating_mul(4)<self.compact.len()));
-        let prior_wire=if event_delta.is_some()&&self.survey.prior_slot_rows().is_some(){
+        let prior_wire=if event_delta.is_some_and(|spatial|!spatial.changed().is_empty())
+            &&self.survey.prior_slot_rows().is_some(){
             Some(self.wire.publish())
         }else{None};
         self.spatial_epoch=event_source.map(SpatialIndex::epoch);
@@ -3215,7 +3214,9 @@ pub struct View {
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) selection:Vec<StateSelection>,
     pub(crate) selection_mode:bool,
-    selected_count:usize,
+    pub(crate) selected_count:usize,
+    pub(crate) selection_run_count:usize,
+    pub(crate) direct_selection:bool,
     pub(crate) state_count:usize,
     // Only set by the tile path after its common run prefix has been
     // appended. Reset before replay and every build/slot replacement.
@@ -3298,7 +3299,7 @@ impl Grid {
     pub(crate) fn force_survey(&mut self,on:bool){self.survey=survey::SurveyGrid::new(on);}
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         if self.survey.enabled(){
-            self.survey.prepare(&self.keys,&self.xs,&self.ys,&self.ids,&self.slots,tick);
+            self.survey.prepare(&self.keys,&self.xs,&self.ys,&self.ids,&self.slots,tick,self.layout_epoch);
             return;
         }
         self.prepare_exact(tick);
@@ -3622,13 +3623,18 @@ impl View {
         self.selection.clear();
         self.selection_mode=grid.survey.enabled();
         self.selected_count=0;
+        self.selection_run_count=0;
+        self.direct_selection=false;
         self.state_count=0;
         self.common_prefix=None;
         self.tail.clear();
         if grid.survey.enabled(){
             let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick);
+            let (runs,max_frame_runs)=StateSelection::classify(&self.selection,crate::udp::STATE_RECORDS_PER_DGRAM);
+            self.selection_run_count=runs;
+            self.direct_selection=runs>32&&max_frame_runs>24;
             #[cfg(not(test))]
-            if !StateSelection::direct_gather(&self.selection,crate::udp::STATE_RECORDS_PER_DGRAM){
+            if !self.direct_selection{
                 StateSelection::expand(&self.selection,&mut self.runs);
             }
             self.write_tail(p,tick);

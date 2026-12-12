@@ -4779,8 +4779,9 @@ impl Packer {
             let mut left=count;
             while left!=0{
                 let run=cursor.take(left).expect("selection population count");
-                left-=run.len();
+                let run_len=run.len();
                 self.buf.extend_from_slice(records[run].as_flattened());
+                left-=run_len;
             }
             remaining-=count;
         }
@@ -4948,7 +4949,8 @@ impl Packer {
             ||2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return false;}
         let head=if count==0{0}else{9};
         let Some(frame)=count.checked_mul(13).and_then(|n|n.checked_add(head))else{return false;};
-        if frame>DGRAM_MAX-DATA_HDR-tail.len()||crate::view::StateSelection::count(selection)!=count{return false;}
+        if frame>DGRAM_MAX-DATA_HDR-tail.len(){return false;}
+        debug_assert_eq!(crate::view::StateSelection::count(selection),count);
         self.buf.reserve(frame+tail.len());
         self.buf[NSEG_AT]=1;
         if count!=0{
@@ -5114,6 +5116,7 @@ pub(crate) fn send_tick(
     records: &[[u8; 13]],
     runs: &[std::ops::Range<usize>],
     selection:Option<&[crate::view::StateSelection]>,
+    selection_direct:bool,
     state_count_hint:Option<usize>,
     queued_snapshot:Option<&Arc<Vec<[u8;13]>>>,
     common_prefix:Option<crate::view::CommonPrefix<'_>>,
@@ -5129,8 +5132,7 @@ pub(crate) fn send_tick(
     let split=options.split_reliable;
     // The count is needed for exact STATE header packing anyway. Compute
     // it before acquiring the session lock and reuse it for sizing.
-    let state_count=state_count_hint.or_else(||selection.map(crate::view::StateSelection::count))
-        .unwrap_or_else(||runs.iter().map(|r|r.len()).sum());
+    let state_count=state_count_hint.unwrap_or_else(||runs.iter().map(|r|r.len()).sum());
     // Only split RX establishes exclusive TX ownership. A new reliable
     // event, any changed ACK for a nonempty queue, a reached deadline,
     // or a missed tick restores the locked authoritative path.
@@ -5215,8 +5217,7 @@ pub(crate) fn send_tick(
         }
     }
     let mut expanded_runs=Vec::new();
-    let direct_selection=selection.filter(|items|runs.is_empty()&&
-        crate::view::StateSelection::direct_gather(items,STATE_RECORDS_PER_DGRAM));
+    let direct_selection=selection.filter(|_|runs.is_empty()&&selection_direct);
     let runs:&[std::ops::Range<usize>]=if runs.is_empty()&&direct_selection.is_none(){
         if let Some(items)=selection{crate::view::StateSelection::expand(items,&mut expanded_runs);}
         &expanded_runs
