@@ -1781,6 +1781,60 @@ impl Default for StateCount {
     }
 }
 
+#[derive(Clone,Copy,Default)]
+pub(crate) struct StateSelection{pub(crate) base:usize,pub(crate) end:usize,pub(crate) bits:u64}
+impl StateSelection{
+    pub(crate) fn for_each_run(items:&[Self],mut emit:impl FnMut(std::ops::Range<usize>)){
+        for item in items{
+            if item.bits==0{
+                if item.base<item.end{emit(item.base..item.end);}
+                continue;
+            }
+            let mut bits=item.bits;
+            while bits!=0{
+                let first=bits.trailing_zeros() as usize;
+                let len=(bits>>first).trailing_ones() as usize;
+                let start=item.base+first;
+                emit(start..(start+len).min(item.end));
+                let stop=first+len;
+                bits=if stop==64{0}else{bits&(u64::MAX<<stop)};
+            }
+        }
+    }
+    pub(crate) fn count(items:&[Self])->usize{
+        items.iter().map(|item|if item.bits==0{item.end-item.base}else{item.bits.count_ones() as usize}).sum()
+    }
+    pub(crate) fn run_count(items:&[Self])->usize{
+        let mut count=0;let mut end=None;
+        Self::for_each_run(items,|run|{
+            if end!=Some(run.start){count+=1;}
+            end=Some(run.end);
+        });
+        count
+    }
+    pub(crate) fn max_runs_per_frame(items:&[Self],frame_capacity:usize)->usize{
+        let mut used=0;let mut runs=0;let mut maximum=0;
+        Self::for_each_run(items,|run|{
+            let mut left=run.len();
+            while left!=0{
+                let take=left.min(frame_capacity-used);
+                runs+=1;used+=take;left-=take;
+                if used==frame_capacity{maximum=maximum.max(runs);used=0;runs=0;}
+            }
+        });
+        maximum.max(runs)
+    }
+    pub(crate) fn direct_gather(items:&[Self],frame_capacity:usize)->bool{
+        Self::run_count(items)>32&&Self::max_runs_per_frame(items,frame_capacity)>24
+    }
+    pub(crate) fn expand(items:&[Self],runs:&mut Vec<std::ops::Range<usize>>){
+        Self::for_each_run(items,|run|{
+            if let Some(last)=runs.last_mut().filter(|last|last.end==run.start){last.end=run.end;}
+            else{runs.push(run);}
+        });
+    }
+}
+
 // Borrowed publication certificate. Queued UDP plans clone the owner,
 // never a borrowed slice. The contiguous fallback still uses bytes.
 pub(crate) struct CommonPrefix<'a>{
@@ -2271,8 +2325,7 @@ impl Grid {
         let event_source=if self.incremental_mode==IncrementalMode::Reuse&&matches!(self.record_mode,GridRecord::Incremental){spatial}else{None};
         let event_delta=event_source.filter(|s|self.structural_ready&&
             self.spatial_epoch==Some(s.previous_epoch())&&
-            !s.changed().is_empty()&&
-            s.changed().len().saturating_mul(4)<self.compact.len());
+            (s.changed().is_empty()||s.changed().len().saturating_mul(4)<self.compact.len()));
         let prior_wire=if event_delta.is_some()&&self.survey.prior_slot_rows().is_some(){
             Some(self.wire.publish())
         }else{None};
@@ -3150,6 +3203,9 @@ pub struct View {
     // Four subject phases; zero is an unobserved phase. Compact hints
     // affect scheduling only and are reset with the authoritative View.
     phase_work_hint:[u32;PHASES],
+    // Exact rolling port contributions. Zero means the cold 64-unit base.
+    port_work_hint:[u32;PHASES],
+    port_work_delta:i64,
     // Single fanout owner; reset with View on every slot replacement.
     pub(crate) quiet_tx:crate::udp::QuietTx,
     known: [Membership; PHASES],
@@ -3157,6 +3213,9 @@ pub struct View {
     left: Vec<u32>,
     pub events: Vec<u8>,
     pub runs: Vec<std::ops::Range<usize>>,
+    selection:Vec<StateSelection>,
+    selection_mode:bool,
+    selected_count:usize,
     pub(crate) state_count:usize,
     // Only set by the tile path after its common run prefix has been
     // appended. Reset before replay and every build/slot replacement.
@@ -3169,6 +3228,13 @@ pub struct View {
     pub(crate) reuse_hits:usize,
 }
 impl View {
+    pub(crate) fn selection(&self)->Option<&[StateSelection]>{self.selection_mode.then_some(&self.selection)}
+    fn select_span(&mut self,start:usize,end:usize){
+        if start<end{self.selection.push(StateSelection{base:start,end,bits:0});}
+    }
+    fn select_mask(&mut self,base:usize,end:usize,bits:u64){
+        if bits!=0{self.selection.push(StateSelection{base,end,bits});}
+    }
     pub(crate) fn set_survey_phase(&mut self,phase:u8){
         assert!((phase as usize)<PHASES);
         self.survey.phase=Some(phase);
@@ -3184,6 +3250,21 @@ impl View {
         };
     }
     #[inline]
+    pub(crate) fn record_port_work(&mut self,tick:u32,cost:u64){
+        let phase=tick as usize%PHASES;
+        let old=self.port_work_hint[phase].max(64) as i64;
+        let new=cost.clamp(64,u32::MAX as u64) as u32;
+        self.port_work_hint[phase]=new;
+        self.port_work_delta=new as i64-old;
+    }
+    #[inline]
+    pub(crate) fn take_port_work_delta(&mut self)->i64{
+        std::mem::take(&mut self.port_work_delta)
+    }
+    pub(crate) fn port_work_contributions(&self)->[u64;PHASES]{
+        self.port_work_hint.map(|cost|cost.max(64) as u64)
+    }
+    #[inline]
     pub(crate) fn spatial_work_hint(&self,tick:u32,phase_specific:bool)->u64{
         if phase_specific{
             let hint=self.phase_work_hint[tick as usize%PHASES];
@@ -3192,11 +3273,16 @@ impl View {
         self.work_hint.max(64)
     }
     pub(crate) fn near_records(&self, p: &Player, grid: &Grid) -> usize {
-        self.runs.iter().flat_map(|r| r.clone()).filter(|&i| {
-            let dx = grid.xs[i] - p.x;
-            let dy = grid.ys[i] - p.y;
-            dx*dx + dy*dy <= 2500.0
-        }).count()
+        let mut count=0;
+        let mut inspect=|run:std::ops::Range<usize>|{
+            count+=run.filter(|&i|{
+                let dx=grid.xs[i]-p.x;let dy=grid.ys[i]-p.y;
+                dx*dx+dy*dy<=2500.0
+            }).count();
+        };
+        if let Some(selection)=self.selection(){StateSelection::for_each_run(selection,&mut inspect);}
+        else{for run in &self.runs{inspect(run.clone());}}
+        count
     }
     pub(crate) fn partial_counts(&self) -> (u64,u64) {
         self.partial_masks.as_ref().map_or((0,0), |cache| cache.counts())
@@ -3206,7 +3292,7 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_partial_reuse(&mut self) { self.view_reuse = reuse::Mode::Partial; }
     pub(crate) fn survey_name(&self)->&'static str{if self.survey.enabled(){"survey"}else{"off"}}
-    pub(crate) fn survey_retire(&mut self,id:u32,tick:u32){self.survey.retire(id,tick);}
+    pub(crate) fn survey_retire(&mut self,id:u32,slot:usize,tick:u32){self.survey.retire(id,slot,tick);}
     pub(crate) fn survey_id_retired(&self,id:u32,tick:u32)->bool{self.survey.retired_recently(id,tick)}
     #[cfg(test)]
     pub(crate) fn force_survey(&mut self,on:bool){self.survey=survey::SurveyGrid::new(on);}
@@ -3533,13 +3619,23 @@ impl View {
     fn build_mode<const COUNT:bool>(&mut self,slot:usize,p:&Player,cold:&[Option<PlayerCold>],
                                     grid:&Grid,tick:u32)->usize {
         self.runs.clear();
+        self.selection.clear();
+        self.selection_mode=grid.survey.enabled();
+        self.selected_count=0;
         self.state_count=0;
         self.common_prefix=None;
         self.tail.clear();
         if grid.survey.enabled(){
             let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick);
+            #[cfg(not(test))]
+            if !StateSelection::direct_gather(&self.selection,crate::udp::STATE_RECORDS_PER_DGRAM){
+                StateSelection::expand(&self.selection,&mut self.runs);
+            }
             self.write_tail(p,tick);
-            debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
+            debug_assert_eq!(self.selected_count,StateSelection::count(&self.selection));
+            debug_assert!(!COUNT||self.state_count==self.selected_count);
+            #[cfg(test)]
+            debug_assert_eq!(self.state_count,self.runs.iter().map(|r|r.len()).sum::<usize>());
             return candidates;
         }
         if grid.view_reuse.enabled(){

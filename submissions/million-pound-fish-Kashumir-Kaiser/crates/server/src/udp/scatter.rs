@@ -103,8 +103,9 @@ impl ScatterGroup{
     pub(super) fn suffix_rows(&self)->usize{self.layout.count-self.prefix_rows}
     pub(super) fn tail<'a>(&self,wire:usize,tail:&'a[u8])->&'a[u8]{
         if self.first+self.layout.segs==wire{tail}else{
-            let full=DATA_HDR+STATE_HEADER+FIT*RECORD;
-            &ZEROES[..self.layout.stride.saturating_sub(full)]
+            let last=self.layout.count-(self.layout.segs-1)*FIT;
+            let occupied=DATA_HDR+STATE_HEADER+last*RECORD;
+            &ZEROES[..self.layout.stride.saturating_sub(occupied)]
         }
     }
 }
@@ -1369,4 +1370,5 @@ mod tests {
             }
         }
     }
+
 }

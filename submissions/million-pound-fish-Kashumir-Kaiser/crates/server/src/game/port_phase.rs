@@ -37,6 +37,10 @@ struct PortAssignment{
     exact:bool,
 }
 fn bounded_assignment(weights:&[u64],workers:usize,budget:usize)->PortAssignment{
+    bounded_assignment_with_history(weights,workers,budget,None)
+}
+fn bounded_assignment_with_history(weights:&[u64],workers:usize,budget:usize,
+                                   previous_owner:Option<&[usize]>)->PortAssignment{
     assert!(workers>0&&weights.len()<=MAX_PORT_JOBS);
     debug_assert!(weights.windows(2).all(|w|w[0]>=w[1]));
     if weights.is_empty(){return PortAssignment{homes:[0;MAX_PORT_JOBS],makespan:0,lower:0,exact:true};}
@@ -50,6 +54,12 @@ fn bounded_assignment(weights:&[u64],workers:usize,budget:usize)->PortAssignment
         loads[worker]+=weight as u128;best_owner[i]=worker;
     }
     let mut best=loads[..m].iter().copied().max().unwrap();
+    let mut best_migrations=previous_owner.map_or(0,|previous|
+        best_owner[..weights.len()].iter().enumerate()
+            .filter(|(i,worker)|previous.get(*i).is_some_and(|&old|old!=usize::MAX&&old!=**worker))
+            .count());
+    let has_history=previous_owner.is_some_and(|previous|
+        previous.iter().take(weights.len()).any(|&worker|worker!=usize::MAX));
     let mut remaining=budget;
     let mut exhausted=false;
     let mut current=[0usize;MAX_PORT_JOBS];
@@ -58,13 +68,16 @@ fn bounded_assignment(weights:&[u64],workers:usize,budget:usize)->PortAssignment
     // search covers all non-symmetric improving assignments.
     fn search(weights:&[u64],i:usize,loads:&mut[u128],
         current:&mut[usize;MAX_PORT_JOBS],best_owner:&mut[usize;MAX_PORT_JOBS],
-        best:&mut u128,lower:u128,remaining:&mut usize,exhausted:&mut bool){
-        if *best==lower{return;}
+        best:&mut u128,best_migrations:&mut usize,lower:u128,remaining:&mut usize,
+        exhausted:&mut bool,previous_owner:Option<&[usize]>,has_history:bool,migrations:usize){
+        if *best==lower&&*best_migrations==0{return;}
         if *remaining==0{*exhausted=true;return;}
         *remaining-=1;
         if i==weights.len(){
             let makespan=loads.iter().copied().max().unwrap_or(0);
-            if makespan<*best{*best=makespan;*best_owner=*current;}
+            if makespan<*best||(makespan==*best&&migrations<*best_migrations){
+                *best=makespan;*best_migrations=migrations;*best_owner=*current;
+            }
             return;
         }
         // Try the least-loaded bin first, then every other distinct load.
@@ -72,22 +85,26 @@ fn bounded_assignment(weights:&[u64],workers:usize,budget:usize)->PortAssignment
         let mut order=[0usize;MAX_PORT_JOBS];
         for (j,dest) in order[..loads.len()].iter_mut().enumerate(){*dest=j;}
         order[..loads.len()].sort_unstable_by_key(|&j|(loads[j],j));
-        let mut previous=None;
+        let mut previous_load=None;
         for &j in &order[..loads.len()]{
             let old=loads[j];
-            if previous==Some(old){continue;}
-            previous=Some(old);
+            if !has_history&&previous_load==Some(old){continue;}
+            previous_load=Some(old);
             let next=old+weights[i] as u128;
-            if next>=*best{continue;}
+            if next>*best{continue;}
             loads[j]=next;current[i]=j;
-            search(weights,i+1,loads,current,best_owner,best,lower,remaining,exhausted);
+            let moved=previous_owner.and_then(|owners|owners.get(i))
+                .is_some_and(|&owner|owner!=usize::MAX&&owner!=j);
+            search(weights,i+1,loads,current,best_owner,best,best_migrations,lower,remaining,
+                exhausted,previous_owner,has_history,migrations+usize::from(moved));
             loads[j]=old;
-            if *best==lower||*exhausted{return;}
+            if (*best==lower&&*best_migrations==0)||*exhausted{return;}
         }
     }
-    if best>lower{
+    if best>lower||has_history&&best_migrations!=0{
         search(weights,0,&mut loads[..m],&mut current,&mut best_owner,
-            &mut best,lower,&mut remaining,&mut exhausted);
+            &mut best,&mut best_migrations,lower,&mut remaining,&mut exhausted,
+            previous_owner,has_history,0);
     }
     let mut homes=[0u64;MAX_PORT_JOBS];
     for (i,&worker) in best_owner[..weights.len()].iter().enumerate(){homes[worker]|=1u64<<i;}
@@ -146,17 +163,22 @@ pub(super) struct PortPhase{
     locations:Vec<Option<(usize,usize)>>,
     weights:Vec<[u64;4]>,
     observed:Vec<AtomicU64>,
+    observed_variable:Vec<AtomicU64>,
     elapsed:Vec<[u64;4]>,
     sampled_work:Vec<[u64;4]>,
     elapsed_tick:Vec<[Option<u32>;4]>,
     elapsed_observed:Vec<AtomicU64>,
     order:Vec<usize>,
     previous_rank:Vec<usize>,
+    previous_owner:Vec<usize>,
     ranked:Vec<(usize,u64)>,
     registered:usize,
     last_sort:Option<u32>,
     sort_scratch:Vec<(u32,usize)>,
     assignment:Option<PortAssignment>,
+    global_ns_per_viewer:f64,
+    global_ns_per_variable:f64,
+    calibration:[f64;5],
 }
 
 #[inline]
@@ -179,6 +201,7 @@ impl PortPhase{
             self.ports.resize_with(port+1,Vec::new);
             self.weights.resize(port+1,[0;4]);
             self.observed.resize_with(port+1,AtomicU64::default);
+            self.observed_variable.resize_with(port+1,AtomicU64::default);
             self.elapsed.resize(port+1,[0;4]);
             self.sampled_work.resize(port+1,[0;4]);
             self.elapsed_tick.resize(port+1,[None;4]);
@@ -196,7 +219,10 @@ impl PortPhase{
         self.locations.get(slot).is_some_and(|entry|entry.is_some())
     }
     pub(super) fn registered(&self)->usize{self.registered}
-    pub(super) fn close(&mut self,slot:usize){
+    pub(super) fn port_for_slot(&self,slot:usize)->Option<usize>{
+        self.locations.get(slot).and_then(|entry|entry.map(|(port,_)|port))
+    }
+    pub(super) fn close(&mut self,slot:usize,contribution:[u64;4]){
         let (port,pos)=self.locations[slot].take().expect("registered port-phase viewer");
         self.registered-=1;
         let list=&mut self.ports[port];
@@ -206,7 +232,16 @@ impl PortPhase{
             self.weights[port]=[0;4];self.elapsed[port]=[0;4];
             self.sampled_work[port]=[0;4];self.elapsed_tick[port]=[None;4];
         }else{
-            for phase in 0..4{self.weights[port][phase]=self.weights[port][phase].saturating_sub(64);}
+            for (weight,old) in self.weights[port].iter_mut().zip(contribution){
+                *weight=weight.saturating_sub(old);
+            }
+        }
+    }
+    pub(super) fn apply_work_deltas(&mut self,phase:usize,deltas:&[(usize,i64)]){
+        for &(port,delta) in deltas{
+            let weight=&mut self.weights[port][phase];
+            if delta>=0{*weight=weight.saturating_add(delta as u64);}
+            else{*weight=weight.saturating_sub(delta.unsigned_abs());}
         }
     }
     fn resort(&mut self,players:&[Option<Player>],tick:u32,first:bool){
@@ -227,6 +262,20 @@ impl PortPhase{
         self.last_sort=Some(tick);
     }
     fn order_ranked(&mut self){
+        self.previous_owner.resize(self.ports.len(),usize::MAX);
+        self.previous_owner.fill(usize::MAX);
+        if let Some(plan)=self.assignment.take(){
+            for (worker,&home) in plan.homes.iter().enumerate(){
+                let mut owned=home;
+                while owned!=0{
+                    let rank=owned.trailing_zeros() as usize;
+                    owned&=owned-1;
+                    if let Some(&port)=self.order.get(rank){
+                        self.previous_owner[port]=worker;
+                    }
+                }
+            }
+        }
         self.previous_rank.resize(self.ports.len(),usize::MAX);
         self.previous_rank.fill(usize::MAX);
         for (rank,&port) in self.order.iter().enumerate(){self.previous_rank[port]=rank;}
@@ -241,12 +290,23 @@ impl PortPhase{
     fn build_assignment(&self,workers:usize,budget:usize)->Option<PortAssignment>{
         if self.ranked.len()>MAX_PORT_JOBS{return None;}
         let mut weights=[0u64;MAX_PORT_JOBS];
-        for (dest,&(_,cost)) in weights.iter_mut().zip(&self.ranked){*dest=cost;}
-        Some(bounded_assignment(&weights[..self.ranked.len()],workers,budget))
+        let mut owners=[usize::MAX;MAX_PORT_JOBS];
+        for (i,&(port,cost)) in self.ranked.iter().enumerate(){
+            weights[i]=cost;
+            owners[i]=self.previous_owner.get(port).copied()
+                .filter(|&owner|owner<workers.min(self.ranked.len())).unwrap_or(usize::MAX);
+        }
+        Some(bounded_assignment_with_history(&weights[..self.ranked.len()],workers,budget,
+            Some(&owners[..self.ranked.len()])))
     }
-    fn estimated_cost(&self,port:usize,phase:usize,tick:u32,work:u64)->u64{
+    fn estimated_cost(&self,port:usize,phase:usize,tick:u32,work:u64,viewers:usize,variable:u64)->u64{
         if !measured(){return work;}
-        let fallback=work.saturating_mul(2000);
+        // Calibrate fixed viewer overhead separately from geometry and
+        // transmission work. Cold defaults preserve the old 2 us/viewer.
+        let fixed=if self.global_ns_per_viewer>0.0{self.global_ns_per_viewer}else{2000.0};
+        let variable_rate=if self.global_ns_per_variable>0.0{self.global_ns_per_variable}else{31.0};
+        let fallback=(viewers as f64*fixed+variable as f64*variable_rate)
+            .clamp(1.0,u64::MAX as f64) as u64;
         let age=self.elapsed_tick[port][phase].map_or(64,|at|tick.wrapping_sub(at));
         elapsed_weight(self.elapsed[port][phase],self.sampled_work[port][phase],work,
             fallback,age)
@@ -260,7 +320,7 @@ impl PortPhase{
             let n=slots.len();
             let cold=(n as u64).saturating_mul(64);
             let work=self.weights[p][phase].max(cold);
-            let cost=self.estimated_cost(p,phase,tick,work);
+            let cost=self.estimated_cost(p,phase,tick,work,n,work.saturating_sub(cold));
             self.ranked.push((p,cost));
         }
         self.order_ranked();
@@ -277,8 +337,9 @@ impl PortPhase{
         let phase=(tick%4) as usize;
         for (p,slots) in self.ports.iter().enumerate(){
             if slots.is_empty(){continue;}
-            let work=self.weights[p][phase].max((slots.len() as u64).saturating_mul(64));
-            let cost=self.estimated_cost(p,phase,tick,work);
+            let cold=(slots.len() as u64).saturating_mul(64);
+            let work=self.weights[p][phase].max(cold);
+            let cost=self.estimated_cost(p,phase,tick,work,slots.len(),work.saturating_sub(cold));
             self.ranked.push((p,cost));
         }
         if self.ranked.len()<workers||self.ranked.len()>MAX_PORT_JOBS{return false;}
@@ -312,6 +373,7 @@ impl PortPhase{
         let ports=&self.ports;
         let order=&self.order;
         let observed=&self.observed;
+        let observed_variable=&self.observed_variable;
         let elapsed_observed=&self.elapsed_observed;
         let use_elapsed=measured();
         let totals=rayon::broadcast(|ctx|{
@@ -325,19 +387,26 @@ impl PortPhase{
                 let Some(&port)=order.get(job)else{break};
                 let started=use_elapsed.then(Instant::now);
                 let mut cost=(0,0);
+                let mut work=0u64;
                 for &slot in &ports[port]{
                     // SAFETY: join/close enforce unique membership and
                     // each job is claimed exactly once. The immutable
                     // directory and exclusive views borrow live until join.
-                    cost=add_totals(cost,unsafe{tiles.visit(slot,1,process)});
+                    let one=unsafe{tiles.visit(slot,1,process)};
+                    // Port ownership publishes the sampled total below;
+                    // do not leave a per-view delta for a later mode.
+                    let _=unsafe{tiles.take_port_work_delta(slot)};
+                    work=work.saturating_add(64u64.saturating_add(one.1 as u64)
+                        .saturating_add(one.0/32).min(u32::MAX as u64));
+                    cost=add_totals(cost,one);
                 }
                 flush_port(port);
                 if let Some(started)=started{
                     elapsed_observed[port].store(started.elapsed().as_nanos().min(u64::MAX as u128) as u64,Ordering::Relaxed);
                 }
-                observed[port].store(
-                    (ports[port].len() as u64).saturating_mul(64)
-                        .saturating_add(cost.1 as u64).saturating_add(cost.0/32),
+                observed[port].store(work,Ordering::Relaxed);
+                observed_variable[port].store(
+                    work.saturating_sub((ports[port].len() as u64).saturating_mul(64)),
                     Ordering::Relaxed);
                 total=add_totals(total,cost);
             }
@@ -352,6 +421,29 @@ impl PortPhase{
                 self.elapsed[p][phase]=self.elapsed_observed[p].load(Ordering::Relaxed);
                 self.sampled_work[p][phase]=self.weights[p][phase];
                 self.elapsed_tick[p][phase]=Some(tick);
+                let n=self.ports[p].len() as f64;
+                let v=observed_variable[p].load(Ordering::Relaxed) as f64;
+                let t=self.elapsed[p][phase] as f64;
+                let [n2,nv,v2,nt,vt]=&mut self.calibration;
+                *n2=*n2*0.875+n*n;
+                *nv=*nv*0.875+n*v;
+                *v2=*v2*0.875+v*v;
+                *nt=*nt*0.875+n*t;
+                *vt=*vt*0.875+v*t;
+            }
+        }
+        if use_elapsed{
+            let [n2,nv,v2,nt,vt]=self.calibration;
+            let determinant=n2*v2-nv*nv;
+            if determinant>1.0{
+                let fixed=((nt*v2-vt*nv)/determinant).clamp(1.0,1_000_000.0);
+                let variable=((vt*n2-nt*nv)/determinant).clamp(1.0,1_000_000.0);
+                self.global_ns_per_viewer=if self.global_ns_per_viewer>0.0{
+                    self.global_ns_per_viewer*0.75+fixed*0.25
+                }else{fixed};
+                self.global_ns_per_variable=if self.global_ns_per_variable>0.0{
+                    self.global_ns_per_variable*0.75+variable*0.25
+                }else{variable};
             }
         }
         totals
@@ -475,7 +567,7 @@ mod tests{
             assert!(!plan.prepare_adaptive(&world.players,17,3));
             assert_eq!(plan.last_sort,Some(1));
             for v in &mut world.views{v.record_spatial_work(18,100,true);}
-            plan.close(0);plan.join(0,5);
+            plan.close(0,world.views[0].port_work_contributions());plan.join(0,5);
             assert!(plan.prepare_adaptive(&world.players,18,3));
             assert_eq!(plan.last_sort,Some(18));
             assert_eq!(plan.registered(),12);
@@ -490,7 +582,7 @@ mod tests{
     fn port_phase_owns_each_live_slot_once_after_reuse(){
         let mut plan=PortPhase::default();
         plan.join(0,2);plan.join(1,2);plan.join(2,0);
-        plan.close(0);plan.join(0,1);plan.close(2);
+        plan.close(0,[64;4]);plan.join(0,1);plan.close(2,[64;4]);
         plan.join(3,1);plan.join(2,2);
         assert_eq!(plan.ports,vec![vec![],vec![0,3],vec![1,2]]);
         assert_eq!(plan.registered(),4);

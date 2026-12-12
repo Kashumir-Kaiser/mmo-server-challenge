@@ -24,6 +24,8 @@ const ABSENT:f32=-1_000_000.;
 struct Point {id:u32,x:f32,y:f32}
 #[derive(Default)]
 struct Frame {tick:Option<u32>,points:Vec<Point>}
+#[derive(Clone,Copy)]
+struct Retirement {slot:usize,id:u32}
 #[derive(Default)]
 struct Aligned {
     tick:Option<u32>,
@@ -100,6 +102,8 @@ pub(super) struct SurveyGrid {
     // No wire identity can be reassigned while a past survey can refer
     // to it, even if the u32 allocator wraps immediately after retirement.
     recent_ids:HashMap<u32,u32>,
+    retirement_ticks:[Option<u32>;HISTORY],
+    retirements:[Vec<Retirement>;HISTORY],
 }
 impl Default for SurveyGrid {
     fn default()->Self{
@@ -118,14 +122,23 @@ impl Default for SurveyGrid {
 impl SurveyGrid {
     pub(super) fn new(enabled:bool)->Self{
         Self{enabled,tick:None,cursor:0,frames:Default::default(),aligned:Default::default(),
-            cells:Vec::new(),row_starts:Vec::new(),slot_rows:Vec::new(),recent_ids:HashMap::new()}
+            cells:Vec::new(),row_starts:Vec::new(),slot_rows:Vec::new(),recent_ids:HashMap::new(),
+            retirement_ticks:[None;HISTORY],retirements:std::array::from_fn(|_|Vec::new())}
     }
     pub(super) fn enabled(&self)->bool{self.enabled}
     pub(super) fn prior_slot_rows(&self)->Option<&[usize]>{
         self.tick.map(|_|self.slot_rows.as_slice())
     }
-    pub(super) fn retire(&mut self,id:u32,tick:u32){
-        if self.enabled{self.recent_ids.insert(id,tick);}
+    pub(super) fn retire(&mut self,id:u32,slot:usize,tick:u32){
+        if self.enabled{
+            self.recent_ids.insert(id,tick);
+            let index=tick as usize%HISTORY;
+            if self.retirement_ticks[index]!=Some(tick){
+                self.retirements[index].clear();
+                self.retirement_ticks[index]=Some(tick);
+            }
+            self.retirements[index].push(Retirement{slot,id});
+        }
     }
     pub(super) fn retired_recently(&self,id:u32,tick:u32)->bool{
         self.enabled&&self.recent_ids.get(&id).is_some_and(|&old|tick.wrapping_sub(old)<=HISTORY as u32)
@@ -152,7 +165,6 @@ impl SurveyGrid {
                 self.slot_rows[slots[row]]=row;
             }
         }
-        let current=&self.frames[self.cursor];
         for (age,a) in self.aligned.iter_mut().enumerate(){
             let prior_tick=tick.wrapping_sub(age as u32+1);
             a.tick=None;a.retired.clear();a.shift=0.;a.all_near_known=false;
@@ -172,9 +184,14 @@ impl SurveyGrid {
             // its measured shift is at most a.shift. The old per-viewer
             // guard 2*(shift+viewer)<=99 holds globally if shift<=24.
             a.all_near_known=a.shift<=24.;
-            for (slot,p) in old.points.iter().copied().enumerate(){
-                if p.id!=0&&current.points.get(slot).map(|q|q.id)!=Some(p.id){
-                    a.retired.push(p);
+            for elapsed in 0..=age{
+                let retired_tick=tick.wrapping_sub(elapsed as u32);
+                let index=retired_tick as usize%HISTORY;
+                if self.retirement_ticks[index]!=Some(retired_tick){continue;}
+                for event in &self.retirements[index]{
+                    if let Some(p)=old.points.get(event.slot).copied().filter(|p|p.id==event.id){
+                        a.retired.push(p);
+                    }
                 }
             }
         }
@@ -245,6 +262,19 @@ fn append_except(runs:&mut Vec<std::ops::Range<usize>>,a:usize,b:usize,own:usize
     if a<own{append_run(runs,a,own);}
     if own+1<b{append_run(runs,own+1,b);}
     b-a-1
+}
+fn select_except(view:&mut View,a:usize,b:usize,own:usize)->usize{
+    #[cfg(test)]
+    let count=append_except(&mut view.runs,a,b,own);
+    #[cfg(not(test))]
+    let count=if own<a||own>=b{b-a}else{b-a-1};
+    if own<a||own>=b{view.select_span(a,b);}
+    else{
+        if a<own{view.select_span(a,own);}
+        if own+1<b{view.select_span(own+1,b);}
+    }
+    view.selected_count+=count;
+    count
 }
 fn columns(w:Window,row:usize)->Option<(usize,usize)>{
     (w.ly as usize<=row&&row<=w.hy as usize).then_some((w.lo,w.hi))
@@ -330,7 +360,7 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                 // Steady interiors: no per-lane distance evaluation,
                 // membership access, or INFO/LEAVE bookkeeping at all.
                 if curr==Class::Full&&prev==Class::Full{
-                    let count=append_except(&mut view.runs,c.start,c.end,own);
+                    let count=select_except(view,c.start,c.end,own);
                     if COUNT{view.state_count+=count;}
                     continue;
                 }
@@ -363,8 +393,14 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                             leave&=leave-1;
                         }
                     }
-                    if current!=0{append_bits(&mut view.runs,start,current);}
-                    if COUNT{view.state_count+=current.count_ones() as usize;}
+                    if current!=0{
+                        view.select_mask(start,end,current);
+                        #[cfg(test)]
+                        append_bits(&mut view.runs,start,current);
+                        let selected=current.count_ones() as usize;
+                        view.selected_count+=selected;
+                        if COUNT{view.state_count+=selected;}
+                    }
                 }
             }
     }
