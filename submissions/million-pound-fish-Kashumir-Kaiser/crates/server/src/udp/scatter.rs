@@ -404,7 +404,7 @@ impl Plan {
         // stack headers or static padding. None are mutated during this
         // synchronous syscall. UDP sendmsg is atomic; an error leaves the
         // whole message unsent, so the caller can use the owned fallback.
-        loop {
+        for _ in 0..=4 {
             let sent=unsafe{libc::sendmsg(sock.as_raw_fd(),&msg,0)};
             if sent>=0 {
                 debug_assert_eq!(sent as usize,self.total);
@@ -414,6 +414,7 @@ impl Plan {
             port_queue::attempt(port,1,Err(err.raw_os_error().unwrap_or(libc::EIO)));
             if err.kind()!=ErrorKind::Interrupted{return None;}
         }
+        None
     }
 }
 
@@ -963,6 +964,10 @@ mod tests {
                 let mut tail=vec![0;tail_len];
                 tail[..2].copy_from_slice(&((tail_len-2) as u16).to_le_bytes());
                 tail[2]=S_TICK_END;
+                if Size::new().finish(count,tail.len())>WIRE_SEGS{
+                    assert!(scratch.prepare(count,&runs,rows.len(),0,&tail).is_none());
+                    continue
+                }
                 let (expected,segs)=Packer::new(Vec::new(),hdr)
                     .finish_tick_mode(&rows,&runs,hdr.2,count,&tail,false,false,false);
                 for requested in [0,FIT,MAX_SEGS*FIT-FIT,MAX_SEGS*FIT, count]{
@@ -973,7 +978,6 @@ mod tests {
                     }
                     let prefix=Arc::new(prefix);
                     let admitted=scratch.prepare(count,&runs,rows.len(),prefix_rows,&tail);
-                    if segs>WIRE_SEGS{assert!(admitted.is_none());continue;}
                     admitted.unwrap();
                     assert_eq!(scratch.wire,segs);
                     assert_eq!(scratch.total,expected.len());

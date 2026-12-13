@@ -82,12 +82,16 @@ struct Movers {
 struct SurveyPhaseLoads {
     ports:Vec<[usize;4]>,
     next:Vec<usize>,
-    slots:Vec<Option<(usize,u8)>>,
+    slots:Vec<Option<(usize,u8,u64)>>,
+    far:Vec<[u64;4]>,
 }
 impl SurveyPhaseLoads {
-    fn join(&mut self,slot:usize,port:usize)->u8 {
+    #[cfg(test)]
+    fn join(&mut self,slot:usize,port:usize)->u8{self.assign(slot,port,0)}
+    fn assign(&mut self,slot:usize,port:usize,estimate:u64)->u8 {
         if self.ports.len()<=port{
             self.ports.resize(port+1,[0;4]);
+            self.far.resize(port+1,[0;4]);
             self.next.extend((self.next.len()..=port).map(|p|p%4));
         }
         if self.slots.len()<=slot{self.slots.resize(slot+1,None);}
@@ -95,16 +99,32 @@ impl SurveyPhaseLoads {
         let start=self.next[port]%4;
         let offset=(0..4).min_by_key(|offset|{
             let candidate=(start+*offset)%4;
-            (self.ports[port][candidate],*offset)
+            (self.ports[port][candidate],self.far[port][candidate],*offset)
         }).unwrap();
         let phase=(start+offset)%4;
         self.ports[port][phase]+=1;
         self.next[port]=(phase+1)%4;
-        self.slots[slot]=Some((port,phase as u8));
+        self.far[port][phase]+=estimate;
+        self.slots[slot]=Some((port,phase as u8,estimate));
         phase as u8
     }
+    fn reduce(&mut self,views:&[View])->[crate::udp::PortDemand;16]{
+        let mut ports=[crate::udp::PortDemand::default();16];
+        for (slot,view) in self.slots.iter_mut().zip(views){
+            let Some((port,phase,charge))=slot.as_mut()else{continue};
+            let cost=&view.wire_cost;
+            if cost.full{
+                let updated=13*cost.rows.saturating_sub(cost.near) as u64;
+                let value=&mut self.far[*port][*phase as usize];
+                *value=*value-*charge+updated;*charge=updated;
+            }
+            if let Some(p)=ports.get_mut(*port){p.add(cost);}
+        }
+        ports
+    }
     fn close(&mut self,slot:usize){
-        let Some((port,phase))=self.slots.get_mut(slot).and_then(Option::take)else{return;};
+        let Some((port,phase,charge))=self.slots.get_mut(slot).and_then(Option::take)else{return;};
+        self.far[port][phase as usize]-=charge;
         self.ports[port][phase as usize]-=1;
     }
 }
@@ -123,6 +143,18 @@ fn first_survey_turns_are_staggered_even_for_sparse_port_joins(){
         assert_eq!(phases.ports[p],[1;4]);
         phases.close(p);assert_eq!(phases.join(p,p), (p%4) as u8);
     }
+}
+#[test]
+fn survey_bytes_break_count_ties_and_retire_exactly(){
+    let mut loads=SurveyPhaseLoads::default();
+    for (i,n) in [500,300,200,400].into_iter().enumerate(){assert_eq!(loads.assign(i,0,n),i as u8);}
+    assert_eq!(loads.assign(4,0,130),2);
+    let mut views:Vec<View>=(0..5).map(|_|View::default()).collect();
+    views[4].wire_cost.full=true;views[4].wire_cost.rows=500;views[4].wire_cost.near=100;
+    loads.reduce(&views);loads.reduce(&views);
+    assert_eq!(loads.far[0][2],200+400*13);
+    for i in 0..5{loads.close(i);}
+    assert_eq!(loads.ports[0],[0;4]);assert_eq!(loads.far[0],[0;4]);
 }
 impl Movers {
     const ABSENT:usize=usize::MAX;
@@ -960,7 +992,8 @@ impl World {
             self.players.len() - 1
         });
         let survey_port=match &peer{Peer::Udp(session)=>session.sock,_=>16};
-        let survey_phase=self.survey_phases.join(slot,survey_port);
+        let far=self.current.neighbors(x,y).1;
+        let survey_phase=self.survey_phases.assign(slot,survey_port,13*far);
         self.views[slot].set_survey_phase(survey_phase);
         self.conn.insert(conn, slot);
         self.ids.insert(id, slot);
@@ -1383,6 +1416,7 @@ impl World {
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
+                        &mut v.wire_cost,
                         &mut v.quiet_tx,
                         &mut v.events,
                         &chunks,
@@ -1427,6 +1461,10 @@ impl World {
                         n as u64
                     }
                 };
+                if matches!(peer,Peer::Udp(_)){
+                    if !v.selection_mode{v.wire_cost.near=v.near_records(p,grid);}
+                    v.wire_cost.bytes=bytes as usize;
+                }
                 if let (Some(start), Some(built), Some(before)) = (start, built, before) {
                     let send_ns = built.elapsed().as_nanos() as u64;
                     let after = v.partial_counts();
@@ -1434,7 +1472,7 @@ impl World {
                         .unwrap_or_else(||v.runs.iter().map(|r| r.len() as u64).sum());
                     let run_count=selection.map(|_|selected_runs).unwrap_or(v.runs.len());
                     let detail = v.tile_sample.take().unwrap();
-                    let near = v.near_records(p, grid) as u64;
+                    let near=if matches!(peer,Peer::Udp(_)){v.wire_cost.near as u64}else{v.near_records(p,grid) as u64};
                     let build_ns = built.duration_since(start).as_nanos() as u64;
                     if let Some(workers) = &worker_ns {
                         let index = rayon::current_thread_index().unwrap_or(workers.len()-1);
@@ -1486,21 +1524,30 @@ impl World {
                 // spatial traversal. Async delivery and mixed transports
                 // always retain spatial ownership and its tick barrier.
                 #[cfg(target_os="linux")]
-                let request=workers>=8&&crate::udp::port_queue::available()&&self.current.pipeline(tick);
+                let pool=workers>=8&&crate::udp::port_queue::available();
                 #[cfg(not(target_os="linux"))]
-                let request=false;
+                let pool=false;
+                let eligible=self.adaptive_port&&crate::udp::inline_fanout_available()&&
+                    self.port_phase.registered()==players.len()-self.free.len();
+                let decision=if eligible&&pool{self.current.decision(tick)}else{current::Admission::Inline};
+                let request=decision!=current::Admission::Inline;
                 let inline_limit=self.current.workers(workers,tick);
-                let limit=if request{workers.min(6)}else{inline_limit};
+                let limit=if request{6}else{inline_limit};
                 route_workers=inline_limit;
-                let route=if self.adaptive_port&&crate::udp::inline_fanout_available()&&
-                    self.port_phase.registered()==players.len()-self.free.len(){
+                let mut route=if eligible{
                     let allow_cut=limit==6&&!request&&self.current.enabled;
                     self.port_phase.choose(players,tick,limit,allow_cut.then_some(self.views.as_slice()))
                 }else{None};
+                let whole=matches!(&route,Some(None));
+                #[cfg(target_os="linux")]
+                {
+                    queued_route=request&&whole&&crate::udp::port_queue::begin(true);
+                    if !queued_route{crate::udp::port_queue::begin(false);}
+                }
+                self.current.admit(tick,decision,whole,queued_route);
+                if request&&!queued_route{route=None;}
                 if let Some(cuts)=route{
-                    route_workers=limit;queued_route=request;
-                    #[cfg(target_os="linux")]
-                    crate::udp::port_queue::begin(request);
+                    route_workers=limit;
                     if let Some(cuts)=cuts{
                         self.port_phase.run_six(&mut self.views,tick,cuts,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
                     }else{
@@ -1508,7 +1555,6 @@ impl World {
                     self.port_phase.run(&mut self.views,tick,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
                     }
                 }else{
-                    if request{self.current.queue_until=tick;}
                     if let Some(spatial)=self.spatial_index.as_ref(){
                         self.spatial_workers.prepare_indexed(players,&self.views,tick,inline_limit,spatial);
                     }else{
@@ -1570,6 +1616,8 @@ impl World {
         let mut reliable=0;let mut affected=0;
         for a in pressure{reliable+=a.0.into_inner();affected+=a.1.into_inner();}
         self.current.observe(tick,micros(started.elapsed()),false,reliable,affected,players.len()-self.free.len());
+        let demand=self.survey_phases.reduce(&self.views);
+        self.current.capacity(crate::udp::report_demand(tick,&demand,profile));
         #[cfg(target_os="linux")]
         if let Some(ports)=crate::udp::port_queue::sample(){self.current.service(tick,ports);}
         self.broadcast.clear();

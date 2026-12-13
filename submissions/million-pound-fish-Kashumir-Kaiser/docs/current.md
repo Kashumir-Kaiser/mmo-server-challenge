@@ -18,13 +18,13 @@ Open **M** and choose **All grounds** to see all three platforms. **Track frenzy
 
 The generator produces one 400 × 400 grid. The server build checks every physical bit against the material map. Surface travel remains on layer 0. Anchors use free layer 1 only on 48 cells. Layer 2 requires diving permission. Ground type and travel animation come from the position. TICK_END reports physical layer separately from the low two flag bits used by fishing and art. There is no client detection or scripted event seed.
 
-Starter spacing applies to distinct sites in one shuffled list before reuse. The 1,437 / 1,887 / 1,433 sites are alternatives around the current site, with overlapping sets. They cannot be added together to calculate global capacity. An eight-choice load check favors quieter areas. Position updates, departures and reconnects update the live counts. The center displacement bound allows repeated centers. No route bound guarantees a time of arrival for players.
+Starter spacing applies to distinct sites in one shuffled list before reuse. The 1,437 / 1,887 / 1,433 sites are alternatives around the current site, with overlapping sets. They cannot be added together to calculate global capacity. Each join compares up to eight candidates, including possible jitter in the 50 and 150 unit bounds. The ranking minimizes four times the near population plus the far-only population, then near population, last use and candidate index. The next join sees the updated counts. Existing players retain their positions. Position updates, departures and reconnects update the live counts. The center displacement bound allows repeated centers. No route bound guarantees a time of arrival for players.
 
 ## Scheduling
 
 The threshold profile starts up to eight Rayon workers. With TIDE_CURRENT=on the adaptive scheduler normally uses six, prepares on ticks 1196–1199 and escalates for at least 700 ticks after each relocation. A live surge can override the clock. Recovery requires eight quiet ticks. The planner computes lower and upper near-pair counts from actual occupied boxes. It refines at most 512 ambiguous heavy pairs per tick. Above 32 heavy cells, it visits heavy sources in cell ID order to keep that choice stable. It evaluates alerts after accumulating all neighboring contributions. For example, two approaching groups of 141 on opposite sides of a cell of 142 contribute 40,044 directed pairs each. Only their combined 80,088 crosses the 80,000 threshold. Membership checks continue independently. The four-tick forecast uses a 91-unit search radius. Two players can close 40 units in four ticks, with one extra unit for rounding. Cells four columns apart can be just over 75 units apart. The scan visits each cell pair once, skips the four unreachable diagonal corners and counts both directions. This forecast never changes who can see whom. The shared survey has a 128-window limit and always falls back on uncertainty.
 
-The survey starts each port’s tie cursor at its index modulo four. For 16 first arrivals this gives four per phase after the initial full view. Only the age-four frame gets dense historical bounds. Shorter histories use a continuous-identity and motion check, then exact slot lookups where needed. At 22,000 players that changes the historical bounds pass from 88,000 visits to 22,000. Current publication, motion bounds, retirement and exceptional lookups still cost time.
+The survey starts each port’s tie cursor at its index modulo four. For 16 first arrivals this gives four per phase after the initial full view. Among the least populated phases on a port, joins prefer the lightest far-only byte load before using the rotating tie order. Full surveys refresh the slot charge and closing a slot removes it. Assigned phases stay fixed. Only the age-four frame gets dense historical bounds. Shorter histories use a continuous-identity and motion check, then exact slot lookups where needed. At 22,000 players that changes the historical bounds pass from 88,000 visits to 22,000. Current publication, motion bounds, retirement and exceptional lookups still cost time.
 
 The six-worker planner tries prefix handoffs on the four most expensive ports even when whole ports alone fail the balance gate. Each prefix flushes before the suffix starts. A second joined pass finishes any waiting suffix. A split must save more than 4% in the cost model. For eight workers the opposite-rank pairing supplies an incumbent. The lower bound also considers the cheapest possible triple. Mixed transports and rejected port plans retain spatial scheduling.
 
@@ -36,15 +36,29 @@ In the synthetic 700-tick run, the model assigns 31 ms to six workers and 37 ms 
 
 With 16 ports, eight available workers and zero legacy asynchronous senders, TIDE_PORT_PIPELINE=on allows short trials after two fanouts of at least 39 ms. Trials compare against the four pre-trial phases and stop on a workload mismatch, transport failure, excessive waiting, loss of the whole-port plan or no elapsed-time gain. Output timing includes the drain. A four-tick success can extend up to 32 ticks. Inline is the initial path.
 
-A trial start sets a 120-tick interval. At the end of a tick, any port that accepted fewer bytes than offered or reported loss stops the trial and restarts that interval. A short send or interruption that fully recovers can no longer reset the clock. Recovery still costs time. A wait over 1 ms, a fanout over 45 ms or a failure to beat the same phase's inline baseline still ends a trial. With diagnostics enabled, bit p of `recovered_mask` identifies a recovered port p. The same record reports `blocked`, `queue_after` and `fan_us`.
+A trial starts only after a six-worker whole-port plan passes the balance gate and the FIFO backend activates. Rejection uses inline scheduling, records its timing and leaves the cooldown unchanged. For four elapsed ticks the rejection mask excludes phases that already failed. A subsequent viable phase can start immediately. Accepted starts freeze four inline baselines and set a 120-tick interval using wrapping elapsed time. Continuations preserve the start. At the end of a tick, any port that accepted fewer bytes than offered or reported loss stops the trial and restarts that interval. A short send or interruption that fully recovers can no longer reset the clock. Recovery still costs time. A wait over 1 ms, a fanout over 45 ms or a failure to beat the same phase's inline baseline still ends a trial. With diagnostics enabled, bit p of `recovered_mask` identifies a recovered port p. The same record reports `blocked`, `cooldown_start` and `fan_us`.
 
 In a synthetic 700-tick burst with 40 ms fanout, four warmup phases and a 1,001 µs wait ending each trial, a recovered send every 1–119 ticks previously prevented all trials when interruptions began at tick zero. The updated model permits six starts at 4, 124, 244, 364, 484 and 604. A continuous shortfall prevents every start. Other eligibility checks still apply.
 
-Two writers serve alternating ports. Producers serialize into 64 reusable blocks with 22,937,600 bytes of payload capacity plus metadata and descriptors. Publication transfers ownership of bytes. Each round-robin turn makes at most one nonblocking call with at most 40 datagrams. Only the accepted prefix advances. A GSO rejection switches that port to plain UDP. Transient errors allow four retries. Exhaustion counts the remaining datagrams of the failed message as transport loss. Unrepresentable views above 255 segments are logged separately and keep their pending reliable frontier.
+Two writers serve alternating ports. Producers serialize into 64 reusable blocks with 22,937,600 bytes of payload capacity plus metadata and descriptors. Publication transfers ownership of bytes. Each round-robin turn makes at most one nonblocking call with at most 40 datagrams. Only the accepted prefix advances. A GSO rejection switches that port to plain UDP. Transient errors allow four retries. Exhaustion counts the remaining datagrams of the failed message as transport loss. A failed reliable prefix fences off the dependent snapshot for that session. Other sessions can continue. The in-flight completion record holds the original session identity until retirement.
 
 A producer waiting for a free block or the thread completing fanout can acquire an idle port and continue its FIFO. All paths use the same exclusive turn, front block and retry offset. The retirement count reaches zero only after the final references are released. No backend switch occurs while work remains. A thread stopped inside a critical section or system call can still delay completion. An unlimited stall cannot have a finite deadline guarantee.
 
 TIDE_FANOUT_COUNTERS=1 enables sampled controller and service diagnostics. Inline and queued sends preserve partial sends and retry signals until the next sample, even when a later attempt completes the batch. Only completed bytes count toward acceptance. The service model projects the last four offered workloads at 78,125,000 and 250,000,000 bytes per tick. Each port maintains both debt estimates independently. The healthy model assigns one sixteenth of each budget to a port. On a final byte shortfall, loss or refusal the model caps that share at accepted bytes. It takes the worst debt over the current and next four ticks so a later idle phase cannot hide an earlier peak. A port receiving 1 MB per tick with no service for four ticks accumulates 4 MB even when both global models stay at zero. Four more identical ticks project 8 MB. These are virtual shortfalls, separate from the physical blocks and reliable resend queue. These hypothetical budgets exclude protocol overhead below UDP. Kernel acceptance, model debt and client release jitter are different measurements. The controller uses phase history and conservative thresholds. It does not guarantee a faster plan on a particular host.
+
+### Burst handling
+
+Before assigning sequences the sender retires ACKs and reserves body bytes. General traffic has a 512 KiB limit. Server-generated INFO and LEAVE frames can take the total to 768 KiB by drawing the excess over 512 KiB from a 256 MiB shared reserve. Partial ACKs, queue clears and session destruction return credit. A failed reservation or 100 ticks without ACK progress above the normal limit ends that session. Movement alone cannot extend the exception.
+
+For a combined layout above 255 segments, pack whole due bodies oldest first into independent DATA datagrams with segment 0 of 1 and no unreliable tail. Use the last fully submitted snapshot stamp, initially zero. At world tick zero defer an oversized plan to avoid stamp collision. Commit retry timestamps and the contiguous submitted frontier on socket acceptance. Both inbound ACK paths clamp to that frontier. The sender keeps accepted data until acknowledged. A temporary failure can retry four times. After a terminal failure, unsent bodies remain due and the next snapshot uses fresh positions.
+
+A representable snapshot follows its reliable prefix in a separate batch. Only acceptance of all its segments updates the stamp. At 26,774 rows the standalone greedy layout requires 256 segments. Count the missed snapshot and continue reliable transmission. At 26,773 rows it fits in 255. A delayed prior snapshot can still arrive after an auxiliary datagram and lose part of its previous tick at the receiver.
+
+The reserve bounds logical excess body bytes. At 616,638 bytes per queue, each uses 92,350 bytes of credit. At most 2,906 such queues fit concurrently with an otherwise unused reserve. 22,000 would require 2,031,700,000 excess bytes. Queue metadata, retained slabs, completion records and temporary packing buffers also consume memory. The fallback copies due data into prepared packets. The impact on CPU and peak memory remains unmeasured.
+
+### Demand and interpretation
+
+At the fanout barrier the server reduces per-view costs by port and reports the survey phase. Near and due far-only rows, new and retransmitted body bytes, headers, padding, datagrams, pending bytes and unrepresentable demand are separate. Sampled backing estimates can count a shared slab across sessions. They are unsuitable for measuring process RSS. The capacity record contains cumulative offered, accepted and lost counts and peak projected debt. An interval whose near-only floor exceeds 250,000,000 bytes emits `link_insufficient` with tick, viewers, active port mask and byte deficit. Per-port equal shares are warnings. Only the aggregate lower bound proves insufficient capacity.
 
 ### Local send timing
 
@@ -58,6 +72,32 @@ Five runs of 10,000 measured batches per case produced the following median of t
 | Recovered prefix | 35.272 | 57.746 | 126.237 |
 
 The paired p99 differences ranged from −2.503 to +1.552 µs. The direction varied across runs. This measures local syscall cost only. It gives no estimate of how long real congestion lasts, which route wins on the competition host or how the client experiences tick jitter.
+
+## Worst-case checks
+
+The independent Python packet model produced these counts per viewer. Each split shows independent reliable datagrams plus current snapshot segments. Departure assumes all original messages are still pending and due.
+
+| New peers × name bytes | Combined entry | Split entry | Pending after departure | Split departure |
+|---|---:|---:|---:|---:|
+| 14,000 × 16 | 393 | 260 + 134 | 392,423 B | 307 + 1 |
+| 21,999 × 8 | 482 | 272 + 210 | 440,646 B | 346 + 1 |
+| 21,999 × 16 | 617 | 408 + 210 | 616,638 B | 482 + 1 |
+
+- `python3 tools/verify-current.py` passed the layout, ACK cut, retry gap, reserve arithmetic and scheduler checks. In the 700-tick model with phase zero rejected, the old starts numbered zero. New starts occurred at ticks 5, 125, 245, 365, 485 and 605. All 16 starting and blocked phase pairs passed including wrap.
+- `python3 tools/check-burst-wire.py` passed with 2,638 IPv4 loopback datagrams for the six layouts, including delayed and duplicate INFO and reversed snapshot segments. This uses an independent encoder and receiver model. The new Rust reference receiver and backend tests and the Lean changes await local execution.
+- `sh tools/check-release.sh --client-only` passed 63 checks including the small-canvas selected portrait regression.
+
+### Capacity evidence
+
+For n mutually near players the optimistic application floor in bytes per tick is n × (13 × (n − 1) + 30 × ceil((n − 1) / 105) + 21). It first exceeds 12.5 Gbit/s at 2,424 and 40 Gbit/s at 4,337. This assumes every pair needs a position every tick. A mixed workload has a different distance distribution.
+
+| Players | All-near minimum bytes/tick | All-near minimum Gbit/s | Seeded five-minute hold |
+|---:|---:|---:|---|
+| 16,000 | 3,401,568,000 | 544.251 | Unmeasured |
+| 20,000 | 5,314,760,000 | 850.362 | Unmeasured |
+| 22,000 | 6,430,776,000 | 1,028.924 | Unmeasured |
+
+No competition host or built server was available for these holds. Client p95/p99 jitter, input latency, visibility misses, disconnects, offered and accepted bytes, worst-port debt, peak memory and ENA allowance counters remain unknown at all three targets. The model and loopback results establish no official score.
 
 ## Reproduction and limits
 

@@ -44,6 +44,22 @@ impl Observation{
             &&close(self.events as u64,other.events as u64)
     }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum Admission {Inline,StartCandidate,Continue}
+#[derive(Default,Debug)]
+struct Trials {
+    cooldown:Option<u32>, active:Option<u32>, length:u32,
+    sweep:Option<u32>, rejected:u8, requests:u64, unbalanced:[u64;4],
+    unavailable:[u64;4], starts:u64, queued:u64, stops:u64, losses:u64,
+}
+impl Trials{
+    fn stop(&mut self){if self.active.take().is_some(){self.stops+=1;}}
+    fn expire(&mut self,t:u32){
+        if self.cooldown.is_some_and(|a|t.wrapping_sub(a)>=TRIAL_INTERVAL){self.cooldown=None;}
+        if self.active.is_some_and(|a|t.wrapping_sub(a)>=self.length){self.active=None;}
+        if self.sweep.is_some_and(|a|t.wrapping_sub(a)>=4){self.sweep=None;self.rejected=0;}
+    }
+}
 pub(super) struct Current {
     choices:[Vec<(usize,u16,u16)>;3],
     cursor:[usize;3],
@@ -77,16 +93,16 @@ pub(super) struct Current {
     demand:[u64;4],
     sent:[[u64;4];16],
     service_debt:[u64;2],
+    cumulative:[u64;3],
     port_debt:[[u64;2];16],
     port_peak:[[u64;2];16],
     port_blocked:bool,
     pressure_ticks:u8,
     surge:bool,
     pub(super) overrun:bool,
-    pub(super) queue_until:u32,
-    pub(super) queue_after:u32,
+    trials:Trials,
+    was_queued:bool,
     pub(super) previous_fan:u64,
-    pub(super) queue_start:u32,
     ring:[u32;4],
 }
 impl Current {
@@ -109,9 +125,9 @@ impl Current {
             trial_load:Default::default(),last_load:Default::default(),inline:Default::default(),
             input_events:0,input_us:0,late_peak:[0;4],preview:None,
             diagnostics:std::env::var("TIDE_FANOUT_COUNTERS").as_deref()==Ok("1"),fan_us:0,
-            demand:[0;4],sent:[[0;4];16],service_debt:[0;2],
+            demand:[0;4],sent:[[0;4];16],service_debt:[0;2],cumulative:[0;3],
             port_debt:[[0;2];16],port_peak:[[0;2];16],port_blocked:false,pressure_ticks:0,
-            surge:false,overrun:false,queue_until:0,queue_after:0,previous_fan:0,queue_start:0,ring:[0;4]};
+            surge:false,overrun:false,trials:Trials::default(),was_queued:false,previous_fan:0,ring:[0;4]};
         for (j,y) in (52usize..10000).step_by(140).enumerate(){
             for x in (52+80*(j%2)..10000).step_by(160) {
                 if ![2*x-3,2*x+3].into_iter().all(|a|[2*y-3,2*y+3].into_iter().all(|b|{
@@ -137,24 +153,39 @@ impl Current {
         }
         self.cursor[k]=0;
     }
+    // Distance to the closed cell box, allowing for both extremes of
+    // spawn jitter. A boundary point can only make this conservative.
+    pub(super) fn neighbors(&self,x:f32,y:f32)->(u64,u64){
+        let (cx,cy)=((x as usize/25).min(399),(y as usize/25).min(399));
+        let gap=|v:f32,i:usize|((v-(i as f32*25.+12.5)).abs()-14.).max(0.);
+        let (mut near,mut outer)=(0u64,0u64);
+        for r in cy.saturating_sub(7)..=(cy+7).min(399){
+            let dy=gap(y,r);
+            for col in cx.saturating_sub(7)..=(cx+7).min(399){
+                let count=self.counts[r*400+col] as u64;
+                if count==0{continue}
+                let dx=gap(x,col);
+                let d=dx*dx+dy*dy;
+                if d<=22500.{outer+=count;}
+                if d<=2500.{near+=count;}
+            }
+        }
+        (near,outer-near)
+    }
     pub(super) fn spawn(&mut self,hx:f64)->(f32,f32){
         let k=if hx<3125.{0}else if hx<6125.{1}else{2};
         let size=self.choices[k].len();
         if size==0{return crate::harbor::spawn(0)}
         if self.cursor[k]==size{self.shuffle(k);}
         let a=self.cursor[k];
-        let mut best=(u32::MAX,u64::MAX,a);
+        let mut best=(u64::MAX,u64::MAX,u64::MAX,a);
         for i in a..size.min(a+8){
             let (id,x,y)=self.choices[k][i];
-            let (x,y)=(x as usize/25,y as usize/25);
-            let mut load=0;
-            for r in y.saturating_sub(2)..=(y+2).min(399){
-                for c in x.saturating_sub(2)..=(x+2).min(399){load+=self.counts[r*400+c];}
-            }
-            best=best.min((load,self.last[id],i));
-            if load==0&&self.last[id]==0{break}
+            let (near,far)=self.neighbors(x as f32,y as f32);
+            best=best.min((4*near+far,near,self.last[id],i));
+            if near+far==0&&self.last[id]==0{break}
         }
-        self.choices[k].swap(a,best.2);self.cursor[k]+=1;
+        self.choices[k].swap(a,best.3);self.cursor[k]+=1;
         let (id,x,y)=self.choices[k][a];self.serial+=1;self.last[id]=self.serial;
         let mut offset=||((self.draw()>>48) as f32/65535.-0.5)*3.;
         (x as f32+offset(),y as f32+offset())
@@ -203,9 +234,9 @@ impl Current {
                                bytes:u64,candidates:usize,live:usize,queued:bool){
         let phase=tick as usize%4;
         let load=Observation{tick,us:elapsed,bytes,candidates,live,events:self.input_events};
-        self.last_load[phase]=load;
+        if !queued{self.last_load[phase]=load;}
         if queued{
-            if !self.trial_load[phase].similar(load){self.queue_until=tick;}
+            if !self.trial_load[phase].similar(load){self.trials.stop();}
         }else if workers==6||workers==8{
             self.inline[usize::from(workers==8)][phase]=load;
         }
@@ -213,31 +244,61 @@ impl Current {
             eprintln!("route tick={tick} workers={workers} queued={queued} us={elapsed} bytes={bytes} candidates={candidates} live={live} input_events={} input_us={}",self.input_events,self.input_us);
         }
     }
-    pub(super) fn pipeline(&mut self,tick:u32)->bool{
-        // Bounded four-tick trial only after sustained high inline cost.
-        if !self.enabled||self.port_blocked||self.input_us>5000||!matches!(self.profile,Profile::Burst|Profile::Recovery){
-            self.queue_until=tick;return false
+    pub(super) fn decision(&self,tick:u32)->Admission{
+        if !self.enabled||self.port_blocked||self.input_us>5000||
+            !matches!(self.profile,Profile::Burst|Profile::Recovery){return Admission::Inline}
+        let t=&self.trials;
+        if t.active.is_some_and(|a|tick.wrapping_sub(a)<t.length){return Admission::Continue}
+        let seen=t.sweep.is_some_and(|a|tick.wrapping_sub(a)<4)&&t.rejected&(1<<(tick%4))!=0;
+        if !seen&&t.cooldown.is_none_or(|a|tick.wrapping_sub(a)>=TRIAL_INTERVAL)
+            &&self.fan_us>=39000&&self.previous_fan>=39000&&self.durations.iter().all(|&v|v>0){
+            return Admission::StartCandidate
         }
-        if tick>=self.queue_after&&self.fan_us>=39000&&self.previous_fan>=39000
-            &&self.durations.iter().all(|&v|v>0){
-            self.inline_baseline=self.durations;self.trial_load=self.last_load;
-            self.queue_start=tick;self.queue_until=tick.saturating_add(4);
-            self.queue_after=tick.saturating_add(TRIAL_INTERVAL);
+        Admission::Inline
+    }
+    pub(super) fn admit(&mut self,tick:u32,decision:Admission,whole:bool,started:bool){
+        let t=&mut self.trials;
+        t.expire(tick);
+        self.was_queued=started;
+        if decision==Admission::Inline{t.stop();return}
+        t.requests+=1;
+        if !started{
+            let phase=tick as usize%4;
+            if whole{t.unavailable[phase]+=1;}else{t.unbalanced[phase]+=1;}
+            if decision==Admission::StartCandidate{
+                t.sweep.get_or_insert(tick);t.rejected|=1<<phase;
+            }else{t.stop();}
+        }else{
+            debug_assert!(whole);
+            t.queued+=1;
+            if decision==Admission::StartCandidate{
+                self.inline_baseline=self.durations;self.trial_load=self.last_load;
+                t.active=Some(tick);t.length=4;t.starts+=1;
+                t.cooldown=Some(tick);t.rejected=0;t.sweep=None;
+            }
         }
-        tick<self.queue_until
+        if self.diagnostics{eprintln!("pipeline tick={tick} decision={decision:?} active={started} counters={t:?}");}
+    }
+    #[cfg(test)]
+    fn pipeline(&mut self,tick:u32)->bool{
+        let d=self.decision(tick);
+        let ok=d!=Admission::Inline;
+        self.admit(tick,d,ok,ok);ok
     }
     pub(super) fn feedback(&mut self,tick:u32,wait:u64,elapsed:u64){
-        // Compare against the same survey phase before the trial. A faster
-        // preceding queue tick is never the baseline for a different phase.
-        if wait>1000||elapsed>=self.inline_baseline[tick as usize%4]||elapsed>45000{self.queue_until=tick;}
-        else if tick+1==self.queue_until&&tick-self.queue_start<31{self.queue_until+=4;}
+        let t=&mut self.trials;
+        let Some(start)=t.active else{return};
+        if wait>1000||elapsed>=self.inline_baseline[tick as usize%4]||elapsed>45000{t.stop();}
+        else if tick.wrapping_sub(start)==t.length-1&&t.length<32{t.length+=4;}
     }
     pub(super) fn observe(&mut self,tick:u32,fan:u64,late:bool,reliable:u64,affected:u64,live:usize){
-        self.durations[(tick%4) as usize]=fan;self.previous_fan=self.fan_us;self.fan_us=fan;self.overrun=late;
+        if !self.was_queued{self.durations[(tick%4) as usize]=fan;}
+        self.was_queued=false;self.previous_fan=self.fan_us;self.fan_us=fan;self.overrun=late;
         let avg=&mut self.demand[(tick%4) as usize];
         self.surge=affected>0 && affected*8>=live as u64 && reliable>=2*(*avg).max(1);
         *avg=(*avg*7+reliable)/8;
     }
+    pub(super) fn capacity(&mut self,pressure:bool){self.surge|=pressure;}
     // Virtual byte debt, not a retransmission queue. Each model uses a
     // fair share per port while healthy. If a sender cannot serve its
     // offers, bound its service by the bytes actually accepted (even 0).
@@ -279,13 +340,18 @@ impl Current {
             self.service_debt[i]=debt;
             forecast[i]=forecast_peak(debt,projected,cap);
         }
+        for (total,n) in self.cumulative.iter_mut().zip([offered,accepted,drops]){
+            *total=total.saturating_add(n);
+        }
         self.surge|=self.port_blocked||forecast[0]>0||worst[0].0>0;
         if self.port_blocked{
-            self.queue_until=tick;
-            self.queue_after=tick.saturating_add(TRIAL_INTERVAL);
+            self.trials.stop();self.trials.cooldown=Some(tick);self.trials.losses+=1;
+        }
+        if tick%6000==5999||self.diagnostics&&tick%101==0{
+            eprintln!("capacity tick={tick} cumulative_offered_accepted_lost={:?} global_debt={:?} worst_port_peak={worst:?} trials={:?}",self.cumulative,self.service_debt,self.trials);
         }
         if self.diagnostics&&(tick%101==0||self.port_blocked||recovered!=0){
-            eprintln!("service tick={tick} offered={offered} accepted={accepted} drops={drops} recovered_mask={recovered:#06x} blocked={} queue_after={} fan_us={} next={projected:?} global_peak={forecast:?} worst_port_peak={worst:?} port_debt={:?} port_peak={:?}",self.port_blocked,self.queue_after,self.fan_us,self.port_debt,self.port_peak);
+            eprintln!("service tick={tick} offered={offered} accepted={accepted} drops={drops} recovered_mask={recovered:#06x} blocked={} cooldown_start={:?} fan_us={} next={projected:?} global_debt={:?} global_peak={forecast:?} worst_port_peak={worst:?} port_debt={:?} port_peak={:?}",self.port_blocked,self.trials.cooldown,self.fan_us,self.service_debt,self.port_debt,self.port_peak);
         }
     }
     // Coordinates come from the exact publication used for this tick.
@@ -453,6 +519,38 @@ struct Occupied{all:Extent,parts:[Extent;4],local:u64,possible:u64}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn rejection_does_not_spend_the_start_or_pin_a_phase(){
+        for offset in 0..4u32{for bad in 0..4u32{
+            let mut s=Current::new(42,&TerrainMap::open());s.enabled=true;s.profile=Profile::Burst;
+            let mut starts=Vec::new();
+            for step in 0..700u32{
+                let tick=(u32::MAX-7).wrapping_add(offset).wrapping_add(step);
+                let d=s.decision(tick);
+                let whole=tick%4!=bad;
+                let run=whole&&d!=Admission::Inline;
+                let old=s.trials.cooldown;
+                s.admit(tick,d,whole,run);
+                if run{starts.push(step);s.feedback(tick,1001,39000);}
+                else if d==Admission::StartCandidate{
+                    assert!(old.is_none_or(|a|tick.wrapping_sub(a)>=120));
+                    assert!(s.trials.cooldown.is_none());
+                    assert_eq!(s.decision(tick),Admission::Inline);
+                }
+                s.observe(tick,40000,false,0,0,1);
+            }
+            let first=4+u32::from(offset==bad);
+            assert_eq!(starts,(first..700).step_by(120).collect::<Vec<_>>());
+        }}
+    }
+    #[test]
+    fn spawn_counts_include_jitter_and_count_each_cell_once(){
+        let mut s=Current::new(42,&TerrainMap::open());
+        for (i,x) in [1000.,1050.,1100.,1150.,1175.].into_iter().enumerate(){s.update(i,x,1000.);}
+        assert_eq!(s.neighbors(1000.,1000.),(2,2));
+        assert_eq!(s.neighbors(998.5,1000.),(2,2));
+        s.remove(0);assert_eq!(s.neighbors(1000.,1000.),(1,2));
+    }
     #[test]
     fn fleet_and_travel_modes_match_the_publication(){
         let map=TerrainMap::parse(include_str!("../../../../terrain.txt")).unwrap();
@@ -633,15 +731,15 @@ mod tests{
             ports[9].3=true;
             s.feedback(4,100,39000);
             s.observe(4,39000,false,0,0,1);s.service(4,ports);
-            assert_eq!(s.queue_after,124);assert!(s.pipeline(5));
+            assert_eq!(s.trials.cooldown,Some(4));assert!(s.pipeline(5));
             ports[9]=failure;
             s.observe(5,40000,false,0,0,1);s.service(5,ports);
             assert!(s.port_blocked&&s.surge);
-            assert_eq!(s.queue_after,125);assert!(!s.pipeline(6));
+            assert_eq!(s.trials.cooldown,Some(5));assert!(!s.pipeline(6));
             ports[9]=(600,600,0,true);
             for t in 6..125{
                 s.observe(t,40000,false,0,0,1);s.service(t,ports);
-                assert_eq!(s.queue_after,125);
+                assert_eq!(s.trials.cooldown,Some(5));
                 if t<124{assert!(!s.pipeline(t+1));}
             }
             assert!(s.pipeline(125));

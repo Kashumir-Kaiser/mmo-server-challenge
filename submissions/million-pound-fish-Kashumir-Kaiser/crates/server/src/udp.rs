@@ -31,6 +31,7 @@ use tide::udp::*;
 mod scatter;
 #[cfg(target_os="linux")]
 pub(crate) mod port_queue;
+include!("udp/delivery.rs");
 
 /// Resend an unacked reliable message after this many ticks (clients ack
 /// every 100 ms, so this only fires for real losses).
@@ -800,6 +801,8 @@ impl ResendHint {
 #[derive(Default)]
 pub struct SessState {
     out: RelQueue,
+    submitted_next:u32,
+    burst:Burst,
     next_seq: u32,
     out_bytes: usize,
     rx: RxReliable,
@@ -810,6 +813,7 @@ impl SessState {
         self.acknowledge_mode(ack,tuning().ack_clear);
     }
     fn acknowledge_mode(&mut self,ack:u32,clear:bool) {
+        let ack=ack.min(self.submitted_next);
         // Entries are assigned consecutively by send_tick and only a
         // prefix can be removed. Check the actual endpoints and length
         // before using the no-wrap interval proof. For an entire covered
@@ -821,13 +825,16 @@ impl SessState {
             if last<ack&&last.checked_sub(first).is_some_and(|n|n as usize==self.out.len()-1) {
                 self.out.clear();
                 self.out_bytes=0;
+                self.burst= Burst::default();
                 return;
             }
         }
         while self.out.front_seq().is_some_and(|seq|seq<ack) {
             let m=self.out.pop_front().unwrap();
             self.out_bytes-=m.body.bytes().len();
+            self.burst.visible-=self.burst.credit.pop_front().unwrap_or(0) as usize;
         }
+        self.burst.release(self.out_bytes);
     }
 }
 
@@ -879,7 +886,7 @@ impl QuietTx {
     #[inline]
     fn record(&mut self,mode:QuietMode,st:&SessState,ack:Option<u32>,tick:u32,track:bool){
         if mode==QuietMode::Off{return;}
-        self.last=tick;self.next=st.next_seq;
+        self.last=tick;self.next=st.submitted_next;
         if st.out.is_empty(){
             debug_assert_eq!(st.out_bytes,0);
             self.wait=QUIET_EMPTY;
@@ -1015,6 +1022,7 @@ pub struct Session {
     native_addr:NativeAddress,
     pub sock: usize,
     pub kill: AtomicBool,
+    snapshot:AtomicU32,
     st: Mutex<SessState>,
     mailbox:ReliableMailbox,
     kill_notice:Option<KillNotice>,
@@ -1382,7 +1390,7 @@ fn contiguous_group_end(owners:&[Option<SendBatch>;4],start:usize,count:usize)->
         }
         len+=next.len();end+=1;
     }
-    if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()){
+    if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()||matches!(&o.receipt,Some(Receipt::Group(f,_)) if f.aux>0||f.total>MAX_SEGS)){
         return start+1;
     }
     end
@@ -2590,7 +2598,10 @@ impl IoThread {
                 d[1..].copy_from_slice(&l.s.id.to_le_bytes());
                 self.reply(addr, &d);
             }
-            l.s.kill.store(true, Ordering::Relaxed);
+            l.s.kill.store(true, Ordering::Release);
+            let mut st=l.s.st.lock().unwrap();
+            st.out.clear();st.out_bytes=0;st.burst=Burst::default();
+            drop(st);
             self.inbox.push(NetEv::Close { conn: l.conn });
             self.stats.closed.fetch_add(1, Ordering::Relaxed);
         }
@@ -2628,7 +2639,7 @@ impl IoThread {
                 }
                 let conn = next_conn_id();
                 let id = (self.cookie(addr, nonce, u64::MAX) as u32) | 1;
-                let s = Arc::new(Session {
+                let s = Arc::new(Session {snapshot:AtomicU32::new(0),
                     id,
                     addr,
                     #[cfg(all(target_os="linux",feature="udp-native-address"))]
@@ -2636,7 +2647,7 @@ impl IoThread {
                     sock: self.idx,
                     kill: AtomicBool::new(false),
                     st: Mutex::new(SessState {
-                        next_seq:1,rx:RxReliable::new(),..Default::default()
+                        next_seq:1,submitted_next:1,rx:RxReliable::new(),..Default::default()
                     }),
                     mailbox:ReliableMailbox::new(),
                     kill_notice:self.idle.as_ref().map(|index|KillNotice{conn,queue:index.kills.clone()}),
@@ -3028,6 +3039,7 @@ type OutSegments=u8;
 type OutSegments=usize;
 
 struct Out {
+    receipt:Option<Receipt>,
     sock:OutSocket,
     addr:SendAddress,
     buf:PacketBuf,
@@ -3040,7 +3052,7 @@ impl Out{
         #[cfg(feature="udp-compact-out")]
         let (sock,segs)=(u16::try_from(sock).expect("UDP socket index"),
             u8::try_from(segs).expect("UDP segment count"));
-        Self{sock,addr,buf,segs}
+        Self{sock,addr,buf,segs,receipt:None}
     }
     #[inline]
     fn socket_index(&self)->usize{self.sock as usize}
@@ -3733,6 +3745,10 @@ fn send_batch_in(sock:&UdpSocket,q:&[Out],sources:Option<&scatter::InlineSources
     // storage if another caller supplies a longer slice.
     let (mut dropped, mut bytes) = (0, 0);
     for chunk in q.chunks(BATCH) {
+        if chunk[0].receipt.as_ref().is_some_and(|r|!r.ready(0)){
+            dropped+=chunk.iter().map(Out::segment_count).sum::<usize>();
+            continue
+        }
         let (d, b) = send_chunk(sock, chunk,sources);
         dropped += d;
         bytes += b;
@@ -4180,11 +4196,11 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 let err=std::io::Error::last_os_error();
                 port_queue::attempt(q[done].as_ref().socket_index(),requested,
                     Err(err.raw_os_error().unwrap_or(libc::EIO)));
-                if err.kind()==ErrorKind::Interrupted{continue;}
+                if err.kind()==ErrorKind::Interrupted&&retries<4{retries+=1;continue;}
                 // sendmmsg with zero progress cannot have sent the
                 // failing message. On a layout-specific rejection, retry
                 // only that message with its ordinary 1,400-byte layout.
-                if (err.kind()==ErrorKind::WouldBlock || err.raw_os_error()==Some(libc::ENOBUFS))&&retries<3{
+                if (err.kind()==ErrorKind::WouldBlock || err.raw_os_error()==Some(libc::ENOBUFS))&&retries<4{
                     retries+=1;std::thread::yield_now();continue
                 }
                 if matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
@@ -4192,12 +4208,19 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                     if row.segment_count()>1&&!row.buf.is_scatter()&&row.gso_stride()==DGRAM_MAX{
                         // No datagrams from this rejected GSO message were
                         // accepted. Never replay the successful prefix.
-                        for data in row.buf.bytes().chunks(DGRAM_MAX){
+                        let mut all=true;
+                        for (pos,data) in row.buf.bytes().chunks(DGRAM_MAX).enumerate(){
                             let one=Out::new(row.socket_index(),row.addr,PacketBuf::Own(data.to_vec()),1);
                             let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&one),
                                 &mut ScatterScratch::default(),false,None,None);
                             bytes+=b;dropped+=d;
+                            if d==0{
+                                if let Some(r@Receipt::Group(..))=&row.receipt{r.accept(pos,1);}
+                            }else{
+                                all=false;dropped+=row.segment_count()-pos-1;break
+                            }
                         }
+                        if all&&matches!(&row.receipt,Some(Receipt::Single(..))){row.accepted();}
                         done+=1;retries=0;continue
                     }
                     if let PacketBuf::OwnStride{bytes:source,stride}=&row.buf{
@@ -4205,7 +4228,7 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                         let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
                         let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
                             &mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()),None);
-                        if d==0{bytes+=b;done+=1;continue;}
+                        if d==0{row.accepted();bytes+=b;done+=1;continue;}
                     }
                     if MIXED{
                         if let Some(payload)=row.buf.materialize_scatter(sources,row.segment_count()) {
@@ -4215,12 +4238,13 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                             let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
                                 &mut ScatterScratch::default(),shared_gso,
                                 kinds.map(|_|BatchKinds::default()),None);
-                            if d==0{bytes+=b;done+=1;continue;}
+                            if d==0{row.accepted();bytes+=b;done+=1;continue;}
                         }
                     }
                 }
             }else{
                 port_queue::attempt(q[done].as_ref().socket_index(),requested,Ok(0));
+                if retries<4{retries+=1;std::thread::yield_now();continue}
             }
             if boundaries!=0{
                 // Preserve the old per-batch failure scope. A failed
@@ -4231,14 +4255,23 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 dropped+=q[done..end].iter().map(|o|o.as_ref().segment_count()).sum::<usize>();
                 done=end;continue;
             }
+            // One tracked client cannot discard a healthy suffix.
+            // Independent auxiliary batches belong to a single flight.
+            let row=q[done].as_ref();
+            if let Some(receipt)=&row.receipt{
+                if matches!(receipt,Receipt::Group(f,_) if f.aux>0){break}
+                if matches!(receipt,Receipt::Single(..)){MISSED.fetch_add(1,Ordering::Relaxed);}
+                dropped+=row.segment_count();done+=1;retries=0;continue
+            }
             break;
         }
         if (r as usize)<requested{
             port_queue::attempt(q[done].as_ref().socket_index(),requested,Ok(r as usize));
         }
         retries=0;
-        for m in &msgs[done..done + r as usize] {
-            bytes += unsafe { m.assume_init_ref() }.msg_len as usize;
+        for i in done..done + r as usize {
+            q[i].as_ref().accepted();
+            bytes += unsafe { msgs[i].assume_init_ref() }.msg_len as usize;
         }
         done += r as usize;
     }
@@ -4418,7 +4451,7 @@ mod send_batch_tests {
             assert!(std::panic::catch_unwind(||Out::new(65536,addr,PacketBuf::Own(Vec::new()),1)).is_err());
             assert!(std::panic::catch_unwind(||Out::new(0,addr,PacketBuf::Own(Vec::new()),256)).is_err());
             #[allow(dead_code)]
-            struct ReferenceOut{sock:usize,addr:SendAddress,buf:PacketBuf,segs:usize}
+            struct ReferenceOut{receipt:Option<Receipt>,sock:usize,addr:SendAddress,buf:PacketBuf,segs:usize}
             assert!(std::mem::size_of::<Out>()<=std::mem::size_of::<ReferenceOut>());
         }
         #[cfg(not(feature="udp-compact-out"))]
@@ -4678,12 +4711,26 @@ mod send_batch_tests {
 fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let (mut dropped, mut bytes) = (0, 0);
     for o in q {
-        for d in o.buf.bytes().chunks(DGRAM_MAX) {
-            match sock.send_to(d, o.addr) {
-                Ok(n) => bytes += n,
-                Err(_) => dropped += 1,
+        if o.receipt.as_ref().is_some_and(|r|!r.ready(0)){dropped+=o.segment_count();continue}
+        let mut all=true;
+        for (pos,d) in o.buf.bytes().chunks(DGRAM_MAX).enumerate(){
+            let mut retry=0;
+            loop{
+                match sock.send_to(d,o.addr){
+                    Ok(n) if n==d.len()=>{
+                        bytes+=n;
+                        if let Some(r@Receipt::Group(..))=&o.receipt{r.accept(pos,1);}
+                        break
+                    }
+                    Err(e) if retry<4&&matches!(e.kind(),ErrorKind::WouldBlock|ErrorKind::Interrupted)=>{
+                        retry+=1;std::thread::yield_now();
+                    }
+                    _=>{all=false;dropped+=o.segment_count()-pos;break}
+                }
             }
+            if !all{break}
         }
+        if all&&matches!(&o.receipt,Some(Receipt::Single(..))){o.accepted();}
     }
     (dropped, bytes)
 }
@@ -4758,6 +4805,7 @@ impl Packer {
         p
     }
     fn open(&mut self) {
+        assert!(self.segs<255,"DATA segment index overflow");
         self.start = self.buf.len();
         self.header[17] = self.segs as u8;
         self.nrel_at = self.start + DATA_HDR - 2;
@@ -4778,6 +4826,7 @@ impl Packer {
         self.open();
     }
     fn rel(&mut self, seq: u32, body: &[u8]) {
+        assert!(body.len()<=DGRAM_MAX-DATA_HDR-REL_HDR);
         if REL_HDR + body.len() > self.room() && self.has_content() {
             self.next();
         }
@@ -5151,6 +5200,7 @@ impl Packer {
     fn finish(self) -> (Vec<u8>, usize) {self.finish_from(0)}
     fn finish_from(mut self,base:usize) -> (Vec<u8>, usize) {
         set_nrel(&mut self.buf, self.nrel_at, self.n);
+        assert!((1..=255).contains(&self.segs),"invalid DATA segment count");
         // now we know how many datagrams this tick took
         for k in 0..self.segs {
             self.buf[base + k * DGRAM_MAX + NSEG_AT] = self.segs as u8;
@@ -5178,7 +5228,8 @@ pub(crate) fn prepare_queued_snapshot(records:&mut crate::view::WireRows)->Optio
 /// resend queue, then everything due goes out with the unreliable snapshot.
 /// Returns the bytes queued.
 pub(crate) fn send_tick(
-    s: &Session,
+    s: &Arc<Session>,
+    traffic:&mut WireCost,
     quiet: &mut QuietTx,
     events: &mut Vec<u8>,
     bcast: &[Arc<Vec<u8>>],
@@ -5208,10 +5259,11 @@ pub(crate) fn send_tick(
     // event, any changed ACK for a nonempty queue, a reached deadline,
     // or a missed tick restores the locked authoritative path.
     let quiet_mode=if split{options.quiet_tx}else{QuietMode::Off};
-    let cached=if quiet_mode!=QuietMode::Off&&events.is_empty()&&bcast.is_empty()&&rel.is_empty(){
+    let measure=options.fanout_counters&&tick%101==0;
+    let cached=if !measure&&quiet_mode!=QuietMode::Off&&events.is_empty()&&bcast.is_empty()&&rel.is_empty(){
         quiet.resume(tick,||s.mailbox.rx.peer_ack.load(Ordering::Acquire))
     }else{None};
-    let (mut st,skip,mut next_wait,hdr,observed_ack)=if let Some(next)=cached{
+    let (mut st,skip,next_wait,hdr,observed_ack)=if let Some(next)=cached{
         // The reliable frontier was already published by the last
         // locked tick. A current recv_next is still required on EVERY
         // DATA header. No state/packet delivery is skipped.
@@ -5227,6 +5279,7 @@ pub(crate) fn send_tick(
             parts
         };
         let mut st=s.st.lock().unwrap();
+        if s.kill.load(Ordering::Acquire){return 0}
         let observed_ack=if split&&(!options.ack_owner||!st.out.is_empty()){
             let ack=s.mailbox.rx.peer_ack.load(Ordering::Acquire);
             st.acknowledge_mode(ack,options.ack_clear);
@@ -5236,106 +5289,121 @@ pub(crate) fn send_tick(
         let remaining=if options.resend_hint{st.resend.remaining(tick)}else{0};
         let skip=if remaining>0{old_len}else{0};
         let next_wait=if skip>0{remaining}else{RESEND_TICKS};
-        let add = |st: &mut SessState, body: Body| {
-            st.out_bytes += body.bytes().len();
-            let seq = st.next_seq;
-            st.next_seq += 1;
-            st.out.push_back(RelOut {
-                seq,
-                body,
-                sent_tick: NEVER,
-            });
-        };
-        for body in prepared.drain(..){add(&mut st,body);}
+        let front=st.out.front_seq().unwrap_or(st.next_seq);
+        if !st.burst.check(tick,front){
+            STALLED_ACK.fetch_add(1,Ordering::Relaxed);
+            stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
+            drop(st);s.request_kill();return 0
+        }
+        let event_count=prepared.len();
+        prepared.extend(bcast.iter().filter(|b|!b.is_empty()).cloned().map(Body::Shared));
+        body_chunks(rel,options.rel_body,|body|prepared.push(body));
+        if !st.enqueue(&mut prepared,event_count,tick){
+            EXHAUSTED.fetch_add(1,Ordering::Relaxed);
+            stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
+            drop(st);s.request_kill();return 0
+        }
         if (1..=512).contains(&prepared.capacity()){EVENT_PARTS.with(|p|p.replace(prepared));}
-        for b in bcast {
-            add(&mut st, Body::Shared(b.clone()));
-        }
-        body_chunks(rel,options.rel_body,|body|add(&mut st,body));
-        if st.out_bytes > MAX_BACKLOG {
-            // the client stopped acking: drop it
-            st.resend.wait=0;
-            stats.slow_kicks.fetch_add(1, Ordering::Relaxed);
-            s.request_kill();
-            return 0;
-        }
         let recv_next=if split{s.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
-        let hdr=(s.id,recv_next,tick,st.next_seq);
+        let hdr=(s.id,recv_next,tick,st.submitted_next);
         (Some(st),skip,next_wait,hdr,observed_ack)
     };
     #[cfg(not(target_os="linux"))]
     let _=queued_snapshot;
     #[cfg(target_os="linux")]
     let queued=port_queue::active();
-    // One segment for the open packet, at most one per reliable body,
-    // full STATE segments and at most one extra for TICK_END. Cheaply
-    // exclude ordinary inline views from the overflow scan.
-    #[cfg(target_os="linux")]
-    if queued||state_count.div_ceil(STATE_RECORDS_PER_DGRAM)+2+
-        st.as_ref().map_or(0,|state|state.out.len().saturating_sub(skip))>255{
-        // Preflight the exact frame lengths before touching the resend
-        // frontier. The final Vec lives in a bounded block across viewers.
-        let mut layout=port_queue::Size::new();
+    #[cfg(not(target_os="linux"))]
+    let queued=false;
+    let quiet_wait=st.as_ref().map_or(Some(next_wait),|state|
+        state.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
+            .map(|wait|wait.min(next_wait)));
+    let mut layout=Size::new();
+    if quiet_wait.is_none(){
         if let Some(state)=st.as_ref(){
-            if skip<state.out.len(){
-                for (_,sent,body) in state.out.iter().skip(skip){
-                    if sent==NEVER||tick.wrapping_sub(sent)>=RESEND_TICKS{
-                        layout.reliable(body.bytes().len());
-                    }
+            for (_,sent,body) in state.out.iter().skip(skip){
+                if !rel_quiet(sent,tick){
+                    let len=body.bytes().len();
+                    layout.reliable(len);
+                    if sent==NEVER{traffic.new+=len;}else{traffic.retry+=len;}
+                    traffic.frames+=REL_HDR;
                 }
             }
-        }
-        let segments=layout.finish(state_count,unrel.len());
-        if segments>255{
-            port_queue::capacity_failure(s.sock,tick,segments);
-            if let Some(state)=st.as_mut(){state.resend.wait=0;}
-            quiet.invalidate();
-            return 0;
-        }
-        if queued{
-            return port_queue::pack(s.sock,s.send_address(),segments,hdr,|pk|{
-                if let Some(state)=st.as_mut(){
-                    state.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,options.rel_scan_avx2,
-                        |seq,bytes|pk.rel(seq,bytes));
-                    if options.resend_hint{state.resend.record(tick,next_wait);}
-                    if split{s.mailbox.publish_next(state.next_seq,options.ack_fast);}
-                    quiet.record(quiet_mode,state,observed_ack,tick,options.resend_hint);
-                }
-                drop(st);
-                if let Some(items)=selection{pk.state_selected(records,items,tick,state_count);}
-                else{pk.state_counted(records,runs,tick,state_count,options.direct_pack);}
-                pk.unrel(unrel);
-            })
         }
     }
+    let segments=layout.finish(state_count,unrel.len());
+    let overflow=segments>255;
+    let snapshot=if overflow{Size::new().finish(state_count,unrel.len())}else{segments};
+    let base=if overflow{Size::new()}else{layout};
+    let first=state_count.min(base.room.saturating_sub(9)/13);
+    traffic.frames+=9*(usize::from(first>0)+(state_count-first).div_ceil(STATE_RECORDS_PER_DGRAM));
+    traffic.datagrams=snapshot+if overflow&&traffic.new+traffic.retry!=0{layout.segments}else{0};
+    traffic.rows=state_count;
+    traffic.tail=unrel.len();
+    if let Some(state)=st.as_ref(){
+        traffic.backlog=state.out_bytes;
+        if measure{traffic.metadata=state.out.metadata()+state.burst.credit.capacity()*2;
+            traffic.allocation=state.out.allocation();}
+        if state.burst.since.is_some(){quiet.invalidate();}
+    }
+    if overflow{
+        OVERFLOW.fetch_add(1,Ordering::Relaxed);
+        if snapshot>255{
+            UNREPRESENTABLE.fetch_add(1,Ordering::Relaxed);
+            MISSED.fetch_add(1,Ordering::Relaxed);
+            traffic.skipped=snapshot;
+            traffic.missing=snapshot*DATA_HDR+state_count*13+unrel.len()+9*state_count.div_ceil(STATE_RECORDS_PER_DGRAM);
+            #[cfg(target_os="linux")]
+            port_queue::capacity_failure(s.sock,tick,snapshot);
+        }
+    }
+    let write=|pk:&mut Packer|{
+        if let Some(items)=selection{pk.state_selected(records,items,tick,state_count);}
+        else{pk.state_counted(records,runs,tick,state_count,options.direct_pack);}
+        pk.unrel(unrel);
+    };
+    if quiet_wait.is_none()||overflow{
+        quiet.invalidate();
+        if let Some(state)=st.as_mut(){state.resend.wait=0;}
+        if overflow&&tick==0{
+            if snapshot<=255{MISSED.fetch_add(1,Ordering::Relaxed);}
+            traffic.skipped=traffic.datagrams;
+            traffic.missing=traffic.logical();return 0
+        }
+        let stamp=s.snapshot.load(Ordering::Acquire);
+        let plan=Prepared::build(st.as_deref(),skip,hdr,stamp,overflow,snapshot<=255,write);
+        debug_assert_eq!(plan.segments,if snapshot<=255{snapshot}else{0});
+        drop(st);
+        return plan.send(s,tick,queued,stats)
+    }
+    let wait=quiet_wait.unwrap();
+    if let Some(state)=st.as_mut(){
+        if options.resend_hint{state.resend.record(tick,wait);}
+        if state.burst.since.is_none(){quiet.record(quiet_mode,state,observed_ack,tick,options.resend_hint);}
+    }
+    drop(st);
+    #[cfg(target_os="linux")]
+    if queued{
+        let receipt=if segments==1{Receipt::Single(s.clone(),tick)}else{flight(s,tick,0,segments,Vec::new())};
+        return port_queue::pack(receipt,s.sock,s.send_address(),segments,hdr,write)
+    }
+    let tracked=|buf,n|Out::new(s.sock,s.send_address(),buf,n).tracked(Receipt::Single(s.clone(),tick));
     let single_capacity=DGRAM_MAX.saturating_sub(DATA_HDR+9+unrel.len())/13;
     if options.single_pack&&state_count<=single_capacity{
-        let deadline=st.as_ref().map_or(Some(next_wait),|st|
-            st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                .map(|wait|wait.min(next_wait)));
-        if let Some(wait)=deadline{
-            let packet=TX.with(|tx|{
-                let tx=&mut *tx.borrow_mut();
-                let mut pk=Packer::new(tx.buf(s.sock,if options.size_classes{DGRAM_MAX}else{0}),hdr);
-                let single=if let Some(items)=selection{
-                    pk.single_state_selection(records,items,tick,state_count,unrel)
-                }else{pk.single_state_tail(records,runs,tick,state_count,unrel)};
-                if single{Some(pk.buf)}
-                else{tx.recycle(pk.buf);None}
-            });
-            if let Some(buf)=packet{
-                if let Some(st)=st.as_mut(){
-                    if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                    if options.resend_hint{st.resend.record(tick,wait);}
-                    quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
-                }
-                let total=buf.len() as u64;
-                drop(st);
-                TX.with(|tx|tx.borrow_mut().push(s.sock,
-                    Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),1),stats));
-                if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=single_state state_records={state_count} datagrams=1 contiguous_bytes_written={total}",s.id);}
-                return total;
-            }
+        let packet=TX.with(|tx|{
+            let tx=&mut *tx.borrow_mut();
+            let mut pk=Packer::new(tx.buf(s.sock,if options.size_classes{DGRAM_MAX}else{0}),hdr);
+            let single=if let Some(items)=selection{
+                pk.single_state_selection(records,items,tick,state_count,unrel)
+            }else{pk.single_state_tail(records,runs,tick,state_count,unrel)};
+            if single{Some(pk.buf)}
+            else{tx.recycle(pk.buf);None}
+        });
+        if let Some(buf)=packet{
+            let total=buf.len() as u64;
+            TX.with(|tx|tx.borrow_mut().push(s.sock,
+                tracked(PacketBuf::Own(buf),1),stats));
+            if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=single_state state_records={state_count} datagrams=1 contiguous_bytes_written={total}",s.id);}
+            return total;
         }
     }
     let mut expanded_runs=Vec::new();
@@ -5344,12 +5412,6 @@ pub(crate) fn send_tick(
         if let Some(items)=selection{crate::view::StateSelection::expand(items,&mut expanded_runs);}
         &expanded_runs
     }else{runs};
-    // Both scatter candidates use the same immutable queue and skip
-    // prefix. Cache both success and rejection, but evaluate only if
-    // the packet geometry needs the predicate. Successful scans also
-    // compute the next safe resend deadline, avoiding future rescans.
-    #[cfg(target_os="linux")]
-    let mut scatter_wait:Option<Option<u32>>=None;
     #[cfg(target_os="linux")]
     if direct_selection.is_none()&&options.grouped_scatter {
         if let Some(snapshot)=queued_snapshot{
@@ -5365,44 +5427,33 @@ pub(crate) fn send_tick(
             // and full-frame memo paths. All larger views and aligned
             // common prefixes can use this combined plan.
             if state_count>=scatter::MIN_RECORDS&&(prefix.is_some()||scatter::Layout::for_count(state_count,unrel).is_none()){
-                let deadline=*scatter_wait.get_or_insert_with(||{
-                    st.as_ref().map_or(Some(next_wait),|st|
-                        st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                            .map(|wait|wait.min(next_wait)))
-                });
-                if let Some(wait)=deadline{
-                    let mut groups=TX.with(|tx|std::mem::take(&mut tx.borrow_mut().grouped_scratch));
-                    if groups.prepare_optimized_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
-                        if let Some(st)=st.as_mut(){
-                            if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                            if options.resend_hint{st.resend.record(tick,wait);}
-                            quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
+                let mut groups=TX.with(|tx|std::mem::take(&mut tx.borrow_mut().grouped_scratch));
+                if groups.prepare_optimized_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
+
+                    let (wire,total)=(groups.wire,groups.total);
+                    TX.with(|tx|{
+                        let tx=&mut *tx.borrow_mut();
+                        let receipt=if groups.groups().len()==1{Receipt::Single(s.clone(),tick)}else{flight(s,tick,0,wire,Vec::new())};
+                        for group in groups.groups(){
+                            let runs=group.runs();
+                            let count=group.suffix_rows();
+                            let body=if count!=0&&options.shared_state==scatter::SharedStateMode::Scatter&&
+                                tx.shared_state.prepare(records,runs,tick,count){
+                                tx.shared_state.plan_source(runs,count,
+                                    inline_bodies.then_some(&mut tx.inline_sources.bodies))
+                            }else{None};
+                            let mut plan=tx.compact_plan(s.sock);
+                            plan.fill_group_in(hdr,group,groups.wire,snapshot,group.tail(groups.wire,unrel),
+                                prefix.map(|(owner,start,_)|(owner,start)),body,
+                                inline_owners.then_some(&mut tx.inline_sources));
+                            tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),group.layout.segs).tracked(receipt.offset(group.first)),stats);
                         }
-                        drop(st);
-                        let (wire,total)=(groups.wire,groups.total);
-                        TX.with(|tx|{
-                            let tx=&mut *tx.borrow_mut();
-                            for group in groups.groups(){
-                                let runs=group.runs();
-                                let count=group.suffix_rows();
-                                let body=if count!=0&&options.shared_state==scatter::SharedStateMode::Scatter&&
-                                    tx.shared_state.prepare(records,runs,tick,count){
-                                    tx.shared_state.plan_source(runs,count,
-                                        inline_bodies.then_some(&mut tx.inline_sources.bodies))
-                                }else{None};
-                                let mut plan=tx.compact_plan(s.sock);
-                                plan.fill_group_in(hdr,group,groups.wire,snapshot,group.tail(groups.wire,unrel),
-                                    prefix.map(|(owner,start,_)|(owner,start)),body,
-                                    inline_owners.then_some(&mut tx.inline_sources));
-                                tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),group.layout.segs),stats);
-                            }
-                            tx.grouped_scratch=groups;
-                        });
-                        if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=grouped_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,wire);}
-                        return total as u64;
-                    }
-                    TX.with(|tx|tx.borrow_mut().grouped_scratch=groups);
+                        tx.grouped_scratch=groups;
+                    });
+                    if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=grouped_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,wire);}
+                    return total as u64;
                 }
+                TX.with(|tx|tx.borrow_mut().grouped_scratch=groups);
             }
         }
     }
@@ -5415,27 +5466,14 @@ pub(crate) fn send_tick(
             if let Some(suffix)=used.map(|n|&scratch[..n]).filter(|suffix|
                 prefix.rows<=state_count&&prefix.bytes.len()==prefix.rows*13&&
                 scatter::CompactPlan::fits(suffix,unrel)){
-                let deadline=*scatter_wait.get_or_insert_with(||{
-                    st.as_ref().map_or(Some(next_wait),|st|
-                        st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                            .map(|wait|wait.min(next_wait)))
+            TX.with(|tx|{
+                    let tx=&mut *tx.borrow_mut();
+                    let mut plan=tx.compact_plan(s.sock);
+                    plan.fill_prefix_in(hdr,layout,snapshot,suffix,unrel,owner,prefix.start,prefix.rows,
+                        inline_owners.then_some(&mut tx.inline_sources));
+                    tx.push(s.sock,tracked(PacketBuf::ScatterCompact(plan),layout.segs),stats);
                 });
-                if let Some(wait)=deadline{
-                    if let Some(st)=st.as_mut(){
-                        if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                        if options.resend_hint{st.resend.record(tick,wait);}
-                        quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
-                    }
-                    drop(st);
-                    TX.with(|tx|{
-                        let tx=&mut *tx.borrow_mut();
-                        let mut plan=tx.compact_plan(s.sock);
-                        plan.fill_prefix_in(hdr,layout,snapshot,suffix,unrel,owner,prefix.start,prefix.rows,
-                            inline_owners.then_some(&mut tx.inline_sources));
-                        tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),layout.segs),stats);
-                    });
-                    return layout.total as u64;
-                }
+                return layout.total as u64;
             }
         }
     }}
@@ -5443,19 +5481,13 @@ pub(crate) fn send_tick(
     if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
         if let Some(layout)=scatter::Layout::optimized_for_count(state_count,unrel){
             let prepare_start = sampled.then(Instant::now);
-            let deadline=*scatter_wait.get_or_insert_with(||{
-                st.as_ref().map_or(Some(next_wait),|st|
-                    st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                        .map(|wait|wait.min(next_wait)))
-            });
-            let eligible=deadline.is_some();
-            let ready = eligible && TX.with(|tx|{
+            let ready = TX.with(|tx|{
                 let mut tx=tx.borrow_mut();
                 if let Some(selection)=direct_selection{
                     tx.shared_state.prepare_selection(records,selection,tick,state_count)
                 }else{tx.shared_state.prepare(records,runs,tick,state_count)}
             });
-            if sampled && eligible {
+            if sampled {
                 let prepare_ns = prepare_start.unwrap().elapsed().as_nanos();
                 let (hits,blocks,private_so_far,memo_hit,frame_reused,frame_allocated,frame_free) = TX.with(|tx| {
                     let tx=tx.borrow();
@@ -5466,14 +5498,7 @@ pub(crate) fn send_tick(
                 eprintln!("udp_plan_sample tick={tick} session={} ready={ready} memo_hit={memo_hit} resident_blocks={hits} inspected_blocks={blocks} private_blocks_this_worker_tick={private_so_far} eligibility_and_prepare_ns={prepare_ns} frame_reused_total={frame_reused} frame_allocated_total={frame_allocated} frame_free={frame_free}",s.id);
             }
             if ready {
-                if let Some(st)=st.as_mut(){
-                    if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                    if options.resend_hint{
-                        st.resend.record(tick,deadline.expect("quiet shared snapshot"));
-                    }
-                    quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
-                }
-                drop(st);
+
                 TX.with(|tx|{
                     let tx=&mut *tx.borrow_mut();
                     let build_start = sampled.then(Instant::now);
@@ -5496,7 +5521,7 @@ pub(crate) fn send_tick(
                         }
                     };
                     let enqueue_start = sampled.then(Instant::now);
-                    tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
+                    tx.push(s.sock,tracked(buf,layout.segs),stats);
                     if let (Some(start), Some(enqueue)) = (build_start, enqueue_start) {
                         eprintln!("udp_pack_sample tick={tick} session={} shared_scatter={scatter} state_records={state_count} datagrams={} contiguous_bytes_written={} plan_or_copy_ns={} enqueue_ns={}",s.id,layout.segs,if scatter {0} else {layout.total},enqueue.duration_since(start).as_nanos(),enqueue.elapsed().as_nanos());
                     }
@@ -5507,21 +5532,10 @@ pub(crate) fn send_tick(
     }
     #[cfg(target_os="linux")]
     if direct_selection.is_none()&&state_count>=scatter::MIN_RECORDS&&(options.scatter&&async_senders()==0||
-        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&
-        scatter_wait.get_or_insert_with(||{
-            st.as_ref().map_or(Some(next_wait),|st|
-                st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                    .map(|wait|wait.min(next_wait)))
-        }).is_some() {
+        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL) {
         if let Some(layout)=scatter::Layout::new_optimized(state_count,runs,unrel) {
-            if let Some(st)=st.as_mut(){
-                if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                if options.resend_hint {
-                    st.resend.record(tick,scatter_wait.flatten().expect("quiet scatter snapshot"));
-                }
-                quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
-            }
-            drop(st);
+
+
             if let Some(snapshot)=queued_snapshot {
                 TX.with(|tx|{
                     let tx=&mut *tx.borrow_mut();
@@ -5534,7 +5548,7 @@ pub(crate) fn send_tick(
                         let plan=scatter::Plan::from_layout(hdr,layout);
                         PacketBuf::Scatter(Box::new(scatter::OwnedPlan::new(plan,snapshot,runs,unrel)))
                     };
-                    tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
+                    tx.push(s.sock,tracked(buf,layout.segs),stats);
                 });
                 if sampled {
                     eprintln!("udp_pack_sample tick={tick} session={} path=queued_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,layout.segs);
@@ -5542,9 +5556,8 @@ pub(crate) fn send_tick(
                 return layout.total as u64;
             }
             let plan=scatter::Plan::from_layout(hdr,layout);
-            // Borrow grid records only during synchronous sendmsg. Due
-            // reliable prefixes and ineligible snapshots still use Packer.
             if let Some(n)=plan.send(&sockets()[s.sock],s.sock,s.send_address(),records,runs,unrel) {
+                s.snapshot.store(tick,Ordering::Release);
                 port_queue::account_direct(s.sock,n);
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
                 if sampled {
@@ -5563,106 +5576,36 @@ pub(crate) fn send_tick(
                 if sampled {
                     eprintln!("udp_pack_sample tick={tick} session={} path=scatter_fallback state_records={state_count} datagrams={segs} contiguous_bytes_written={total}",s.id);
                 }
-                tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),segs),stats);
+                tx.push(s.sock,tracked(PacketBuf::Own(buf),segs),stats);
                 total
             });
         }
     }
+    if segments>MAX_SEGS{
+        let plan=Prepared::build(None,0,hdr,0,false,true,write);
+        return plan.send(s,tick,false,stats)
+    }
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
-        // A full empty datagram fits this many STATE records. Reserve
-        // full-segment capacity plus a bounded allowance for reliable
-        // data; this is a sizing hint, never a packet/visibility limit.
+        // Reserve a quiet packet using its exact record count.
         const STATE_PER_DGRAM:usize=(DGRAM_MAX-DATA_HDR-9)/13;
         let need=if options.size_classes {
             state_count.div_ceil(STATE_PER_DGRAM).saturating_mul(DGRAM_MAX)
                 .saturating_add(DATA_HDR+9+unrel.len())
-                .saturating_add(st.as_ref().map_or(0,|st|st.out_bytes.min(4*DGRAM_MAX)))
         }else{0};
-        let mut pk=Packer::new(tx.buf(s.sock,need),hdr);
-        // VecDeque's exact-size iterator skips the acknowledged/quiet
-        // prefix without traversing it. Preserve original sequence order
-        // for every message due now, including the newly appended suffix.
-        if let Some(st)=st.as_mut(){
-            if sampled {
-                let retransmits = st.out.iter().skip(skip).filter(|(_,sent,_)|
-                    *sent != NEVER && tick.wrapping_sub(*sent) >= RESEND_TICKS).count();
-                eprintln!("udp_reliable_sample tick={tick} session={} retransmitted_frames={retransmits}",s.id);
-            }
-            st.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,options.rel_scan_avx2,|seq,bytes|pk.rel(seq,bytes));
-            if options.resend_hint{st.resend.record(tick,next_wait);}
-            if split {
-                // Publish only after assigning the prefix and copying every
-                // due message. Valid ACKs can refer to this frontier once
-                // any datagram of the tick reaches the peer.
-                s.mailbox.publish_next(st.next_seq,options.ack_fast);
-            }
-            quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
-        }
-        // All reliable bytes and sequence/ack state are now copied into
-        // the owned packer. STATE and tail use immutable tick data only.
-        // In the experimental path RX can progress during the large copy.
-        #[cfg(target_os="linux")]
-        if direct_selection.is_none(){if let Some(snapshot)=queued_snapshot {
-            if options.queued_scatter {
-                // The same authoritative reliable prefix is already
-                // encoded. Admission does not modify it on failure.
-                if let Some(plan)=tx.reliable_plan(&mut pk,snapshot,runs,tick,state_count,unrel,
-                    s.sock,options.reliable_meta_pool,inline_owners){
-                    drop(st);
-                    let total=plan.total as u64;
-                    let segs=plan.segs;
-                    if sampled {
-                        eprintln!("udp_pack_sample tick={tick} session={} path=reliable_scatter state_records={state_count} datagrams={segs} contiguous_bytes_written={}",s.id,plan.prefix_bytes());
-                    }
-                    tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterReliable(plan),segs),stats);
-                    return total;
-                }
-            }
-        }}
-        let (buf,segs)=if let Some(selection)=direct_selection{
-            if options.early_unlock{
-                drop(st);
-                pk.finish_tick_selection(records,selection,tick,state_count,unrel)
-            }else{
-                let packed=pk.finish_tick_selection(records,selection,tick,state_count,unrel);
-                drop(st);
-                packed
-            }
-        }else if options.early_unlock {
-            drop(st);
-            pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix.as_ref().map(|p|p.bytes))
+        let pk=Packer::new(tx.buf(s.sock,need),hdr);
+        let (buf,segs)=if let Some(items)=direct_selection{
+            pk.finish_tick_selection(records,items,tick,state_count,unrel)
         }else{
-            let packed=pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix.as_ref().map(|p|p.bytes));
-            drop(st);
-            packed
+            pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,
+                options.planned_pack,common_prefix.as_ref().map(|p|p.bytes))
         };
         let total = buf.len() as u64;
         if sampled {
             eprintln!("udp_pack_sample tick={tick} session={} path=contiguous state_records={state_count} datagrams={segs} contiguous_bytes_written={total}",s.id);
         }
-        if segs <= MAX_SEGS {
-            tx.push(
-                s.sock,
-                Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),segs),
-                stats,
-            );
-        } else {
-            // GSO limits one message to MAX_SEGS segments. Slice the
-            // immutable packed snapshot without copying any payload bytes.
-            let bytes = Arc::new(buf);
-            let stride = MAX_SEGS * DGRAM_MAX;
-            for start in (0..bytes.len()).step_by(stride) {
-                let end = (start + stride).min(bytes.len());
-                let segs = (end - start).div_ceil(DGRAM_MAX);
-                tx.push(s.sock, Out::new(s.sock,s.send_address(),PacketBuf::Shared { bytes: bytes.clone(), range: start..end },segs), stats);
-            }
-            // If all chunks were sent inline before the loop finished,
-            // the producer may be the last owner rather than the sender.
-            if let Some(buf) = Arc::into_inner(bytes) {
-                tx.recycle(buf);
-            }
-        }
+        debug_assert!(segs<=MAX_SEGS);
+        tx.push(s.sock,tracked(PacketBuf::Own(buf),segs),stats);
         total
     })
 }
@@ -6085,7 +6028,7 @@ mod packing_tests {
     #[test]
     fn whole_ack_clear_matches_prefix_reference(){
         fn make(first:u32,n:usize,mode:BodyMode)->SessState {
-            let mut st=SessState::default();
+            let mut st=SessState{submitted_next:u32::MAX,..Default::default()};
             for i in 0..n {
                 let seq=first.wrapping_add(i as u32);
                 let data=vec![i as u8;(i*17)%65];
@@ -6175,6 +6118,14 @@ mod packing_tests {
                         let mut old=Packer::new(Vec::new(),hdr);
                         let mut new=Packer::new(Vec::with_capacity(19),hdr);
                         if reliable{old.rel(1,&[1,0,S_INFO]);new.rel(1,&[1,0,S_INFO]);}
+                        let mut layout=Size::new();
+                        if reliable{layout.reliable(3);}
+                        // Tails with two frames can straddle segments. At
+                        // the limit, verify explicit rejection, never a u8 wrap.
+                        if layout.finish(n,extra.len())>255{
+                            assert!(n>=255*FIT);
+                            continue
+                        }
                         let (expected,segs)=old.finish_tick(&records,&runs,hdr.2,n,&extra,false,false);
                         let (actual,got)=new.finish_tick(&records,&runs,hdr.2,n,&extra,true,true);
                         assert_eq!(got,segs);
@@ -6947,7 +6898,7 @@ mod packing_tests {
         let mut expected=Vec::new();
         split_frames(&buf,|c|expected.push(c.to_vec()));
         for mode in [BodyMode::Vector,BodyMode::Inline,BodyMode::Slab] {
-            let mut state=SessState::default();
+            let mut state=SessState{submitted_next:u32::MAX,..Default::default()};
             body_chunks(&buf,mode,|body|{
                 state.out_bytes+=body.bytes().len();
                 let seq=state.out.len() as u32+1;
@@ -6997,7 +6948,7 @@ mod packing_tests {
     #[test]
     fn direct_receive_index_checks_full_address_and_cookie_under_collisions_and_reuse() {
         fn local(addr:SocketAddr,id:u32,conn:u32)->Local {
-            Local{s:Arc::new(Session{id,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
+            Local{s:Arc::new(Session{snapshot:AtomicU32::new(0),id,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
                 st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),kill_notice:None}),
                 conn,nonce:0,last_rx:Instant::now(),idle_check:None,msgs:1,bytes:11,rate_epoch:0,rx:None}
         }
@@ -7101,7 +7052,7 @@ mod packing_tests {
                 let last_rx=origin+Duration::from_millis(i as u64);
                 let check=index.schedule(addr,last_rx);
                 sessions.insert(addr,Local{
-                    s:Arc::new(Session{id:i*2+1,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
+                    s:Arc::new(Session{snapshot:AtomicU32::new(0),id:i*2+1,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
                         st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),
                         kill_notice:Some(KillNotice{conn:i,queue:index.kills.clone()})}),
                     conn:i,nonce:0,last_rx,idle_check:Some(check),msgs:0,bytes:0,rate_epoch:0,rx:None,
@@ -7115,7 +7066,7 @@ mod packing_tests {
             old.s.request_kill();old.s.request_kill();
             let check=index.schedule(reused,origin);
             sessions.insert(reused,Local{
-                s:Arc::new(Session{id:999,addr:reused,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(reused),sock:0,kill:AtomicBool::new(false),
+                s:Arc::new(Session{snapshot:AtomicU32::new(0),id:999,addr:reused,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(reused),sock:0,kill:AtomicBool::new(false),
                     st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),
                     kill_notice:Some(KillNotice{conn:999,queue:index.kills.clone()})}),
                 conn:999,nonce:0,last_rx:origin,idle_check:Some(check),msgs:0,bytes:0,rate_epoch:0,rx:None,
@@ -7151,7 +7102,7 @@ mod packing_tests {
     #[test]
     fn quiet_certificate_empty_deadline_ack_gap_and_wrap(){
         let mut q=QuietTx::default();
-        let mut st=SessState{next_seq:7,..Default::default()};
+        let mut st=SessState{next_seq:7,submitted_next:7,..Default::default()};
         assert_eq!(q.resume(1,||panic!("invalid certificate read ACK")),None);
         q.record(QuietMode::Empty,&st,None,1,true);
         assert_eq!(q.resume(2,||panic!("empty queue read ACK")),Some(7));
@@ -7182,8 +7133,8 @@ mod packing_tests {
     fn quiet_certificate_matches_reference_reliable_queue_under_loss_and_churn(){
         for mode in [QuietMode::Empty,QuietMode::Deadline]{
             let mut q=QuietTx::default();
-            let mut a=SessState{next_seq:1,..Default::default()};
-            let mut b=SessState{next_seq:1,..Default::default()};
+            let mut a=SessState{next_seq:1,submitted_next:1,..Default::default()};
+            let mut b=SessState{next_seq:1,submitted_next:1,..Default::default()};
             let mut rng=tide::rng::SplitMix64(0x81a4);
             let mut ack=1;
             let mut tick=NEVER-100;
@@ -7205,6 +7156,7 @@ mod packing_tests {
                 }
                 let mut wait=RESEND_TICKS;
                 a.out.emit_due(0,tick,true,&mut wait,false,|seq,bytes|expected.push((seq,bytes.to_vec())));
+                a.submitted_next=a.next_seq;
                 a.resend.record(tick,wait);
                 let mut actual=Vec::new();
                 let empty=b.out.is_empty();
@@ -7230,6 +7182,7 @@ mod packing_tests {
                         b.out.push_back(RelOut{seq,body,sent_tick:NEVER});
                     }
                     b.out.emit_due(skip,tick,true,&mut wait,false,|seq,bytes|actual.push((seq,bytes.to_vec())));
+                    b.submitted_next=b.next_seq;
                     b.resend.record(tick,wait);
                     q.record(mode,&b,Some(ack),tick,true);
                 }

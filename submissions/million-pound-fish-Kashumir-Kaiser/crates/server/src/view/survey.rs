@@ -366,7 +366,7 @@ fn union_columns(a:Window,b:Option<Window>,row:usize)->Option<(usize,usize)>{
 // viewer cohort surveys at least once in every four consecutive ticks.
 pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>],
                                      grid:&Grid,slot:usize,tick:u32)->usize{
-    let View{survey:state,left,runs,selection,selection_stats,selected_count,state_count,events,..}=view;
+    let View{survey:state,left,runs,selection,selection_stats,selected_count,state_count,events,wire_cost,..}=view;
     let g=&grid.survey;
     assert_eq!(g.tick,Some(tick),"temporal history must be published before fanout");
     let own=g.slot_rows.get(slot).copied()
@@ -375,6 +375,7 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
     let age=state.last.map(|t|tick.wrapping_sub(t) as usize);
     let phase=state.phase.unwrap_or((p.id%PHASES as u32) as u8);
     let survey=age.is_none_or(|a|a>=4)||tick%4==u32::from(phase);
+    wire_cost.full=survey;
     let prior=age.map(|a|{
         assert!((1..=AGES).contains(&a),"live viewer missed temporal publication");
         let stamp=tick.wrapping_sub(a as u32);
@@ -437,10 +438,23 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                 });
                 if curr==Class::Outside&&prev==Class::Outside{continue;}
                 candidates+=len;
+                // Reuse the near classification on full-survey ticks.
+                // Only boundary runs need a second radius mask.
+                let near=if survey{shared_class(bits,c.now,p.x,p.y,NEAR2,len)}else{curr};
                 // Steady interiors: no per-lane distance evaluation,
                 // membership access, or INFO/LEAVE bookkeeping at all.
                 if curr==Class::Full&&prev==Class::Full{
                     let count=select_except(runs,selection,selection_stats,selected_count,c.start,c.end,own);
+                    if near==Class::Full{wire_cost.near+=count;}
+                    else if near==Class::Mixed{
+                        // Never rebuild membership or fragment a full span
+                        // just to measure the 50-unit boundary.
+                        for start in (c.start..c.end).step_by(WIDTH){
+                            let end=(start+WIDTH).min(c.end);
+                            let bits=mask(near,&grid.xs[start..end],&grid.ys[start..end],p.x,p.y,NEAR2,grid);
+                            wire_cost.near+=bits.count_ones() as usize-usize::from((start..end).contains(&own));
+                        }
+                    }
                     if COUNT{*state_count+=count;}
                     continue;
                 }
@@ -501,6 +515,9 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                         append_bits(runs,start,current);
                         let selected=current.count_ones() as usize;
                         *selected_count+=selected;
+                        wire_cost.near+=if !survey||near==Class::Full{selected}
+                            else if near==Class::Outside{0}
+                            else{(current&mask(near,&grid.xs[start..end],&grid.ys[start..end],p.x,p.y,NEAR2,grid)).count_ones() as usize};
                         if COUNT{*state_count+=selected;}
                     }
                 }

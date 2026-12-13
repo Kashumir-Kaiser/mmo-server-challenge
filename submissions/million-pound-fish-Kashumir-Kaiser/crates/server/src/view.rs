@@ -3256,6 +3256,7 @@ pub struct View {
     port_work_delta:i64,
     // Single fanout owner; reset with View on every slot replacement.
     pub(crate) quiet_tx:crate::udp::QuietTx,
+    pub(crate) wire_cost:crate::udp::WireCost,
     known: [Membership; PHASES],
     due_next: Membership,
     left: Vec<u32>,
@@ -3683,6 +3684,7 @@ impl View {
         self.runs.clear();
         self.selection.clear();
         self.selection_stats=SelectionStats::default();
+        self.wire_cost=Default::default();
         self.selection_mode=grid.survey.enabled();
         self.selected_count=0;
         self.selection_run_count=0;

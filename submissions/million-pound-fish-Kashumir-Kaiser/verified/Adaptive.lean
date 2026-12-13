@@ -179,9 +179,17 @@ theorem recoveryKeepsPressure (xs ys : List Bool) :
   | nil => rfl
   | cons flag rest ih => simp [pressured, ih]
 
--- Only incomplete service renews the failure deadline. Trial starts
--- independently set the initial deadline. Time is saturated as in Rust.
+-- Model timer origins, not absolute deadlines. Runtime expiry tests
+-- the unsigned elapsed distance from a live origin.
 def trialInterval : Nat := 120
+def elapsed (tick start : Nat) : Nat := (tick + 4294967296 - start) % 4294967296
+
+inductive Route where
+  | rejected | started | continued | inlineRoute
+
+def admit (prior : Option Nat) (tick : Nat) : Route → Option Nat
+  | .started => some tick
+  | _ => prior
 
 structure Window where
   tick : Nat
@@ -190,27 +198,46 @@ structure Window where
   lost : Nat
   attempts : List Bool
 
-def sample (deadline : Nat) (w : Window) : Nat × Bool :=
-  (if w.accepted < w.offered ∨ 0 < w.lost then
-     min 4294967295 (w.tick + trialInterval) else deadline,
+def sample (origin : Option Nat) (w : Window) : Option Nat × Bool :=
+  (if w.accepted < w.offered ∨ 0 < w.lost then some w.tick else origin,
    pressured w.attempts)
 
-theorem recoveredWindows (ws : List Window) (deadline : Nat)
+theorem rejectedKeepsOrigin (origin : Option Nat) (t : Nat) :
+    admit origin t .rejected = origin := rfl
+
+theorem startArmsGuard (origin : Option Nat) (t : Nat) :
+    admit origin t .started = some t := rfl
+
+theorem recoveredWindows (ws : List Window) (origin : Option Nat)
     (ok : ∀ w ∈ ws, w.offered ≤ w.accepted ∧ w.lost = 0) :
-    ws.foldl (fun d w => (sample d w).1) deadline = deadline := by
+    ws.foldl (fun d w => (sample d w).1) origin = origin := by
   induction ws with
   | nil => rfl
   | cons w rest ih =>
     have hw := ok w (by simp)
-    have same : (sample deadline w).1 = deadline := by
+    have same : (sample origin w).1 = origin := by
       simp [sample, Nat.not_lt.mpr hw.1, hw.2]
     simp only [List.foldl_cons, same]
     exact ih (fun v hv => ok v (by simp [hv]))
 
-theorem lossRestartsGuard (w : Window) (deadline : Nat)
+theorem lossOverridesRoute (w : Window) (origin : Option Nat) (decision : Route)
     (bad : w.accepted < w.offered ∨ 0 < w.lost) :
-    (sample deadline w).1 = min 4294967295 (w.tick + trialInterval) := by
+    (sample (admit origin w.tick decision) w).1 = some w.tick := by
   simp [sample, bad]
+
+-- Under continuous eligibility and no loss each previous rejection
+-- records exactly the phase tried. A fresh sweep has no other bits.
+def phaseAt (start offset : Nat) : Nat := (start + offset) % 4
+def available (start offset : Nat) : Bool :=
+  !(((List.range offset).map (phaseAt start)).contains (phaseAt start offset))
+
+theorem viableWithinSweep :
+    ∀ start target : Fin 4, ∃ d : Fin 4,
+      phaseAt start.val d.val = target.val ∧ available start.val d.val = true := by
+  decide
+
+theorem wrapGuard : elapsed 115 4294967292 < trialInterval ∧
+    elapsed 116 4294967292 = trialInterval := by decide
 
 def arrayText (xs : List Nat) : String :=
   "[" ++ String.intercalate ", " (xs.map fun x => toString x) ++ "]"

@@ -342,3 +342,94 @@ for t in range(700):
     assert trials(1,failures=[t])==before+list(range(t+interval,700,interval))
 assert not trials(1,failures=range(700))
 print('Recovered attempts every 1..119 ticks: 0 vs 6 trials in 700 ticks. All 700 failure offsets and continuous stalls passed.')
+
+# Independent admission model with u32 wrapping and one route choice per
+# tick. Try continuous rejection, transient rejection and each phase origin.
+def trial_replay(origin,blocked,old=False,losses=(),ticks=700):
+    requests=[];starts=[]
+    cooldown=sweep=None
+    rejected=0
+    for step in range(ticks):
+        t=(origin+step)%2**32
+        phase=t%4
+        if cooldown is not None and (t-cooldown)%2**32>=interval:cooldown=None
+        if sweep is not None and (t-sweep)%2**32>=4:sweep=None;rejected=0
+        if step>=4 and cooldown is None and not rejected&(1<<phase):
+            requests.append(step)
+            weights=([4]+[1]*15) if blocked(step,phase) else [1]*16
+            bound=max(max(weights),ceil(sum(weights)/6))
+            if old:cooldown=t
+            if bound*8*6<=9*sum(weights):
+                starts.append(step);cooldown=t;sweep=None;rejected=0
+            elif not old:
+                if sweep is None:sweep=t
+                rejected|=1<<phase
+        if step in losses:cooldown=t
+    return requests,starts
+for i,j in product(range(4),repeat=2):
+    block=lambda step,phase:phase==j
+    expected=list(range(4+int(i==j),700,120))
+    for origin in [i,2**32-8+i]:
+        assert trial_replay(origin,block)[1]==expected
+        if i==j:assert trial_replay(origin,block,True)==(list(range(4,700,120)),[])
+assert trial_replay(0,lambda t,p:True)==(list(range(4,700)),[])
+assert trial_replay(0,lambda t,p:t<333)[1][0]==333
+assert trial_replay(0,lambda t,p:False,losses=[5,10])[1][:2]==[4,130]
+assert trial_replay(0,lambda t,p:False,losses=[5])[1][:2]==[4,125]
+print('16 origin/rejection pairs including wrap, all-phase rejection and true loss passed.',
+      'Blocked phase 0 starts:',trial_replay(0,lambda t,p:p==0)[1])
+
+def greedy(lengths,limit):
+    parts=[]
+    for n in lengths:
+        assert 0<n<=limit
+        if not parts or parts[-1]+n>limit:parts.append(0)
+        parts[-1]+=n
+    return parts
+def burst(n,width):
+    incoming=greedy([8+width]*n,1300)
+    leaving=greedy([9+4*min(n-k,300) for k in range(0,n,300)],1300)
+    entry=greedy([6+x for x in incoming],1379)
+    both=greedy([6+x for x in incoming+leaving],1379)
+    # Each auxiliary packet is independent. The header of the final one
+    # has the same 1/1 layout as the first, irrespective of total count.
+    combined=len(entry)-1+packed(1379-entry[-1],n)
+    assert sum(incoming+leaving)<=768*1024
+    return combined,len(entry),packed(1379,n),sum(incoming+leaving),len(both)
+assert burst(14000,16)==(393,260,134,392423,307)
+assert burst(21999,8)==(482,272,210,440646,346)
+assert burst(21999,16)==(617,408,210,616638,482)
+for n,segs in [(253*105,254),(254*105,255),(26773,255),(26774,256)]:
+    assert planned(1379,n)==packed(1379,n)==segs
+# Every possible first refusal, including FIFO boundaries and a partial
+# GSO fallback. New plans must exclude accepted messages until retry due.
+for count in [260,307,272,346,408,482]:
+    for accepted in range(count+1):
+        ack=min(2**32-1,accepted+1)
+        retained=list(range(ack,count+1))
+        assert len(retained)==count-accepted
+        assert (accepted==count)==(not retained)
+        assert list(range(1,accepted+1))+retained==list(range(1,count+1))
+# Reliable bodies at even indices are still waiting on their retry timers.
+# The odd indices are either due retries or first submissions.
+for cut in range(41):
+    due=list(range(1,80,2))
+    sent=[9 if i%2==0 else (5 if i<40 else None) for i in range(80)]
+    ready=lambda t:[i for i,stamp in enumerate(sent) if stamp is None or t-stamp>=5]
+    assert ready(10)==due
+    for i in due[:cut]:sent[i]=10
+    assert ready(11)==due[cut:]
+    assert ready(14)==sorted(due[cut:]+list(range(0,80,2)))
+    assert ready(15)==list(range(80))
+limit=256*1024**2
+charge=616638-512*1024
+assert 2906*charge<=limit<2907*charge
+assert 22000*charge==2031700000
+print('Burst entry and departure, 254..256 segments, 26,773/26,774 rows and every ACK cut passed.')
+
+def floor(n):
+    return n*(13*(n-1)+30*ceil((n-1)/105)+21)
+for limit,n in [(78125000,2424),(250000000,4337)]:
+    assert floor(n-1)<=limit<floor(n)
+for n in (16000,20000,22000):
+    print('All-near floor',n,floor(n),'bytes/tick',round(floor(n)*160/1e9,3),'Gbit/s')

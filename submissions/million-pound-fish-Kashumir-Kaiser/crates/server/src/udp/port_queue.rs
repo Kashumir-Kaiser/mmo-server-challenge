@@ -7,18 +7,18 @@ const DEPTH:usize=4;
 const LIMIT:usize=256*DGRAM_MAX;
 type Meta=(SendAddress,usize,usize,usize);
 struct Block{
-    port:usize,bytes:Arc<Vec<u8>>,meta:Vec<Meta>,segments:usize,
+    port:usize,bytes:Arc<Vec<u8>>,meta:Vec<Meta>,receipts:Vec<Option<Receipt>>,segments:usize,
     started:Instant,next:usize,retries:u8,plain_offset:usize,
 }
 impl Block{
     fn new(port:usize)->Self{
         let mut bytes=vec![0u8;LIMIT];bytes.clear();
-        Self{port,bytes:Arc::new(bytes),meta:Vec::with_capacity(256),segments:0,
+        Self{port,bytes:Arc::new(bytes),meta:Vec::with_capacity(256),receipts:Vec::with_capacity(256),segments:0,
              started:Instant::now(),next:0,retries:0,plain_offset:0}
     }
     fn reset(&mut self){
         Arc::get_mut(&mut self.bytes).expect("last sender reference").clear();
-        self.meta.clear();self.segments=0;self.next=0;self.retries=0;self.plain_offset=0;
+        self.meta.clear();self.receipts.clear();self.segments=0;self.next=0;self.retries=0;self.plain_offset=0;
     }
     fn append(&mut self,addr:SendAddress,segs:usize,hdr:(u32,u32,u32,u32),write:impl FnOnce(&mut Packer))->u64{
         assert!(segs>0&&segs<=255&&self.segments+segs<=256);
@@ -34,6 +34,7 @@ impl Block{
         assert!(end<=LIMIT);
         for start in (base..end).step_by(MAX_SEGS*DGRAM_MAX){
             let stop=end.min(start+MAX_SEGS*DGRAM_MAX);
+            self.receipts.push(None);
             self.meta.push((addr,start,stop,(stop-start).div_ceil(DGRAM_MAX)));
         }
         self.segments+=n;
@@ -118,7 +119,7 @@ impl Service{
         if diagnostics&&(partial|retries|plain|lost|oversize|completed)!=0{
             eprintln!("port={p} partial={partial} retries={retries} gso_fallback={plain} lost_segments={lost} unrepresentable_views={oversize} last_submit_us={completed}");
         }
-        (self.offered.swap(0,Ordering::Relaxed),self.accepted.swap(0,Ordering::Relaxed),lost+oversize,retries>0||partial>0)
+        (self.offered.swap(0,Ordering::Relaxed),self.accepted.swap(0,Ordering::Relaxed),lost,retries>0||partial>0)
     }
 }
 #[inline]
@@ -203,30 +204,6 @@ pub(crate) fn stop(){
 
 pub(crate) fn available()->bool{POOL.get().is_some()}
 
-// Mirrors rel, state_counted/state_selected and the single TICK_END frame.
-// Only the already-open segment and the last segment can be partly full.
-pub(super) struct Size{segments:usize,room:usize}
-impl Size{
-    const BODY:usize=DGRAM_MAX-DATA_HDR;
-    pub(super) fn new()->Self{Self{segments:1,room:Self::BODY}}
-    pub(super) fn reliable(&mut self,n:usize){
-        let len=REL_HDR+n;
-        if self.room<len{self.segments+=1;self.room=Self::BODY;}
-        self.room-=len;
-    }
-    pub(super) fn finish(mut self,count:usize,tail:usize)->usize{
-        let first=count.min(self.room.saturating_sub(9)/13);
-        if first>0{self.room-=9+13*first;}
-        if count>first{
-            let rows=(Self::BODY-9)/13;
-            let extra=(count-first).div_ceil(rows);
-            self.segments+=extra;
-            self.room=Self::BODY-9-13*(count-first-(extra-1)*rows);
-        }
-        self.segments+usize::from(tail>self.room)
-    }
-}
-
 fn refused(port:usize,bytes:usize,segments:usize,stats:&NetStats){
     stats.tx_drops.fetch_add(segments as u64,Ordering::Relaxed);
     if let Some(c)=SERVICE.get().and_then(|s|s.get(port)){
@@ -273,7 +250,7 @@ fn acquire(port:usize)->Block{
         }
     }
 }
-pub(super) fn pack(port:usize,addr:SendAddress,segs:usize,hdr:(u32,u32,u32,u32),
+pub(super) fn pack(receipt:Receipt,port:usize,addr:SendAddress,segs:usize,hdr:(u32,u32,u32,u32),
                    write:impl FnOnce(&mut Packer))->u64{
     BUILDING.with(|cell|{
         let mut slot=cell.borrow_mut();
@@ -282,13 +259,33 @@ pub(super) fn pack(port:usize,addr:SendAddress,segs:usize,hdr:(u32,u32,u32,u32),
         }
         let block=slot.get_or_insert_with(||acquire(port));
         assert_eq!(block.port,port);
+        let first=block.meta.len();
         let bytes=block.append(addr,segs,hdr,write);
+        for (i,r) in block.receipts[first..].iter_mut().enumerate(){*r=Some(receipt.offset(i*MAX_SEGS));}
         if block.segments>=192||block.meta.len()>=BATCH||
             (block.meta.len()%8==0&&block.started.elapsed()>=Duration::from_micros(250)){
             publish(slot.take().unwrap());
         }
         bytes
     })
+}
+// Only the exceptional or reliable path brings preframed packets.
+// The producer has released the session mutex before acquiring a block.
+pub(super) fn framed(port:usize,addr:SendAddress,data:&[u8],segments:usize,receipt:Receipt){
+    BUILDING.with(|cell|{
+        let mut slot=cell.borrow_mut();
+        if slot.as_ref().is_some_and(|b|b.segments+segments>256){publish(slot.take().unwrap());}
+        let b=slot.get_or_insert_with(||acquire(port));
+        assert_eq!(b.port,port);
+        if b.segments==0{b.started=Instant::now();}
+        let buf=Arc::get_mut(&mut b.bytes).unwrap();
+        let start=buf.len();
+        buf.extend_from_slice(data);
+        b.meta.push((addr,start,buf.len(),segments));
+        b.receipts.push(Some(receipt));
+        b.segments+=segments;
+        if b.segments>=192||b.meta.len()>=BATCH{publish(slot.take().unwrap());}
+    });
 }
 pub(super) fn flush(port:usize){
     BUILDING.with(|cell|if let Some(b)=cell.borrow_mut().take(){
@@ -312,8 +309,20 @@ impl Block{
                 push(addr,i,end.min(i+DGRAM_MAX),1);
             }
         }else{
-            for &(addr,start,end,n) in &self.meta[self.next..]{
+            let mut prefix=0;
+            for (i,&(addr,start,end,n)) in self.meta.iter().enumerate().skip(self.next){
                 if n>left{break}
+                // A dependent snapshot cannot share a syscall with its
+                // prerequisites. Coalesce only adjacent auxiliary packets.
+                if i!=self.next{
+                    match (&self.receipts[self.next],&self.receipts[i]){
+                        (Some(Receipt::Group(a,k)),Some(Receipt::Group(b,j)))
+                            if Arc::ptr_eq(a,b)&&*j==*k+prefix&&*j<a.aux=>{}
+                        (_,Some(Receipt::Group(_,j))) if *j!=0=>break,
+                        _=>{}
+                    }
+                }
+                prefix+=n;
                 push(addr,start,end,n);
                 left-=n;
             }
@@ -322,6 +331,13 @@ impl Block{
     fn progress(&mut self,q:&[Out],plain:&mut bool,result:Result<usize,i32>,stats:&NetStats){
         match result{
             Ok(n) if n>0=>{
+                if *plain{
+                    if let Some(r)=&self.receipts[self.next]{r.accept(self.plain_offset/DGRAM_MAX,n);}
+                }else{
+                    for i in self.next..self.next+n{
+                        if let Some(r)=&self.receipts[i]{r.accept(0,self.meta[i].3);}
+                    }
+                }
                 let bytes=q[..n].iter().map(Out::batch_bytes).sum::<usize>();
                 account_direct(self.port,bytes);
                 stats.bytes_out.fetch_add(bytes as u64,Ordering::Relaxed);
@@ -346,6 +362,7 @@ impl Block{
                 // Count actual terminal transport loss. Never drop an
                 // unattempted destination or advance any accepted prefix twice.
                 let (_,start,end,n)=self.meta[self.next];
+                if matches!(&self.receipts[self.next],Some(Receipt::Single(..))){MISSED.fetch_add(1,Ordering::Relaxed);}
                 refused(self.port,end-start-self.plain_offset,n-self.plain_offset/DGRAM_MAX,stats);
                 self.next+=1;self.plain_offset=0;self.retries=0;
             }
@@ -375,6 +392,13 @@ impl Descriptors{
         let Owner{front,plain}=&mut *guard;
         if front.is_none(){*front=port.ready.lock().unwrap().pop_front();}
         let Some(block)=front.as_mut()else{return false};
+        if block.receipts[block.next].as_ref().is_some_and(|r|!r.ready(block.plain_offset/DGRAM_MAX)){
+            // An earlier prefix failed. Retire this dependent offer without
+            // transmitting a snapshot with an unsubmitted INFO frontier.
+            let (_,a,b,n)=block.meta[block.next];
+            refused(p,b-a,n,&d.stats);
+            block.next+=1;block.plain_offset=0;block.retries=0;
+        }else{
         block.batch(&mut self.q,*plain);
         let mut result=Ok(0);
         submit_descriptors::<false,Out,true>(socket,&self.q,&mut self.scratch,true,
@@ -382,6 +406,7 @@ impl Descriptors{
         if result!=Ok(self.q.len()){attempt(p,self.q.len(),result);}
         block.progress(&self.q,plain,result,&d.stats);
         self.q.clear();
+        }
         if helper{d.assisted.fetch_add(1,Ordering::Relaxed);}
         if block.next==block.meta.len(){
             let mut done=front.take().unwrap();
@@ -470,6 +495,30 @@ mod tests{
         }
         assert_eq!(Size::new().finish(26773,21),255);
         assert_eq!(Size::new().finish(26774,21),256);
+    }
+    #[test]
+    fn failed_prefix_fences_only_its_own_snapshot(){
+        let s=super::super::delivery_tests::session();
+        let next=super::super::delivery_tests::session();
+        let r=flight(&s,10,2,3,Vec::new());
+        let mut b=Block::new(0);
+        for i in 0..4{
+            b.append(destination(),1,(42,1,if i<2{0}else{10},1),|pk|{
+                if i<2{pk.rel(i+1,&[1,0,tide::proto::S_INFO]);}
+                else{pk.unrel(&[1,0,tide::proto::S_TICK_END]);}
+            });
+            *b.receipts.last_mut().unwrap()=Some(if i==3{Receipt::Single(next.clone(),10)}
+                else{r.offset(i as usize)});
+        }
+        let stats=NetStats::default();let mut q=Vec::new();let mut plain=false;
+        b.batch(&mut q,plain);assert_eq!(q.len(),2);
+        b.progress(&q,&mut plain,Ok(1),&stats);q.clear();
+        b.batch(&mut q,plain);assert_eq!(q.len(),1);
+        b.progress(&q,&mut plain,Err(libc::EIO),&stats);q.clear();
+        assert_eq!(b.next,2);
+        assert!(!b.receipts[b.next].as_ref().unwrap().ready(0));
+        assert!(b.receipts[b.next+1].as_ref().unwrap().ready(0));
+        assert_eq!(s.snapshot.load(Ordering::Acquire),0);
     }
     #[test]
     fn blocked_port_cannot_own_two_turns_before_its_ready_peer(){
