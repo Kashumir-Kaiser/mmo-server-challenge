@@ -137,7 +137,7 @@ mod tests{
     #[test]
     fn inn_sites_are_walkable_and_chart_and_meal_gates_are_one_time(){
         let map=tide::map::TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
-        for d in &rules().inns{let(x,y)=position(d);assert!(map.allowed_at(x,y,d.layer));assert!(near(d,x,y,d.layer));assert!(!near(d,x+45.,y,d.layer));assert!(!near(d,x,y,1));}
+        for d in &rules().inns{let(x,y)=position(d);assert!(map.allowed_at(x,y,0));assert!(near(d,x,y,d.layer));assert!(!near(d,x+45.,y,d.layer));assert!(!near(d,x,y,1));}
         let mut b=Book::default();let mut cash=1000;
         assert!(b.buy_chart(0,true,99,0,&mut cash).is_err());
         for region in 1..5{

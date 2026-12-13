@@ -151,6 +151,7 @@ pub fn unit_dir(dx: f32, dy: f32) -> (f32, f32) {
 /// (cos, sin) * max_jump, and reflect off the box [margin, size - margin].
 /// A fixed jump keeps every minute equally hard: how tightly the crowd packs
 /// depends on how far it has to run.
+#[derive(Clone)]
 pub struct HotspotPath {
     rng: SplitMix64,
     pub k: u64,

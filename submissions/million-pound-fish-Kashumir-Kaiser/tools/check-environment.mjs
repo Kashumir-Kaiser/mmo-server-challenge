@@ -43,7 +43,7 @@ for(const i of CENTRAL_ISLANDS){
  for(let j=0;j<7;j++)art.house(ctx,i.theme,j,100,100);
  for(const m of NPCS.filter(m=>m.island===i.id))art.house(ctx,i.theme,0,100,100,m);
  for(let v=0;v<3;v++)art.tree(ctx,i.theme,100,100,v,38,54);
- for(const [x,y,k] of i.features){const wx=i.cx+x,wy=i.cy+y;assert.equal(rows[wy][wx],'0');assert.equal(centralCell(wx,wy).feature,k);if(k!=='pond')art.feature(ctx,i.theme,k,100,100);paintSchoolGround(ctx,0,0,wx,wy,centralCell(wx,wy),123);}
+ for(const [x,y,k] of i.features){const wx=i.cx+x,wy=i.cy+y;assert.equal(rows[wy][wx],'1');assert.equal(centralCell(wx,wy).feature,k);if(k!=='pond')art.feature(ctx,i.theme,k,100,100);paintSchoolGround(ctx,0,0,wx,wy,centralCell(wx,wy),123);}
  for(let x=-3;x<=3;x++)for(let y=-3;y<=3;y++)paintSchoolGround(ctx,0,0,i.cx+x,i.cy+y,centralCell(i.cx+x,i.cy+y),13);
 }
 assert.equal(kinds.size,4);
@@ -53,7 +53,7 @@ const left=edgeField(0,1,occupied),right=edgeField(1,1,occupied);
 assert(left(31,16).d>30);assert(right(1,16).d>30);assert(Math.abs(left(31,16).d-right(1,16).d)<=2);
 assert(left(1,16).d<=1);
 assert.equal(new Set(rocks.map(([x,y])=>y*400+x)).size,rocks.length);
-for(const [x,y] of rocks){assert(oceanRock(x,y));assert.equal(rows[y][x],'0');paintOceanRock(ctx,0,0,x,y,42);}
+for(const [x,y] of rocks){assert(oceanRock(x,y));assert.equal(rows[y][x],'1');paintOceanRock(ctx,0,0,x,y,42);}
 for(let x=0;x<100;x++)for(let y=0;y<100;y++)if(reefCell(x,y))paintReef(ctx,0,0,x,y,88);
 for(let d=0;d<4;d++)art.ocean.ferry(ctx,200,200,d,300,true,true);
 for(let t=0;t<3000;t+=100){const b=offshoreBird(t,5000,5000);assert(Number.isFinite(b.wx)&&Number.isFinite(b.wy)&&b.frame>=0&&b.frame<8);art.ocean.sky(ctx,t,5000,5000,-6200,-6200,384,256,0,false);art.ocean.sky(ctx,t,5000,5000,-6200,-6200,384,256,0,true);}

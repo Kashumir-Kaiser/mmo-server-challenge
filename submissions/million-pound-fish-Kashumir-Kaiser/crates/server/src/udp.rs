@@ -29,6 +29,8 @@ use tide::proto::{for_each_frame, parse_client, CMsg};
 use tide::udp::*;
 #[cfg(target_os="linux")]
 mod scatter;
+#[cfg(target_os="linux")]
+pub(crate) mod port_queue;
 
 /// Resend an unacked reliable message after this many ticks (clients ack
 /// every 100 ms, so this only fires for real losses).
@@ -2926,6 +2928,7 @@ fn deliver_reference(body: &[u8], conn: u32, inbox: &mut Vec<NetEv>, count: &mut
 // sendmmsg then batches 64 clients per system call.
 
 thread_local! {
+    static EVENT_PARTS:RefCell<Vec<Body>>=const{RefCell::new(Vec::new())};
     static TX: RefCell<Tx> = RefCell::new(Tx::default());
 }
 
@@ -3621,7 +3624,13 @@ impl Tx {
         }
         let mut q = std::mem::take(&mut self.queues[sock]);
         #[cfg(target_os="linux")]
-        let (dropped,bytes)=send_batch_in(&sockets()[sock],&q,Some(&self.inline_sources));
+        let (dropped,bytes)=if port_queue::active(){
+            port_queue::submit(sock,&q,&self.inline_sources);(0,0)
+        }else{
+            let result=send_batch_in(&sockets()[sock],&q,Some(&self.inline_sources));
+            port_queue::account(sock,&q,result);
+            result
+        };
         #[cfg(not(target_os="linux"))]
         let (dropped, bytes) = send_batch(&sockets()[sock], &q);
         self.traffic.sent(stats,bytes,dropped);
@@ -4138,6 +4147,7 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
         }
     }
     let (mut done, mut bytes, mut dropped) = (0usize, 0usize, 0usize);
+    let mut retries=0;
     while done < q.len() {
         // SAFETY: every descriptor in this slice is initialized and points
         // to live address, iovec, optional ancillary data and packet storage.
@@ -4153,9 +4163,22 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 // sendmmsg with zero progress cannot have sent the
                 // failing message. On a layout-specific rejection, retry
                 // only that message with its ordinary 1,400-byte layout.
-                // EAGAIN and other errors keep the original drop policy.
+                if (err.kind()==ErrorKind::WouldBlock || err.raw_os_error()==Some(libc::ENOBUFS))&&retries<3{
+                    retries+=1;std::thread::yield_now();continue
+                }
                 if matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
                     let row=q[done].as_ref();
+                    if row.segment_count()>1&&!row.buf.is_scatter()&&row.gso_stride()==DGRAM_MAX{
+                        // No datagrams from this rejected GSO message were
+                        // accepted. Never replay the successful prefix.
+                        for data in row.buf.bytes().chunks(DGRAM_MAX){
+                            let one=Out::new(row.socket_index(),row.addr,PacketBuf::Own(data.to_vec()),1);
+                            let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&one),
+                                &mut ScatterScratch::default(),false,None,None);
+                            bytes+=b;dropped+=d;
+                        }
+                        done+=1;retries=0;continue
+                    }
                     if let PacketBuf::OwnStride{bytes:source,stride}=&row.buf{
                         let payload=expand_gso_stride(source.clone(),row.segment_count(),*stride);
                         let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
@@ -4187,6 +4210,7 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
             }
             break;
         }
+        retries=0;
         for m in &msgs[done..done + r as usize] {
             bytes += unsafe { m.assume_init_ref() }.msg_len as usize;
         }
@@ -5168,6 +5192,13 @@ pub(crate) fn send_tick(
             (s.id,s.mailbox.rx.recv_next.load(Ordering::Acquire),tick,next),None)
     }else{
         if quiet_mode!=QuietMode::Off{quiet.invalidate();}
+        // Sequence numbers and ACK retirement stay under the lock. Move
+        // framing and allocation ahead of it during mass joins/departures.
+        let mut prepared=if events.is_empty(){Vec::new()}else{
+            let mut parts=EVENT_PARTS.with(|p|p.take());
+            event_chunks(events,options.rel_body,options.event_move,|body|parts.push(body));
+            parts
+        };
         let mut st=s.st.lock().unwrap();
         let observed_ack=if split&&(!options.ack_owner||!st.out.is_empty()){
             let ack=s.mailbox.rx.peer_ack.load(Ordering::Acquire);
@@ -5188,7 +5219,8 @@ pub(crate) fn send_tick(
                 sent_tick: NEVER,
             });
         };
-        event_chunks(events,options.rel_body,options.event_move,|body|add(&mut st,body));
+        for body in prepared.drain(..){add(&mut st,body);}
+        if (1..=512).contains(&prepared.capacity()){EVENT_PARTS.with(|p|p.replace(prepared));}
         for b in bcast {
             add(&mut st, Body::Shared(b.clone()));
         }
@@ -5442,7 +5474,8 @@ pub(crate) fn send_tick(
             let plan=scatter::Plan::from_layout(hdr,layout);
             // Borrow grid records only during synchronous sendmsg. Due
             // reliable prefixes and ineligible snapshots still use Packer.
-            if let Some(n)=plan.send(&sockets()[s.sock],s.send_address(),records,runs,unrel) {
+            if let Some(n)=(!port_queue::active()).then(||plan.send(&sockets()[s.sock],s.send_address(),records,runs,unrel)).flatten() {
+                port_queue::account_direct(s.sock,n);
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
                 if sampled {
                     eprintln!("udp_pack_sample tick={tick} session={} path=inline_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,layout.segs);

@@ -32,6 +32,6 @@ for(const i of CENTRAL_ISLANDS){
   for(let j=0;j<todo.length;j++){const [x,y]=todo[j];for(const [a,b] of [[x-1,y],[x+1,y],[x,y-1],[x,y+1]]){const k=a+','+b;if(roads.has(k)&&!reachable.has(k)){reachable.add(k);todo.push([a,b]);}}}
   assert.equal(reachable.size,roads.size,'School roads connected');
   for(const [dx,dy] of i.trees)assert(centralCell(i.cx+dx,i.cy+dy).height<(i.theme===2?3:6));
-  for(const [dx,dy] of [...i.plots,...i.trees,...i.features])assert.equal(centralMask(i.cx+dx,i.cy+dy),0);
+  for(const [dx,dy] of [...i.plots,...i.trees,...i.features])assert.equal(centralMask(i.cx+dx,i.cy+dy),8);
   console.log(i.name+': '+count+' connected walking cells, one market and boarding slip.');
 }

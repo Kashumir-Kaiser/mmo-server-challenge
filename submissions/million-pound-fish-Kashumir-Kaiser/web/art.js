@@ -1,3 +1,4 @@
+import {paintGrounds,surface} from './grounds.js';
 import {visualTerrainMask} from './world-layout.js';
 // Client-only pixel art. All artwork is rasterized once into a shared atlas.
 // Nothing here reads/writes network state, collision, or game rules.
@@ -460,8 +461,8 @@ export function createWorldArt(ctx, mask, village, renderMode='reference') {
   const wildlife=createWildlifePlan(STARTER_TOWN,villageGround,tileMask,beachBand,ridgeHeight,pierPart),seenWildlife=new Set();
   const gullPlan=createGullPlan(tileMask,villageGround);
   const ambientPlan=createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,tileMask,cottageLook,masterHomeAt),seenAmbient=new Set();
-  const shadowPlan=createShadowPlan({vegetation:vegetation.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt});
-  const isReflectionWater=(x,y)=>reflectionWater(tileMask(x,y),centralCell(x,y),pierPart(x,y),oceanRock(x,y));
+  const shadowPlan=createShadowPlan({vegetation:vegetation.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock:()=>false,cottageLook,masterHomeAt});
+  const isReflectionWater=(x,y)=>reflectionWater(tileMask(x,y),centralCell(x,y),pierPart(x,y),false);
   const reflectionPlan=createReflectionPlan({sea:shadowPlan.all.filter(c=>c.kind==='sea'),town:STARTER_TOWN,islands:CENTRAL_ISLANDS,buoys:ambientPlan.all,isWater:isReflectionWater,rockBands:(x,y)=>seaReflectionBands(x,y,oceanRock)}),seenReflections=new Set();
   function understory(g,sx,sy,x,y,zone,theme){
     const density=vegetationDensity(x,y,vegetation.near(x,y));
@@ -592,12 +593,12 @@ export function createWorldArt(ctx, mask, village, renderMode='reference') {
       const x=cx*CHUNK+i,y=cy*CHUNK+j,sx=i*TILE,sy=j*TILE,m=tileMask(x,y),h=hash(x,y);
       const d=districtCell(x,y),theme=arterialRoad(x,y)||starterProp(x,y)||pierPart(x,y)?0:d?islandIdentity(d.ix,d.iy).theme:0;
       const region=centralCell(x,y);
-      if(!submerged&&reflectionWater(m,region,pierPart(x,y),oceanRock(x,y))){
+      if(!submerged&&reflectionWater(m,region,pierPart(x,y),false)){
         c.reflectionBits[j*CHUNK+i]=1;
         if(h%3===0)c.glints.push([sx+9+h%14,sy+7+(h>>>9)%18,h]);
       }
       if(!submerged&&!region&&!pierPart(x,y)&&(m===2||m===6)&&h%2===0)c.weatherWater.push([sx+16,sy+16,h]);
-      if(oceanRock(x,y)){blit(g,water[0][h%4],sx,sy);paintOceanRock(g,sx,sy,x,y,h);}
+      if(oceanRock(x,y)){blit(g,water[0][h%4],sx,sy);paintOceanRock(g,sx,sy,x,y,h);waveCandidate(c,x,y,sx,sy,2,h,null);}
       else if(region&&m!==10){
         const i=region.island,kind=region.kind,t=i.theme,beach=centralBeach(x,y),tile=coastTile(x,y);
         if(kind==='pier'){
@@ -662,7 +663,14 @@ export function createWorldArt(ctx, mask, village, renderMode='reference') {
         if(m===6)paintTrenchSurface(g,sx,sy,x,y,h);else blit(g,water[0][h%4],sx,sy);
         const tile=coastTile(x,y);
         paintCoast(g,x,y,sx,sy,tile,m);
-        if(!submerged&&m===2&&!tile?.band&&reefCell(x,y))paintReef(g,sx,sy,x,y,h);
+        if(!submerged&&m===2&&surface(x,y)==='W'&&y>=183&&y<200){
+          const bend=Math.round(3*Math.sin(x/9));
+          if(y===191+bend||y===190+bend){
+            g.fillStyle='#8ed4b932';g.fillRect(sx+2,sy+8+(h%7),22,1);
+            g.fillStyle='#afd7ba24';g.fillRect(sx+10,sy+13+(h%7),19,2);
+          }
+        }
+        if(!submerged&&m===2&&!tile?.band&&surface(x,y)!=='P'&&reefCell(x,y))paintReef(g,sx,sy,x,y,h);
         waveCandidate(c,x,y,sx,sy,m,h,tile);
         if(!submerged&&m===2&&bossNear((x+.5)*25,(y+.5)*25,1)){
           g.fillStyle='#c69f62';g.fillRect(sx+7+h%12,sy+9,4,1);g.fillStyle='#edd29b';g.fillRect(sx+12,sy+20,2,2);
@@ -673,6 +681,7 @@ export function createWorldArt(ctx, mask, village, renderMode='reference') {
         }else if(!submerged&&(m===2||m===6)&&!tile?.band&&h%5===0)c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
       }
     }
+    if(!submerged)paintGrounds(g,cx,cy);
     c.reflectionRuns=waterRectangles(c.reflectionBits);
     chunks.set(key,c);return c;
   }

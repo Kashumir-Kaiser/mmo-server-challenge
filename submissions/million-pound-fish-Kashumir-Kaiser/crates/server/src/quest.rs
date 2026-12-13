@@ -366,7 +366,7 @@ mod tests{
         let map=tide::map::TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
         for m in masters(){
             let (x,y)=position(m);
-            assert!(map.allowed_at(x,y,3));assert!(!map.allowed_at(x,y,0));
+            assert!(map.allowed_at(x,y,0));assert!(!map.allowed_at(x,y,3));
             assert!(near(m,x+44.,y,3));assert!(!near(m,x+44.1,y,3));assert!(!near(m,x,y,1));
             let (px,py,l)=crate::harbor::arrival(m.island).unwrap();assert_eq!(region(px,py,l),Some(m.island));
         }

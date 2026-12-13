@@ -69,6 +69,29 @@ fn main(){
         println!("cargo:rerun-if-changed={path}");
     }
     let read=|p:&str|->Value{serde_json::from_str(&fs::read_to_string(p).expect("catalog")).expect("valid catalog JSON")};
+    println!("cargo:rerun-if-changed=../../web/surface.json");
+    println!("cargo:rerun-if-changed=../../terrain.txt");
+    let rows=read("../../web/surface.json");
+    let map=fs::read_to_string("../../terrain.txt").unwrap();
+    let mut lines=map.lines();
+    assert_eq!(lines.next(),Some("free 3"));
+    assert_eq!(lines.next(),Some("hotspot 2"));
+    let mut surface=Vec::with_capacity(CELLS);
+    for (y,row) in list(&rows).iter().enumerate(){
+        let r=row.as_str().unwrap().as_bytes();
+        let physical=lines.next().unwrap().as_bytes();
+        assert_eq!((r.len(),physical.len()),(SIDE,SIDE));
+        for (x,&b) in r.iter().enumerate(){
+            assert!(b"LCDdSsRFWVP".contains(&b));
+            assert_eq!(b==b'P',(189..193).contains(&y)&&[63,183,303].iter().any(|&c|x>=c&&x<c+4));
+            assert_eq!(physical[x],match b{b'P'=>b'3',b'V'=>b'5',_=>b'1'});
+        }
+        surface.extend_from_slice(r);
+    }
+    assert!(lines.next().is_none());
+    assert_eq!(surface.len(),CELLS);
+    assert_eq!(surface.iter().filter(|&&b|b==b'V').count(),3638);
+    fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("surface.bin"),surface).unwrap();
     let core=read("../../data/core.json");
     for (k,n) in [("size",10000),("speed",100),("tick_hz",20)]{assert_eq!(integer(&core["world"][k]),n);}
     for (k,n) in [("cell",25),("grid",400),("layers",4)]{assert_eq!(integer(&core["terrain"][k]),n);}

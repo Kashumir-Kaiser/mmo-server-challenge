@@ -50,8 +50,8 @@ mod tests{
     #[test]
     fn all_dev_destinations_are_valid_terrain(){
         let map=tide::map::TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
-        for id in 0..=17{let(x,y,l)=destination(id,0).unwrap();assert!(map.allowed_at(x,y,l));if (10..=13).contains(&id){assert_eq!(crate::species::depth_zone(x,y),Some(id-10));}if id>=14{assert!(crate::field::secret_at(id-13,x,y,l).is_some());}}
-        for id in 18..=25{let mut active=0;for tick in 0..4800{if let Some((x,y,l))=destination(id,tick){assert!(map.allowed_at(x,y,l));assert_eq!(l,1);if id<22{assert!(crate::field::migration_bonus(id-17,x,y,l,tick)>0);}else{let h=crate::roamers::by_species(id+28).unwrap();assert!(crate::roamers::near(crate::roamers::sighting(h,tick).unwrap(),x,y,l));}active+=1;}}assert_eq!(active,3600);}
+        for id in 0..=17{let(x,y,l)=destination(id,0).unwrap();assert!(map.allowed_at(x,y,if l==2{2}else{0}));if (10..=13).contains(&id){assert_eq!(crate::species::depth_zone(x,y),Some(id-10));}if id>=14{assert!(crate::field::secret_at(id-13,x,y,l).is_some());}}
+        for id in 18..=25{let mut active=0;for tick in 0..4800{if let Some((x,y,l))=destination(id,tick){assert!(map.allowed_at(x,y,if l==2{2}else{0}));assert_eq!(l,1);if id<22{assert!(crate::field::migration_bonus(id-17,x,y,l,tick)>0);}else{let h=crate::roamers::by_species(id+28).unwrap();assert!(crate::roamers::near(crate::roamers::sighting(h,tick).unwrap(),x,y,l));}active+=1;}}assert_eq!(active,3600);}
         assert!(destination(26,0).is_none());assert!(destination(255,0).is_none());
     }
 }

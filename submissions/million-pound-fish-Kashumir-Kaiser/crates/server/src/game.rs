@@ -19,6 +19,7 @@ use tide::{
 
 mod spatial_workers;
 mod port_phase;
+mod current;
 use port_phase::PortPhase;
 pub(crate) mod spatial_index;
 use spatial_workers::SpatialWorkers;
@@ -52,14 +53,17 @@ pub(crate) struct PlayerCold {
     chat_attempt:Option<u32>,
 }
 impl Player {
+    #[inline]
+    pub fn mode(&self)->u8{current::mode(self.x,self.y,self.layer)}
     pub fn flags(&self) -> u8 {
-        self.layer | self.role << 2 | if self.layer==1&&self.ferry&&self.role==0{16}else{0}
+        let mode=self.mode();
+        mode | self.role << 2 | if mode==1&&self.ferry&&self.role==0{16}else{0}
     }
     fn place(&self) -> Place {
         Place {
             x: self.x,
             y: self.y,
-            layer: self.layer,
+            layer: self.mode(),
             still: self.dir == (0., 0.),
         }
     }
@@ -127,118 +131,6 @@ impl Movers {
     }
 }
 
-#[derive(Clone,Copy,Default)]
-struct SpawnCell {
-    near_full:u16,
-    far_full:u16,
-    edge:u16,
-}
-impl SpawnCell {
-    #[inline]
-    fn ambiguous(self)->bool{self.edge!=0}
-}
-const SPAWN_GRID:usize=400;
-const SPAWN_CELL: f32=25.;
-const NO_SPAWN_CELL:usize=usize::MAX;
-fn spawn_cell_index(x:f32,y:f32)->usize{
-    let column=cell(x) as usize;
-    let row=cell(y) as usize;
-    row*SPAWN_GRID+column
-}
-fn spawn_bounds()->(f32,f32,f32,f32){
-    static BOUNDS:std::sync::OnceLock<(f32,f32,f32,f32)>=std::sync::OnceLock::new();
-    *BOUNDS.get_or_init(||{
-        let count=crate::harbor::spawn_count();
-        let (x,y)=crate::harbor::spawn(0);
-        let mut bounds=(x-150.,y-150.,x+150.,y+150.);
-        for index in 1..count{
-            let (x,y)=crate::harbor::spawn(index);
-            bounds.0=bounds.0.min(x-150.);bounds.1=bounds.1.min(y-150.);
-            bounds.2=bounds.2.max(x+150.);bounds.3=bounds.3.max(y+150.);
-        }
-        bounds
-    })
-}
-fn spawn_cells()->&'static[SpawnCell]{
-    static CELLS:std::sync::OnceLock<Vec<SpawnCell>>=std::sync::OnceLock::new();
-    CELLS.get_or_init(||{
-        let count=crate::harbor::spawn_count();
-        assert!(count<=u16::BITS as usize,"spawn masks support at most 16 locations");
-        (0..SPAWN_GRID*SPAWN_GRID).map(|index|{
-            let column=index%SPAWN_GRID;let row=index/SPAWN_GRID;
-            let left=column as f32*SPAWN_CELL;let right=left+SPAWN_CELL;
-            let top=row as f32*SPAWN_CELL;let bottom=top+SPAWN_CELL;
-            let mut cell=SpawnCell::default();
-            for spawn in 0..count{
-                let (sx,sy)=crate::harbor::spawn(spawn);
-                let dx_min=if sx<left{left-sx}else if sx>right{sx-right}else{0.};
-                let dy_min=if sy<top{top-sy}else if sy>bottom{sy-bottom}else{0.};
-                let dx_max=(sx-left).abs().max((sx-right).abs());
-                let dy_max=(sy-top).abs().max((sy-bottom).abs());
-                let min=dx_min*dx_min+dy_min*dy_min;
-                let max=dx_max*dx_max+dy_max*dy_max;
-                let bit=1u16<<spawn;
-                if max<=2500.{cell.near_full|=bit;}
-                else if min<=2500.{cell.edge|=bit;}
-                if min>2500.&&max<=22500.{cell.far_full|=bit;}
-                else if min<=22500.&&max>2500.{cell.edge|=bit;}
-            }
-            cell
-        }).collect()
-    })
-}
-fn spawn_membership_in_cell(x:f32,y:f32,cell_index:usize)->[u16;2]{
-    let cell=spawn_cells()[cell_index];
-    let mut near=cell.near_full;let mut far=cell.far_full;
-    let mut edge=cell.edge;
-    while edge!=0{
-        let index=edge.trailing_zeros() as usize;edge&=edge-1;
-        let (sx,sy)=crate::harbor::spawn(index);
-        let dx=x-sx;let dy=y-sy;let distance=dx*dx+dy*dy;
-        let bit=1u16<<index;
-        if distance<=2500.{near|=bit;}
-        else if distance<=22500.{far|=bit;}
-    }
-    [near,far]
-}
-fn update_spawn_membership(loads:&mut[[usize;2]],membership:&mut Vec<[u16;2]>,
-                           cells:&mut Vec<usize>,positions:&mut Vec<[u32;2]>,
-                           slot:usize,x:f32,y:f32){
-    if membership.len()<=slot{
-        membership.resize(slot+1,[0;2]);
-        cells.resize(slot+1,NO_SPAWN_CELL);
-        positions.resize(slot+1,[u32::MAX;2]);
-    }
-    let position=[x.to_bits(),y.to_bits()];
-    if positions[slot]==position{return;}
-    let (min_x,min_y,max_x,max_y)=spawn_bounds();
-    let cell=if x<min_x||x>max_x||y<min_y||y>max_y{NO_SPAWN_CELL}
-        else{spawn_cell_index(x,y)};
-    let old_cell=cells[slot];
-    if old_cell==cell&&(cell==NO_SPAWN_CELL||!spawn_cells()[cell].ambiguous()){
-        cells[slot]=cell;positions[slot]=position;return;
-    }
-    let next=if cell==NO_SPAWN_CELL{[0;2]}else{spawn_membership_in_cell(x,y,cell)};
-    let previous=membership[slot];
-    if previous!=next{
-        for band in 0..2{
-            let mut changed=previous[band]^next[band];
-            while changed!=0{
-                let index=changed.trailing_zeros() as usize;
-                changed&=changed-1;
-                let bit=1u16<<index;
-                if next[band]&bit==0{
-                    loads[index][band]=loads[index][band].saturating_sub(1);
-                }else{
-                    loads[index][band]+=1;
-                }
-            }
-        }
-        membership[slot]=next;
-    }
-    cells[slot]=cell;positions[slot]=position;
-}
-
 #[derive(Clone,Copy,Debug)]
 enum SimIteration { Scan, Active, Adaptive, Sleeping, Parallel, Simd, SimdParallel, Persistent, PersistentParallel }
 impl Default for SimIteration {
@@ -276,6 +168,10 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
         return;
     }
     use crate::movement::Movement;
+    if p.layer==0&&table.full_surface{
+        (p.x,p.y)=tide::core::step_pos(p.x,p.y,p.dir.0,p.dir.1);
+        return;
+    }
     (p.x,p.y)=match movement {
         Movement::Reference=>step_terrain(map,p.x,p.y,p.dir.0,p.dir.1,p.layer),
         Movement::Specialized=>crate::movement::step_certified(map,table,cache,p.x,p.y,p.dir.0,p.dir.1,p.layer),
@@ -564,6 +460,10 @@ impl<'a> AffineTiles<'a>{
     }
     // SAFETY: the caller just completed visit() for this slot and retains
     // its exclusive worker ownership through the publication barrier.
+    unsafe fn port_cost(&self,slot:usize,phase:usize)->u64{
+        assert!(slot<self.len);
+        unsafe{(&*self.ptr.add(slot)).port_work_contributions()[phase]}
+    }
     unsafe fn take_port_work_delta(&self,slot:usize)->i64{
         assert!(slot<self.len);
         unsafe{(&mut *self.ptr.add(slot)).take_port_work_delta()}
@@ -903,11 +803,7 @@ pub struct World {
     views: Vec<View>,
     free: Vec<usize>,
     survey_phases:SurveyPhaseLoads,
-    spawn_cursor:usize,
-    spawn_loads:Vec<[usize;2]>,
-    spawn_membership:Vec<[u16;2]>,
-    spawn_cell:Vec<usize>,
-    spawn_position:Vec<[u32;2]>,
+    current:current::Current,
     next_id: u32,
     pending: PendingHandshakes,
     conn: SlotIndex,
@@ -982,6 +878,7 @@ impl World {
                     .unwrap()
                     .as_nanos() as u64,
             ),
+            current:current::Current::new(seed,&map),
             map,
             movement,
             axis_table,
@@ -1013,11 +910,7 @@ impl World {
             views: vec![],
             free: vec![],
             survey_phases:SurveyPhaseLoads::default(),
-            spawn_cursor:0,
-            spawn_loads:vec![[0;2];crate::harbor::spawn_count()],
-            spawn_membership:Vec::new(),
-            spawn_cell:Vec::new(),
-            spawn_position:Vec::new(),
+
             next_id: 1,
             pending: PendingHandshakes::configured(),
             conn: SlotIndex::new(world_index),
@@ -1132,38 +1025,9 @@ impl World {
             }
         }
     }
-    fn spawn_location(&mut self)->(f32,f32){
-        let count=crate::harbor::spawn_count();
-        assert!(count>0,"at least one starter spawn is required");
-        let start=self.spawn_cursor%count;
-        let mut best=(usize::MAX,usize::MAX);
-        for offset in 0..count{
-            let index=(start+offset)%count;
-            let [near,far]=self.spawn_loads[index];
-            let score=4*near+far;
-            if score<best.0{best=(score,index);}
-        }
-        self.spawn_cursor=(best.1+1)%count;
-        crate::harbor::spawn(best.1)
-    }
-    fn update_spawn_position(&mut self,slot:usize,x:f32,y:f32){
-        update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-            &mut self.spawn_cell,&mut self.spawn_position,slot,x,y);
-    }
-    fn remove_spawn_position(&mut self,slot:usize){
-        let Some(previous)=self.spawn_membership.get_mut(slot)else{return;};
-        for index in 0..self.spawn_loads.len(){
-            let bit=1u16<<index;
-            for band in 0..2{
-                if previous[band]&bit!=0{
-                    self.spawn_loads[index][band]=self.spawn_loads[index][band].saturating_sub(1);
-                }
-            }
-        }
-        *previous=[0;2];
-        if let Some(cell)=self.spawn_cell.get_mut(slot){*cell=NO_SPAWN_CELL;}
-        if let Some(position)=self.spawn_position.get_mut(slot){*position=[u32::MAX;2];}
-    }
+    fn spawn_location(&mut self)->(f32,f32){self.current.spawn(self.big.x)}
+    fn update_spawn_position(&mut self,slot:usize,x:f32,y:f32){self.current.update(slot,x,y);}
+    fn remove_spawn_position(&mut self,slot:usize){self.current.remove(slot);}
     fn handle(&mut self, slot: usize, msg: CMsg) {
         let p = self.players[slot].as_mut().unwrap();
         let out = &mut self.views[slot].events;
@@ -1265,6 +1129,7 @@ impl World {
                         serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: No active sighting at this tick, or unknown destination. Check the atlas schedule."})).unwrap();
                         end(out,i);return;
                     };
+                    let layer=if layer==2{2}else{0};
                     let allowed=self.map.allowed_at(x,y,layer)&&(self.map.is_free(layer)||match layer{1|3=>p.boat,2=>p.deep,_=>false});
                     if !allowed{
                         let i=begin(out,0xb1);
@@ -1326,8 +1191,7 @@ impl World {
                     let old=(p.x.to_bits(),p.y.to_bits());
                     step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
                     spatial.after_step(slot,p,table);
-                    update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                        &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                    self.current.update(slot,p.x,p.y);
                     if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
                 }
             }else if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()){
@@ -1335,8 +1199,7 @@ impl World {
                     let p=self.players[slot].as_mut().expect("active movement slot");
                     step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
                     spatial.after_step(slot,p,table);
-                    update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                        &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                    self.current.update(slot,p.x,p.y);
                 }
             }else{
                 for (slot,(p,cache)) in self.players.iter_mut().zip(&mut self.terrain_cache).enumerate(){
@@ -1344,8 +1207,7 @@ impl World {
                         if p.dir!=(0.,0.){
                             step_player(p,map,movement,table,cache);
                             spatial.after_step(slot,p,table);
-                            update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                                &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                            self.current.update(slot,p.x,p.y);
                         }
                     }
                 }
@@ -1362,8 +1224,7 @@ impl World {
                 debug_assert_ne!(p.dir,(0.,0.));
                 let old=(p.x.to_bits(),p.y.to_bits());
                 step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
-                update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                    &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                self.current.update(slot,p.x,p.y);
                 if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
             }
             spawn_updated=true;
@@ -1372,8 +1233,7 @@ impl World {
                 let p=self.players[slot].as_mut().expect("active movement slot");
                 debug_assert_ne!(p.dir,(0.,0.));
                 step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
-                update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                    &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                self.current.update(slot,p.x,p.y);
             }
             spawn_updated=true;
         }else if self.simd_movement&&self.sim_iteration.persistent() {
@@ -1396,8 +1256,7 @@ impl World {
             for (slot,(p,cache)) in self.players.iter_mut().zip(&mut self.terrain_cache).enumerate() {
                 if let Some(p)=p {if p.dir!=(0.,0.){
                     step_player(p,map,movement,table,cache);
-                    update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                        &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                    self.current.update(slot,p.x,p.y);
                 }}
             }
             spawn_updated=true;
@@ -1409,8 +1268,7 @@ impl World {
                         // across two players through this scratch-only path.
                         let mut scratch=crate::movement::NO_CELL;
                         step_player(p,map,movement,table,&mut scratch);
-                        update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                            &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                        self.current.update(slot,p.x,p.y);
                     }
                 }
             }
@@ -1481,6 +1339,12 @@ impl World {
         let tick = self.tick;
         let mode=self.fanout_mode;
         let phase_cost=self.spatial_workers.phase_cost();
+        use std::sync::atomic::AtomicU64;
+        #[repr(align(64))]
+        #[derive(Default)]
+        struct Pressure(AtomicU64,AtomicU64);
+        let pressure:[Pressure;64]=std::array::from_fn(|_|Pressure::default());
+        let started=Instant::now();
         let process=|i:usize,v:&mut View|->(u64,usize) {
                 let Some(p)=players[i].as_ref()else{return (0,0);};
                 let sample = sample_tick && i % 64 == ((tick / 101) % 64) as usize;
@@ -1497,6 +1361,7 @@ impl World {
                 let selected_count=v.selected_count;
                 let selected_runs=v.selection_run_count;
                 let direct_selection=v.direct_selection;
+                let reliable=v.events.len() as u64;
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
@@ -1564,14 +1429,19 @@ impl World {
                         counter.fetch_add(value, Ordering::Relaxed);
                     }
                 }
+                if reliable>0{
+                    let a=&pressure[i&63];
+                    a.0.fetch_add(reliable,Ordering::Relaxed);a.1.fetch_add(1,Ordering::Relaxed);
+                }
                 v.events.clear();
-                let cost=64u64.saturating_add(candidates as u64).saturating_add(bytes/32);
+                let pieces=if v.selection_mode{selected_runs}else{v.runs.len()};
+                let cost=(64+candidates as u64+bytes/32+reliable/4+pieces as u64*3+bytes.div_ceil(1400)*8).min(u32::MAX as u64);
                 v.record_port_work(tick,cost);
                 if matches!(mode,FanoutMode::Weighted|FanoutMode::AffineBalanced) {
                     // Previous candidate and byte counts approximate the
                     // distance/membership and encoding workload. New viewers
                     // retain a nonzero base cost until their first build.
-                    v.work_hint=64+candidates as u64+bytes/32;
+                    v.work_hint=cost;
                 }else if matches!(mode,FanoutMode::SpatialOwned){
                     // Observe the same four subject phases as visibility;
                     // keep the aggregate for cold phases and the control.
@@ -1595,16 +1465,31 @@ impl World {
                 // Only a complete UDP directory can replace the ordinary
                 // spatial traversal. Async delivery and mixed transports
                 // always retain spatial ownership and its tick barrier.
+                #[cfg(target_os="linux")]
+                let request=self.current.pipeline(tick);
+                #[cfg(not(target_os="linux"))]
+                let request=false;
+                let limit=if request{workers.min(6)}else{self.current.workers(workers)};
                 let use_port=self.adaptive_port&&crate::udp::inline_fanout_available()&&
                     self.port_phase.registered()==players.len()-self.free.len()&&
-                    self.port_phase.prepare_adaptive(players,tick,workers);
+                    self.port_phase.prepare_adaptive(players,tick,limit);
                 if use_port{
+                    #[cfg(target_os="linux")]
+                    let queued=crate::udp::port_queue::begin(request);
+                    #[cfg(not(target_os="linux"))]
+                    let queued=false;
+                    let cuts=if limit==6&&!queued&&self.current.enabled{self.port_phase.split_six(&self.views,tick)}else{None};
+                    if let Some(cuts)=cuts{
+                        self.port_phase.run_six(&mut self.views,tick,cuts,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
+                    }else{
+                    self.port_phase.cap(limit);
                     self.port_phase.run(&mut self.views,tick,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
+                    }
                 }else{
                     if let Some(spatial)=self.spatial_index.as_ref(){
-                        self.spatial_workers.prepare_indexed(players,&self.views,tick,workers,spatial);
+                        self.spatial_workers.prepare_indexed(players,&self.views,tick,self.current.workers(workers),spatial);
                     }else{
-                        self.spatial_workers.prepare(players,&self.views,tick,workers);
+                        self.spatial_workers.prepare(players,&self.views,tick,self.current.workers(workers));
                     }
                     self.spatial_workers.run_accounted(&mut self.views,&process,&flush_worker,
                         tick as usize%4,Some(&mut self.port_phase))
@@ -1641,6 +1526,11 @@ impl World {
         if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) {
             crate::udp::finish_affine_tick(stats);
         }else{crate::udp::flush_workers(stats);}
+        #[cfg(target_os="linux")]
+        if crate::udp::port_queue::active(){
+            let wait=crate::udp::port_queue::drain();
+            self.current.feedback(tick,wait,micros(started.elapsed()));
+        }
         if let (Some(wait), Some(flush)) = (previous_wait, flush_start) {
             let flush_us = flush.elapsed().as_micros();
             let [viewers,candidates,records,runs,hit,miss,build,send,near,geom,member,exact,info,leave,plan,exact_shared,group_exact,group_avoided] = counts.map(|c| c.into_inner());
@@ -1650,6 +1540,11 @@ impl World {
                 .map(|(i,v)| (v.load(Ordering::Relaxed),i)).max().unwrap();
             eprintln!("fanout_sample tick={tick} viewers={viewers} candidates={candidates} state_records={records} runs={runs} partial_hit_lanes={hit} partial_miss_lanes={miss} view_build_ns_sum={build} send_tick_ns_sum={send} near_records={near} far_only_records={} tile_geometry_ns={geom} membership_ns={member} info_encode_ns={info} leave_encode_ns={leave} state_run_plan_ns={plan} last_worker={last_worker} last_worker_finish_ns={last_ns} tile_direct_exact_lanes={exact} tile_shared_exact_lanes={exact_shared} tile_group_exact_lanes={group_exact} tile_group_avoided_lanes={group_avoided} busiest_sampled_worker={} busiest_sampled_ns={} previous_wait_us={} flush_call_us={flush_us}",records-near,slowest.1,slowest.0,wait.as_micros());
         }
+        let mut reliable=0;let mut affected=0;
+        for a in pressure{reliable+=a.0.into_inner();affected+=a.1.into_inner();}
+        self.current.observe(tick,micros(started.elapsed()),false,reliable,affected,players.len()-self.free.len());
+        #[cfg(target_os="linux")]
+        if let Some(ports)=crate::udp::port_queue::sample(){self.current.service(tick,ports);}
         self.broadcast.clear();
         totals
     }
@@ -1657,6 +1552,8 @@ impl World {
 fn micros(d: Duration) -> u64 { d.as_micros() as u64 }
 
 pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
+    #[cfg(target_os="linux")]
+    crate::udp::port_queue::init(stats.clone());
     let mut deadline = Instant::now();
     let mut scratch = Vec::new();
     let mut inbox_batches:Vec<Vec<Vec<NetEv>>>=(0..ios.len()).map(|_|Vec::new()).collect();
@@ -1679,6 +1576,13 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
             w.grid.rebuild_indexed(&w.players,&w.cold,slots,spatial);
         }else if let Some(live)=w.live_slots.as_mut(){w.grid.rebuild_live(&w.players,&w.cold,live.sorted());}
         else{w.grid.rebuild(&w.players,&w.cold);}
+        if w.current.enabled&&w.tick%1200==1196{
+            let mut preview=w.big.clone();
+            preview.advance(&w.map);
+            w.current.preview=Some((preview.x,preview.y));
+        }
+        let profile=w.current.plan(w.grid.positions(),w.tick,deadline,micros(start.saturating_duration_since(deadline)),w.big.x,w.big.y);
+        w.spatial_workers.profile(profile);
         w.grid.prepare_shared(w.tick);
         let grid_done = Instant::now();
         let (b, c) = w.fanout(&stats);
@@ -1689,6 +1593,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         for io in &ios { io.tick_flush() }
         w.tick += 1;
         let done = Instant::now();
+        w.current.overrun=done.saturating_duration_since(deadline)>=Duration::from_millis(50);
         samples.push([
             micros(input_done - start),
             micros(sim_done - input_done),
@@ -1723,6 +1628,8 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
     crate::udp::finish_pending_ticks();
+    #[cfg(target_os="linux")]
+    crate::udp::port_queue::stop();
 }
 
 #[cfg(test)]
@@ -1993,13 +1900,13 @@ mod tests {
             let p=w.players[(id-1) as usize].as_mut().unwrap();p.x=1000.+id as f32;p.y=1000.;p.layer=0;
         }
         w.grid.rebuild(&w.players,&w.cold);
-        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,0),(2..=25).collect::<Vec<_>>());
-        w.players[1].as_mut().unwrap().layer=1;
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),(2..=25).collect::<Vec<_>>());
+        w.players[1].as_mut().unwrap().layer=2;
         w.players[2].as_mut().unwrap().x=1101.01;
         w.players[3].as_mut().unwrap().id=99;
-        let list=w.grid.chat_near(&w.players,1,1001.,1000.,0);
+        let list=w.grid.chat_near(&w.players,1,1001.,1000.,1);
         assert_eq!(list.len(),24);assert!(!list.contains(&2)&&!list.contains(&3)&&!list.contains(&4)&&!list.contains(&99));
-        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),vec![2]);
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,2),vec![2]);
         assert!(w.grid.chat_near(&w.players,1,5000.,5000.,0).is_empty());
     }
     #[test]

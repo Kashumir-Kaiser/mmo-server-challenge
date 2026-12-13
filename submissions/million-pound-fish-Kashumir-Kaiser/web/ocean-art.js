@@ -15,7 +15,7 @@ export function paintReef(g,sx,sy,x,y,seed){
  // No detached coral stamps outside the solid reef silhouette.
 }
 export function paintOceanRock(g,sx,sy,x,y,seed){
- paintFormation(g,sx,sy,x,y,oceanRock,'sea');
+ paintFormation(g,sx,sy,x,y,oceanRock,'reef');
 }
 export function createOceanArt(atlas,g,y0){
  let x=0,y=y0,row=0;const bake=(w,h,paint)=>{if(x+w>atlas.width){x=0;y+=row;row=0;}if(y+h>atlas.height)throw Error('Ocean atlas overflow');const s={x,y,w,h};const r=(a,b,w,h,c)=>{const l=Math.max(0,a),t=Math.max(0,b),rr=Math.min(s.w,a+w),bb=Math.min(s.h,b+h);if(rr<=l||bb<=t)return;g.fillStyle=c;g.fillRect(s.x+l,s.y+t,rr-l,bb-t);};paint(r,(q,c)=>poly(r,q,c));x+=w;row=Math.max(row,h);return s;};

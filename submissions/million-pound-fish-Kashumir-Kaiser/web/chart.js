@@ -1,3 +1,4 @@
+import {grounds} from './grounds.js';
 import {visualTerrainMask} from './world-layout.js';
 // A shared explored-cell atlas drives both map views. Panning only samples it.
 import {oceanRock,arterialRoad,pierPart,forestCell,starterProp,STARTER_TOWN,cellCenter} from './world-layout.js';
@@ -34,15 +35,16 @@ export function harborChart(mini,chart,storage){
   atlas.width=atlas.height=GRID;
   const ink=atlas.getContext("2d");
   let seen=new Uint8Array(GRID*GRID/8),key="",last=-1,dirty=false,timer;
+  let active=null,previous=null;
   let centerX=200,centerY=200,span=72,drag=null;
   function save(){
     clearTimeout(timer);timer=undefined;
     if(!dirty||!key)return;
     try{storage.setItem(key,btoa(String.fromCharCode(...seen)));dirty=false;}catch{}
   }
-  function paint(x,y,mask){const m=visualTerrainMask(mask(x,y),x,y),height=ridgeHeight(x,y),c=centralCell(x,y);ink.fillStyle=oceanRock(x,y)?'#85969a':c?(c.kind==='slip'?'#e2ca98':c.kind==='pier'?'#b18f62':c.kind==='home'?(masterHomeAt(x,y)?'#e5bb70':'#98765a'):c.kind==='tree'?'#466e53':c.kind==='rock'?'#92928a':c.kind==='feature'?(c.feature==='pond'?'#589789':'#c9b18a'):c.kind==='road'?c.island.colors[2]:centralBeach(x,y)?'#e6cc98':c.island.colors[0]):pierPart(x,y)==='pier'?'#bd9867':arterialRoad(x,y)?'#c9b489':starterChartGround(x,y)|| (m===6?trenchSurfaceColors[trenchDepth(x,y)]:height>=10?'#aaa89b':height>=5?'#898a78':height>0?'#819161':palmCell(x,y)?'#557e53':m===1&&beachBand(x,y)?'#e6cc98':colors[m]);ink.fillRect(x,y,1,1);}
+  function paint(x,y,mask){const m=visualTerrainMask(mask(x,y),x,y),height=ridgeHeight(x,y),c=centralCell(x,y);ink.fillStyle=oceanRock(x,y)?'#519794':c?(c.kind==='slip'?'#427c86':c.kind==='pier'?'#b18f62':c.kind==='home'?(masterHomeAt(x,y)?'#e5bb70':'#98765a'):c.kind==='tree'?'#466e53':c.kind==='rock'?'#92928a':c.kind==='feature'?(c.feature==='pond'?'#589789':'#c9b18a'):c.kind==='road'?c.island.colors[2]:centralBeach(x,y)?'#e6cc98':c.island.colors[0]):pierPart(x,y)==='pier'?'#bd9867':arterialRoad(x,y)?'#c9b489':starterChartGround(x,y)|| (m===6?trenchSurfaceColors[trenchDepth(x,y)]:height>=10?'#aaa89b':height>=5?'#898a78':height>0?'#819161':palmCell(x,y)?'#557e53':m===1&&beachBand(x,y)?'#e6cc98':colors[m]);ink.fillRect(x,y,1,1);}
   function reset(token,mask){
-    save();key=token?"mpf-chart-v6-"+token:"";last=-1;dirty=false;
+    save();active=null;previous=null;span=72;key=token?"mpf-chart-v6-"+token:"";last=-1;dirty=false;
     seen=new Uint8Array(GRID*GRID/8);ink.fillStyle=FOG;ink.fillRect(0,0,GRID,GRID);
     if(!key)return;
     try{
@@ -113,7 +115,25 @@ export function harborChart(mini,chart,storage){
     for(const s of sightings)if(s.active)dot(s.x,s.y,s.hunt.species>=52?'#f6d77d':'#d5a6f0',7,'#4e375c');
     for(const s of fields)dot(s.x,s.y,s.survey?'#f0c878':s.secret?'#ceaff2':s.frenzy?'#f2d37b':'#9adacd',s.survey?6:s.frenzy?7:5,'#375763',!!s.survey);
     for(const p of peers.values())dot(p.x,p.y,(p.flags&3)===layer?'#91dfd2':'#7fa8b0',3,'#244a50');
-    if(goal&&known(goal.x,goal.y)){
+    for(const site of grounds){
+      let [u,z]=pos(site.x,site.y);u=Math.round(u);z=Math.round(z);
+      if(u<-10||z<-10||u>canvas.width+10||z>canvas.height+10)continue;
+      pen.fillStyle='#18363b';pen.fillRect(u-5,z-5,11,11);pen.fillStyle=site.color;
+      if(site===grounds[0]){pen.fillRect(u-3,z-3,6,7);pen.fillStyle='#18363b';pen.fillRect(u-1,z-3,5,5);}
+      else if(site===grounds[1]){pen.fillRect(u-3,z-3,2,7);pen.fillRect(u+2,z-3,2,7);}
+      else {pen.fillRect(u-3,z-3,1,8);pen.fillRect(u-2,z-3,6,2);pen.fillRect(u-2,z-1,3,2);}
+      if(canvas===chart&&pen.fillText){
+        const w=site.name.length*6+8,l=clamp(u,w/2,canvas.width-w/2);
+        pen.fillStyle='#18363b';pen.fillRect(l-w/2,z+9,w,15);
+        pen.textAlign='center';pen.font='bold 10px monospace';pen.fillStyle=site.color;pen.fillText(site.name,l,z+20);
+      }
+    }
+    if(active){
+      const [u,z]=pos(active.x,active.y),r=active.radius/CELL*scale;
+      if(pen.arc){pen.beginPath();pen.arc(u,z,r,0,Math.PI*2);pen.strokeStyle='#ffe6ab';pen.stroke();}
+      dot(active.x,active.y,'#ffe6ab',3,'#18363b',true);
+    }
+    if(goal&&(goal===active||known(goal.x,goal.y))){
       const [px,py]=pos(goal.x,goal.y);
       if(px>=5&&px<canvas.width-5&&py>=5&&py<canvas.height-5){
         dot(goal.x,goal.y,'#f1c67e',5,'#654f3c');
@@ -141,7 +161,13 @@ export function harborChart(mini,chart,storage){
   chart.addEventListener("wheel",e=>{e.preventDefault();zoom(e.deltaY<0?.8:1.25);},{passive:false});
   window.addEventListener("pagehide",save);
   reset(null);
-  return {reset,discover,save,pan,zoom,recenter(x,y){centerX=x/CELL;centerY=y/CELL;},
+  return {reset,discover,save,pan,zoom,
+    event(point){active=point;},
+    overview(){
+      if(previous){[centerX,centerY,span]=previous;previous=null;return false;}
+      previous=[centerX,centerY,span];centerX=185;centerY=191;span=280;return true;
+    },
+    recenter(x,y){if(previous)span=previous[2];previous=null;centerX=x/CELL;centerY=y/CELL;},
     render(x,y,peers,goal,expanded,layer=0,sightings=[],fields=[]){
       draw(mini,view(mini,x/CELL,y/CELL,30),x,y,peers,goal,layer,sightings,fields);
       if(expanded){draw(chart,view(chart,centerX,centerY,span),x,y,peers,goal,layer,sightings,fields);const label=document.getElementById('chart-scale');if(label)label.textContent=Math.round(span*CELL).toLocaleString()+' units across';}

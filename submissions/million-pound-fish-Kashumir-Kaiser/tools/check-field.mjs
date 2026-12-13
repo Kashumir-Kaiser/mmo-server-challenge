@@ -1,9 +1,10 @@
+import {visualTerrainMask as appearance} from '../web/world-layout.js';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {FIELD_GROUNDS,groundPosition,groundKnown,groundEligible,groundNear,secretCatchChance,migrationView,migrationNear,migrationViews,fieldMarkers,fieldHint,paintField} from '../web/field-ui.js';
 import {centralWaterRegion} from '../web/central-islands.js';
 import {speciesById,isDiscovered} from '../web/fish-visuals.js';
-const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trimEnd().split('\n').slice(2);
+const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trimEnd().split('\n').slice(2).map((row,y)=>Array.from(row,(v,x)=>appearance(parseInt(v,16),x,y).toString(16).toUpperCase()).join(''));
 const inv={boat:true,blank:4},record={rank:8,school_xp:[150,150,150,150]};
 for(const g of FIELD_GROUNDS){
  const p=groundPosition(g),start=(4800-g.offset)%4800;

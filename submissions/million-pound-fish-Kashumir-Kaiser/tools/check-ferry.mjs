@@ -1,3 +1,4 @@
+import {travelAt} from '../web/grounds.js';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createFerryNavigator,planFerryRoute,ferryDistance} from '../web/ferry-route.js';
@@ -7,7 +8,7 @@ const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim()
 const mask=(x,y)=>parseInt(rows[y]?.[x]??'0',16);
 const starts=[{...STARTER_CAPTAIN,layer:0}];
 const goals=[starts[0],...CENTRAL_ISLANDS.map(i=>({...centralPort(i),layer:3}))];
-const legal=(x,y,layer)=>Boolean(mask(Math.min(399,Math.floor(x/25)),Math.min(399,Math.floor(y/25)))&(1<<layer));
+const legal=(x,y,layer)=>Boolean(mask(Math.min(399,Math.floor(x/25)),Math.min(399,Math.floor(y/25)))&1);
 const f=Math.fround;
 function step(state,c){
  if(c.kind==='layer'){assert(legal(state.x,state.y,c.layer));state.layer=c.layer;return;}
@@ -25,7 +26,7 @@ function simulate(from,goal){
  for(tick=0;tick<7000;tick++){
   const c=nav.next(state);if(c.kind==='arrived')break;
   assert.notEqual(c.kind,'blocked');
-  const before={...state};step(state,c);
+  const before={...state};assert.equal(c.kind,'move');step(state,c);state.layer=travelAt(state.x,state.y);
   assert(legal(state.x,state.y,state.layer));assert(Math.hypot(state.x-before.x,state.y-before.y)<=5.002);
  }
  assert(tick<7000,'Route stalled');assert.equal(state.layer,goal.layer);assert(Math.hypot(state.x-goal.x,state.y-goal.y)<=26);
@@ -34,5 +35,5 @@ function simulate(from,goal){
 for(const from of [...starts,...goals.slice(1)])for(const goal of goals)if(from!==goal)simulate(from,goal);
 for(const goal of goals){simulate({x:5000,y:4500,layer:1},goal);}
 assert.equal(planFerryRoute(mask,{x:1050,y:1050,layer:2},goals[0]),null);
-assert.equal(planFerryRoute(mask,{x:5000,y:4500,layer:0},goals[0]),null);
+assert(planFerryRoute(mask,{x:5000,y:4500,layer:0},goals[0]));
 console.log(count+' physical crossings/resumptions passed; longest '+(longest/20).toFixed(2)+'s simulated, with no network latency.');

@@ -404,7 +404,7 @@ mod tests{
                 "underwater terrain mismatch at cell ({cx},{cy})");
             if practice{
                 assert_eq!(zone,None,"practice reef must not grant a fish pool");
-                assert!(map.allowed_at(x,y,1),"practice reef must allow surfacing");
+                assert!(map.allowed_at(x,y,0),"practice reef must allow surfacing");
                 practice_count+=1;
             }
             if let Some(z)=zone{counts[z as usize]+=1;}
@@ -599,7 +599,7 @@ mod tests{
         for i in crate::harbor::islands(){
             let x=(i.cx+i.edge+9) as f32*25.+12.5;let y=i.cy as f32*25.+12.5;
             for dx in [-75.,0.,75.]{
-                assert!(map.allowed_at(x+dx,y,1));assert!(regional_shoal(x+dx,y,1));
+                assert!(map.allowed_at(x+dx,y,0));assert!(regional_shoal(x+dx,y,1));
                 assert_eq!(crate::quest::region(x+dx,y,1),Some(i.id));
                 assert!(!regional_shoal(x+dx,y,3));
             }

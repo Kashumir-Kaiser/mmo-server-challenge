@@ -1,3 +1,4 @@
+import {visualTerrainMask as appearance} from '../web/world-layout.js';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import species from '../web/species.json' with {type:'json'};
@@ -13,7 +14,7 @@ import collections from '../web/collections.json' with {type:'json'};
 import islands from '../web/central-islands.json' with {type:'json'};
 import depths from '../web/depths.json' with {type:'json'};
 import conditions from '../web/conditions.json' with {type:'json'};
-const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trimEnd().split('\n').slice(2);
+const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trimEnd().split('\n').slice(2).map((row,y)=>Array.from(row,(v,x)=>appearance(parseInt(v,16),x,y).toString(16).toUpperCase()).join(''));
 assert(species.length>=50&&species.length<=60);
 assert.equal(species.length,progression.species_xp.length);
 assert.equal(species.length,progression.mastery.species_credit.length);

@@ -171,6 +171,22 @@ impl TerrainMap {
         if self.is_hot((r0 * g + c0) as usize) {
             return (x, y);
         }
+        // Sparse fishing grounds. Keep row-major tie order and exactly the
+        // same rounded f64 distance as the reference search. Check identity
+        // before reusing the list, since callers can supply arbitrary maps.
+        if self.hot==2 && self.grid==400 {
+            static FISH:std::sync::OnceLock<(Vec<u8>,Vec<usize>)>=std::sync::OnceLock::new();
+            let (cells,eligible)=FISH.get_or_init(||(self.cells.clone(),(0..self.cells.len()).filter(|&i|self.is_hot(i)).collect()));
+            if cells==&self.cells && eligible.len()<=256 && !eligible.is_empty(){
+                let mut best=(f64::INFINITY,x,y);
+                for &i in eligible{
+                    let (u,v)=(((i%400) as f64+0.5)*cs,((i/400) as f64+0.5)*cs);
+                    let d=((u-x).powi(2)+(v-y).powi(2)).sqrt();
+                    if d<best.0 {best=(d,u,v);}
+                }
+                return (best.1,best.2)
+            }
+        }
         let mut best: Option<(f64, usize)> = None;
         for ring in 1..g {
             // every cell of this ring is at least (ring - 0.5) cells from the point

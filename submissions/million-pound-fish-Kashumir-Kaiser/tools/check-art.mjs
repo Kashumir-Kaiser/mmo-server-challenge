@@ -43,7 +43,7 @@ const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return visualTer
 const village=JSON.parse(readFileSync(new URL('../web/village.json',import.meta.url),'utf8'));
 for(const [x,y,kind] of STARTER_TOWN.props){
  if(kind==='lamp'){assert.equal(mask(x,y),1);assert(!arterialRoad(x,y));assert([[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy])=>arterialRoad(x+dx,y+dy)));}
- if(kind==='home'||kind==='cottage'){assert.equal(mask(x,y),0);assert(arterialRoad(x,y+1));}
+ if(kind==='home'||kind==='cottage'){assert.equal(mask(x,y),1);assert(arterialRoad(x,y+1));}
 }
 const iconPixels={pack:[],crew:[],"skill-tree":[]};
 paintIcons(id=>({querySelector:()=>({getContext:()=>({fillRect(x,y,w,h){iconPixels[id].push([x,y,w,h]);}})})}));
@@ -189,7 +189,7 @@ assert(new Set(veg.all.filter(p=>p.forest).map(p=>p.variant)).size===3);
 const sizes=new Set(veg.all.map(p=>p.w+':'+p.h));assert(sizes.size>12);
 const crossed=new Map();
 for(const [k,items] of veg.bins)for(const p of items){
- assert.equal(mask(p.cellX,p.cellY),0,'Solid tree on walkable ground');
+ assert.equal(mask(p.cellX,p.cellY),p.kind==='schooltree'?8:1,'Canopy rooted in dry land');
  assert(p.rootX>=0&&p.rootX<32&&p.rootY>=0&&p.rootY<32);
  const cx=k%64,cy=Math.floor(k/64),root=veg.all[p.vegetationId];
  assert.equal(p.x+cx*256,root.x);assert.equal(p.y+cy*256,root.y);
@@ -466,11 +466,11 @@ for(const [offset,name] of [[33,'Sunlit shelf'],[21,'Kelp gardens'],[13,'Twiligh
 // Natural feature rendering uses actual blocked summit and palm cells.
 let foundPalm=false,foundPeak=false,foundBeach=false;
 for(let y=244;y<=398;y++)for(let x=254;x<=394;x++){
-  if(!foundPalm&&palmCell(x,y)){assert.equal(mask(x,y),0);const items=a.world(0,(x+.5)*25,(y+.5)*25,0,true,DAY_MS*.5);assert(items.some(i=>i.kind==='palm'));foundPalm=true;}
+  if(!foundPalm&&palmCell(x,y)){assert.equal(mask(x,y),1);const items=a.world(0,(x+.5)*25,(y+.5)*25,0,true,DAY_MS*.5);assert(items.some(i=>i.kind==='palm'));foundPalm=true;}
   if(!foundPeak&&ridgeHeight(x,y)>=10){assert.equal(mask(x,y),0);a.world(0,(x+.5)*25,(y+.5)*25,0);foundPeak=true;}
   if(!foundBeach&&beachBand(x,y)===4&&mask(x,y)===1){a.world(0,(x+.5)*25,(y+.5)*25,0);foundBeach=true;}
 }
-assert(foundPalm&&foundPeak&&foundBeach);
+assert(foundPalm&&!foundPeak&&foundBeach);
 // Phase-specific boss pose, actor/line, sprite, and extended confirmed landing.
 for(let stage=0;stage<5;stage++)for(let layer=0;layer<4;layer++)for(let t=0;t<5000;t+=71){
   const pose=a.fishingPose(t+CAST_MS,1000000,t+CAST_MS,layer,t,stage,t);
@@ -537,11 +537,10 @@ assert.deepEqual(actual,rasterizeShadowChunk(duplicate,1,0,sun),'No stacked opac
 const boundaryPlan={...isolated,bins:new Map([[0,[{...tall,x:230}]],[1,[{...tall,x:230}]]])};
 const west=rasterizeShadowChunk(boundaryPlan,0,0,sun),east=rasterizeShadowChunk(boundaryPlan,1,0,sun);
 assert(west.some((n,i)=>i%4===0&&n+west[i+2]===256));assert(east.some((n,i)=>i%4===0&&n===0));
-const shadowPlan=createShadowPlan({vegetation:veg.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt});
+const shadowPlan=createShadowPlan({vegetation:veg.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock:()=>false,cottageLook,masterHomeAt});
 const shadowKinds=new Set(shadowPlan.all.map(c=>c.kind));
-for(const k of ['tree','palm','schooltree','house','pole','cliff','sea'])assert(shadowKinds.has(k),'Missing shadow caster '+k);
-for(const c of shadowPlan.all)if(c.kind==='cliff'||c.kind==='sea')assert.equal(mask(Math.floor(c.x/32),Math.floor(c.y/32)),0);
-for(const kind of ['cliff','sea']){const h=shadowPlan.all.filter(c=>c.kind===kind).map(c=>c.h);assert(Math.max(...h)>Math.min(...h),'Relief heights must vary');}
+for(const k of ['tree','palm','schooltree','house','pole'])assert(shadowKinds.has(k),'Missing shadow caster '+k);
+assert(!shadowKinds.has('cliff')&&!shadowKinds.has('sea'),'No phantom obstacle shadows');
 const shadowChunk={shadowPhase:-1},shadowCalls=[];
 const shadowContext={globalAlpha:.8,fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger));assert(w>0&&h>0);assert.equal(this.globalAlpha,.8*sun.alpha);shadowCalls.push([x,y,w,h]);}};
 paintShadowChunk(shadowContext,shadowChunk,isolated,1,0,0,0,sun);

@@ -8,9 +8,9 @@ const {x,y}=STARTER_HEAD;
 assert(atVillageHead(x,y,0));assert(atVillageHead(x+44,y,0));assert(!atVillageHead(x+44.1,y,0));assert(!atVillageHead(x,y,1));
 assert(!atVillageHead(x-625,y,0));assert(!atVillageHead(x,y+625,0));
 for(const row of [STARTER_TOWN.fishingRow,STARTER_TOWN.ferryRow]){
- assert.equal(terrain[row][392],'3');assert.equal(terrain[row+1][392],'3');
+ assert.equal(terrain[row][392],'1');assert.equal(terrain[row+1][392],'1');
  assert.equal(castAvailability(9812.5,(row+.5)*25,0),'ready');
- assert.equal(castAvailability(9812.5,(row+1.5)*25,0),'ready');
+ assert.equal(castAvailability(9812.5,(row+1.5)*25,0),'location');
  assert.equal(castAvailability(9812.5,(row+1.5)*25,1),'ready');
 }
 assert.equal(castAvailability(STARTER_CAPTAIN.x,STARTER_CAPTAIN.y,0),coastalFishingAt(STARTER_CAPTAIN.x,STARTER_CAPTAIN.y,0)?'ready':'location');
@@ -29,7 +29,7 @@ function checkConnectivity(mask){
   assert.equal(queue.length,allowed,"All allowed cell/layer pairs reachable");
   return allowed;
 }
-console.log('Connected free layers: '+checkConnectivity(0xB)+'; all layers: '+checkConnectivity(0xF));
+console.log('Connected free layers: '+checkConnectivity(3)+'; all layers: '+checkConnectivity(0xF));
 assert.equal(STARTER_SECTORS.length,12);
 assert(!atVillageHead(1250+537.5,1250+687.5,0));
 assert.equal(castAvailability(1250+812.5,1250+612.5,0),'location');

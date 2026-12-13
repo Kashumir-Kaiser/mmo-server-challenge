@@ -52,7 +52,12 @@ function check(name,bounds,land,height,band,grass,maxBand,theme){
    }
   }
  }
- assert(edges>0&&count>0);assert(newSum<oldSum*.60,name+' must reduce material seams');
+ if(!edges){
+   assert.equal(count,0);
+   for(let y=bounds.top;y<=bounds.bottom;y++)for(let x=bounds.left;x<=bounds.right;x++)if(land(x,y))assert.equal(height(x,y),0);
+   return;
+ }
+ assert(count>0);assert(newSum<oldSum*.60,name+' must reduce material seams');
  assert(newHard<oldHard,name+' must remove harsh material transitions');
  results.push({name,edges,samples:count,before:Math.round(oldSum/count*100)/100,after:Math.round(newSum/count*100)/100,oldHard,newHard});
 }

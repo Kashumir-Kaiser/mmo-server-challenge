@@ -24,5 +24,5 @@ for(const s of STARTER_TOWN.settlements){
  const p=cellCenter(s.head);assert.equal(guide.route(p.x,p.y,'head').steps,0);
  for(const c of s.spawns){const p=cellCenter(c);assert(guide.route(p.x,p.y,'head').steps<=8);}
 }
-assert.equal(guide.route(-1,0,'head'),null);assert.equal(guide.route(NaN,0,'head'),null);assert.equal(guide.route(0,0,'head'),null);
+assert.equal(guide.route(-1,0,'head'),null);assert.equal(guide.route(NaN,0,'head'),null);assert(guide.route(0,0,'head').steps>0);
 console.log('Starter guidance: '+checked+' valid cell/objective pairs, one shared terrain scan.');

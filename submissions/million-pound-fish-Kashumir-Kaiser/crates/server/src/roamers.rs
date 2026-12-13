@@ -68,7 +68,7 @@ mod tests{
                 let s=sighting(h,start+leg*900).unwrap();
                 assert!(near(s,s.x,s.y,1)&&!near(s,s.x,s.y,2));
                 for(dx,dy)in [(0.,0.),(50.,0.),(-50.,0.),(0.,50.),(0.,-50.)]{
-                    assert!(map.allowed_at(s.x+dx,s.y+dy,1));
+                    assert!(map.allowed_at(s.x+dx,s.y+dy,0));
                     assert_eq!(crate::quest::region(s.x+dx,s.y+dy,1),Some(h.region));
                 }
                 let next=sighting(h,start+leg*900+899).unwrap();

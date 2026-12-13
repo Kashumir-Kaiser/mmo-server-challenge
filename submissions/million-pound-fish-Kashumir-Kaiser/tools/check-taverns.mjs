@@ -1,3 +1,4 @@
+import {visualTerrainMask as appearance} from '../web/world-layout.js';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {INNS,INN_CHAPTERS,RELATIONSHIPS,favorState,innPosition,innNear,innWindow,validInnBoard,chartState,mealState,innRumor,innReport,surveyTarget,createTavernUI} from '../web/tavern-ui.js';
@@ -5,7 +6,7 @@ import {FIELD_GROUNDS,fieldMarkers} from '../web/field-ui.js';
 import {supplyById} from '../web/supplies-ui.js';
 import town from '../web/starter-town.json' with {type:'json'};
 import islands from '../web/central-islands.json' with {type:'json'};
-const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trimEnd().split('\n').slice(2);
+const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trimEnd().split('\n').slice(2).map((row,y)=>Array.from(row,(v,x)=>appearance(parseInt(v,16),x,y).toString(16).toUpperCase()).join(''));
 const m={boat:true,cash:500,kit:[0,[],0,8]},stock={stock:Array(10).fill(0),bait:0,revision:7};
 const board=(inn,request,window=0,other={})=>({inn,request,window,standing:3,charts:0,grounds:0,served:false,favor:[0,7,0,0],...other});
 assert.equal(INNS.length,7);assert.equal(INN_CHAPTERS.length,5);assert.equal(RELATIONSHIPS.length,4);

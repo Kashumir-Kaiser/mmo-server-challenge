@@ -7,14 +7,7 @@ const cells=new Map(),shapes=new Uint8Array(GRID*GRID);
 const inside=(x,y)=>x>=0&&x<GRID&&y>=0&&y<GRID;
 export function centralShape(x,y){return inside(x,y)?shapes[key(x,y)]:0;}
 export const centralHeight=(x,y)=>centralCell(x,y)?.height??0;
-function height(i,dx,dy){
-  let h=0;
-  for(const [x,y,rx,ry] of i.ridge){
-    const a=rx*rx,b=ry*ry,f=a*b,r=f-(dx-x)**2*b-(dy-y)**2*a;
-    if(r>0)h=Math.max(h,Math.floor(12*r/f));
-  }
-  return h;
-}
+function height(){return 0;}
 for(const i of islandData){
   const roads=new Set(i.roads.map(([x,y])=>key(x+i.cx,y+i.cy)));
   const plots=new Map(i.plots.map(([x,y,j])=>[key(x+i.cx,y+i.cy),j])),trees=new Set(i.trees.map(([x,y])=>key(x+i.cx,y+i.cy))),features=new Map((i.features??[]).map(([x,y,k])=>[key(x+i.cx,y+i.cy),k]));
@@ -27,7 +20,7 @@ for(const i of islandData){
         if(!inside(x,y)||shapes[k])throw Error('Invalid central island bounds or overlap');
         shapes[k]=i.id;
         const kind=plots.has(k)?'home':trees.has(k)?'tree':features.has(k)?'feature':roads.has(k)?'road':h>=10?'rock':'land';
-        cells.set(k,{island:i,kind,job:plots.get(k),feature:features.get(k),height:h,plaza,mask:['home','tree','rock','feature'].includes(kind)?0:8});
+        cells.set(k,{island:i,kind,job:plots.get(k),feature:features.get(k),height:h,plaza,mask:8});
       }
     }
   }

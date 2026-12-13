@@ -83,6 +83,24 @@ impl Bounds {
         else{Class::Mixed}
     }
 }
+// Store four historical and two current two-bit classifications in one word.
+// An inconclusive interval ALWAYS re-enters the point-versus-run kernel.
+#[inline]
+fn group_class(a:Bounds,b:Bounds,len:usize,r2:f32)->u16{
+    if a.count==0||b.count==0{return 1}
+    let axis=|lo:f32,hi:f32,u:f32,v:f32|{
+        let far=(lo-v).abs().max((hi-u).abs());
+        let near=(lo-v).max(u-hi).max(0.);
+        (near*near,far*far)
+    };
+    let (x,u)=axis(a.min_x,a.max_x,b.min_x,b.max_x);
+    let (y,v)=axis(a.min_y,a.max_y,b.min_y,b.max_y);
+    if x+y>r2+0.125{1}else if b.count==len&&u+v<r2-0.125{2}else{0}
+}
+#[inline]
+fn shared_class(bits:u16,b:Bounds,x:f32,y:f32,r2:f32,len:usize)->Class{
+    match bits&3{1=>Class::Outside,2=>Class::Full,_=>b.class(x,y,r2,len)}
+}
 struct CellRun {
     col:usize,start:usize,end:usize,
     now:Bounds,old:[Bounds;AGES],
@@ -96,6 +114,8 @@ pub(super) struct SurveyGrid {
     frames:[Frame;HISTORY],
     aligned:[Aligned;AGES],
     cells:Vec<CellRun>,
+    plans:Vec<u16>,
+    owners:Vec<usize>,
     row_starts:Vec<usize>,
     // Direct authoritative slot lookup; the row identity is checked by
     // the viewer before the index is trusted.
@@ -123,7 +143,7 @@ impl Default for SurveyGrid {
 impl SurveyGrid {
     pub(super) fn new(enabled:bool)->Self{
         Self{enabled,tick:None,layout_epoch:None,cursor:0,frames:Default::default(),aligned:Default::default(),
-            cells:Vec::new(),row_starts:Vec::new(),slot_rows:Vec::new(),recent_ids:HashMap::new(),
+            plans:Vec::new(),owners:Vec::new(),cells:Vec::new(),row_starts:Vec::new(),slot_rows:Vec::new(),recent_ids:HashMap::new(),
             retirement_ticks:[None;HISTORY],retirements:std::array::from_fn(|_|Vec::new())}
     }
     pub(super) fn enabled(&self)->bool{self.enabled}
@@ -252,6 +272,28 @@ impl SurveyGrid {
         }
         self.row_starts[SIDE]=self.cells.len();
         debug_assert_eq!(row,n);
+        // Allocate at most 128 dense-source windows (56.25 KiB), indexed
+        // by the viewer's actual row. No snapshot survives a publication.
+        self.owners.clear();self.owners.resize(n,usize::MAX);self.plans.clear();
+        for y in 0..SIDE{
+            for a in &self.cells[self.row_starts[y]..self.row_starts[y+1]]{
+                if a.end-a.start<32||self.plans.len()>=128*225{continue}
+                let start=self.plans.len();
+                self.plans.resize(start+225,0);
+                self.owners[a.start..a.end].fill(start+112);
+                for r in y.saturating_sub(7)..=(y+7).min(SIDE-1){
+                    let row=&self.cells[self.row_starts[r]..self.row_starts[r+1]];
+                    let lo=row.partition_point(|b|b.col+7<a.col);
+                    for b in &row[lo..]{
+                        if b.col>a.col+7{break}
+                        let len=b.end-b.start;
+                        let mut bits=group_class(a.now,b.now,len,NEAR2)|(group_class(a.now,b.now,len,FULL2)<<2);
+                        for k in 0..AGES{bits|=group_class(a.old[k],b.old[k],len,FULL2)<<(4+2*k);}
+                        self.plans[start+(r+7-y)*15+b.col+7-a.col]=bits;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -383,6 +425,8 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
     }
     let y0=before.map_or(now.ly,|w|w.ly.min(now.ly)) as usize;
     let y1=before.map_or(now.hy,|w|w.hy.max(now.hy)) as usize;
+    let plan=g.owners[own];
+    let key=grid.keys[own] as usize;
     let mut candidates=0usize;
     for y in y0..=y1{
             let Some((lo,hi))=union_columns(now,before,y)else{continue;};
@@ -391,13 +435,16 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
             let b=row.partition_point(|c|c.col<=hi);
             for c in &row[a..b]{
                 let len=c.end-c.start;
-                let curr=c.now.class(p.x,p.y,r2,len);
+                let bits=if plan!=usize::MAX&&y.abs_diff(key/SIDE)<=7&&c.col.abs_diff(key%SIDE)<=7{
+                    g.plans[plan+y*15+c.col-(key/SIDE*15+key%SIDE)]
+                }else{0};
+                let curr=shared_class(bits>>if survey{2}else{0},c.now,p.x,p.y,r2,len);
                 if !survey&&curr==Class::Outside{continue;}
                 let prev=prior.map_or(Class::Outside,|(age,center,_)|{
                     let bounds=c.old[age];
                     if near_known{
                         if bounds.count==len{Class::Full}else if bounds.count==0{Class::Outside}else{Class::Mixed}
-                    }else{bounds.class(center.x,center.y,FULL2,len)}
+                    }else{shared_class(bits>>(4+age*2),bounds,center.x,center.y,FULL2,len)}
                 });
                 if curr==Class::Outside&&prev==Class::Outside{continue;}
                 candidates+=len;

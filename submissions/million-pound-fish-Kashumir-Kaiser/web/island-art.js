@@ -48,7 +48,7 @@ export function paintBeach(g,sx,sy,x,y,h,band,bandAt=beachBand,landAt=mainland,g
   }
  }
  // Subtle grain and shell marks follow the same opacity field.
- detail=.40;
+ detail=.24;
  for(let i=0;i<12;i++){
   const k=islandHash(x*17+i,y*11),u=2+k%28,v=2+(k>>>9)%28,t=material(u,v),base=p[Math.round(t*32)];
   if(t>.75&&i%3===0){r(u,v,2,1,islandMix(base,'#718451',.35),t);r(u+1,v-1,1,2,islandMix(base,'#a4ae73',.45),t);}
@@ -56,7 +56,7 @@ export function paintBeach(g,sx,sy,x,y,h,band,bandAt=beachBand,landAt=mainland,g
  }
  if(band===1&&h%7===0){
   const u=6+h%18,v=6+(h>>>8)%18;
-  detail=.45*alpha(material(u,v));
+  detail=.18*alpha(material(u,v));
   if(h%2){r(u,v,5,3,'#d3ac86');r(u+1,v-1,3,1,'#fff0cb');r(u+1,v+1,1,2,'#b48c6a');r(u+3,v,1,2,'#e6cfac');}
   else {r(u-2,v,7,2,'#ae8a60');r(u+1,v-2,2,5,'#bd9a6c');r(u,v,2,1,'#ead1a0');}
  }

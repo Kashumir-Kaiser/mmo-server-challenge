@@ -136,3 +136,33 @@ export function drawCrowdCounts(ctx,groups){
     ctx.fillStyle='#f0d59c';ctx.fillText(label,Math.round(x),Math.round(y+17));
   }
 }
+
+// Screen-only selection. At most eight retained boxes, even on a pileup.
+// Stable player order and a preference for last frame avoid label flicker.
+export function nameplates(){
+  let kept=new Set(),next=new Set();
+  const rects=[];
+  return (ctx,crowd,self,party,focus,compact)=>{
+    const {width:w,height:h}=ctx.canvas,cap=compact?3:8;
+    next.clear();rects.length=0;
+    const reserve=(x,y,r,b)=>rects.push({x,y,r,b});
+    reserve(self.x-40,self.y-61,self.x+40,self.y+18);
+    const draw=p=>{
+      const x=Math.round(p.x),y=Math.round(p.y-(p.flags&16?52:p.layer===1?25:30));
+      const half=Math.ceil((Math.min(16,(p.name||'Angler').length)*5+8)/2)+2;
+      if(x-half<0||x+half>w||y<11||y+5>h)return;
+      for(const q of rects)if(x-half<q.r&&x+half>q.x&&y-10<q.b&&y+5>q.y)return;
+      reserve(x-half,y-10,x+half,y+5);next.add(p.id);drawPlayerLabel(ctx,p.name,x,y);
+    };
+    for(let pass=0;pass<4&&next.size<cap;pass++){
+      for(const p of crowd.display){
+        if(next.size>=cap)break;
+        const rank=p.id===focus||((p.flags>>2)&3)?0:party.has(p.id)?1:kept.has(p.id)?2:3;
+        if(pass===rank)draw(p);
+      }
+    }
+    const temp=kept;kept=next;next=temp;
+    let count=0;for(const q of crowd.overflow)count+=q.count;
+    return count;
+  };
+}

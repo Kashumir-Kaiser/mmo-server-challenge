@@ -1,6 +1,7 @@
-//! Port-owned synchronous fanout. Each UDP port is an indivisible job;
-//! one worker processes its viewers and flushes that port before taking
-//! another job. Cost-bounded planning and whole-port stealing preserve
+//! Port-owned synchronous fanout. Default jobs are whole ports.
+//! One worker processes its viewers and flushes that port before taking
+//! another job. Explicit weighted cut points fence the six-worker variant.
+//! Cost-bounded planning and whole-port stealing preserve
 //! exactly-once viewer ownership, independent of visibility membership.
 use super::{add_totals,AffineTiles,Player};
 use crate::view::View;
@@ -183,6 +184,7 @@ fn bounded_configured()->bool{
 
 #[derive(Default)]
 pub(super) struct PortPhase{
+    active_limit:usize,
     ports:Vec<Vec<usize>>,
     locations:Vec<Option<(usize,usize)>>,
     weights:Vec<[u64;4]>,
@@ -382,6 +384,89 @@ impl PortPhase{
         self.reset_observation();
         true
     }
+    // Four late fragments, each with exactly one predecessor. Reject the
+    // split unless actual phase-weighted prefix cuts improve the whole plan.
+    pub(super) fn split_six(&self,views:&[View],tick:u32)->Option<[usize;4]>{
+        if self.order.len()!=16||self.registered<1024{return None}
+        let phase=tick as usize%4;
+        let cost=|rank:usize|self.weights[self.order[rank]][phase];
+        let mut load=[0u128;6];let mut cuts=[0usize;4];
+        for i in 0..12{load[i/2]+=cost(i) as u128;}
+        let mut weights=[0u64;16];
+        for i in 0..16{weights[i]=cost(i);}
+        weights.sort_unstable_by(|a,b|b.cmp(a));
+        let whole=bounded_assignment(&weights,6,128).makespan;
+        for i in 0..4{
+            let slots=&self.ports[self.order[12+i]];
+            let sum=cost(12+i);
+            if slots.len()<3{return None}
+            let mut prefix=0;
+            for (j,&slot) in slots.iter().enumerate(){
+                prefix+=views[slot].port_work_contributions()[phase];
+                if prefix>=sum/3{cuts[i]=j+1;break}
+            }
+            if cuts[i]==0||cuts[i]>=slots.len()||prefix>sum{return None}
+            load[4+i/2]+=prefix as u128;load[i]+=(sum-prefix) as u128;
+        }
+        (load.into_iter().max()?*100<whole*96).then_some(cuts)
+    }
+    pub(super) fn run_six<F,H,G>(&mut self,views:&mut[View],tick:u32,cuts:[usize;4],
+        process:&F,flush:&H,finish:&G)->(u64,usize)
+    where F:Fn(usize,&mut View)->(u64,usize)+Sync,H:Fn(usize)+Sync,G:Fn()+Sync{
+        assert!(rayon::current_num_threads()>=6);
+        let tiles=AffineTiles::new(views);
+        let phase=tick as usize%4;
+        let hand:[AtomicUsize;4]=Default::default();
+        let part=|rank:usize,start:usize,end:usize,worker:usize|{
+            let port=self.order[rank];
+            let mut total=(0,0);
+            let mut cost=0u64;
+            for &slot in &self.ports[port][start..end]{
+                // SAFETY: ports are disjoint and split intervals are
+                // half-open, exhaustive and claimed exactly once.
+                total=add_totals(total,unsafe{tiles.visit(slot,1,process)});
+                cost+=unsafe{tiles.port_cost(slot,phase)};
+                let _=unsafe{tiles.take_port_work_delta(slot)};
+            }
+            flush(port);
+            self.actual_owner[port].store(worker,Ordering::Relaxed);
+            self.observed[port].fetch_add(cost,Ordering::Relaxed);
+            total
+        };
+        let len=|rank:usize|self.ports[self.order[rank]].len();
+        let mut total=rayon::broadcast(|ctx|{
+            let w=ctx.index();let mut t=(0,0);
+            if w>=6{return t}
+            if w>=4{
+                for i in (w-4)*2..(w-4)*2+2{
+                    t=add_totals(t,part(12+i,0,cuts[i],w));
+                    hand[i].store(1,Ordering::Release);
+                }
+            }
+            for r in w*2..w*2+2{t=add_totals(t,part(r,0,len(r),w));}
+            if w<4&&hand[w].load(Ordering::Acquire)==1{
+                t=add_totals(t,part(12+w,cuts[w],len(12+w),w));
+                hand[w].store(2,Ordering::Release);
+            }
+            finish();t
+        }).into_iter().fold((0,0),add_totals);
+        // Never spin waiting on a descheduled producer. The first join
+        // proves all missing suffixes are ready for exclusive transfer.
+        if hand.iter().any(|a|a.load(Ordering::Acquire)!=2){
+            let rest=rayon::broadcast(|ctx|{
+                let i=ctx.index();
+                if i>=4||hand[i].load(Ordering::Acquire)==2{return (0,0)}
+                let t=part(12+i,cuts[i],len(12+i),i);finish();t
+            }).into_iter().fold((0,0),add_totals);
+            total=add_totals(total,rest);
+        }
+        for &port in &self.order{
+            self.weights[port][phase]=self.observed[port].load(Ordering::Relaxed);
+            self.elapsed_tick[port][phase]=None;
+        }
+        total
+    }
+    pub(super) fn cap(&mut self,limit:usize){self.active_limit=limit;}
     pub(super) fn run<F,H,G>(&mut self,views:&mut[View],tick:u32,process:&F,flush_port:&H,finish:&G)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,H:Fn(usize)+Sync,G:Fn()+Sync{
         let tiles=AffineTiles::new(views);
@@ -401,9 +486,13 @@ impl PortPhase{
         let observed=&self.observed;
         let observed_variable=&self.observed_variable;
         let elapsed_observed=&self.elapsed_observed;
+        let limit=std::mem::take(&mut self.active_limit);
         let use_elapsed=measured();
+        #[cfg(target_os="linux")]
+        let use_elapsed=use_elapsed&&!crate::udp::port_queue::active();
         let totals=rayon::broadcast(|ctx|{
             let mut total=(0,0);
+            if limit!=0&&ctx.index()>=limit{return total;}
             let home=assignment.and_then(|plan|plan.homes.get(ctx.index())).copied().unwrap_or(0);
             loop{
                 let job=if assignment.is_some(){
@@ -423,8 +512,7 @@ impl PortPhase{
                     // Port ownership publishes the sampled total below;
                     // do not leave a per-view delta for a later mode.
                     let _=unsafe{tiles.take_port_work_delta(slot)};
-                    work=work.saturating_add(64u64.saturating_add(one.1 as u64)
-                        .saturating_add(one.0/32).min(u32::MAX as u64));
+                    work=work.saturating_add(unsafe{tiles.port_cost(slot,tick as usize%4)});
                     cost=add_totals(cost,one);
                 }
                 flush_port(port);
@@ -570,6 +658,39 @@ mod tests{
         assert!(!balanced_enough(113,600,6));
         assert!(!balanced_enough(1,1,1));
         assert!(!balanced_enough(0,0,6));
+    }
+    #[test]
+    fn split_handoffs_cover_every_view_once(){
+        use crate::game::World;
+        use crate::net::{ConnShared,Peer};
+        use std::sync::Arc;
+        use tide::map::TerrainMap;
+        let mut world=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut plan=PortPhase::default();
+        for i in 0..1056usize{
+            world.join((i+1) as u32,peer.clone(),format!("P{i}"));
+            plan.join(i,i%16);
+            world.views[i].record_port_work(1,100);
+            plan.apply_work_deltas(1,&[(i%16,world.views[i].take_port_work_delta())]);
+        }
+        let hits:Vec<_>=(0..1056).map(|_|AtomicUsize::new(0)).collect();
+        let flushed:[AtomicUsize;16]=Default::default();
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        pool.install(||{
+            assert!(plan.prepare_adaptive(&world.players,1,6));
+            let cuts=plan.split_six(&world.views,1).unwrap();
+            assert_eq!(cuts,[22;4]);
+            let totals=plan.run_six(&mut world.views,1,cuts,&|i,v|{
+                hits[i].fetch_add(1,Ordering::Relaxed);
+                v.record_port_work(1,100);(1,1)
+            },&|p|{flushed[p].fetch_add(1,Ordering::Relaxed);},&||{});
+            assert_eq!(totals,(1056,1056));
+        });
+        assert!(hits.iter().all(|n|n.load(Ordering::Relaxed)==1));
+        for (r,&p) in plan.order.iter().enumerate(){
+            assert_eq!(flushed[p].load(Ordering::Relaxed),if r>=12{2}else{1});
+        }
     }
     #[test]
     fn adaptive_port_switches_after_skew_and_refreshes_morton_order(){

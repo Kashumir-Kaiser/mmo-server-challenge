@@ -2144,7 +2144,7 @@ impl Grid {
                     if examined>=CANDIDATE_LIMIT{break 'phases;}
                     examined+=1;
                     let Some(p)=players.get(self.slots[i]).and_then(Option::as_ref)else{continue;};
-                    if p.id!=self.ids[i]||p.id==sender||p.layer!=layer{continue;}
+                    if p.id!=self.ids[i]||p.id==sender||p.mode()!=layer{continue;}
                     let d=(p.x-x).powi(2)+(p.y-y).powi(2);
                     if d<=R*R{found.push((d,p.id));}
                 }
@@ -3355,6 +3355,9 @@ impl Grid {
     pub(crate) fn survey_id_retired(&self,id:u32,tick:u32)->bool{self.survey.retired_recently(id,tick)}
     #[cfg(test)]
     pub(crate) fn force_survey(&mut self,on:bool){self.survey=survey::SurveyGrid::new(on);}
+    pub(crate) fn positions(&self)->impl Iterator<Item=(f32,f32)>+'_ {
+        self.xs.iter().copied().zip(self.ys.iter().copied())
+    }
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         if self.survey.enabled(){
             self.survey.prepare(&self.keys,&self.xs,&self.ys,&self.ids,&self.slots,tick,self.layout_epoch);

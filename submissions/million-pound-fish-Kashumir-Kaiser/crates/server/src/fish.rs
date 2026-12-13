@@ -2490,8 +2490,8 @@ impl Fishery {
             #[cfg(feature="devtools")]
             Action::DevSpeed { .. } => { /* consumed by the dev movement handler */ }
             Action::FirstFish { turn_in } => {
-                if !place.village_head() {
-                    return self.notice(id, "Speak to a village head on the village green.");
+                if !place.village_head() && !(place.layer==1&&place.still) {
+                    return self.notice(id, "Stop your skiff to call the fleet guide, or speak to a village head.");
                 }
                 let g = &mut self.accounts.rows[self.tokens.slot(&id)];
                 g.first_fish = match (g.first_fish, turn_in) {
@@ -4824,6 +4824,26 @@ mod tests {
             assert_eq!(game.accounts[&token].check_cursor, ((i + 1) % 4) as usize);
             game.leave(1);
         }
+    }
+
+    #[test]
+    fn fleet_guide_requires_a_stopped_skiff_and_pays_only_once(){
+        let mut game=Fishery::default();
+        let mut rng=SplitMix64(42);
+        let mut place=Place{x:3000.,y:4775.,layer:1,still:false};
+        game.act(1,place,None,Action::FirstFish{turn_in:false},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        assert!(game.accounts[&token].first_fish==FirstFish::Available);
+        place.still=true;
+        game.act(1,place,None,Action::FirstFish{turn_in:false},1,false,&mut rng);
+        assert!(game.accounts[&token].first_fish==FirstFish::Active);
+        game.act(1,place,None,Action::Cast,2,false,&mut rng);
+        let fight=game.fights.get_mut(&1).unwrap();
+        fight.remaining=1;fight.members[0].answer=Some((10,150));
+        game.resolve(1,20,&mut rng);
+        for t in [21,22]{game.act(1,place,None,Action::FirstFish{turn_in:true},t,false,&mut rng);}
+        assert!(game.accounts[&token].first_fish==FirstFish::Complete);
+        assert_eq!(game.accounts[&token].material,1);
     }
 
     #[test]

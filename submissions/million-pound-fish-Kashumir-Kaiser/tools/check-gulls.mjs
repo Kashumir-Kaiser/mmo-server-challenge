@@ -1,9 +1,10 @@
+import {visualTerrainMask as appearance} from '../web/world-layout.js';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createGullPlan,coastalGullPose,visibleCoastalGulls,flightStyle,paintFlightGull,paintRestGull,createGullArt,paintGullSplash,GULL_W,GULL_H,GULL_REST_W,GULL_REST_H} from '../web/gull-art.js';
 import {createVillageGroundPlan} from '../web/village-ground.js';
 import {STARTER_TOWN,beachBand,ridgeHeight,pierPart} from '../web/world-layout.js';
-const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
+const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2).map((row,y)=>Array.from(row,(v,x)=>appearance(parseInt(v,16),x,y).toString(16).toUpperCase()).join(''));
 let reads=0;const mask=(x,y)=>{assert(x>=0&&y>=0&&x<400&&y<400);reads++;return parseInt(rows[y][x],16);};
 const rural=createVillageGroundPlan(STARTER_TOWN,mask,beachBand,ridgeHeight,pierPart),plan=createGullPlan(mask,rural);
 assert.deepEqual(plan.all,createGullPlan(mask,rural).all);

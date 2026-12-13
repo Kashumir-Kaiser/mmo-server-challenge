@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import {arrangePlayers,nameplates} from '../web/visibility.js';
+import {grounds,travelAt,surface,inBerth,paintGrounds} from '../web/grounds.js';
+import {readFileSync} from 'node:fs';
+const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/);
+assert.deepEqual(rows.splice(0,2),['free 3','hotspot 2']);
+for(let r=0;r<400;r++)for(let c=0;c<400;c++){
+  const k=surface(c,r),x=c*25,y=r*25;
+  assert.equal(rows[r][c],k==='V'?'5':k==='P'?'3':'1');
+  assert.equal(travelAt(x,y),'DL'.includes(k)?0:'Cd'.includes(k)?3:1);
+  assert.equal(inBerth(x,y),grounds.some(g=>x>=g.x-50&&x<g.x+50&&y>=g.y-50&&y<g.y+50));
+}
+assert.equal(travelAt(10000,10000),travelAt(9999,9999));
+for(const g of grounds){
+  let calls=0;
+  for(const cx of [-1,0].map(d=>d+Math.floor((g.x+50)/200)))for(const cy of [23,24]){
+    paintGrounds({fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger));if(x+w>0&&x<256&&y+h>0&&y<256)calls++;}},cx,cy);
+  }
+  assert(calls>0);
+}
+for(const [W,H] of [[712,400],[711,400],[390,844],[844,390],[320,568]]){
+ const x=4625,y=4775,ox=Math.round(W/2-x*1.28),oy=Math.round(H/2-y*1.28),self={x:W/2,y:H/2,layer:1,id:3,flags:1},peers=[];let seed=33;
+ function rnd(){seed=(seed*1664525+1013904223)>>>0;return seed/4294967296}
+ for(let i=0;i<350;i++){let a=rnd()*2*Math.PI,r=Math.sqrt(rnd())*149,wx=x+r*Math.cos(a),wy=y+r*Math.sin(a);peers.push({id:i+4,wx,wy,x:Math.round(ox+wx*1.28),y:Math.round(oy+wy*1.28),layer:1,flags:1,name:'Reed'+i});}
+ const crowd=arrangePlayers(peers,self,(p,dx,dy)=>travelAt(p.wx+dx/1.28,p.wy+dy/1.28)===p.layer);
+ const labels=[],compact=W<=700||H<=390;
+ const ctx={canvas:{width:W,height:H},fillText(){},fillRect(x,y,w,h){if(h>1)labels.push([x,y,x+w,y+h])}};
+ const paint=nameplates(),count=paint(ctx,crowd,self,new Set(),null,compact);
+ assert.equal(crowd.display.length+count,350);
+ assert(labels.length>0&&labels.length<=(compact?3:8));
+ labels.push([W/2-40,H/2-61,W/2+40,H/2+18]);
+ for(const [i,[l,t,r,b]] of labels.entries()){
+   assert(l>=0&&t>=0&&r<=W&&b<=H);
+   for(const [x,y,u,v] of labels.slice(i+1))assert(r<=x||l>=u||b<=y||t>=v);
+ }
+ console.log({W,H,drawn:crowd.display.length,stacked:count,labels:labels.length-1});
+}
