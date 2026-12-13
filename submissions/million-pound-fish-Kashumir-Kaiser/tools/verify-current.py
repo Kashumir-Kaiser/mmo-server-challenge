@@ -314,3 +314,31 @@ backward=list(ambiguous_pairs(reversed(range(256))))
 assert len(forward)>512 and set(forward[:512])!=set(backward[:512])
 assert sorted(backward)[:512]==forward[:512]
 print(len(forward),'ambiguous cell pairs, deterministic selection of 512 passed.')
+
+# Burst with a complete route, four warmup phases, 40 ms of fanout and
+# 1,001 us of waiting on each trial. The delay gate stops each trial.
+# At tick t the scheduler can only use the service report from t-1.
+interval=int(re.search(r'const TRIAL_INTERVAL: u32 = (\d+);',policy_source).group(1))
+assert interval==120 and 'let constrained=sent<arrived||lost>0;' in rust
+def trials(period,legacy=False,failures=()):
+    after=0
+    starts=[]
+    for t in range(700):
+        if t>=4 and t>=after:
+            starts.append(t)
+            after=t+interval
+        recovered=period and t%period==0
+        if t in failures or (legacy and recovered):
+            after=t+interval
+    return starts
+expected=list(range(4,700,interval))
+assert trials(0,True)==trials(0)==expected
+for period in range(1,interval):
+    assert not trials(period,True)
+    assert trials(period)==expected
+for t in range(700):
+    # A real failure at the end of t can only affect later ticks.
+    before=[x for x in expected if x<=t]
+    assert trials(1,failures=[t])==before+list(range(t+interval,700,interval))
+assert not trials(1,failures=range(700))
+print('Recovered attempts every 1..119 ticks: 0 vs 6 trials in 700 ticks. All 700 failure offsets and continuous stalls passed.')

@@ -179,6 +179,39 @@ theorem recoveryKeepsPressure (xs ys : List Bool) :
   | nil => rfl
   | cons flag rest ih => simp [pressured, ih]
 
+-- Only incomplete service renews the failure deadline. Trial starts
+-- independently set the initial deadline. Time is saturated as in Rust.
+def trialInterval : Nat := 120
+
+structure Window where
+  tick : Nat
+  offered : Nat
+  accepted : Nat
+  lost : Nat
+  attempts : List Bool
+
+def sample (deadline : Nat) (w : Window) : Nat × Bool :=
+  (if w.accepted < w.offered ∨ 0 < w.lost then
+     min 4294967295 (w.tick + trialInterval) else deadline,
+   pressured w.attempts)
+
+theorem recoveredWindows (ws : List Window) (deadline : Nat)
+    (ok : ∀ w ∈ ws, w.offered ≤ w.accepted ∧ w.lost = 0) :
+    ws.foldl (fun d w => (sample d w).1) deadline = deadline := by
+  induction ws with
+  | nil => rfl
+  | cons w rest ih =>
+    have hw := ok w (by simp)
+    have same : (sample deadline w).1 = deadline := by
+      simp [sample, Nat.not_lt.mpr hw.1, hw.2]
+    simp only [List.foldl_cons, same]
+    exact ih (fun v hv => ok v (by simp [hv]))
+
+theorem lossRestartsGuard (w : Window) (deadline : Nat)
+    (bad : w.accepted < w.offered ∨ 0 < w.lost) :
+    (sample deadline w).1 = min 4294967295 (w.tick + trialInterval) := by
+  simp [sample, bad]
+
 def arrayText (xs : List Nat) : String :=
   "[" ++ String.intercalate ", " (xs.map fun x => toString x) ++ "]"
 
@@ -187,7 +220,8 @@ def render : String :=
   "const WORKER_POLICY: [usize; 16] = " ++ arrayText workerTable ++ ";\n" ++
   "const FORECAST_WIDTHS: [usize; 5] = " ++ arrayText widths ++ ";\n" ++
   "const APPROACH_LIMIT: u64 = " ++ toString approachLimit ++ ";\n" ++
-  "const LOCAL_BYTE_LIMIT: u64 = " ++ toString localByteLimit ++ ";\n"
+  "const LOCAL_BYTE_LIMIT: u64 = " ++ toString localByteLimit ++ ";\n" ++
+  "const TRIAL_INTERVAL: u32 = " ++ toString trialInterval ++ ";\n"
 
 end Adaptive
 

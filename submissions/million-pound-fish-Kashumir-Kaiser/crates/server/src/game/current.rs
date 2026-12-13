@@ -222,7 +222,7 @@ impl Current {
             &&self.durations.iter().all(|&v|v>0){
             self.inline_baseline=self.durations;self.trial_load=self.last_load;
             self.queue_start=tick;self.queue_until=tick.saturating_add(4);
-            self.queue_after=tick.saturating_add(120);
+            self.queue_after=tick.saturating_add(TRIAL_INTERVAL);
         }
         tick<self.queue_until
     }
@@ -248,9 +248,14 @@ impl Current {
         let mut offered=0u64;let mut accepted=0u64;let mut drops=0u64;
         let mut projected=[0u64;4];
         let mut worst=[(0u64,0usize);2];
+        let mut recovered=0u16;
         self.port_blocked=false;
         for (p,(arrived,sent,lost,backpressure)) in ports.into_iter().enumerate(){
-            let constrained=sent<arrived||lost>0||backpressure;
+            // A short prefix or interruption can recover within this tick.
+            // Only unserved demand or terminal loss establishes a blockage.
+            // Recovery time is already included in fanout and drain feedback.
+            let constrained=sent<arrived||lost>0;
+            if backpressure&&!constrained{recovered|=1u16<<p;}
             self.port_blocked|=constrained;
             self.sent[p][tick as usize%4]=arrived;
             offered=offered.saturating_add(arrived);
@@ -277,10 +282,10 @@ impl Current {
         self.surge|=self.port_blocked||forecast[0]>0||worst[0].0>0;
         if self.port_blocked{
             self.queue_until=tick;
-            self.queue_after=tick.saturating_add(120);
+            self.queue_after=tick.saturating_add(TRIAL_INTERVAL);
         }
-        if self.diagnostics&&(tick%101==0||drops>0){
-            eprintln!("service tick={tick} offered={offered} accepted={accepted} drops={drops} next={projected:?} global_peak={forecast:?} worst_port_peak={worst:?} port_debt={:?} port_peak={:?}",self.port_debt,self.port_peak);
+        if self.diagnostics&&(tick%101==0||self.port_blocked||recovered!=0){
+            eprintln!("service tick={tick} offered={offered} accepted={accepted} drops={drops} recovered_mask={recovered:#06x} blocked={} queue_after={} fan_us={} next={projected:?} global_peak={forecast:?} worst_port_peak={worst:?} port_debt={:?} port_peak={:?}",self.port_blocked,self.queue_after,self.fan_us,self.port_debt,self.port_peak);
         }
     }
     // Coordinates come from the exact publication used for this tick.
@@ -599,17 +604,48 @@ mod tests{
     }
     #[cfg(target_os="linux")]
     #[test]
-    fn recovered_inline_pressure_is_visible_without_byte_debt(){
+    fn recovered_attempts_cannot_postpone_the_next_trial(){
         let mut s=Current::new(42,&TerrainMap::open());s.enabled=true;
-        let mut ports=[(600,600,0,false);16];
-        ports[9].3=true;
-        s.observe(4,1,false,0,0,1);s.service(4,ports);
-        assert!(s.surge&&s.port_blocked);
-        assert_eq!(s.port_debt[9],[0;2]);
-        assert_eq!(s.queue_after,124);
-        ports[9].3=false;
-        s.observe(5,1,false,0,0,1);s.service(5,ports);
-        assert!(!s.surge&&!s.port_blocked);
+        s.profile=Profile::Burst;
+        let mut starts=Vec::new();
+        for tick in 0..700{
+            if s.pipeline(tick){
+                starts.push(tick);
+                // Timing alone can still end an unprofitable trial.
+                s.feedback(tick,1001,39000);
+            }
+            s.observe(tick,40000,false,0,0,1);
+            s.service(tick,[(600,600,0,true);16]);
+            assert!(!s.surge&&!s.port_blocked);
+            assert_eq!(s.port_debt,[[0;2];16]);
+        }
+        assert_eq!(starts,vec![4,124,244,364,484,604]);
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn recovered_send_preserves_winning_trial_but_loss_stops_it(){
+        for failure in [(600,599,0,false),(600,600,1,true)]{
+            let mut s=Current::new(42,&TerrainMap::open());s.enabled=true;
+            s.profile=Profile::Burst;
+            for t in 0..4{s.observe(t,41000,false,0,0,1);}
+            assert!(s.pipeline(4));
+            let mut ports=[(600,600,0,false);16];
+            ports[9].3=true;
+            s.feedback(4,100,39000);
+            s.observe(4,39000,false,0,0,1);s.service(4,ports);
+            assert_eq!(s.queue_after,124);assert!(s.pipeline(5));
+            ports[9]=failure;
+            s.observe(5,40000,false,0,0,1);s.service(5,ports);
+            assert!(s.port_blocked&&s.surge);
+            assert_eq!(s.queue_after,125);assert!(!s.pipeline(6));
+            ports[9]=(600,600,0,true);
+            for t in 6..125{
+                s.observe(t,40000,false,0,0,1);s.service(t,ports);
+                assert_eq!(s.queue_after,125);
+                if t<124{assert!(!s.pipeline(t+1));}
+            }
+            assert!(s.pipeline(125));
+        }
     }
     #[cfg(target_os="linux")]
     #[test]

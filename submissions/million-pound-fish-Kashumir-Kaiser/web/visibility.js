@@ -148,9 +148,8 @@ export function drawCrowdCounts(ctx,groups){
 // nearest the preferred position touches either its original anchor,
 // a canvas edge or a blocker along each displaced axis. Test these
 // anchors on demand. No screen-sized grid or sort is needed.
-function selectedAnchor(x,y,half,p,self,halfSelf,hud,w,h){
+function selectedAnchor(x,y,half,a,self,halfSelf,hud,w,h){
   if(w<2*half||h<15)return null;
-  const a=actorBounds(p.x,p.y,p.layer,Boolean((p.flags>>2)&3),Boolean(p.flags&16));
   const blockers=[...hud,
     {l:self.x-halfSelf,r:self.x+halfSelf,t:self.y-61,b:self.y+24},
     {l:a.left,r:a.right,t:a.top,b:a.bottom}];
@@ -177,23 +176,33 @@ function selectedAnchor(x,y,half,p,self,halfSelf,hud,w,h){
 // Display-only. Filter against cached HUD rectangles once, then choose
 // at most eight names without sorting the crowd or changing portrait order.
 export function nameplates(){
-  let kept=new Set(),next=new Set();
+  let kept=new Set(),next=new Set(),portrait=null;
+  const coversPortrait=(l,r,t,b)=>portrait&&l<portrait.right&&r>portrait.left&&
+    t<portrait.bottom&&b>portrait.top;
   const candidates=[];
   const paint=(ctx,crowd,self,party,focus,compact,hud=[])=>{
     const {width:w,height:h}=ctx.canvas,cap=compact?3:8;
     next.clear();
     let length=0;
     const halfSelf=self.flags&16?58:40;
+    // The normal arrangement puts focus first. Reserve the actual placed
+    // sprite even if a caller reorders the display or the name moves to HUD.
+    const target=focus==null||crowd.focusStacked?null:crowd.display.find(p=>p.id===focus);
+    portrait=target?actorBounds(target.x,target.y,target.layer,
+      Boolean((target.flags>>2)&3),Boolean(target.flags&16)):null;
     for(const p of crowd.display){
       let x=Math.round(p.x),y=Math.round(p.y-(p.flags&16?52:p.layer===1?25:30));
+      // A skiff's usual label would extend four pixels into its hull.
+      // Prefer a clear offset before searching alternate HUD anchors.
+      if(p===target)y=Math.min(y,Math.floor(portrait.top-5));
       const half=Math.ceil((Math.min(16,(p.name||'Angler').length)*5+8)/2)+2;
       let l=x-half,r=x+half,t=y-10,b=y+5;
-      let blocked=l<0||r>w||t<0||b>h||
+      let blocked=l<0||r>w||t<0||b>h||coversPortrait(l,r,t,b)||
         (l<self.x+halfSelf&&r>self.x-halfSelf&&t<self.y+24&&b>self.y-61);
       if(!blocked)for(const q of hud)if(l<q.r&&r>q.l&&t<q.b&&b>q.t){blocked=true;break;}
       if(blocked){
-        if(p.id!==focus)continue;
-        const spot=selectedAnchor(x,y,half,p,self,halfSelf,hud,w,h);
+        if(p!==target)continue;
+        const spot=selectedAnchor(x,y,half,portrait,self,halfSelf,hud,w,h);
         if(!spot)continue;
         x=spot.x;y=spot.y;l=x-half;r=x+half;t=y-10;b=y+5;
       }
@@ -229,6 +238,17 @@ export function nameplates(){
     const label=focus!=null&&!kept.has(focus)?nameFor(focus):'';
     if(!count)return label;
     return (label?label+' · ':'')+count+' stacked';
+  };
+  // The local marker remains visible even when a selected boat sits
+  // directly over the usual "You" label. Stay inside the local reservation.
+  paint.drawLocal=(ctx,self)=>{
+    const x=Math.round(self.x),y=Math.round(self.y-(self.flags&16?52:self.layer===1?25:30));
+    if(!coversPortrait(x-12,x+12,y-8,y+3)){
+      drawPlayerLabel(ctx,'You',x,y,true);
+    }else if(!(self.flags&16)){
+      const below=Math.round(self.y+18);
+      if(!coversPortrait(x-12,x+12,below-8,below+3))drawPlayerLabel(ctx,'You',x,below,true);
+    }
   };
   return paint;
 }

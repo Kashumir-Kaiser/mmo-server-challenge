@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {arrangePlayers,nameplates} from '../web/visibility.js';
+import {arrangePlayers,nameplates,actorBounds,overlapArea} from '../web/visibility.js';
 import {grounds,travelAt,surface,inBerth,paintGrounds} from '../web/grounds.js';
 import {readFileSync} from 'node:fs';
 const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/);
@@ -114,3 +114,39 @@ console.log('Selected portraits and names survived 1,000-player land and skiff p
   assert.equal(names[0],nameFor(22000));
 }
 console.log('Selected names passed edge, HUD, full occlusion and 22,000-player pileup checks.');
+// A seven-character label at (86,159) covered 33x11 pixels on the
+// selected skiff. Test the actual filled rectangles, including "You".
+{
+  const self={id:0,x:160,y:284,layer:1},paint=nameplates();
+  const peer={id:1,x:86,y:184,layer:1,name:'Another'};
+  const target={id:2,x:80,y:160,layer:1,name:'Focus'};
+  const names=[],rects=[],ctx={canvas:{width:320,height:568},
+    fillRect(x,y,w,h){if(h===11)rects.push({left:x,right:x+w,top:y,bottom:y+h});},
+    fillText(name){names.push(name);}};
+  const run=(crowd,focus,hud=[])=>{
+    names.length=rects.length=0;
+    const count=paint(ctx,crowd,self,new Set([1]),focus,true,hud);
+    paint.drawLocal(ctx,self);
+    const p=crowd.display.find(p=>p.id===focus);
+    if(p){
+      const body=actorBounds(p.x,p.y,p.layer,Boolean(p.flags&12),Boolean(p.flags&16));
+      for(const box of rects)assert.equal(overlapArea(body,box),0);
+      assert(names.includes(p.name)||paint.readout(count,focus,()=>p.name).includes(p.name));
+    }
+    return count;
+  };
+  const pair=arrangePlayers([peer,target],self,()=>true,2);
+  run(pair,null);assert(names.includes('Another'));
+  for(const display of [pair.display,[...pair.display].reverse()]){
+    assert.equal(run({display,overflow:[]},2),0);
+    assert.deepEqual(names,['Focus','You']);
+  }
+  run(pair,null);assert(names.includes('Another'));
+  for(const flags of [0,4,1,17])for(const x of [5,80,160,314])for(const y of [25,160,259,284]){
+    const p={...target,x,y,flags,layer:flags&3};
+    const crowd=arrangePlayers([p,{...peer,x:x+6,y:y+24}],self,()=>true,2);
+    run(crowd,2,[{l:0,r:130,t:0,b:90}]);
+    run(crowd,1);
+  }
+}
+console.log('Selected portraits clear of own, competing and local names, including the 363-pixel skiff case.');

@@ -47,7 +47,7 @@ import { atVillageHead, createQuestUI } from "./quest-ui.js";
 import { createSkillUI } from "./skill-ui.js";
 import {SKILL_KEYS} from "./skill-catalog.js";
 import { visualTerrainMask, ISLAND_NAME, starterAt, nearestDistrict, districtAt, nearestHarbor, fishingPier, isSlipCell, FERRY_FARE, ABYSS_NAME, ABYSS_CENTER, abyssCell, beachBand, ridgeHeight, STARTER_HEAD, STARTER_CAPTAIN, STARTER_FISHING, STARTER_BOARDING, STARTER_TOWN, starterMarketAt, starterVillageAt, starterCaptainAt, nearestStarterService, shoreFishingAt, coastalFishingAt, aimShorePose } from "./world-layout.js";
-import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker, drawPlayerLabel, drawCrowdCounts } from "./visibility.js";
+import { actorBounds, arrangePlayers, createOcclusion, drawLocalMarker } from "./visibility.js";
 import {CENTRAL_ISLANDS,centralAt,centralPort,centralBoarding,centralShop,centralShopAt,centralPier,centralPortAt,centralWaterRegion,centralShoalAt,ferryDestinations,walkLayer} from "./central-islands.js";
 import {MASTERS,GUESTS,NPCS,masterNear,masterForIsland,masterPosition} from './masters.js';
 import {fishName,speciesById} from './fish-visuals.js';
@@ -1378,7 +1378,7 @@ function scene(now) {
   setText('stacked',fight?'':readout);
   setText('fight-focus',fight?readout:'');
 
-  if(me){drawLocalMarker(ctx,W/2,H/2,layer);drawPlayerLabel(ctx,'You',W/2,H/2-(selfFlags&16?52:layer===1?25:30),true);}
+  if(me){drawLocalMarker(ctx,W/2,H/2,layer);plates.drawLocal(ctx,self);}
   updateTalk();
   const d=district(),cell=mask(Math.min(399,Math.floor(x/25)),Math.min(399,Math.floor(y/25)));
   const seekHead=inventory?.quest==="ready"||inventory?.quest==="available";
