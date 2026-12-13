@@ -1318,7 +1318,8 @@ function scene(now) {
     const movement=motionAt(state,px,py,now,p.flags&3),screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
     if(screenX>=-64&&screenX<=W+64&&screenY>=-64&&screenY<=H+64)players.push({id,x:screenX,y:screenY,wx:px,wy:py,layer:p.flags&3,flags:p.flags,name:p.name,movement});
   }
-  const selected=peers.has(inspected)?inspected:fight?.owner;
+  const selected=peers.has(inspected)?inspected:
+    (fight?.owner!==me&&peers.has(fight?.owner)?fight.owner:null);
   const crowd=arrangePlayers(players,self,(p,dx,dy)=>{
     const wx=p.wx+dx/scale,wy=p.wy+dy/scale;
     return wx>=0&&wx<=10000&&wy>=0&&wy<=10000&&(p.layer===2?Boolean(mask(Math.min(399,Math.floor(wx/25)),Math.min(399,Math.floor(wy/25)))&4):travelAt(wx,wy)===p.layer);
@@ -1373,10 +1374,9 @@ function scene(now) {
   art.finishWorld();
   for(const label of labels)label();
   const stacked=plates(ctx,crowd,self,crewIds,selected,compactHUD.matches,hudBoxes);
-  // At a narrow coast all visual offsets may be illegal. Retain an
-  // explicit name in the stack readout without moving anyone onto land.
-  const blockedName=crowd.focusStacked?nameFor(selected)+' · ':'';
-  setText('stacked',stacked?blockedName+stacked+' stacked':'');
+  const readout=plates.readout(stacked,selected,nameFor);
+  setText('stacked',fight?'':readout);
+  setText('fight-focus',fight?readout:'');
 
   if(me){drawLocalMarker(ctx,W/2,H/2,layer);drawPlayerLabel(ctx,'You',W/2,H/2-(selfFlags&16?52:layer===1?25:30),true);}
   updateTalk();

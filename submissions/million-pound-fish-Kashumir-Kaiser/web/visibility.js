@@ -144,34 +144,59 @@ export function drawCrowdCounts(ctx,groups){
   }
 }
 
+// Only the selected name can move. An axis-aligned free rectangle
+// nearest the preferred position touches either its original anchor,
+// a canvas edge or a blocker along each displaced axis. Test these
+// anchors on demand. No screen-sized grid or sort is needed.
+function selectedAnchor(x,y,half,p,self,halfSelf,hud,w,h){
+  if(w<2*half||h<15)return null;
+  const a=actorBounds(p.x,p.y,p.layer,Boolean((p.flags>>2)&3),Boolean(p.flags&16));
+  const blockers=[...hud,
+    {l:self.x-halfSelf,r:self.x+halfSelf,t:self.y-61,b:self.y+24},
+    {l:a.left,r:a.right,t:a.top,b:a.bottom}];
+  const xs=[Math.max(half,Math.min(w-half,x))],ys=[Math.max(10,Math.min(h-5,y))];
+  for(const q of blockers){
+    xs.push(Math.floor(q.l-half),Math.ceil(q.r+half));
+    ys.push(Math.floor(q.t-5),Math.ceil(q.b+10));
+  }
+  let best=null,distance=Infinity;
+  for(const u of xs){
+    if(u<half||u+half>w)continue;
+    for(const v of ys){
+      if(v<10||v+5>h)continue;
+      const d=(u-x)**2+(v-y)**2;
+      if(d>=distance)continue;
+      let blocked=false;
+      for(const q of blockers)if(u-half<q.r&&u+half>q.l&&v-10<q.b&&v+5>q.t){blocked=true;break;}
+      if(!blocked){best={x:u,y:v};distance=d;}
+    }
+  }
+  return best;
+}
+
 // Display-only. Filter against cached HUD rectangles once, then choose
 // at most eight names without sorting the crowd or changing portrait order.
 export function nameplates(){
   let kept=new Set(),next=new Set();
   const candidates=[];
-  return (ctx,crowd,self,party,focus,compact,hud=[])=>{
+  const paint=(ctx,crowd,self,party,focus,compact,hud=[])=>{
     const {width:w,height:h}=ctx.canvas,cap=compact?3:8;
     next.clear();
     let length=0;
     const halfSelf=self.flags&16?58:40;
     for(const p of crowd.display){
-      const x=Math.round(p.x);
-      let y=Math.round(p.y-(p.flags&16?52:p.layer===1?25:30));
+      let x=Math.round(p.x),y=Math.round(p.y-(p.flags&16?52:p.layer===1?25:30));
       const half=Math.ceil((Math.min(16,(p.name||'Angler').length)*5+8)/2)+2;
-      const l=x-half,r=x+half;
-      if(l<0||r>w)continue;
-      if(l<self.x+halfSelf&&r>self.x-halfSelf&&y-10<self.y+24&&y+5>self.y-61){
+      let l=x-half,r=x+half,t=y-10,b=y+5;
+      let blocked=l<0||r>w||t<0||b>h||
+        (l<self.x+halfSelf&&r>self.x-halfSelf&&t<self.y+24&&b>self.y-61);
+      if(!blocked)for(const q of hud)if(l<q.r&&r>q.l&&t<q.b&&b>q.t){blocked=true;break;}
+      if(blocked){
         if(p.id!==focus)continue;
-        // A selected skiff next to us usually has no room directly
-        // above its mast. Keep its name on the same horizontal anchor.
-        y=Math.floor(self.y-67);
-        if(y<10||hud.some(q=>l<q.r&&r>q.l&&y-10<q.b&&y+5>q.t))y=Math.ceil(self.y+35);
+        const spot=selectedAnchor(x,y,half,p,self,halfSelf,hud,w,h);
+        if(!spot)continue;
+        x=spot.x;y=spot.y;l=x-half;r=x+half;t=y-10;b=y+5;
       }
-      const t=y-10,b=y+5;
-      if(t<0||b>h)continue;
-      let blocked=false;
-      for(const q of hud)if(l<q.r&&r>q.l&&t<q.b&&b>q.t){blocked=true;break;}
-      if(blocked)continue;
       const c=candidates[length]??(candidates[length]={});
       length++;
       c.x=x;c.y=y;c.l=l;c.r=r;c.t=t;c.b=b;c.id=p.id;c.name=p.name;
@@ -198,4 +223,12 @@ export function nameplates(){
     let count=0;for(const q of crowd.overflow)count+=q.count;
     return count;
   };
+  // Preserve exact portrait overflow. Losing only a name never adds
+  // a player to that count. An unobstructed name has no duplicate.
+  paint.readout=(count,focus,nameFor)=>{
+    const label=focus!=null&&!kept.has(focus)?nameFor(focus):'';
+    if(!count)return label;
+    return (label?label+' · ':'')+count+' stacked';
+  };
+  return paint;
 }

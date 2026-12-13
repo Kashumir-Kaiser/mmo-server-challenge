@@ -531,6 +531,8 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .location strong{color:#ffe6ab;line-height:1.2}
 .location small,#island-time,#bearing small,#panel small,#login small,#fight-hud small,#check small{font:500 12px/1.35 system-ui,sans-serif;color:var(--muted);font-variant-numeric:tabular-nums}
 .location :is(#frenzy,#stacked),#bearing-direction{color:var(--foam)}
+#fight-focus:empty{display:none}
+#scene #fight-focus,#scene .location #stacked{white-space:normal;overflow-wrap:anywhere;color:var(--foam)}
 #travel-mode{color:var(--cream)}
 #bearing strong,#messages,.actions button,#panel button,#panel p,#items{font-size:14px}
 #messages{bottom:calc(var(--bottom) + 54px);left:var(--left)}

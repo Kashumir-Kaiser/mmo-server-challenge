@@ -96,20 +96,42 @@ pub(super) fn account(port:usize,q:&[Out],(drops,n):(usize,usize)){
         if drops!=0{c.refused.fetch_add(drops as u64,Ordering::Relaxed);}
     }
 }
-pub(crate) fn sample()->Option<[(u64,u64,u64,bool);P]>{
-    SERVICE.get().map(|a|std::array::from_fn(|p|{
-        let c=&a[p];
-        let lost=c.refused.swap(0,Ordering::Relaxed);
-        let oversize=c.oversize.swap(0,Ordering::Relaxed);
-        let partial=c.partial.swap(0,Ordering::Relaxed);
-        let retries=c.retries.swap(0,Ordering::Relaxed);
-        let plain=c.plain.swap(0,Ordering::Relaxed);
-        let completed=c.completed.swap(0,Ordering::Relaxed);
-        if tuning().fanout_counters&&(partial|retries|plain|lost|oversize|completed)!=0{
+// A successful retry must not erase the pressure observed earlier in
+// the tick. Byte and drop accounting stay at the existing completion sites.
+impl Service{
+    fn attempt(&self,requested:usize,result:Result<usize,i32>){
+        match result{
+            Ok(n) if n>0&&n<requested=>{self.partial.fetch_add(1,Ordering::Relaxed);}
+            Ok(0)|Err(libc::EAGAIN|libc::EINTR|libc::ENOBUFS)=>{
+                self.retries.fetch_add(1,Ordering::Relaxed);
+            }
+            _=>{}
+        }
+    }
+    fn take(&self,p:usize,diagnostics:bool)->(u64,u64,u64,bool){
+        let lost=self.refused.swap(0,Ordering::Relaxed);
+        let oversize=self.oversize.swap(0,Ordering::Relaxed);
+        let partial=self.partial.swap(0,Ordering::Relaxed);
+        let retries=self.retries.swap(0,Ordering::Relaxed);
+        let plain=self.plain.swap(0,Ordering::Relaxed);
+        let completed=self.completed.swap(0,Ordering::Relaxed);
+        if diagnostics&&(partial|retries|plain|lost|oversize|completed)!=0{
             eprintln!("port={p} partial={partial} retries={retries} gso_fallback={plain} lost_segments={lost} unrepresentable_views={oversize} last_submit_us={completed}");
         }
-        (c.offered.swap(0,Ordering::Relaxed),c.accepted.swap(0,Ordering::Relaxed),lost+oversize,retries>0||partial>0)
-    }))
+        (self.offered.swap(0,Ordering::Relaxed),self.accepted.swap(0,Ordering::Relaxed),lost+oversize,retries>0||partial>0)
+    }
+}
+#[inline]
+pub(super) fn attempt(port:usize,requested:usize,result:Result<usize,i32>){
+    if let Some(c)=SERVICE.get().and_then(|ports|ports.get(port)){
+        c.attempt(requested,result);
+    }
+}
+pub(crate) fn sample()->Option<[(u64,u64,u64,bool);P]>{
+    SERVICE.get().map(|ports|{
+        let diagnostics=tuning().fanout_counters;
+        std::array::from_fn(|p|ports[p].take(p,diagnostics))
+    })
 }
 pub(crate) fn init(stats:Arc<NetStats>){
     if async_senders()==0&&std::env::var("TIDE_CURRENT").as_deref()==Ok("on"){
@@ -357,13 +379,7 @@ impl Descriptors{
         let mut result=Ok(0);
         submit_descriptors::<false,Out,true>(socket,&self.q,&mut self.scratch,true,
             None,0,&mut self.bank,true,None,false,Some(&mut result));
-        if let Some(c)=SERVICE.get().map(|ports|&ports[p]){
-            match result{
-                Ok(n) if n>0&&n<self.q.len()=>{c.partial.fetch_add(1,Ordering::Relaxed);}
-                Ok(0)|Err(libc::EAGAIN|libc::EINTR|libc::ENOBUFS)=>{c.retries.fetch_add(1,Ordering::Relaxed);}
-                _=>{}
-            }
-        }
+        if result!=Ok(self.q.len()){attempt(p,self.q.len(),result);}
         block.progress(&self.q,plain,result,&d.stats);
         self.q.clear();
         if helper{d.assisted.fetch_add(1,Ordering::Relaxed);}
@@ -395,6 +411,31 @@ fn writer(lane:usize,wake:Receiver<()>,d:&Dispatcher){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn recovered_attempts_signal_pressure_once_without_charging_bytes_twice(){
+        let ports:[Service;2]=Default::default();
+        let c=&ports[1];
+        // A six-message inline batch accepted in two prefixes with an
+        // intervening queue stall. The final call consumes only the suffix.
+        c.attempt(6,Ok(2));
+        c.attempt(4,Err(libc::EAGAIN));
+        c.attempt(4,Ok(4));
+        c.offered.store(600,Ordering::Relaxed);
+        c.accepted.store(600,Ordering::Relaxed);
+        assert_eq!(c.partial.load(Ordering::Relaxed),1);
+        assert_eq!(c.retries.load(Ordering::Relaxed),1);
+        assert_eq!(ports[0].take(0,false),(0,0,0,false));
+        assert_eq!(c.take(1,false),(600,600,0,true));
+        assert_eq!(c.take(1,false),(0,0,0,false));
+        for result in [Ok(0),Ok(2),Err(libc::EAGAIN),Err(libc::ENOBUFS),Err(libc::EINTR)]{
+            c.attempt(3,result);c.attempt(3,Ok(3));
+            assert!(c.take(1,false).3);
+        }
+        for result in [Ok(3),Err(libc::EINVAL),Err(libc::EMSGSIZE)]{
+            c.attempt(3,result);
+            assert!(!c.take(1,false).3);
+        }
+    }
     fn destination()->SendAddress{test_send_address("127.0.0.1:1234".parse().unwrap())}
     #[test]
     fn preflight_and_final_arena_match_the_inline_wire(){

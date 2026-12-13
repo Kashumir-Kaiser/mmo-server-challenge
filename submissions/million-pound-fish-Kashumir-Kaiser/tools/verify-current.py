@@ -259,3 +259,58 @@ for cap in (78125000,250000000):
             port[target]=ledger(port[target],1000000,0)
         assert port[target]==8000000
 print('32 isolated stall models passed with 4 MB local debt, 8 MB projected and zero global debt.')
+
+# Counterexample: each endpoint of a cell pair receives both directions.
+# The old loop inspected the middle cell before its left edge in 3 orders.
+def policy_number(name):
+    return int(re.search(r'const '+name+r': u64 = (\d+);',policy_source).group(1))
+approach_limit=policy_number('APPROACH_LIMIT')
+local_limit=policy_number('LOCAL_BYTE_LIMIT')
+assert (approach_limit,local_limit)==(80000,1048576)
+def snapshot(order,population,step,old=False,prior=(0,0,0)):
+    near=[0]*3
+    possible=[0]*3
+    def alert(i):
+        return possible[i]>=approach_limit or 13*near[i]>=local_limit and 13*near[i]>prior[i]
+    early=False
+    for i in order:
+        n=population[i]
+        near[i]+=n*(n-1)
+        for j in range(i+1,3):
+            delta=step*(j-i)
+            weight=2*n*population[j]
+            if delta<=50:
+                near[i]+=weight
+                near[j]+=weight
+            elif delta<=91:
+                possible[i]+=weight
+                possible[j]+=weight
+        early|=alert(i)
+    return (early if old else any(alert(i) for i in range(3))),near,possible
+orders=list(permutations(range(3)))
+counts=(141,142,141)
+assert sum(snapshot(o,counts,75,old=True)[0] for o in orders)==3
+for o in orders:
+    active,near,approach=snapshot(o,counts,75)
+    assert active and near==[19740,20022,19740] and approach==[40044,80088,40044]
+    assert sum(near)*13<local_limit and max(counts)<143
+    assert not snapshot(o,(141,141,141),75)[0]
+    active,near,_=snapshot(o,(130,130,130),40)
+    assert active and near[1]*13==1096810
+    assert not snapshot(o,(130,130,130),40,prior=[n*13 for n in near])[0]
+print('424 players, three cells: old 3/6, completed totals 6/6. Threshold and stable-history controls passed.')
+
+# Ambiguous occupied bounds in the 16x16 two-corner regression. Count
+# them independently of the runtime stencil to confirm budget exhaustion.
+def ambiguous_pairs(order):
+    for a in order:
+        x,y=a%16,a//16
+        for b in range(a+1,256):
+            dx,dy=25*abs(b%16-x),25*(b//16-y)
+            if max(0,dx-23)**2+max(0,dy-23)**2<=2500<=(dx+23)**2+(dy+23)**2:
+                yield a,b
+forward=list(ambiguous_pairs(range(256)))
+backward=list(ambiguous_pairs(reversed(range(256))))
+assert len(forward)>512 and set(forward[:512])!=set(backward[:512])
+assert sorted(backward)[:512]==forward[:512]
+print(len(forward),'ambiguous cell pairs, deterministic selection of 512 passed.')

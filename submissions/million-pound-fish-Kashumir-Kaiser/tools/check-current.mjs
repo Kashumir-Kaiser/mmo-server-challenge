@@ -49,7 +49,8 @@ for(const [W,H] of [[712,400],[711,400],[390,844],[844,390],[320,568]]){
   assert.deepEqual(names,['p5','p3','p4']);
   names.length=0;
   draw(ctx,crowd,self,new Set([4]),5,true,[{l:590,r:630,t:112,b:142}]);
-  assert.deepEqual(names,['p3','p4','p1']);
+  assert.deepEqual(names,['p5','p3','p4']);
+  assert.equal(draw.readout(13,5,()=>assert.fail('duplicate selected label')),'13 stacked');
 }
 // A selected high ID must be reserved before dead-origin memoization.
 // Changing the focus cannot make the local character move or lose a peer.
@@ -78,3 +79,38 @@ for(const layer of [0,1])for(const [width,height] of [[712,400],[320,568],[384,2
   assert.equal(blocked.overflow.reduce((n,p)=>n+p.count,0),1000);
 }
 console.log('Selected portraits and names survived 1,000-player land and skiff pileups.');
+{
+  const self={id:0,x:160,y:284,layer:1},paint=nameplates();
+  const names=[],boxes=[],nameFor=id=>'Selected'+id;
+  const ctx={canvas:{width:320,height:568},fillText(t){names.push(t)},
+    fillRect(x,y,w,h){if(h>1)boxes.push({l:x,t:y,r:x+w,b:y+h});}};
+  const hud=[{l:75,r:245,t:0,b:132},{l:250,r:320,t:200,b:380}];
+  for(const [x,y] of [[1,110],[319,110],[160,2],[158,99],[280,275],[160,567],[160,284]]){
+    names.length=boxes.length=0;
+    const display=[{id:1000,x,y,layer:1,name:nameFor(1000)}];
+    const n=paint(ctx,{display,overflow:[]},self,new Set(),1000,true,hud);
+    assert.deepEqual(names,[nameFor(1000)]);
+    assert.equal(paint.readout(n,1000,nameFor),'');
+    assert.equal(boxes.length,1);
+    const box=boxes[0];
+    assert(box.l>=0&&box.t>=0&&box.r<=320&&box.b<=568);
+    for(const q of [...hud,{l:120,r:200,t:223,b:308}]){
+      assert(box.r<=q.l||box.l>=q.r||box.b<=q.t||box.t>=q.b);
+    }
+  }
+  for(const count of [0,13]){
+    names.length=0;
+    const crowd={display:[{id:1000,x:1,y:20,name:nameFor(1000)}],overflow:[{count}]};
+    const n=paint(ctx,crowd,self,new Set(),1000,true,[{l:0,r:320,t:0,b:568}]);
+    assert.equal(n,count);assert.equal(names.length,0);
+    assert.equal(paint.readout(n,1000,nameFor),count?'Selected1000 · 13 stacked':'Selected1000');
+    assert.equal(paint.readout(n,null,nameFor),count?'13 stacked':'');
+  }
+  const pile=Array.from({length:22000},(_,i)=>({...self,id:i+1,name:nameFor(i+1)}));
+  const crowd=arrangePlayers(pile,self,()=>true,22000);
+  const n=paint(ctx,crowd,self,new Set(),22000,true,hud);
+  assert.equal(crowd.display[0].id,22000);
+  assert.equal(n+crowd.display.length,pile.length);
+  assert.equal(names[0],nameFor(22000));
+}
+console.log('Selected names passed edge, HUD, full occlusion and 22,000-player pileup checks.');

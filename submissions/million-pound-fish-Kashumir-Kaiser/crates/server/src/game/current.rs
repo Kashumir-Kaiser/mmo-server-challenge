@@ -60,6 +60,8 @@ pub(super) struct Current {
     safe:u8,
     baseline:[u64;4],
     previous:Vec<u64>,
+    prior_hot:Vec<usize>,
+    heavy:Vec<usize>,
     boxes:Vec<Occupied>,
     durations:[u64;4],
     inline_baseline:[u64;4],
@@ -102,6 +104,7 @@ impl Current {
 
             enabled:std::env::var("TIDE_CURRENT").as_deref()==Ok("on"),
             profile:Profile::Normal,safe:0,baseline:[0;4],previous:vec![0;160000],
+            prior_hot:Vec::with_capacity(256),heavy:Vec::with_capacity(3000),
             boxes:Vec::with_capacity(24000),durations:[0;4],inline_baseline:[0;4],
             trial_load:Default::default(),last_load:Default::default(),inline:Default::default(),
             input_events:0,input_us:0,late_peak:[0;4],preview:None,
@@ -162,7 +165,7 @@ impl Current {
         if old==EMPTY{return}
         self.counts[old]-=1;
         if self.counts[old]==0{
-             self.previous[old]=0;let pos=std::mem::replace(&mut self.index[old],EMPTY);
+            let pos=std::mem::replace(&mut self.index[old],EMPTY);
             self.occupied.swap_remove(pos);
             if pos<self.occupied.len(){self.index[self.occupied[pos]]=pos;}
         }
@@ -284,6 +287,7 @@ impl Current {
     // Keep the scheduler independent from visibility and eligibility.
     fn pressure(&mut self,points:impl Iterator<Item=(f32,f32)>,hx:f64,hy:f64)->(u64,u64,u32,bool,[u32;4],u64){
         self.boxes.clear();
+        self.heavy.clear();
         self.boxes.resize(self.occupied.len(),Occupied::default());
         for (x,y) in points{
             let i=crate::view::base_cell(x,y) as usize;
@@ -292,16 +296,25 @@ impl Current {
             let data=&mut self.boxes[k];
             data.all.push(x,y);
             if self.counts[i]>=8{
+                if data.all.n==8{self.heavy.push(i);}
                 let child=usize::from(x>=(i%400) as f32*25.+12.5)+2*usize::from(y>=(i/400) as f32*25.+12.5);
                 data.parts[child].push(x,y);
             }
         }
         let (mut lo,mut hi,mut peak,mut growing)=(0u64,0u64,0u32,false);
         let mut ring=[0u32;4];let mut crossing=0;
-        let mut budget=512;
-        for (k,&i) in self.occupied.iter().enumerate(){
-            let n=self.counts[i];
-            if self.boxes[k].all.n!=n{return (0,u64::MAX/32,143,true,ring,0)}
+        const REFINE:usize=512;
+        let mut budget=REFINE;
+        // At most C(32,2)=496 heavy pairs. Beyond that, visit eligible
+        // sources by cell ID before spending the shared refinement budget.
+        // Sparse cells never consume this budget or require sorting.
+        let ordered=self.heavy.len()>32;
+        if ordered{self.heavy.sort_unstable();}else{self.heavy.clear();}
+        let counts=&self.counts;
+        let others=self.occupied.iter().filter(|&&i|!ordered||counts[i]<8);
+        for &i in self.heavy.iter().chain(others){
+            let k=self.index[i];
+            let n=counts[i];
             peak=peak.max(n);
             let (x,y)=(i%400,i/400);
             let d=((x as f64+0.5)*25.-hx).powi(2)+((y as f64+0.5)*25.-hy).powi(2);
@@ -349,12 +362,24 @@ impl Current {
                     self.boxes[k].local+=high;self.boxes[z].local+=high;
                 }
             }
-            let local=self.boxes[k].local*13;
-            // Use a local threshold outside the event. Summing unrelated
-            // pairs over the whole map would make dispersed play look hot.
-            growing|=self.boxes[k].possible>=80000||
-                (local>=1048576&&local>self.previous[i]);
-            self.previous[i]=local;
+        }
+        // An endpoint can still receive work from a lower cell ID after
+        // its own scan. Read thresholds only after every pair has landed.
+        // Clearing history here also handles a cell vacated and refilled
+        // within a tick, independent of the order of movement updates.
+        for &i in &self.prior_hot{
+            if self.counts[i]==0{self.previous[i]=0;}
+        }
+        self.prior_hot.clear();
+        for (&i,cell) in self.occupied.iter().zip(&self.boxes){
+            if cell.all.n!=counts[i]{return (0,u64::MAX/32,143,true,ring,0)}
+            let bytes=cell.local*13;
+            let hot=bytes>=LOCAL_BYTE_LIMIT;
+            growing|=cell.possible>=APPROACH_LIMIT||(hot&&bytes>self.previous[i]);
+            // Below the threshold every value is equivalent on the next
+            // comparison. Only hot cells need history if they disappear.
+            self.previous[i]=if hot{bytes}else{0};
+            if hot{self.prior_hot.push(i);}
         }
         (lo,hi,peak,growing,ring,crossing)
     }
@@ -384,7 +409,7 @@ impl Current {
         self.pressure_ticks=if self.surge||self.overrun{self.pressure_ticks.saturating_add(1)}else{0};
         let trigger=peak>=143||self.overrun||self.surge||finish>=45000||growing||
             (bytes>=1048576&&bytes*2>=baseline*3)||
-            (flow>=64&&ring[0]+ring[1]>=143)||(inbound>=32&&crossing>=80000);
+            (flow>=64&&ring[0]+ring[1]>=143)||(inbound>=32&&crossing>=APPROACH_LIMIT);
         let scheduled=tick>=1200&&phase<700;
         if !trigger&&!scheduled&&self.profile==Profile::Normal{
             self.baseline[idx]=if baseline==0{bytes}else{(7*baseline+bytes)/8};
@@ -478,6 +503,71 @@ mod tests{
         assert!(l<=actual&&actual<=h);
     }
     #[test]
+    fn three_cell_burst_is_independent_of_arrival_order(){
+        let mut s=Current::new(42,&TerrainMap::open());s.enabled=true;
+        for order in [[0usize,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]{
+            let mut pts=Vec::new();
+            for j in order{
+                let x=1000.+75.*j as f32;
+                for _ in 0..[141,142,141][j]{
+                    s.update(pts.len(),x,1000.);pts.push((x,1000.));
+                }
+            }
+            let (lo,hi,peak,alert,_,crossing)=s.pressure(pts.iter().copied(),7625.,4775.);
+            assert_eq!((lo,hi,peak,alert,crossing),(59502,59502,142,true,80088));
+            let center=TerrainMap::cell_of(1075.,1000.);
+            assert_eq!(s.boxes[s.index[center]].possible,80088);
+            s.profile=Profile::Normal;
+            assert_eq!(s.plan(pts.into_iter(),5,std::time::Instant::now(),0,7625.,4775.),Profile::Burst);
+            for slot in 0..424{s.remove(slot);}
+        }
+    }
+    #[test]
+    fn saturated_refinement_budget_is_independent_of_cell_order(){
+        // 16x16 heavy cells, each with two distinct occupied corners.
+        // More than 512 cell pairs straddle the current 50-unit radius.
+        let sample=|reversed:bool|{
+            let mut s=Current::new(42,&TerrainMap::open());
+            let mut pts=Vec::new();
+            for j in 0..256usize{
+                let id=if reversed{255-j}else{j};
+                for d in [1.,24.]{
+                    let x=1000.+(id%16) as f32*25.+d;
+                    let y=1000.+(id/16) as f32*25.+d;
+                    for _ in 0..4{
+                        s.update(pts.len(),x,y);pts.push((x,y));
+                    }
+                }
+            }
+            let metrics=s.pressure(pts.into_iter(),7625.,4775.);
+            let by_cell:Vec<_>=(0..256usize).map(|id|{
+                let cell=(40+id/16)*400+40+id%16;
+                let row=&s.boxes[s.index[cell]];
+                (row.local,row.possible)
+            }).collect();
+            (metrics,by_cell)
+        };
+        assert_eq!(sample(false),sample(true));
+    }
+    #[test]
+    fn local_threshold_uses_complete_prior_publications(){
+        let mut s=Current::new(0,&TerrainMap::open());
+        let mut pts=Vec::new();
+        for x in [1040.,1080.,1000.]{for _ in 0..130{
+            s.update(pts.len(),x,1000.);pts.push((x,1000.));
+        }}
+        let pressure=|s:&mut Current|s.pressure(pts.iter().copied(),7625.,4775.).3;
+        assert!(pressure(&mut s));
+        assert_eq!(s.previous[TerrainMap::cell_of(1040.,1000.)],84370*13);
+        for i in 0..130{s.remove(i);}
+        for i in 0..130{s.update(i,1040.,1000.);}
+        assert!(!pressure(&mut s));
+        for i in 0..pts.len(){s.remove(i);}
+        s.pressure(std::iter::empty(),7625.,4775.);
+        for (i,&(x,y)) in pts.iter().enumerate(){s.update(i,x,y);}
+        assert!(pressure(&mut s));
+    }
+    #[test]
     fn fourth_cell_approach_is_charged_once_in_either_direction(){
         let mut s=Current::new(42,&TerrainMap::open());
         for (a,b) in [((1024.,1000.),(1100.,1000.)),((1000.,1024.),(1000.,1100.)),
@@ -506,6 +596,20 @@ mod tests{
         assert!(chosen[0]>280&&chosen[1]>280);
         s.port_blocked=true;
         for t in 1900..1940{assert_eq!(s.workers(8,t),8);}
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn recovered_inline_pressure_is_visible_without_byte_debt(){
+        let mut s=Current::new(42,&TerrainMap::open());s.enabled=true;
+        let mut ports=[(600,600,0,false);16];
+        ports[9].3=true;
+        s.observe(4,1,false,0,0,1);s.service(4,ports);
+        assert!(s.surge&&s.port_blocked);
+        assert_eq!(s.port_debt[9],[0;2]);
+        assert_eq!(s.queue_after,124);
+        ports[9].3=false;
+        s.observe(5,1,false,0,0,1);s.service(5,ports);
+        assert!(!s.surge&&!s.port_blocked);
     }
     #[cfg(target_os="linux")]
     #[test]

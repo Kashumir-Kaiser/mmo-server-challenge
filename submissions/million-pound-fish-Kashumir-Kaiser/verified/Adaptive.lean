@@ -135,13 +135,59 @@ theorem ordered {xs past rest : List Nat} (trace : Trace xs past rest) :
 theorem quiescent {xs past : List Nat} (trace : Trace xs past []) : past = xs := by
   simpa using ordered trace
 
+-- Per-cell inputs include all incident directed weights. The order of
+-- the contributions can change when slots are swapped or a crowd joins.
+def approachLimit : Nat := 80000
+def localByteLimit : Nat := 1048576
+
+def sumWeights : List Nat → Nat
+  | [] => 0
+  | w :: ws => w + sumWeights ws
+
+theorem weightOrder {xs ys : List Nat} (h : List.Perm xs ys) :
+    sumWeights xs = sumWeights ys := by
+  induction h with
+  | nil => rfl
+  | cons _ _ ih => simp only [sumWeights, ih]
+  | swap _ _ _ => simp only [sumWeights]; omega
+  | trans _ _ left right => exact left.trans right
+
+def localAlert (prior : Nat) (near approaching : List Nat) : Bool :=
+  let bytes := 13 * sumWeights near
+  decide (approachLimit ≤ sumWeights approaching ∨
+    (localByteLimit ≤ bytes ∧ prior < bytes))
+
+theorem alertOrder {near near' approaching approaching' : List Nat}
+    (prior : Nat) (hn : List.Perm near near') (ha : List.Perm approaching approaching') :
+    localAlert prior near approaching = localAlert prior near' approaching' := by
+  unfold localAlert
+  rw [weightOrder hn, weightOrder ha]
+
+theorem middleCell :
+    let w := 2*142*141
+    localAlert 0 [142*141] [w] = false ∧
+    localAlert 0 [142*141] [w,w] = true := by decide
+
+-- Within a sampling window recovery cannot clear an earlier short send.
+def pressured : List Bool → Bool
+  | [] => false
+  | flag :: rest => flag || pressured rest
+
+theorem recoveryKeepsPressure (xs ys : List Bool) :
+    pressured (xs ++ (true :: ys)) = true := by
+  induction xs with
+  | nil => rfl
+  | cons flag rest ih => simp [pressured, ih]
+
 def arrayText (xs : List Nat) : String :=
   "[" ++ String.intercalate ", " (xs.map fun x => toString x) ++ "]"
 
 def render : String :=
   "// Generated from verified/Adaptive.lean\n" ++
   "const WORKER_POLICY: [usize; 16] = " ++ arrayText workerTable ++ ";\n" ++
-  "const FORECAST_WIDTHS: [usize; 5] = " ++ arrayText widths ++ ";\n"
+  "const FORECAST_WIDTHS: [usize; 5] = " ++ arrayText widths ++ ";\n" ++
+  "const APPROACH_LIMIT: u64 = " ++ toString approachLimit ++ ";\n" ++
+  "const LOCAL_BYTE_LIMIT: u64 = " ++ toString localByteLimit ++ ";\n"
 
 end Adaptive
 

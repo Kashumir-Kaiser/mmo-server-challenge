@@ -4167,16 +4167,19 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     let (mut done, mut bytes, mut dropped) = (0usize, 0usize, 0usize);
     let mut retries=0;
     while done < q.len() {
+        let requested=q.len()-done;
         // SAFETY: every descriptor in this slice is initialized and points
         // to live address, iovec, optional ancillary data and packet storage.
         // sendmmsg is synchronous; it cannot retain these pointers.
         let r = unsafe {
             libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr().add(done).cast(),
-                (q.len() - done) as u32, 0)
+                requested as u32, 0)
         };
         if r <= 0 {
             if r<0 {
                 let err=std::io::Error::last_os_error();
+                port_queue::attempt(q[done].as_ref().socket_index(),requested,
+                    Err(err.raw_os_error().unwrap_or(libc::EIO)));
                 if err.kind()==ErrorKind::Interrupted{continue;}
                 // sendmmsg with zero progress cannot have sent the
                 // failing message. On a layout-specific rejection, retry
@@ -4216,6 +4219,8 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                         }
                     }
                 }
+            }else{
+                port_queue::attempt(q[done].as_ref().socket_index(),requested,Ok(0));
             }
             if boundaries!=0{
                 // Preserve the old per-batch failure scope. A failed
@@ -4227,6 +4232,9 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 done=end;continue;
             }
             break;
+        }
+        if (r as usize)<requested{
+            port_queue::attempt(q[done].as_ref().socket_index(),requested,Ok(r as usize));
         }
         retries=0;
         for m in &msgs[done..done + r as usize] {
@@ -5536,7 +5544,7 @@ pub(crate) fn send_tick(
             let plan=scatter::Plan::from_layout(hdr,layout);
             // Borrow grid records only during synchronous sendmsg. Due
             // reliable prefixes and ineligible snapshots still use Packer.
-            if let Some(n)=plan.send(&sockets()[s.sock],s.send_address(),records,runs,unrel) {
+            if let Some(n)=plan.send(&sockets()[s.sock],s.sock,s.send_address(),records,runs,unrel) {
                 port_queue::account_direct(s.sock,n);
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
                 if sampled {

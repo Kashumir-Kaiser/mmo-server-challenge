@@ -349,7 +349,7 @@ impl Plan {
 
     pub(super) fn stride(&self)->usize{self.stride}
 
-    pub(super) fn send(&self,sock:&UdpSocket,addr:SendAddress,records:&[[u8;RECORD]],
+    pub(super) fn send(&self,sock:&UdpSocket,port:usize,addr:SendAddress,records:&[[u8;RECORD]],
                         runs:&[Range<usize>],tail:&[u8])->Option<usize> {
         let mut iovs=[const {libc::iovec{iov_base:ptr::null_mut(),iov_len:0}};MAX_IOVS];
         let mut n=0usize;
@@ -410,7 +410,9 @@ impl Plan {
                 debug_assert_eq!(sent as usize,self.total);
                 return Some(sent as usize);
             }
-            if std::io::Error::last_os_error().kind()!=ErrorKind::Interrupted{return None;}
+            let err=std::io::Error::last_os_error();
+            port_queue::attempt(port,1,Err(err.raw_os_error().unwrap_or(libc::EIO)));
+            if err.kind()!=ErrorKind::Interrupted{return None;}
         }
     }
 }
