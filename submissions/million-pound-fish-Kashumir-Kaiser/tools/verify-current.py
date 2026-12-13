@@ -177,3 +177,85 @@ for ranks in permutations(range(6)):
     assert set(jobs[12:])==set(range(4))
 assert Counter(p%4 for p in range(16))=={k:4 for k in range(4)}
 print(cases,'packet layouts,',cycles,'ready-lane rotations, 720 split schedules passed.')
+
+# Exercise the very tables included in the server build. These are
+# finite checks of the controller model, not end-to-end timing samples.
+import re
+policy_source=read('crates/server/src/game/adaptive_policy.rs')
+def table(name):
+    return json.loads(re.search(r'const '+name+r': .*? = (\[.*?\]);',policy_source).group(1))
+worker=table('WORKER_POLICY')
+widths=table('FORECAST_WIDTHS')
+for eight,six,probe,wins in product(range(2),repeat=4):
+    key=eight+2*six+4*probe+8*wins
+    assert worker[key]==(6 if eight and (wins if six else probe) else 8)
+
+def simulate_workers(cost,old=False,seed=1200):
+    samples=[{} for _ in range(4)]
+    history=[]
+    for i in range(700):
+        t=(seed+i)&0xffffffff
+        p=t%4
+        s=samples[p]
+        def fresh(w):
+            return w in s and ((t-s[w][0])&0xffffffff)<=32
+        wins=6 in s and 8 in s and s[6][1]*100<s[8][1]*96
+        if old:
+            chosen=6 if fresh(8) and fresh(6) and wins else 8
+        else:
+            chosen=worker[int(fresh(8))+2*fresh(6)+4*(t//4%4==p)+8*wins]
+        s[chosen]=(t,cost(i,chosen))
+        history.append(chosen)
+    return history
+faster_six=lambda i,w:31000 if w==6 else 37000
+original=simulate_workers(faster_six,True)
+updated=simulate_workers(faster_six)
+assert original.count(8)==700 and updated.count(6)>600
+for seed in [*range(1200,1216),0xffffff00]:
+    for first in (6,8):
+        run=simulate_workers(lambda i,w:31000 if (i<350)==(w==first) else 37000,seed=seed)
+        assert run[:350].count(first)>280 and run[350:].count(14-first)>280
+        for p in range(4):
+            turns=run[p::4]
+            for i in range(len(turns)-13):
+                assert set(turns[i:i+14])=={6,8}
+print('700 eligible ticks, six faster: old',dict(Counter(original)),'new',dict(Counter(updated)))
+
+# Scan unordered cell pairs once. Test both axes, asymmetric diagonals,
+# world edges and a one-cell change at the 91-unit horizon.
+def visited(a,b):
+    if a==b:return True
+    x,y=sorted((a,b))
+    dy=y//400-x//400
+    return dy<len(widths) and abs(y%400-x%400)<=widths[dy]
+for dx,dy in product(range(400),repeat=2):
+    possible=(25*max(0,dx-1))**2+(25*max(0,dy-1))**2<=91**2
+    assert visited(0,400*dy+dx)==possible
+    assert visited(399,400*dy+399-dx)==possible
+for a,b in [((1024,1000),(1100,1000)),((1000,1024),(1000,1100)),
+            ((1100,1024.99),(1049.99,1100)),((0,9899),(0,9975))]:
+    def cell(p):return int(p[0]//25)+400*int(p[1]//25)
+    x,y=cell(a),cell(b)
+    assert max(abs(x%400-y%400),abs(x//400-y//400))==4
+    assert 50<hypot(a[0]-b[0],a[1]-b[1])<=91
+    assert visited(x,y)*2*200*200==80000
+print('160,000 cell separations in each orientation and 80,000 directed approach pairs passed.')
+
+def ledger(q,a,c):
+    return max(0,min(2**64-1,q+a-c))
+for cap in (78125000,250000000):
+    for target in range(16):
+        port=[0]*16
+        global_debt=0
+        for t in range(4):
+            for p in range(16):
+                offered,service=(1000000,0) if p==target else (100000,cap//16)
+                port[p]=ledger(port[p],offered,service)
+            global_debt=ledger(global_debt,2500000,cap)
+        assert global_debt==0 and port[target]==sum(port)==4000000
+        assert ledger(port[target],1000000,250000)==4750000
+        assert ledger(4750000,0,cap//16)==0
+        for _ in range(4):
+            port[target]=ledger(port[target],1000000,0)
+        assert port[target]==8000000
+print('32 isolated stall models passed with 4 MB local debt, 8 MB projected and zero global debt.')

@@ -326,7 +326,7 @@ function connect() {
     visualFight=null; visualLanding=null; closeTalk(); fishingUI.reset();combatUI.reset();skillUI.reset();masteryCollectionsUI.reset();crewUI.reset();
     invite = null;
     $("invite").replaceChildren();
-    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;physical=0;live=null;crewIds.clear();bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();recordsUI.reset();voyageUI.reset();careerUI.reset();prestigeUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();villageUI.reset();associationUI.reset();festivalUI.reset();tournamentUI.reset();starterUI.reset();tavernUI.reset();specialistUI.reset();legendaryUI.reset();partyUI.reset();guildUI.reset();encounterUI.reset();chatUI.reset();duelUI.reset();rankingUI.reset();contractUI.reset();tradeUI.reset();safetyUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
+    questUI.reset();chart.reset(null,mask);inventory=null;tideContractRows=null;layer=0;physical=0;live=null;inspected=null;crewIds.clear();bagPage=0;ferryPending=null;ferryRide=null;ferryFinish=null;lastFerryOrigin=null;activeMaster=null;activeQuestId=null;masterPending=null;supplyPending=null;schoolLedgerStamp="";speciesUI.reset();recordsUI.reset();voyageUI.reset();careerUI.reset();prestigeUI.reset();equipmentUI.reset();tackleUI.reset();skiffUI.reset();suppliesUI.reset();spiritUI.reset();villageUI.reset();associationUI.reset();festivalUI.reset();tournamentUI.reset();starterUI.reset();tavernUI.reset();specialistUI.reset();legendaryUI.reset();partyUI.reset();guildUI.reset();encounterUI.reset();chatUI.reset();duelUI.reset();rankingUI.reset();contractUI.reset();tradeUI.reset();safetyUI.reset();harborUI.reset();progressionUI.reset();pack.reset();updateGearArt();footprints.clear();selfMotion.x=undefined;selfMotion.y=undefined;selfMotion.layer=undefined;selfMotion.transition=null;showPanel(null);
     renderFerryControls();
     $("connection").textContent = "Disconnected";
     $("login").hidden = false;
@@ -867,15 +867,24 @@ setInterval(() => {
   for (const [id, p] of nearby) {
     const info=nearbyInfo(p,x,y,layer,fight,me),row=document.createElement("div");
     row.className="neighbor-card";row.dataset.role=info.role.toLowerCase();
-    const label=document.createElement("span"),name=document.createElement("strong"),detail=document.createElement("small");
-    name.textContent=p.name;detail.textContent=info.role+" · "+info.peerLayer+" · "+(info.inRange?"In range":"Out of range");
-    label.append(name,detail);row.append(label);
+    const label=document.createElement("span"),name=document.createElement("button"),detail=document.createElement("small");
+    name.type="button";name.className="focus-angler";name.textContent=nameFor(id);
+    name.setAttribute("aria-pressed",String(inspected===id));
+    name.setAttribute("aria-label","Highlight "+name.textContent);
+    name.onclick=()=>{
+      if(!peers.has(id)||id===me)return;
+      inspected=inspected===id?null:id;
+      neighborhood="";showPanel(null);
+    };
+    label.append(name);
+    detail.textContent=info.role+" · "+info.peerLayer+" · "+(info.inRange?"In range":"Out of range");
+    label.append(detail);row.append(label);
     if(info.action&&!(info.action==="invite"&&fightMode(fight)==="competitive")){
       const b=document.createElement("button");
       b.textContent=info.action==="invite"?"Invite helper":"Inspect line";
       b.onclick=()=>{const current=peers.get(id);if(!current)return;const action=nearbyInfo(current,x,y,layer,fight,me).action;if(action!==info.action)return;
         if(action==="invite"){if(fightMode(fight)!=="competitive")act("invite",{target:id});}
-        else {inspected=id;encounterUI.inspect(id);}
+        else {inspected=id;neighborhood="";encounterUI.inspect(id);}
       };
       row.append(b);
     }
@@ -1309,10 +1318,11 @@ function scene(now) {
     const movement=motionAt(state,px,py,now,p.flags&3),screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
     if(screenX>=-64&&screenX<=W+64&&screenY>=-64&&screenY<=H+64)players.push({id,x:screenX,y:screenY,wx:px,wy:py,layer:p.flags&3,flags:p.flags,name:p.name,movement});
   }
+  const selected=peers.has(inspected)?inspected:fight?.owner;
   const crowd=arrangePlayers(players,self,(p,dx,dy)=>{
     const wx=p.wx+dx/scale,wy=p.wy+dy/scale;
     return wx>=0&&wx<=10000&&wy>=0&&wy<=10000&&(p.layer===2?Boolean(mask(Math.min(399,Math.floor(wx/25)),Math.min(399,Math.floor(wy/25)))&4):travelAt(wx,wy)===p.layer);
-  });
+  },selected);
   for(const p of crowd.display){
     const pxCell=Math.floor((p.wx+p.dx/scale)/25),pyCell=Math.floor((p.wy+p.dy/scale)/25);
     items.push({y:p.y,key:'player:'+p.id,bounds:actorBounds(p.x,p.y,p.layer,Boolean((p.flags>>2)&3),Boolean(p.flags&16)),
@@ -1362,8 +1372,11 @@ function scene(now) {
   }
   art.finishWorld();
   for(const label of labels)label();
-  const stacked=plates(ctx,crowd,self,crewIds,fight?.owner??(peers.has(inspected)?inspected:null),compactHUD.matches,hudBoxes);
-  setText('stacked',stacked?stacked+' stacked':'');
+  const stacked=plates(ctx,crowd,self,crewIds,selected,compactHUD.matches,hudBoxes);
+  // At a narrow coast all visual offsets may be illegal. Retain an
+  // explicit name in the stack readout without moving anyone onto land.
+  const blockedName=crowd.focusStacked?nameFor(selected)+' · ':'';
+  setText('stacked',stacked?blockedName+stacked+' stacked':'');
 
   if(me){drawLocalMarker(ctx,W/2,H/2,layer);drawPlayerLabel(ctx,'You',W/2,H/2-(selfFlags&16?52:layer===1?25:30),true);}
   updateTalk();

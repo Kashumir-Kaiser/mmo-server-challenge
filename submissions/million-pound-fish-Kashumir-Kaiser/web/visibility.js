@@ -32,7 +32,7 @@ function cellSet(grid,x,y,value){
   let row=grid.get(y);if(!row){row=new Map();grid.set(y,row);}
   row.set(x,value);return value;
 }
-export function arrangePlayers(players,self,canPlace=()=>true){
+export function arrangePlayers(players,self,canPlace=()=>true,focus=null){
   const grid=new Map(),display=[],overflowGrid=new Map(),overflow=[],dead=new Map(),cell=36;
   const range=(self?.flags&16)||players.some(p=>p.flags&16)?2:1;
   const conflicts=(x,y,layer,flags)=>{
@@ -54,7 +54,9 @@ export function arrangePlayers(players,self,canPlace=()=>true){
     const u=Math.floor(p.x/cell),v=Math.floor(p.y/cell);
     (cellGet(grid,u,v)||cellSet(grid,u,v,[])).push(p);
   };
+  let focusStacked=false;
   const stack=p=>{
+    if(p.id===focus)focusStacked=true;
     const u=Math.floor(p.x/cell),v=Math.floor(p.y/cell);
     let group=cellGet(overflowGrid,u,v);
     if(!group){group=cellSet(overflowGrid,u,v,{x:p.x,y:p.y,count:0});overflow.push(group);}
@@ -66,7 +68,12 @@ export function arrangePlayers(players,self,canPlace=()=>true){
   for(let i=1;i<players.length;i++)if(players[i-1].id>players[i].id){
     ordered=[...players].sort((a,b)=>a.id-b.id);break;
   }
-  for(const p of ordered){
+  // The inspected angler gets the first legal offset after the local
+  // reservation, before a dense origin can be marked fully occupied.
+  const selected=focus==null?-1:ordered.findIndex(p=>p.id===focus);
+  for(let rank=selected<0?0:-1;rank<ordered.length;rank++){
+    if(rank===selected)continue;
+    const p=ordered[rank<0?selected:rank];
     const ferry=Boolean((p.flags|self?.flags)&16),sx=ferry?74:p.layer===1||self?.layer===1?36:22,sy=ferry?36:29;
     // The origin and collision class fully determine the candidate positions
     // and reservation conflicts; terrain may still vary by player.
@@ -90,7 +97,7 @@ export function arrangePlayers(players,self,canPlace=()=>true){
       stack(p);
     }
   }
-  return {display,overflow};
+  return focusStacked?{display,overflow,focusStacked}:{display,overflow};
 }
 // Immediately reveal the local angler, then gently restore the foreground
 // object when the player passes it. Keys are world anchored across camera motion.
@@ -148,11 +155,20 @@ export function nameplates(){
     let length=0;
     const halfSelf=self.flags&16?58:40;
     for(const p of crowd.display){
-      const x=Math.round(p.x),y=Math.round(p.y-(p.flags&16?52:p.layer===1?25:30));
+      const x=Math.round(p.x);
+      let y=Math.round(p.y-(p.flags&16?52:p.layer===1?25:30));
       const half=Math.ceil((Math.min(16,(p.name||'Angler').length)*5+8)/2)+2;
-      const l=x-half,r=x+half,t=y-10,b=y+5;
-      if(l<0||r>w||t<0||b>h)continue;
-      if(l<self.x+halfSelf&&r>self.x-halfSelf&&t<self.y+24&&b>self.y-61)continue;
+      const l=x-half,r=x+half;
+      if(l<0||r>w)continue;
+      if(l<self.x+halfSelf&&r>self.x-halfSelf&&y-10<self.y+24&&y+5>self.y-61){
+        if(p.id!==focus)continue;
+        // A selected skiff next to us usually has no room directly
+        // above its mast. Keep its name on the same horizontal anchor.
+        y=Math.floor(self.y-67);
+        if(y<10||hud.some(q=>l<q.r&&r>q.l&&y-10<q.b&&y+5>q.t))y=Math.ceil(self.y+35);
+      }
+      const t=y-10,b=y+5;
+      if(t<0||b>h)continue;
       let blocked=false;
       for(const q of hud)if(l<q.r&&r>q.l&&t<q.b&&b>q.t){blocked=true;break;}
       if(blocked)continue;

@@ -96,7 +96,7 @@ pub(super) fn account(port:usize,q:&[Out],(drops,n):(usize,usize)){
         if drops!=0{c.refused.fetch_add(drops as u64,Ordering::Relaxed);}
     }
 }
-pub(crate) fn sample()->Option<[(u64,u64,u64);P]>{
+pub(crate) fn sample()->Option<[(u64,u64,u64,bool);P]>{
     SERVICE.get().map(|a|std::array::from_fn(|p|{
         let c=&a[p];
         let lost=c.refused.swap(0,Ordering::Relaxed);
@@ -108,7 +108,7 @@ pub(crate) fn sample()->Option<[(u64,u64,u64);P]>{
         if tuning().fanout_counters&&(partial|retries|plain|lost|oversize|completed)!=0{
             eprintln!("port={p} partial={partial} retries={retries} gso_fallback={plain} lost_segments={lost} unrepresentable_views={oversize} last_submit_us={completed}");
         }
-        (c.offered.swap(0,Ordering::Relaxed),c.accepted.swap(0,Ordering::Relaxed),lost+oversize)
+        (c.offered.swap(0,Ordering::Relaxed),c.accepted.swap(0,Ordering::Relaxed),lost+oversize,retries>0||partial>0)
     }))
 }
 pub(crate) fn init(stats:Arc<NetStats>){

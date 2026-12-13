@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 python3 tools/verify-current.py
+(cd verified && lean --run Adaptive.lean) > "$tmp/adaptive_policy.rs"
+cmp crates/server/src/game/adaptive_policy.rs "$tmp/adaptive_policy.rs"
 (cd verified && lean Current.lean && lean InteractionSleep.lean && lean NativeBounds.lean && lean Fanout.lean)
 (cd verified && lean --run CoreRules.lean) > "$tmp/core_rules.h"
 cmp verified/core_rules.h "$tmp/core_rules.h"

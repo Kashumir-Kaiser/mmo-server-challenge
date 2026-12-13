@@ -51,3 +51,30 @@ for(const [W,H] of [[712,400],[711,400],[390,844],[844,390],[320,568]]){
   draw(ctx,crowd,self,new Set([4]),5,true,[{l:590,r:630,t:112,b:142}]);
   assert.deepEqual(names,['p3','p4','p1']);
 }
+// A selected high ID must be reserved before dead-origin memoization.
+// Changing the focus cannot make the local character move or lose a peer.
+for(const layer of [0,1])for(const [width,height] of [[712,400],[320,568],[384,216]]){
+  const self={id:0,x:width/2,y:height/2,layer};
+  const players=Array.from({length:1000},(_,i)=>({...self,id:i+1,name:'Viewer'+(i+1)}));
+  const original=JSON.stringify(players),paint=nameplates();
+  const names=[],ctx={canvas:{width,height},fillText(s){names.push(s)},fillRect(){}};
+  for(const selected of [1000,999,1]){
+    names.length=0;
+    const crowd=arrangePlayers(players,self,()=>true,selected);
+    assert.equal(crowd.display[0].id,selected);
+    assert.equal(crowd.display.filter(p=>p.id===selected).length,1);
+    assert(crowd.display[0].dx||crowd.display[0].dy);
+    const stacked=paint(ctx,crowd,self,new Set(),selected,width<=400);
+    assert.equal(names[0],'Viewer'+selected);
+    assert.equal(stacked+crowd.display.length,1000);
+    assert.equal(JSON.stringify(players),original);
+  }
+  // The left offset is forbidden. Selection must still respect terrain.
+  const right=arrangePlayers(players,self,(_,dx)=>dx>0,1000);
+  assert(right.display[0].id===1000&&right.display[0].dx>0);
+  const blocked=arrangePlayers(players,self,()=>false,1000);
+  assert.equal(blocked.display.length,0);
+  assert.equal(blocked.focusStacked,true);
+  assert.equal(blocked.overflow.reduce((n,p)=>n+p.count,0),1000);
+}
+console.log('Selected portraits and names survived 1,000-player land and skiff pileups.');

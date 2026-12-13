@@ -208,7 +208,11 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #claim{width:100%;margin-top:4px;background:#e0be7b;color:#253d40}
 #neighbors{display:grid;gap:5px}.neighbor-card{padding:7px 8px;background:#27494d;border-left:3px solid #819b92;min-width:0}
 .neighbor-card[data-role=owner]{border-left-color:#d7b477}.neighbor-card[data-role=helper]{border-left-color:#8ec4a4}.neighbor-card[data-role=intruder]{border-left-color:#df9589}
-.neighbor-card span{display:grid;min-width:0;gap:1px}.neighbor-card strong{overflow-wrap:anywhere}.neighbor-card small{color:#acc7b9;font-size:10px}.neighbor-card button{flex:none}
+.neighbor-card span{display:grid;min-width:0;gap:1px}.neighbor-card strong{overflow-wrap:anywhere}
+#neighbors .neighbor-card{flex-wrap:wrap}
+#neighbors .focus-angler{overflow-wrap:anywhere;text-align:left;text-decoration:underline;text-underline-offset:3px;font-weight:700;color:var(--foam);background:transparent;border:1px solid transparent;box-shadow:none;padding:3px}
+#neighbors .focus-angler[aria-pressed=true]{color:var(--gold);border-color:currentColor}
+.neighbor-card small{color:#acc7b9;font-size:10px}.neighbor-card button{flex:none}
 .invitation-card{display:grid;gap:5px;padding:8px;background:#514e3d;border:1px solid #cdb17a;color:#f5dba6;margin:5px 0}
 #scores{margin:5px 0;padding:0 0 0 23px}#scores li{padding:5px 4px;border-bottom:1px solid #456765;color:#e6d3ae}
 .map-frame{pointer-events:auto;padding:5px;border:2px solid #8f9e89}.map-heading{display:flex;align-items:center;justify-content:space-between;gap:3px}.map-heading small{font-size:8px;letter-spacing:.07em;color:#bdcdb9}.map-heading button{padding:0 3px;font-size:14px;line-height:16px;min-width:22px}
