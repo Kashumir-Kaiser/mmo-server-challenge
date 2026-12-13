@@ -517,6 +517,8 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 
 /* The three grounds share a quiet, opaque instrument panel. */
 :root{--ink:#152e32;--sea:#18363b;--cream:#f5e8c8;--muted:#a7c4b7;--gold:#e1b776;--foam:#86e0d0;--alarm:#ff967c;--left:max(10px,env(safe-area-inset-left));--top:max(10px,env(safe-area-inset-top));--right:max(10px,env(safe-area-inset-right));--bottom:max(10px,env(safe-area-inset-bottom))}
+.helm{display:contents}
+#scene:has(#login:not([hidden])) .helm,#scene.fighting .helm{display:none}
 .instrument{position:absolute;top:var(--top);left:var(--left);display:grid;justify-items:start;gap:6px;max-width:min(320px,54vw);pointer-events:none}
 .instrument .location,.instrument #tools{position:static;max-width:100%}
 .instrument #tools{pointer-events:auto}
@@ -552,11 +554,17 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid 
 @media(pointer:coarse),(max-width:700px),(max-height:480px){
   #scene button,#login .hat-options button,#scene .skill-slot{min-height:44px;min-width:44px}
   #scene .hat-options{flex-wrap:wrap}
-  .instrument{max-width:calc(100vw - 118px - var(--left) - var(--right));gap:4px}
+  .helm{position:absolute;top:var(--top);left:var(--left);right:var(--right);display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:5px;pointer-events:none}
+  .helm .instrument,.helm .map-frame,.helm #bearing{position:static;max-width:100%;min-width:0}
+  .helm .instrument{gap:4px;justify-self:start}
+  .helm .map-frame{pointer-events:auto}
+  .helm #tools{flex-wrap:wrap}
+  .helm #bearing{grid-column:1/-1;justify-self:start}
+  .helm #objective{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #connection:empty,.location :is(#connection,#local-tide,#local-field,#local-conditions,#island-time){display:none}
   .location{padding:4px 7px;width:100%;font-size:13px}
   .location strong,.location small,#bearing strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  #bearing{bottom:auto;top:calc(var(--top) + 148px);left:var(--left);right:auto;max-width:calc(100vw - var(--left) - var(--right));padding:4px 7px}
+  #bearing{padding:4px 7px}
   #bearing>div:last-child{display:flex;align-items:center;gap:5px;min-width:0}
   #bearing small{white-space:nowrap}
   .map-frame canvas{width:78px}
@@ -567,7 +575,10 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid 
   .actions #more-actions{display:block;grid-column:2;grid-row:1/3}
   .actions #cast{grid-column:1;grid-row:2}
   .actions :is(#talk,#boat,#deep){grid-column:1;grid-row:1}
-  .actions:not(.expanded)>button:not(#cast,#more-actions,#talk,#boat,#deep),.actions:not(.expanded):has(:is(#boat,#deep):not([hidden])) #talk{display:none}
+  .actions:not(.expanded)>button:not(#cast,#more-actions,#talk,#boat,#deep),
+  .actions:not(.expanded):has(:is(#boat,#deep):not([hidden])) #talk:not([data-radio]),
+  .actions:not(.expanded):has(#talk[data-radio]) :is(#boat,#deep),
+  .actions:not(.expanded):has(#boat:not([hidden])) #deep{display:none}
   .actions.expanded{display:flex;flex-direction:column;flex-wrap:nowrap;overflow:auto;max-height:60dvh;justify-content:start;align-content:stretch;touch-action:pan-y;background:var(--sea);padding:6px;z-index:3}
   .actions.expanded #more-actions{order:-1}
   #messages{bottom:calc(102px + var(--bottom));max-width:calc(100% - 2 * var(--left));font-size:12px}
@@ -577,9 +588,11 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid 
   #panel .workshop-upgrades,#panel .supply-actions{grid-template-columns:1fr}
 }
 @media(max-height:480px){
-  .instrument{max-width:30vw}
+  .helm{grid-template-columns:minmax(146px,30%) minmax(0,1fr) auto}
+  .helm .map-frame{grid-column:3;grid-row:1}
+  .helm #bearing{grid-column:2;grid-row:1;justify-self:center}
   .location strong{font-size:14px}
-  #bearing{left:32vw;top:var(--top);max-width:42vw}
+  .helm #bearing .compass-disc{flex-shrink:0}
   #bearing>div:last-child{flex-wrap:wrap;gap:1px 5px}
   #messages{max-width:32vw;bottom:calc(var(--bottom) + 101px)}
   #messages #notice{max-height:2.75em}

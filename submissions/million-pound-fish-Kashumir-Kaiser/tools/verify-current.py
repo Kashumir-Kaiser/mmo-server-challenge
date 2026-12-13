@@ -125,3 +125,55 @@ for n,target in [(4400,257259200),(8000,850544000),(8800,1028966400),(11000,1607
 assert 13*142*141<256*1024<13*143*142
 assert 13*4*142*141<2**20<13*568*567
 print('Both 66M-sample schedules, UDP floors and boundary crowd passed.')
+
+# Independent models. The Rust tests also compare actual emitted bytes.
+def planned(room,rows):
+    first=min(rows,max(0,room-9)//13)
+    if first:
+        room-=9+13*first
+    extra=(rows-first+104)//105
+    if extra:
+        room=1379-9-13*(rows-first-105*(extra-1))
+    return 1+extra+(room<21)
+
+def packed(room,rows):
+    segments=1
+    while rows:
+        if room<22:
+            segments+=1
+            room=1379
+        take=min(rows,(room-9)//13)
+        room-=9+13*take
+        rows-=take
+    return segments+(room<21)
+
+cases=0
+for room in range(1380):
+    for rows in (0,1,2,102,103,104,105,106,208,209,210,211,4199,4200,21999,26773,26774):
+        assert planned(room,rows)==packed(room,rows)
+        cases+=1
+assert planned(1379,26773)==255 and planned(1379,26774)==256
+# Every possible ready subset on both parity lanes and every starting
+# cursor. A blocked first socket stays ready at every subsequent turn.
+cycles=0
+for lane in range(2):
+    for mask in range(1,256):
+        ready={lane+2*i for i in range(8) if mask>>i&1}
+        for cursor in range(16):
+            order=sorted(ready,key=lambda p:(p-cursor)%16)
+            actual=[]
+            for _ in range(2*len(ready)):
+                while cursor not in ready:
+                    cursor=(cursor+1)%16
+                actual.append(cursor)
+                cursor=(cursor+1)%16
+            assert actual==order*2
+            cycles+=1
+# All pair permutations cover exactly the twelve unsplit ranks.
+from itertools import permutations
+for ranks in permutations(range(6)):
+    jobs=[j for i in ranks for j in (4+i,15-i)]+[0,1,2,3]
+    assert sorted(jobs)==list(range(16))
+    assert set(jobs[12:])==set(range(4))
+assert Counter(p%4 for p in range(16))=={k:4 for k in range(4)}
+print(cases,'packet layouts,',cycles,'ready-lane rotations, 720 split schedules passed.')

@@ -268,4 +268,71 @@ theorem pipelineGain (m b s : Nat) :
   have hs : max b s + min b s = b+s := by omega
   rw [Nat.add_mul, Nat.one_mul, Nat.add_assoc, ← Nat.mul_add, hs, Nat.add_comm]
 
+-- Fresh ports have identical loads, so the cyclic tie-break decides.
+def firstSurveys (p : Nat) := ((List.range 16).filter (fun i => i % 4 == p)).length
+
+theorem staggered :
+    [firstSurveys 0, firstSurveys 1, firstSurveys 2, firstSurveys 3] = [4,4,4,4] := by
+  decide
+
+-- Count only the bounds pass. Exceptional lookups are separate work.
+theorem steadyVisits (n : Nat) : 4*n - n = 3*n := by omega
+
+theorem nearAfterMotion (now old viewer subject : Nat)
+    (near : now ≤ 50) (motion : old ≤ now + 2*(viewer+subject))
+    (guard : 2*(viewer+subject) ≤ 99) : old < 150 := by omega
+
+-- A worker pairs two ranks from 4..15. The two ranges are disjoint
+-- and neither includes a split job. Every rank in 4..15 has a preimage.
+theorem wholePairs (i : Nat) (h : i < 6) :
+    4 ≤ 4+i ∧ 4+i < 10 ∧ 10 ≤ 15-i ∧ 15-i < 16 := by omega
+
+theorem wholeCoverage (r : Nat) (lo : 4 ≤ r) (hi : r < 16) :
+    ∃ i : Nat, i < 6 ∧ (r = 4+i ∨ r = 15-i) := by
+  by_cases h : r < 10
+  · exact ⟨r-4, by omega, Or.inl (by omega)⟩
+  · exact ⟨15-r, by omega, Or.inr (by omega)⟩
+
+-- An eight-bin schedule on sixteen jobs consists entirely of pairs
+-- or contains a triple. Given lower bounds for each class, the smaller
+-- one is a valid pruning threshold even when pair-only plans lose.
+theorem twoOrThree (pairCost lightTriple actual : Nat)
+    (casesBound : pairCost ≤ actual ∨ lightTriple ≤ actual) :
+    min pairCost lightTriple ≤ actual := by omega
+
+-- Port indices on one lane are 2*i+lane. Scanning the next eight
+-- parity slots reaches any ready port irrespective of earlier refusals.
+theorem roundRobin (i target : Nat) (hi : i < 8) (ht : target < 8) :
+    ∃ steps : Nat, 1 ≤ steps ∧ steps ≤ 8 ∧ (i+steps)%8 = target := by
+  by_cases h : i < target
+  · exact ⟨target-i, by omega, by omega, by omega⟩
+  · exact ⟨8+target-i, by omega, by omega, by omega⟩
+
+theorem partnerTurn (p : Nat) (hp : p < 16) :
+    (p+8)%16 ≠ p ∧ ((p+8)%16)%2 = p%2 := by omega
+
+-- A turn either advances the prefix, spends a retry or changes GSO to
+-- plain once. Ordering is scoped to the sender, before network loss.
+def sendRank (remaining credit gso : Nat) := remaining*5+credit+5*gso
+theorem retryProgress (n r g : Nat) :
+    sendRank n r g < sendRank n (r+1) g := by unfold sendRank; omega
+theorem fallbackProgress (n r : Nat) :
+    sendRank n 4 0 < sendRank n r 1 := by unfold sendRank; omega
+theorem retireProgress (n k r g : Nat) (positive : 0 < k) (fits : k ≤ n) :
+    sendRank (n-k) 4 g < sendRank n r g := by unfold sendRank; omega
+theorem retainedBlocks (free building queued owned : Nat)
+    (conservation : free+building+queued+owned = 4) :
+    (building+queued+owned)*256*1400 ≤ 1433600 := by omega
+
+-- A parked writer owns no syscall. An assistant can claim an idle
+-- front, but neither role may acquire it while a turn is in progress.
+inductive Lease where
+  | idle | writer | helper
+  deriving DecidableEq
+def claim (old wanted : Lease) : Lease :=
+  if old == .idle then wanted else old
+theorem exclusiveSender (owner next : Lease) (held : owner ≠ .idle) :
+    claim owner next = owner := by
+  cases owner <;> simp_all [claim]
+
 end Current

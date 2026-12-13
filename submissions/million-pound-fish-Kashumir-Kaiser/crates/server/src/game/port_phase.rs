@@ -47,7 +47,13 @@ fn bounded_assignment_with_history(weights:&[u64],workers:usize,budget:usize,
     if weights.is_empty(){return PortAssignment{homes:[0;MAX_PORT_JOBS],makespan:0,lower:0,exact:true};}
     let m=workers.min(weights.len());
     let sum=weights.iter().map(|&w|w as u128).sum::<u128>();
-    let lower=partition_lower_bound(weights,m,sum);
+    let mut lower=partition_lower_bound(weights,m,sum);
+    if m==8&&weights.len()==16{
+        // Any triple costs at least the three lightest jobs. With no
+        // triple, swapping partners to pair the extremes is minimax.
+        let pairs=(0..8).map(|i|weights[i] as u128+weights[15-i] as u128).max().unwrap();
+        lower=lower.max(pairs.min(weights[13..].iter().map(|&x|x as u128).sum()));
+    }
     let mut loads=[0u128;MAX_PORT_JOBS];
     let mut best_owner=[0usize;MAX_PORT_JOBS];
     for (i,&weight) in weights.iter().enumerate(){
@@ -77,6 +83,24 @@ fn bounded_assignment_with_history(weights:&[u64],workers:usize,budget:usize,
         let makespan=loads[..m].iter().copied().max().unwrap_or(0);
         if makespan<best||makespan==best&&migrations<best_migrations{
             best=makespan;best_owner=owners;best_migrations=migrations;
+        }
+    }
+    if m==8&&weights.len()==16{
+        let mut cost=0;
+        let mut owners=[0;MAX_PORT_JOBS];
+        let mut free=0xffu16;
+        for i in 0..8{
+            let j=15-i;
+            cost=cost.max(weights[i] as u128+weights[j] as u128);
+            let w=[i,j].into_iter().filter_map(|k|previous_owner?.get(k).copied())
+                .find(|&w|w<8&&(free&(1<<w))!=0).unwrap_or(free.trailing_zeros() as usize);
+            free&=!(1<<w);
+            owners[i]=w;owners[j]=w;
+        }
+        if cost<best{
+            best=cost;best_owner=owners;
+            best_migrations=(0..16).filter(|&i|previous_owner.and_then(|p|p.get(i))
+                .is_some_and(|&w|w!=usize::MAX&&w!=owners[i])).count();
         }
     }
     let mut remaining=budget;
@@ -182,6 +206,14 @@ fn bounded_configured()->bool{
     })
 }
 
+#[derive(Clone,Copy,Debug)]
+pub(super) struct SplitPlan {
+    // The first 12 slots are whole jobs. Slots 12..16 refer to the
+    // four highest predicted costs in the original descending order.
+    ranks:[usize;16],
+    cuts:[usize;4],
+    finish:u128,
+}
 #[derive(Default)]
 pub(super) struct PortPhase{
     active_limit:usize,
@@ -358,9 +390,16 @@ impl PortPhase{
     // Same phase/candidate/byte units as the spatial scheduler. This
     // estimates a lower-cost-model alternative before running either
     // scheduler; no benchmark client or map-specific behavior is used.
-    pub(super) fn prepare_adaptive(&mut self,players:&[Option<Player>],tick:u32,workers:usize)->bool{
+    #[cfg(test)]
+    fn prepare_adaptive(&mut self,players:&[Option<Player>],tick:u32,workers:usize)->bool{
+        self.choose(players,tick,workers,None).is_some()
+    }
+    // None means spatial fallback. A viable port route is either a whole
+    // assignment or a complete split schedule, never an unowned suffix.
+    pub(super) fn choose(&mut self,players:&[Option<Player>],tick:u32,workers:usize,
+        split_views:Option<&[View]>)->Option<Option<SplitPlan>>{
         self.ranked.clear();
-        if workers<2{return false;}
+        if workers<2{return None;}
         let phase=(tick%4) as usize;
         for (p,slots) in self.ports.iter().enumerate(){
             if slots.is_empty(){continue;}
@@ -369,56 +408,70 @@ impl PortPhase{
             let cost=self.estimated_cost(p,phase,tick,work,slots.len(),work.saturating_sub(cold));
             self.ranked.push((p,cost));
         }
-        if self.ranked.len()<workers||self.ranked.len()>MAX_PORT_JOBS{return false;}
+        if self.ranked.len()<workers||self.ranked.len()>MAX_PORT_JOBS{return None;}
         self.order_ranked();
         let use_bounded=bounded_configured();
         let total=self.ranked.iter().map(|&(_,cost)|cost as u128).sum::<u128>();
-        let mut weights=[0u64;MAX_PORT_JOBS];
-        for (dest,&(_,cost)) in weights.iter_mut().zip(&self.ranked){*dest=cost;}
-        let lower=partition_lower_bound(&weights[..self.ranked.len()],workers,total);
-        if !balanced_enough(lower,total,workers){return false;}
-        let Some(plan)=self.build_assignment(workers,if use_bounded{PORT_SEARCH_NODES}else{0})else{return false;};
-        if !balanced_enough(plan.makespan,total,workers){return false;}
+        let plan=self.build_assignment(workers,if use_bounded{PORT_SEARCH_NODES}else{0})?;
+        let mut split=None;
+        let may_cut=workers==6&&self.order.len()==16&&self.registered>=1024&&split_views.is_some();
+        if may_cut{
+            self.resort(players,tick,true);
+            split=self.split_six(split_views.unwrap(),tick).filter(|p|
+                balanced_enough(p.finish,total,6)&&p.finish*100<plan.makespan*96);
+        }
+        if split.is_none()&&!balanced_enough(plan.makespan,total,workers){return None;}
         self.assignment=Some(plan);
-        self.resort(players,tick,true);
+        if !may_cut{self.resort(players,tick,true);}
         self.reset_observation();
-        true
+        Some(split)
     }
-    // Four late fragments, each with exactly one predecessor. Reject the
-    // split unless actual phase-weighted prefix cuts improve the whole plan.
-    pub(super) fn split_six(&self,views:&[View],tick:u32)->Option<[usize;4]>{
+    fn split_six(&self,views:&[View],tick:u32)->Option<SplitPlan>{
         if self.order.len()!=16||self.registered<1024{return None}
         let phase=tick as usize%4;
-        let cost=|rank:usize|self.weights[self.order[rank]][phase];
-        let mut load=[0u128;6];let mut cuts=[0usize;4];
-        for i in 0..12{load[i/2]+=cost(i) as u128;}
-        let mut weights=[0u64;16];
-        for i in 0..16{weights[i]=cost(i);}
-        weights.sort_unstable_by(|a,b|b.cmp(a));
-        let whole=bounded_assignment(&weights,6,128).makespan;
-        for i in 0..4{
-            let slots=&self.ports[self.order[12+i]];
-            let sum=cost(12+i);
-            if slots.len()<3{return None}
-            let mut prefix=0;
-            for (j,&slot) in slots.iter().enumerate(){
-                prefix+=views[slot].port_work_contributions()[phase];
-                if prefix>=sum/3{cuts[i]=j+1;break}
-            }
-            if cuts[i]==0||cuts[i]>=slots.len()||prefix>sum{return None}
-            load[4+i/2]+=prefix as u128;load[i]+=(sum-prefix) as u128;
+        let cost=|rank:usize|self.ranked[rank].1 as u128;
+        let mut pairs:[usize;6]=[0,1,2,3,4,5];
+        pairs.sort_by_key(|&r|cost(4+r)+cost(15-r));
+        let mut ranks=[0;16];
+        let mut load=[0u128;6];
+        let mut cuts=[0usize;4];
+        for (w,r) in pairs.into_iter().enumerate(){
+            ranks[w*2]=4+r;ranks[w*2+1]=15-r;
+            load[w]=cost(4+r)+cost(15-r);
         }
-        (load.into_iter().max()?*100<whole*96).then_some(cuts)
+        // Assign the largest suffix to the lightest whole pair. E and F
+        // produce the four prefixes in order 0/3 and 1/2 respectively.
+        let mut prefix_load=[0u128;2];
+        for i in [0,1,2,3]{
+            ranks[12+i]=i;
+            let port=self.order[i];
+            let slots=&self.ports[port];
+            let sum=self.weights[port][phase] as u128;
+            if slots.len()<3||sum==0{return None}
+            let mut prefix=0u128;
+            for (j,&slot) in slots.iter().enumerate(){
+                prefix+=views[slot].port_work_contributions()[phase] as u128;
+                if prefix*3>=sum{cuts[i]=j+1;break}
+            }
+            if cuts[i]==0||cuts[i]>=slots.len()||prefix>=sum{return None}
+            let time=(cost(i)*prefix).div_ceil(sum);
+            let lane=usize::from(i==1||i==2);
+            prefix_load[lane]+=time;
+            load[i]=load[i].max(prefix_load[lane])+cost(i)-time;
+        }
+        for lane in 0..2{load[4+lane]+=prefix_load[lane];}
+        Some(SplitPlan{ranks,cuts,finish:load.into_iter().max()?})
     }
-    pub(super) fn run_six<F,H,G>(&mut self,views:&mut[View],tick:u32,cuts:[usize;4],
+    pub(super) fn run_six<F,H,G>(&mut self,views:&mut[View],tick:u32,plan:SplitPlan,
         process:&F,flush:&H,finish:&G)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,H:Fn(usize)+Sync,G:Fn()+Sync{
         assert!(rayon::current_num_threads()>=6);
         let tiles=AffineTiles::new(views);
         let phase=tick as usize%4;
+        let SplitPlan{ranks,cuts,..}=plan;
         let hand:[AtomicUsize;4]=Default::default();
         let part=|rank:usize,start:usize,end:usize,worker:usize|{
-            let port=self.order[rank];
+            let port=self.order[ranks[rank]];
             let mut total=(0,0);
             let mut cost=0u64;
             for &slot in &self.ports[port][start..end]{
@@ -433,12 +486,12 @@ impl PortPhase{
             self.observed[port].fetch_add(cost,Ordering::Relaxed);
             total
         };
-        let len=|rank:usize|self.ports[self.order[rank]].len();
+        let len=|rank:usize|self.ports[self.order[ranks[rank]]].len();
         let mut total=rayon::broadcast(|ctx|{
             let w=ctx.index();let mut t=(0,0);
             if w>=6{return t}
             if w>=4{
-                for i in (w-4)*2..(w-4)*2+2{
+                for i in [[0,3],[1,2]][w-4]{
                     t=add_totals(t,part(12+i,0,cuts[i],w));
                     hand[i].store(1,Ordering::Release);
                 }
@@ -671,16 +724,18 @@ mod tests{
         for i in 0..1056usize{
             world.join((i+1) as u32,peer.clone(),format!("P{i}"));
             plan.join(i,i%16);
-            world.views[i].record_port_work(1,100);
+            world.views[i].record_port_work(1,if i%16>=12{102}else{100});
             plan.apply_work_deltas(1,&[(i%16,world.views[i].take_port_work_delta())]);
         }
         let hits:Vec<_>=(0..1056).map(|_|AtomicUsize::new(0)).collect();
         let flushed:[AtomicUsize;16]=Default::default();
         let pool=rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
         pool.install(||{
-            assert!(plan.prepare_adaptive(&world.players,1,6));
-            let cuts=plan.split_six(&world.views,1).unwrap();
-            assert_eq!(cuts,[22;4]);
+            let cuts=plan.choose(&world.players,1,6,Some(&world.views))
+                .expect("balanced port plan").expect("profitable split");
+            assert_eq!(&plan.order[..4],&[12,13,14,15]);
+            assert_eq!(cuts.cuts,[22;4]);
+            assert_eq!(cuts.ranks[12..],[0,1,2,3]);
             let totals=plan.run_six(&mut world.views,1,cuts,&|i,v|{
                 hits[i].fetch_add(1,Ordering::Relaxed);
                 v.record_port_work(1,100);(1,1)
@@ -689,8 +744,15 @@ mod tests{
         });
         assert!(hits.iter().all(|n|n.load(Ordering::Relaxed)==1));
         for (r,&p) in plan.order.iter().enumerate(){
-            assert_eq!(flushed[p].load(Ordering::Relaxed),if r>=12{2}else{1});
+            assert_eq!(flushed[p].load(Ordering::Relaxed),if r<4{2}else{1});
         }
+    }
+    #[test]
+    fn opposite_pairs_certify_eight_workers_without_search(){
+        let w=[108,107,106,105,104,103,102,101,99,98,97,96,95,94,93,92];
+        let plan=bounded_assignment(&w,8,0);
+        assert_eq!(plan.makespan,200);assert!(plan.exact);
+        check_partition(&w,8,&plan);
     }
     #[test]
     fn adaptive_port_switches_after_skew_and_refreshes_morton_order(){

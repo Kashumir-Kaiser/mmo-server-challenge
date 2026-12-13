@@ -88,7 +88,7 @@ impl SurveyPhaseLoads {
     fn join(&mut self,slot:usize,port:usize)->u8 {
         if self.ports.len()<=port{
             self.ports.resize(port+1,[0;4]);
-            self.next.resize(port+1,0);
+            self.next.extend((self.next.len()..=port).map(|p|p%4));
         }
         if self.slots.len()<=slot{self.slots.resize(slot+1,None);}
         assert!(self.slots[slot].is_none(),"duplicate survey-phase viewer");
@@ -106,6 +106,22 @@ impl SurveyPhaseLoads {
     fn close(&mut self,slot:usize){
         let Some((port,phase))=self.slots.get_mut(slot).and_then(Option::take)else{return;};
         self.ports[port][phase as usize]-=1;
+    }
+}
+#[test]
+fn first_survey_turns_are_staggered_even_for_sparse_port_joins(){
+    let mut phases=SurveyPhaseLoads::default();
+    let mut first=[0;4];
+    for p in (0..16).rev(){
+        let phase=phases.join(p,p) as usize;
+        assert_eq!(phase,p%4);
+        first[phase]+=1;
+    }
+    assert_eq!(first,[4;4]);
+    for i in 16..64{phases.join(i,i%16);}
+    for p in 0..16{
+        assert_eq!(phases.ports[p],[1;4]);
+        phases.close(p);assert_eq!(phases.join(p,p), (p%4) as u8);
     }
 }
 impl Movers {
@@ -1345,6 +1361,8 @@ impl World {
         struct Pressure(AtomicU64,AtomicU64);
         let pressure:[Pressure;64]=std::array::from_fn(|_|Pressure::default());
         let started=Instant::now();
+        #[cfg(target_os="linux")]
+        crate::udp::port_queue::start_sample(tick%101==0);
         let process=|i:usize,v:&mut View|->(u64,usize) {
                 let Some(p)=players[i].as_ref()else{return (0,0);};
                 let sample = sample_tick && i % 64 == ((tick / 101) % 64) as usize;
@@ -1450,6 +1468,8 @@ impl World {
                 if sample_tick && !matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) { mark_finish(); }
                 (bytes,candidates)
         };
+        let mut route_workers=0;
+        let mut queued_route=false;
         let totals=match mode {
             FanoutMode::Rayon=>self.views.par_iter_mut().enumerate()
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
@@ -1466,19 +1486,21 @@ impl World {
                 // spatial traversal. Async delivery and mixed transports
                 // always retain spatial ownership and its tick barrier.
                 #[cfg(target_os="linux")]
-                let request=self.current.pipeline(tick);
+                let request=workers>=8&&crate::udp::port_queue::available()&&self.current.pipeline(tick);
                 #[cfg(not(target_os="linux"))]
                 let request=false;
-                let limit=if request{workers.min(6)}else{self.current.workers(workers)};
-                let use_port=self.adaptive_port&&crate::udp::inline_fanout_available()&&
-                    self.port_phase.registered()==players.len()-self.free.len()&&
-                    self.port_phase.prepare_adaptive(players,tick,limit);
-                if use_port{
+                let inline_limit=self.current.workers(workers,tick);
+                let limit=if request{workers.min(6)}else{inline_limit};
+                route_workers=inline_limit;
+                let route=if self.adaptive_port&&crate::udp::inline_fanout_available()&&
+                    self.port_phase.registered()==players.len()-self.free.len(){
+                    let allow_cut=limit==6&&!request&&self.current.enabled;
+                    self.port_phase.choose(players,tick,limit,allow_cut.then_some(self.views.as_slice()))
+                }else{None};
+                if let Some(cuts)=route{
+                    route_workers=limit;queued_route=request;
                     #[cfg(target_os="linux")]
-                    let queued=crate::udp::port_queue::begin(request);
-                    #[cfg(not(target_os="linux"))]
-                    let queued=false;
-                    let cuts=if limit==6&&!queued&&self.current.enabled{self.port_phase.split_six(&self.views,tick)}else{None};
+                    crate::udp::port_queue::begin(request);
                     if let Some(cuts)=cuts{
                         self.port_phase.run_six(&mut self.views,tick,cuts,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
                     }else{
@@ -1486,10 +1508,11 @@ impl World {
                     self.port_phase.run(&mut self.views,tick,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
                     }
                 }else{
+                    if request{self.current.queue_until=tick;}
                     if let Some(spatial)=self.spatial_index.as_ref(){
-                        self.spatial_workers.prepare_indexed(players,&self.views,tick,self.current.workers(workers),spatial);
+                        self.spatial_workers.prepare_indexed(players,&self.views,tick,inline_limit,spatial);
                     }else{
-                        self.spatial_workers.prepare(players,&self.views,tick,self.current.workers(workers));
+                        self.spatial_workers.prepare(players,&self.views,tick,inline_limit);
                     }
                     self.spatial_workers.run_accounted(&mut self.views,&process,&flush_worker,
                         tick as usize%4,Some(&mut self.port_phase))
@@ -1531,6 +1554,10 @@ impl World {
             let wait=crate::udp::port_queue::drain();
             self.current.feedback(tick,wait,micros(started.elapsed()));
         }
+        if self.current.enabled&&route_workers!=0{
+            self.current.record_route(tick,route_workers,micros(started.elapsed()),totals.0,totals.1,
+                players.len()-self.free.len(),queued_route);
+        }
         if let (Some(wait), Some(flush)) = (previous_wait, flush_start) {
             let flush_us = flush.elapsed().as_micros();
             let [viewers,candidates,records,runs,hit,miss,build,send,near,geom,member,exact,info,leave,plan,exact_shared,group_exact,group_avoided] = counts.map(|c| c.into_inner());
@@ -1561,14 +1588,19 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     let (mut candidates, mut bytes) = (0, 0);
     while !crate::training::requested() {
         let start = Instant::now();
+        let mut input_events=0;
         for (io,batches) in ios.iter().zip(&mut inbox_batches) {
             io.inbox.lock().unwrap().take(&mut scratch,batches);
+            input_events+=scratch.len();
             for ev in scratch.drain(..) { w.event(ev) }
             for batch in batches.iter_mut(){
+                input_events+=batch.len();
                 for ev in batch.drain(..){w.event(ev);}
             }
         }
         let input_done = Instant::now();
+        w.current.input_events=input_events;
+        w.current.input_us=micros(input_done-start);
         w.simulate();
         let sim_done = Instant::now();
         if let Some(spatial)=w.spatial_index.as_ref(){

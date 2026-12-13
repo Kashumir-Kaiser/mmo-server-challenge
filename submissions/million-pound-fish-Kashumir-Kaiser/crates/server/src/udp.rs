@@ -3624,9 +3624,8 @@ impl Tx {
         }
         let mut q = std::mem::take(&mut self.queues[sock]);
         #[cfg(target_os="linux")]
-        let (dropped,bytes)=if port_queue::active(){
-            port_queue::submit(sock,&q,&self.inline_sources);(0,0)
-        }else{
+        let (dropped,bytes)={
+            debug_assert!(!port_queue::active(),"queued ticks bypass Tx");
             let result=send_batch_in(&sockets()[sock],&q,Some(&self.inline_sources));
             port_queue::account(sock,&q,result);
             result
@@ -3680,6 +3679,8 @@ pub(crate) fn flush_current_port(port:usize,stats:&NetStats) {
     // The port-phase fanout assigns one exclusive producer to each socket.
     // Flush before taking another port; no asynchronous owner transfer.
     debug_assert_eq!(async_senders(),0);
+    #[cfg(target_os="linux")]
+    if port_queue::active(){port_queue::flush(port);return}
     TX.with(|tx|tx.borrow_mut().flush_one(port,stats));
 }
 pub(crate) fn flush_current_worker(stats:&NetStats) {
@@ -3933,6 +3934,15 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
     kinds:Option<BatchKinds>,boundaries:u64,bank:&mut TxDescriptors,template:bool,
     sources:Option<&scatter::InlineSources>,fused:bool)->(usize,usize){
+    submit_descriptors::<MIXED,T,REARM>(sock,q,scratch,shared_gso,kinds,boundaries,bank,template,sources,fused,None)
+}
+// A queued sender can request one nonblocking syscall. Its caller owns
+// retry scheduling, so no failed suffix is consumed by the inline loop.
+#[cfg(target_os="linux")]
+fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
+    sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
+    kinds:Option<BatchKinds>,boundaries:u64,bank:&mut TxDescriptors,template:bool,
+    sources:Option<&scatter::InlineSources>,fused:bool,attempt:Option<&mut Result<usize,i32>>)->(usize,usize){
     use std::{mem::size_of, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -4145,6 +4155,14 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 }
             }
         }
+    }
+    if let Some(outcome)=attempt{
+        // SAFETY: identical descriptor preparation and lifetimes to the
+        // synchronous loop. The kernel consumes only the accepted prefix.
+        let n=unsafe{libc::sendmmsg(sock.as_raw_fd(),msgs.as_mut_ptr().cast(),q.len() as u32,libc::MSG_DONTWAIT)};
+        *outcome=if n<0{Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))}
+            else{Ok(n as usize)};
+        return (0,0)
     }
     let (mut done, mut bytes, mut dropped) = (0usize, 0usize, 0usize);
     let mut retries=0;
@@ -5122,11 +5140,12 @@ impl Packer {
         self.finish()
     }
 
-    fn finish(mut self) -> (Vec<u8>, usize) {
+    fn finish(self) -> (Vec<u8>, usize) {self.finish_from(0)}
+    fn finish_from(mut self,base:usize) -> (Vec<u8>, usize) {
         set_nrel(&mut self.buf, self.nrel_at, self.n);
         // now we know how many datagrams this tick took
         for k in 0..self.segs {
-            self.buf[k * DGRAM_MAX + NSEG_AT] = self.segs as u8;
+            self.buf[base + k * DGRAM_MAX + NSEG_AT] = self.segs as u8;
         }
         (self.buf, self.segs)
     }
@@ -5238,6 +5257,49 @@ pub(crate) fn send_tick(
     };
     #[cfg(not(target_os="linux"))]
     let _=queued_snapshot;
+    #[cfg(target_os="linux")]
+    let queued=port_queue::active();
+    // One segment for the open packet, at most one per reliable body,
+    // full STATE segments and at most one extra for TICK_END. Cheaply
+    // exclude ordinary inline views from the overflow scan.
+    #[cfg(target_os="linux")]
+    if queued||state_count.div_ceil(STATE_RECORDS_PER_DGRAM)+2+
+        st.as_ref().map_or(0,|state|state.out.len().saturating_sub(skip))>255{
+        // Preflight the exact frame lengths before touching the resend
+        // frontier. The final Vec lives in a bounded block across viewers.
+        let mut layout=port_queue::Size::new();
+        if let Some(state)=st.as_ref(){
+            if skip<state.out.len(){
+                for (_,sent,body) in state.out.iter().skip(skip){
+                    if sent==NEVER||tick.wrapping_sub(sent)>=RESEND_TICKS{
+                        layout.reliable(body.bytes().len());
+                    }
+                }
+            }
+        }
+        let segments=layout.finish(state_count,unrel.len());
+        if segments>255{
+            port_queue::capacity_failure(s.sock,tick,segments);
+            if let Some(state)=st.as_mut(){state.resend.wait=0;}
+            quiet.invalidate();
+            return 0;
+        }
+        if queued{
+            return port_queue::pack(s.sock,s.send_address(),segments,hdr,|pk|{
+                if let Some(state)=st.as_mut(){
+                    state.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,options.rel_scan_avx2,
+                        |seq,bytes|pk.rel(seq,bytes));
+                    if options.resend_hint{state.resend.record(tick,next_wait);}
+                    if split{s.mailbox.publish_next(state.next_seq,options.ack_fast);}
+                    quiet.record(quiet_mode,state,observed_ack,tick,options.resend_hint);
+                }
+                drop(st);
+                if let Some(items)=selection{pk.state_selected(records,items,tick,state_count);}
+                else{pk.state_counted(records,runs,tick,state_count,options.direct_pack);}
+                pk.unrel(unrel);
+            })
+        }
+    }
     let single_capacity=DGRAM_MAX.saturating_sub(DATA_HDR+9+unrel.len())/13;
     if options.single_pack&&state_count<=single_capacity{
         let deadline=st.as_ref().map_or(Some(next_wait),|st|
@@ -5474,7 +5536,7 @@ pub(crate) fn send_tick(
             let plan=scatter::Plan::from_layout(hdr,layout);
             // Borrow grid records only during synchronous sendmsg. Due
             // reliable prefixes and ineligible snapshots still use Packer.
-            if let Some(n)=(!port_queue::active()).then(||plan.send(&sockets()[s.sock],s.send_address(),records,runs,unrel)).flatten() {
+            if let Some(n)=plan.send(&sockets()[s.sock],s.send_address(),records,runs,unrel) {
                 port_queue::account_direct(s.sock,n);
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
                 if sampled {

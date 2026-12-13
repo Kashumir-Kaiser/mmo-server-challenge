@@ -21,17 +21,18 @@ const FULL2:f32=22500.;
 const ABSENT:f32=-1_000_000.;
 
 #[derive(Clone,Copy,Default)]
-struct Point {id:u32,x:f32,y:f32}
+struct Point {id:u32,x:f32,y:f32,life:u8}
 #[derive(Default)]
-struct Frame {tick:Option<u32>,points:Vec<Point>}
+struct Frame {tick:Option<u32>,points:Vec<Point>,step:f32}
 #[derive(Clone,Copy)]
 struct Retirement {slot:usize,id:u32}
 #[derive(Default)]
 struct Aligned {
     tick:Option<u32>,
+    frame:usize,
     xs:Vec<f32>,
     ys:Vec<f32>,
-    // The same identity occupied this slot in the old publication.
+    // Only the steady age-four publication allocates aligned arrays.
     // Store the bits in current spatial row order, once for all viewers.
     present:Vec<u64>,
     all_near_known:bool,
@@ -83,7 +84,7 @@ impl Bounds {
         else{Class::Mixed}
     }
 }
-// Store four historical and two current two-bit classifications in one word.
+// Store the steady historical and two current classifications together.
 // An inconclusive interval ALWAYS re-enters the point-versus-run kernel.
 #[inline]
 fn group_class(a:Bounds,b:Bounds,len:usize,r2:f32)->u16{
@@ -103,7 +104,7 @@ fn shared_class(bits:u16,b:Bounds,x:f32,y:f32,r2:f32,len:usize)->Class{
 }
 struct CellRun {
     col:usize,start:usize,end:usize,
-    now:Bounds,old:[Bounds;AGES],
+    now:Bounds,old:Bounds,tenure:u8,
 }
 
 pub(super) struct SurveyGrid {
@@ -123,8 +124,8 @@ pub(super) struct SurveyGrid {
     // No wire identity can be reassigned while a past survey can refer
     // to it, even if the u32 allocator wraps immediately after retirement.
     recent_ids:HashMap<u32,u32>,
-    retirement_ticks:[Option<u32>;HISTORY],
-    retirements:[Vec<Retirement>;HISTORY],
+    retirement_ticks:[Option<u32>;8],
+    retirements:[Vec<Retirement>;8],
 }
 impl Default for SurveyGrid {
     fn default()->Self{
@@ -144,7 +145,7 @@ impl SurveyGrid {
     pub(super) fn new(enabled:bool)->Self{
         Self{enabled,tick:None,layout_epoch:None,cursor:0,frames:Default::default(),aligned:Default::default(),
             plans:Vec::new(),owners:Vec::new(),cells:Vec::new(),row_starts:Vec::new(),slot_rows:Vec::new(),recent_ids:HashMap::new(),
-            retirement_ticks:[None;HISTORY],retirements:std::array::from_fn(|_|Vec::new())}
+            retirement_ticks:[None;8],retirements:std::array::from_fn(|_|Vec::new())}
     }
     pub(super) fn enabled(&self)->bool{self.enabled}
     pub(super) fn prior_slot_rows(&self)->Option<&[usize]>{
@@ -153,7 +154,7 @@ impl SurveyGrid {
     pub(super) fn retire(&mut self,id:u32,slot:usize,tick:u32){
         if self.enabled{
             self.recent_ids.insert(id,tick);
-            let index=tick as usize%HISTORY;
+            let index=tick as usize%8;
             if self.retirement_ticks[index]!=Some(tick){
                 self.retirements[index].clear();
                 self.retirement_ticks[index]=Some(tick);
@@ -175,81 +176,62 @@ impl SurveyGrid {
         if self.tick!=Some(tick){self.cursor=(self.cursor+1)%HISTORY;}
         self.tick=Some(tick);
         self.recent_ids.retain(|_,old|tick.wrapping_sub(*old)<=HISTORY as u32);
-        {
-            let current=&mut self.frames[self.cursor];
-            current.tick=Some(tick);
-            let cap=slots.iter().copied().max().map_or(0,|s|s+1);
-            current.points.resize(cap,Point::default());
-            current.points.fill(Point::default());
+        // The current publication already visits every slot. Fold one-step
+        // displacement and continuous identity age into that same walk.
+        let mut current=std::mem::take(&mut self.frames[self.cursor]);
+        let prior=&self.frames[(self.cursor+HISTORY-1)%HISTORY];
+        let continuous=prior.tick==Some(tick.wrapping_sub(1));
+        current.tick=Some(tick);
+        current.step=if continuous{0.}else{10000.};
+        let cap=if same_layout{self.slot_rows.len()}else{slots.iter().copied().max().map_or(0,|s|s+1)};
+        current.points.resize(cap,Point::default());
+        current.points.fill(Point::default());
+        if !same_layout{
             self.slot_rows.resize(cap,usize::MAX);
             self.slot_rows.fill(usize::MAX);
-            for row in 0..n{
-                current.points[slots[row]]=Point{id:ids[row],x:xs[row],y:ys[row]};
-                self.slot_rows[slots[row]]=row;
-            }
         }
-        if same_layout{
-            // The row-to-slot publication is certified unchanged. Shift
-            // prior alignments by age and validate identities only in the
-            // newly added age-zero frame.
-            self.aligned.swap(2,3);self.aligned.swap(1,2);self.aligned.swap(0,1);
-            let prior_tick=tick.wrapping_sub(1);
-            let a=&mut self.aligned[0];
-            a.tick=None;a.retired.clear();a.shift=0.;a.all_near_known=false;
-            if let Some(old)=self.frames.iter().find(|f|f.tick==Some(prior_tick)){
-                a.tick=Some(prior_tick);
-                a.xs.resize(n,ABSENT);a.ys.resize(n,ABSENT);
-                a.present.resize(n.div_ceil(64),0);a.present.fill(0);
-                for row in 0..n{
-                    let p=old.points.get(slots[row]).copied().unwrap_or_default();
-                    debug_assert_eq!(p.id,ids[row],"certified survey row identity");
-                    if p.id==ids[row]{
-                        a.xs[row]=p.x;a.ys[row]=p.y;
-                        a.present[row/64]|=1u64<<(row%64);
-                        a.shift=a.shift.max((p.x-xs[row]).abs()).max((p.y-ys[row]).abs());
-                    }else{a.xs[row]=ABSENT;a.ys[row]=ABSENT;}
-                }
+        for row in 0..n{
+            let slot=slots[row];let id=ids[row];let (x,y)=(xs[row],ys[row]);
+            let mut life=0;
+            if let Some(p)=prior.points.get(slot).filter(|p|continuous&&p.id==id){
+                current.step=current.step.max((x-p.x).abs()).max((y-p.y).abs());
+                life=p.life.saturating_add(1);
             }
-            a.all_near_known=a.tick.is_some()&&a.shift<=24.;
-            let step_shift=a.shift;
-            for older in self.aligned.iter_mut().skip(1){
-                older.shift+=step_shift;
-                older.all_near_known=older.tick.is_some()&&older.shift<=24.;
-            }
-        }else{for (age,a) in self.aligned.iter_mut().enumerate(){
-            let prior_tick=tick.wrapping_sub(age as u32+1);
-            a.tick=None;a.retired.clear();a.shift=0.;a.all_near_known=false;
-            let Some(old)=self.frames.iter().find(|f|f.tick==Some(prior_tick))else{continue;};
-            a.tick=Some(prior_tick);
-            a.xs.resize(n,ABSENT);a.ys.resize(n,ABSENT);
-            a.present.resize(n.div_ceil(64),0);a.present.fill(0);
-            for row in 0..n{
-                let p=old.points.get(slots[row]).copied().unwrap_or_default();
-                if p.id==ids[row]{
-                    a.xs[row]=p.x;a.ys[row]=p.y;
-                    a.present[row/64]|=1u64<<(row%64);
-                    a.shift=a.shift.max((p.x-xs[row]).abs()).max((p.y-ys[row]).abs());
-                }else{a.xs[row]=ABSENT;a.ys[row]=ABSENT;}
-            }
-            // The historical viewer is also a surviving row, hence
-            // its measured shift is at most a.shift. The old per-viewer
-            // guard 2*(shift+viewer)<=99 holds globally if shift<=24.
-            a.all_near_known=a.shift<=24.;
+            current.points[slot]=Point{id,x,y,life};
+            if !same_layout{self.slot_rows[slot]=row;}
+            debug_assert_eq!(self.slot_rows[slot],row);
+        }
+        self.frames[self.cursor]=current;
+        let mut shift=0.;
+        for (age,a) in self.aligned.iter_mut().enumerate(){
+            // Sum conservative per-step extrema, including teleports. The
+            // one-unit search margin below covers four f32 additions.
+            shift+=self.frames[(self.cursor+HISTORY-age)%HISTORY].step;
+            a.frame=(self.cursor+HISTORY-1-age)%HISTORY;
+            let old=&self.frames[a.frame];
+            a.tick=old.tick.filter(|&t|t==tick.wrapping_sub(age as u32+1));
+            a.retired.clear();a.shift=shift;a.all_near_known=shift<=24.;
+            if a.tick.is_none(){continue}
             for elapsed in 0..=age{
-                let retired_tick=tick.wrapping_sub(elapsed as u32);
-                let index=retired_tick as usize%HISTORY;
-                if self.retirement_ticks[index]!=Some(retired_tick){continue;}
+                let stamp=tick.wrapping_sub(elapsed as u32);
+                let index=stamp as usize%8;
+                if self.retirement_ticks[index]!=Some(stamp){continue;}
                 for event in &self.retirements[index]{
-                    if let Some(p)=old.points.get(event.slot).copied().filter(|p|p.id==event.id){
+                    if let Some(&p)=old.points.get(event.slot).filter(|p|p.id==event.id){
                         a.retired.push(p);
                     }
                 }
             }
-        }}
+            // A y-band query precedes the exact historical distance test.
+            a.retired.sort_unstable_by_key(|p|(p.y.to_bits(),p.id));
+        }
         self.layout_epoch=Some(layout_epoch);
-        // Compact metadata only for occupied phase/cell runs. Five
-        // independent actual-coordinate extrema are enough to prove
-        // all-inside/all-outside without visiting any lane.
+        let steady=&mut self.aligned[AGES-1];
+        let historical=&self.frames[steady.frame];
+        steady.xs.resize(n,ABSENT);steady.ys.resize(n,ABSENT);
+        steady.present.resize(n.div_ceil(64),0);steady.present.fill(0);
+        // One historical bounds visit per current row. Short ages are
+        // resolved only for the viewers and runs actually needing them.
         self.cells.clear();self.row_starts.clear();
         self.row_starts.resize(SIDE+1,0);
         let mut row=0;
@@ -258,16 +240,23 @@ impl SurveyGrid {
             while row<n&&keys[row] as usize/SIDE==grid_row{
                 let start=row;let key=keys[row];
                 let mut now=Bounds::default();
-                let mut old=[Bounds::default();AGES];
+                let mut old=Bounds::default();
+                let mut tenure=u8::MAX;
                 while row<n&&keys[row]==key{
                     now.add(xs[row],ys[row]);
-                    for age in 0..AGES{
-                        let a=&self.aligned[age];
-                        if a.tick.is_some()&&a.xs[row]!=ABSENT{old[age].add(a.xs[row],a.ys[row]);}
-                    }
+                    let slot=slots[row];
+                    let life=self.frames[self.cursor].points[slot].life;
+                    tenure=tenure.min(life);
+                    if life>=AGES as u8&&steady.tick.is_some(){
+                        let p=historical.points[slot];
+                        debug_assert_eq!(p.id,ids[row]);
+                        steady.xs[row]=p.x;steady.ys[row]=p.y;
+                        steady.present[row/64]|=1u64<<(row%64);
+                        old.add(p.x,p.y);
+                    }else{steady.xs[row]=ABSENT;steady.ys[row]=ABSENT;}
                     row+=1;
                 }
-                self.cells.push(CellRun{col:key as usize%SIDE,start,end:row,now,old});
+                self.cells.push(CellRun{col:key as usize%SIDE,start,end:row,now,old,tenure});
             }
         }
         self.row_starts[SIDE]=self.cells.len();
@@ -288,7 +277,7 @@ impl SurveyGrid {
                         if b.col>a.col+7{break}
                         let len=b.end-b.start;
                         let mut bits=group_class(a.now,b.now,len,NEAR2)|(group_class(a.now,b.now,len,FULL2)<<2);
-                        for k in 0..AGES{bits|=group_class(a.old[k],b.old[k],len,FULL2)<<(4+2*k);}
+                        bits|=group_class(a.old,b.old,len,FULL2)<<4;
                         self.plans[start+(r+7-y)*15+b.col+7-a.col]=bits;
                     }
                 }
@@ -391,9 +380,8 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
         let stamp=tick.wrapping_sub(a as u32);
         let aligned=&g.aligned[a-1];
         assert_eq!(aligned.tick,Some(stamp));
-        // Alignment has already validated slot and identity.
-        assert_ne!(aligned.present_mask(own,1),0,"viewer history identity");
-        let center=Point{id:p.id,x:aligned.xs[own],y:aligned.ys[own]};
+        let center=g.frames[aligned.frame].points[slot];
+        assert_eq!(center.id,p.id,"viewer history identity");
         (a-1,center,aligned)
     });
     // For a near-only tick, certify that a surviving subject visible
@@ -418,7 +406,9 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
             if !still{left.push(id);}
         }
         if let Some((_,center,a))=prior{
-            for &q in &a.retired{
+            let start=a.retired.partition_point(|q|q.y<center.y-151.);
+            for &q in &a.retired[start..]{
+                if q.y>center.y+151.{break}
                 if q.id!=p.id&&within(q,center.x,center.y,FULL2){left.push(q.id);}
             }
         }
@@ -441,10 +431,9 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                 let curr=shared_class(bits>>if survey{2}else{0},c.now,p.x,p.y,r2,len);
                 if !survey&&curr==Class::Outside{continue;}
                 let prev=prior.map_or(Class::Outside,|(age,center,_)|{
-                    let bounds=c.old[age];
-                    if near_known{
-                        if bounds.count==len{Class::Full}else if bounds.count==0{Class::Outside}else{Class::Mixed}
-                    }else{shared_class(bits>>(4+age*2),bounds,center.x,center.y,FULL2,len)}
+                    if near_known&&usize::from(c.tenure)>age{Class::Full}
+                    else if age==AGES-1{shared_class(bits>>4,c.old,center.x,center.y,FULL2,len)}
+                    else{Class::Mixed}
                 });
                 if curr==Class::Outside&&prev==Class::Outside{continue;}
                 candidates+=len;
@@ -460,12 +449,33 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                     let own_bit=if (start..end).contains(&own){1u64<<(own-start)}else{0};
                     let current=mask(curr,&grid.xs[start..end],&grid.ys[start..end],p.x,p.y,r2,grid)&!own_bit;
                     if current==0&&!survey{continue;}
-                    let previous=prior.map_or(0,|(_,center,a)|{
-                        if near_known&&prev==Class::Mixed{
-                            // Mixed only because some identities joined
-                            // since the survey: no old distance math.
-                            a.present_mask(start,end-start)
-                        }else{mask(prev,&a.xs[start..end],&a.ys[start..end],center.x,center.y,FULL2,grid)}
+                    let previous=prior.map_or(0,|(age,center,a)|{
+                        match prev{
+                            Class::Full=>all_bits(end-start),
+                            Class::Outside=>0,
+                            Class::Mixed if age==AGES-1=>{
+                                if near_known{a.present_mask(start,end-start)}
+                                else{mask(prev,&a.xs[start..end],&a.ys[start..end],center.x,center.y,FULL2,grid)}
+                            }
+                            Class::Mixed=>{
+                                let old=&g.frames[a.frame];
+                                // Only a full survey can issue LEAVE. Otherwise
+                                // old membership matters solely on current bits.
+                                let mut pending=if survey{all_bits(end-start)}else{current};
+                                let mut bits=0;
+                                while pending!=0{
+                                    let offset=pending.trailing_zeros() as usize;
+                                    pending&=pending-1;
+                                    let row=start+offset;
+                                    if let Some(&q)=old.points.get(grid.slots[row]){
+                                        if q.id==grid.ids[row]&&(near_known||within(q,center.x,center.y,FULL2)){
+                                            bits|=1u64<<offset;
+                                        }
+                                    }
+                                }
+                                bits
+                            }
+                        }
                     })&!own_bit;
                     let mut enter=current&!previous;
                     while enter!=0{
@@ -540,16 +550,20 @@ mod tests{
         let key=4*SIDE as u32+4;
         let keys=[key,key];
         let ids=[1,2];let slots=[0,1];
-        g.prepare(&keys,&[101.,110.],&[101.,101.],&ids,&slots,u32::MAX);
-        g.prepare(&keys,&[107.,116.],&[101.,101.],&ids,&slots,0);
+        g.prepare(&keys,&[101.,110.],&[101.,101.],&ids,&slots,u32::MAX,1);
+        g.prepare(&keys,&[107.,116.],&[101.,101.],&ids,&slots,0,1);
         assert!(g.aligned[0].all_near_known);
         assert_eq!(g.aligned[0].tick,Some(u32::MAX));
-        assert_eq!(g.aligned[0].present_mask(0,2),3);
+        assert_eq!(g.cells[0].tenure,1);
         let far=[key,4*SIDE as u32+360];
-        g.prepare(&far,&[107.,9000.],&[101.,101.],&ids,&slots,1);
+        g.prepare(&far,&[107.,9000.],&[101.,101.],&ids,&slots,1,2);
         assert!(!g.aligned[0].all_near_known);
-        g.prepare(&far,&[107.,9000.],&[101.,101.],&[1,3],&slots,2);
-        assert_eq!(g.aligned[0].present_mask(0,2),1);
+        g.prepare(&far,&[107.,9000.],&[101.,101.],&[1,3],&slots,2,3);
+        assert_eq!(g.cells[1].tenure,0);
+        g.prepare(&far,&[107.,9000.],&[101.,101.],&[1,3],&slots,3,3);
+        assert!(g.aligned[..3].iter().all(|a|a.xs.is_empty()&&a.ys.is_empty()&&a.present.is_empty()));
+        assert_eq!(g.aligned[3].present_mask(0,2),1);
+        assert_eq!(g.cells.iter().map(|c|c.old.count).sum::<usize>(),1);
     }
     #[test]
     fn occupied_bounds_never_claim_missing_identity_as_known(){

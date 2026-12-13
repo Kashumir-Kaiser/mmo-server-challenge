@@ -13,6 +13,19 @@ pub(super) fn mode(x:f32,y:f32,layer:u8)->u8 {
 const EMPTY:usize=usize::MAX;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Profile {Normal,Prepare,Burst,Recovery}
+#[derive(Default,Clone,Copy)]
+struct Observation{
+    tick:u32,us:u64,bytes:u64,candidates:usize,live:usize,events:usize,
+}
+impl Observation{
+    fn similar(self,other:Self)->bool{
+        let close=|x:u64,y:u64|x.abs_diff(y)<=x.max(y)/8;
+        self.us>0&&other.us>0&&close(self.bytes,other.bytes)
+            &&close(self.candidates as u64,other.candidates as u64)
+            &&close(self.live as u64,other.live as u64)
+            &&close(self.events as u64,other.events as u64)
+    }
+}
 pub(super) struct Current {
     choices:[Vec<(usize,u16,u16)>;3],
     cursor:[usize;3],
@@ -31,6 +44,12 @@ pub(super) struct Current {
     previous:Vec<u64>,
     boxes:Vec<Occupied>,
     durations:[u64;4],
+    inline_baseline:[u64;4],
+    trial_load:[Observation;4],
+    last_load:[Observation;4],
+    inline:[[Observation;4];2],
+    pub(super) input_events:usize,
+    pub(super) input_us:u64,
     late_peak:[u64;4],
     pub(super) preview:Option<(f64,f64)>,
     diagnostics:bool,
@@ -61,7 +80,9 @@ impl Current {
 
             enabled:std::env::var("TIDE_CURRENT").as_deref()==Ok("on"),
             profile:Profile::Normal,safe:0,baseline:[0;4],previous:vec![0;160000],
-            boxes:Vec::with_capacity(24000),durations:[0;4],late_peak:[0;4],preview:None,
+            boxes:Vec::with_capacity(24000),durations:[0;4],inline_baseline:[0;4],
+            trial_load:Default::default(),last_load:Default::default(),inline:Default::default(),
+            input_events:0,input_us:0,late_peak:[0;4],preview:None,
             diagnostics:std::env::var("TIDE_FANOUT_COUNTERS").as_deref()==Ok("1"),fan_us:0,
             demand:[0;4],sent:[[0;4];16],service_debt:[0;2],surge:false,overrun:false,queue_until:0,queue_after:0,previous_fan:0,queue_start:0,ring:[0;4]};
         for (j,y) in (52usize..10000).step_by(140).enumerate(){
@@ -131,20 +152,51 @@ impl Current {
         if self.counts[i]==0{self.index[i]=self.occupied.len();self.occupied.push(i);}
         self.cell[slot]=i;self.counts[i]+=1;
     }
-    pub(super) fn workers(&self,n:usize)->usize{
-        if self.enabled&&self.profile==Profile::Normal{n.min(6)}else{n}
+    pub(super) fn workers(&self,n:usize,tick:u32)->usize{
+        if !self.enabled{return n}
+        if self.profile==Profile::Normal{return n.min(6)}
+        if n!=8||self.surge||self.overrun||self.input_us>5000{return n}
+        let phase=tick as usize%4;
+        let six=self.inline[0][phase];
+        let eight=self.inline[1][phase];
+        // Compare the actual winning six-worker route (including split
+        // handoffs) with eight on comparable recent work. Stale evidence
+        // expires, so the regular burst plan is periodically reconsidered.
+        if tick.wrapping_sub(six.tick)<=32&&tick.wrapping_sub(eight.tick)<=32
+            &&six.similar(eight)&&six.similar(self.last_load[phase])
+            &&six.us*100<eight.us*96{6}else{n}
+    }
+    pub(super) fn record_route(&mut self,tick:u32,workers:usize,elapsed:u64,
+                               bytes:u64,candidates:usize,live:usize,queued:bool){
+        let phase=tick as usize%4;
+        let load=Observation{tick,us:elapsed,bytes,candidates,live,events:self.input_events};
+        self.last_load[phase]=load;
+        if queued{
+            if !self.trial_load[phase].similar(load){self.queue_until=tick;}
+        }else if workers==6||workers==8{
+            self.inline[usize::from(workers==8)][phase]=load;
+        }
+        if self.diagnostics&&(queued||tick%101==0){
+            eprintln!("route tick={tick} workers={workers} queued={queued} us={elapsed} bytes={bytes} candidates={candidates} live={live} input_events={} input_us={}",self.input_events,self.input_us);
+        }
     }
     pub(super) fn pipeline(&mut self,tick:u32)->bool{
         // Bounded four-tick trial only after sustained high inline cost.
-        if !self.enabled||!matches!(self.profile,Profile::Burst|Profile::Recovery){return false}
-        if tick>=self.queue_after&&self.fan_us>=39000&&self.previous_fan>=39000{
+        if !self.enabled||self.input_us>5000||!matches!(self.profile,Profile::Burst|Profile::Recovery){
+            self.queue_until=tick;return false
+        }
+        if tick>=self.queue_after&&self.fan_us>=39000&&self.previous_fan>=39000
+            &&self.durations.iter().all(|&v|v>0){
+            self.inline_baseline=self.durations;self.trial_load=self.last_load;
             self.queue_start=tick;self.queue_until=tick.saturating_add(4);
             self.queue_after=tick.saturating_add(120);
         }
         tick<self.queue_until
     }
     pub(super) fn feedback(&mut self,tick:u32,wait:u64,elapsed:u64){
-        if wait>1000||elapsed>=self.fan_us||elapsed>45000{self.queue_until=tick;}
+        // Compare against the same survey phase before the trial. A faster
+        // preceding queue tick is never the baseline for a different phase.
+        if wait>1000||elapsed>=self.inline_baseline[tick as usize%4]||elapsed>45000{self.queue_until=tick;}
         else if tick+1==self.queue_until&&tick-self.queue_start<31{self.queue_until+=4;}
     }
     pub(super) fn observe(&mut self,tick:u32,fan:u64,late:bool,reliable:u64,affected:u64,live:usize){
@@ -376,8 +428,19 @@ mod tests{
         assert_eq!(step(&mut s,1907),Profile::Burst);s.overrun=false;
         for t in 1908..1915{assert_eq!(step(&mut s,t),Profile::Recovery);}
         assert_eq!(step(&mut s,1915),Profile::Normal);
-        s.profile=Profile::Burst;s.fan_us=41100;s.previous_fan=40000;
+        s.profile=Profile::Burst;s.fan_us=41100;s.previous_fan=40000;s.durations=[43000,40500,40000,41100];
         assert!(s.pipeline(2100));s.feedback(2100,1001,39000);
         assert!(!s.pipeline(2101));
+        assert!(s.pipeline(2220));
+        s.feedback(2220,0,42000);
+        assert!(s.pipeline(2221));
+        s.feedback(2221,0,40700);
+        assert!(!s.pipeline(2222));
+        s.record_route(2224,6,36000,123000,4800,1024,false);
+        s.record_route(2228,8,41000,122000,4800,1024,false);
+        assert_eq!(s.workers(8,2232),6);
+        assert_eq!(s.workers(8,2264),8);
+        s.record_route(2232,8,41000,154000,4800,1024,false);
+        assert_eq!(s.workers(8,2236),8);
     }
 }

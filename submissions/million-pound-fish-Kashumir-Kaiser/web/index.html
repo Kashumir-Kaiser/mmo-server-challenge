@@ -9,6 +9,7 @@
 <body>
 <main id="scene" aria-label="Million-Pound Fish">
   <canvas id="sea" width="384" height="256" aria-label="Archipelago and nearby anglers"></canvas>
+  <div class="helm">
   <div class="instrument"><div class="location"><small id="connection">OFFLINE</small><strong id="place">Port waters</strong><small id="island-time">Day · 12:00</small><small id="travel-mode"></small><small id="stacked"></small><small id="frenzy"></small><small id="local-tide"></small><small id="local-conditions"></small><small id="local-field"></small></div>
   <nav id="tools" aria-label="Angler tools">
     <button id="pack" aria-label="Inventory (I)" title="Inventory · I"><canvas width="12" height="12"></canvas><kbd>I</kbd></button>
@@ -18,6 +19,7 @@
   </nav>
   </div><button class="map-frame" id="map-toggle" title="Open chart (M)" aria-label="Open exploration chart (M)"><div class="map-heading"><small>LOCAL CHART</small><kbd>M</kbd></div><canvas id="minimap" width="90" height="90" aria-label="Explored local waters"></canvas><b>N</b><div class="map-key"><i></i>You <i></i>Goal</div></button>
   <div id="bearing"><span class="compass-disc"><span id="arrow" aria-hidden="true">↑</span></span><div><small id="bearing-direction">N</small><strong id="objective">Pier</strong><small id="bearing-distance">—</small></div></div>
+  </div>
   <div id="messages"><small id="career-hud-title" hidden></small><strong id="activity">Ready to cast</strong><p id="notice" role="status">Cast here for your first catch. Your skiff handles the shore.</p></div>
   <div class="actions">
     <button id="talk">Interact <kbd>E</kbd></button><button id="cast">Cast <kbd>Space</kbd></button><button id="boss-challenge" type="button" hidden disabled>Challenge boss</button><button id="ascended-challenge" type="button" hidden disabled>Ascended challenge</button><button id="roamer-challenge" type="button" hidden disabled>Hunt giant fish</button>

@@ -35,3 +35,19 @@ for(const [W,H] of [[712,400],[711,400],[390,844],[844,390],[320,568]]){
  }
  console.log({W,H,drawn:crowd.display.length,stacked:count,labels:labels.length-1});
 }
+// Selected > interacting > party > retained > nearby. Input order must
+// never outrank the selected player, even after a full prior frame.
+{
+  const self={x:350,y:180},names=[],draw=nameplates();
+  const ctx={canvas:{width:700,height:360},fillText(s){names.push(s)},fillRect(){}};
+  const display=[420,280,515,170,615].map((x,i)=>({id:i+1,x,y:165,name:'p'+(i+1),flags:0}));
+  const crowd={display,overflow:[{count:4},{count:9}]};
+  assert.equal(draw(ctx,crowd,self,new Set(),null,true),13);
+  assert.deepEqual(names,['p1','p2','p3']);
+  names.length=0;display[2].flags=4;
+  draw(ctx,crowd,self,new Set([4]),5,true);
+  assert.deepEqual(names,['p5','p3','p4']);
+  names.length=0;
+  draw(ctx,crowd,self,new Set([4]),5,true,[{l:590,r:630,t:112,b:142}]);
+  assert.deepEqual(names,['p3','p4','p1']);
+}
