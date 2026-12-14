@@ -3261,6 +3261,7 @@ pub struct View {
     due_next: Membership,
     left: Vec<u32>,
     pub events: Vec<u8>,
+    pub(crate) held_bytes:usize,
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) selection:Vec<StateSelection>,
     pub(crate) selection_stats:SelectionStats,
@@ -3714,6 +3715,17 @@ impl View {
             #[cfg(test)]
             debug_assert_eq!(self.state_count,self.runs.iter().map(|r|r.len()).sum::<usize>());
             return candidates;
+        }
+        if let Some(out)=delivery{
+            // The optional subject-phase engine mutates its membership
+            // while writing. Reserve its entire upper bound before it starts.
+            let known=&self.known[tick as usize%PHASES];
+            let old=known.active_words.len()*64+known.sparse.len();
+            let bytes=grid.ids.len()*24+old*4+old.div_ceil(300)*9;
+            if !self.quiet_tx.reserve_raw(&mut self.events,bytes,false){
+                out.failed=true;
+                return 0
+            }
         }
         if grid.view_reuse.enabled(){
             if let Some(candidates)=self.reuse_begin::<COUNT>(p,grid,tick){

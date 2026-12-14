@@ -9,6 +9,7 @@
 use super::{append_run, Grid, View, Window, PHASES, SIDE};
 use crate::game::{Player,PlayerCold};
 use std::collections::HashMap;
+use std::sync::Arc;
 use tide::proto::*;
 
 const HISTORY:usize=5;
@@ -21,7 +22,7 @@ const FULL2:f32=22500.;
 const ABSENT:f32=-1_000_000.;
 
 #[derive(Clone,Copy,Default)]
-struct Point {id:u32,x:f32,y:f32,life:u8}
+struct Point {id:u32,x:f32,y:f32,life:u8,born:u32}
 #[derive(Default)]
 struct Frame {tick:Option<u32>,points:Vec<Point>,step:f32}
 #[derive(Clone,Copy)]
@@ -112,7 +113,7 @@ pub(super) struct SurveyGrid {
     tick:Option<u32>,
     layout_epoch:Option<u64>,
     cursor:usize,
-    frames:[Frame;HISTORY],
+    frames:[Arc<Frame>;HISTORY],
     aligned:[Aligned;AGES],
     cells:Vec<CellRun>,
     plans:Vec<u16>,
@@ -178,7 +179,10 @@ impl SurveyGrid {
         self.recent_ids.retain(|_,old|tick.wrapping_sub(*old)<=HISTORY as u32);
         // The current publication already visits every slot. Fold one-step
         // displacement and continuous identity age into that same walk.
-        let mut current=std::mem::take(&mut self.frames[self.cursor]);
+        // Reuse the ring slot only after the last cohort releases it.
+        let mut owner=std::mem::take(&mut self.frames[self.cursor]);
+        if Arc::get_mut(&mut owner).is_none(){owner=Arc::default();}
+        let current=Arc::get_mut(&mut owner).unwrap();
         let prior=&self.frames[(self.cursor+HISTORY-1)%HISTORY];
         let continuous=prior.tick==Some(tick.wrapping_sub(1));
         current.tick=Some(tick);
@@ -193,15 +197,16 @@ impl SurveyGrid {
         for row in 0..n{
             let slot=slots[row];let id=ids[row];let (x,y)=(xs[row],ys[row]);
             let mut life=0;
+            let mut born=tick;
             if let Some(p)=prior.points.get(slot).filter(|p|continuous&&p.id==id){
                 current.step=current.step.max((x-p.x).abs()).max((y-p.y).abs());
-                life=p.life.saturating_add(1);
+                life=p.life.saturating_add(1);born=p.born;
             }
-            current.points[slot]=Point{id,x,y,life};
+            current.points[slot]=Point{id,x,y,life,born};
             if !same_layout{self.slot_rows[slot]=row;}
             debug_assert_eq!(self.slot_rows[slot],row);
         }
-        self.frames[self.cursor]=current;
+        self.frames[self.cursor]=owner;
         let mut shift=0.;
         for (age,a) in self.aligned.iter_mut().enumerate(){
             // Sum conservative per-step extrema, including teleports. The
@@ -289,10 +294,12 @@ impl SurveyGrid {
 #[derive(Default)]
 pub(super) struct SurveyView {
     last:Option<u32>,
+    baseline:Option<Arc<Frame>>,
+    proposal:Option<Arc<Frame>>,
     pub(super) phase:Option<u8>,
     // Only subjects not known at last survey, announced immediately
     // by the near path. Ordinary existing subjects require no set.
-    fresh:HashMap<u32,(usize,u32)>,
+    fresh:HashMap<u32,(usize,u32,u32)>,
     retry:bool,
     fresh_storage:crate::udp::Lease,
 }
@@ -302,6 +309,7 @@ impl SurveyView{
     // speculative near arrivals when the transition could not be staged.
     pub(super) fn finish(&mut self,tick:u32,full:bool,failed:bool){
         self.retry=failed;
+        let proposed=self.proposal.take();
         if failed{
             if !full{self.fresh.retain(|_,v|v.1!=tick);}
         }else if full{
@@ -310,6 +318,7 @@ impl SurveyView{
                 self.fresh_storage=Default::default();
             }else{self.fresh.clear();}
             self.last=Some(tick);
+            self.baseline=proposed;
         }
     }
 }
@@ -390,7 +399,7 @@ impl<T:Default> ScratchRows<T>{
         if self.failed{return}
         if self.rows.len()==self.rows.capacity(){
             let n=self.rows.capacity().max(32);
-            if !self.lease.grow(n*std::mem::size_of::<T>())||self.rows.try_reserve_exact(n).is_err(){
+            if !self.lease.scratch(n*std::mem::size_of::<T>())||self.rows.try_reserve_exact(n).is_err(){
                 self.failed=true;return
             }
         }
@@ -438,6 +447,14 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
     let phase=state.phase.unwrap_or((p.id%PHASES as u32) as u8);
     let survey=state.retry||age.is_none_or(|a|a>=4)||tick%4==u32::from(phase);
     wire_cost.full=survey;
+    if survey{state.proposal=Some(g.frames[g.cursor].clone());}
+    // A normally scheduled view uses the aligned index below. For a
+    // missed publication, reconstruct exact membership from its cohort.
+    let pinned=if age.is_some_and(|a|a>AGES){
+        let old=state.baseline.as_deref().expect("committed survey lost its frame");
+        debug_assert_eq!(old.tick,state.last);
+        Some((old,old.points[slot]))
+    }else{None};
     let prior=age.filter(|&a|a<=AGES).map(|a|{
         assert!((1..=AGES).contains(&a),"live viewer missed temporal publication");
         let stamp=tick.wrapping_sub(a as u32);
@@ -464,9 +481,18 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
     debug_assert!(left.rows.is_empty()&&info_rows.rows.is_empty());
     if survey{
         let current=&g.frames[g.cursor];
-        for (&id,&(s,_)) in &state.fresh{
-            let still=current.points.get(s).is_some_and(|q|q.id==id&&within(*q,p.x,p.y,FULL2));
+        for (&id,&(s,_,birth)) in &state.fresh{
+            let still=current.points.get(s).is_some_and(|q|q.id==id&&q.born==birth&&within(*q,p.x,p.y,FULL2));
             if !still{left.push(id);}
+        }
+        if let Some((old,center))=pinned{
+            for (s,&q) in old.points.iter().enumerate(){
+                if s==slot||q.id==0||!within(q,center.x,center.y,FULL2){continue}
+                if !current.points.get(s).is_some_and(|r|
+                    r.id==q.id&&r.born==q.born&&within(*r,p.x,p.y,FULL2)){
+                    left.push(q.id);
+                }
+            }
         }
         if let Some((_,center,a))=prior{
             let start=a.retired.partition_point(|q|q.y<center.y-151.);
@@ -558,7 +584,11 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
                         let i=start+enter.trailing_zeros() as usize;
                         enter&=enter-1;
                         let id=grid.ids[i];
-                        if !state.fresh.contains_key(&id){
+                        let target=grid.slots[i];
+                        let birth=g.frames[g.cursor].points[target].born;
+                        if pinned.is_some_and(|(old,center)|old.points.get(target).is_some_and(|q|
+                            q.id==id&&q.born==birth&&within(*q,center.x,center.y,FULL2))){continue}
+                        if !state.fresh.get(&id).is_some_and(|&(s,_,b)|s==target&&b==birth){
                             info_rows.push(i);
                             if !survey{
                                 if state.fresh.len()==state.fresh.capacity(){
@@ -570,7 +600,7 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
                                         }
                                     }
                                 }
-                                state.fresh.insert(id,(grid.slots[i],tick));
+                                state.fresh.insert(id,(target,tick,birth));
                             }
                         }
                     }
@@ -608,8 +638,8 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
     if failed{
         // This view cannot publish any part of the transition.
         if let Some(out)=delivery{out.failed=true;}
-    }else if let Some(out)=delivery.filter(|_|left.len()>256||info_rows.len()>64){
-        if out.begin(left.len(),info_rows.len()){
+    }else if let Some(out)=delivery{
+        if (!left.is_empty()||!info_rows.is_empty())&&out.begin(left.len(),info_rows.len()){
             for ids in left.chunks(300){
                 out.frame(9+4*ids.len(),|buf|leave_frame(buf,ids));
             }
@@ -635,8 +665,8 @@ mod tests{
     fn retry_keeps_previous_departures_and_rolls_back_only_unpublished_arrivals(){
         let mut state=SurveyView::default();
         state.finish(40,true,false);
-        state.fresh.insert(10,(3,41));
-        state.fresh.insert(11,(4,42));
+        state.fresh.insert(10,(3,41,40));
+        state.fresh.insert(11,(4,42,40));
         state.finish(42,false,true);
         assert_eq!(state.last,Some(40));
         assert!(state.retry&&state.fresh.contains_key(&10)&&!state.fresh.contains_key(&11));

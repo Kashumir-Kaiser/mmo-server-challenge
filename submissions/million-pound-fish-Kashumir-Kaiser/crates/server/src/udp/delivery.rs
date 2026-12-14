@@ -3,6 +3,7 @@ const HARD_LIMIT:usize=768<<10;
 const RESERVE_LIMIT:usize=256<<20;
 static RESERVED:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
 static EXHAUSTED:AtomicU64=AtomicU64::new(0);
+static SERVER_WAIT:AtomicU64=AtomicU64::new(0);
 static STALLED_ACK:AtomicU64=AtomicU64::new(0);
 static OVERFLOW:AtomicU64=AtomicU64::new(0);
 static UNREPRESENTABLE:AtomicU64=AtomicU64::new(0);
@@ -12,7 +13,7 @@ static MISSED:AtomicU64=AtomicU64::new(0);
 struct Burst {
     // Per-body visibility credit follows the same FIFO as RelQueue.
     credit:VecDeque<u16>, visible:usize, reserved:usize,
-    since:Option<u32>, progress:u32, front:u32,
+    since:Option<u32>, progress:Option<u32>, front:u32,
 }
 impl Burst{
     fn release(&mut self,bytes:usize){
@@ -21,12 +22,16 @@ impl Burst{
             RESERVED.fetch_sub(self.reserved-keep,Ordering::AcqRel);
             self.reserved=keep;
         }
-        if keep==0{self.since=None;}
+        if keep==0{self.since=None;self.progress=None;}
     }
-    fn check(&mut self,tick:u32,front:u32)->bool{
-        if self.since.is_none(){return true}
-        if self.front!=front{self.front=front;self.progress=tick;}
-        tick.wrapping_sub(self.progress)<100
+    fn check(&mut self,tick:u32,front:u32,submitted:u32)->bool{
+        if self.since.is_none()||front>=submitted{
+            if self.since.is_some(){SERVER_WAIT.fetch_add(1,Ordering::Relaxed);}
+            self.progress=None;
+            return true
+        }
+        if self.front!=front{self.front=front;self.progress=None;}
+        tick.wrapping_sub(*self.progress.get_or_insert(tick))<100
     }
     fn reserve(&mut self,bytes:usize,visible:usize,tick:u32,front:u32)->bool{
         if bytes>HARD_LIMIT||bytes.saturating_sub(visible)>MAX_BACKLOG{return false}
@@ -35,7 +40,7 @@ impl Burst{
             let delta=need-self.reserved;
             if RESERVED.fetch_update(Ordering::AcqRel,Ordering::Acquire,
                 |old|old.checked_add(delta).filter(|&v|v<=RESERVE_LIMIT)).is_err(){return false}
-            if self.since.is_none(){self.since=Some(tick);self.progress=tick;self.front=front;}
+            if self.since.is_none(){self.since=Some(tick);self.progress=None;self.front=front;}
             self.reserved=need;
         }
         true
@@ -170,7 +175,13 @@ impl SessState{
         let row=self.out.entries.get_mut(index);
         if let Some(m)=row.filter(|m|m.seq==seq){
             m.sent_tick=tick;
-            if seq==self.submitted_next{self.submitted_next+=1;}
+            if seq==self.submitted_next{
+                if self.burst.since.is_some()&&base==seq{
+                    self.burst.front=base;
+                    self.burst.progress=Some(tick);
+                }
+                self.submitted_next+=1;
+            }
         }
     }
 }
@@ -364,38 +375,155 @@ impl Prepared{
     }
 }
 
-// Retain the queue on memory pressure. Never publish a partial snapshot.
-// One small flight can still release the oldest due reliable body, including
-// HOTSPOT, on the same ordered backend used by normal fanout.
-fn defer_snapshot(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>>,
-    tick:u32,hdr:(u32,u32,u32,u32),queued:bool,stats:&NetStats,
-    ticket:&mut Lease,traffic:&mut WireCost)->u64{
-    DEFERRED.fetch_add(1,Ordering::Relaxed);
-    if traffic.missing==0{MISSED.fetch_add(1,Ordering::Relaxed);}
-    traffic.missing=traffic.logical().max(42);
-    traffic.skipped=traffic.datagrams;
-    let Some(mut state)=st else{return 0};
-    state.resend.wait=0;
-    if tick==0||s.snapshot.load(Ordering::Acquire)==tick{return 0}
-    let mut space=Lease::default();
-    if !space.fund(2048,ticket)&&!space.claim(2048,true){return 0}
-    let plan={
-        let Some((seq,sent,body))=state.out.iter().find(|&(_,t,_)|!rel_quiet(t,tick))else{return 0};
-        let mut next=hdr.3;
-        if seq==next{next+=1;}
-        let mut pk=Packer::new(Vec::with_capacity(DGRAM_MAX),
-            (hdr.0,hdr.1,s.snapshot.load(Ordering::Acquire),next));
-        pk.rel(seq,body.bytes());
-        let len=body.bytes().len();
-        traffic.datagrams=1;traffic.skipped=0;
-        traffic.missing=traffic.missing.saturating_sub(DATA_HDR+REL_HDR+len).max(42);
-        traffic.new=if sent==NEVER{len}else{0};
-        traffic.retry=len-traffic.new;
-        traffic.frames=REL_HDR;traffic.tail=0;
-        Prepared{aux:vec![pk.finish().0],snapshot:Vec::new(),segments:0,sequences:vec![(0,seq)]}
+// Static per-producer storage fits inside the worker reserve. Synchronous
+// nonblocking sends release this buffer before the next datagram reuses it.
+// No queued descriptor or async sender ever owns a borrowed slice.
+thread_local!{
+    static EMERGENCY:RefCell<[u8;DGRAM_MAX]>=const{RefCell::new([0;DGRAM_MAX])};
+}
+fn stream_header(buf:&mut [u8],hdr:(u32,u32,u32,u32),index:usize,count:usize,nrel:usize){
+    buf[0]=K_DATA;
+    for (dst,v) in buf[1..17].chunks_exact_mut(4).zip([hdr.0,hdr.1,hdr.2,hdr.3]){
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+    buf[17]=index as u8;buf[18]=count as u8;
+    set_nrel(buf,19,nrel as u16);
+}
+
+impl RelQueue{
+    fn at_index(&self,i:usize)->(u32,u32,&Body){
+        #[cfg(feature="udp-queue-soa")]
+        {let m=&self.meta[i];(m.seq,m.sent_tick,&self.bodies[i])}
+        #[cfg(not(feature="udp-queue-soa"))]
+        {let m=&self.entries[i];(m.seq,m.sent_tick,&m.body)}
+    }
+}
+fn stream_prefix(st:&mut SessState,tick:u32,hdr:(u32,u32,u32,u32),buf:&mut [u8;DGRAM_MAX],
+                 mut send:impl FnMut(&[u8])->bool)->bool{
+    st.resend.wait=0;
+    let mut index=0;
+    // A frame has a length and opcode in addition to its reliable header.
+    let mut seqs=[0u32;Size::BODY/(REL_HDR+3)];
+    while index<st.out.len(){
+        let mut used=DATA_HDR;
+        let mut count=0;
+        let mut next=st.submitted_next;
+        while index<st.out.len()&&count<seqs.len(){
+            let (seq,sent,body)=st.out.at_index(index);
+            if rel_quiet(sent,tick){index+=1;continue}
+            let bytes=body.bytes();
+            if used+REL_HDR+bytes.len()>DGRAM_MAX{break}
+            buf[used..used+4].copy_from_slice(&seq.to_le_bytes());
+            buf[used+4..used+6].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+            used+=REL_HDR;
+            buf[used..used+bytes.len()].copy_from_slice(bytes);
+            used+=bytes.len();
+            seqs[count]=seq;count+=1;index+=1;
+            if seq==next{next+=1;}
+        }
+        if count==0{break}
+        if tick==hdr.2{return false}
+        stream_header(buf,(hdr.0,hdr.1,hdr.2,next),0,1,count);
+        if !send(&buf[..used]){return false}
+        for &seq in &seqs[..count]{st.accepted(seq,tick);}
+    }
+    st.submitted_next==st.next_seq
+}
+
+fn stream_state(buf:&mut [u8;DGRAM_MAX],hdr:(u32,u32,u32,u32),records:&[[u8;13]],
+    runs:&[std::ops::Range<usize>],selection:Option<&[crate::view::StateSelection]>,
+    count:usize,tail:&[u8],mut send:impl FnMut(&[u8])->bool)->bool{
+    let segments=Size::new().finish(count,tail.len());
+    if segments>255||tail.len()>Size::BODY{return false}
+    let mut segment=0;
+    let mut rows=0;
+    let mut remaining=count;
+    let mut ready=true;
+    let mut append=|run:std::ops::Range<usize>|{
+        if !ready{return}
+        for record in &records[run]{
+            if remaining==0{ready=false;return}
+            if rows==0{
+                let n=remaining.min(STATE_RECORDS_PER_DGRAM);
+                let frame=&mut buf[DATA_HDR..DATA_HDR+9];
+                frame[..2].copy_from_slice(&((7+n*13) as u16).to_le_bytes());
+                frame[2]=tide::proto::S_STATE;
+                frame[3..7].copy_from_slice(&hdr.2.to_le_bytes());
+                frame[7..9].copy_from_slice(&(n as u16).to_le_bytes());
+            }
+            let start=DATA_HDR+9+13*rows;
+            buf[start..start+13].copy_from_slice(record);
+            rows+=1;remaining-=1;
+            if rows==STATE_RECORDS_PER_DGRAM&&remaining>0{
+                stream_header(buf,hdr,segment,segments,0);
+                if !send(&buf[..start+13]){ready=false;return}
+                rows=0;segment+=1;
+            }
+        }
     };
-    drop(state);
-    plan.send(s,tick,queued,stats,space)
+    if let Some(items)=selection{crate::view::StateSelection::for_each_run(items,&mut append);}
+    else{for run in runs{append(run.clone());}}
+    if !ready||remaining!=0{return false}
+    let mut used=DATA_HDR+if rows==0{0}else{9+13*rows};
+    if used+tail.len()>DGRAM_MAX{
+        stream_header(buf,hdr,segment,segments,0);
+        if !send(&buf[..used]){return false}
+        used=DATA_HDR;segment+=1;
+    }
+    if segment+1!=segments{return false}
+    stream_header(buf,hdr,segment,segments,0);
+    buf[used..used+tail.len()].copy_from_slice(tail);
+    send(&buf[..used+tail.len()])
+}
+
+fn stream_pressure(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>>,
+    tick:u32,hdr:(u32,u32,u32,u32),stats:&NetStats,traffic:&mut WireCost,
+    records:&[[u8;13]],runs:&[std::ops::Range<usize>],selection:Option<&[crate::view::StateSelection]>,
+    count:usize,tail:&[u8],allow_state:bool)->u64{
+    let mut sent=0usize;
+    let mut packets=0usize;
+    let socket=sockets().get(s.sock);
+    let mut send=|data:&[u8]|{
+        let Some(sock)=socket else{return false};
+        for _ in 0..=4{
+            match sock.send_to(data,s.addr){
+                Ok(n) if n==data.len()=>{
+                    sent+=n;packets+=1;
+                    #[cfg(target_os="linux")]
+                    port_queue::account_direct(s.sock,n);
+                    return true
+                }
+                Err(e) if matches!(e.kind(),ErrorKind::Interrupted|ErrorKind::WouldBlock)=>continue,
+                _=>break,
+            }
+        }
+        stats.tx_drops.fetch_add(1,Ordering::Relaxed);
+        false
+    };
+    let complete=EMERGENCY.with(|slot|{
+        let mut buf=slot.borrow_mut();
+        let mut next=hdr.3;
+        if let Some(mut state)=st{
+            let stamp=s.snapshot.load(Ordering::Acquire);
+            let drained=stream_prefix(&mut state,tick,(hdr.0,hdr.1,stamp,next),&mut buf,&mut send);
+            next=state.submitted_next;
+            s.mailbox.publish_next(next,true);
+            drop(state);
+            if !drained{return false}
+        }
+        allow_state&&stream_state(&mut buf,(hdr.0,hdr.1,tick,next),records,runs,selection,count,tail,&mut send)
+    });
+    if complete{
+        s.snapshot.store(tick,Ordering::Release);
+        traffic.datagrams=packets;
+    }else{
+        DEFERRED.fetch_add(1,Ordering::Relaxed);
+        if traffic.missing==0{MISSED.fetch_add(1,Ordering::Relaxed);}
+        traffic.missing=traffic.missing.max(traffic.logical().saturating_sub(sent)).max(42);
+        traffic.skipped=traffic.datagrams.saturating_sub(packets).max(1);
+    }
+    stats.bytes_out.fetch_add(sent as u64,Ordering::Relaxed);
+    sent as u64
 }
 
 // Written by the exclusive View owner, reduced once after workers join.
@@ -638,8 +766,12 @@ mod delivery_tests{
         assert!(!b.reserve(MAX_BACKLOG+1,0,0,1));
         assert!(!b.reserve(HARD_LIMIT+1,HARD_LIMIT,0,1));
         assert!(b.reserve(MAX_BACKLOG+10,10,u32::MAX-50,1));
-        assert!(b.check(48,1));assert!(!b.check(49,1));
-        assert!(b.check(49,2));assert!(!b.check(149,2));
+        assert!(b.check(u32::MAX-50,1,2));
+        assert!(b.check(48,1,2));assert!(!b.check(49,1,2));
+        assert!(b.check(49,2,3));assert!(!b.check(149,2,3));
+        for tick in 150..=500{assert!(b.check(tick,11,11));}
+        assert!(b.check(501,11,12));assert!(b.check(600,11,12));
+        assert!(!b.check(601,11,12));
         b.release(MAX_BACKLOG);assert_eq!(b.reserved,0);
     }
 }

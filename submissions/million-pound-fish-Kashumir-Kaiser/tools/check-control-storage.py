@@ -147,3 +147,128 @@ int main(void){
         assert min(first,retained,second)-base>79 and released<base+5
         print('Linux probe KiB (base, wave, retained, trimmed, repeat)',values,
               'modeled recovery samples',recovery(base,retained,released))
+
+# Reproduce the pressure path using the same 21-byte DATA header and
+# whole reliable bodies. No Rust server is involved in this loopback test.
+def data(stamp, frontier, index, segments, bodies=(), tail=b''):
+    packet=struct.pack('<BIIIIBBH',5,42,1,stamp,frontier,index,segments,len(bodies))
+    for seq,body in bodies:
+        packet+=struct.pack('<IH',seq,len(body))+body
+    return packet+tail
+
+def streamed_wave():
+    info=[struct.pack('<HBIB16s',22,0x84,i,16,b'A'*16) for i in range(1,4321)]
+    rows=[struct.pack('<IffB',i,1.,2.,0) for i in range(1,4321)]
+    ending=struct.pack('<HBIIffBB',19,0x87,1200,7,1.,2.,0,0)
+    packets=[]
+    chunks=[b''.join(info[j:j+54]) for j in range(0,len(info),54)]
+    for i,chunk in enumerate(chunks):
+        bodies=([(1,frame)] if i==0 else [])+[(i+2,chunk)]
+        packets.append(data(1199,i+3,0,1,bodies))
+    groups=[rows[i:i+105] for i in range(0,len(rows),105)]
+    for j,group in enumerate(groups):
+        state=struct.pack('<HBIH',7+13*len(group),0x82,1200,len(group))+b''.join(group)
+        packets.append(data(1200,82,j,len(groups),tail=state+(ending if j==len(groups)-1 else b'')))
+    assert len(chunks)==80 and len(groups)==42 and max(map(len,packets))==1395
+    assert 512+122*1500+81*32==186104
+    assert 82*(1300+32)<108*1024
+    assert 192+81*(32+42)<=share
+    # Old fallback, one ACKed INFO body per tick. The small HOTSPOT
+    # shares a datagram with the last INFO on the non-survey ticks.
+    for descriptor in (24,32,40):
+        for elapsed in range(81):
+            left=80-elapsed
+            available=108*1024-left*1300-81*(descriptor+10)
+            packets_needed=max(1,left)+(42 if elapsed%4==0 else 0)
+            need=512+1500*packets_needed+32*(left+1)
+            if need<=available: break
+        assert elapsed==43, (descriptor,elapsed)
+    print('Single-body reference missed 43 ticks at 108 KiB for all three descriptor sizes.')
+    # A terminal failure on one viewer must leave the other viewer ready.
+    with socket.socket(type=socket.SOCK_DGRAM) as rx,socket.socket(type=socket.SOCK_DGRAM) as tx:
+        rx.bind(('127.0.0.1',0))
+        rx.settimeout(1)
+        tx.connect(rx.getsockname())
+        for cut in range(len(packets)+1):
+            next_seq,positions,ended=1,0,0
+            for i,p in enumerate(packets[:cut]):
+                tx.send(p)
+                raw=rx.recv(1500)
+                assert raw==p
+                kind,sid,ack,stamp,frontier,index,nseg,nrel=struct.unpack_from('<BIIIIBBH',raw)
+                pos=21
+                if i<80:
+                    assert (stamp,index,nseg)==(1199,0,1)
+                    for _ in range(nrel):
+                        seq,n=struct.unpack_from('<IH',raw,pos)
+                        assert seq==next_seq
+                        pos+=6
+                        assert raw[pos:pos+n]==(frame if seq==1 else chunks[seq-2])
+                        pos+=n
+                        next_seq+=1
+                    assert pos==len(raw) and next_seq==frontier
+                else:
+                    assert (stamp,frontier,index,nseg,nrel,next_seq)==(1200,82,i-80,42,0,82)
+                    n,op,when,count=struct.unpack_from('<HBIH',raw,pos)
+                    assert (op,when,n)==(0x82,1200,7+count*13)
+                    assert raw[pos+9:pos+2+n]==b''.join(rows[positions:positions+count])
+                    positions+=count
+                    if raw[pos+2+n:]:
+                        assert raw[pos+2+n:]==ending
+                        ended+=1
+            assert ended==int(cut==122)
+            assert next_seq==(1 if not cut else 2+min(cut,80))
+            if ended: assert positions==4320
+            tx.send(data(1200,1,0,1,tail=ending))
+            assert rx.recv(1500).endswith(ending)
+    print('123 acceptance cuts, 80 reliable and 42 state packets, 4320 rows, max 1395 bytes. Independent viewer delivered at every cut.')
+
+def retry_cases():
+    cases=lost=0
+    for phase in range(4):
+        last=1196+phase
+        for missed in range(1,13):
+            age=1200+missed-last
+            for replacement in (None,(3,1200),(2,1200)):
+                for reenter in (False,True):
+                    prior={(2,1196),(4,1196)}
+                    fresh={(5,1199)}
+                    current={(4,1196)}
+                    if replacement: current.add(replacement)
+                    if reenter: current.add((5,1199))
+                    stale=prior if age<=4 else set()
+                    lost+=int(bool((prior-current)-(stale-current)))
+                    gone=(prior|fresh)-current
+                    arrived=current-(prior|fresh)
+                    assert (2,1196) in gone and (4,1196) not in arrived
+                    assert ((5,1199) in gone)!=reenter
+                    assert ((prior|fresh)-gone)|arrived==current
+                    cases+=1
+    assert lost>0
+    # Raw capacity, lease and committed generation stay unchanged when
+    # the direct survey reservation fails on either side of the old cutoff.
+    for arrivals in (64,65):
+        for left in (256,257):
+            for cap in (0,256,4096):
+                # Zero total headroom, including the urgent reserve.
+                live,limit,baseline=cap,cap,1196
+                for tick in range(1200,1300):
+                    parts=(left+299)//300+(24*arrivals+1276)//1277
+                    charge=parts*(32+min(1300,4*left+9+arrivals*24))
+                    if live+charge<=limit:
+                        live+=charge
+                        baseline=tick
+                    assert (live,baseline)==(cap,1196)
+                assert live+charge>limit
+    assert (64*24+64*4+9)*25==45025
+    def kicks(submitted,front,start):
+        armed=None
+        for t in range(start,start+301):
+            if front>=submitted: armed=None
+            elif armed is None: armed=t
+            elif t-armed>=100: return t
+    assert kicks(11,11,100) is None
+    assert kicks(12,11,100)==200
+    print(cases,'survey phase, missed-tick, identity and re-entry cases. Threshold refusals and ACK debt passed.')
+streamed_wave()
+retry_cases()

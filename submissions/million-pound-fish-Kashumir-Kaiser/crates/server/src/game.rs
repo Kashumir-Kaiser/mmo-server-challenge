@@ -845,6 +845,8 @@ pub struct World {
     grid: Grid,
     fish: Worker,
     fish_event_move:bool,
+    held_reply:Option<crate::fish::Reply>,
+    held_input:std::collections::VecDeque<(usize,u32,CMsg,usize)>,
     chat_ingress:crate::chat::Ingress,
     players: Vec<Option<Player>>,
     cold:Vec<Option<PlayerCold>>,
@@ -952,6 +954,8 @@ impl World {
                     .as_nanos() as u64,
             ),
             fish_event_move,
+            held_reply:None,
+            held_input:Default::default(),
             chat_ingress:Default::default(),
             players: vec![],
             cold:vec![],
@@ -991,6 +995,16 @@ impl World {
             self.views.push(View::default());
             self.players.len() - 1
         });
+        if matches!(&peer,Peer::Udp(_)){
+            let v=&mut self.views[slot];
+            if !v.quiet_tx.begin_raw(&mut v.events){
+                // Admission failed before publishing a player or WELCOME.
+                self.views[slot]=View::default();
+                self.free.push(slot);
+                peer.kill();
+                return
+            }
+        }
         let survey_port=match &peer{Peer::Udp(session)=>session.sock,_=>16};
         let far=self.current.neighbors(x,y).1;
         let survey_phase=self.survey_phases.assign(slot,survey_port,13*far);
@@ -1077,9 +1091,39 @@ impl World {
     fn spawn_location(&mut self)->(f32,f32){self.current.spawn(self.big.x)}
     fn update_spawn_position(&mut self,slot:usize,x:f32,y:f32){self.current.update(slot,x,y);}
     fn remove_spawn_position(&mut self,slot:usize){self.current.remove(slot);}
+    fn retry_inputs(&mut self){
+        if self.held_input.is_empty(){return}
+        for &(slot,_,_,_) in &self.held_input{self.views[slot].held_bytes=0;}
+        for _ in 0..self.held_input.len(){
+            let (slot,id,msg,_)=self.held_input.pop_front().unwrap();
+            if self.players[slot].as_ref().is_some_and(|p|p.id==id){self.handle(slot,msg);}
+        }
+    }
     fn handle(&mut self, slot: usize, msg: CMsg) {
         let p = self.players[slot].as_mut().unwrap();
-        let out = &mut self.views[slot].events;
+        let view=&mut self.views[slot];
+        let extra=match &msg{
+            CMsg::Use{..}=>17,
+            CMsg::Hello{..}|CMsg::Layer{..}=>5,
+            #[cfg(feature="devtools")]
+            CMsg::Game(_)=>256,
+            _=>0,
+        };
+        if view.held_bytes!=0||(extra!=0&&!view.quiet_tx.reserve_raw(&mut view.events,extra,true)){
+            // Keep the original decoded input before any gameplay mutation.
+            // An ID check excludes a later connection reusing the slot.
+            let n=std::mem::size_of::<(usize,u32,CMsg,usize)>()+match &msg{
+                CMsg::Game(data)=>data.capacity(),CMsg::Hello{name}=>name.capacity(),_=>0,
+            };
+            if view.held_bytes.saturating_add(n)>crate::net::MAX_BACKLOG{
+                self.cold[slot].as_ref().unwrap().shared.kill();
+                return
+            }
+            view.held_bytes+=n;
+            self.held_input.push_back((slot,p.id,msg,n));
+            return
+        }
+        let out=&mut view.events;
         match msg {
             CMsg::Move { seq, dx, dy } => {
                 let dir=unit_dir(dx,dy);
@@ -1336,13 +1380,26 @@ impl World {
             self.big.seek((self.tick / 1200) as u64, &self.map);
             hotspot(&mut self.broadcast, self.tick, &self.big)
         }
-        while let Some(mut reply) = self.fish.reply() {
-            for (id,frame) in &mut reply.frames {
-                if let Some(slot)=self.ids.get(id) {
-                    append_fish_frame(&mut self.views[slot].events,frame,self.fish_event_move);
+        while let Some(mut reply)=self.held_reply.take().or_else(||self.fish.reply()){
+            let mut blocked=std::collections::HashSet::new();
+            let mut first_blocked=usize::MAX;
+            for (index,(id,frame)) in reply.frames.iter_mut().enumerate(){
+                if let Some(slot)=self.ids.get(id){
+                    if !blocked.is_empty()&&blocked.contains(id){continue}
+                    let v=&mut self.views[slot];
+                    if self.fish_event_move&&v.quiet_tx.take_reply(&mut v.events,frame){continue}
+                    if !v.quiet_tx.reserve_raw(&mut v.events,frame.len(),true){
+                        first_blocked=first_blocked.min(index);
+                        blocked.insert(*id);
+                        continue
+                    }
+                    append_fish_frame(&mut v.events,frame,self.fish_event_move&&matches!(
+                        &self.cold[slot].as_ref().unwrap().shared,Peer::Tcp(_)));
                 }
+                if !blocked.is_empty(){frame.clear();}
             }
             for &(id,role,boat,deep,ferry) in &reply.players {
+                if !blocked.is_empty()&&blocked.contains(&id){continue}
                 if let Some(slot) = self.ids.get(&id) {
                     let p = self.players[slot].as_mut().unwrap();
                     p.role = role;
@@ -1350,6 +1407,13 @@ impl World {
                     p.deep = deep;
                     p.ferry = ferry
                 }
+            }
+            if !blocked.is_empty(){
+                reply.frames.drain(..first_blocked);
+                reply.frames.retain(|(id,frame)|blocked.contains(id)&&!frame.is_empty());
+                reply.players.retain(|(id,_,_,_,_)|blocked.contains(id));
+                self.held_reply=Some(reply);
+                break
             }
             self.fish.recycle_reply(reply);
             // Extension replies never write player positions or layers.
@@ -1396,9 +1460,8 @@ impl World {
                 Ok(plan)=>plan,
                 Err(_)=>{
                     crate::udp::record_control_fault(self.tick);
-                    for s in peers(){s.service_pending(self.tick,stats);}
-                    // Existing recipients keep a copy at their current
-                    // queue boundary. Later joins get their own WELCOME.
+                    // Keep surveying. Per-peer credit may still suffice for
+                    // departures or a standalone control packet.
                     crate::udp::Broadcast::defer(&self.broadcast)
                 }
             }
@@ -1426,10 +1489,7 @@ impl World {
                 let start = sample.then(Instant::now);
                 let before = sample.then(|| v.partial_counts());
                 let peer=&cold[i].as_ref().expect("live cold row").shared;
-                if chunks.blocked&&matches!(peer,Peer::Udp(_)){
-                    chunks.defer_to(v,tick);
-                    return (0,0)
-                }
+                v.quiet_tx.before_visibility=Some(v.events.len());
                 let mut visibility=crate::udp::Visibility::default();
                 let candidates=match peer{
                     Peer::Udp(_)=>v.build_delivery(i,p,cold,grid,tick,Some(&mut visibility)),
@@ -1525,7 +1585,7 @@ impl World {
                     v.finish_survey(tick,v.wire_cost.full,v.wire_cost.rebase);
                 }
                 if !v.wire_cost.retain{
-                    if v.events.capacity()>4096{v.events=Vec::new();}else{v.events.clear();}
+                    v.quiet_tx.cleanup(&mut v.events);
                 }
                 let pieces=if v.selection_mode{selected_runs}else{v.runs.len()};
                 let cost=(64+candidates as u64+bytes/32+reliable/4+pieces as u64*3+bytes.div_ceil(1400)*8).min(u32::MAX as u64);
@@ -1673,6 +1733,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     let (mut candidates, mut bytes) = (0, 0);
     while !crate::training::requested() {
         let start = Instant::now();
+        w.retry_inputs();
         let mut input_events=0;
         for (io,batches) in ios.iter().zip(&mut inbox_batches) {
             io.inbox.lock().unwrap().take(&mut scratch,batches);
@@ -2429,6 +2490,49 @@ mod tests {
             if tick >= 4 && b.partial_counts().0 > 0 { hit_after_move = true; }
         }
         assert!(hit_after_move);
+    }
+
+    #[test]
+    fn pinned_survey_recovers_old_departures_and_slot_reuse(){
+        for phase in 0..4u32{
+            for skipped in [1u32,4,12]{
+                let mut w=World::new(77,TerrainMap::open());
+                let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+                for i in 1..=3{w.join(i,peer.clone(),format!("P{i}"));}
+                w.grid.force_survey(true);
+                let mut view=View::default();
+                view.set_survey_phase(phase as u8);
+                let base=1196+phase;
+                let old=w.players[1].as_ref().unwrap().id;
+                for tick in base..=base+4+skipped{
+                    w.tick=tick;
+                    if tick==base+4{
+                        w.event(NetEv::Close{conn:2});
+                        w.join(4,peer.clone(),"New".into());
+                    }
+                    for p in w.players.iter_mut().flatten(){p.x=5000.;p.y=5000.;}
+                    w.grid.rebuild(&w.players,&w.cold);w.grid.prepare_shared(tick);
+                    let p=w.players[0].as_ref().unwrap();
+                    view.events.clear();
+                    if tick>=base+4&&tick<base+4+skipped{
+                        let mut vis=crate::udp::Visibility::default();
+                        view.build_delivery(0,p,&w.cold,&w.grid,tick,Some(&mut vis));
+                        view.finish_survey(tick,true,true);
+                        continue
+                    }
+                    view.build(0,p,&w.cold,&w.grid,tick);
+                    if tick==base+4+skipped{
+                        let mut transitions=vec![];
+                        for_each_frame(&view.events,|op,body|{
+                            let offset=if op==S_LEAVE{6}else{0};
+                            transitions.push((op,u32::from_le_bytes(body[offset..offset+4].try_into().unwrap())));
+                            true
+                        }).unwrap();
+                        assert_eq!(transitions,vec![(S_LEAVE,old),(S_INFO,w.players[1].as_ref().unwrap().id)]);
+                    }
+                }
+            }
+        }
     }
 
     // Independent protocol-semantic oracle: the new mode deliberately

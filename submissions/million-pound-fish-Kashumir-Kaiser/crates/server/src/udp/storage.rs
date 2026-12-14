@@ -12,6 +12,9 @@ static OUTSIDE_PEAK:AtomicUsize=AtomicUsize::new(0);
 pub(crate) struct Lease(usize);
 impl Lease{
     pub(crate) fn grow(&mut self,n:usize)->bool{self.claim(n,false)}
+    pub(crate) fn scratch(&mut self,n:usize)->bool{
+        self.grow(n)||(self.0+n<=512*1024&&self.claim(n,true))
+    }
     fn claim(&mut self,n:usize,priority:bool)->bool{
         if n==0{return true}
         let limit=LIMIT_BYTES.load(Ordering::Acquire);
@@ -129,9 +132,9 @@ fn sample_memory(tick:u32){
         let limit=history.limit(old,host,live,outside,free,fresh,valid);
         LIMIT_BYTES.store(limit,Ordering::Release);
         if tick%600==0||tick==1{
-            eprintln!("udp_storage tick={tick} rss={rss:?} rss_peak={:?} outside_peak={peak} valid={valid} free={free} guard={} limit={limit} live={live} peak={} denied={} control={} global_faults={} deferred={}",
+            eprintln!("udp_storage tick={tick} rss={rss:?} rss_peak={:?} outside_peak={peak} valid={valid} free={free} guard={} limit={limit} live={live} peak={} denied={} control={} global_faults={} deferred={} server_wait={}",
                 proc_kib("/proc/self/status","VmHWM:"),host/8,PEAK_BYTES.load(Ordering::Relaxed),STORAGE_REJECTS.load(Ordering::Relaxed),
-                CONTROL_KEEP.load(Ordering::Relaxed),CONTROL_FAULTS.load(Ordering::Relaxed),DEFERRED.load(Ordering::Relaxed));
+                CONTROL_KEEP.load(Ordering::Relaxed),CONTROL_FAULTS.load(Ordering::Relaxed),DEFERRED.load(Ordering::Relaxed),SERVER_WAIT.load(Ordering::Relaxed));
         }
     }
 }
@@ -170,17 +173,6 @@ impl Broadcast{
         let mut out=Self::default();
         out.frame.copy_from_slice(bytes);out.present=true;out.blocked=true;
         out
-    }
-    pub(crate) fn defer_to(&self,v:&mut crate::view::View,tick:u32){
-        debug_assert!(self.blocked);
-        // The existing event FIFO is owned by this viewer. Its prefix
-        // precedes HOTSPOT and the next tick can only append after it.
-        v.events.extend_from_slice(&self.frame);
-        v.quiet_tx.invalidate();
-        v.quiet_tx.pending_control=true;
-        v.wire_cost=WireCost{retain:true,missing:42,..Default::default()};
-        v.finish_survey(tick,true,true);
-        MISSED.fetch_add(1,Ordering::Relaxed);
     }
     fn ticket(&self)->Lease{
         if !self.present||self.blocked{return Lease::default()}
@@ -221,42 +213,6 @@ pub(crate) fn record_control_fault(tick:u32){
 }
 
 impl Session{
-    // Called only at the owner barrier during a global admission fault.
-    // An ACK may be missing, so give the oldest outstanding sequence a
-    // chance to complete even if all ordinary storage is accounted for.
-    pub(crate) fn service_pending(&self,tick:u32,stats:&NetStats){
-        if self.kill.load(Ordering::Acquire)||async_senders()!=0{return}
-        let Some(socket)=sockets().get(self.sock)else{return};
-        let mut data=[0u8;DGRAM_MAX];
-        let (seq,n)={
-            let st=self.st.lock().unwrap();
-            let Some((seq,_,body))=st.out.iter().find(|&(_,sent,_)|!rel_quiet(sent,tick))else{return};
-            let bytes=body.bytes();
-            let ack=if tuning().split_reliable{self.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
-            let stamp=self.snapshot.load(Ordering::Acquire);
-            if stamp==tick{return}
-            data[0]=K_DATA;
-            for (dst,value) in data[1..17].chunks_exact_mut(4).zip([self.id,ack,stamp,st.submitted_next.max(seq+1)]){
-                dst.copy_from_slice(&value.to_le_bytes());
-            }
-            data[18]=1;data[19]=1;
-            data[DATA_HDR..DATA_HDR+4].copy_from_slice(&seq.to_le_bytes());
-            data[DATA_HDR+4..DATA_HDR+REL_HDR].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
-            let n=DATA_HDR+REL_HDR+bytes.len();
-            data[DATA_HDR+REL_HDR..n].copy_from_slice(bytes);
-            (seq,n)
-        };
-        if socket.send_to(&data[..n],self.addr).ok()==Some(n){
-            let mut st=self.st.lock().unwrap();
-            st.accepted(seq,tick);
-            self.mailbox.publish_next(st.submitted_next,true);
-            stats.bytes_out.fetch_add(n as u64,Ordering::Relaxed);
-            #[cfg(target_os="linux")]
-            port_queue::account_direct(self.sock,n);
-        }else{
-            stats.tx_drops.fetch_add(1,Ordering::Relaxed);
-        }
-    }
     pub(crate) fn retire_pending(&self){
         if !tuning().split_reliable{return}
         let mut st=self.st.lock().unwrap();
@@ -284,14 +240,26 @@ impl Body{
 pub(crate) struct Visibility{
     bodies:Vec<Body>, storage:Lease, pub(crate) bytes:usize,
     pub(crate) failed:bool,
+    chunk:usize,
+    priority:bool,
 }
 impl Visibility{
     // LEAVE bodies have at most 300 ids, INFO has at most 24 bytes.
     // Account for one boundary between the two runs of frame sizes.
     pub(crate) fn begin(&mut self,departures:usize,arrivals:usize)->bool{
         let n=departures.div_ceil(300)+arrivals.saturating_mul(24).div_ceil(REL_MAX-23);
-        if !self.storage.grow(n.saturating_mul(REL_MAX+std::mem::size_of::<Body>()))||
-            self.bodies.try_reserve_exact(n).is_err(){self.failed=true;}
+        self.chunk=(departures*4+departures.div_ceil(300)*9+arrivals*24).min(REL_MAX);
+        let need=n.saturating_mul(self.chunk+std::mem::size_of::<Body>());
+        if !self.storage.grow(need){
+            // A small due transition may use protected headroom, but never
+            // grant an entire discovery wave access to the control reserve.
+            if departures==0||need>CONTROL_SHARE/2||!self.storage.claim(need,true){
+                self.failed=true;
+                return false
+            }
+            self.priority=true;
+        }
+        if self.bodies.try_reserve_exact(n).is_err(){self.failed=true;}
         !self.failed
     }
     pub(crate) fn frame(&mut self,size:usize,append:impl FnOnce(&mut Vec<u8>)){
@@ -299,7 +267,7 @@ impl Visibility{
         if size>REL_MAX||self.bytes+size>HARD_LIMIT{self.failed=true;return}
         if self.bodies.last().is_none_or(|b|b.bytes().len()+size>REL_MAX){
             let mut bytes=Vec::new();
-            if self.bodies.len()==self.bodies.capacity()||bytes.try_reserve_exact(REL_MAX).is_err(){
+            if self.bodies.len()==self.bodies.capacity()||bytes.try_reserve_exact(self.chunk).is_err(){
                 self.failed=true;return
             }
             self.bodies.push(Body::Own(bytes));
@@ -310,28 +278,111 @@ impl Visibility{
     }
 }
 
+impl QuietTx{
+    // Allocating a replacement may temporarily keep both buffers alive.
+    // A cleared buffer keeps its lease until it is dropped or transferred.
+    pub(crate) fn reserve_raw(&mut self,events:&mut Vec<u8>,extra:usize,priority:bool)->bool{
+        if !self.metered{return true}
+        let Some(need)=events.len().checked_add(extra)else{return false};
+        if need<=events.capacity(){return true}
+        let capacity=need.max(256).max((events.capacity()*2).min(4096));
+        let mut replacement=Lease::default();
+        if !replacement.claim(capacity,priority){return false}
+        if events.try_reserve_exact(capacity-events.len()).is_err(){return false}
+        debug_assert_eq!(events.capacity(),capacity);
+        self.raw=replacement;
+        true
+    }
+    pub(crate) fn take_reply(&mut self,events:&mut Vec<u8>,frame:&mut Vec<u8>)->bool{
+        if !self.metered||!events.is_empty()||frame.len()<128||frame.capacity()>2*frame.len(){
+            return false
+        }
+        let mut replacement=Lease::default();
+        if !replacement.claim(frame.capacity(),true){return false}
+        std::mem::swap(events,frame);
+        self.raw=replacement;
+        true
+    }
+    pub(crate) fn begin_raw(&mut self,events:&mut Vec<u8>)->bool{
+        self.metered=true;
+        self.reserve_raw(events,256,true)
+    }
+    pub(crate) fn cleanup(&mut self,events:&mut Vec<u8>){
+        if events.capacity()>4096{
+            *events=Vec::new();
+            self.raw.resize_down(0);
+        }else{events.clear();}
+    }
+    // The normal refusal path never grows the event vector. Preserve the
+    // exact boundary even when gameplay appends events before the retry.
+    fn defer_control(&mut self,events:&mut Vec<u8>,frame:&[u8;FRAME_BYTES]){
+        self.invalidate();
+        self.pending_control=true;
+        if let Some((at,old))=self.fixed{
+            // Consecutive announcements are 1,200 ticks apart. Fold an
+            // older pending frame into the protected raw spare first.
+            if !self.reserve_raw(events,FRAME_BYTES,true){
+                CONTROL_FAULTS.fetch_add(1,Ordering::Relaxed);
+                return
+            }
+            let n=events.len();
+            events.resize(n+FRAME_BYTES,0);
+            events.copy_within(at..n,at+FRAME_BYTES);
+            events[at..at+FRAME_BYTES].copy_from_slice(&old);
+            if let Some(split)=self.before_visibility.as_mut(){*split+=FRAME_BYTES;}
+        }
+        self.fixed=Some((self.before_visibility.unwrap_or(events.len()),*frame));
+    }
+}
+
 fn prepare_parts(events:&mut Vec<u8>,mut vis:Visibility,bcast:&Broadcast,rel:&[u8],
-    options:&UdpTuning,ticket:&mut Lease)->Option<(Vec<Body>,usize,Lease)>{
+    options:&UdpTuning,ticket:&mut Lease,quiet:&mut QuietTx)->Option<(Vec<Body>,usize,Lease)>{
     if vis.failed{return None}
-    if events.is_empty()&&!bcast.present&&rel.is_empty(){
+    if events.is_empty()&&!bcast.present&&quiet.fixed.is_none()&&rel.is_empty(){
         let n=vis.bodies.len();
         return Some((vis.bodies,n,vis.storage))
     }
-    let mut count=vis.bodies.len()+usize::from(bcast.present);
-    for buf in [events.as_slice(),rel]{
-        if buf.len()>HARD_LIMIT{return None}
-        if !buf.is_empty(){split_frames(buf,|_|count+=1);}
+    let split=if bcast.present{quiet.before_visibility.unwrap_or(events.len())}else{events.len()};
+    let cut=quiet.fixed.map_or(split,|p|p.0);
+    let mut count=vis.bodies.len()+usize::from(bcast.present)+usize::from(quiet.fixed.is_some());
+    let mut event_chunks=0;
+    let mut large=0;
+    for buf in [&events[..cut],&events[cut..split],&events[split..]]{
+        if !buf.is_empty(){split_frames(buf,|c|{
+            event_chunks+=1;
+            if options.rel_body==BodyMode::Vector||c.len()>INLINE_BODY{large+=1;}
+        });}
     }
-    if count==0{return Some((Vec::new(),0,vis.storage))}
-    let extra=if events.is_empty(){0}else{events.capacity().max(events.len())+64};
-    let room=extra+rel.len()+64+count*std::mem::size_of::<Body>();
+    count+=event_chunks;
+    if !rel.is_empty(){split_frames(rel,|_|count+=1);}
+    // A transferable Vec already has a reservation. Move that credit
+    // instead of acquiring its capacity again during staging.
+    let transfer=split==events.len()&&quiet.fixed.is_none()&&quiet.raw.0==events.capacity()&&
+        options.event_move!=EventMove::Off&&events.len()>=128&&events.len()<=MAX_REL_SLAB&&
+        events.capacity()<=2*events.len()&&(event_chunks==1||
+            (large>1&&options.event_move==EventMove::Shared));
+    let extra=if transfer{0}else{events.len()};
+    let room=extra+rel.len()+192+count*std::mem::size_of::<Body>();
     if !vis.storage.fund(room,ticket){return None}
     let mut parts=Vec::new();
     parts.try_reserve_exact(count).ok()?;
-    split_events(events,options.rel_body,options.event_move,&mut vis.storage,|b|parts.push(b));
+    if let Some((at,frame))=quiet.fixed.take(){
+        split_bodies(&events[..at],options.rel_body,&mut vis.storage,|b|parts.push(b));
+        parts.push(Body::copy(&frame,BodyMode::Inline));
+        split_bodies(&events[at..split],options.rel_body,&mut vis.storage,|b|parts.push(b));
+    }else if transfer{
+        quiet.raw.transfer(&mut vis.storage,events.capacity());
+        split_events(events,options.rel_body,options.event_move,&mut vis.storage,|b|parts.push(b));
+        debug_assert_eq!(events.capacity(),0);
+    }else{
+        split_bodies(&events[..split],options.rel_body,&mut vis.storage,|b|parts.push(b));
+    }
+    // Prior queued and gameplay frames (including WELCOME) always lead.
+    // Sequence the new announcement before this publication's INFO/LEAVE.
+    if bcast.present{parts.push(Body::copy(&bcast.frame,BodyMode::Inline));}
+    if !transfer&&split<events.len(){split_bodies(&events[split..],options.rel_body,&mut vis.storage,|b|parts.push(b));}
     parts.append(&mut vis.bodies);
     let event_count=parts.len();
-    if bcast.present{parts.push(Body::copy(&bcast.frame,BodyMode::Inline));}
     split_bodies(rel,options.rel_body,&mut vis.storage,|b|parts.push(b));
     Some((parts,event_count,vis.storage))
 }
@@ -439,7 +490,7 @@ mod storage_tests{
                 let s=delivery_tests::session();
                 let mut ticket=plan.ticket();
                 let (parts,events,stage)=prepare_parts(&mut Vec::new(),Visibility::default(),
-                    &plan,&[],&tuning(),&mut ticket).unwrap();
+                    &plan,&[],&tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
                 let mut st=s.st.lock().unwrap();
                 assert_eq!(st.submit_ordered(Waiting{parts,events,stage},1200,&mut ticket),Ok(true));
                 assert_eq!(st.out.len(),1);
@@ -455,15 +506,132 @@ mod storage_tests{
             drop(peers);drop(plan);
             assert_eq!(LIVE_BYTES.load(Ordering::Acquire),base);
         }
+        protect_control(1,1);
+        LIMIT_BYTES.store(base+control_space(1,1)+108*1024,Ordering::Release);
+        {
+            let plan=admit_broadcast(&frame,1).unwrap();
+            let mut ticket=plan.ticket();
+            let (parts,events,stage)=prepare_parts(&mut Vec::new(),wave(4320,16),&plan,&[],
+                &tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
+            let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
+            assert_eq!(st.submit_ordered(Waiting{parts,events,stage},1200,&mut ticket),Ok(true));
+            assert_eq!(st.out.len(),81);
+            assert!(!Lease::default().fund(186104,&mut ticket));
+            let mut buf=[0u8;DGRAM_MAX];
+            assert!(!stream_prefix(&mut st,1200,(42,1,1199,1),&mut buf,|_|false));
+            assert_eq!(st.submitted_next,1);
+            assert!(stream_prefix(&mut st,1200,(42,1,1199,1),&mut buf,|_|true));
+            assert_eq!(st.submitted_next,82);
+        }
+        assert_eq!(LIVE_BYTES.load(Ordering::Acquire),base);
         LIMIT_BYTES.store(base,Ordering::Release);
+        for arrivals in [64,65]{
+            for left in [256,257]{
+                for _ in 0..100{
+                    let mut vis=Visibility::default();
+                    assert!(!vis.begin(left,arrivals));
+                    assert!(vis.bodies.capacity()==0&&vis.storage.0==0);
+                }
+            }
+        }
         assert!(admit_broadcast(&frame,64).is_err());
-        let mut v=crate::view::View::default();
-        v.events.extend_from_slice(&[1,0,S_INFO]);
-        Broadcast::defer(&frame).defer_to(&mut v,1200);
-        assert_eq!(&v.events[3..],&frame);
-        assert!(v.quiet_tx.pending_control);
+        let mut quiet=QuietTx::default();
+        let mut raw=vec![1,0,S_INFO];
+        let cap=raw.capacity();
+        quiet.defer_control(&mut raw,&frame);
+        assert_eq!(quiet.fixed,Some((3,frame)));
+        assert_eq!(raw.capacity(),cap);
+        assert!(quiet.pending_control);
         LIMIT_BYTES.store(limit,Ordering::Release);
         CONTROL_KEEP.store(keep,Ordering::Release);
+    }
+
+    #[test]
+    fn pressure_stream_preserves_every_accepted_cut(){
+        let mut h=[0u8;FRAME_BYTES];h[0]=17;h[2]=tide::proto::S_HOTSPOT;
+        h[3..7].copy_from_slice(&1200u32.to_le_bytes());
+        let mut rows=vec![[0u8;13];4320];
+        for (i,r) in rows.iter_mut().enumerate(){r[..4].copy_from_slice(&(i as u32+1).to_le_bytes());}
+        let mut tail=[0u8;21];tail[0]=19;tail[2]=tide::proto::S_TICK_END;
+        tail[3..7].copy_from_slice(&1200u32.to_le_bytes());
+        let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        for cut in 0..=122{
+            let plan=admit_broadcast(&h,1).unwrap();
+            let mut ticket=plan.ticket();
+            let (mut parts,events,mut stage)=prepare_parts(&mut Vec::new(),wave(4320,16),
+                &plan,&[],&tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
+            let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
+            st.admit_parts(&mut parts,events,1200,&mut stage,&mut ticket).unwrap();
+            let mut buf=[0u8;DGRAM_MAX];
+            let mut accepted=0;
+            let mut ended=false;
+            let mut infos=0;
+            let mut positions=0;
+            let mut submit=|packet:&[u8]|{
+                if accepted==cut{return false}
+                assert!(packet.len()<=1395);
+                if cut==122{
+                    let mut received=[0u8;DGRAM_MAX];
+                    assert_eq!(tx.send(packet).unwrap(),packet.len());
+                    let len=rx.recv(&mut received).unwrap();
+                    assert_eq!(&received[..len],packet);
+                }
+                let data=parse_data(packet).unwrap();
+                if accepted<80{
+                    assert_eq!((data.tick,data.nseg,data.seg),(1199,1,0));
+                    for (seq,body) in data.rel{
+                        if seq==1{assert_eq!(body,h.as_slice());}
+                        else{assert_eq!(body.len(),1296);infos+=54;}
+                    }
+                }else{
+                    assert_eq!(infos,4320);
+                    assert_eq!((data.tick,data.nseg,data.seg),(1200,42,(accepted-80) as u8));
+                    for_each_frame(data.unrel,|op,body|{
+                        if op==tide::proto::S_STATE{positions+=(body.len()-6)/13;}
+                        else{assert_eq!(op,tide::proto::S_TICK_END);assert!(!ended);ended=true;}
+                        true
+                    }).unwrap();
+                }
+                accepted+=1;true
+            };
+            let prefix=stream_prefix(&mut st,1200,(42,1,1199,1),&mut buf,&mut submit);
+            let done=prefix&&stream_state(&mut buf,(42,1,1200,st.submitted_next),&rows,
+                &[0..rows.len()],None,rows.len(),&tail,&mut submit);
+            assert_eq!(accepted,cut);
+            assert_eq!(prefix,cut>=80);
+            assert_eq!(done,cut==122);
+            assert_eq!(ended,done);
+            if done{assert_eq!(positions,4320);}
+            let next=if cut==0{1}else{2+cut.min(80) as u32};
+            assert_eq!(st.submitted_next,next);
+            st.acknowledge_mode(u32::MAX,true);
+            assert_eq!(st.out.len(),(82-next) as usize);
+        }
+    }
+
+    #[test]
+    fn pending_control_keeps_its_offset_and_raw_capacity_lease(){
+        let mut quiet=QuietTx::default();
+        let mut raw=Vec::new();
+        assert!(quiet.begin_raw(&mut raw));
+        raw.extend_from_slice(&[1,0,tide::proto::S_WELCOME]);
+        let mut h=[0u8;FRAME_BYTES];h[0]=17;h[2]=tide::proto::S_HOTSPOT;
+        quiet.defer_control(&mut raw,&h);
+        raw.extend_from_slice(&[1,0,tide::proto::S_RESULT]);
+        let (parts,_,_stage)=prepare_parts(&mut raw,wave(1,8),&Broadcast::default(),&[],
+            &tuning(),&mut Lease::default(),&mut quiet).unwrap();
+        assert_eq!(parts.iter().map(|b|b.bytes()[2]).collect::<Vec<_>>(),
+            vec![tide::proto::S_WELCOME,h[2],tide::proto::S_RESULT,S_INFO]);
+        assert!(quiet.fixed.is_none());
+        quiet.cleanup(&mut raw);
+        assert_eq!(quiet.raw.0,raw.capacity());
+        assert!(quiet.reserve_raw(&mut raw,5000,true));
+        assert_eq!(quiet.raw.0,raw.capacity());
+        quiet.cleanup(&mut raw);
+        assert_eq!(quiet.raw.0,0);
     }
 
     fn wave(n:usize,width:usize)->Visibility{
@@ -480,7 +648,7 @@ mod storage_tests{
         v
     }
     fn commit(st:&mut SessState,v:Visibility){
-        let (mut parts,count,mut budget)=prepare_parts(&mut Vec::new(),v,&Broadcast::default(),&[],&tuning(),&mut Lease::default()).unwrap();
+        let (mut parts,count,mut budget)=prepare_parts(&mut Vec::new(),v,&Broadcast::default(),&[],&tuning(),&mut Lease::default(),&mut QuietTx::default()).unwrap();
         let pointers=parts.iter().map(|b|b.bytes().as_ptr()).collect::<Vec<_>>();
         let old=st.out.len();
         assert!(st.commit_parts(&mut parts,count,1,&mut budget));

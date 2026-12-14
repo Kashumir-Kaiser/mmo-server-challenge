@@ -882,6 +882,10 @@ const QUIET_EMPTY:u32=u32::MAX;
 #[derive(Default)]
 pub(crate) struct QuietTx {
     pending_control:bool,
+    metered:bool,
+    raw:Lease,
+    pub(crate) before_visibility:Option<usize>,
+    fixed:Option<(usize,[u8;FRAME_BYTES])>,
     last:u32,
     next:u32,
     ack:u32,
@@ -5423,8 +5427,8 @@ pub(crate) fn send_tick(
         quiet.resume(tick,||s.mailbox.rx.peer_ack.load(Ordering::Acquire))
     }else{None};
     let mut ticket=bcast.ticket();
-    if quiet.pending_control&&!bcast.present{
-        ticket.claim(CONTROL_SHARE,true);
+    if bcast.blocked||((quiet.pending_control||visibility.priority)&&!bcast.present){
+        if !ticket.claim(CONTROL_SHARE,true){ticket.claim(512,true);}
     }
     let mut packet_storage=Lease::default();
     let mut hold=false;
@@ -5450,22 +5454,30 @@ pub(crate) fn send_tick(
         let skip=if remaining>0{old_len}else{0};
         let next_wait=if skip>0{remaining}else{RESEND_TICKS};
         let front=st.out.front_seq().unwrap_or(st.next_seq);
-        if !st.burst.check(tick,front){
+        let submitted=st.submitted_next;
+        if !st.burst.check(tick,front,submitted){
             STALLED_ACK.fetch_add(1,Ordering::Relaxed);
             stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
             drop(st);s.request_kill();return 0
         }
-        if events.len()>HARD_LIMIT{drop(st);s.slow_peer(stats);return 0}
-        let incomplete=visibility.failed;
+        let pending=st.waiting.iter().flat_map(|w|w.parts.iter())
+            .fold(st.out_bytes,|n,b|n.saturating_add(b.bytes().len()));
+        let raw=events.len()+FRAME_BYTES*(usize::from(quiet.fixed.is_some())+usize::from(bcast.present));
+        if pending.saturating_add(raw)>HARD_LIMIT{drop(st);s.slow_peer(stats);return 0}
+        let mut incomplete=visibility.failed;
         let staged_visibility=visibility.bytes!=0;
         let visibility=if incomplete{Visibility::default()}else{visibility};
-        let parts=prepare_parts(events,visibility,bcast,rel,&options,&mut ticket);
+        let mut parts=prepare_parts(events,visibility,bcast,rel,&options,&mut ticket,quiet);
+        if parts.is_none()&&staged_visibility&&(bcast.present||quiet.fixed.is_some()){
+            incomplete=true;
+            parts=prepare_parts(events,Visibility::default(),bcast,rel,&options,&mut ticket,quiet);
+        }
         let item=if let Some((parts,events,stage))=parts{
             Waiting{parts,events,stage}
         }else{
             // No input was moved. Keep it ahead of future events and
             // re-survey rather than publish STATE with missing INFO.
-            if bcast.present{events.extend_from_slice(&bcast.frame);}
+            if bcast.present{quiet.defer_control(events,&bcast.frame);}
             traffic.retain=true;
             Waiting{parts:Vec::new(),events:0,stage:Lease::default()}
         };
@@ -5475,7 +5487,7 @@ pub(crate) fn send_tick(
             Err(AdmitError::PeerLimit)=>{drop(st);s.slow_peer(stats);return 0}
             Err(AdmitError::Storage)=>true,
         };
-        quiet.pending_control=(quiet.pending_control||bcast.present)&&
+        quiet.pending_control=(quiet.pending_control||bcast.present||!st.waiting.is_empty())&&
             (traffic.retain||!st.waiting.is_empty());
         let recv_next=if split{s.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
         let hdr=(s.id,recv_next,tick,st.submitted_next);
@@ -5489,7 +5501,7 @@ pub(crate) fn send_tick(
     let queued=false;
     if hold{
         quiet.invalidate();
-        return defer_snapshot(s,st,tick,hdr,queued,stats,&mut ticket,traffic)
+        return stream_pressure(s,st,tick,hdr,stats,traffic,records,runs,selection,state_count,unrel,false)
     }
     let quiet_wait=st.as_ref().map_or(Some(next_wait),|state|
         state.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
@@ -5553,7 +5565,7 @@ pub(crate) fn send_tick(
         let entries=st.as_ref().map_or(0,|v|v.out.len()-skip);
         let need=512+traffic.datagrams*1500+entries*32;
         if !packet_storage.fund(need,&mut ticket){
-            return defer_snapshot(s,st,tick,hdr,queued,stats,&mut ticket,traffic)
+            return stream_pressure(s,st,tick,hdr,stats,traffic,records,runs,selection,state_count,unrel,true)
         }
         let plan=Prepared::encode(st.as_deref(),skip,hdr,stamp,overflow,snapshot<=255,snapshot,write);
         debug_assert_eq!(plan.segments,if snapshot<=255{snapshot}else{0});
@@ -5768,7 +5780,7 @@ pub(crate) fn send_tick(
     }
     if segments>MAX_SEGS{
         if !packet_storage.grow(512+segments*1500){
-            return defer_snapshot(s,None,tick,hdr,false,stats,&mut ticket,traffic)
+            return stream_pressure(s,None,tick,hdr,stats,traffic,records,runs,selection,state_count,unrel,true)
         }
         let plan=Prepared::encode(None,0,hdr,0,false,true,segments,write);
         return plan.send(s,tick,false,stats,packet_storage)
