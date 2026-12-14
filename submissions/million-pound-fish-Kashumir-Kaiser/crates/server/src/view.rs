@@ -3295,6 +3295,9 @@ impl View {
             self.selection.push(StateSelection{base,end,bits});
         }
     }
+    pub(crate) fn finish_survey(&mut self,tick:u32,full:bool,failed:bool){
+        self.survey.finish(tick,full,failed);
+    }
     pub(crate) fn set_survey_phase(&mut self,phase:u8){
         assert!((phase as usize)<PHASES);
         self.survey.phase=Some(phase);

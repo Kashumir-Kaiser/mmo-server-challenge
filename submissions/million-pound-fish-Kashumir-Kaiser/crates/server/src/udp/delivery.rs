@@ -54,53 +54,69 @@ fn visibility_charge(mut bytes:&[u8])->Option<u16>{
     }
     u16::try_from(credit).ok()
 }
+#[derive(Debug,PartialEq,Eq)]
+enum AdmitError{PeerLimit,Storage}
+struct Waiting{
+    parts:Vec<Body>,events:usize,stage:Lease,
+}
 impl SessState{
     #[cfg(test)]
     fn enqueue(&mut self,parts:&mut Vec<Body>,events:usize,tick:u32)->bool{
         let mut stage=Lease::default();
-        stage.grow(parts.iter().map(|b|b.private_bytes(None,false)).sum())&&
+        stage.grow(parts.iter().map(|b|b.private_bytes()).sum())&&
             self.commit_parts(parts,events,tick,&mut stage)
     }
+    #[cfg(test)]
     fn commit_parts(&mut self,parts:&mut Vec<Body>,events:usize,tick:u32,stage:&mut Lease)->bool{
-        if parts.is_empty(){return true}
-        let Ok(count)=u32::try_from(parts.len())else{return false};
-        if self.next_seq.checked_add(count).is_none(){return false}
+        self.admit_parts(parts,events,tick,stage,&mut Lease::default()).is_ok()
+    }
+    fn admit_parts(&mut self,parts:&mut Vec<Body>,events:usize,tick:u32,stage:&mut Lease,
+                   ticket:&mut Lease)->Result<(),AdmitError>{
+        use AdmitError::*;
+        if parts.is_empty(){return Ok(())}
+        let Ok(count)=u32::try_from(parts.len())else{return Err(PeerLimit)};
+        if self.next_seq.checked_add(count).is_none(){return Err(PeerLimit)}
         let mut total=self.out_bytes;
         let mut visible=self.burst.visible;
         let old=self.burst.credit.len();
-        let Some(target)=old.checked_add(parts.len())else{return false};
+        // Bulk growth leaves a spare slot for the next control frame.
+        let additional=parts.len()+usize::from(ticket.0==0);
+        let Some(target)=old.checked_add(additional)else{return Err(PeerLimit)};
         #[cfg(feature="udp-queue-soa")]
         let ring=std::mem::size_of::<Body>()+std::mem::size_of::<RelMeta>()+2;
         #[cfg(not(feature="udp-queue-soa"))]
         let ring=std::mem::size_of::<RelOut>()+2;
-        let Some(need)=target.checked_mul(ring)else{return false};
+        let Some(need)=target.checked_mul(ring)else{return Err(PeerLimit)};
         if target>self.burst.credit.capacity()||target>self.out.capacity(){
             // Reserve the replacement before growth. Old capacity remains
             // charged until all allocations are accounted, including errors.
-            if !self.rings.grow(need){return false}
+            if !self.rings.fund(need,ticket){return Err(Storage)}
             #[cfg(feature="udp-queue-soa")]
-            let ready=self.out.meta.try_reserve_exact(parts.len()).is_ok()&&
-                self.out.bodies.try_reserve_exact(parts.len()).is_ok();
+            let ready=self.out.meta.try_reserve_exact(additional).is_ok()&&
+                self.out.bodies.try_reserve_exact(additional).is_ok();
             #[cfg(not(feature="udp-queue-soa"))]
-            let ready=self.out.entries.try_reserve_exact(parts.len()).is_ok();
-            let ready=ready&&self.burst.credit.try_reserve_exact(parts.len()).is_ok();
+            let ready=self.out.entries.try_reserve_exact(additional).is_ok();
+            let ready=ready&&self.burst.credit.try_reserve_exact(additional).is_ok();
             self.rings.resize_down(self.out.metadata()+self.burst.credit.capacity()*2);
-            if !ready{return false}
+            if !ready{return Err(Storage)}
         }
         let mut backing=0;
         for (i,b) in parts.iter().enumerate(){
-            backing+=b.private_bytes(i.checked_sub(1).map(|j|&parts[j]),false);
+            backing+=b.private_bytes();
             let bytes=b.bytes();
             let Some(next)=total.checked_add(bytes.len()).filter(|&n|n<=HARD_LIMIT&&bytes.len()<=REL_MAX)
-                else{self.burst.credit.truncate(old);return false};
+                else{self.burst.credit.truncate(old);return Err(PeerLimit)};
             let Some(v)=(if i<events{visibility_charge(bytes)}else{Some(0)})
-                else{self.burst.credit.truncate(old);return false};
+                else{self.burst.credit.truncate(old);return Err(PeerLimit)};
             self.burst.credit.push_back(v);
             visible+=v as usize;total=next;
         }
         let front=self.out.front_seq().unwrap_or(self.next_seq);
+        if total.saturating_sub(visible)>MAX_BACKLOG{
+            self.burst.credit.truncate(old);return Err(PeerLimit)
+        }
         if backing>stage.0||!self.burst.reserve(total,visible,tick,front){
-            self.burst.credit.truncate(old);return false
+            self.burst.credit.truncate(old);return Err(Storage)
         }
         stage.transfer(&mut self.backing,backing);
         self.out_bytes=total;self.burst.visible=visible;
@@ -108,7 +124,32 @@ impl SessState{
             self.out.push_back(RelOut{seq:self.next_seq,body,sent_tick:NEVER});
             self.next_seq+=1;
         }
-        true
+        Ok(())
+    }
+    // Staged parts retain their leases and original order. A later offer
+    // cannot jump ahead of a refused queue expansion or shared credit.
+    fn submit_ordered(&mut self,mut item:Waiting,tick:u32,ticket:&mut Lease)->Result<bool,AdmitError>{
+        while let Some(mut prior)=self.waiting.pop_front(){
+            match self.admit_parts(&mut prior.parts,prior.events,tick,&mut prior.stage,ticket){
+                Ok(())=>{}
+                Err(AdmitError::Storage)=>{self.waiting.push_front(prior);break}
+                Err(e)=>return Err(e),
+            }
+        }
+        if self.waiting.is_empty(){
+            match self.admit_parts(&mut item.parts,item.events,tick,&mut item.stage,ticket){
+                Ok(())=>return Ok(true),
+                Err(AdmitError::Storage)=>{}
+                Err(e)=>return Err(e),
+            }
+        }
+        if !item.parts.is_empty(){
+            let bytes=self.waiting.iter().flat_map(|p|p.parts.iter()).chain(item.parts.iter())
+                .fold(self.out_bytes,|sum,b|sum.saturating_add(b.bytes().len()));
+            if bytes>HARD_LIMIT{return Err(AdmitError::PeerLimit)}
+            self.waiting.push_back(item);
+        }
+        Ok(false)
     }
     fn release_empty(&mut self){
         if self.out.is_empty(){
@@ -323,9 +364,44 @@ impl Prepared{
     }
 }
 
+// Retain the queue on memory pressure. Never publish a partial snapshot.
+// One small flight can still release the oldest due reliable body, including
+// HOTSPOT, on the same ordered backend used by normal fanout.
+fn defer_snapshot(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>>,
+    tick:u32,hdr:(u32,u32,u32,u32),queued:bool,stats:&NetStats,
+    ticket:&mut Lease,traffic:&mut WireCost)->u64{
+    DEFERRED.fetch_add(1,Ordering::Relaxed);
+    if traffic.missing==0{MISSED.fetch_add(1,Ordering::Relaxed);}
+    traffic.missing=traffic.logical().max(42);
+    traffic.skipped=traffic.datagrams;
+    let Some(mut state)=st else{return 0};
+    state.resend.wait=0;
+    if tick==0||s.snapshot.load(Ordering::Acquire)==tick{return 0}
+    let mut space=Lease::default();
+    if !space.fund(2048,ticket)&&!space.claim(2048,true){return 0}
+    let plan={
+        let Some((seq,sent,body))=state.out.iter().find(|&(_,t,_)|!rel_quiet(t,tick))else{return 0};
+        let mut next=hdr.3;
+        if seq==next{next+=1;}
+        let mut pk=Packer::new(Vec::with_capacity(DGRAM_MAX),
+            (hdr.0,hdr.1,s.snapshot.load(Ordering::Acquire),next));
+        pk.rel(seq,body.bytes());
+        let len=body.bytes().len();
+        traffic.datagrams=1;traffic.skipped=0;
+        traffic.missing=traffic.missing.saturating_sub(DATA_HDR+REL_HDR+len).max(42);
+        traffic.new=if sent==NEVER{len}else{0};
+        traffic.retry=len-traffic.new;
+        traffic.frames=REL_HDR;traffic.tail=0;
+        Prepared{aux:vec![pk.finish().0],snapshot:Vec::new(),segments:0,sequences:vec![(0,seq)]}
+    };
+    drop(state);
+    plan.send(s,tick,queued,stats,space)
+}
+
 // Written by the exclusive View owner, reduced once after workers join.
 #[derive(Default,Clone,Copy)]
 pub(crate) struct WireCost{
+    pub(crate) retain:bool,pub(crate) rebase:bool,
     pub(crate) full:bool,pub(crate) near:usize,pub(crate) rows:usize,
     pub(crate) bytes:usize,tail:usize,frames:usize,new:usize,retry:usize,
     datagrams:usize,skipped:usize,missing:usize,backlog:usize,metadata:usize,allocation:usize,
@@ -342,21 +418,9 @@ impl RelQueue{
         #[cfg(not(feature="udp-queue-soa"))]
         {self.entries.capacity()*std::mem::size_of::<RelOut>()}
     }
-    // Count each adjacent slab once, even after its first slice was ACKed.
-    // Broadcast backing may be referenced by multiple different sessions.
+    // Slab backing is reported once in the process ledger.
     fn allocation(&self)->usize{
-        let mut prior=std::ptr::null::<u8>();
-        self.iter().map(|(_,_,b)|{
-            let (key,size)=match b{
-                Body::Own(v)=>(v.as_ptr(),v.capacity()),
-                Body::Shared(v)=>(v.data.as_ptr(),v.data.capacity()),
-                Body::Slice{data,..}=>(data.as_ptr(),data.len()),
-                Body::VecSlice{data,..}=>(data.as_ptr(),data.capacity()),
-                Body::Inline{..}=>return 0,
-            };
-            if key==prior{return 0}
-            prior=key;size
-        }).sum()
+        self.iter().map(|(_,_,body)|body.private_bytes()).sum()
     }
 }
 #[derive(Default,Clone,Copy,Debug)]

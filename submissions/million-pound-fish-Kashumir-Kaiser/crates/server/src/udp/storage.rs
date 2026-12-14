@@ -11,9 +11,11 @@ static OUTSIDE_PEAK:AtomicUsize=AtomicUsize::new(0);
 #[derive(Default)]
 pub(crate) struct Lease(usize);
 impl Lease{
-    pub(crate) fn grow(&mut self,n:usize)->bool{
+    pub(crate) fn grow(&mut self,n:usize)->bool{self.claim(n,false)}
+    fn claim(&mut self,n:usize,priority:bool)->bool{
         if n==0{return true}
         let limit=LIMIT_BYTES.load(Ordering::Acquire);
+        let limit=if priority{limit}else{limit.saturating_sub(CONTROL_KEEP.load(Ordering::Acquire))};
         match LIVE_BYTES.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|
             v.checked_add(n).filter(|&next|next<=limit)){
             Ok(old)=>{
@@ -28,6 +30,12 @@ impl Lease{
         if n>=self.0{return}
         LIVE_BYTES.fetch_sub(self.0-n,Ordering::AcqRel);self.0=n;
     }
+    fn fund(&mut self,n:usize,ticket:&mut Lease)->bool{
+        if self.grow(n){return true}
+        if ticket.0<n{return false}
+        ticket.transfer(self,n);
+        true
+    }
     fn transfer(&mut self,to:&mut Self,n:usize){
         assert!(self.0>=n);
         self.0-=n;to.0+=n;
@@ -41,74 +49,234 @@ fn proc_kib(path:&str,key:&str)->Option<usize>{
         line.strip_prefix(key)?.split_whitespace().next()?.parse::<usize>().ok()?.checked_mul(1024))
 }
 
-// Run outside all worker loops. Do not grant back observed high-water
-// headroom when the allocator retains pages after a wave.
-pub(crate) fn refresh_storage(tick:u32){
-    if tick%20!=0&&tick>1{return}
-    #[cfg(target_os="linux")]
-    if let Some(rss)=proc_kib("/proc/self/status","VmRSS:"){
-        let live=LIVE_BYTES.load(Ordering::Acquire);
-        let outside=rss.saturating_sub(live);
-        let high=OUTSIDE_PEAK.fetch_max(outside,Ordering::AcqRel).max(outside);
-        let mut host=16usize.saturating_mul(GIB);
-        if let Some(mem)=proc_kib("/proc/meminfo","MemTotal:"){host=host.min(mem);}
-        if let Ok(raw)=std::fs::read_to_string("/sys/fs/cgroup/memory.max"){
-            if let Ok(n)=raw.trim().parse::<usize>(){host=host.min(n);}
+// Lifetime telemetry must not turn a resolved allocator spike into a permanent cap.
+#[derive(Default)]
+struct Samples{
+    outside:[usize;5],next:usize,last:Option<Instant>,
+}
+impl Samples{
+    fn limit(&mut self,old:usize,host:usize,live:usize,outside:usize,free:usize,fresh:bool,valid:bool)->usize{
+        if fresh&&valid{
+            self.outside[self.next]=outside;
+            self.next=(self.next+1)%self.outside.len();
         }
+        // An intra-second retry may lower the limit, never age the window.
+        let high=self.outside.iter().copied().max().unwrap_or(0).max(outside);
         let guard=host/8;
-        let available=proc_kib("/proc/meminfo","MemAvailable:").unwrap_or(host);
-        let allowance=host.saturating_sub(high).saturating_sub(guard)
-            .min(live.saturating_add(available.saturating_sub(guard)));
-        LIMIT_BYTES.store(allowance,Ordering::Release);
+        let bound=host.saturating_sub(high).saturating_sub(guard)
+            .min(live.saturating_add(free.saturating_sub(guard)));
+        let step=if fresh&&valid{host/32}else{0};
+        bound.min(old.saturating_add(step))
+    }
+}
+#[cfg(target_os="linux")]
+fn cgroup_room()->Option<(usize,usize)>{
+    use std::path::PathBuf;
+    // Look at the process group and its ancestors under a v2 mount.
+    let root=PathBuf::from("/sys/fs/cgroup");
+    if !root.join("cgroup.controllers").try_exists().ok()?{
+        return if root.join("memory.max").try_exists().ok()?{None}else{Some((usize::MAX,usize::MAX))}
+    }
+    let membership=std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path=membership.lines().find_map(|s|s.strip_prefix("0::/"))?;
+    let mut dir=root.clone();
+    for component in path.split('/').filter(|v|!v.is_empty()){
+        if component==".."||component=="."{return None}
+        dir.push(component);
+    }
+    let mut ceiling=usize::MAX;
+    let mut free=usize::MAX;
+    loop{
+        let file=dir.join("memory.max");
+        if file.try_exists().ok()?{
+            let raw=std::fs::read_to_string(file).ok()?;
+            if raw.trim()!="max"{
+                let limit=raw.trim().parse::<usize>().ok()?;
+                let current=std::fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse::<usize>().ok()?;
+                ceiling=ceiling.min(limit);
+                free=free.min(limit.saturating_sub(current));
+            }
+        }else if dir!=root{return None}
+        if dir==root{break}
+        dir.pop();
+    }
+    Some((ceiling,free))
+}
+
+pub(crate) fn refresh_storage(tick:u32){
+    if tick%20==0||tick==1{sample_memory(tick);}
+}
+fn sample_memory(tick:u32){
+    #[cfg(target_os="linux")]
+    {
+        static HISTORY:OnceLock<Mutex<Samples>>=OnceLock::new();
+        let mut history=HISTORY.get_or_init(Default::default).lock().unwrap();
+        let rss=proc_kib("/proc/self/status","VmRSS:");
+        let physical=proc_kib("/proc/meminfo","MemTotal:");
+        let available=proc_kib("/proc/meminfo","MemAvailable:");
+        let group=cgroup_room();
+        let valid=rss.is_some()&&physical.is_some()&&available.is_some()&&group.is_some();
+        let live=LIVE_BYTES.load(Ordering::Acquire);
+        let outside=rss.unwrap_or(live).saturating_sub(live);
+        let peak=OUTSIDE_PEAK.fetch_max(outside,Ordering::Relaxed).max(outside);
+        let (cg,room)=group.unwrap_or((usize::MAX,usize::MAX));
+        let host=16usize.saturating_mul(GIB).min(physical.unwrap_or(usize::MAX)).min(cg);
+        let free=available.unwrap_or(usize::MAX).min(room);
+        let old=LIMIT_BYTES.load(Ordering::Acquire);
+        let now=Instant::now();
+        let fresh=history.last.is_none_or(|t|now.duration_since(t)>=Duration::from_secs(1));
+        if valid&&fresh{history.last=Some(now);}
+        let limit=history.limit(old,host,live,outside,free,fresh,valid);
+        LIMIT_BYTES.store(limit,Ordering::Release);
         if tick%600==0||tick==1{
-            eprintln!("udp_storage tick={tick} rss={rss} rss_peak={:?} outside_peak={high} guard={guard} limit={allowance} live={live} peak={} denied={}",
-                proc_kib("/proc/self/status","VmHWM:"),PEAK_BYTES.load(Ordering::Relaxed),STORAGE_REJECTS.load(Ordering::Relaxed));
+            eprintln!("udp_storage tick={tick} rss={rss:?} rss_peak={:?} outside_peak={peak} valid={valid} free={free} guard={} limit={limit} live={live} peak={} denied={} control={} global_faults={} deferred={}",
+                proc_kib("/proc/self/status","VmHWM:"),host/8,PEAK_BYTES.load(Ordering::Relaxed),STORAGE_REJECTS.load(Ordering::Relaxed),
+                CONTROL_KEEP.load(Ordering::Relaxed),CONTROL_FAULTS.load(Ordering::Relaxed),DEFERRED.load(Ordering::Relaxed));
         }
     }
 }
 
-// One lease per broadcast allocation, even when every session references it.
-struct SharedFrame{data:Vec<u8>,_lease:Lease}
-#[derive(Default)]
-pub(crate) struct Broadcast{frames:Vec<Arc<SharedFrame>>,failed:bool,_table:Lease}
-pub(crate) fn chunk_broadcast(bytes:&[u8])->Broadcast{
-    let mut out=Broadcast::default();
-    if bytes.is_empty(){return out}
-    let mut count=0;
-    split_frames(bytes,|_|count+=1);
-    if !out._table.grow(count*std::mem::size_of::<Arc<SharedFrame>>())||
-        out.frames.try_reserve_exact(count).is_err(){out.failed=true;return out}
-    split_frames(bytes,|c|{
-        if out.failed{return}
-        let mut lease=Lease::default();
-        let mut data=Vec::new();
-        if !lease.grow(c.len()+64)||data.try_reserve_exact(c.len()).is_err(){
-            out.failed=true;return
-        }
-        data.extend_from_slice(c);
-        out.frames.push(Arc::new(SharedFrame{data,_lease:lease}));
-    });
-    out
+// Keep one control slot per viewer and space for one protected datagram,
+// queue growth and frame metadata. Workers may also need to grow an
+// already populated ring. All of this is inside the current total cap.
+const CONTROL_SHARE:usize=8192;
+const FRAME_BYTES:usize=19;
+static CONTROL_KEEP:AtomicUsize=AtomicUsize::new(0);
+static CONTROL_FAULTS:AtomicU64=AtomicU64::new(0);
+static DEFERRED:AtomicU64=AtomicU64::new(0);
+
+fn control_space(population:usize,workers:usize)->usize{
+    population.saturating_mul(CONTROL_SHARE)
+        .saturating_add(workers.saturating_mul(2<<20)).saturating_add(128)
+}
+pub(crate) fn protect_control(population:usize,workers:usize){
+    CONTROL_KEEP.store(control_space(population,workers),Ordering::Release);
 }
 
-// Each slab belongs to one contiguous sequence range. Its first slice
-// incurs the charge and the last slice to leave the FIFO returns it.
-impl Body{
-    fn private_bytes(&self,previous:Option<&Self>,retiring:bool)->usize{
-        match self{
-            Self::Own(b)=>b.capacity(),
-            Self::Inline{..}|Self::Shared(_)=>0,
-            Self::Slice{data,..}=>{
-                if (retiring&&Arc::strong_count(data)>1)||
-                    matches!(previous,Some(Self::Slice{data:other,..}) if Arc::ptr_eq(data,other)){0}
-                else{data.len()+16}
+#[derive(Default)]
+pub(crate) struct Broadcast{
+    frame:[u8;FRAME_BYTES],
+    present:bool,
+    pub(crate) blocked:bool,
+    remaining:AtomicUsize,
+}
+impl Drop for Broadcast{
+    fn drop(&mut self){
+        drop(Lease(*self.remaining.get_mut()));
+    }
+}
+impl Broadcast{
+    pub(crate) fn defer(bytes:&[u8])->Self{
+        let mut out=Self::default();
+        out.frame.copy_from_slice(bytes);out.present=true;out.blocked=true;
+        out
+    }
+    pub(crate) fn defer_to(&self,v:&mut crate::view::View,tick:u32){
+        debug_assert!(self.blocked);
+        // The existing event FIFO is owned by this viewer. Its prefix
+        // precedes HOTSPOT and the next tick can only append after it.
+        v.events.extend_from_slice(&self.frame);
+        v.quiet_tx.invalidate();
+        v.quiet_tx.pending_control=true;
+        v.wire_cost=WireCost{retain:true,missing:42,..Default::default()};
+        v.finish_survey(tick,true,true);
+        MISSED.fetch_add(1,Ordering::Relaxed);
+    }
+    fn ticket(&self)->Lease{
+        if !self.present||self.blocked{return Lease::default()}
+        self.remaining.fetch_update(Ordering::AcqRel,Ordering::Acquire,
+            |remaining|remaining.checked_sub(CONTROL_SHARE)).expect("one control share per viewer");
+        Lease(CONTROL_SHARE)
+    }
+}
+#[derive(Debug)]
+pub(crate) struct GlobalPressure;
+fn admit_broadcast(bytes:&[u8],population:usize)->Result<Broadcast,GlobalPressure>{
+    if bytes.is_empty()||population==0{return Ok(Broadcast::default())}
+    let mut out=Broadcast::default();
+    // The sole global producer writes one fixed-size HOTSPOT every 1200 ticks.
+    out.frame.copy_from_slice(bytes);
+    let amount=population.checked_mul(CONTROL_SHARE).and_then(|n|n.checked_add(128)).ok_or(GlobalPressure)?;
+    let mut credit=Lease::default();
+    if !credit.claim(amount,true){return Err(GlobalPressure)}
+    // These bytes have moved into LIVE_BYTES. Avoid withholding the
+    // same amount again when a worker requests ordinary bulk capacity.
+    let _=CONTROL_KEEP.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|Some(v.saturating_sub(amount)));
+    *out.remaining.get_mut()=std::mem::take(&mut credit.0);
+    out.present=true;
+    Ok(out)
+}
+
+pub(crate) fn control_or_retry(bytes:&[u8],population:usize,tick:u32,
+    retire:impl FnOnce())->Result<Broadcast,GlobalPressure>{
+    if let Ok(plan)=admit_broadcast(bytes,population){return Ok(plan)}
+    retire();
+    sample_memory(tick);
+    admit_broadcast(bytes,population)
+}
+pub(crate) fn record_control_fault(tick:u32){
+    CONTROL_FAULTS.fetch_add(1,Ordering::Relaxed);
+    eprintln!("udp_control_pending tick={tick} live={} limit={}",LIVE_BYTES.load(Ordering::Acquire),
+        LIMIT_BYTES.load(Ordering::Acquire));
+}
+
+impl Session{
+    // Called only at the owner barrier during a global admission fault.
+    // An ACK may be missing, so give the oldest outstanding sequence a
+    // chance to complete even if all ordinary storage is accounted for.
+    pub(crate) fn service_pending(&self,tick:u32,stats:&NetStats){
+        if self.kill.load(Ordering::Acquire)||async_senders()!=0{return}
+        let Some(socket)=sockets().get(self.sock)else{return};
+        let mut data=[0u8;DGRAM_MAX];
+        let (seq,n)={
+            let st=self.st.lock().unwrap();
+            let Some((seq,_,body))=st.out.iter().find(|&(_,sent,_)|!rel_quiet(sent,tick))else{return};
+            let bytes=body.bytes();
+            let ack=if tuning().split_reliable{self.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
+            let stamp=self.snapshot.load(Ordering::Acquire);
+            if stamp==tick{return}
+            data[0]=K_DATA;
+            for (dst,value) in data[1..17].chunks_exact_mut(4).zip([self.id,ack,stamp,st.submitted_next.max(seq+1)]){
+                dst.copy_from_slice(&value.to_le_bytes());
             }
-            Self::VecSlice{data,..}=>{
-                if (retiring&&Arc::strong_count(data)>1)||
-                    matches!(previous,Some(Self::VecSlice{data:other,..}) if Arc::ptr_eq(data,other)){0}
-                else{data.capacity()+40}
-            }
+            data[18]=1;data[19]=1;
+            data[DATA_HDR..DATA_HDR+4].copy_from_slice(&seq.to_le_bytes());
+            data[DATA_HDR+4..DATA_HDR+REL_HDR].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+            let n=DATA_HDR+REL_HDR+bytes.len();
+            data[DATA_HDR+REL_HDR..n].copy_from_slice(bytes);
+            (seq,n)
+        };
+        if socket.send_to(&data[..n],self.addr).ok()==Some(n){
+            let mut st=self.st.lock().unwrap();
+            st.accepted(seq,tick);
+            self.mailbox.publish_next(st.submitted_next,true);
+            stats.bytes_out.fetch_add(n as u64,Ordering::Relaxed);
+            #[cfg(target_os="linux")]
+            port_queue::account_direct(self.sock,n);
+        }else{
+            stats.tx_drops.fetch_add(1,Ordering::Relaxed);
         }
+    }
+    pub(crate) fn retire_pending(&self){
+        if !tuning().split_reliable{return}
+        let mut st=self.st.lock().unwrap();
+        st.acknowledge_mode(self.mailbox.rx.peer_ack.load(Ordering::Acquire),tuning().ack_clear);
+    }
+}
+
+// Individual slices can be separated by inline bodies. Ownership, never
+// adjacency or the observed reference count, determines the one charge.
+struct Slab{bytes:Vec<u8>,_lease:Lease}
+impl Slab{
+    fn fund(bytes:Vec<u8>,stage:&mut Lease)->Arc<Self>{
+        let mut lease=Lease::default();
+        stage.transfer(&mut lease,bytes.capacity()+40);
+        Arc::new(Self{bytes,_lease:lease})
+    }
+}
+impl Body{
+    fn private_bytes(&self)->usize{
+        match self{Self::Own(bytes)=>bytes.capacity(),_=>0}
     }
 }
 
@@ -143,13 +311,13 @@ impl Visibility{
 }
 
 fn prepare_parts(events:&mut Vec<u8>,mut vis:Visibility,bcast:&Broadcast,rel:&[u8],
-    options:&UdpTuning)->Option<(Vec<Body>,usize,Lease)>{
-    if vis.failed||bcast.failed{return None}
-    if events.is_empty()&&bcast.frames.is_empty()&&rel.is_empty(){
+    options:&UdpTuning,ticket:&mut Lease)->Option<(Vec<Body>,usize,Lease)>{
+    if vis.failed{return None}
+    if events.is_empty()&&!bcast.present&&rel.is_empty(){
         let n=vis.bodies.len();
         return Some((vis.bodies,n,vis.storage))
     }
-    let mut count=vis.bodies.len()+bcast.frames.len();
+    let mut count=vis.bodies.len()+usize::from(bcast.present);
     for buf in [events.as_slice(),rel]{
         if buf.len()>HARD_LIMIT{return None}
         if !buf.is_empty(){split_frames(buf,|_|count+=1);}
@@ -157,19 +325,19 @@ fn prepare_parts(events:&mut Vec<u8>,mut vis:Visibility,bcast:&Broadcast,rel:&[u
     if count==0{return Some((Vec::new(),0,vis.storage))}
     let extra=if events.is_empty(){0}else{events.capacity().max(events.len())+64};
     let room=extra+rel.len()+64+count*std::mem::size_of::<Body>();
-    if !vis.storage.grow(room){return None}
+    if !vis.storage.fund(room,ticket){return None}
     let mut parts=Vec::new();
     parts.try_reserve_exact(count).ok()?;
-    event_chunks(events,options.rel_body,options.event_move,|b|parts.push(b));
+    split_events(events,options.rel_body,options.event_move,&mut vis.storage,|b|parts.push(b));
     parts.append(&mut vis.bodies);
     let event_count=parts.len();
-    parts.extend(bcast.frames.iter().cloned().map(Body::Shared));
-    body_chunks(rel,options.rel_body,|b|parts.push(b));
+    if bcast.present{parts.push(Body::copy(&bcast.frame,BodyMode::Inline));}
+    split_bodies(rel,options.rel_body,&mut vis.storage,|b|parts.push(b));
     Some((parts,event_count,vis.storage))
 }
 
 impl Session{
-    fn overload(&self,stats:&NetStats){
+    fn slow_peer(&self,stats:&NetStats){
         EXHAUSTED.fetch_add(1,Ordering::Relaxed);
         stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
         self.request_kill();
@@ -180,6 +348,124 @@ impl Session{
 mod storage_tests{
     use super::*;
     use tide::proto::{S_INFO,S_LEAVE};
+    #[test]
+    fn bounded_recovery_and_invalid_measurements(){
+        let mut h=Samples::default();
+        let mut cap=9800;
+        for _ in 0..10{
+            cap=h.limit(cap,11200,0,8288,11200,true,true);
+            assert_eq!(cap,1512);
+        }
+        for valid in [true,false]{
+            cap=h.limit(cap,11200,0,121,11200,!valid,valid);
+            assert_eq!(cap,1512);
+        }
+        for i in 1..=23{
+            let before=cap;
+            cap=h.limit(cap,11200,0,121,11200,true,true);
+            assert!(cap<=before+350);
+            assert_eq!(cap>=8093,i==23);
+        }
+        assert_eq!(h.limit(cap,11200,0,121,1600,true,true),200);
+        assert_eq!(h.limit(200,11200,0,121,11200,true,false),200);
+    }
+
+    #[test]
+    fn slab_outlives_inline_holes_until_last_owner(){
+        for moved in [false,true]{
+            for middle in 3..=1300usize{
+                let mut buf=Vec::with_capacity(4096);
+                for n in [1300,middle,1300]{
+                    buf.extend_from_slice(&((n-2) as u16).to_le_bytes());
+                    buf.resize(buf.len()+n-2,S_INFO);
+                }
+                let mut stage=Lease::default();
+                assert!(stage.grow(4160));
+                let mut parts=Vec::new();
+                if moved{
+                    split_events(&mut buf,BodyMode::Slab,EventMove::Shared,&mut stage,|b|parts.push(b));
+                }else{
+                    split_bodies(&buf,BodyMode::Slab,&mut stage,|b|parts.push(b));
+                }
+                assert_eq!(parts.len(),3);
+                let slab=match &parts[0]{
+                    Body::Slice{data,..}|Body::VecSlice{data,..}=>Arc::downgrade(data),
+                    _=>panic!("first slice"),
+                };
+                let charge=if moved{4136}else{2600+middle+40};
+                assert_eq!(stage.0,4160-charge);
+                assert_eq!(slab.upgrade().unwrap()._lease.0,charge);
+                assert_eq!(slab.strong_count(),if middle<=INLINE_BODY{2}else{3});
+                let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
+                if middle%3==0{
+                    parts.push(Body::copy(&[1,0,S_INFO],BodyMode::Inline));
+                    assert!(st.commit_parts(&mut parts,4,1,&mut stage));
+                    st.submitted_next=5;
+                    st.acknowledge_mode(5,true);
+                    assert!(slab.upgrade().is_none()&&st.out.is_empty());
+                    continue
+                }
+                assert!(st.commit_parts(&mut parts,3,1,&mut stage));
+                assert_eq!(st.backing.0,0);
+                st.submitted_next=4;
+                for ack in 2..=3{
+                    st.acknowledge_mode(ack,false);
+                    assert_eq!(slab.upgrade().unwrap()._lease.0,charge);
+                }
+                if middle%2==0{st.acknowledge_mode(4,true);}
+                drop(st);
+                assert!(slab.upgrade().is_none());
+            }
+        }
+    }
+
+    // This exercises the actual global ledger. Run alone to avoid changing
+    // the allowance underneath other parallel transport tests.
+    #[test]
+    #[ignore="isolated process storage budget"]
+    fn shared_control_under_pressure(){
+        let base=LIVE_BYTES.load(Ordering::Acquire);
+        let limit=LIMIT_BYTES.load(Ordering::Acquire);
+        let keep=CONTROL_KEEP.load(Ordering::Acquire);
+        let mut frame=[0u8;FRAME_BYTES];
+        frame[0]=17;frame[2]=tide::proto::S_HOTSPOT;
+        frame[3..7].copy_from_slice(&1200u32.to_le_bytes());
+        for left in [0,7,8,90,91]{
+            protect_control(64,8);
+            LIMIT_BYTES.store(base+control_space(64,8)+left,Ordering::Release);
+            let plan=admit_broadcast(&frame,64).unwrap();
+            let mut peers=Vec::new();
+            for i in 0..64{
+                let s=delivery_tests::session();
+                let mut ticket=plan.ticket();
+                let (parts,events,stage)=prepare_parts(&mut Vec::new(),Visibility::default(),
+                    &plan,&[],&tuning(),&mut ticket).unwrap();
+                let mut st=s.st.lock().unwrap();
+                assert_eq!(st.submit_ordered(Waiting{parts,events,stage},1200,&mut ticket),Ok(true));
+                assert_eq!(st.out.len(),1);
+                assert_eq!(st.out.iter().next().unwrap().2.bytes(),&frame);
+                let mut packet=Lease::default();
+                assert!(packet.fund(2048,&mut ticket));
+                if i!=0{st.accepted(1,1200);}
+                st.acknowledge_mode(u32::MAX,true);
+                assert_eq!(st.out.len(),usize::from(i==0));
+                assert!(!s.kill.load(Ordering::Relaxed));
+                drop(st);peers.push(s);
+            }
+            drop(peers);drop(plan);
+            assert_eq!(LIVE_BYTES.load(Ordering::Acquire),base);
+        }
+        LIMIT_BYTES.store(base,Ordering::Release);
+        assert!(admit_broadcast(&frame,64).is_err());
+        let mut v=crate::view::View::default();
+        v.events.extend_from_slice(&[1,0,S_INFO]);
+        Broadcast::defer(&frame).defer_to(&mut v,1200);
+        assert_eq!(&v.events[3..],&frame);
+        assert!(v.quiet_tx.pending_control);
+        LIMIT_BYTES.store(limit,Ordering::Release);
+        CONTROL_KEEP.store(keep,Ordering::Release);
+    }
+
     fn wave(n:usize,width:usize)->Visibility{
         let mut v=Visibility::default();
         assert!(v.begin(0,n));
@@ -194,7 +480,7 @@ mod storage_tests{
         v
     }
     fn commit(st:&mut SessState,v:Visibility){
-        let (mut parts,count,mut budget)=prepare_parts(&mut Vec::new(),v,&Broadcast::default(),&[],&tuning()).unwrap();
+        let (mut parts,count,mut budget)=prepare_parts(&mut Vec::new(),v,&Broadcast::default(),&[],&tuning(),&mut Lease::default()).unwrap();
         let pointers=parts.iter().map(|b|b.bytes().as_ptr()).collect::<Vec<_>>();
         let old=st.out.len();
         assert!(st.commit_parts(&mut parts,count,1,&mut budget));
@@ -226,23 +512,6 @@ mod storage_tests{
             assert_eq!((st.backing.0,st.rings.0,st.burst.reserved),(0,0,0));
             assert!(st.out.is_empty());
         }
-    }
-    #[test]
-    fn shared_frame_has_one_owner_charge_until_last_session_drop(){
-        let bytes=[1,0,S_LEAVE];
-        let shared=chunk_broadcast(&bytes);
-        let weak=Arc::downgrade(&shared.frames[0]);
-        let mut sessions=Vec::new();
-        for _ in 0..16{
-            let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
-            let (mut parts,n,mut lease)=prepare_parts(&mut Vec::new(),Visibility::default(),&shared,&[],&tuning()).unwrap();
-            assert!(st.commit_parts(&mut parts,n,1,&mut lease));
-            assert_eq!(st.backing.0,0);
-            sessions.push(st);
-        }
-        drop(shared);assert_eq!(weak.strong_count(),16);
-        sessions.truncate(1);assert_eq!(weak.strong_count(),1);
-        drop(sessions);assert!(weak.upgrade().is_none());
     }
     #[test]
     #[ignore="isolated process RSS probe"]

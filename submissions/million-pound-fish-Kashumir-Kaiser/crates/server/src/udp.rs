@@ -309,10 +309,9 @@ impl EventMove {
 }
 enum Body {
     Own(Vec<u8>),
-    Shared(Arc<SharedFrame>),
     Inline {len:u8,data:[u8;INLINE_BODY]},
-    Slice {data:Arc<[u8]>,start:u32,end:u32},
-    VecSlice {data:Arc<Vec<u8>>,start:u32,end:u32},
+    Slice {data:Arc<Slab>,start:u32,end:u32},
+    VecSlice {data:Arc<Slab>,start:u32,end:u32},
 }
 impl Body {
     #[inline]
@@ -327,10 +326,9 @@ impl Body {
     fn bytes(&self)->&[u8] {
         match self {
             Self::Own(v)=>v,
-            Self::Shared(a)=>&a.data,
             Self::Inline{len,data}=>&data[..*len as usize],
-            Self::Slice{data,start,end}=>&data[*start as usize..*end as usize],
-            Self::VecSlice{data,start,end}=>&data[*start as usize..*end as usize],
+            Self::Slice{data,start,end}=>&data.bytes[*start as usize..*end as usize],
+            Self::VecSlice{data,start,end}=>&data.bytes[*start as usize..*end as usize],
         }
     }
 }
@@ -339,12 +337,18 @@ impl Body {
 // In slab mode copy a bounded, already-owned tick stream once; the chunks
 // share it until cumulatively acknowledged. Avoid retaining unparsed tails
 // by allocating only the valid frame prefix.
-fn body_chunks(buf:&[u8],mode:BodyMode,mut emit:impl FnMut(Body)) {
+#[cfg(test)]
+fn body_chunks(buf:&[u8],mode:BodyMode,emit:impl FnMut(Body)){
+    let mut stage=Lease::default();
+    assert!(stage.grow(buf.len()+64));
+    split_bodies(buf,mode,&mut stage,emit);
+}
+fn split_bodies(buf:&[u8],mode:BodyMode,stage:&mut Lease,mut emit:impl FnMut(Body)) {
     if mode==BodyMode::Slab && buf.len()>REL_MAX && buf.len()<=MAX_REL_SLAB {
         let mut used=0usize;
         split_frames(buf,|c|used+=c.len());
         if used>REL_MAX {
-            let shared:Arc<[u8]>=Arc::from(&buf[..used]);
+            let shared=Slab::fund(buf[..used].to_vec(),stage);
             let mut offset=0usize;
             split_frames(&buf[..used],|c|{
                 let end=offset+c.len();
@@ -364,7 +368,13 @@ fn body_chunks(buf:&[u8],mode:BodyMode,mut emit:impl FnMut(Body)) {
 // Transfer only fully framed, bounded allocations. The shared form
 // owns the original Vec allocation, not a copy into Arc<[u8]>.
 // Retaining a large capacity for a tiny payload would be counterproductive.
-fn event_chunks(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,mut emit:impl FnMut(Body)) {
+#[cfg(test)]
+fn event_chunks(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,emit:impl FnMut(Body)){
+    let mut stage=Lease::default();
+    assert!(stage.grow(buf.capacity()+64));
+    split_events(buf,mode,transfer,&mut stage,emit);
+}
+fn split_events(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,stage:&mut Lease,mut emit:impl FnMut(Body)) {
     if transfer!=EventMove::Off&&buf.len()>=128&&buf.len()<=MAX_REL_SLAB
         &&buf.capacity()<=2*buf.len() {
         let (mut used,mut chunks,mut noninline)=(0usize,0usize,0usize);
@@ -377,9 +387,9 @@ fn event_chunks(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,mut emit:impl 
             return;
         }
         if used==buf.len()&&chunks>1&&noninline>1&&transfer==EventMove::Shared {
-            let data=Arc::new(std::mem::take(buf));
+            let data=Slab::fund(std::mem::take(buf),stage);
             let mut start=0usize;
-            split_frames(&data,|c|{
+            split_frames(&data.bytes,|c|{
                 let end=start+c.len();
                 if mode!=BodyMode::Vector&&c.len()<=INLINE_BODY {
                     emit(Body::copy(c,mode));
@@ -391,7 +401,7 @@ fn event_chunks(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,mut emit:impl 
             return;
         }
     }
-    body_chunks(buf,mode,emit);
+    split_bodies(buf,mode,stage,emit);
 }
 
 struct RelOut {
@@ -811,6 +821,7 @@ pub struct SessState {
     submitted_next:u32,
     burst:Burst,
     rings:Lease,backing:Lease,
+    waiting:VecDeque<Waiting>,
     next_seq: u32,
     out_bytes: usize,
     rx: RxReliable,
@@ -842,7 +853,7 @@ impl SessState {
         while self.out.front_seq().is_some_and(|seq|seq<ack) {
             let m=self.out.pop_front().unwrap();
             self.out_bytes-=m.body.bytes().len();
-            let freed=m.body.private_bytes(None,true);
+            let freed=m.body.private_bytes();
             drop(m);
             self.backing.resize_down(self.backing.0.saturating_sub(freed));
             self.burst.visible-=self.burst.credit.pop_front().unwrap_or(0) as usize;
@@ -870,6 +881,7 @@ impl QuietMode{
 const QUIET_EMPTY:u32=u32::MAX;
 #[derive(Default)]
 pub(crate) struct QuietTx {
+    pending_control:bool,
     last:u32,
     next:u32,
     ack:u32,
@@ -5407,13 +5419,15 @@ pub(crate) fn send_tick(
     // or a missed tick restores the locked authoritative path.
     let quiet_mode=if split{options.quiet_tx}else{QuietMode::Off};
     let measure=options.fanout_counters&&tick%101==0;
-    let cached=if !measure&&quiet_mode!=QuietMode::Off&&events.is_empty()&&!visibility.failed&&visibility.bytes==0&&!bcast.failed&&bcast.frames.is_empty()&&rel.is_empty(){
+    let cached=if !measure&&!quiet.pending_control&&quiet_mode!=QuietMode::Off&&events.is_empty()&&!visibility.failed&&visibility.bytes==0&&!bcast.present&&rel.is_empty(){
         quiet.resume(tick,||s.mailbox.rx.peer_ack.load(Ordering::Acquire))
     }else{None};
-    // One datagram per due body is conservative even for short bodies.
-    // Reserve before sequencing. The actual flight refunds unused space.
+    let mut ticket=bcast.ticket();
+    if quiet.pending_control&&!bcast.present{
+        ticket.claim(CONTROL_SHARE,true);
+    }
     let mut packet_storage=Lease::default();
-    let packet_bound=|n:usize| (3+n+state_count.div_ceil(STATE_RECORDS_PER_DGRAM))*1600;
+    let mut hold=false;
     let (mut st,skip,next_wait,hdr,observed_ack)=if let Some(next)=cached{
         // The reliable frontier was already published by the last
         // locked tick. A current recv_next is still required on EVERY
@@ -5422,13 +5436,8 @@ pub(crate) fn send_tick(
             (s.id,s.mailbox.rx.recv_next.load(Ordering::Acquire),tick,next),None)
     }else{
         if quiet_mode!=QuietMode::Off{quiet.invalidate();}
-        // Sequence numbers and ACK retirement stay under the lock. Move
-        // framing and allocation ahead of it during mass joins/departures.
-        let Some((mut prepared,event_count,mut stage))=prepare_parts(events,visibility,bcast,rel,&options)else{
-            EXHAUSTED.fetch_add(1,Ordering::Relaxed);
-            stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
-            s.request_kill();return 0
-        };
+        // Retire ACKs even on pressure. Never report a failed process
+        // allocation as a per-peer backlog or acknowledgement fault.
         let mut st=s.st.lock().unwrap();
         if s.kill.load(Ordering::Acquire){return 0}
         let observed_ack=if split&&(!options.ack_owner||!st.out.is_empty()){
@@ -5446,12 +5455,28 @@ pub(crate) fn send_tick(
             stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
             drop(st);s.request_kill();return 0
         }
-        if (!prepared.is_empty()&&!packet_storage.grow(packet_bound(old_len-skip+prepared.len())))||
-            !st.commit_parts(&mut prepared,event_count,tick,&mut stage){
-            EXHAUSTED.fetch_add(1,Ordering::Relaxed);
-            stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
-            drop(st);s.request_kill();return 0
-        }
+        if events.len()>HARD_LIMIT{drop(st);s.slow_peer(stats);return 0}
+        let incomplete=visibility.failed;
+        let staged_visibility=visibility.bytes!=0;
+        let visibility=if incomplete{Visibility::default()}else{visibility};
+        let parts=prepare_parts(events,visibility,bcast,rel,&options,&mut ticket);
+        let item=if let Some((parts,events,stage))=parts{
+            Waiting{parts,events,stage}
+        }else{
+            // No input was moved. Keep it ahead of future events and
+            // re-survey rather than publish STATE with missing INFO.
+            if bcast.present{events.extend_from_slice(&bcast.frame);}
+            traffic.retain=true;
+            Waiting{parts:Vec::new(),events:0,stage:Lease::default()}
+        };
+        traffic.rebase=incomplete||(traffic.retain&&staged_visibility);
+        hold=match st.submit_ordered(item,tick,&mut ticket){
+            Ok(drained)=>!drained||traffic.rebase||traffic.retain,
+            Err(AdmitError::PeerLimit)=>{drop(st);s.slow_peer(stats);return 0}
+            Err(AdmitError::Storage)=>true,
+        };
+        quiet.pending_control=(quiet.pending_control||bcast.present)&&
+            (traffic.retain||!st.waiting.is_empty());
         let recv_next=if split{s.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
         let hdr=(s.id,recv_next,tick,st.submitted_next);
         (Some(st),skip,next_wait,hdr,observed_ack)
@@ -5462,6 +5487,10 @@ pub(crate) fn send_tick(
     let queued=port_queue::active();
     #[cfg(not(target_os="linux"))]
     let queued=false;
+    if hold{
+        quiet.invalidate();
+        return defer_snapshot(s,st,tick,hdr,queued,stats,&mut ticket,traffic)
+    }
     let quiet_wait=st.as_ref().map_or(Some(next_wait),|state|
         state.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
             .map(|wait|wait.min(next_wait)));
@@ -5518,8 +5547,13 @@ pub(crate) fn send_tick(
             traffic.missing=traffic.logical();return 0
         }
         let stamp=s.snapshot.load(Ordering::Acquire);
-        if packet_storage.0==0&&!packet_storage.grow(packet_bound(st.as_ref().map_or(0,|v|v.out.len()-skip))){
-            drop(st);s.overload(stats);return 0
+        // Charge the actual planned datagrams, the sequence index and
+        // allocation headers. A dense snapshot cannot consume the ticket
+        // needed to drain one control packet.
+        let entries=st.as_ref().map_or(0,|v|v.out.len()-skip);
+        let need=512+traffic.datagrams*1500+entries*32;
+        if !packet_storage.fund(need,&mut ticket){
+            return defer_snapshot(s,st,tick,hdr,queued,stats,&mut ticket,traffic)
         }
         let plan=Prepared::encode(st.as_deref(),skip,hdr,stamp,overflow,snapshot<=255,snapshot,write);
         debug_assert_eq!(plan.segments,if snapshot<=255{snapshot}else{0});
@@ -5733,7 +5767,9 @@ pub(crate) fn send_tick(
         }
     }
     if segments>MAX_SEGS{
-        if !packet_storage.grow(packet_bound(0)){s.overload(stats);return 0}
+        if !packet_storage.grow(512+segments*1500){
+            return defer_snapshot(s,None,tick,hdr,false,stats,&mut ticket,traffic)
+        }
         let plan=Prepared::encode(None,0,hdr,0,false,true,segments,write);
         return plan.send(s,tick,false,stats,packet_storage)
     }

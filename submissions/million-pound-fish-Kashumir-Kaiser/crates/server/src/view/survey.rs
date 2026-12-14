@@ -292,8 +292,26 @@ pub(super) struct SurveyView {
     pub(super) phase:Option<u8>,
     // Only subjects not known at last survey, announced immediately
     // by the near path. Ordinary existing subjects require no set.
-    fresh:HashMap<u32,usize>,
+    fresh:HashMap<u32,(usize,u32)>,
+    retry:bool,
     fresh_storage:crate::udp::Lease,
+}
+impl SurveyView{
+    // Only commit a UDP survey after its reliable transitions are either
+    // queued or retained in the ordered FIFO. Roll back just this tick's
+    // speculative near arrivals when the transition could not be staged.
+    pub(super) fn finish(&mut self,tick:u32,full:bool,failed:bool){
+        self.retry=failed;
+        if failed{
+            if !full{self.fresh.retain(|_,v|v.1!=tick);}
+        }else if full{
+            if self.fresh.capacity()>256{
+                self.fresh=HashMap::new();
+                self.fresh_storage=Default::default();
+            }else{self.fresh.clear();}
+            self.last=Some(tick);
+        }
+    }
 }
 #[inline]
 fn within(p:Point,x:f32,y:f32,r2:f32)->bool{
@@ -418,9 +436,9 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
         .expect("viewer slot must identify its current spatial row");
     let age=state.last.map(|t|tick.wrapping_sub(t) as usize);
     let phase=state.phase.unwrap_or((p.id%PHASES as u32) as u8);
-    let survey=age.is_none_or(|a|a>=4)||tick%4==u32::from(phase);
+    let survey=state.retry||age.is_none_or(|a|a>=4)||tick%4==u32::from(phase);
     wire_cost.full=survey;
-    let prior=age.map(|a|{
+    let prior=age.filter(|&a|a<=AGES).map(|a|{
         assert!((1..=AGES).contains(&a),"live viewer missed temporal publication");
         let stamp=tick.wrapping_sub(a as u32);
         let aligned=&g.aligned[a-1];
@@ -446,7 +464,7 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
     debug_assert!(left.rows.is_empty()&&info_rows.rows.is_empty());
     if survey{
         let current=&g.frames[g.cursor];
-        for (&id,&s) in &state.fresh{
+        for (&id,&(s,_)) in &state.fresh{
             let still=current.points.get(s).is_some_and(|q|q.id==id&&within(*q,p.x,p.y,FULL2));
             if !still{left.push(id);}
         }
@@ -552,7 +570,7 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
                                         }
                                     }
                                 }
-                                state.fresh.insert(id,grid.slots[i]);
+                                state.fresh.insert(id,(grid.slots[i],tick));
                             }
                         }
                     }
@@ -578,7 +596,8 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
                 }
             }
     }
-    let failed=left.failed||info_rows.failed;
+    let udp=delivery.is_some();
+    let failed=left.failed||info_rows.failed||delivery.as_ref().is_some_and(|out|out.failed);
     let (left,info_rows)=(&left.rows,&info_rows.rows);
     let leave_frame=|events:&mut Vec<u8>,ids:&[u32]|{
         let at=begin(events,S_LEAVE);
@@ -605,19 +624,29 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
         for ids in left.chunks(300){leave_frame(events,ids);}
         for &row in info_rows{grid.append_info(cold,row,events);}
     }
-    if survey{
-        if state.fresh.capacity()>256{
-            state.fresh=HashMap::new();
-            state.fresh_storage=Default::default();
-        }else{state.fresh.clear();}
-        state.last=Some(tick);
-    }
+    if !udp{state.finish(tick,survey,false);}
     candidates
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn retry_keeps_previous_departures_and_rolls_back_only_unpublished_arrivals(){
+        let mut state=SurveyView::default();
+        state.finish(40,true,false);
+        state.fresh.insert(10,(3,41));
+        state.fresh.insert(11,(4,42));
+        state.finish(42,false,true);
+        assert_eq!(state.last,Some(40));
+        assert!(state.retry&&state.fresh.contains_key(&10)&&!state.fresh.contains_key(&11));
+        state.finish(43,true,true);
+        assert_eq!(state.last,Some(40));
+        assert!(state.fresh.contains_key(&10));
+        state.finish(44,true,false);
+        assert_eq!(state.last,Some(44));
+        assert!(!state.retry&&state.fresh.is_empty());
+    }
     #[test]
     fn all_wide_spans_exclude_self_and_keep_contiguous_order(){
         let mut runs=Vec::new();

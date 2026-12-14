@@ -963,7 +963,7 @@ impl World {
             pending: PendingHandshakes::configured(),
             conn: SlotIndex::new(world_index),
             ids: SlotIndex::new(world_index),
-            broadcast: vec![],
+            broadcast: Vec::with_capacity(19),
         }
     }
     fn join(&mut self, conn: u32, peer: Peer, raw: String) {
@@ -1379,8 +1379,30 @@ impl World {
         let flush_worker = || { crate::udp::flush_current_worker(stats); mark_finish(); };
         crate::udp::before_fanout();
         let previous_wait = sample_origin.map(|t| t.elapsed());
+        let live=self.players.len()-self.free.len();
+        crate::udp::protect_control(live,rayon::current_num_threads());
         crate::udp::refresh_storage(self.tick);
-        let chunks = crate::udp::chunk_broadcast(&self.broadcast);
+        let chunks=if self.broadcast.is_empty(){crate::udp::Broadcast::default()}else{
+            // The publication is immutable here. No viewer has built events,
+            // advanced a survey or consumed this control update yet.
+            let cold=&self.cold;
+            let peers=||cold.iter().flatten().filter_map(|p|match &p.shared{
+                Peer::Udp(s)=>Some(s), Peer::Tcp(_)=>None,
+            });
+            let population=peers().count();
+            match crate::udp::control_or_retry(&self.broadcast,population,self.tick,||{
+                for s in peers(){s.retire_pending();}
+            }){
+                Ok(plan)=>plan,
+                Err(_)=>{
+                    crate::udp::record_control_fault(self.tick);
+                    for s in peers(){s.service_pending(self.tick,stats);}
+                    // Existing recipients keep a copy at their current
+                    // queue boundary. Later joins get their own WELCOME.
+                    crate::udp::Broadcast::defer(&self.broadcast)
+                }
+            }
+        };
         let broadcast = &self.broadcast;
         let players = &self.players;
         let cold=&self.cold;
@@ -1404,6 +1426,10 @@ impl World {
                 let start = sample.then(Instant::now);
                 let before = sample.then(|| v.partial_counts());
                 let peer=&cold[i].as_ref().expect("live cold row").shared;
+                if chunks.blocked&&matches!(peer,Peer::Udp(_)){
+                    chunks.defer_to(v,tick);
+                    return (0,0)
+                }
                 let mut visibility=crate::udp::Visibility::default();
                 let candidates=match peer{
                     Peer::Udp(_)=>v.build_delivery(i,p,cold,grid,tick,Some(&mut visibility)),
@@ -1495,7 +1521,12 @@ impl World {
                     let a=&pressure[i&63];
                     a.0.fetch_add(reliable,Ordering::Relaxed);a.1.fetch_add(1,Ordering::Relaxed);
                 }
-                if v.events.capacity()>4096{v.events=Vec::new();}else{v.events.clear();}
+                if v.selection_mode&&matches!(peer,Peer::Udp(_))&&(v.wire_cost.full||v.wire_cost.rebase){
+                    v.finish_survey(tick,v.wire_cost.full,v.wire_cost.rebase);
+                }
+                if !v.wire_cost.retain{
+                    if v.events.capacity()>4096{v.events=Vec::new();}else{v.events.clear();}
+                }
                 let pieces=if v.selection_mode{selected_runs}else{v.runs.len()};
                 let cost=(64+candidates as u64+bytes/32+reliable/4+pieces as u64*3+bytes.div_ceil(1400)*8).min(u32::MAX as u64);
                 v.record_port_work(tick,cost);
