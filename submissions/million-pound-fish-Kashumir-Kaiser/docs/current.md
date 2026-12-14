@@ -56,6 +56,20 @@ A representable snapshot follows its reliable prefix in a separate batch. Only a
 
 The reserve bounds logical excess body bytes. At 616,638 bytes per queue, each uses 92,350 bytes of credit. At most 2,906 such queues fit concurrently with an otherwise unused reserve. 22,000 would require 2,031,700,000 excess bytes. Queue metadata, retained slabs, completion records and temporary packing buffers also consume memory. The fallback copies due data into prepared packets. The impact on CPU and peak memory remains unmeasured.
 
+### Mixed UDP batches and segmentation fallback
+
+The inline sender submits independent descriptors together. A continuation must match the accepted offset of its own flight. A failed first descriptor can suppress the rest of that flight only. The cursor then resumes at the next ready destination. Consecutive auxiliary datagrams may share a syscall, with a fence before the current snapshot. The FIFO and inline paths recognize EINVAL, EMSGSIZE, EOPNOTSUPP and ENOPROTOOPT on multi-segment descriptors. Plain retries stop at the first terminal failure and charge widening padding once. For a 300-row snapshot the possible accepted prefixes are 0, 1,400, 2,800 and 4,021 bytes. A 1,400-byte prefix leaves two drops and 2,621 unserved bytes. Only a full prefix advances the snapshot stamp.
+
+### Process memory during first visibility
+
+The threshold profile uses the survey path. Temporary INFO indices and departed IDs are worker-local. Scratch above 32,768 elements per list is released. Identity history and exceptional near arrivals stay with each viewer. Above 64 arrivals or 256 departures the UDP survey writes LEAVE followed by INFO into whole-frame chunks of at most 1,300 bytes. Queue insertion transfers the allocations. Smaller waves keep the existing event path. The sender frees large event vectors and releases oversized ring capacities after the final ACK. Broadcast data carries one charge until the last shared owner goes away.
+
+At 22,000 viewers and 21,999 newly visible peers per viewer, the old row list and duplicate INFO storage alone required at least 18.03 GiB with eight-byte names or 25.24 GiB with sixteen-byte names. The replacement uses 272 or 408 chunks per viewer respectively. At 1,300 bytes of capacity per chunk that is 7.24 or 10.87 GiB of INFO payload capacity alone. These figures exclude queue metadata, worker scratch, staging, allocator overhead and other game state.
+
+The existing 256 MiB excess allowance and 100-tick ACK guard still apply. A second process-wide counter covers reliable backing, ring capacities, temporary body lists, burst packet staging, survey scratch and a conservative allowance for exceptional arrivals. Admission reserves capacity before growth. A failed admission disconnects the affected session before new sequences are published. The sender keeps confirmed prefixes and counts memory refusals.
+
+On Linux the server samples resident memory outside fanout at startup and every 20 ticks. The ceiling uses the smallest of 16 GiB, physical memory and a readable cgroup v2 limit. From this it subtracts the largest observed positive difference between RSS and tracked bytes and withholds one eighth of the ceiling as headroom. Available system memory also limits growth. The one-eighth margin is an engineering choice awaiting host measurements. Without Linux memory readings the initial cap is 8 GiB. The `udp_storage` log reports resident and peak RSS, the outside estimate, allowance, reserved capacity and denials. Sampling does not bound sudden changes in untracked memory, allocator fragmentation, kernel queues or other processes. This is an admission policy, not a guarantee against running out of RAM.
+
 ### Demand and interpretation
 
 At the fanout barrier the server reduces per-view costs by port and reports the survey phase. Near and due far-only rows, new and retransmitted body bytes, headers, padding, datagrams, pending bytes and unrepresentable demand are separate. Sampled backing estimates can count a shared slab across sessions. They are unsuitable for measuring process RSS. The capacity record contains cumulative offered, accepted and lost counts and peak projected debt. An interval whose near-only floor exceeds 250,000,000 bytes emits `link_insufficient` with tick, viewers, active port mask and byte deficit. Per-port equal shares are warnings. Only the aggregate lower bound proves insufficient capacity.
@@ -86,6 +100,12 @@ The independent Python packet model produced these counts per viewer. Each split
 - `python3 tools/verify-current.py` passed the layout, ACK cut, retry gap, reserve arithmetic and scheduler checks. In the 700-tick model with phase zero rejected, the old starts numbered zero. New starts occurred at ticks 5, 125, 245, 365, 485 and 605. All 16 starting and blocked phase pairs passed including wrap.
 - `python3 tools/check-burst-wire.py` passed with 2,638 IPv4 loopback datagrams for the six layouts, including delayed and duplicate INFO and reversed snapshot segments. This uses an independent encoder and receiver model. The new Rust reference receiver and backend tests and the Lean changes await local execution.
 - `sh tools/check-release.sh --client-only` passed 63 checks including the small-canvas selected portrait regression.
+
+### Follow-up checks for the mixed-batch failure
+
+`python3 tools/check-udp-isolation.py` exercises an independent scheduler with distinct IPv4 loopback destinations and a real oversized-send failure. The old first-entry gate lost all 63 independent updates. The revised model delivered each update exactly once across 896 combinations of 64 offsets, two limits and the descriptor cuts of 4,201- and 20,000-row snapshots. The same script checks 32 modeled offload fallback cases using real loopback datagram lengths.
+
+The independent Python allocation probe uses 256 queues, each with 21,999 pending arrivals and departures. One four-wave run reached 178,172 KiB RSS and ended at 16,948 KiB. Returning half the simulated queues freed their logical capacity immediately while resident memory stayed near its peak. Allocator behavior varied between runs. These values describe the probe only. The Rust tests include injected descriptor cuts, partial ACKs, failed admission, final shared-owner release and an isolated `visibility_wave_rss` probe. Cargo execution and target-host RSS remain unverified.
 
 ### Capacity evidence
 

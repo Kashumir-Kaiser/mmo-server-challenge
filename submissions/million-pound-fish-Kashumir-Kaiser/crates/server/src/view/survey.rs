@@ -293,7 +293,7 @@ pub(super) struct SurveyView {
     // Only subjects not known at last survey, announced immediately
     // by the near path. Ordinary existing subjects require no set.
     fresh:HashMap<u32,usize>,
-    info_rows:Vec<usize>,
+    fresh_storage:crate::udp::Lease,
 }
 #[inline]
 fn within(p:Point,x:f32,y:f32,r2:f32)->bool{
@@ -361,12 +361,56 @@ fn union_columns(a:Window,b:Option<Window>,row:usize)->Option<(usize,usize)>{
     }
 }
 
+// A scratch pair lives on the worker, never on each of the 22k views.
+#[derive(Default)]
+struct ScratchRows<T>{
+    rows:Vec<T>, lease:crate::udp::Lease, failed:bool, unmetered:bool,
+}
+impl<T:Default> ScratchRows<T>{
+    fn push(&mut self,value:T){
+        if self.unmetered{self.rows.push(value);return}
+        if self.failed{return}
+        if self.rows.len()==self.rows.capacity(){
+            let n=self.rows.capacity().max(32);
+            if !self.lease.grow(n*std::mem::size_of::<T>())||self.rows.try_reserve_exact(n).is_err(){
+                self.failed=true;return
+            }
+        }
+        self.rows.push(value);
+    }
+    fn reset(&mut self){
+        if self.failed||self.rows.capacity()>32768{*self=Self::default();}
+        else{self.rows.clear();}
+    }
+}
+type Scratch=(ScratchRows<u32>,ScratchRows<usize>);
+thread_local!{
+    static SURVEY_ROWS:std::cell::RefCell<Scratch>=Default::default();
+}
+
 // The ordinary tick loop calls this exactly once per living viewer per
 // publication. Cold joins perform a complete survey. The same stable
 // viewer cohort surveys at least once in every four consecutive ticks.
 pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>],
-                                     grid:&Grid,slot:usize,tick:u32)->usize{
-    let View{survey:state,left,runs,selection,selection_stats,selected_count,state_count,events,wire_cost,..}=view;
+    grid:&Grid,slot:usize,tick:u32,delivery:Option<&mut crate::udp::Visibility>)->usize{
+    // Non-UDP views do not consume a UDP allowance or share its
+    // worker cache. Keep the ordinary Vec behavior for this path.
+    if delivery.is_none(){
+        let mut tmp=Scratch::default();
+        tmp.0.unmetered=true;tmp.1.unmetered=true;
+        return collect::<COUNT>(view,p,cold,grid,slot,tick,None,&mut tmp)
+    }
+    SURVEY_ROWS.with(|cell|{
+        let mut rows=cell.borrow_mut();
+        let n=collect::<COUNT>(view,p,cold,grid,slot,tick,delivery,&mut rows);
+        rows.0.reset();rows.1.reset();
+        n
+    })
+}
+fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>],
+    grid:&Grid,slot:usize,tick:u32,mut delivery:Option<&mut crate::udp::Visibility>,
+    (left,info_rows):&mut Scratch)->usize{
+    let View{survey:state,runs,selection,selection_stats,selected_count,state_count,events,wire_cost,..}=view;
     let g=&grid.survey;
     assert_eq!(g.tick,Some(tick),"temporal history must be published before fanout");
     let own=g.slot_rows.get(slot).copied()
@@ -399,7 +443,7 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
     let r2=if survey{FULL2}else{NEAR2};
     let now=Window::new(p.x,p.y,if survey{151.}else{51.});
     let before=if survey{prior.map(|(_,center,a)|Window::new(center.x,center.y,151.+a.shift))}else{None};
-    left.clear();state.info_rows.clear();
+    debug_assert!(left.rows.is_empty()&&info_rows.rows.is_empty());
     if survey{
         let current=&g.frames[g.cursor];
         for (&id,&s) in &state.fresh{
@@ -497,8 +541,19 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                         enter&=enter-1;
                         let id=grid.ids[i];
                         if !state.fresh.contains_key(&id){
-                            state.info_rows.push(i);
-                            if !survey{state.fresh.insert(id,grid.slots[i]);}
+                            info_rows.push(i);
+                            if !survey{
+                                if state.fresh.len()==state.fresh.capacity(){
+                                    if let Some(out)=delivery.as_deref_mut(){
+                                        // Include hash table control bytes and spare buckets.
+                                        if !state.fresh_storage.grow(state.fresh.len().max(4)*64)||
+                                            state.fresh.try_reserve(1).is_err(){
+                                            out.failed=true;continue
+                                        }
+                                    }
+                                }
+                                state.fresh.insert(id,grid.slots[i]);
+                            }
                         }
                     }
                     if survey{
@@ -523,14 +578,40 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                 }
             }
     }
-    for ids in left.chunks(300){
+    let failed=left.failed||info_rows.failed;
+    let (left,info_rows)=(&left.rows,&info_rows.rows);
+    let leave_frame=|events:&mut Vec<u8>,ids:&[u32]|{
         let at=begin(events,S_LEAVE);
         events.u32(tick).u16(ids.len() as u16);
         for id in ids{events.u32(*id);}
         end(events,at);
+    };
+    if failed{
+        // This view cannot publish any part of the transition.
+        if let Some(out)=delivery{out.failed=true;}
+    }else if let Some(out)=delivery.filter(|_|left.len()>256||info_rows.len()>64){
+        if out.begin(left.len(),info_rows.len()){
+            for ids in left.chunks(300){
+                out.frame(9+4*ids.len(),|buf|leave_frame(buf,ids));
+            }
+            for &row in info_rows{
+                let n=if grid.info_cache.enabled(){grid.info[grid.slots[row]].len as usize}
+                    else{8+cold[grid.slots[row]].as_ref().unwrap().name.len()};
+                out.frame(n,|buf|grid.append_info(cold,row,buf));
+                if out.failed{break}
+            }
+        }
+    }else{
+        for ids in left.chunks(300){leave_frame(events,ids);}
+        for &row in info_rows{grid.append_info(cold,row,events);}
     }
-    for &row in &state.info_rows{grid.append_info(cold,row,events);}
-    if survey{state.fresh.clear();state.last=Some(tick);}
+    if survey{
+        if state.fresh.capacity()>256{
+            state.fresh=HashMap::new();
+            state.fresh_storage=Default::default();
+        }else{state.fresh.clear();}
+        state.last=Some(tick);
+    }
     candidates
 }
 

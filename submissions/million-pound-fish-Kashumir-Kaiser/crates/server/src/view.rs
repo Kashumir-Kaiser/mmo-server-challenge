@@ -3676,11 +3676,15 @@ impl View {
         grid: &Grid,
         tick: u32,
     ) -> usize {
-        if grid.counts_state(){self.build_mode::<true>(slot,p,cold,grid,tick)}
-        else{self.build_mode::<false>(slot,p,cold,grid,tick)}
+        self.build_delivery(slot,p,cold,grid,tick,None)
+    }
+    pub(crate) fn build_delivery(&mut self,slot:usize,p:&Player,cold:&[Option<PlayerCold>],
+        grid:&Grid,tick:u32,delivery:Option<&mut crate::udp::Visibility>)->usize{
+        if grid.counts_state(){self.build_mode::<true>(slot,p,cold,grid,tick,delivery)}
+        else{self.build_mode::<false>(slot,p,cold,grid,tick,delivery)}
     }
     fn build_mode<const COUNT:bool>(&mut self,slot:usize,p:&Player,cold:&[Option<PlayerCold>],
-                                    grid:&Grid,tick:u32)->usize {
+        grid:&Grid,tick:u32,delivery:Option<&mut crate::udp::Visibility>)->usize {
         self.runs.clear();
         self.selection.clear();
         self.selection_stats=SelectionStats::default();
@@ -3693,7 +3697,7 @@ impl View {
         self.common_prefix=None;
         self.tail.clear();
         if grid.survey.enabled(){
-            let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick);
+            let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick,delivery);
             self.selection_run_count=self.selection_stats.run_count();
             self.direct_selection=self.selection_run_count>32&&
                 self.selection_stats.max_runs_per_frame()>24;

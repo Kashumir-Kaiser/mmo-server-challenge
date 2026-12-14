@@ -88,9 +88,12 @@ pub(super) fn account_direct(port:usize,n:usize){
         completed(c,n);
     }
 }
-pub(super) fn account(port:usize,q:&[Out],(drops,n):(usize,usize)){
+pub(super) fn offered_bytes(q:&[Out],drops:usize,n:usize,extra:usize)->usize{
+    if drops==0{n}else{q.iter().map(Out::batch_bytes).sum::<usize>().saturating_add(extra).max(n)}
+}
+pub(super) fn account(port:usize,q:&[Out],(drops,n):(usize,usize),extra:usize){
     if let Some(c)=SERVICE.get().and_then(|s|s.get(port)){
-        let offered=if drops==0{n}else{q.iter().map(Out::batch_bytes).sum::<usize>().max(n)};
+        let offered=offered_bytes(q,drops,n,extra);
         c.offered.fetch_add(offered as u64,Ordering::Relaxed);
         c.accepted.fetch_add(n as u64,Ordering::Relaxed);
         completed(c,n);
@@ -348,8 +351,7 @@ impl Block{
                     if start+self.plain_offset==end{self.next+=1;self.plain_offset=0;}
                 }else{self.next+=n;}
             }
-            Err(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP|libc::ENOPROTOOPT)
-                if !*plain&&self.meta[self.next].3>1=>{
+            Err(code) if !*plain&&unsupported_gso(code,self.meta[self.next].3)=>{
                 if let Some(c)=SERVICE.get().map(|ports|&ports[self.port]){
                     c.plain.fetch_add(1,Ordering::Relaxed);
                 }

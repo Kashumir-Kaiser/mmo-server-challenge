@@ -1379,6 +1379,7 @@ impl World {
         let flush_worker = || { crate::udp::flush_current_worker(stats); mark_finish(); };
         crate::udp::before_fanout();
         let previous_wait = sample_origin.map(|t| t.elapsed());
+        crate::udp::refresh_storage(self.tick);
         let chunks = crate::udp::chunk_broadcast(&self.broadcast);
         let broadcast = &self.broadcast;
         let players = &self.players;
@@ -1402,8 +1403,12 @@ impl World {
                 if sample { v.tile_sample = Some(Box::default()); }
                 let start = sample.then(Instant::now);
                 let before = sample.then(|| v.partial_counts());
-                let candidates = v.build(i,p,cold,grid,tick);
                 let peer=&cold[i].as_ref().expect("live cold row").shared;
+                let mut visibility=crate::udp::Visibility::default();
+                let candidates=match peer{
+                    Peer::Udp(_)=>v.build_delivery(i,p,cold,grid,tick,Some(&mut visibility)),
+                    Peer::Tcp(_)=>v.build(i,p,cold,grid,tick),
+                };
                 let built = sample.then(Instant::now);
                 let shared_prefix=v.common_prefix.and_then(|(key,rows)|
                     grid.tile_owned_prefix(key,tick)
@@ -1412,13 +1417,14 @@ impl World {
                 let selected_count=v.selected_count;
                 let selected_runs=v.selection_run_count;
                 let direct_selection=v.direct_selection;
-                let reliable=v.events.len() as u64;
+                let reliable=(v.events.len()+visibility.bytes) as u64;
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
                         &mut v.wire_cost,
                         &mut v.quiet_tx,
                         &mut v.events,
+                        visibility,
                         &chunks,
                         &[],
                         &v.tail,
@@ -1489,7 +1495,7 @@ impl World {
                     let a=&pressure[i&63];
                     a.0.fetch_add(reliable,Ordering::Relaxed);a.1.fetch_add(1,Ordering::Relaxed);
                 }
-                v.events.clear();
+                if v.events.capacity()>4096{v.events=Vec::new();}else{v.events.clear();}
                 let pieces=if v.selection_mode{selected_runs}else{v.runs.len()};
                 let cost=(64+candidates as u64+bytes/32+reliable/4+pieces as u64*3+bytes.div_ceil(1400)*8).min(u32::MAX as u64);
                 v.record_port_work(tick,cost);

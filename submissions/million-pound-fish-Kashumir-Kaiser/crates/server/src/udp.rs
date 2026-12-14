@@ -31,6 +31,7 @@ use tide::udp::*;
 mod scatter;
 #[cfg(target_os="linux")]
 pub(crate) mod port_queue;
+include!("udp/storage.rs");
 include!("udp/delivery.rs");
 
 /// Resend an unacked reliable message after this many ticks (clients ack
@@ -308,7 +309,7 @@ impl EventMove {
 }
 enum Body {
     Own(Vec<u8>),
-    Shared(Arc<Vec<u8>>),
+    Shared(Arc<SharedFrame>),
     Inline {len:u8,data:[u8;INLINE_BODY]},
     Slice {data:Arc<[u8]>,start:u32,end:u32},
     VecSlice {data:Arc<Vec<u8>>,start:u32,end:u32},
@@ -326,7 +327,7 @@ impl Body {
     fn bytes(&self)->&[u8] {
         match self {
             Self::Own(v)=>v,
-            Self::Shared(a)=>a,
+            Self::Shared(a)=>&a.data,
             Self::Inline{len,data}=>&data[..*len as usize],
             Self::Slice{data,start,end}=>&data[*start as usize..*end as usize],
             Self::VecSlice{data,start,end}=>&data[*start as usize..*end as usize],
@@ -503,6 +504,12 @@ struct RelQueue {
     bodies:VecDeque<Body>,
 }
 impl RelQueue {
+    fn capacity(&self)->usize{
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.capacity()}
+        #[cfg(feature="udp-queue-soa")]
+        {self.meta.capacity().min(self.bodies.capacity())}
+    }
     #[inline]
     fn len(&self)->usize {
         #[cfg(not(feature="udp-queue-soa"))]
@@ -803,6 +810,7 @@ pub struct SessState {
     out: RelQueue,
     submitted_next:u32,
     burst:Burst,
+    rings:Lease,backing:Lease,
     next_seq: u32,
     out_bytes: usize,
     rx: RxReliable,
@@ -825,16 +833,22 @@ impl SessState {
             if last<ack&&last.checked_sub(first).is_some_and(|n|n as usize==self.out.len()-1) {
                 self.out.clear();
                 self.out_bytes=0;
-                self.burst= Burst::default();
+                self.burst.release(0);
+                self.burst.visible=0;self.burst.credit.clear();
+                self.release_empty();
                 return;
             }
         }
         while self.out.front_seq().is_some_and(|seq|seq<ack) {
             let m=self.out.pop_front().unwrap();
             self.out_bytes-=m.body.bytes().len();
+            let freed=m.body.private_bytes(None,true);
+            drop(m);
+            self.backing.resize_down(self.backing.0.saturating_sub(freed));
             self.burst.visible-=self.burst.credit.pop_front().unwrap_or(0) as usize;
         }
         self.burst.release(self.out_bytes);
+        self.release_empty();
     }
 }
 
@@ -1390,7 +1404,7 @@ fn contiguous_group_end(owners:&[Option<SendBatch>;4],start:usize,count:usize)->
         }
         len+=next.len();end+=1;
     }
-    if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()||matches!(&o.receipt,Some(Receipt::Group(f,_)) if f.aux>0||f.total>MAX_SEGS)){
+    if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()||matches!(&o.receipt,Some(Receipt::Group(f,_)) if f.aux>0||f.total!=o.segment_count())){
         return start+1;
     }
     end
@@ -2939,7 +2953,6 @@ fn deliver_reference(body: &[u8], conn: u32, inbox: &mut Vec<NetEv>, count: &mut
 // sendmmsg then batches 64 clients per system call.
 
 thread_local! {
-    static EVENT_PARTS:RefCell<Vec<Body>>=const{RefCell::new(Vec::new())};
     static TX: RefCell<Tx> = RefCell::new(Tx::default());
 }
 
@@ -3638,8 +3651,9 @@ impl Tx {
         #[cfg(target_os="linux")]
         let (dropped,bytes)={
             debug_assert!(!port_queue::active(),"queued ticks bypass Tx");
+            WIDENED.with(|v|v.set(0));
             let result=send_batch_in(&sockets()[sock],&q,Some(&self.inline_sources));
-            port_queue::account(sock,&q,result);
+            port_queue::account(sock,&q,result,WIDENED.with(|v|v.replace(0)));
             result
         };
         #[cfg(not(target_os="linux"))]
@@ -3741,19 +3755,85 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
 }
 #[cfg(target_os="linux")]
 fn send_batch_in(sock:&UdpSocket,q:&[Out],sources:Option<&scatter::InlineSources>)->(usize,usize){
-    // Production queues never exceed BATCH; chunking also bounds stack
-    // storage if another caller supplies a longer slice.
-    let (mut dropped, mut bytes) = (0, 0);
-    for chunk in q.chunks(BATCH) {
-        if chunk[0].receipt.as_ref().is_some_and(|r|!r.ready(0)){
-            dropped+=chunk.iter().map(Out::segment_count).sum::<usize>();
-            continue
+    walk_inline(q,|chunk|send_chunk(sock,chunk,sources))
+}
+
+// Independent descriptors share syscalls. A dependent range may start
+// only after the preceding syscall has committed that flight's prefix.
+// Adjacent reliable-only packets can share a call, never its snapshot.
+#[cfg(target_os="linux")]
+fn walk_inline(q:&[Out],mut submit:impl FnMut(&[Out])->(usize,usize))->(usize,usize){
+    let (mut i,mut lost,mut bytes)=(0,0,0);
+    while i<q.len(){
+        let limit=(i+BATCH).min(q.len());
+        let mut end=i+1;
+        if let Some(Receipt::Group(f,k))=&q[i].receipt{
+            if !q[i].receipt.as_ref().unwrap().ready(0){
+                lost+=q[i].segment_count();
+                i+=1;
+                continue
+            }
+            if *k<f.aux{
+                while end<limit&&matches!(&q[end].receipt,Some(Receipt::Group(b,j))
+                    if Arc::ptr_eq(f,b)&&*j==*k+end-i&&*j<f.aux){end+=1;}
+            }else if *k==0&&f.total==q[i].segment_count(){
+                end=independent_end(q,end,limit);
+            }
+        }else{
+            end=independent_end(q,end,limit);
         }
-        let (d, b) = send_chunk(sock, chunk,sources);
-        dropped += d;
-        bytes += b;
+        let (d,b)=submit(&q[i..end]);
+        lost+=d;bytes+=b;i=end;
     }
-    (dropped, bytes)
+    (lost,bytes)
+}
+#[cfg(target_os="linux")]
+fn independent_end(q:&[Out],mut end:usize,limit:usize)->usize{
+    while end<limit{
+        if let Some(Receipt::Group(f,k))=&q[end].receipt{
+            if *k!=0||f.aux!=0||f.total!=q[end].segment_count()||
+                f.accepted.load(Ordering::Acquire)!=0{break}
+        }
+        end+=1;
+    }
+    end
+}
+
+#[cfg(target_os="linux")]
+thread_local!{
+    // Only consulted at the outer inline accounting boundary. The FIFO
+    // already uses the standard stride and accounts plain sends directly.
+    static WIDENED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+#[cfg(target_os="linux")]
+fn unsupported_gso(errno:i32,segments:usize)->bool{
+    segments>1&&matches!(errno,libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP|libc::ENOPROTOOPT)
+}
+#[cfg(target_os="linux")]
+#[derive(Default,Debug,PartialEq,Eq)]
+struct PlainResult{bytes:usize,accepted:usize,drops:usize,extra:usize}
+
+#[cfg(target_os="linux")]
+fn retry_plain(row:&Out,sources:Option<&scatter::InlineSources>,
+    mut send:impl FnMut(&[u8])->bool)->PlainResult{
+    let n=row.segment_count();
+    let expanded=match &row.buf{
+        PacketBuf::OwnStride{bytes,stride}=>Some(expand_gso_stride(bytes.clone(),n,*stride)),
+        other=>other.materialize_scatter(sources,n),
+    };
+    let payload=expanded.as_deref().unwrap_or_else(||row.buf.bytes());
+    debug_assert_eq!(payload.len().div_ceil(DGRAM_MAX),n);
+    let mut result=PlainResult{extra:payload.len()-row.batch_bytes(),..Default::default()};
+    for data in payload.chunks(DGRAM_MAX){
+        if !send(data){break}
+        if let Some(r@Receipt::Group(..))=&row.receipt{r.accept(result.accepted,1);}
+        result.accepted+=1;result.bytes+=data.len();
+    }
+    result.drops=n-result.accepted;
+    if matches!(&row.receipt,Some(Receipt::Single(..))){
+        if result.drops==0{row.accepted();}else{MISSED.fetch_add(1,Ordering::Relaxed);}
+    }
+    result
 }
 
 // Linux descriptor storage is independent of the packet/plan owners.
@@ -4203,50 +4283,27 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 if (err.kind()==ErrorKind::WouldBlock || err.raw_os_error()==Some(libc::ENOBUFS))&&retries<4{
                     retries+=1;std::thread::yield_now();continue
                 }
-                if matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
-                    let row=q[done].as_ref();
-                    if row.segment_count()>1&&!row.buf.is_scatter()&&row.gso_stride()==DGRAM_MAX{
-                        // No datagrams from this rejected GSO message were
-                        // accepted. Never replay the successful prefix.
-                        let mut all=true;
-                        for (pos,data) in row.buf.bytes().chunks(DGRAM_MAX).enumerate(){
-                            let one=Out::new(row.socket_index(),row.addr,PacketBuf::Own(data.to_vec()),1);
-                            let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&one),
-                                &mut ScatterScratch::default(),false,None,None);
-                            bytes+=b;dropped+=d;
-                            if d==0{
-                                if let Some(r@Receipt::Group(..))=&row.receipt{r.accept(pos,1);}
-                            }else{
-                                all=false;dropped+=row.segment_count()-pos-1;break
-                            }
-                        }
-                        if all&&matches!(&row.receipt,Some(Receipt::Single(..))){row.accepted();}
-                        done+=1;retries=0;continue
-                    }
-                    if let PacketBuf::OwnStride{bytes:source,stride}=&row.buf{
-                        let payload=expand_gso_stride(source.clone(),row.segment_count(),*stride);
-                        let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
-                        let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
-                            &mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()),None);
-                        if d==0{row.accepted();bytes+=b;done+=1;continue;}
-                    }
-                    if MIXED{
-                        if let Some(payload)=row.buf.materialize_scatter(sources,row.segment_count()) {
-                            let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
-                            // Contiguous retry cannot require scatter
-                            // descriptors or reborrow the TLS vector.
-                            let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
-                                &mut ScatterScratch::default(),shared_gso,
-                                kinds.map(|_|BatchKinds::default()),None);
-                            if d==0{row.accepted();bytes+=b;done+=1;continue;}
-                        }
-                    }
+                let row=q[done].as_ref();
+                if unsupported_gso(err.raw_os_error().unwrap_or(0),row.segment_count()){
+                    let result=retry_plain(row,sources,|data|{
+                        let one=Out::new(row.socket_index(),row.addr,PacketBuf::Own(data.to_vec()),1);
+                        let (lost,n)=send_chunk_with_in(sock,std::slice::from_ref(&one),
+                            &mut ScatterScratch::default(),false,None,None);
+                        debug_assert!(lost!=0||n==data.len());
+                        lost==0
+                    });
+                    // This descriptor has now been resolved once. Never
+                    // fall through and charge its already accepted prefix.
+                    debug_assert_eq!(result.accepted+result.drops,row.segment_count());
+                    WIDENED.with(|v|v.set(v.get().saturating_add(result.extra)));
+                    bytes+=result.bytes;dropped+=result.drops;
+                    done+=1;retries=0;continue
                 }
             }else{
                 port_queue::attempt(q[done].as_ref().socket_index(),requested,Ok(0));
                 if retries<4{retries+=1;std::thread::yield_now();continue}
             }
-            if boundaries!=0{
+            if boundaries!=0&&q[done].as_ref().receipt.is_none(){
                 // Preserve the old per-batch failure scope. A failed
                 // message drops only the remainder of its ORIGINAL
                 // batch. Later original batches still get an attempt.
@@ -4282,6 +4339,95 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
 mod send_batch_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn offload_rejection_commits_exact_plain_prefix(){
+        let addr=test_send_address("127.0.0.1:7000".parse().unwrap());
+        let rows=Arc::new(vec![[17u8;13];300]);
+        let mut tail=[0u8;21];tail[0]=19;tail[2]=tide::proto::S_TICK_END;
+        let runs=[0..300];
+        for code in [libc::EINVAL,libc::EMSGSIZE,libc::EOPNOTSUPP,libc::ENOPROTOOPT]{
+            assert!(unsupported_gso(code,3));assert!(!unsupported_gso(code,1));
+            for scatter in [false,true]{for cut in 0..=3{
+                let s=delivery_tests::session();
+                let layout=scatter::Layout::new_optimized(300,&runs,&tail).unwrap();
+                let plan=scatter::Plan::from_layout((42,1,99,1),layout);
+                let owned=scatter::OwnedPlan::new(plan,&rows,&runs,&tail);
+                let buf=if scatter{PacketBuf::Scatter(Box::new(owned))}
+                    else{PacketBuf::OwnStride{bytes:owned.materialize(),stride:layout.stride()}};
+                let r=flight(&s,99,0,3,vec![]);
+                let row=Out::new(0,addr,buf,3).tracked(r.clone());
+                let mut offset=0;
+                let result=retry_plain(&row,None,|bytes|{
+                    assert_eq!(parse_data(bytes).unwrap().seg as usize,offset);
+                    if offset==cut{return false}
+                    offset+=1;true
+                });
+                let bytes=[0,1400,2800,4021][cut];
+                assert_eq!(result.accepted,cut);
+                assert_eq!(result.bytes,bytes);
+                assert_eq!(result.drops,3-cut);
+                let offered=port_queue::offered_bytes(std::slice::from_ref(&row),result.drops,result.bytes,result.extra);
+                assert_eq!(offered,4021);
+                assert_eq!(offered-result.bytes,[4021,2621,1221,0][cut]);
+                assert!(r.ready(cut));
+                assert_eq!(s.snapshot.load(Ordering::Acquire),if cut==3{99}else{0});
+            }}
+        }
+        assert!(!unsupported_gso(libc::EAGAIN,3));
+    }
+
+    #[test]
+    fn flight_failure_is_local_at_every_descriptor_boundary(){
+        let addr=test_send_address("127.0.0.1:7000".parse().unwrap());
+        for rows in [4201usize,20000]{
+            let total=Size::new().finish(rows,21);
+            let parts=total.div_ceil(MAX_SEGS);
+            for budget in [0,262144]{for start in 0..BATCH{for fail in 0..parts{
+                let bad=delivery_tests::session();
+                let receipt=flight(&bad,55,0,total,vec![]);
+                let mut queue=Vec::new();
+                let mut seen=vec![0u8;start+63];
+                let mut accepted=Vec::new();
+                let mut lost=0;
+                let mut used=0;
+                let mut flush=|q:&mut Vec<Out>|{
+                    let (d,_)=walk_inline(q,|batch|{
+                        let mut dropped=0;
+                        for row in batch{
+                            if let Some(Receipt::Group(_,pos))=&row.receipt{
+                                assert_eq!(batch.len(),1);
+                                if *pos==fail*MAX_SEGS{dropped+=row.segment_count();continue}
+                                accepted.push(*pos);
+                                row.accepted();
+                            }else{seen[row.buf.bytes()[0] as usize]+=1;}
+                        }
+                        (dropped,0)
+                    });
+                    lost+=d;q.clear();
+                };
+                for i in 0..start+parts+63{
+                    let row=if (start..start+parts).contains(&i){
+                        let pos=(i-start)*MAX_SEGS;
+                        let n=(total-pos).min(MAX_SEGS);
+                        Out::new(0,addr,PacketBuf::Own(vec![0;n*DGRAM_MAX]),n).tracked(receipt.offset(pos))
+                    }else{
+                        let id=if i<start{i}else{i-parts};
+                        Out::new(0,addr,PacketBuf::Own(vec![id as u8;42]),1)
+                    };
+                    if queue.len()==BATCH||batch_would_exceed(queue.len(),used,row.batch_bytes(),budget){
+                        flush(&mut queue);used=0;
+                    }
+                    used+=row.batch_bytes();queue.push(row);
+                }
+                flush(&mut queue);drop(flush);
+                assert!(seen.iter().all(|&n|n==1));
+                assert_eq!(accepted,(0..fail).map(|i|i*MAX_SEGS).collect::<Vec<_>>());
+                assert_eq!(lost,total-fail*MAX_SEGS);
+                assert_eq!(bad.snapshot.load(Ordering::Acquire),0);
+            }}}
+        }
+    }
 
     fn loopback_batch(tx: UdpSocket, rx: UdpSocket) {
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -5232,7 +5378,8 @@ pub(crate) fn send_tick(
     traffic:&mut WireCost,
     quiet: &mut QuietTx,
     events: &mut Vec<u8>,
-    bcast: &[Arc<Vec<u8>>],
+    visibility:Visibility,
+    bcast: &Broadcast,
     rel: &[u8],
     unrel: &[u8],
     records: &[[u8; 13]],
@@ -5260,9 +5407,13 @@ pub(crate) fn send_tick(
     // or a missed tick restores the locked authoritative path.
     let quiet_mode=if split{options.quiet_tx}else{QuietMode::Off};
     let measure=options.fanout_counters&&tick%101==0;
-    let cached=if !measure&&quiet_mode!=QuietMode::Off&&events.is_empty()&&bcast.is_empty()&&rel.is_empty(){
+    let cached=if !measure&&quiet_mode!=QuietMode::Off&&events.is_empty()&&!visibility.failed&&visibility.bytes==0&&!bcast.failed&&bcast.frames.is_empty()&&rel.is_empty(){
         quiet.resume(tick,||s.mailbox.rx.peer_ack.load(Ordering::Acquire))
     }else{None};
+    // One datagram per due body is conservative even for short bodies.
+    // Reserve before sequencing. The actual flight refunds unused space.
+    let mut packet_storage=Lease::default();
+    let packet_bound=|n:usize| (3+n+state_count.div_ceil(STATE_RECORDS_PER_DGRAM))*1600;
     let (mut st,skip,next_wait,hdr,observed_ack)=if let Some(next)=cached{
         // The reliable frontier was already published by the last
         // locked tick. A current recv_next is still required on EVERY
@@ -5273,10 +5424,10 @@ pub(crate) fn send_tick(
         if quiet_mode!=QuietMode::Off{quiet.invalidate();}
         // Sequence numbers and ACK retirement stay under the lock. Move
         // framing and allocation ahead of it during mass joins/departures.
-        let mut prepared=if events.is_empty(){Vec::new()}else{
-            let mut parts=EVENT_PARTS.with(|p|p.take());
-            event_chunks(events,options.rel_body,options.event_move,|body|parts.push(body));
-            parts
+        let Some((mut prepared,event_count,mut stage))=prepare_parts(events,visibility,bcast,rel,&options)else{
+            EXHAUSTED.fetch_add(1,Ordering::Relaxed);
+            stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
+            s.request_kill();return 0
         };
         let mut st=s.st.lock().unwrap();
         if s.kill.load(Ordering::Acquire){return 0}
@@ -5295,15 +5446,12 @@ pub(crate) fn send_tick(
             stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
             drop(st);s.request_kill();return 0
         }
-        let event_count=prepared.len();
-        prepared.extend(bcast.iter().filter(|b|!b.is_empty()).cloned().map(Body::Shared));
-        body_chunks(rel,options.rel_body,|body|prepared.push(body));
-        if !st.enqueue(&mut prepared,event_count,tick){
+        if (!prepared.is_empty()&&!packet_storage.grow(packet_bound(old_len-skip+prepared.len())))||
+            !st.commit_parts(&mut prepared,event_count,tick,&mut stage){
             EXHAUSTED.fetch_add(1,Ordering::Relaxed);
             stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
             drop(st);s.request_kill();return 0
         }
-        if (1..=512).contains(&prepared.capacity()){EVENT_PARTS.with(|p|p.replace(prepared));}
         let recv_next=if split{s.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
         let hdr=(s.id,recv_next,tick,st.submitted_next);
         (Some(st),skip,next_wait,hdr,observed_ack)
@@ -5370,10 +5518,13 @@ pub(crate) fn send_tick(
             traffic.missing=traffic.logical();return 0
         }
         let stamp=s.snapshot.load(Ordering::Acquire);
-        let plan=Prepared::build(st.as_deref(),skip,hdr,stamp,overflow,snapshot<=255,write);
+        if packet_storage.0==0&&!packet_storage.grow(packet_bound(st.as_ref().map_or(0,|v|v.out.len()-skip))){
+            drop(st);s.overload(stats);return 0
+        }
+        let plan=Prepared::encode(st.as_deref(),skip,hdr,stamp,overflow,snapshot<=255,snapshot,write);
         debug_assert_eq!(plan.segments,if snapshot<=255{snapshot}else{0});
         drop(st);
-        return plan.send(s,tick,queued,stats)
+        return plan.send(s,tick,queued,stats,packet_storage)
     }
     let wait=quiet_wait.unwrap();
     if let Some(state)=st.as_mut(){
@@ -5582,8 +5733,9 @@ pub(crate) fn send_tick(
         }
     }
     if segments>MAX_SEGS{
-        let plan=Prepared::build(None,0,hdr,0,false,true,write);
-        return plan.send(s,tick,false,stats)
+        if !packet_storage.grow(packet_bound(0)){s.overload(stats);return 0}
+        let plan=Prepared::encode(None,0,hdr,0,false,true,segments,write);
+        return plan.send(s,tick,false,stats,packet_storage)
     }
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
@@ -5608,13 +5760,6 @@ pub(crate) fn send_tick(
         tx.push(s.sock,tracked(PacketBuf::Own(buf),segs),stats);
         total
     })
-}
-
-/// Split this tick's broadcast bytes into shared reliable chunks (once per tick).
-pub fn chunk_broadcast(bcast: &[u8]) -> Vec<Arc<Vec<u8>>> {
-    let mut v = Vec::new();
-    split_frames(bcast, |c| v.push(Arc::new(c.to_vec())));
-    v
 }
 
 // Match the shared transport parser even on truncated headers, arbitrary

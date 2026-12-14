@@ -55,15 +55,41 @@ fn visibility_charge(mut bytes:&[u8])->Option<u16>{
     u16::try_from(credit).ok()
 }
 impl SessState{
+    #[cfg(test)]
     fn enqueue(&mut self,parts:&mut Vec<Body>,events:usize,tick:u32)->bool{
+        let mut stage=Lease::default();
+        stage.grow(parts.iter().map(|b|b.private_bytes(None,false)).sum())&&
+            self.commit_parts(parts,events,tick,&mut stage)
+    }
+    fn commit_parts(&mut self,parts:&mut Vec<Body>,events:usize,tick:u32,stage:&mut Lease)->bool{
         if parts.is_empty(){return true}
         let Ok(count)=u32::try_from(parts.len())else{return false};
         if self.next_seq.checked_add(count).is_none(){return false}
         let mut total=self.out_bytes;
         let mut visible=self.burst.visible;
         let old=self.burst.credit.len();
-        if self.burst.credit.try_reserve(parts.len()).is_err(){return false}
+        let Some(target)=old.checked_add(parts.len())else{return false};
+        #[cfg(feature="udp-queue-soa")]
+        let ring=std::mem::size_of::<Body>()+std::mem::size_of::<RelMeta>()+2;
+        #[cfg(not(feature="udp-queue-soa"))]
+        let ring=std::mem::size_of::<RelOut>()+2;
+        let Some(need)=target.checked_mul(ring)else{return false};
+        if target>self.burst.credit.capacity()||target>self.out.capacity(){
+            // Reserve the replacement before growth. Old capacity remains
+            // charged until all allocations are accounted, including errors.
+            if !self.rings.grow(need){return false}
+            #[cfg(feature="udp-queue-soa")]
+            let ready=self.out.meta.try_reserve_exact(parts.len()).is_ok()&&
+                self.out.bodies.try_reserve_exact(parts.len()).is_ok();
+            #[cfg(not(feature="udp-queue-soa"))]
+            let ready=self.out.entries.try_reserve_exact(parts.len()).is_ok();
+            let ready=ready&&self.burst.credit.try_reserve_exact(parts.len()).is_ok();
+            self.rings.resize_down(self.out.metadata()+self.burst.credit.capacity()*2);
+            if !ready{return false}
+        }
+        let mut backing=0;
         for (i,b) in parts.iter().enumerate(){
+            backing+=b.private_bytes(i.checked_sub(1).map(|j|&parts[j]),false);
             let bytes=b.bytes();
             let Some(next)=total.checked_add(bytes.len()).filter(|&n|n<=HARD_LIMIT&&bytes.len()<=REL_MAX)
                 else{self.burst.credit.truncate(old);return false};
@@ -72,21 +98,27 @@ impl SessState{
             self.burst.credit.push_back(v);
             visible+=v as usize;total=next;
         }
-        // No fallible growth or partial numbering after credit acquisition.
-        #[cfg(feature="udp-queue-soa")]
-        let ready=self.out.meta.try_reserve(parts.len()).is_ok()&&self.out.bodies.try_reserve(parts.len()).is_ok();
-        #[cfg(not(feature="udp-queue-soa"))]
-        let ready=self.out.entries.try_reserve(parts.len()).is_ok();
         let front=self.out.front_seq().unwrap_or(self.next_seq);
-        if !ready||!self.burst.reserve(total,visible,tick,front){
+        if backing>stage.0||!self.burst.reserve(total,visible,tick,front){
             self.burst.credit.truncate(old);return false
         }
+        stage.transfer(&mut self.backing,backing);
         self.out_bytes=total;self.burst.visible=visible;
         for body in parts.drain(..){
             self.out.push_back(RelOut{seq:self.next_seq,body,sent_tick:NEVER});
             self.next_seq+=1;
         }
         true
+    }
+    fn release_empty(&mut self){
+        if self.out.is_empty(){
+            self.backing.resize_down(0);
+            if self.rings.0>4096{
+                self.out=RelQueue::default();
+                self.burst.credit=VecDeque::new();
+                self.rings.resize_down(0);
+            }
+        }
     }
     fn accepted(&mut self,seq:u32,tick:u32){
         let Some(base)=self.out.front_seq() else{return};
@@ -106,7 +138,7 @@ impl SessState{
 // the snapshot are independent reliable-only DATA. Each due sequence is
 // indexed separately so a retry gap cannot stamp an unrelated queue entry.
 struct Flight{
-    session:Arc<Session>,tick:u32,aux:usize,total:usize,
+    session:Arc<Session>,tick:u32,aux:usize,total:usize,_storage:Lease,
     sequences:Vec<(usize,u32)>,accepted:std::sync::atomic::AtomicUsize,
 }
 impl Drop for Flight{
@@ -191,7 +223,10 @@ impl Size{
 
 
 fn flight(s:&Arc<Session>,tick:u32,aux:usize,total:usize,sequences:Vec<(usize,u32)>)->Receipt{
-    Receipt::Group(Arc::new(Flight{session:s.clone(),tick,aux,total,sequences,
+    funded_flight(s,tick,aux,total,sequences,Lease::default())
+}
+fn funded_flight(s:&Arc<Session>,tick:u32,aux:usize,total:usize,sequences:Vec<(usize,u32)>,storage:Lease)->Receipt{
+    Receipt::Group(Arc::new(Flight{session:s.clone(),tick,aux,total,sequences,_storage:storage,
         accepted:std::sync::atomic::AtomicUsize::new(0)}),0)
 }
 
@@ -202,10 +237,16 @@ struct Prepared{
     sequences:Vec<(usize,u32)>,
 }
 impl Prepared{
+    #[cfg(test)]
     fn build(st:Option<&SessState>,skip:usize,hdr:(u32,u32,u32,u32),stamp:u32,
              overflow:bool,snapshot_fits:bool,write:impl FnOnce(&mut Packer))->Self{
+        Self::encode(st,skip,hdr,stamp,overflow,snapshot_fits,0,write)
+    }
+    fn encode(st:Option<&SessState>,skip:usize,hdr:(u32,u32,u32,u32),stamp:u32,
+             overflow:bool,snapshot_fits:bool,segments:usize,write:impl FnOnce(&mut Packer))->Self{
         let (id,ack,tick,mut next)=hdr;
-        let mut pk=Packer::new(Vec::new(),(id,ack,if overflow{stamp}else{tick},next));
+        let capacity=if snapshot_fits{segments*DGRAM_MAX}else{0};
+        let mut pk=Packer::new(Vec::with_capacity(if overflow{DGRAM_MAX}else{capacity}),(id,ack,if overflow{stamp}else{tick},next));
         let mut aux=Vec::new();
         let mut sequences=Vec::new();
         if let Some(st)=st{
@@ -214,7 +255,7 @@ impl Prepared{
                 let b=body.bytes();
                 if overflow&&pk.room()<REL_HDR+b.len(){
                     aux.push(pk.finish().0);
-                    pk=Packer::new(Vec::new(),(id,ack,stamp,next));
+                    pk=Packer::new(Vec::with_capacity(DGRAM_MAX),(id,ack,stamp,next));
                 }
                 pk.rel(seq,b);
                 sequences.push((aux.len()+pk.segs-1,seq));
@@ -225,16 +266,20 @@ impl Prepared{
         }
         if overflow{
             if pk.n!=0{aux.push(pk.finish().0);}
-            pk=Packer::new(Vec::new(),(id,ack,tick,next));
+            pk=Packer::new(Vec::with_capacity(capacity),(id,ack,tick,next));
         }
         let (snapshot,segments)=if snapshot_fits{write(&mut pk);pk.finish()}else{(Vec::new(),0)};
         Self{aux,snapshot,segments,sequences}
     }
-    fn send(self,s:&Arc<Session>,tick:u32,queued:bool,stats:&NetStats)->u64{
+    fn send(self,s:&Arc<Session>,tick:u32,queued:bool,stats:&NetStats,mut storage:Lease)->u64{
         let Self{aux,snapshot,segments,sequences}=self;
         let total=snapshot.len()+aux.iter().map(Vec::len).sum::<usize>();
         let prefix=aux.len();
-        let receipt=flight(s,tick,prefix,prefix+segments,sequences);
+        let held=128+aux.capacity()*std::mem::size_of::<Vec<u8>>()+prefix*DGRAM_MAX+
+            snapshot.capacity()+sequences.capacity()*std::mem::size_of::<(usize,u32)>();
+        debug_assert!(held<=storage.0);
+        storage.resize_down(held);
+        let receipt=funded_flight(s,tick,prefix,prefix+segments,sequences,storage);
         let addr=s.send_address();
         #[cfg(target_os="linux")]
         if queued{
@@ -304,7 +349,7 @@ impl RelQueue{
         self.iter().map(|(_,_,b)|{
             let (key,size)=match b{
                 Body::Own(v)=>(v.as_ptr(),v.capacity()),
-                Body::Shared(v)=>(v.as_ptr(),v.capacity()),
+                Body::Shared(v)=>(v.data.as_ptr(),v.data.capacity()),
                 Body::Slice{data,..}=>(data.as_ptr(),data.len()),
                 Body::VecSlice{data,..}=>(data.as_ptr(),data.capacity()),
                 Body::Inline{..}=>return 0,
