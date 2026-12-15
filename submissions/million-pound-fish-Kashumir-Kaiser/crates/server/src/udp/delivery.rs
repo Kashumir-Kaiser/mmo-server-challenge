@@ -8,6 +8,14 @@ static STALLED_ACK:AtomicU64=AtomicU64::new(0);
 static OVERFLOW:AtomicU64=AtomicU64::new(0);
 static UNREPRESENTABLE:AtomicU64=AtomicU64::new(0);
 static MISSED:AtomicU64=AtomicU64::new(0);
+// Completion may arrive after fanout reduction. Count it at the sender,
+// in cache-line separated lanes, never by assuming a queued packet arrived.
+#[repr(align(64))]
+struct AcceptedLane(AtomicU64);
+static ACCEPTED_PACKETS:[AcceptedLane;64]=[const{AcceptedLane(AtomicU64::new(0))};64];
+fn accepted_packets(s:&Session,n:usize){
+    if n!=0{ACCEPTED_PACKETS[s.id as usize&63].0.fetch_add(n as u64,Ordering::Relaxed);}
+}
 
 #[derive(Default)]
 struct Burst {
@@ -62,7 +70,7 @@ fn visibility_charge(mut bytes:&[u8])->Option<u16>{
 #[derive(Debug,PartialEq,Eq)]
 enum AdmitError{PeerLimit,Storage}
 struct Waiting{
-    parts:Vec<Body>,events:usize,stage:Lease,
+    parts:Vec<Body>,events:usize,stage:Lease,prefix:usize,
 }
 impl SessState{
     #[cfg(test)]
@@ -75,17 +83,26 @@ impl SessState{
     fn commit_parts(&mut self,parts:&mut Vec<Body>,events:usize,tick:u32,stage:&mut Lease)->bool{
         self.admit_parts(parts,events,tick,stage,&mut Lease::default()).is_ok()
     }
+    #[cfg(test)]
     fn admit_parts(&mut self,parts:&mut Vec<Body>,events:usize,tick:u32,stage:&mut Lease,
                    ticket:&mut Lease)->Result<(),AdmitError>{
+        let n=parts.len();
+        self.admit_group(parts,events,tick,stage,ticket,n,false)
+    }
+    fn admit_group(&mut self,parts:&mut Vec<Body>,events:usize,tick:u32,stage:&mut Lease,
+                   ticket:&mut Lease,take:usize,control:bool)->Result<(),AdmitError>{
         use AdmitError::*;
-        if parts.is_empty(){return Ok(())}
-        let Ok(count)=u32::try_from(parts.len())else{return Err(PeerLimit)};
+        if take==0{return Ok(())}
+        let Ok(count)=u32::try_from(take)else{return Err(PeerLimit)};
         if self.next_seq.checked_add(count).is_none(){return Err(PeerLimit)}
         let mut total=self.out_bytes;
         let mut visible=self.burst.visible;
         let old=self.burst.credit.len();
-        // Bulk growth leaves a spare slot for the next control frame.
-        let additional=parts.len()+usize::from(ticket.0==0);
+        // Keep four slots free after bulk admission. A reply may consume
+        // them without reallocating even a very large queue.
+        let additional=if control{
+            if old==0{take.max(4)}else{take}
+        }else{take+4};
         let Some(target)=old.checked_add(additional)else{return Err(PeerLimit)};
         #[cfg(feature="udp-queue-soa")]
         let ring=std::mem::size_of::<Body>()+std::mem::size_of::<RelMeta>()+2;
@@ -106,7 +123,7 @@ impl SessState{
             if !ready{return Err(Storage)}
         }
         let mut backing=0;
-        for (i,b) in parts.iter().enumerate(){
+        for (i,b) in parts[..take].iter().enumerate(){
             backing+=b.private_bytes();
             let bytes=b.bytes();
             let Some(next)=total.checked_add(bytes.len()).filter(|&n|n<=HARD_LIMIT&&bytes.len()<=REL_MAX)
@@ -125,36 +142,66 @@ impl SessState{
         }
         stage.transfer(&mut self.backing,backing);
         self.out_bytes=total;self.burst.visible=visible;
-        for body in parts.drain(..){
+        for body in parts.drain(..take){
             self.out.push_back(RelOut{seq:self.next_seq,body,sent_tick:NEVER});
             self.next_seq+=1;
         }
         Ok(())
     }
-    // Staged parts retain their leases and original order. A later offer
-    // cannot jump ahead of a refused queue expansion or shared credit.
-    fn submit_ordered(&mut self,mut item:Waiting,tick:u32,ticket:&mut Lease)->Result<bool,AdmitError>{
-        while let Some(mut prior)=self.waiting.pop_front(){
-            match self.admit_parts(&mut prior.parts,prior.events,tick,&mut prior.stage,ticket){
-                Ok(())=>{}
-                Err(AdmitError::Storage)=>{self.waiting.push_front(prior);break}
-                Err(e)=>return Err(e),
+    // Prefix bodies contain previously emitted gameplay in FIFO order.
+    // Only unsequenced survey data can be bypassed. Try bounded groups
+    // and halve on storage refusal so accepted bodies can free credit.
+    fn drain_group(&mut self,w:&mut Waiting,tick:u32,ticket:&mut Lease,control:bool)
+        ->Result<bool,AdmitError>{
+        let mut remaining=if control{w.prefix}else{w.parts.len()};
+        while remaining!=0{
+            let mut n=remaining.min(256);
+            loop{
+                match self.admit_group(&mut w.parts,w.events,tick,&mut w.stage,ticket,n,control){
+                    Ok(())=>{
+                        w.events=w.events.saturating_sub(n);
+                        w.prefix=w.prefix.saturating_sub(n);
+                        remaining-=n;
+                        break
+                    }
+                    Err(AdmitError::Storage) if n>1=>n=n.div_ceil(2),
+                    Err(AdmitError::Storage)=>return Ok(false),
+                    Err(e)=>return Err(e),
+                }
             }
         }
+        Ok(true)
+    }
+    fn submit_ordered(&mut self,mut item:Waiting,tick:u32,ticket:&mut Lease)->Result<bool,AdmitError>{
         if self.waiting.is_empty(){
-            match self.admit_parts(&mut item.parts,item.events,tick,&mut item.stage,ticket){
-                Ok(())=>return Ok(true),
-                Err(AdmitError::Storage)=>{}
-                Err(e)=>return Err(e),
+            if item.parts.is_empty(){return Ok(true)}
+            if self.drain_group(&mut item,tick,ticket,true)?&&self.drain_group(&mut item,tick,ticket,false)?{
+                return Ok(true)
             }
+            let total=item.parts.iter().fold(self.out_bytes,|n,b|n.saturating_add(b.bytes().len()));
+            if total>HARD_LIMIT{return Err(AdmitError::PeerLimit)}
+            self.waiting.push_back(item);
+            return Ok(false)
         }
         if !item.parts.is_empty(){
-            let bytes=self.waiting.iter().flat_map(|p|p.parts.iter()).chain(item.parts.iter())
-                .fold(self.out_bytes,|sum,b|sum.saturating_add(b.bytes().len()));
-            if bytes>HARD_LIMIT{return Err(AdmitError::PeerLimit)}
+            let total=self.waiting.iter().flat_map(|p|p.parts.iter()).chain(item.parts.iter())
+                .fold(self.out_bytes,|n,b|n.saturating_add(b.bytes().len()));
+            if total>HARD_LIMIT{return Err(AdmitError::PeerLimit)}
             self.waiting.push_back(item);
         }
-        Ok(false)
+        let mut pending=std::mem::take(&mut self.waiting);
+        for control in [true,false]{
+            let mut blocked=false;
+            for w in &mut pending{
+                if !self.drain_group(w,tick,ticket,control)?{blocked=true;break}
+            }
+            if blocked{
+                pending.retain(|w|!w.parts.is_empty());
+                self.waiting=pending;
+                return Ok(false)
+            }
+        }
+        Ok(true)
     }
     fn release_empty(&mut self){
         if self.out.is_empty(){
@@ -220,12 +267,13 @@ impl Receipt{
     }
     fn accept(&self,offset:usize,n:usize){
         match self{
-            Self::Single(s,t)=>s.snapshot.store(*t,Ordering::Release),
+            Self::Single(s,t)=>{accepted_packets(s,n);s.snapshot.store(*t,Ordering::Release);},
             Self::Group(f,i)=>{
                 let begin=i+offset;
                 if f.accepted.load(Ordering::Acquire)!=begin{return}
                 let end=begin+n;
                 let s=&f.session;
+                accepted_packets(s,n);
                 let at=f.sequences.partition_point(|&(seg,_)|seg<begin);
                 if f.sequences.get(at).is_some_and(|&(seg,_)|seg<end){
                     let mut st=s.st.lock().unwrap();
@@ -480,11 +528,35 @@ fn stream_pressure(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>
     tick:u32,hdr:(u32,u32,u32,u32),stats:&NetStats,traffic:&mut WireCost,
     records:&[[u8;13]],runs:&[std::ops::Range<usize>],selection:Option<&[crate::view::StateSelection]>,
     count:usize,tail:&[u8],allow_state:bool)->u64{
+    // A held update may have no snapshot plan at all. Recompute the
+    // independent reliable layout since it differs from a combined batch.
+    let mut prefix=Size::new();
+    let mut due=0usize;
+    if let Some(state)=st.as_ref(){
+        for (_,last,body) in state.out.iter(){
+            if !rel_quiet(last,tick){
+                let n=body.bytes().len();
+                prefix.reliable(n);due+=1;
+                if !allow_state{
+                    traffic.frames+=REL_HDR;
+                    if last==NEVER{traffic.new+=n;}else{traffic.retry+=n;}
+                }
+            }
+        }
+    }
+    let snapshots=if allow_state{Size::new().finish(count,tail.len())}else{0};
+    traffic.datagrams=if due==0{0}else{prefix.segments};
+    traffic.datagrams+=snapshots;
+    if allow_state{
+        traffic.frames=due*REL_HDR+9*count.div_ceil(STATE_RECORDS_PER_DGRAM);
+    }
     let mut sent=0usize;
+    let mut attempts=0usize;
     let mut packets=0usize;
     let socket=sockets().get(s.sock);
     let mut send=|data:&[u8]|{
         let Some(sock)=socket else{return false};
+        attempts+=1;
         for _ in 0..=4{
             match sock.send_to(data,s.addr){
                 Ok(n) if n==data.len()=>{
@@ -513,14 +585,15 @@ fn stream_pressure(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>
         }
         allow_state&&stream_state(&mut buf,(hdr.0,hdr.1,tick,next),records,runs,selection,count,tail,&mut send)
     });
+    traffic.finish_stream(attempts,packets,complete);
+    accepted_packets(s,packets);
     if complete{
         s.snapshot.store(tick,Ordering::Release);
-        traffic.datagrams=packets;
     }else{
         DEFERRED.fetch_add(1,Ordering::Relaxed);
         if traffic.missing==0{MISSED.fetch_add(1,Ordering::Relaxed);}
         traffic.missing=traffic.missing.max(traffic.logical().saturating_sub(sent)).max(42);
-        traffic.skipped=traffic.datagrams.saturating_sub(packets).max(1);
+
     }
     stats.bytes_out.fetch_add(sent as u64,Ordering::Relaxed);
     sent as u64
@@ -532,9 +605,19 @@ pub(crate) struct WireCost{
     pub(crate) retain:bool,pub(crate) rebase:bool,
     pub(crate) full:bool,pub(crate) near:usize,pub(crate) rows:usize,
     pub(crate) bytes:usize,tail:usize,frames:usize,new:usize,retry:usize,
+    streamed:bool,attempted:usize,accepted:usize,missed_snapshot:bool,
     datagrams:usize,skipped:usize,missing:usize,backlog:usize,metadata:usize,allocation:usize,
 }
 impl WireCost{
+    fn finish_stream(&mut self,attempted:usize,accepted:usize,complete:bool){
+        debug_assert!(accepted<=attempted&&attempted<=self.datagrams);
+        self.streamed=true;
+        self.attempted=attempted;
+        self.accepted=accepted;
+        self.missed_snapshot=!complete;
+        self.skipped=self.datagrams.saturating_sub(attempted);
+        debug_assert!(self.skipped<=self.datagrams);
+    }
     fn logical(&self)->usize{
         self.datagrams*DATA_HDR+self.frames+self.rows*13+self.tail+self.new+self.retry
     }
@@ -554,6 +637,7 @@ impl RelQueue{
 #[derive(Default,Clone,Copy,Debug)]
 pub(crate) struct PortDemand{
     viewers:u64,near:u64,far:u64,first:u64,retries:u64,headers:u64,frames:u64,
+    planned:u64,stream_attempts:u64,stream_accepted:u64,missed_snapshots:u64,
     padding:u64,packets:u64,unrepresentable:u64,tail:u64,near_floor:u64,
     backlog:u64,metadata:u64,backing:u64,
 }
@@ -562,7 +646,14 @@ impl PortDemand{
         let near=w.near as u64;
         self.viewers+=1;self.near+=near;self.far+=w.rows.saturating_sub(w.near) as u64;
         self.first+=w.new as u64;self.retries+=w.retry as u64;
-        let offered=w.datagrams-w.skipped;
+        debug_assert!(w.skipped<=w.datagrams);
+        self.planned+=w.datagrams as u64;
+        self.missed_snapshots+=u64::from(w.missed_snapshot);
+        let offered=w.datagrams.saturating_sub(w.skipped);
+        if w.streamed{
+            self.stream_attempts+=w.attempted as u64;
+            self.stream_accepted+=w.accepted as u64;
+        }
         self.headers+=(offered*DATA_HDR) as u64;self.frames+=w.frames as u64;
         self.padding+=w.bytes.saturating_sub(w.logical().saturating_sub(w.missing)) as u64;
         self.packets+=offered as u64;self.unrepresentable+=w.missing as u64;
@@ -582,7 +673,8 @@ pub(crate) fn report_demand(tick:u32,ports:&[PortDemand;16],diagnostics:bool)->b
         eprintln!("link_insufficient tick={tick} viewers={viewers} active_ports={affected:#06x} near_floor={floor} missing_capacity={}",floor-250_000_000);
     }
     if tick%6000==5999||diagnostics&&tick%101==0{
-        eprintln!("demand tick={tick} phase={} ports={ports:?} reserved={} exhausted={} stalled_ack={} split={} snapshot_unrepresentable={} missed={}",
+        let accepted=ACCEPTED_PACKETS.iter().map(|lane|lane.0.load(Ordering::Relaxed)).sum::<u64>();
+        eprintln!("demand tick={tick} accepted_total={accepted} phase={} ports={ports:?} reserved={} exhausted={} stalled_ack={} split={} snapshot_unrepresentable={} missed={}",
             tick%4,RESERVED.load(Ordering::Relaxed),EXHAUSTED.load(Ordering::Relaxed),STALLED_ACK.load(Ordering::Relaxed),
             OVERFLOW.load(Ordering::Relaxed),UNREPRESENTABLE.load(Ordering::Relaxed),MISSED.load(Ordering::Relaxed));
     }
@@ -593,6 +685,17 @@ pub(crate) fn report_demand(tick:u32,ports:&[PortDemand;16],diagnostics:bool)->b
 mod delivery_tests{
     use super::*;
     use tide::proto::{begin,end,Put,S_INFO,S_LEAVE,S_TICK_END};
+    #[test]
+    fn deferred_and_partial_offer_counts_never_wrap(){
+        for (plan,tried,sent,done) in [(0,0,0,false),(122,1,0,false),(122,80,79,false),(122,122,122,true)]{
+            let mut cost=WireCost{datagrams:plan,..Default::default()};
+            cost.finish_stream(tried,sent,done);
+            let mut port=PortDemand::default();
+            port.add(&cost);
+            assert_eq!((port.planned,port.packets,port.stream_attempts,port.stream_accepted,port.missed_snapshots),
+                (plan as u64,tried as u64,tried as u64,sent as u64,u64::from(!done)));
+        }
+    }
     pub(super) fn session()->Arc<Session>{
         let addr="127.0.0.1:7000".parse().unwrap();
         Arc::new(Session{id:42,addr,sock:0,kill:AtomicBool::new(false),snapshot:AtomicU32::new(0),

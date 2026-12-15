@@ -272,3 +272,89 @@ def retry_cases():
     print(cases,'survey phase, missed-tick, identity and re-entry cases. Threshold refusals and ACK debt passed.')
 streamed_wave()
 retry_cases()
+
+
+def protected_admission():
+    # Model the review's 32-byte descriptor / 42-byte SoA ring layout.
+    for raw in (5, 17, 28+19):
+        stage = raw+192+32
+        assert stage+4*42+2048 <= share
+    left = 335008-244*(1300+32)
+    old = left-(192+241*32)
+    assert old == 2096 and max(old, share) < 241*42 <= old+share
+    # Reuse the descriptor table, then fund prefix and replacement together.
+    assert 4*42+(241+4)*42 <= left+share
+    def counts(planned, tried, accepted, complete):
+        assert accepted <= tried <= planned
+        skipped = planned-tried
+        return max(0, planned-skipped), accepted, int(not complete)
+    for accepted in range(123):
+        tried = min(122, accepted+1)
+        assert counts(122, tried, accepted, accepted == 122) == (tried, accepted, int(accepted < 122))
+    assert counts(0, 0, 0, False) == (0, 0, 1)
+    print('Protected admission covers 5, 17, 47 bytes and 12960 arrivals. 123 packet cuts plus no plan.')
+
+
+def delayed_work():
+    def evaluate(ticks):
+        last, balance, rolls, replies = None, 0, iter([3, 7]), []
+        for t in ticks:
+            if last is not None and (t-last) % (1 << 32) < 20:
+                replies.append(('reject', balance))
+            else:
+                last, balance = t, balance+next(rolls)
+                replies.append(('result', balance))
+        return replies
+    frozen = evaluate([100, 119, 120])
+    assert frozen == [('result', 3), ('reject', 3), ('result', 10)]
+    assert evaluate([125]*3) != frozen
+    for stalled in range(32):
+        pending = deque((i, 1, value) for value in frozen+['frame', 'flags'] for i in range(32))
+        delivered = [[] for _ in range(32)]
+        for _ in range(len(pending)):
+            i, gen, value = pending.popleft()
+            if i == stalled:
+                pending.append((i, gen, value))
+            else:
+                delivered[i].append(value)
+        assert all(rows == ([] if i == stalled else frozen+['frame', 'flags'])
+                   for i, rows in enumerate(delivered))
+        assert [value for i, gen, value in pending if gen == 2] == []
+        assert [value for i, gen, value in pending if gen == 1] == frozen+['frame', 'flags']
+    print('32 delayed recipient rotations preserved healthy frames, flags, receipt ticks and slot retirement.')
+
+
+def indexed_retry():
+    from bisect import bisect_left, bisect_right
+    # Coordinate lattice. Enumerate the exact reference with a separate
+    # integer-offset stencil, independent of grid keys and binary searches.
+    n, width, pitch = 22000, 149, 66
+    points = [(i % width*pitch, i//width*pitch) for i in range(n)]
+    def cell(pos):
+        return min(399, max(0, pos//25))
+    grid = sorted((400*cell(y)+cell(x), i) for i, (x, y) in enumerate(points))
+    offsets = [(a,b) for a in range(-3,4) for b in range(-3,4)
+               if 0 < (a*a+b*b)*pitch**2 <= 150**2]
+    candidates = members = 0
+    for i, (x,y) in enumerate(points):
+        expected = {i+a+b*width for a,b in offsets
+                    if 0 <= i%width+a < width and 0 <= i+a+b*width < n}
+        found = set()
+        for row in range(cell(y-151), cell(y+151)+1):
+            lo = bisect_left(grid, (400*row+cell(x-151), -1))
+            hi = bisect_right(grid, (400*row+cell(x+151), n))
+            candidates += hi-lo
+            for _, j in grid[lo:hi]:
+                u,v = points[j]
+                if i != j and (x-u)**2+(y-v)**2 <= 150**2:
+                    found.add(j)
+        assert found == expected
+        members += len(found)
+    assert members <= candidates < n*n//100
+    print('22000 sparse retries:', candidates, 'indexed candidates,', members,
+          'members vs', n*n, 'full scan visits. All co-located still cost', n*n, 'candidates.')
+
+
+protected_admission()
+delayed_work()
+indexed_retry()

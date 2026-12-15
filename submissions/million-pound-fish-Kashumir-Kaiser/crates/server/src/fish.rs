@@ -707,6 +707,8 @@ pub struct FishOut {
     pool:FramePool,
     #[cfg(not(test))]
     frames: Vec<(u32, Vec<u8>)>,
+    #[cfg(not(test))]
+    publisher:Option<(std::sync::mpsc::SyncSender<Reply>,u32,usize)>,
     #[cfg(test)]
     values: Vec<(u32, Value)>,
 }
@@ -733,7 +735,23 @@ impl FishOut {
     }
     fn emit_frame(&mut self, id: u32, bytes: Vec<u8>) {
         #[cfg(not(test))]
-        self.frames.push((id, bytes));
+        {
+            // Apply channel pressure during fanout, before an entire
+            // world-sized reply can accumulate in the worker.
+            if let Some((tx,tick,used))=&mut self.publisher{
+                let mut bytes=bytes;
+                if bytes.capacity()>REPLY_BYTES{bytes.shrink_to_fit();}
+                assert!(bytes.capacity()<=REPLY_BYTES);
+                if self.frames.len()==REPLY_ROWS||*used+bytes.capacity()>REPLY_BYTES{
+                    let mut part=Reply::empty(*tick);
+                    part.frames=std::mem::take(&mut self.frames);
+                    if tx.send(part).is_err(){return}
+                    *used=0;
+                }
+                *used+=bytes.capacity();
+                self.frames.push((id,bytes));
+            }else{self.frames.push((id,bytes));}
+        }
         #[cfg(test)]
         {
             assert_eq!(bytes[2], 0xb1);
@@ -3865,11 +3883,26 @@ pub enum Input {
     Leave(u32),
     Disconnect(u32),
 }
+pub(crate) const REPLY_ROWS:usize=256;
+pub(crate) const REPLY_BYTES:usize=512<<10;
+pub(crate) const REPLY_DRAIN:usize=8;
+const WORK_ROWS:usize=4096;
+const WORK_HEAP:usize=8<<20;
+const WORK_DEPTH:usize=2;
+const REPLY_DEPTH:usize=4;
+
 pub struct Reply {
+    pub(crate) tick:u32,
+    final_chunk:bool,
     pub frames: Vec<(u32, Vec<u8>)>,
     pub players: Vec<(u32, u8, bool, bool, bool)>,
     deadline: Option<u32>,
     input_buffer: Vec<Input>,
+}
+impl Reply{
+    fn empty(tick:u32)->Self{
+        Self{tick,frames:Vec::new(),players:Vec::new(),deadline:None,final_chunk:false,input_buffer:Vec::new()}
+    }
 }
 type PlayerFlags=(u32,u8,bool,bool,bool);
 #[derive(Default)]
@@ -3892,14 +3925,20 @@ impl ReplyStorage {
 }
 struct WorkBatch {
     tick:u32,
+    issued:Vec<u32>,
     inputs:Vec<Input>,
     recycled:ReplyStorage,
 }
 pub struct Worker {
-    send:Option<std::sync::mpsc::Sender<WorkBatch>>,
+    send:Option<std::sync::mpsc::SyncSender<WorkBatch>>,
     receive:Option<std::sync::mpsc::Receiver<Reply>>,
     seed:u64,
     pub inputs:Vec<Input>,
+    issued:Vec<u32>,
+    heap:usize,
+    saturated:bool,
+    epoch:u64,
+    retired:std::collections::VecDeque<(u32,u32)>,
     deadline:Option<u32>,
     recycled:ReplyStorage,
 }
@@ -3907,14 +3946,14 @@ impl Worker {
     // Core-only worlds allocate no worker channels or species tables. The
     // seed is captured at world creation to preserve the original RNG stream.
     pub fn new(seed:u64)->Self {
-        Self{send:None,receive:None,seed,inputs:Vec::new(),deadline:None,
+        Self{send:None,receive:None,seed,inputs:Vec::new(),issued:Vec::new(),heap:0,saturated:false,epoch:0,retired:Default::default(),deadline:None,
             recycled:ReplyStorage::default()}
     }
     fn start(&mut self) {
         if self.send.is_some(){return;}
         let seed=self.seed;
-        let (send,commands)=std::sync::mpsc::channel::<WorkBatch>();
-        let (results, receive) = std::sync::mpsc::channel();
+        let (send,commands)=std::sync::mpsc::sync_channel::<WorkBatch>(WORK_DEPTH);
+        let (results, receive) = std::sync::mpsc::sync_channel::<Reply>(REPLY_DEPTH);
         std::thread::Builder::new()
             .name("fishery".into())
             .spawn(move || {
@@ -3925,9 +3964,12 @@ impl Worker {
                 #[cfg(feature="devtools")]
                 {game.dev_mode=crate::dev::enabled();}
                 let mut rng = SplitMix64(seed);
-                for WorkBatch{tick,mut inputs,mut recycled} in commands {
+                for WorkBatch{tick,mut inputs,issued,mut recycled} in commands {
                     if recycle_replies(){game.out.reclaim(&mut recycled);}
-                    for input in inputs.drain(..) {
+                    #[cfg(not(test))]
+                    {game.out.publisher=Some((results.clone(),tick,0));}
+                    debug_assert_eq!(inputs.len(),issued.len());
+                    for (input,tick) in inputs.drain(..).zip(issued) {
                         match input {
                             Input::Act(id, place, target, action, shoal) => {
                                 game.act(id, place, target, action, tick, shoal, &mut rng);
@@ -3949,17 +3991,32 @@ impl Worker {
                     game.changed = changed;
                     let frames = game.out.take_frames();
                     let deadline = game.deadlines.first().map(|((t, _), _)| t);
-                    if results
-                        .send(Reply {
-                            players,
-                            frames,
-                            deadline,
-                            input_buffer: inputs,
-                        })
-                        .is_err()
-                    {
-                        break;
+                    // A large completion travels in FIFO chunks. Only the
+                    // worker can block. The world never waits inside flush.
+                    let mut chunk=Reply::empty(tick);
+                    let mut bytes=0;
+                    for (id,mut frame) in frames{
+                        if frame.capacity()>REPLY_BYTES{frame.shrink_to_fit();}
+                        assert!(frame.capacity()<=REPLY_BYTES);
+                        if chunk.frames.len()==REPLY_ROWS||bytes+frame.capacity()>REPLY_BYTES{
+                            if results.send(chunk).is_err(){return}
+                            chunk=Reply::empty(tick);
+                            bytes=0;
+                        }
+                        bytes+=frame.capacity();
+                        chunk.frames.push((id,frame));
                     }
+                    for flags in players{
+                        if chunk.frames.len()+chunk.players.len()==REPLY_ROWS{
+                            if results.send(chunk).is_err(){return}
+                            chunk=Reply::empty(tick);
+                        }
+                        chunk.players.push(flags);
+                    }
+                    chunk.final_chunk=true;
+                    chunk.deadline=deadline;
+                    if inputs.capacity()<=WORK_ROWS{chunk.input_buffer=inputs;}
+                    if results.send(chunk).is_err(){break}
                 }
             })
             .expect("start fishery");
@@ -3969,11 +4026,41 @@ impl Worker {
     // Leave/disconnect before the first extension event have no fishery
     // account, role, invitation or pending fight to clean up. After the
     // worker starts, forward EVERY input, including incoming-target cleanup.
-    pub fn push(&mut self,input:Input) {
+    pub(crate) fn started(&self)->bool{self.send.is_some()}
+    pub(crate) fn epoch(&self)->u64{self.epoch}
+    pub(crate) fn retire(&mut self,tick:u32,id:u32,joined:u64){
+        if self.send.is_none(){return}
+        if self.room(1){self.push_at(tick,Input::Disconnect(id));}
+        else if joined!=self.epoch{
+            // No new actions may enter until these retirements drain.
+            // At most the live population at the last action can qualify.
+            self.retired.push_back((tick,id));
+        }
+    }
+    pub(crate) fn room(&self,n:usize)->bool{
+        self.retired.is_empty()&&!self.saturated&&self.inputs.len()+n<=WORK_ROWS&&self.heap+(256<<10)<=WORK_HEAP
+    }
+    #[cfg(test)]
+    pub fn push(&mut self,input:Input){self.push_at(0,input);}
+    pub(crate) fn push_at(&mut self,tick:u32,input:Input) {
         if self.send.is_none(){
             if !matches!(&input,Input::Act(..)|Input::Chat(..)){return;}
             self.start();
         }
+        if matches!(&input,Input::Act(..)|Input::Chat(..)){self.epoch=self.epoch.wrapping_add(1);}
+        self.heap+=match &input{
+            Input::Chat(c)=>c.text.capacity()+c.name.capacity()+4*c.nearby.capacity(),
+            Input::Act(_,_,_,a,_)=>match a{
+                Action::Resume{token}=>token.as_ref().map_or(0,String::capacity),
+                Action::SafetyIgnore{name,..}|Action::RankingEnroll{name,..}|Action::GuildCreate{name,..}=>name.capacity(),
+                Action::Check{log,..}=>4*log.capacity(),
+                Action::Craft{part}=>part.capacity(),
+                Action::Chat{text,..}=>text.capacity(),
+                _=>0,
+            },
+            _=>0,
+        };
+        self.issued.push(tick);
         self.inputs.push(input);
     }
     // Called only after the world has copied all frames and applied flags.
@@ -3984,7 +4071,7 @@ impl Worker {
     }
     pub fn reply(&mut self) -> Option<Reply> {
         let mut r = self.receive.as_ref()?.try_recv().ok()?;
-        self.deadline = r.deadline;
+        if r.final_chunk{self.deadline=r.deadline;}
         // Keep the larger empty allocation when possible. A pending command
         // batch must never be overwritten or reordered.
         if self.inputs.is_empty() && r.input_buffer.capacity() > self.inputs.capacity() {
@@ -3994,20 +4081,53 @@ impl Worker {
     }
     pub fn flush(&mut self, tick: u32) {
         if self.send.is_none(){return;}
+        while self.inputs.len()<WORK_ROWS{
+            let Some((issued,id))=self.retired.pop_front()else{break};
+            self.push_at(issued,Input::Disconnect(id));
+        }
         if self.inputs.is_empty() && !self.deadline.is_some_and(|t| t <= tick) {
+            self.saturated=false;
             return;
         }
-        self.deadline = None;
-        self.send.as_ref().expect("started fishery")
-            .send(WorkBatch{tick,inputs:std::mem::take(&mut self.inputs),
-                recycled:std::mem::take(&mut self.recycled)})
-            .expect("fishery worker exited")
+        let batch=WorkBatch{tick,issued:std::mem::take(&mut self.issued),
+            inputs:std::mem::take(&mut self.inputs),recycled:std::mem::take(&mut self.recycled)};
+        match self.send.as_ref().unwrap().try_send(batch){
+            Ok(())=>{self.deadline=None;self.heap=0;self.saturated=false;}
+            Err(std::sync::mpsc::TrySendError::Full(batch))=>{
+                self.saturated=true;
+                self.inputs=batch.inputs;
+                self.issued=batch.issued;
+                self.recycled=batch.recycled;
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_))=>panic!("fishery worker exited"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_channel_preserves_issued_ticks_and_retirement_order(){
+        let mut w=Worker::new(1);
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        w.send=Some(tx);
+        w.push_at(100,Input::Leave(3));
+        w.flush(101);
+        w.push_at(102,Input::Leave(4));
+        w.flush(103);
+        assert!(!w.room(1));
+        w.epoch=1;
+        w.retire(104,5,0);
+        w.retire(105,6,1);
+        assert_eq!(w.retired.len(),1);
+        assert_eq!(rx.try_recv().unwrap().issued,vec![100]);
+        w.flush(106);
+        let batch=rx.try_recv().unwrap();
+        assert_eq!(batch.issued,vec![102,104]);
+        assert!(matches!(batch.inputs.as_slice(),[Input::Leave(4),Input::Disconnect(5)]));
+        assert!(w.room(1));
+    }
     #[test]
     fn untouched_worker_cleanup_never_starts_fishery(){
         let mut worker=Worker::new(0x67_31);

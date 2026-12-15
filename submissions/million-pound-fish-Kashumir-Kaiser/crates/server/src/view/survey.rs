@@ -23,8 +23,57 @@ const ABSENT:f32=-1_000_000.;
 
 #[derive(Clone,Copy,Default)]
 struct Point {id:u32,x:f32,y:f32,life:u8,born:u32}
+#[derive(Clone,Copy)]
+struct Known{slot:u32,id:u32,born:u32}
+struct MembershipList{members:Vec<Known>,_storage:crate::udp::Lease}
 #[derive(Default)]
-struct Frame {tick:Option<u32>,points:Vec<Point>,step:f32}
+struct Frame{
+    tick:Option<u32>,points:Vec<Point>,step:f32,
+    // Sorted occupied cells only. A row range is two binary searches.
+    spatial:Vec<(u32,u32)>,
+    retained:std::sync::OnceLock<crate::udp::Lease>,
+}
+impl Frame{
+    fn bytes(&self)->usize{
+        self.points.capacity()*std::mem::size_of::<Point>()+
+            self.spatial.capacity()*std::mem::size_of::<(u32,u32)>()+std::mem::size_of::<Frame>()+16
+    }
+    fn visit(&self,slot:usize,mut emit:impl FnMut(Known)){
+        let center=self.points[slot];
+        let w=Window::new(center.x,center.y,151.);
+        for row in w.ly..=w.hy{
+            let lo=(row as usize*SIDE+w.lo) as u32;
+            let hi=(row as usize*SIDE+w.hi) as u32;
+            let start=self.spatial.partition_point(|&(key,_)|key<lo);
+            let end=start+self.spatial[start..].partition_point(|&(key,_)|key<=hi);
+            for &(_,s) in &self.spatial[start..end]{
+                if s as usize==slot{continue}
+                let q=self.points[s as usize];
+                if within(q,center.x,center.y,FULL2){emit(Known{slot:s,id:q.id,born:q.born});}
+            }
+        }
+    }
+}
+#[derive(Clone,Copy)]
+enum PriorView<'a>{Shared(&'a Frame,usize),Compact(&'a [Known])}
+impl PriorView<'_>{
+    fn visit(self,mut emit:impl FnMut(Known)){
+        match self{
+            Self::Shared(frame,slot)=>frame.visit(slot,emit),
+            Self::Compact(rows)=>{for &row in rows{emit(row);}}
+        }
+    }
+    fn contains(self,target:usize,id:u32,born:u32)->bool{
+        match self{
+            Self::Shared(frame,slot)=>{
+                let center=frame.points[slot];
+                frame.points.get(target).is_some_and(|q|q.id==id&&q.born==born&&within(*q,center.x,center.y,FULL2))
+            }
+            Self::Compact(rows)=>rows.binary_search_by_key(&(target as u32),|q|q.slot)
+                .is_ok_and(|i|rows[i].id==id&&rows[i].born==born),
+        }
+    }
+}
 #[derive(Clone,Copy)]
 struct Retirement {slot:usize,id:u32}
 #[derive(Default)]
@@ -181,7 +230,10 @@ impl SurveyGrid {
         // displacement and continuous identity age into that same walk.
         // Reuse the ring slot only after the last cohort releases it.
         let mut owner=std::mem::take(&mut self.frames[self.cursor]);
-        if Arc::get_mut(&mut owner).is_none(){owner=Arc::default();}
+        if Arc::get_mut(&mut owner).is_none(){
+            owner.retained.get_or_init(||crate::udp::Lease::retained(owner.bytes()));
+            owner=Arc::default();
+        }
         let current=Arc::get_mut(&mut owner).unwrap();
         let prior=&self.frames[(self.cursor+HISTORY-1)%HISTORY];
         let continuous=prior.tick==Some(tick.wrapping_sub(1));
@@ -190,6 +242,8 @@ impl SurveyGrid {
         let cap=if same_layout{self.slot_rows.len()}else{slots.iter().copied().max().map_or(0,|s|s+1)};
         current.points.resize(cap,Point::default());
         current.points.fill(Point::default());
+        current.spatial.clear();
+        current.spatial.reserve(n);
         if !same_layout{
             self.slot_rows.resize(cap,usize::MAX);
             self.slot_rows.fill(usize::MAX);
@@ -203,6 +257,7 @@ impl SurveyGrid {
                 life=p.life.saturating_add(1);born=p.born;
             }
             current.points[slot]=Point{id,x,y,life,born};
+            current.spatial.push((keys[row],slot as u32));
             if !same_layout{self.slot_rows[slot]=row;}
             debug_assert_eq!(self.slot_rows[slot],row);
         }
@@ -295,6 +350,8 @@ impl SurveyGrid {
 pub(super) struct SurveyView {
     last:Option<u32>,
     baseline:Option<Arc<Frame>>,
+    compact:Option<MembershipList>,
+    prior_count:Option<usize>,
     proposal:Option<Arc<Frame>>,
     pub(super) phase:Option<u8>,
     // Only subjects not known at last survey, announced immediately
@@ -304,6 +361,26 @@ pub(super) struct SurveyView {
     fresh_storage:crate::udp::Lease,
 }
 impl SurveyView{
+    fn compact_old(&mut self,slot:usize){
+        let Some(old)=&self.baseline else{return};
+        // Reuse the count from the last failed reconciliation. In a
+        // dense cohort the cost comparison now takes constant time.
+        let n=self.prior_count.unwrap_or_else(||{
+            let mut n=0;
+            old.visit(slot,|_|n+=1);
+            n
+        });
+        let bytes=n*std::mem::size_of::<Known>();
+        // Keep a dense cohort shared if copying would cost more per viewer.
+        if bytes>old.bytes()/Arc::strong_count(old){return}
+        let mut storage=crate::udp::Lease::default();
+        let mut members=Vec::new();
+        if !storage.grow(bytes)||members.try_reserve_exact(n).is_err(){return}
+        old.visit(slot,|q|members.push(q));
+        members.sort_unstable_by_key(|q|q.slot);
+        self.compact=Some(MembershipList{members,_storage:storage});
+        self.baseline=None;
+    }
     // Only commit a UDP survey after its reliable transitions are either
     // queued or retained in the ordered FIFO. Roll back just this tick's
     // speculative near arrivals when the transition could not be staged.
@@ -319,6 +396,8 @@ impl SurveyView{
             }else{self.fresh.clear();}
             self.last=Some(tick);
             self.baseline=proposed;
+            self.compact=None;
+            self.prior_count=None;
         }
     }
 }
@@ -450,10 +529,15 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
     if survey{state.proposal=Some(g.frames[g.cursor].clone());}
     // A normally scheduled view uses the aligned index below. For a
     // missed publication, reconstruct exact membership from its cohort.
+    if age.is_some_and(|a|a>AGES+1){state.compact_old(slot);}
     let pinned=if age.is_some_and(|a|a>AGES){
-        let old=state.baseline.as_deref().expect("committed survey lost its frame");
-        debug_assert_eq!(old.tick,state.last);
-        Some((old,old.points[slot]))
+        if let Some(list)=state.compact.as_ref(){
+            Some(PriorView::Compact(&list.members))
+        }else{
+            let old=state.baseline.as_deref().expect("committed survey lost its frame");
+            debug_assert_eq!(old.tick,state.last);
+            Some(PriorView::Shared(old,slot))
+        }
     }else{None};
     let prior=age.filter(|&a|a<=AGES).map(|a|{
         assert!((1..=AGES).contains(&a),"live viewer missed temporal publication");
@@ -485,14 +569,16 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
             let still=current.points.get(s).is_some_and(|q|q.id==id&&q.born==birth&&within(*q,p.x,p.y,FULL2));
             if !still{left.push(id);}
         }
-        if let Some((old,center))=pinned{
-            for (s,&q) in old.points.iter().enumerate(){
-                if s==slot||q.id==0||!within(q,center.x,center.y,FULL2){continue}
-                if !current.points.get(s).is_some_and(|r|
+        if let Some(old)=pinned{
+            let mut seen=0;
+            old.visit(|q|{
+                seen+=1;
+                if !current.points.get(q.slot as usize).is_some_and(|r|
                     r.id==q.id&&r.born==q.born&&within(*r,p.x,p.y,FULL2)){
                     left.push(q.id);
                 }
-            }
+            });
+            state.prior_count=Some(seen);
         }
         if let Some((_,center,a))=prior{
             let start=a.retired.partition_point(|q|q.y<center.y-151.);
@@ -586,8 +672,7 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
                         let id=grid.ids[i];
                         let target=grid.slots[i];
                         let birth=g.frames[g.cursor].points[target].born;
-                        if pinned.is_some_and(|(old,center)|old.points.get(target).is_some_and(|q|
-                            q.id==id&&q.born==birth&&within(*q,center.x,center.y,FULL2))){continue}
+                        if pinned.is_some_and(|old|old.contains(target,id,birth)){continue}
                         if !state.fresh.get(&id).is_some_and(|&(s,_,b)|s==target&&b==birth){
                             info_rows.push(i);
                             if !survey{
@@ -661,6 +746,26 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn old_cell_lookup_and_compaction_keep_exact_identity_at_the_boundary(){
+        let mut g=SurveyGrid::new(true);
+        g.prepare(&[0,6,6,399],&[0.,150.,150.01,9999.],&[0.;4],
+            &[1,2,3,4],&[0,2,1,3],70,1);
+        let mut view=SurveyView::default();
+        view.baseline=Some(g.frames[g.cursor].clone());
+        let mut found=Vec::new();
+        view.baseline.as_ref().unwrap().visit(0,|q|found.push(q.id));
+        assert_eq!(found,vec![2]);
+        view.compact_old(0);
+        assert!(view.baseline.is_none());
+        let old=PriorView::Compact(&view.compact.as_ref().unwrap().members);
+        assert!(old.contains(2,2,70));
+        assert!(!old.contains(2,2,71)&&!old.contains(2,3,70));
+        view.finish(76,true,true);
+        assert!(view.compact.is_some());
+        view.finish(77,true,false);
+        assert!(view.compact.is_none());
+    }
     #[test]
     fn retry_keeps_previous_departures_and_rolls_back_only_unpublished_arrivals(){
         let mut state=SurveyView::default();

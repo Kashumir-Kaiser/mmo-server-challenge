@@ -66,13 +66,25 @@ The threshold profile uses the survey path. Temporary INFO indices and departed 
 
 At 22,000 viewers and 21,999 newly visible peers per viewer, the old row list and duplicate INFO storage alone required at least 18.03 GiB with eight-byte names or 25.24 GiB with sixteen-byte names. The replacement uses 272 or 408 chunks per viewer respectively. At 1,300 bytes of capacity per chunk that is 7.24 or 10.87 GiB of INFO payload capacity alone. These figures exclude queue metadata, worker scratch, staging, allocator overhead and other game state.
 
-The existing 256 MiB excess allowance and 100-tick ACK guard still apply. A second process-wide counter covers reliable backing, ring capacities, temporary body lists, burst packet staging, survey scratch and a conservative allowance for exceptional arrivals. Admission reserves capacity before growth. On shared pressure, staged bodies keep their original order and credit until they can enter the reliable queue. Newer snapshots wait for required reliable data. The sender keeps confirmed prefixes and counts memory refusals.
+The existing 256 MiB excess allowance and 100-tick ACK guard still apply. A second process-wide counter covers reliable backing, ring capacities, temporary body lists, burst packet staging, survey scratch and a conservative allowance for exceptional arrivals. Admission reserves capacity before growth. Under pressure, already assigned sequences stay fixed. Unsequenced visibility stays in survey order behind the gameplay and announcement prefix. Newer snapshots wait for required reliable data. The sender keeps confirmed prefixes and counts memory refusals.
 
 ### Control updates under memory pressure
 
 Before bulk visibility work, protect 128 bytes plus 8 KiB per live viewer and 2 MiB per worker inside the allowance. At 22,000 viewers with eight workers this withholds about 187.88 MiB. This is an admission policy. It does not allocate that many pages up front. The 19-byte HOTSPOT has fixed storage. Each UDP recipient can draw a share for queue entries, staging and packet construction. Unused credit returns on drop.
 
 If the shared reservation fails, retire pending ACKs, refresh memory readings and retry once. A second refusal records a global fault. Keep processing surveys, including due departures. Small departure transitions can use up to half a control share if ordinary space runs out. A deferred HOTSPOT occupies a fixed slot at its original event offset. Previously queued sequences, WELCOME and earlier gameplay events precede the new announcement. New visibility bodies follow it. The backlog check includes queued bytes, waiting bodies, pending control and raw events.
+
+WELCOME, the initial and periodic HOTSPOT, RESULT and REJECT request protected credit at emission and on retry. A viewer without a broadcast can claim up to 8 KiB. A reservation may combine ordinary and protected bytes. Admit earlier gameplay and controls first, then groups of at most 256 unsequenced bodies, halving a refused group until one body fits or must wait. Bulk queue growth leaves four spare entries for subsequent controls. A broadcast alone can reuse spare visibility descriptors.
+
+For 12,960 arrivals with 16-byte names, a 32-byte descriptor and 42-byte ring entry, 335,008 ordinary bytes cover a 325,008-byte visibility allocation with 10,000 left. Reusing a spare descriptor avoids the second 7,904-byte table. Four initial entries plus a replacement of 245 entries require 10,458 bytes while both allocations are live. The remaining 458 bytes fit in the ticket. This arithmetic assumes an empty queue and warm scratch.
+
+### Delayed gameplay and worker isolation
+
+One world FIFO counts heap capacity and both sides of deque growth. New delayed inputs have a 48 MiB watermark within a 64 MiB limit. Completion rows may use the remaining space. A single recipient retains the existing 512 KiB backlog policy. A global admission refusal increments the delayed input diagnostic before changing gameplay state. If memory is exhausted, new input can still be refused. This budget covers the FIFO only.
+
+USE reserves either raw space or a delayed row and evaluates once on the receipt tick. A deferred row keeps the encoded reply with the original balance. Retry processes rows in order after disconnects, checks slot, player and connection, and fences only later rows for that recipient. Worker commands retain their issuance ticks. Two queued command batches each carry at most 4,096 rows with an 8 MiB payload budget. The world uses nonblocking submission and retains a full batch for retry. While scheduling is paused, cleanup may spill one compact record per previously exposed player.
+
+The worker publishes up to four queued chunks, each limited to 256 rows and 512 KiB of frame capacity. After reserving space for a chunk, the world drains up to eight per tick and routes frames and flags separately. Only the worker waits on publication. Persistent global saturation can still delay healthy sessions.
 
 ### Streaming when packet staging fails
 
@@ -82,7 +94,11 @@ In the 4,320-arrival replay with 16-byte names, the old allocation was 512 + 122
 
 ### Recovery after a missed survey
 
-Each viewer keeps a reference to its last committed shared frame. A failed transition leaves the prior frame in place. The aligned four-tick index handles ordinary traffic. Older retries compare the pinned center and slot identities, including generation, against current positions. They reconcile exceptional near arrivals and suppress duplicate INFO for surviving players. The old frame is released after the last viewer advances or disconnects. Long stalls may retain extra publications and require a full slot scan. Persistent exhaustion can still miss deadlines. A further announcement after a full minute of uninterrupted refusal needs room to fold the earlier control into the raw FIFO.
+Each viewer keeps a reference to its last committed shared frame. A failed transition leaves the prior frame in place. The aligned four-tick index handles ordinary traffic. Older retries compare the pinned center and slot identities, including generation, against current positions. They reconcile exceptional near arrivals and suppress duplicate INFO for surviving players. The old frame is released after the last viewer advances or disconnects. A retained publication is charged once as it leaves the history ring. Look up occupied cells in the old center’s 151-unit window, then test the exact 150-unit circle. After five ticks, replace an old frame reference with sorted, funded (slot, ID, birth tick) records when these fit the viewer’s share of the frame. If credit is unavailable or copying costs more, keep the shared index.
+
+In the independent 22,000-player lattice model (149 columns, spacing 66), 541,138 indexed candidates yield the same 433,494 memberships as an integer-offset reference. This excludes binary search and publication costs. Co-location still gives 484,000,000 candidate visits for a simultaneous retry. The model measures no latency.
+
+Persistent exhaustion can still miss deadlines. A further announcement after a full minute of uninterrupted refusal needs room to fold the earlier control into the raw FIFO.
 
 ### Memory recovery
 
@@ -94,7 +110,7 @@ The `udp_storage` log includes resident and peak RSS, outside peak, validity, ro
 
 ### Demand and interpretation
 
-At the fanout barrier the server reduces per-view costs by port and reports the survey phase. Near and due far-only rows, new and retransmitted body bytes, headers, padding, datagrams, pending bytes and unrepresentable demand are separate. Sampled per-session backing estimates count private buffers. Shared slab charges appear in the process ledger. They are unsuitable for measuring process RSS. The capacity record contains cumulative offered, accepted and lost counts and peak projected debt. An interval whose near-only floor exceeds 250,000,000 bytes emits `link_insufficient` with tick, viewers, active port mask and byte deficit. Per-port equal shares are warnings. Only the aggregate lower bound proves insufficient capacity.
+At the fanout barrier the server reduces per-view costs by port and reports the survey phase. A held viewer with no plan contributes zero packets and one missed snapshot. The pressure stream records planned, attempted and accepted datagrams separately. A terminal failure counts as an attempt. The cumulative accepted total advances on sender confirmation, which can follow the originating tick for a queued batch. Near and due far-only rows, new and retransmitted body bytes, headers, padding, datagrams, pending bytes and unrepresentable demand are separate. Sampled per-session backing estimates count private buffers. Shared slab charges appear in the process ledger. They are unsuitable for measuring process RSS. The capacity record contains cumulative offered, accepted and lost counts and peak projected debt. An interval whose near-only floor exceeds 250,000,000 bytes emits `link_insufficient` with tick, viewers, active port mask and byte deficit. Per-port equal shares are warnings. Only the aggregate lower bound proves insufficient capacity.
 
 ### Local send timing
 

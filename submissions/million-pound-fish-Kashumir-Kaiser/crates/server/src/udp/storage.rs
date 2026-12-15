@@ -11,6 +11,14 @@ static OUTSIDE_PEAK:AtomicUsize=AtomicUsize::new(0);
 #[derive(Default)]
 pub(crate) struct Lease(usize);
 impl Lease{
+    // A mandatory history slot already exists when it falls out of the
+    // five-frame ring. Transfer its accounting from ordinary world RSS
+    // exactly once. This is not permission to allocate another buffer.
+    pub(crate) fn retained(n:usize)->Self{
+        let old=LIVE_BYTES.fetch_add(n,Ordering::AcqRel);
+        PEAK_BYTES.fetch_max(old+n,Ordering::Relaxed);
+        Self(n)
+    }
     pub(crate) fn grow(&mut self,n:usize)->bool{self.claim(n,false)}
     pub(crate) fn scratch(&mut self,n:usize)->bool{
         self.grow(n)||(self.0+n<=512*1024&&self.claim(n,true))
@@ -35,8 +43,9 @@ impl Lease{
     }
     fn fund(&mut self,n:usize,ticket:&mut Lease)->bool{
         if self.grow(n){return true}
-        if ticket.0<n{return false}
-        ticket.transfer(self,n);
+        let protected=n.min(ticket.0);
+        if protected==0||!self.grow(n-protected){return false}
+        ticket.transfer(self,protected);
         true
     }
     fn transfer(&mut self,to:&mut Self,n:usize){
@@ -279,6 +288,19 @@ impl Visibility{
 }
 
 impl QuietTx{
+    pub(crate) fn control_emitted(&mut self){
+        self.pending_control=true;
+        self.invalidate();
+    }
+    fn control_ticket(&self,bcast:&Broadcast,priority:bool)->Lease{
+        let mut ticket=bcast.ticket();
+        if ticket.0==0&&(bcast.present||self.pending_control||self.fixed.is_some()||priority){
+            for bytes in [CONTROL_SHARE,2048,512]{
+                if ticket.claim(bytes,true){break}
+            }
+        }
+        ticket
+    }
     // Allocating a replacement may temporarily keep both buffers alive.
     // A cleared buffer keeps its lease until it is dropped or transferred.
     pub(crate) fn reserve_raw(&mut self,events:&mut Vec<u8>,extra:usize,priority:bool)->bool{
@@ -337,12 +359,22 @@ impl QuietTx{
 
 fn prepare_parts(events:&mut Vec<u8>,mut vis:Visibility,bcast:&Broadcast,rel:&[u8],
     options:&UdpTuning,ticket:&mut Lease,quiet:&mut QuietTx)->Option<(Vec<Body>,usize,Lease)>{
+    quiet.prefix=0;
     if vis.failed{return None}
     if events.is_empty()&&!bcast.present&&quiet.fixed.is_none()&&rel.is_empty(){
         let n=vis.bodies.len();
         return Some((vis.bodies,n,vis.storage))
     }
-    let split=if bcast.present{quiet.before_visibility.unwrap_or(events.len())}else{events.len()};
+    // Reuse slack in the survey descriptor allocation for the control
+    // prefix. No duplicate descriptor table is needed for a broadcast.
+    if events.is_empty()&&quiet.fixed.is_none()&&bcast.present&&rel.is_empty()
+        &&vis.bodies.len()<vis.bodies.capacity(){
+        vis.bodies.insert(0,Body::copy(&bcast.frame,BodyMode::Inline));
+        quiet.prefix=1;
+        let count=vis.bodies.len();
+        return Some((vis.bodies,count,vis.storage))
+    }
+    let split=quiet.before_visibility.unwrap_or(events.len());
     let cut=quiet.fixed.map_or(split,|p|p.0);
     let mut count=vis.bodies.len()+usize::from(bcast.present)+usize::from(quiet.fixed.is_some());
     let mut event_chunks=0;
@@ -380,6 +412,7 @@ fn prepare_parts(events:&mut Vec<u8>,mut vis:Visibility,bcast:&Broadcast,rel:&[u
     // Prior queued and gameplay frames (including WELCOME) always lead.
     // Sequence the new announcement before this publication's INFO/LEAVE.
     if bcast.present{parts.push(Body::copy(&bcast.frame,BodyMode::Inline));}
+    quiet.prefix=parts.len();
     if !transfer&&split<events.len(){split_bodies(&events[split..],options.rel_body,&mut vis.storage,|b|parts.push(b));}
     parts.append(&mut vis.bodies);
     let event_count=parts.len();
@@ -492,7 +525,7 @@ mod storage_tests{
                 let (parts,events,stage)=prepare_parts(&mut Vec::new(),Visibility::default(),
                     &plan,&[],&tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
                 let mut st=s.st.lock().unwrap();
-                assert_eq!(st.submit_ordered(Waiting{parts,events,stage},1200,&mut ticket),Ok(true));
+                assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:1},1200,&mut ticket),Ok(true));
                 assert_eq!(st.out.len(),1);
                 assert_eq!(st.out.iter().next().unwrap().2.bytes(),&frame);
                 let mut packet=Lease::default();
@@ -506,6 +539,97 @@ mod storage_tests{
             drop(peers);drop(plan);
             assert_eq!(LIVE_BYTES.load(Ordering::Acquire),base);
         }
+        // No broadcast and no ordinary credit. First force complete
+        // refusal, then restore only protected capacity and retry.
+        for (len,op) in [(17,tide::proto::S_RESULT),(28,tide::proto::S_WELCOME),(5,tide::proto::S_REJECT)]{
+            protect_control(1,1);
+            LIMIT_BYTES.store(base+control_space(1,1)+256,Ordering::Release);
+            let mut quiet=QuietTx::default();
+            let mut raw=Vec::new();
+            assert!(quiet.begin_raw(&mut raw));
+            raw.resize(len,0);
+            raw[0]=(len-2) as u8;raw[2]=op;
+            if op==tide::proto::S_WELCOME{raw.extend_from_slice(&frame);}
+            let expected=raw.clone();
+            quiet.control_emitted();
+            let plan=Broadcast::default();
+            LIMIT_BYTES.store(base+quiet.raw.0,Ordering::Release);
+            let mut ticket=quiet.control_ticket(&plan,false);
+            assert!(prepare_parts(&mut raw,Visibility::default(),&plan,&[],&tuning(),
+                &mut ticket,&mut quiet).is_none());
+            assert!(quiet.pending_control&&raw==expected);
+            LIMIT_BYTES.store(base+quiet.raw.0+control_space(1,1),Ordering::Release);
+            let mut ticket=quiet.control_ticket(&plan,false);
+            let (parts,events,stage)=prepare_parts(&mut raw,Visibility::default(),&plan,&[],
+                &tuning(),&mut ticket,&mut quiet).unwrap();
+            let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
+            assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:quiet.prefix},1201,&mut ticket),Ok(true));
+            assert_eq!(st.out.at_index(0).2.bytes(),expected.as_slice());
+        }
+        assert_eq!(LIVE_BYTES.load(Ordering::Acquire),base);
+        protect_control(1,1);
+        LIMIT_BYTES.store(base+control_space(1,1)+2096,Ordering::Release);
+        {
+            let plan=admit_broadcast(&frame,1).unwrap();
+            let mut ticket=plan.ticket();
+            let mut ring=Lease::default();
+            assert!(ring.fund(10122,&mut ticket));
+            assert_eq!(ring.0,10122);
+        }
+        protect_control(1,1);
+        LIMIT_BYTES.store(base+control_space(1,1)+335008,Ordering::Release);
+        {
+            let plan=admit_broadcast(&frame,1).unwrap();
+            let mut quiet=QuietTx::default();
+            let mut ticket=quiet.control_ticket(&plan,false);
+            let (parts,events,stage)=prepare_parts(&mut Vec::new(),wave(12960,16),&plan,&[],
+                &tuning(),&mut ticket,&mut quiet).unwrap();
+            let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
+            assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:quiet.prefix},1200,&mut ticket),Ok(true));
+            assert_eq!(st.out.at_index(0).2.bytes(),frame.as_slice());
+            assert_eq!(st.out.len(),241);
+            assert_eq!(st.next_seq,242);
+        }
+        assert_eq!(LIVE_BYTES.load(Ordering::Acquire),base);
+        protect_control(1,1);
+        // Force a prefix-only admission. A later RESULT must fit the
+        // pre-reserved ring without consuming or renumbering the INFO.
+        LIMIT_BYTES.store(base+control_space(1,1)+335008,Ordering::Release);
+        {
+            let plan=admit_broadcast(&frame,1).unwrap();
+            let mut quiet=QuietTx::default();
+            let mut ticket=plan.ticket();
+            let (parts,events,stage)=prepare_parts(&mut Vec::new(),wave(12960,16),&plan,&[],
+                &tuning(),&mut ticket,&mut quiet).unwrap();
+            ticket.resize_down(200);
+            LIMIT_BYTES.store(LIVE_BYTES.load(Ordering::Acquire),Ordering::Release);
+            let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
+            assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:quiet.prefix},1200,&mut ticket),Ok(false));
+            assert_eq!(st.out.len(),1);
+            assert_eq!(st.out.at_index(0).2.bytes(),frame.as_slice());
+            let mut raw=vec![0;17];raw[0]=15;raw[2]=tide::proto::S_RESULT;
+            quiet.control_emitted();
+            let absent=Broadcast::default();
+            LIMIT_BYTES.store(LIVE_BYTES.load(Ordering::Acquire)+512,Ordering::Release);
+            let mut retry=quiet.control_ticket(&absent,false);
+            let (parts,events,stage)=prepare_parts(&mut raw,Visibility::default(),&absent,&[],
+                &tuning(),&mut retry,&mut quiet).unwrap();
+            // Leave just the preallocated queue positions available.
+            retry.resize_down(0);
+            assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:quiet.prefix},1201,&mut retry),Ok(false));
+            assert_eq!(st.out.len(),2);
+            assert_eq!(st.out.at_index(1).2.bytes(),raw.as_slice());
+            LIMIT_BYTES.store(base+control_space(1,1)+400000,Ordering::Release);
+            let empty=Waiting{parts:Vec::new(),events:0,stage:Lease::default(),prefix:0};
+            assert_eq!(st.submit_ordered(empty,1202,&mut retry),Ok(true));
+            assert!(st.waiting.is_empty());
+            assert_eq!(st.out.len(),242);
+            for (i,(seq,_,body)) in st.out.iter().enumerate(){
+                assert_eq!(seq,i as u32+1);
+                if i>=2{assert_eq!(body.bytes()[2],S_INFO);}
+            }
+        }
+        assert_eq!(LIVE_BYTES.load(Ordering::Acquire),base);
         protect_control(1,1);
         LIMIT_BYTES.store(base+control_space(1,1)+108*1024,Ordering::Release);
         {
@@ -514,7 +638,7 @@ mod storage_tests{
             let (parts,events,stage)=prepare_parts(&mut Vec::new(),wave(4320,16),&plan,&[],
                 &tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
             let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
-            assert_eq!(st.submit_ordered(Waiting{parts,events,stage},1200,&mut ticket),Ok(true));
+            assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:1},1200,&mut ticket),Ok(true));
             assert_eq!(st.out.len(),81);
             assert!(!Lease::default().fund(186104,&mut ticket));
             let mut buf=[0u8;DGRAM_MAX];

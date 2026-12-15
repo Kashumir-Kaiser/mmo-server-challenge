@@ -48,6 +48,9 @@ pub struct Player {
 pub(crate) struct PlayerCold {
     pub(crate) name:String,
     shared:Peer,
+    conn:u32,
+    joined:u32,
+    fish_epoch:u64,
     use_total:u64,
     last_use:Option<u32>,
     chat_attempt:Option<u32>,
@@ -822,6 +825,70 @@ impl PendingHandshakes{
     }
 }
 
+// One simulation-owned FIFO. A blocked row fences only subsequent rows
+// for the same live generation. Payload and deque replacement are bounded.
+const DELAY_LIMIT:usize=64<<20;
+const INPUT_LIMIT:usize=48<<20;
+enum Delayed{
+    Input(CMsg),
+    Core([u8;17],usize),
+    Frame(Vec<u8>),
+    Flags(u8,bool,bool,bool),
+}
+impl Delayed{
+    fn heap(&self)->usize{
+        match self{
+            Self::Frame(v)|Self::Input(CMsg::Game(v))=>v.capacity(),
+            Self::Input(CMsg::Hello{name})=>name.capacity(),
+            _=>0,
+        }
+    }
+}
+struct PendingRow{slot:usize,id:u32,conn:u32,tick:u32,item:Delayed}
+#[derive(Default)]
+struct PendingWork{
+    rows:std::collections::VecDeque<PendingRow>,
+    refused:u64,
+    heap:usize,
+}
+impl PendingWork{
+    fn reserve(&mut self,count:usize,heap:usize,limit:usize)->bool{
+        let stride=std::mem::size_of::<PendingRow>();
+        let old=self.rows.capacity();
+        let needed=self.rows.len()+count;
+        let bytes=self.heap.saturating_add(heap);
+        if needed<=old{return bytes.saturating_add(old*stride)<=limit}
+        // Account for old and replacement simultaneously. Do not allow a
+        // new request to spend the capacity reserved for completion rows.
+        let target=needed.max((old*2).min(old+4096)).max(64);
+        if bytes.saturating_add((old+target)*stride)>limit{return false}
+        self.rows.try_reserve_exact(target-self.rows.len()).is_ok()
+    }
+    fn push(&mut self,view:&mut View,row:PendingRow){
+        debug_assert!(self.rows.len()<self.rows.capacity());
+        let cost=row.item.heap();
+        self.heap+=cost;
+        view.held_bytes+=cost+std::mem::size_of::<PendingRow>();
+        self.rows.push_back(row);
+        debug_assert!(self.heap+self.rows.capacity()*std::mem::size_of::<PendingRow>()<=DELAY_LIMIT);
+    }
+}
+fn use_response(c:&mut PlayerCold,rng:&mut SplitMix64,tick:u32,seq:u32)->([u8;17],usize){
+    let mut bytes=[0;17];
+    if c.last_use.is_some_and(|last|tick.wrapping_sub(last)<core().use_.cooldown_ticks){
+        bytes[..5].copy_from_slice(&[3,0,S_REJECT,C_USE,15]);
+        return (bytes,5)
+    }
+    c.last_use=Some(tick);
+    let idx=core().roll(rng.f64());
+    c.use_total+=core().use_.outcomes[idx].reward;
+    bytes[0]=15;bytes[2]=S_RESULT;
+    bytes[3..7].copy_from_slice(&seq.to_le_bytes());
+    bytes[7..9].copy_from_slice(&(idx as u16).to_le_bytes());
+    bytes[9..].copy_from_slice(&c.use_total.to_le_bytes());
+    (bytes,17)
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
@@ -845,8 +912,7 @@ pub struct World {
     grid: Grid,
     fish: Worker,
     fish_event_move:bool,
-    held_reply:Option<crate::fish::Reply>,
-    held_input:std::collections::VecDeque<(usize,u32,CMsg,usize)>,
+    delayed:PendingWork,
     chat_ingress:crate::chat::Ingress,
     players: Vec<Option<Player>>,
     cold:Vec<Option<PlayerCold>>,
@@ -954,8 +1020,7 @@ impl World {
                     .as_nanos() as u64,
             ),
             fish_event_move,
-            held_reply:None,
-            held_input:Default::default(),
+            delayed:PendingWork::default(),
             chat_ingress:Default::default(),
             players: vec![],
             cold:vec![],
@@ -1012,6 +1077,7 @@ impl World {
         self.conn.insert(conn, slot);
         self.ids.insert(id, slot);
         if let Some(live)=self.live_slots.as_mut(){live.set(slot,true);}
+        self.views[slot].quiet_tx.control_emitted();
         let out = &mut self.views[slot].events;
         let i = begin(out, S_WELCOME);
         out.u32(id).u32(self.tick).f32(x).f32(y).str(&name);
@@ -1028,7 +1094,7 @@ impl World {
         }else if self.adaptive_port{
             if let Peer::Udp(session)=&peer{self.port_phase.join(slot,session.sock);}
         }
-        self.cold[slot]=Some(PlayerCold{name,shared:peer,use_total:0,last_use:None,chat_attempt:None});
+        self.cold[slot]=Some(PlayerCold{name,shared:peer,conn,joined:self.tick,fish_epoch:self.fish.epoch(),use_total:0,last_use:None,chat_attempt:None});
         self.players[slot] = Some(Player {
             id,
             x,
@@ -1061,7 +1127,7 @@ impl World {
                     self.motion_tiles.clear(slot);
                     if let Some(spatial)=self.spatial_index.as_mut(){spatial.close(slot);}
                     let p = self.players[slot].take().unwrap();
-                    self.cold[slot].take().expect("live cold row");
+                    let cold=self.cold[slot].take().expect("live cold row");
                     self.remove_spawn_position(slot);
                     if self.port_phase.contains(slot){
                         self.port_phase.close(slot,self.views[slot].port_work_contributions());
@@ -1069,7 +1135,7 @@ impl World {
                     self.survey_phases.close(slot);
                     self.ids.remove(&p.id);
                     self.grid.survey_retire(p.id,slot,self.tick);
-                    self.fish.push(Input::Disconnect(p.id));
+                    self.fish.retire(self.tick,p.id,cold.fish_epoch);
                     self.views[slot] = View::default();
                     if let Some(live)=self.live_slots.as_mut(){live.set(slot,false);}
                     self.free.push(slot);
@@ -1092,36 +1158,89 @@ impl World {
     fn update_spawn_position(&mut self,slot:usize,x:f32,y:f32){self.current.update(slot,x,y);}
     fn remove_spawn_position(&mut self,slot:usize){self.current.remove(slot);}
     fn retry_inputs(&mut self){
-        if self.held_input.is_empty(){return}
-        for &(slot,_,_,_) in &self.held_input{self.views[slot].held_bytes=0;}
-        for _ in 0..self.held_input.len(){
-            let (slot,id,msg,_)=self.held_input.pop_front().unwrap();
-            if self.players[slot].as_ref().is_some_and(|p|p.id==id){self.handle(slot,msg);}
+        if self.delayed.rows.is_empty(){return}
+        for row in &self.delayed.rows{self.views[row.slot].held_bytes=0;}
+        for _ in 0..self.delayed.rows.len(){
+            let row=self.delayed.rows.pop_front().unwrap();
+            self.delayed.heap-=row.item.heap();
+            let slot=row.slot;
+            if !self.players[slot].as_ref().is_some_and(|p|p.id==row.id)
+                ||!self.cold[slot].as_ref().is_some_and(|c|c.conn==row.conn){continue}
+            self.dispatch(slot,row.tick,row.item,true);
+        }
+        if self.delayed.rows.is_empty()&&self.delayed.rows.capacity()>4096{
+            self.delayed.rows=Default::default();
         }
     }
-    fn handle(&mut self, slot: usize, msg: CMsg) {
-        let p = self.players[slot].as_mut().unwrap();
-        let view=&mut self.views[slot];
-        let extra=match &msg{
-            CMsg::Use{..}=>17,
-            CMsg::Hello{..}|CMsg::Layer{..}=>5,
+    fn handle(&mut self,slot:usize,msg:CMsg){
+        self.dispatch(slot,self.tick,Delayed::Input(msg),false);
+    }
+    fn dispatch(&mut self,slot:usize,received:u32,mut item:Delayed,retrying:bool){
+        let p=self.players[slot].as_ref().unwrap();
+        let v=&mut self.views[slot];
+        let c=self.cold[slot].as_mut().unwrap();
+        let extra=match &item{
+            Delayed::Input(CMsg::Use{..})=>17,
+            Delayed::Input(CMsg::Hello{..}|CMsg::Layer{..})=>5,
             #[cfg(feature="devtools")]
-            CMsg::Game(_)=>256,
+            Delayed::Input(CMsg::Game(_))=>256,
+            Delayed::Frame(bytes)=>bytes.len(),
+            Delayed::Core(_,n)=>*n,
             _=>0,
         };
-        if view.held_bytes!=0||(extra!=0&&!view.quiet_tx.reserve_raw(&mut view.events,extra,true)){
-            // Keep the original decoded input before any gameplay mutation.
-            // An ID check excludes a later connection reusing the slot.
-            let n=std::mem::size_of::<(usize,u32,CMsg,usize)>()+match &msg{
-                CMsg::Game(data)=>data.capacity(),CMsg::Hello{name}=>name.capacity(),_=>0,
-            };
-            if view.held_bytes.saturating_add(n)>crate::net::MAX_BACKLOG{
-                self.cold[slot].as_ref().unwrap().shared.kill();
+        let input=matches!(item,Delayed::Input(_));
+        let worker_slots=match &item{
+            Delayed::Input(CMsg::Game(_))=>2,
+            Delayed::Input(CMsg::Layer{..})=>1,
+            Delayed::Input(CMsg::Move{..}) if p.armed||p.role!=0=>1,
+            _=>0,
+        };
+        let ready=v.held_bytes==0&&(worker_slots==0||self.fish.room(worker_slots));
+        if ready&&self.fish_event_move{
+            if let Delayed::Frame(frame)=&mut item{
+                if v.quiet_tx.take_reply(&mut v.events,frame){return}
+            }
+        }
+        if !ready||(extra!=0&&!v.quiet_tx.reserve_raw(&mut v.events,extra,true)){
+            let n=item.heap()+std::mem::size_of::<PendingRow>();
+            if v.held_bytes.saturating_add(n)>crate::net::MAX_BACKLOG{
+                c.shared.kill();return
+            }
+            // Inputs can enter only with space for their output. If raw
+            // credit is unavailable freeze the result in the charged row.
+            if !self.delayed.reserve(1,item.heap(),if input&&!retrying{INPUT_LIMIT}else{DELAY_LIMIT}){
+                // A completion was prefunded before dequeue. A retry
+                // just released its own row. Only new input can hit this.
+                debug_assert!(input&&!retrying);
+                self.delayed.refused=self.delayed.refused.saturating_add(1);
                 return
             }
-            view.held_bytes+=n;
-            self.held_input.push_back((slot,p.id,msg,n));
+            if let Delayed::Input(CMsg::Use{seq})=&item{
+                let (bytes,n)=use_response(c,&mut self.rng,received,*seq);
+                item=Delayed::Core(bytes,n);
+            }
+            self.delayed.push(v,PendingRow{slot,id:p.id,conn:c.conn,tick:received,item});
             return
+        }
+        match item{
+            Delayed::Input(msg)=>self.apply_input(slot,msg,received),
+            Delayed::Core(bytes,n)=>{
+                v.quiet_tx.control_emitted();
+                v.events.extend_from_slice(&bytes[..n]);
+            }
+            Delayed::Frame(mut frame)=>append_fish_frame(&mut v.events,&mut frame,
+                self.fish_event_move&&matches!(&c.shared,Peer::Tcp(_))),
+            Delayed::Flags(role,boat,deep,ferry)=>{
+                let p=self.players[slot].as_mut().unwrap();
+                p.role=role;p.boat=boat;p.deep=deep;p.ferry=ferry;
+            }
+        }
+    }
+    fn apply_input(&mut self,slot:usize,msg:CMsg,received:u32){
+        let p=self.players[slot].as_mut().unwrap();
+        let view=&mut self.views[slot];
+        if matches!(&msg,CMsg::Use{..}|CMsg::Hello{..}|CMsg::Layer{..}){
+            view.quiet_tx.control_emitted();
         }
         let out=&mut view.events;
         match msg {
@@ -1142,24 +1261,14 @@ impl World {
                 if wake||!self.sim_iteration.indexed(){self.movers.set(slot,p.dir!=(0.,0.));}
                 p.seq = seq;
                 if (p.armed||p.role!=0) && p.dir != (0., 0.) {
-                    self.fish.push(Input::Leave(p.id));
+                    self.fish.push_at(received,Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0
                 }
             }
             CMsg::Use { seq } => {
-                let c=self.cold[slot].as_mut().unwrap();
-                if c.last_use
-                    .is_some_and(|last| self.tick.wrapping_sub(last) < core().use_.cooldown_ticks)
-                {
-                    return reject(out, C_USE, 15);
-                }
-                c.last_use = Some(self.tick);
-                let idx = core().roll(self.rng.f64());
-                c.use_total += core().use_.outcomes[idx].reward;
-                let i = begin(out, S_RESULT);
-                out.u32(seq).u16(idx as u16).u64(c.use_total);
-                end(out, i);
+                let (bytes,n)=use_response(self.cold[slot].as_mut().unwrap(),&mut self.rng,received,seq);
+                out.extend_from_slice(&bytes[..n]);
             }
             CMsg::Layer { layer, .. } => {
                 if layer >= 4 || !self.map.allowed_at(p.x, p.y, layer) {
@@ -1169,7 +1278,7 @@ impl World {
                     return reject(out, C_LAYER, 17);
                 }
                 if p.layer != layer {
-                    self.fish.push(Input::Leave(p.id));
+                    self.fish.push_at(received,Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0;
                     p.layer = layer;
@@ -1193,7 +1302,7 @@ impl World {
                     let nearby=if channel==crate::chat::Channel::Local{
                         self.grid.chat_near(&self.players,id,place.x,place.y,place.layer)
                     }else{Vec::new()};
-                    self.fish.push(Input::Chat(crate::chat::Submission{sender:id,name,channel,party,request,text,nearby}));
+                    self.fish.push_at(received,Input::Chat(crate::chat::Submission{sender:id,name,channel,party,request,text,nearby}));
                     return;
                 }
                 #[cfg(feature="devtools")]
@@ -1230,12 +1339,12 @@ impl World {
                         end(out,i);return;
                     }
                     // This is deliberately compiled out of scored builds.
-                    self.fish.push(Input::Leave(id));
+                    self.fish.push_at(received,Input::Leave(id));
                     p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
                     self.terrain_cache[slot]=crate::movement::NO_CELL;
                     self.motion_tiles.clear(slot);
                     self.movers.remove(slot);
-                    self.fish.push(Input::Act(id,p.place(),None,action,false));
+                    self.fish.push_at(received,Input::Act(id,p.place(),None,action,false));
                     self.update_spawn_position(slot,x,y);
                     return;
                 }
@@ -1258,11 +1367,16 @@ impl World {
                 let shoal = place.layer!=2 && matches!(&action,
                     crate::fish::Action::Cast | crate::fish::Action::CastAccess{boss:None,species:None,window:None,..})
                     && (place.x - self.big.x as f32).hypot(place.y - self.big.y as f32) <= 200.;
-                self.fish.push(Input::Act(id, place, target, action, shoal));
+                self.fish.push_at(received,Input::Act(id, place, target, action, shoal));
             }
             CMsg::Hello { .. } => reject(out, C_HELLO, 1),
             CMsg::Ext => {}
         }
+    }
+    fn reply_slot(&self,id:u32,published:u32)->Option<usize>{
+        let slot=self.ids.get(&id)?;
+        let joined=self.cold[slot].as_ref()?.joined;
+        (published.wrapping_sub(joined)<(1<<31)).then_some(slot)
     }
     fn simulate(&mut self) {
         if self.tick % 20 == 0 {
@@ -1380,43 +1494,24 @@ impl World {
             self.big.seek((self.tick / 1200) as u64, &self.map);
             hotspot(&mut self.broadcast, self.tick, &self.big)
         }
-        while let Some(mut reply)=self.held_reply.take().or_else(||self.fish.reply()){
-            let mut blocked=std::collections::HashSet::new();
-            let mut first_blocked=usize::MAX;
-            for (index,(id,frame)) in reply.frames.iter_mut().enumerate(){
-                if let Some(slot)=self.ids.get(id){
-                    if !blocked.is_empty()&&blocked.contains(id){continue}
-                    let v=&mut self.views[slot];
-                    if self.fish_event_move&&v.quiet_tx.take_reply(&mut v.events,frame){continue}
-                    if !v.quiet_tx.reserve_raw(&mut v.events,frame.len(),true){
-                        first_blocked=first_blocked.min(index);
-                        blocked.insert(*id);
-                        continue
-                    }
-                    append_fish_frame(&mut v.events,frame,self.fish_event_move&&matches!(
-                        &self.cold[slot].as_ref().unwrap().shared,Peer::Tcp(_)));
-                }
-                if !blocked.is_empty(){frame.clear();}
-            }
-            for &(id,role,boat,deep,ferry) in &reply.players {
-                if !blocked.is_empty()&&blocked.contains(&id){continue}
-                if let Some(slot) = self.ids.get(&id) {
-                    let p = self.players[slot].as_mut().unwrap();
-                    p.role = role;
-                    p.boat = boat;
-                    p.deep = deep;
-                    p.ferry = ferry
+        // Reserve room for one bounded completion before removing it
+        // from the channel. Never wait for command space on this thread.
+        for _ in 0..crate::fish::REPLY_DRAIN{
+            if !self.fish.started()||!self.delayed.reserve(crate::fish::REPLY_ROWS,
+                crate::fish::REPLY_BYTES,DELAY_LIMIT){break}
+            let Some(mut reply)=self.fish.reply()else{break};
+            let published=reply.tick;
+            for (id,frame) in &mut reply.frames{
+                if let Some(slot)=self.reply_slot(*id,published){
+                    self.dispatch(slot,published,Delayed::Frame(std::mem::take(frame)),false);
                 }
             }
-            if !blocked.is_empty(){
-                reply.frames.drain(..first_blocked);
-                reply.frames.retain(|(id,frame)|blocked.contains(id)&&!frame.is_empty());
-                reply.players.retain(|(id,_,_,_,_)|blocked.contains(id));
-                self.held_reply=Some(reply);
-                break
+            for &(id,role,boat,deep,ferry) in &reply.players{
+                if let Some(slot)=self.reply_slot(id,published){
+                    self.dispatch(slot,published,Delayed::Flags(role,boat,deep,ferry),false);
+                }
             }
             self.fish.recycle_reply(reply);
-            // Extension replies never write player positions or layers.
         }
         self.fish.flush(self.tick);
     }
@@ -1733,7 +1828,6 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     let (mut candidates, mut bytes) = (0, 0);
     while !crate::training::requested() {
         let start = Instant::now();
-        w.retry_inputs();
         let mut input_events=0;
         for (io,batches) in ios.iter().zip(&mut inbox_batches) {
             io.inbox.lock().unwrap().take(&mut scratch,batches);
@@ -1743,6 +1837,12 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 input_events+=batch.len();
                 for ev in batch.drain(..){w.event(ev);}
             }
+        }
+        // Process closes and generation changes before retrying older work.
+        w.retry_inputs();
+        if w.tick%20==0&&w.delayed.refused!=0{
+            eprintln!("delayed_input tick={} refused={} queued={} payload={}",w.tick,
+                std::mem::take(&mut w.delayed.refused),w.delayed.rows.len(),w.delayed.heap);
         }
         let input_done = Instant::now();
         w.current.input_events=input_events;
@@ -3453,6 +3553,55 @@ mod tests {
                 assert_eq!(w.broadcast,expected);
             }
         }
+    }
+
+    #[test]
+    fn delayed_results_use_receipt_ticks_and_keep_separate_recipient_order(){
+        let mut direct=World::new(73,TerrainMap::open());
+        let mut deferred=World::new(73,TerrainMap::open());
+        for w in [&mut direct,&mut deferred]{
+            for conn in 1..=2{
+                let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+                w.join(conn,peer,format!("Test{conn}"));
+                w.views[conn as usize-1].events.clear();
+            }
+            w.rng=SplitMix64(73);
+        }
+        deferred.views[0].held_bytes=1;
+        for (tick,seq) in [(100,1),(119,2),(120,3)]{
+            for w in [&mut direct,&mut deferred]{
+                w.tick=tick;
+                w.handle(0,CMsg::Use{seq});
+            }
+        }
+        assert_eq!(direct.views[0].events.len(),17+5+17);
+        assert!(deferred.views[0].events.is_empty());
+        let balance=direct.cold[0].as_ref().unwrap().use_total;
+        assert_eq!(deferred.cold[0].as_ref().unwrap().use_total,balance);
+        for slot in 0..2{
+            deferred.dispatch(slot,120,Delayed::Frame(vec![1,0,0xb1]),false);
+            deferred.dispatch(slot,120,Delayed::Flags(2,true,true,false),false);
+        }
+        assert_eq!(deferred.players[0].as_ref().unwrap().role,0);
+        assert_eq!(deferred.players[1].as_ref().unwrap().role,2);
+        assert_eq!(deferred.views[1].events,[1,0,0xb1]);
+        deferred.tick=125;
+        deferred.retry_inputs();
+        direct.views[0].events.extend_from_slice(&[1,0,0xb1]);
+        assert_eq!(direct.views[0].events,deferred.views[0].events);
+        assert_eq!(deferred.players[0].as_ref().unwrap().role,2);
+        assert_eq!(deferred.cold[0].as_ref().unwrap().use_total,balance);
+        assert_eq!(direct.rng.0,deferred.rng.0);
+        assert!(deferred.delayed.rows.is_empty());
+        deferred.views[0].held_bytes=1;
+        deferred.dispatch(0,125,Delayed::Flags(3,false,false,false),false);
+        deferred.event(NetEv::Close{conn:1});
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        deferred.join(3,peer,"New".into());
+        deferred.retry_inputs();
+        assert_eq!(deferred.players[0].as_ref().unwrap().role,0);
+        assert_eq!(deferred.delayed.heap,0);
+        assert!(!deferred.delayed.reserve(1,DELAY_LIMIT,DELAY_LIMIT));
     }
 
     #[test]

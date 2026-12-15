@@ -882,6 +882,7 @@ const QUIET_EMPTY:u32=u32::MAX;
 #[derive(Default)]
 pub(crate) struct QuietTx {
     pending_control:bool,
+    prefix:usize,
     metered:bool,
     raw:Lease,
     pub(crate) before_visibility:Option<usize>,
@@ -3847,7 +3848,10 @@ fn retry_plain(row:&Out,sources:Option<&scatter::InlineSources>,
     }
     result.drops=n-result.accepted;
     if matches!(&row.receipt,Some(Receipt::Single(..))){
-        if result.drops==0{row.accepted();}else{MISSED.fetch_add(1,Ordering::Relaxed);}
+        if result.drops==0{row.accepted();}else{
+            if let Some(Receipt::Single(s,_))=&row.receipt{accepted_packets(s,result.accepted);}
+            MISSED.fetch_add(1,Ordering::Relaxed);
+        }
     }
     result
 }
@@ -4887,7 +4891,10 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
                     Err(e) if retry<4&&matches!(e.kind(),ErrorKind::WouldBlock|ErrorKind::Interrupted)=>{
                         retry+=1;std::thread::yield_now();
                     }
-                    _=>{all=false;dropped+=o.segment_count()-pos;break}
+                    _=>{
+                        if let Some(Receipt::Single(s,_))=&o.receipt{accepted_packets(s,pos);}
+                        all=false;dropped+=o.segment_count()-pos;break
+                    }
                 }
             }
             if !all{break}
@@ -5426,10 +5433,7 @@ pub(crate) fn send_tick(
     let cached=if !measure&&!quiet.pending_control&&quiet_mode!=QuietMode::Off&&events.is_empty()&&!visibility.failed&&visibility.bytes==0&&!bcast.present&&rel.is_empty(){
         quiet.resume(tick,||s.mailbox.rx.peer_ack.load(Ordering::Acquire))
     }else{None};
-    let mut ticket=bcast.ticket();
-    if bcast.blocked||((quiet.pending_control||visibility.priority)&&!bcast.present){
-        if !ticket.claim(CONTROL_SHARE,true){ticket.claim(512,true);}
-    }
+    let mut ticket=quiet.control_ticket(bcast,visibility.priority);
     let mut packet_storage=Lease::default();
     let mut hold=false;
     let (mut st,skip,next_wait,hdr,observed_ack)=if let Some(next)=cached{
@@ -5468,18 +5472,18 @@ pub(crate) fn send_tick(
         let staged_visibility=visibility.bytes!=0;
         let visibility=if incomplete{Visibility::default()}else{visibility};
         let mut parts=prepare_parts(events,visibility,bcast,rel,&options,&mut ticket,quiet);
-        if parts.is_none()&&staged_visibility&&(bcast.present||quiet.fixed.is_some()){
+        if parts.is_none()&&staged_visibility&&(bcast.present||quiet.pending_control||quiet.fixed.is_some()){
             incomplete=true;
             parts=prepare_parts(events,Visibility::default(),bcast,rel,&options,&mut ticket,quiet);
         }
         let item=if let Some((parts,events,stage))=parts{
-            Waiting{parts,events,stage}
+            Waiting{parts,events,stage,prefix:quiet.prefix}
         }else{
             // No input was moved. Keep it ahead of future events and
             // re-survey rather than publish STATE with missing INFO.
             if bcast.present{quiet.defer_control(events,&bcast.frame);}
             traffic.retain=true;
-            Waiting{parts:Vec::new(),events:0,stage:Lease::default()}
+            Waiting{parts:Vec::new(),events:0,stage:Lease::default(),prefix:0}
         };
         traffic.rebase=incomplete||(traffic.retain&&staged_visibility);
         hold=match st.submit_ordered(item,tick,&mut ticket){
@@ -5487,8 +5491,7 @@ pub(crate) fn send_tick(
             Err(AdmitError::PeerLimit)=>{drop(st);s.slow_peer(stats);return 0}
             Err(AdmitError::Storage)=>true,
         };
-        quiet.pending_control=(quiet.pending_control||bcast.present||!st.waiting.is_empty())&&
-            (traffic.retain||!st.waiting.is_empty());
+        quiet.pending_control=traffic.retain||quiet.fixed.is_some()||!st.waiting.is_empty();
         let recv_next=if split{s.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
         let hdr=(s.id,recv_next,tick,st.submitted_next);
         (Some(st),skip,next_wait,hdr,observed_ack)
@@ -5539,6 +5542,7 @@ pub(crate) fn send_tick(
         if snapshot>255{
             UNREPRESENTABLE.fetch_add(1,Ordering::Relaxed);
             MISSED.fetch_add(1,Ordering::Relaxed);
+            traffic.missed_snapshot=true;
             traffic.skipped=snapshot;
             traffic.missing=snapshot*DATA_HDR+state_count*13+unrel.len()+9*state_count.div_ceil(STATE_RECORDS_PER_DGRAM);
             #[cfg(target_os="linux")]
@@ -5555,6 +5559,7 @@ pub(crate) fn send_tick(
         if let Some(state)=st.as_mut(){state.resend.wait=0;}
         if overflow&&tick==0{
             if snapshot<=255{MISSED.fetch_add(1,Ordering::Relaxed);}
+            traffic.missed_snapshot=true;
             traffic.skipped=traffic.datagrams;
             traffic.missing=traffic.logical();return 0
         }
@@ -5754,6 +5759,7 @@ pub(crate) fn send_tick(
             }
             let plan=scatter::Plan::from_layout(hdr,layout);
             if let Some(n)=plan.send(&sockets()[s.sock],s.sock,s.send_address(),records,runs,unrel) {
+                accepted_packets(s,layout.segs);
                 s.snapshot.store(tick,Ordering::Release);
                 port_queue::account_direct(s.sock,n);
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
