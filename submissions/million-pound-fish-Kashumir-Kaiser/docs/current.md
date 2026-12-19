@@ -10,9 +10,9 @@ Open **M** and choose **All grounds** to see all three platforms. **Track frenzy
 
 | Ground | Center | Visual guide |
 | --- | --- | --- |
-| Lantern Shoal | 1625, 4775 | Golden lanterns and net |
-| Glasswater Station | 4625, 4775 | Cool twin markers |
-| Marlin Exchange | 7625, 4775 | Coral pennants and scales |
+| Lantern Shoal | 1625, 4775 | Tiled pavilion with golden lanterns |
+| Glasswater Station | 4625, 4775 | Blue glass dome and twin markers |
+| Marlin Exchange | 7625, 4775 | Striped canopy and fish vane |
 
 ## World and protocol
 
@@ -21,6 +21,10 @@ The generator produces one 400 × 400 grid. The server build checks every physic
 Starter spacing applies to distinct sites in one shuffled list before reuse. The 1,437 / 1,887 / 1,433 sites are alternatives around the current site, with overlapping sets. They cannot be added together to calculate global capacity. Each join compares up to eight candidates, including possible jitter in the 50 and 150 unit bounds. The ranking minimizes four times the near population plus the far-only population, then near population, last use and candidate index. The next join sees the updated counts. Existing players retain their positions. Position updates, departures and reconnects update the live counts. The center displacement bound allows repeated centers. No route bound guarantees a time of arrival for players.
 
 ## Scheduling
+
+The scheduler keeps a bitmap of occupied columns for each row. Spawn ranking and the pressure forecast visit occupied cells in the same order as a full scan. Movement passes a changed cell directly from the spatial index to the scheduler. A cell leaves the bitmap only when its last player departs.
+
+After each relocation the clock forces the burst profile for 700 ticks. During the first 699 of those ticks the scheduler can skip the geometry forecast. It still records lateness, overruns and transport pressure. The final forced tick refreshes cell and ring history before the next decision. Diagnostics keep the complete forecast. This shortcut affects worker selection only. Movement, visibility, fishing and network delivery run on every tick.
 
 The threshold profile starts up to eight Rayon workers. With TIDE_CURRENT=on the adaptive scheduler normally uses six, prepares on ticks 1196–1199 and escalates for at least 700 ticks after each relocation. A live surge can override the clock. Recovery requires eight quiet ticks. The planner computes lower and upper near-pair counts from actual occupied boxes. It refines at most 512 ambiguous heavy pairs per tick. Above 32 heavy cells, it visits heavy sources in cell ID order to keep that choice stable. It evaluates alerts after accumulating all neighboring contributions. For example, two approaching groups of 141 on opposite sides of a cell of 142 contribute 40,044 directed pairs each. Only their combined 80,088 crosses the 80,000 threshold. Membership checks continue independently. The four-tick forecast uses a 91-unit search radius. Two players can close 40 units in four ticks, with one extra unit for rounding. Cells four columns apart can be just over 75 units apart. The scan visits each cell pair once, skips the four unreachable diagonal corners and counts both directions. This forecast never changes who can see whom. The shared survey has a 128-window limit and always falls back on uncertainty.
 

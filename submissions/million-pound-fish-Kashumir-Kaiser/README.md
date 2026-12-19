@@ -1,6 +1,6 @@
 # Million-Pound Fish
 
-A shared pixel-art fishing world. Start in a skiff in the fleet around one of three fishing grounds. Follow the moving Big Frenzy, stop to fish or head ashore in Ternhaven. See [navigation and performance notes](docs/current.md).
+A shared pixel-art fishing world. Start in a skiff in the fleet around one of three fishing grounds. Follow the moving Big Frenzy, stop to fish or head ashore in Ternhaven. See [navigation and scheduling](docs/current.md) and the [optimization results](docs/optimization-results.md).
 
 ## Play
 
@@ -51,8 +51,8 @@ The DEV menu offers Everything (replace/replenish the test account; legendary tr
 ## Server design
 
 - The Rust simulation owns movement, layer permissions, USE balances and the seeded hotspot. Fishing runs on a separate worker. The simulation delivers commands in order with their authoritative position and tick. The worker sleeps between inputs and round deadlines. Commission completion is evaluated on claim.
-- One visibility grid covers every layer and port. Sort subjects by stable ID phase, cell row and column. Every tick scans the 50-unit near ring in all four phases and the far ring in one phase. Membership uses permanent player IDs, with exact 150-unit entry and 155-unit retention radii. Phase membership survives movement between cells.
-- Encode the 13-byte position records once in grid order. Each viewer collects contiguous ranges. The packet builder copies those ranges directly into its reusable UDP GSO buffer and uses sendmmsg to batch clients. INFO and LEAVE take the reliable lane. STATE and TICK_END use the unreliable lane with TICK_END last.
+- One visibility grid covers every layer and port. The default threshold profile assigns each viewer a stable phase. It scans the 50-unit near ring every tick and the full 150-unit view at least once in four ticks. Five snapshots track membership across movement, disconnects and slot reuse. The optional subject-phased path retains its 155-unit exit radius.
+- Encode the 13-byte position records once in grid order. The survey combines adjacent ranges and keeps partially visible groups as bit masks. Packet builders read the selection directly or expand it once if the chosen scatter or copy path requires ranges. UDP GSO and sendmmsg batch the output. INFO and LEAVE take the reliable lane. STATE and TICK_END use the unreliable lane with TICK_END last.
 - The same build handles browsers and bots. Nearby players discover active anglers through ordinary STATE flags. Fishing events go to their participants and invitees. Bait hauls need only the core RESULT. The tick log reports fan-out p99, candidate visits, bytes per player and UDP send drops.
 
 ## Character cultivation
