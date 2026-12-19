@@ -138,12 +138,17 @@ impl Default for ReuseMode{
     }
 }
 
-#[derive(Clone,Copy,Default,Eq)]
+#[derive(Clone,Copy,Eq)]
 struct BlockKey{
     spans:[(u32,u32);MAX_SPANS],
     used:usize,
     count:usize,
     hash:u64,
+}
+impl Default for BlockKey {
+    fn default() -> Self {
+        Self { spans: [(0, 0); MAX_SPANS], used: 0, count: 0, hash: 0 }
+    }
 }
 impl PartialEq for BlockKey {
     #[inline]
