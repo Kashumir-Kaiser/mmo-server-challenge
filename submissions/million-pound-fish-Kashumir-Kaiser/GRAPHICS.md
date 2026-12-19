@@ -1,7 +1,16 @@
 # Million-Pound Fish — coastal pixel art
 
-This branch changes the browser presentation only. The authoritative terrain,
-Rust workspace, bot protocol, build, and challenge transport remain unchanged.
+The browser paints the world from shared terrain data. The artwork described
+here affects presentation only. The earlier design notes below document previous
+map iterations.
+
+## Current map details
+
+- A 512 × 192 periodic sea texture fits the existing sprite atlas. Each 32-pixel tile samples the same world-aligned field across chunk boundaries. Animation, wakes, weather and reflections remain separate.
+- Lantern Shoal has a tiled lantern pavilion, Glasswater Station a glass dome, and Marlin Exchange a striped market canopy with a fish vane. The central berth stays clear for fishing and skiff reflections. The structures are scenery and introduce no new collision or interaction targets.
+- Empty Ternhaven verges have regional flower clusters. Low-tide beaches add shells and sea stars. Market stalls show fish, produce or pottery. Stalls, benches and both well frames are individual atlas sprites so they retain depth sorting and foreground fading.
+- Underwater and surface contours share a continuous 12-tone depth field. Sparse tube sponges grow in the abyssal basin. Dive permission, depth bands used for names, fishing ranges and chart discovery still use their original data.
+- Run `sh tools/check-release.sh --client-only` for renderer and UI regressions. Compare the default renderer against `?render=reference` with the same viewport, pose and clock. See the browser sections of `OPTIMIZATION.md` for cache behavior and the reproducible crowd comparison.
 
 ## Art direction
 - Seven original coastal homes (four regional roof/foliage palette families): striped fish market, soot-stained forge,

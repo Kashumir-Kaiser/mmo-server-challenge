@@ -553,8 +553,36 @@ BOLT training, rewriting and evaluation are deferred to the cloud. Rebuild with 
 
 - Browser URL `?render=scenery` caches the exact static-scene geometry per original visible bin when the integer camera offset, canvas size and visible chunk rectangle are unchanged. While moving within 64 pixels of the candidate anchor and retaining the same visible bins/dimensions, reuse candidates culled against a 64-pixel padded viewport and repeat the exact reach/body test. An item outside the padded rectangle cannot enter the viewport within the permitted displacement. Deduplicate after the exact reach test, in original row-major bin and insertion order, preserving tie ordering, glow-only extents, roof overhangs and occlusion bounds. Keep only one candidate and one exact viewport cache, reset on surface/underwater transition. All dynamic shadows, wind, NPCs, birds, lighting, animations and depth ordering are still evaluated each frame. No canvas-resolution, visual-budget, gameplay or network changes.
 - `?render=chunks` keeps a row-major window of references to the existing visible terrain canvases. Identical visible chunk bounds reuse the window without touching LRU entries or doing repeated Map lookups; on a changed rectangle, request chunks in exactly the original order. No other code accesses the LRU between frames. Invalidate before surface/underwater swaps. Reuse static reflection geometry at identical viewport positions when the window is the same. Animated water and all other draw passes still execute.
-- `?render=paths` builds the identical water-only clip rectangle list into a Path2D once per reflection view; share it between static/boat reflection passes. `?render=cached` combines the three. Same stationary window also retains the path until the camera, size or layer changes. Browsers lacking Path2D retain the reference rectangle loop. Path2D uses the same nonzero fill rule; actual Canvas pixel equivalence and performance still need browser testing. The default `?render=reference` (including no parameter) retains the original queries. No server environment variable or packet selects these modes.
-- Registered five browser_variants in the existing --list-profiles JSON export. Append the listed query to the local bridge URL, e.g. http://127.0.0.1:8091/?render=cached; compare against reference with identical viewport/DPR and world position. Source regressions check padded-candidate geometry against the original bin query, exact stationary reuse, camera jumps, chunk seams, resize, cache reset and identical clip rectangles. Full browser FPS, Canvas rendering and native tests remain deferred.
+- `?render=paths` builds a Path2D from the same water-only clip rectangles for both static and boat reflections. A stationary window retains the path until the camera, size or layer changes. Browsers lacking Path2D keep the rectangle loop. The default `?render=cached` combines all three caches. Use `?render=reference` for the previous query path with the current artwork. Unknown modes also use reference. The server does not select these modes.
+- The five browser variants are listed in `tools/bench.py --list-profiles`. For a local comparison append a query to the bridge URL, e.g. `http://127.0.0.1:8091/?render=reference`. Hold the viewport, device scale, clock, weather and positions constant. In headless Chrome 151, clear weather, software Canvas, the default and reference produced identical RGBA output for 385 frames. These included 13 scenes with resizes and transitions plus 320 moving-camera frames across town, the three berths, the trench, shorelines and world edges. Cache-only timing differences varied by scene. This check measures visual parity.
+
+## Browser crowd rendering
+
+State packets now sample the receive clock once per frame. Each peer keeps a reusable screen projection and retains motion across frames. The boarding-float lookup runs only for visible, placed walkers. Terrain checks and interactions still use the world coordinates.
+
+At 256 or more integer-screen portraits, layout marks forbidden candidate centers in a packed bit plane per active body class. Each placement blocks exactly the strict overlap rectangle for walkers/divers, skiffs and ferries. Each plane is capped at 128 KiB. Sparse, oversized and fractional layouts use the original bucket search. Half-pixel local reservations on odd canvases are supported. Both paths preserve focus priority, offsets, terrain constraints and overflow counts.
+
+Run from this submission directory with Node 22+ to compare against the pre-change standalone module. The normal acceptance suite checks parity without depending on Git history or timings.
+
+```sh
+baseline=$(mktemp --suffix=.mjs)
+git show 9ccb701:submissions/million-pound-fish-Kashumir-Kaiser/web/visibility.js > "$baseline"
+node tools/check-render-hotpaths.mjs --compare-layout "$baseline"
+rm "$baseline"
+```
+
+The table shows milliseconds per layout on Node 24.24.0. Each of three runs on the same logical CPU used nine alternating batches. The table gives the median of those three medians. The fixture uses a seeded 191-pixel radius crowd, a selected peer and an odd-size local origin. A pile puts every skiff at the same center.
+
+| Visible peers | Arrangement | 9ccb701 | Current |
+| ---: | --- | ---: | ---: |
+| 1,000 | Skiffs | 2.950 | 0.519 |
+| 1,000 | Mixed | 6.494 | 0.623 |
+| 3,000 | Skiffs | 9.911 | 1.431 |
+| 22,000 | Skiffs | 73.489 | 14.502 |
+| 22,000 | Mixed | 194.257 | 14.510 |
+| 22,000 | Pile | 1.407 | 0.901 |
+
+Consecutive arrivals at an exhausted origin reuse the same overflow group. Timings vary with host load, especially for sub-millisecond cases. These synthetic layout results exclude Canvas draws, server processing and network delivery.
 
 ## V1 continuation: exact ingress frame decoding and allocation handoff
 

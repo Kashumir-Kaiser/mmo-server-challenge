@@ -32,8 +32,53 @@ function cellSet(grid,x,y,value){
   let row=grid.get(y);if(!row){row=new Map();grid.set(y,row);}
   row.set(x,value);return value;
 }
-export function arrangePlayers(players,self,canPlace=()=>true,focus=null){
-  const grid=new Map(),display=[],overflowGrid=new Map(),overflow=[],dead=new Map(),cell=36;
+// A large crowd tests up to eleven candidate centers per player. Rasterize
+// the forbidden integer centers as portraits are placed. A bit lookup then
+// replaces the surrounding bucket search, including at the edge of a pile.
+// Only allocate planes for the body types actually being placed.
+const bodyClass=(layer,flags)=>(flags&16)?2:layer===1?1:0;
+function portraitMasks(players,self){
+  if(self&&(!Number.isInteger(self.x*2)||!Number.isInteger(self.y*2)))return null;
+  let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity,classes=0;
+  for(const p of players){
+    if(!Number.isInteger(p.x)||!Number.isInteger(p.y))return null;
+    left=Math.min(left,p.x);right=Math.max(right,p.x);
+    top=Math.min(top,p.y);bottom=Math.max(bottom,p.y);
+    classes|=1<<bodyClass(p.layer,p.flags);
+  }
+  // Max offset is two horizontal strides or one vertical stride. A very
+  // wide view, non-screen coordinates or sparse points keep the map path.
+  const ferry=(classes&4)||(self?.flags&16),dx=ferry?148:72,dy=ferry?36:29;
+  left-=dx;right+=dx;top-=dy;bottom+=dy;
+  const stride=Math.ceil((right-left+1)/32),words=stride*(bottom-top+1);
+  // At most 128 KiB per populated plane. Keep boundary arithmetic exact.
+  if(words>32768||![left,right,top,bottom].every(Number.isSafeInteger))return null;
+  const planes=[0,1,2].map(i=>classes&(1<<i)?new Uint32Array(words):null);
+  function reserve(p){
+    const kind=bodyClass(p.layer,p.flags);
+    for(let i=0;i<3;i++){
+      const bits=planes[i];if(!bits)continue;
+      const size=Math.max(i,kind),w=size===2?72:size===1?30:17,h=size===2?32:13;
+      // Strict overlap; a half-pixel local origin is valid on odd canvases.
+      const x0=Math.max(left,Math.floor(p.x-w)+1)-left,x1=Math.min(right,Math.ceil(p.x+w)-1)-left;
+      const y0=Math.max(top,Math.floor(p.y-h)+1)-top,y1=Math.min(bottom,Math.ceil(p.y+h)-1)-top;
+      if(x0>x1||y0>y1)continue;
+      const last=x1>>>5;
+      for(let col=x0>>>5;col<=last;col++){
+        const lo=col===(x0>>>5)?-1<<(x0&31):-1;
+        const mask=col===last?lo&(-1>>>(31-(x1&31))):lo;
+        for(let k=y0*stride+col,end=y1*stride+col;k<=end;k+=stride)bits[k]|=mask;
+      }
+    }
+  }
+  function conflicts(x,y,layer,flags){
+    const u=x-left;
+    return planes[bodyClass(layer,flags)][(y-top)*stride+(u>>>5)]&(1<<(u&31));
+  }
+  return {reserve,conflicts};
+}
+function portraitBuckets(players,self,cell){
+  const grid=new Map();
   const range=(self?.flags&16)||players.some(p=>p.flags&16)?2:1;
   const conflicts=(x,y,layer,flags)=>{
     const u=Math.floor(x/cell),v=Math.floor(y/cell);
@@ -54,13 +99,22 @@ export function arrangePlayers(players,self,canPlace=()=>true,focus=null){
     const u=Math.floor(p.x/cell),v=Math.floor(p.y/cell);
     (cellGet(grid,u,v)||cellSet(grid,u,v,[])).push(p);
   };
+  return {reserve,conflicts};
+}
+export function arrangePlayers(players,self,canPlace=()=>true,focus=null){
+  const display=[],overflowGrid=new Map(),overflow=[],cell=36;
+  const masks=players.length>=256&&portraitMasks(players,self);
+  const {reserve,conflicts}=masks||portraitBuckets(players,self,cell);
+  // Sparse layouts cache all exhausted origins. For dense layouts a short
+  // bit test costs less than allocating a map entry at every unique origin.
+  const dead=masks?null:new Map();
+  let blockedX,blockedY,blockedClass,blockedGroup;
   let focusStacked=false;
-  const stack=p=>{
-    if(p.id===focus)focusStacked=true;
+  const overflowGroup=p=>{
     const u=Math.floor(p.x/cell),v=Math.floor(p.y/cell);
     let group=cellGet(overflowGrid,u,v);
     if(!group){group=cellSet(overflowGrid,u,v,{x:p.x,y:p.y,count:0});overflow.push(group);}
-    group.count++;
+    return group;
   };
   if(self)reserve(self);
   // Existing order often is already stable. Never mutate the caller array.
@@ -78,8 +132,11 @@ export function arrangePlayers(players,self,canPlace=()=>true,focus=null){
     // The origin and collision class fully determine the candidate positions
     // and reservation conflicts; terrain may still vary by player.
     const collisionClass=(p.layer<<1)|Number(Boolean(p.flags&16));
-    let deadLayer=dead.get(collisionClass);
-    if(deadLayer&&cellGet(deadLayer,p.x,p.y)){stack(p);continue;}
+    // The focused angler goes first. Later arrivals at a blocked origin
+    // can increment the same group without searching the grid again.
+    if(p.x===blockedX&&p.y===blockedY&&collisionClass===blockedClass){blockedGroup.count++;continue;}
+    let deadLayer=dead?.get(collisionClass);
+    if(deadLayer&&cellGet(deadLayer,p.x,p.y)){overflowGroup(p).count++;continue;}
     let placed=null,allBlocked=true;
     for(const [i,j] of OFFSETS){
       const dx=i*sx,dy=j*sy,x=p.x+dx,y=p.y+dy;
@@ -90,11 +147,16 @@ export function arrangePlayers(players,self,canPlace=()=>true,focus=null){
       placed={...p,x,y,dx,dy};reserve(placed);display.push(placed);break;
     }
     if(!placed){
+      if(p.id===focus)focusStacked=true;
+      const group=overflowGroup(p);
+      group.count++;
       if(allBlocked){
-        if(!deadLayer){deadLayer=new Map();dead.set(collisionClass,deadLayer);}
-        cellSet(deadLayer,p.x,p.y,true);
+        blockedX=p.x;blockedY=p.y;blockedClass=collisionClass;blockedGroup=group;
+        if(dead){
+          if(!deadLayer){deadLayer=new Map();dead.set(collisionClass,deadLayer);}
+          cellSet(deadLayer,p.x,p.y,true);
+        }
       }
-      stack(p);
     }
   }
   return focusStacked?{display,overflow,focusStacked}:{display,overflow};

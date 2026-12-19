@@ -6,6 +6,34 @@ import {paintFormation} from './landform-art.js';
 import {reflectSprite} from './reflection-art.js';
 import {flightStyle} from './gull-art.js';
 const hash=(x,y)=>(Math.imul(x+73,73856093)^Math.imul(y+127,19349663))>>>0;
+// A periodic pixel field spans 16 × 6 cells. Flowing inlets, sandbars and
+// broken streaks continue across chunk boundaries. Bake once in the existing
+// atlas so sailing through a new area still costs one base blit per cell.
+export function paintSeaTexture(r){
+ const colors=['#276879','#2c727f','#307b83','#348588','#398f90','#409895','#4ba39b'];
+ const tau=2*Math.PI;
+ for(let y=0;y<192;y+=2){
+  let start=0,last=-1;
+  for(let x=0;x<=512;x+=2){
+   let shade=-1;
+   if(x<512){
+    const u=x*tau/512,v=y*tau/192;
+    const bend=v+.44*Math.sin(2*u+v)+.23*Math.sin(5*u-v)+.07*Math.sin(13*u+3*v);
+    const swell=1.05*Math.sin(2*bend+u)+.9*Math.cos(bend-2*u)+.65*Math.sin(4*bend+3*u);
+    const chop=.22*Math.cos(17*v-8*u)+.14*Math.sin(31*v+17*u);
+    shade=Math.round(2.7+swell+chop);
+   }
+   if(shade===last)continue;
+   if(last>=0)r(start,y,x-start,2,colors[last]);
+   last=shade;start=x;
+  }
+ }
+ for(let i=0;i<310;i++){
+  const seed=hash(i,419),x=2+seed%496,y=1+(seed>>>11)%188;
+  r(x,y,2+seed%7,1,i%3?'#9be6cd26':'#164c632b');
+  if(i%7===0)r(x+6,y+2,3,1,'#c8f0d542');
+ }
+}
 function poly(r,points,c){
  const lo=Math.min(...points.map(p=>p[1])),hi=Math.max(...points.map(p=>p[1]));for(let y=lo;y<hi;y++){const xs=[];for(let i=0,j=points.length-1;i<points.length;j=i++){const [a,b]=points[j],[d,e]=points[i];if((b>y+.5)!==(e>y+.5))xs.push(a+(y+.5-b)*(d-a)/(e-b));}xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)r(a,y,b-a,1,c);}}
 }

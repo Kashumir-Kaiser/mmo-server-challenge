@@ -5,13 +5,35 @@ function islandHash(x,y){return (Math.imul(x+31,73856093)^Math.imul(y+97,1934966
 function islandMix(a,b,t){const u=[1,3,5].map(i=>parseInt(a.slice(i,i+2),16)),v=[1,3,5].map(i=>parseInt(b.slice(i,i+2),16));return '#'+u.map((x,i)=>Math.round(x+(v[i]-x)*t).toString(16).padStart(2,'0')).join('');}
 export function trenchDepth(x,y){return Math.max(0,Math.min(11,Math.floor((1-Math.hypot(x-ABYSS_CELL.x,y-ABYSS_CELL.y)/ABYSS_CELL.radius)*12)));}
 export const trenchSurfaceColors=['#326c7a','#306674','#2b606f','#285969','#245263','#214c5d','#1c4658','#1a4052','#17394c','#153345','#122e40','#10283b'];
+// Continuous depth contours on both sides of the waterline. The visual
+// offset has no effect on trenchDepth or on which cells can be dived.
+export function paintDepthBands(r,x,y,palette){
+  const slope=12/ABYSS_CELL.radius;
+  for(let v=0;v<32;v+=4){
+    const b=y-ABYSS_CELL.y+(v-14)/32;
+    let start=0,last=-1;
+    for(let u=0;u<32;u+=4){
+      const a=x-ABYSS_CELL.x+(u-14)/32;
+      const ripple=.56*Math.sin(.9*a+1.7*b)+.31*Math.sin(2.1*a-3.2*b)+.18*Math.cos(3*a+5*b);
+      const tone=Math.max(0,Math.min(11,Math.floor(12-Math.sqrt(a*a+b*b)*slope+ripple)));
+      if(last===tone)continue;
+      if(last>=0)r(start,v,u-start,4,palette[last]);
+      last=tone;start=u;
+    }
+    r(start,v,32-start,4,palette[last]);
+  }
+}
+// Avoid parsing and mixing the same colors every time a chunk is built.
+const trenchRipples=trenchSurfaceColors.map(c=>[
+  islandMix(c,'#80b5ba',.24),islandMix(c,'#0b293b',.18),islandMix(c,'#87bbc1',.18),islandMix(c,'#87bbc1',.11)
+]);
 export function paintTrenchSurface(g,sx,sy,x,y,h){
-  const depth=trenchDepth(x,y),col=trenchSurfaceColors[depth],r=(u,v,w,z,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);};
-  r(0,0,32,32,col);
-  for(let i=0;i<6;i++){const k=islandHash(h%997+i,x+y);r(2+k%24,2+(k>>>9)%26,2+k%5,1,islandMix(col,i%3===0?'#80b5ba':'#0b293b',i%3===0?.24:.18));}
+  const depth=trenchDepth(x,y),inks=trenchRipples[depth],r=(u,v,w,z,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);};
+  paintDepthBands(r,x,y,trenchSurfaceColors);
+  for(let i=0;i<6;i++){const k=islandHash(h%997+i,x+y);r(2+k%24,2+(k>>>9)%26,2+k%5,1,inks[i%3===0?0:1]);}
   if(trenchDepth(x+1,y)!==depth||trenchDepth(x,y+1)!==depth){
-    r(4+h%9,7+(h>>>8)%16,10,1,islandMix(col,'#87bbc1',.18));
-    r(12+h%7,9+(h>>>8)%16,6,1,islandMix(col,'#87bbc1',.11));
+    r(4+h%9,7+(h>>>8)%16,10,1,inks[2]);
+    r(12+h%7,9+(h>>>8)%16,6,1,inks[3]);
   }
 }
 // The sand/grass boundary follows a continuous interpolated material field,

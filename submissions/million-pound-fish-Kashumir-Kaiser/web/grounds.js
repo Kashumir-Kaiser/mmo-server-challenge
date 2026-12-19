@@ -13,6 +13,78 @@ export const grounds=[
 ];
 export const groundAt=x=>grounds[x<3125?0:x<6125?1:2];
 export const inBerth=(x,y)=>surface(Math.floor(x/25),Math.floor(y/25))==='P';
+// Keep the center rows reflective. Only the roof overhang and outer
+// rows carry solid scenery, so the angler's boat keeps its reflection.
+export const berthArt=(x,y)=>surface(x,y)==='P'
+  ?surface(x,y-1)!=='P'||surface(x,y+1)!=='P'
+  :surface(x,y+1)==='P';
+// Landmarks sit on the north beam, leaving the middle of every berth
+// open for boats and the active fishing marker. Art is clipped by the
+// existing chunk canvas, including where the beam crosses a chunk seam.
+function paintLandmark(r,id,accent){
+  const ink='#203e44',brass='#edb964',wood='#924e39',light='#ffedbc';
+  if(id===0){
+    // Lantern Shoal. Curved tiled eaves, a copper ridge and paper lamps.
+    for(const x of [36,89]){
+      r(x-1,-1,5,22,ink);r(x,0,3,19,wood);r(x,0,1,19,brass);
+      r(x-2,15,7,4,ink);r(x-1,15,5,2,brass);
+    }
+    for(let i=0;i<74;i++){
+      const t=Math.abs(i-36.5)/36.5;
+      const y=Math.round(-15+16*t-6*t**6),x=27+i;
+      r(x,y-1,1,8,ink);r(x,y,1,5,i%5===0?'#4c8582':'#2f6067');
+      r(x,y,1,1,brass);r(x,y+5,1,1,'#d77443');
+    }
+    r(59,-18,10,4,ink);r(60,-18,8,2,brass);r(63,-21,2,3,light);
+    for(const x of [46,64,82]){
+      const y=x===64?2:4;
+      r(x,-3,1,9,ink);r(x-3,y-1,7,13,ink);r(x-5,y+1,11,8,ink);
+      r(x-4,y+1,9,8,'#c85d38');r(x-3,y,7,10,accent);r(x-1,y,3,10,light);
+      r(x-4,y+2,9,1,'#e99546');r(x-4,y+7,9,1,'#e99546');
+      r(x,y+11,1,4,brass);r(x-1,y+14,3,1,light);
+      r(x-6,32,10,1,'#fbb95b99');r(x-3,35,6,1,'#ffe6a688');r(x,38,4,1,'#ffcb6955');
+    }
+  }else if(id===1){
+    // Glasswater. A brass-framed observation dome with a tide gauge.
+    for(let j=0;j<21;j++){
+      const w=Math.round(Math.sqrt(1-((20-j)/21)**2)*24);
+      const y=-13+j;
+      r(63-w,y,w*2+2,1,ink);r(65-w,y,w*2-2,1,'#236170');
+      r(65-w,y,w+1,1,j<9?'#7fd4c6':'#459da3');
+      if(j>2)r(67-w,y,Math.max(1,Math.floor(w/5)),1,j<10?light:accent);
+      for(const sign of [-1,1])r(63+sign*Math.round(w/2),y,2,1,'#bc965f');
+    }
+    r(63,-15,2,23,ink);r(59,-16,10,3,ink);r(60,-16,8,1,brass);
+    r(63,-22,2,6,brass);r(60,-22,8,1,ink);r(66,-23,3,3,accent);
+    r(37,6,54,14,ink);r(39,8,50,11,'#806047');r(37,7,54,2,brass);
+    for(let x=41;x<88;x+=8){r(x,10,6,8,ink);r(x+1,11,4,4,accent);r(x+1,11,2,2,light);}
+    r(53,18,22,2,brass);r(58,30,13,1,'#92dfc5a0');r(52,33,22,1,'#92dfc553');
+  }else{
+    // Marlin Exchange. A striped canopy under a long-billed fish vane.
+    for(const x of [37,87]){r(x,0,4,21,ink);r(x+1,0,2,20,brass);}
+    r(63,-14,2,17,ink);
+    for(let i=0;i<34;i++){
+      const h=Math.round(Math.sin(i/34*Math.PI)*4),x=44+i;
+      r(x,-12-h,1,2*h+2,ink);r(x,-11-h,1,h,'#438393');r(x,-11,1,h,light);
+    }
+    for(let i=0;i<7;i++){
+      r(40+i,-17+i,1,3,ink);r(40+i,-6-i,1,3,ink);
+      r(56+i,-21+i,1,8-i,ink);
+    }
+    r(74,-12,15,1,brass);r(69,-13,2,2,ink);
+    for(let i=0;i<10;i++){
+      const l=40-i;
+      r(l-1,i-5,130-2*l,1,ink);
+      for(let j=0;j<8;j++){
+        const x=l+Math.floor((64-l)*j/4),w=l+Math.floor((64-l)*(j+1)/4)-x;
+        r(x,i-5,w,1,j%2?light:'#cf634b');
+      }
+    }
+    for(let i=0;i<8;i++){r(31+8*i,5,9,5,ink);r(32+8*i,5,7,4,i%2?'#debb86':accent);}
+    for(const x of [45,55,73]){r(x,14,9,6,ink);r(x+1,15,7,4,'#b7794b');r(x+1,15,7,1,brass);}
+    r(39,31,29,1,'#ffb28688');r(68,34,15,1,'#f8d8a36a');
+  }
+}
 export function paintGrounds(g,cx,cy){
   // Chunk coordinates are integers. Clip automatically at the canvas edge.
   if(cy<23||cy>24)return;
@@ -36,14 +108,6 @@ export function paintGrounds(g,cx,cy){
     }
     if(id===0){
       beam(32,19,64,10);
-      for(let x of [37,88]){r(x,3,3,20,ink);r(x,3,1,18,rope);}
-      for(let j=0;j<5;j++)for(let i=0;i<=48;i++){
-        const y=5+Math.round(6*Math.sin(i/48*Math.PI))+j*2+(i%4===0?1:0);
-        r(40+i,y,1,1,(i+j)%2?rope:'#845a43');
-      }
-      for(const x of [39,63,87]){
-        r(x-4,9,9,10,ink);r(x-3,10,7,8,'#e57e42');r(x-1,10,3,8,ivory);r(x,19,1,3,c);
-      }
       for(let i=0;i<13;i++){
         const x=16+i*8,y=96+Math.round(Math.sin(Math.PI*i/12)*20);
         float(x,y);if(i%2){r(x,y-12,7,2,'#97c6b2');r(x-2,y-13,2,4,'#6aada8');}
@@ -57,13 +121,8 @@ export function paintGrounds(g,cx,cy){
           r(x-1,y-17,6,3,c);
         }
       }
-      r(55,9,18,17,ink);r(57,11,14,12,c);r(59,13,10,8,'#1c5158');r(63,15,3,3,ivory);
     }else{
       beam(23,20,83,9);beam(42,105,44,9);
-      r(39,1,3,22,ink);r(40,2,1,19,rope);
-      for(let j=0;j<10;j++)r(42,2+j,22-2*j,1,j===3?ivory:c);
-      r(72,7,3,16,ink);r(60,7,28,2,rope);
-      for(let x of [62,85]){r(x,9,1,6,ink);r(x-5,15,11,2,c);r(x-3,17,7,1,rope);}
       for(let i=0;i<39;i++){
         const h=Math.round(Math.sin(Math.PI*i/39)*4);
         r(45+i,100-h,1,h+1,ink);r(45+i,101,1,h,ivory);
@@ -71,6 +130,7 @@ export function paintGrounds(g,cx,cy){
       for(let i=0;i<7;i++){r(42+i,93+i,1,15-2*i,ink);r(59+i,89+i,1,9-i,c);}
       r(78,99,17,1,ivory);r(74,98,2,2,c);
     }
+    paintLandmark(r,id,c);
   }
 }
 export function paintFrenzy(g,x,y,ox,oy,now,reduced,track,radius=200){

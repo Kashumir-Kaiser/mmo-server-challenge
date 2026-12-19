@@ -7,14 +7,14 @@ import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
 import {landingDuration} from '../web/boss-art.js';
 import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,GULL_COUNT,waveMotion,ellipseRuns} from '../web/coastal-art.js';
 import {createSceneryIndex,visibleScenery} from '../web/scenery-index.js';
-import {offshoreBird,visibleOffshoreBirds} from '../web/ocean-art.js';
+import {paintSeaTexture,offshoreBird,visibleOffshoreBirds} from '../web/ocean-art.js';
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
 import {cottageLook,paintCottage} from '../web/village-fill.js';
 import {LANDMARK_WIDTH,LANDMARK_HEIGHT,LANDMARK_FOOT,LANDMARK_X,LANDMARK_Y,paintLandmark,paintLandmarkLights} from '../web/landmark-art.js';
 import {FOREST_W,FOREST_H,paintForestTree} from '../web/forest-art.js';
-import {createVillageGroundPlan,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen,villagePlace,paintMarketGround} from '../web/village-ground.js';
+import {createVillageGroundPlan,paintVerge,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen,villagePlace,paintMarketGround} from '../web/village-ground.js';
 import {coastalThemes} from '../web/coastal-art.js';
 import {createDomesticPlan,domesticPose,domesticItems,paintDomesticAnimal,paintDomesticFixture} from '../web/domestic-art.js';
 import {createWildlifePlan,wildPose,visibleWildlife,paintWildlife} from '../web/wildlife-art.js';
@@ -29,7 +29,7 @@ import {WEATHER_MODES,weatherAt,lightningAt,paintWeather,paintRainImpact} from '
 import {reflectionWater,waterRectangles,withWaterClip,reflectionMotion,reflectionStrength,reflectSprite,createReflectionPlan,paintStaticReflection,paintWaterGlint} from '../web/reflection-art.js';
 import {seaReflectionBands} from '../web/landform-art.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
-import {paintBeach,beachTransition} from '../web/island-art.js';
+import {paintBeach,beachTransition,paintDepthBands,trenchSurfaceColors} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter,ISLAND_BOUNDS,oceanRock,pierPart} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(512*1024).fill(null);
@@ -801,3 +801,32 @@ assert(shoreBlits>0,'Shared coastline texture must be reused');
 // (190x420). The existing chunk pool and shoreline atlas caps stay unchanged.
 assert(canvases<=21,'Canvas allocation cap exceeded');
 console.log('Renderer smoke passed; '+canvases+' allocated canvases including atlas; '+draws+' finite draw calls.');
+
+// Every chunk samples the same periodic ocean atlas. Base strips must
+// cover the sheet exactly once. Translucent highlights stay inside it.
+const seaCoverage=new Uint8Array(512*192);
+paintSeaTexture((x,y,w,h,c)=>{
+  assert([x,y,w,h].every(Number.isInteger));
+  assert(x>=0&&y>=0&&w>0&&h>0&&x+w<=512&&y+h<=192);
+  assert(/^#[a-f0-9]{6}([a-f0-9]{2})?$/.test(c));
+  if(c.length===7)for(let v=y;v<y+h;v++)for(let u=x;u<x+w;u++)seaCoverage[v*512+u]++;
+});
+assert(seaCoverage.every(n=>n===1));
+for(const beach of [false,true]){
+  let details=0;
+  for(let y=250;y<400;y++)for(let x=250;x<400;x++)paintVerge((u,v,w,h)=>{
+    assert(u>=0&&v>=0&&w>0&&h>0&&u+w<=32&&v+h<=32);
+    details++;
+  },x,y,beach);
+  assert(details>0);
+}
+for(let x=8;x<=76;x++){
+  const floor=new Uint8Array(1024);
+  paintDepthBands((u,v,w,h,color)=>{
+    assert(u>=0&&v>=0&&w>0&&h>0&&u+w<=32&&v+h<=32);
+    assert(trenchSurfaceColors.includes(color));
+    for(let j=v;j<v+h;j++)for(let i=u;i<u+w;i++)floor[j*32+i]++;
+  },x,42,trenchSurfaceColors);
+  assert(floor.every(n=>n===1));
+}
+console.log('Ocean atlas and depth contour coverage and coastal detail bounds verified.');

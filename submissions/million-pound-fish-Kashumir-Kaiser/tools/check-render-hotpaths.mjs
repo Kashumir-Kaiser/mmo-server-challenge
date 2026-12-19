@@ -27,7 +27,8 @@ for(let y=-1;y<=400;y++)for(let x=-1;x<=400;x++)assert.equal(mask(x,y),old(x,y))
 for(const [x,y] of [[NaN,0],[1.5,3],[1,3.25],[Infinity,-Infinity]])assert.equal(mask(x,y),old(x,y));
 
 // Exact pre-optimization V1 layout, including ferry and boat collision rules.
-function reference(players,self,canPlace=()=>true){
+function reference(players,self,canPlace=()=>true,focus=null){
+  let focusStacked=false;
   const grid=new Map(),display=[],overflow=new Map(),cell=36;
   const range=(self?.flags&16)||players.some(p=>p.flags&16)?2:1;
   const key=(x,y)=>Math.floor(x/cell)+','+Math.floor(y/cell);
@@ -44,7 +45,7 @@ function reference(players,self,canPlace=()=>true){
   const reserve=p=>{const k=key(p.x,p.y),bucket=grid.get(k)||[];bucket.push(p);grid.set(k,bucket);};
   if(self)reserve(self);
   const offsets=[[0,0],[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,1],[-2,0],[2,0]];
-  for(const p of [...players].sort((a,b)=>a.id-b.id)){
+  for(const p of [...players].sort((a,b)=>Number(b.id===focus)-Number(a.id===focus)||a.id-b.id)){
     const ferry=Boolean((p.flags|self?.flags)&16),sx=ferry?74:p.layer===1||self?.layer===1?36:22,sy=ferry?36:29;
     let placed=null;
     // Only substantially overlapping portraits move, not ordinary depth overlaps.
@@ -56,10 +57,13 @@ function reference(players,self,canPlace=()=>true){
     }
     if(!placed){
       const k=key(p.x,p.y),group=overflow.get(k)||{x:p.x,y:p.y,count:0};
+      if(p.id===focus)focusStacked=true;
       group.count++;overflow.set(k,group);
     }
   }
-  return {display,overflow:[...overflow.values()]};
+  const result={display,overflow:[...overflow.values()]};
+  if(focusStacked)result.focusStacked=true;
+  return result;
 }
 
 let seed=42;function rng(n){seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed%n;}
@@ -77,4 +81,53 @@ const pure=(p,dx,dy)=>p.wx===1||dx===0;
 for(const self of [null,{id:0,x:192,y:128,layer:1,flags:16},{id:0,x:192,y:128,layer:1,flags:0}]){
   assert.deepEqual(arrangePlayers(mixed,self,pure),reference(mixed,self,pure));
 }
+// Exercise both sides of the dense layout cutoff, word boundaries, half
+// pixels on odd canvases, selection, strict contacts and sparse fallbacks.
+for(const count of [255,256,257,1000]){
+  const xEdges=[-72,-31,-30,-17,0,16,17,30,31,32,33,63,64,72];
+  const yEdges=[-32,-13,0,12,13,31,32];
+  for(const mode of ['foot','boat','ferry','mixed','wide','fractional','blocked']){
+    const self={id:0,x:mode==='fractional'?.25:.5,y:-.5,layer:1,flags:mode==='ferry'?17:1};
+    const players=Array.from({length:count},(_,i)=>{
+      const layer=mode==='foot'?0:mode==='boat'?1:i%3;
+      const flags=mode==='mixed'&&i%11===2?17:layer;
+      const x=mode==='wide'&&i===0?100000:mode==='fractional'&&i===1?-9.5:xEdges[i%xEdges.length];
+      return {id:count-i,x,y:yEdges[Math.floor(i/xEdges.length)%yEdges.length],layer,flags};
+    });
+    const focus=players[Math.floor(count/2)].id;
+    if(mode==='blocked')Object.assign(players[Math.floor(count/2)],{x:0,y:0});
+    const allowed=(p,dx,dy)=>mode!=='blocked'&&(p.id%3||dy<0||dx>0);
+    const args=[players,self,allowed,focus],expected=reference(...args);
+    assert.deepEqual(arrangePlayers(...args),expected);
+    assert.equal(players[0].id,count,'crowd layout must not mutate input order');
+  }
+}
 console.log('Frame fragmentation, all terrain cells, exact V1 ferry-aware crowd layout parity passed.');
+
+// Optional local A/B. Supply the original standalone visibility.js as an
+// .mjs path. No timing threshold is used in the acceptance suite.
+if(process.argv[2]==='--compare-layout'){
+  const {pathToFileURL}=await import('node:url');
+  const {arrangePlayers:baseline}=await import(pathToFileURL(process.argv[3]));
+  for(const count of [256,1000,3000,22000])for(const mode of ['skiffs','mixed','pile']){
+    let state=15;
+    const random=()=>((state=(Math.imul(state,1664525)+1013904223)>>>0)/4294967296);
+    const self={id:0,x:355.5,y:210.5,layer:1,flags:1};
+    const players=Array.from({length:count},(_,i)=>{
+      const angle=random()*2*Math.PI,r=mode==='pile'?0:Math.sqrt(random())*191;
+      const layer=mode==='mixed'?i%3:1;
+      return {id:i+1,x:Math.round(self.x+r*Math.sin(angle)),y:Math.round(self.y+r*Math.cos(angle)),
+        layer,flags:mode==='mixed'&&i%23===0?17:layer};
+    });
+    const args=[players,self,(p,dx,dy)=>p.id%7||dy<=0,count];
+    assert.deepEqual(arrangePlayers(...args),baseline(...args));
+    const times=[[],[]],reps=Math.max(1,Math.ceil(3600/count));
+    for(let i=0;i<9;i++)for(const k of i%2?[0,1]:[1,0]){
+      const layout=k===0?baseline:arrangePlayers,start=performance.now();
+      for(let j=0;j<reps;j++)layout(...args);
+      times[k].push((performance.now()-start)/reps);
+    }
+    const [before,after]=times.map(t=>Number(t.sort((a,b)=>a-b)[4].toFixed(3)));
+    console.log({count,mode,baselineMs:before,currentMs:after});
+  }
+}

@@ -358,19 +358,20 @@ function read(op, v) {
       $("connection").textContent = "● Online";
       act("resume", { token: localStorage.getItem("mpf-token") });
       break;
-    case 130:
+    case 130: {
+      // One receive timestamp for every peer in this STATE frame.
+      const received=performance.now();
       for (let i = 6; i + 13 <= v.byteLength; i += 13) {
         const id = u(i);
-        let p = peers.get(id) || { name: "Angler " + id };
-        p.oldX = p.x ?? f(i + 4);
-        p.oldY = p.y ?? f(i + 8);
-        p.x = f(i + 4);
-        p.y = f(i + 8);
-        p.at = performance.now();
-        p.flags = v.getUint8(i + 12);
-        peers.set(id, p);
+        let p=peers.get(id);
+        if(!p){p={name:"Angler "+id};peers.set(id,p);}
+        const px=f(i+4),py=f(i+8);
+        p.oldX=p.x??px;p.oldY=p.y??py;
+        p.x=px;p.y=py;p.at=received;
+        p.flags=v.getUint8(i+12);
       }
       break;
+    }
     case 131:
       for (let i = 6; i < v.byteLength; i += 4) {
         const id=u(i);peers.delete(id);if(inspected===id)inspected=null;
@@ -913,7 +914,7 @@ setInterval(() => {
 }, 250);
 // Local browser A/B mode; never sent to the server. Unknown values
 // preserve the original renderer.
-const requestedRender=new URLSearchParams(location.search).get('render');
+const requestedRender=new URLSearchParams(location.search).get('render')??'cached';
 const renderMode=['scenery','chunks','paths','cached'].includes(requestedRender)?requestedRender:'reference';
 const art = createWorldArt(ctx, mask, village, renderMode);
 const pack=fieldPack($,art);pack.reset();
@@ -1275,9 +1276,9 @@ function updateTalk(){
   }
 }
 const selfMotion = {dir:0,distance:0,moving:false};
-const peerMotion = new WeakMap(),visibility=createOcclusion();
+const peerViews = new WeakMap(),visibility=createOcclusion();
 function motionAt(state,px,py,now,currentLayer,trail=null) {
-  const dx=px-(state.x??px),dy=py-(state.y??py),d=Math.hypot(dx,dy);
+  const dx=px-(state.x??px),dy=py-(state.y??py),d=dx===0&&dy===0?0:Math.hypot(dx,dy);
   const previousLayer=state.layer;
   recordLayer(state,currentLayer,now,d>=100);
   if(trail){if(d>=100)trail.clear();else if(previousLayer===currentLayer&&state.x!==undefined)trail.advance(state.x,state.y,px,py,currentLayer,now,groundMask);}
@@ -1287,7 +1288,6 @@ function motionAt(state,px,py,now,currentLayer,trail=null) {
     state.at=now;
   } else if(d>=100){state.distance=0;state.at=-Infinity;}
   state.x=px;state.y=py;state.moving=now-(state.at??-Infinity)<170;
-  state.mooring=isSlipCell(Math.floor(px/25),Math.floor(py/25));
   return state;
 }
 function scene(now) {
@@ -1303,6 +1303,7 @@ function scene(now) {
     ctx.fillRect(Math.round(W/2)+9+k,Math.round(H/2)+3,7,1);
   }
   const motion=motionAt(selfMotion,x,y,now,layer,me?footprints:null);
+  motion.mooring=walkLayer(layer)&&isSlipCell(Math.floor(x/25),Math.floor(y/25));
   if(walkLayer(layer))footprints.draw(ctx,now,ox,oy,scale,W,H);
   const villagers=art.town(now,x,y,layer,true),players=[];
   for(const npc of villagers)items.push({y:npc.py,key:'npc:'+npc.village+':'+npc.job,bounds:actorBounds(npc.px,npc.py,0),draw:()=>art.drawTownActor(npc)});
@@ -1314,9 +1315,19 @@ function scene(now) {
     const t=Math.max(0,Math.min(1,(now-p.at)/100));
     const px=p.oldX+(p.x-p.oldX)*t,py=p.oldY+(p.y-p.oldY)*t;
     if(!Number.isFinite(px)||!Number.isFinite(py))continue;
-    let state=peerMotion.get(p);if(!state){state={dir:0,distance:0,moving:false};peerMotion.set(p,state);}
-    const movement=motionAt(state,px,py,now,p.flags&3),screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
-    if(screenX>=-64&&screenX<=W+64&&screenY>=-64&&screenY<=H+64)players.push({id,x:screenX,y:screenY,wx:px,wy:py,layer:p.flags&3,flags:p.flags,name:p.name,movement});
+    // Reuse the projection while this peer is in the server's interest set.
+    // arrangePlayers copies only placed portraits, keeping the origin intact.
+    let view=peerViews.get(p);
+    if(!view){
+      view={id,x:0,y:0,wx:0,wy:0,layer:0,flags:0,name:p.name,movement:{dir:0,distance:0,moving:false}};
+      peerViews.set(p,view);
+    }
+    motionAt(view.movement,px,py,now,p.flags&3);
+    const screenX=Math.round(ox+px*scale),screenY=Math.round(oy+py*scale);
+    if(screenX< -64||screenX>W+64||screenY< -64||screenY>H+64)continue;
+    view.x=screenX;view.y=screenY;view.wx=px;view.wy=py;
+    view.layer=p.flags&3;view.flags=p.flags;view.name=p.name;
+    players.push(view);
   }
   const selected=peers.has(inspected)?inspected:
     (fight?.owner!==me&&peers.has(fight?.owner)?fight.owner:null);
@@ -1325,10 +1336,10 @@ function scene(now) {
     return wx>=0&&wx<=10000&&wy>=0&&wy<=10000&&(p.layer===2?Boolean(mask(Math.min(399,Math.floor(wx/25)),Math.min(399,Math.floor(wy/25)))&4):travelAt(wx,wy)===p.layer);
   },selected);
   for(const p of crowd.display){
-    const pxCell=Math.floor((p.wx+p.dx/scale)/25),pyCell=Math.floor((p.wy+p.dy/scale)/25);
+    // Only a visible, on-foot portrait can show a boarding float.
+    p.movement.mooring=walkLayer(p.layer)&&isSlipCell(Math.floor((p.wx+p.dx/scale)/25),Math.floor((p.wy+p.dy/scale)/25));
     items.push({y:p.y,key:'player:'+p.id,bounds:actorBounds(p.x,p.y,p.layer,Boolean((p.flags>>2)&3),Boolean(p.flags&16)),
-      draw:()=>art.actor(p.x,p.y,p.flags,false,'',now,0,0,p.dx||p.dy?{...p.movement,mooring:isSlipCell(pxCell,pyCell)}:p.movement)});
-
+      draw:()=>art.actor(p.x,p.y,p.flags,false,'',now,0,0,p.movement)});
   }
   let pose=null;
   if(fight){
@@ -1440,8 +1451,8 @@ function scene(now) {
     if(ferryRide){const goal=ferryGoal(ferryRide.destination);if(goal)target={...goal,label:"Ferry · "+ferryName(ferryRide.destination)};}
     const walking=walkingGuide&&!ferryRide&&layer===0;
     const bearing=bearingInfo(x,y,walking?walkingGuide.waypoint:target);
-    $("objective").textContent=target.label;$("bearing-direction").textContent=bearing.compass;
-    $("bearing-distance").textContent=(walking?walkingGuide.distance:bearing.distance).toLocaleString()+(walking?" units on foot":" units");
+    setText("objective",target.label);setText("bearing-direction",bearing.compass);
+    setText("bearing-distance",(walking?walkingGuide.distance:bearing.distance).toLocaleString()+(walking?" units on foot":" units"));
     $("arrow").style.transform="rotate("+bearing.degrees+"deg)";
     if(me)chart.discover(x,y,mask);
     chart.render(x,y,peers,target,panel==="chart",layer,roamerViews(tick),progressionReady(inventory)?fieldMarkers(tick,speciesUI.grounds(),tavernUI.charts()):[]);mapAt=now;
@@ -1454,8 +1465,8 @@ function scene(now) {
   if(ferryRide||inventory?.ferry_ticket!=null)renderFerryControls();
   const island=islandIdentity(d.ix,d.iy),light=art.lightState();
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
-  $("place").textContent=layer===2?(practiceReefAt(x,y)?depthFishingName(x,y):ABYSS_NAME+" · "+depthFishingName(x,y)):inBerth(x,y)?groundAt(x).name:slip?"Skiff slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?villagePlace(cx,cy,"Ternhaven")+" · Market":atCaptain()?nearestStarterService(x,y,"captain").name+" · Ferry landing":
-    layer===1?(cell&4)?(practiceReefAt(x,y)?"Ternhaven practice reef":ABYSS_NAME):bossNear(x,y,layer)?bossNear(x,y,layer).name+" · Challenge waters":centralShoalAt(x,y,layer)?centralShoalAt(x,y,layer).short+" · Rare shoal":centralWaterRegion(x,y)?.name??"Open water":fishingPier(x,y)?"Fishing pier":coastalFishingAt(x,y,0)?"Shore fishing":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+villagePlace(cx,cy,island.name);
+  setText("place",layer===2?(practiceReefAt(x,y)?depthFishingName(x,y):ABYSS_NAME+" · "+depthFishingName(x,y)):inBerth(x,y)?groundAt(x).name:slip?"Skiff slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?villagePlace(cx,cy,"Ternhaven")+" · Market":atCaptain()?nearestStarterService(x,y,"captain").name+" · Ferry landing":
+    layer===1?(cell&4)?(practiceReefAt(x,y)?"Ternhaven practice reef":ABYSS_NAME):bossNear(x,y,layer)?bossNear(x,y,layer).name+" · Challenge waters":centralShoalAt(x,y,layer)?centralShoalAt(x,y,layer).short+" · Rare shoal":centralWaterRegion(x,y)?.name??"Open water":fishingPier(x,y)?"Fishing pier":coastalFishingAt(x,y,0)?"Shore fishing":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+villagePlace(cx,cy,island.name));
   setText("island-time",layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?ISLAND_NAME+" · ":"")+light.period+" · "+light.time+" · "+(devMode&&$("dev-weather").value!=="auto"?(conditionView(tick,x,y)?.label??light.weather.label)+" (visual preview: "+light.weather.label+")":light.weather.label));
   setText('travel-mode',physical===1?'⚓ Anchored · Cast off to leave':layer===2?'Diving':layer===1?'Skiff':'On foot');
   $("boat").hidden=physical!==1&&!(physical===0&&inBerth(x,y));

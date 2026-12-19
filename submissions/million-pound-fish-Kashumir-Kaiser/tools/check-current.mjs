@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {arrangePlayers,nameplates,actorBounds,overlapArea} from '../web/visibility.js';
-import {grounds,travelAt,surface,inBerth,paintGrounds} from '../web/grounds.js';
+import {grounds,travelAt,surface,inBerth,paintGrounds,berthArt} from '../web/grounds.js';
 import {readFileSync} from 'node:fs';
 const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/);
 assert.deepEqual(rows.splice(0,2),['free 3','hotspot 2']);
@@ -12,11 +12,20 @@ for(let r=0;r<400;r++)for(let c=0;c<400;c++){
 }
 assert.equal(travelAt(10000,10000),travelAt(9999,9999));
 for(const g of grounds){
-  let calls=0;
+  let calls=0,roof=0;
   for(const cx of [-1,0].map(d=>d+Math.floor((g.x+50)/200)))for(const cy of [23,24]){
-    paintGrounds({fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger));if(x+w>0&&x<256&&y+h>0&&y<256)calls++;}},cx,cy);
+    paintGrounds({fillRect(x,y,w,h){
+      assert([x,y,w,h].every(Number.isInteger));
+      if(x+w<=0||x>=256||y+h<=0||y>=256)return;
+      const u=cx*256+x-g.x*1.28,v=cy*256+y-g.y*1.28;
+      assert(u>=-64&&u+w<=64&&v>=-96&&v+h<=64,'landmark must fit berth and roof strip');
+      assert(u+w<=-20||u>=20||v+h<=-24||v>=16,'keep the local boat clear');
+      if(v< -64)roof++;
+      calls++;
+    }},cx,cy);
   }
-  assert(calls>0);
+  assert(calls>0&&roof>0);
+  for(let row=-4;row<=2;row++)assert.equal(berthArt(g.x/25,g.y/25+row),[-3,-2,1].includes(row));
 }
 for(const [W,H] of [[712,400],[711,400],[390,844],[844,390],[320,568]]){
  const x=4625,y=4775,ox=Math.round(W/2-x*1.28),oy=Math.round(H/2-y*1.28),self={x:W/2,y:H/2,layer:1,id:3,flags:1},peers=[];let seed=33;
