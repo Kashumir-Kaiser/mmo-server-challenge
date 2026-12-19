@@ -459,7 +459,6 @@ impl SpatialWorkers{
             finish();
             (totals,port_deltas,overflow_deltas)
         });
-        drop(port_lookup);
         let mut totals=(0,0);
         for (worker_totals,deltas,overflow) in workers{
             totals=add_totals(totals,worker_totals);

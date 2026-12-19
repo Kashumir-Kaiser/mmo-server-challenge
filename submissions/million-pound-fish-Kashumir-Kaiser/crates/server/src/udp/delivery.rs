@@ -233,12 +233,45 @@ impl SessState{
     }
 }
 
+// One INFO/LEAVE burst, gameplay update or resend commonly fits in a
+// single reliable body. Keep its exact (segment, sequence) inline. A
+// second body promotes the index without losing gaps in resend order.
+#[derive(Default)]
+enum SequenceIndex {
+    #[default]
+    Empty,
+    One((usize,u32)),
+    Many(Vec<(usize,u32)>),
+}
+impl SequenceIndex {
+    fn push(&mut self,entry:(usize,u32)){
+        match self{
+            Self::Empty=>*self=Self::One(entry),
+            Self::One(first)=>*self=Self::Many(vec![*first,entry]),
+            Self::Many(entries)=>entries.push(entry),
+        }
+    }
+    fn entries(&self)->&[(usize,u32)]{
+        match self{
+            Self::Empty=>&[],
+            Self::One(entry)=>std::slice::from_ref(entry),
+            Self::Many(entries)=>entries,
+        }
+    }
+    fn allocation(&self)->usize{
+        match self{
+            Self::Many(entries)=>entries.capacity()*std::mem::size_of::<(usize,u32)>(),
+            _=>0,
+        }
+    }
+}
+
 // Only accepted descriptor prefixes can retire a flight. All segments before
 // the snapshot are independent reliable-only DATA. Each due sequence is
 // indexed separately so a retry gap cannot stamp an unrelated queue entry.
 struct Flight{
     session:Arc<Session>,tick:u32,aux:usize,total:usize,_storage:Lease,
-    sequences:Vec<(usize,u32)>,accepted:std::sync::atomic::AtomicUsize,
+    sequences:SequenceIndex,accepted:std::sync::atomic::AtomicUsize,
 }
 impl Drop for Flight{
     fn drop(&mut self){
@@ -274,10 +307,11 @@ impl Receipt{
                 let end=begin+n;
                 let s=&f.session;
                 accepted_packets(s,n);
-                let at=f.sequences.partition_point(|&(seg,_)|seg<begin);
-                if f.sequences.get(at).is_some_and(|&(seg,_)|seg<end){
+                let sequences=f.sequences.entries();
+                let at=sequences.partition_point(|&(seg,_)|seg<begin);
+                if sequences.get(at).is_some_and(|&(seg,_)|seg<end){
                     let mut st=s.st.lock().unwrap();
-                    for &(seg,seq) in &f.sequences[at..]{
+                    for &(seg,seq) in &sequences[at..]{
                         if seg>=end{break}
                         st.accepted(seq,f.tick);
                     }
@@ -322,10 +356,10 @@ impl Size{
 }
 
 
-fn flight(s:&Arc<Session>,tick:u32,aux:usize,total:usize,sequences:Vec<(usize,u32)>)->Receipt{
+fn flight(s:&Arc<Session>,tick:u32,aux:usize,total:usize,sequences:SequenceIndex)->Receipt{
     funded_flight(s,tick,aux,total,sequences,Lease::default())
 }
-fn funded_flight(s:&Arc<Session>,tick:u32,aux:usize,total:usize,sequences:Vec<(usize,u32)>,storage:Lease)->Receipt{
+fn funded_flight(s:&Arc<Session>,tick:u32,aux:usize,total:usize,sequences:SequenceIndex,storage:Lease)->Receipt{
     Receipt::Group(Arc::new(Flight{session:s.clone(),tick,aux,total,sequences,_storage:storage,
         accepted:std::sync::atomic::AtomicUsize::new(0)}),0)
 }
@@ -334,7 +368,7 @@ fn funded_flight(s:&Arc<Session>,tick:u32,aux:usize,total:usize,sequences:Vec<(u
 // independent auxiliary DATA is a distinct descriptor with nseg=1.
 struct Prepared{
     aux:Vec<Vec<u8>>,snapshot:Vec<u8>,segments:usize,
-    sequences:Vec<(usize,u32)>,
+    sequences:SequenceIndex,
 }
 impl Prepared{
     #[cfg(test)]
@@ -345,10 +379,20 @@ impl Prepared{
     fn encode(st:Option<&SessState>,skip:usize,hdr:(u32,u32,u32,u32),stamp:u32,
              overflow:bool,snapshot_fits:bool,segments:usize,write:impl FnOnce(&mut Packer))->Self{
         let (id,ack,tick,mut next)=hdr;
-        let capacity=if snapshot_fits{segments*DGRAM_MAX}else{0};
-        let mut pk=Packer::new(Vec::with_capacity(if overflow{DGRAM_MAX}else{capacity}),(id,ack,if overflow{stamp}else{tick},next));
+        // The caller has already funded exactly this many datagrams.
+        // A cache miss uses the original allocation and admission rules.
+        let snapshot_buffer=||{
+            if !snapshot_fits{return Vec::new()}
+            let cfg=tuning();
+            if cfg.inline_local_pool&&cfg.size_classes&&(1..=MAX_SEGS).contains(&segments)&&async_senders()==0{
+                if let Some(buf)=TX.with(|tx|tx.borrow_mut().sizes.take_wire(segments)){return buf}
+            }
+            Vec::with_capacity(segments*DGRAM_MAX)
+        };
+        let mut pk=Packer::new(if overflow{Vec::with_capacity(DGRAM_MAX)}else{snapshot_buffer()},
+            (id,ack,if overflow{stamp}else{tick},next));
         let mut aux=Vec::new();
-        let mut sequences=Vec::new();
+        let mut sequences=SequenceIndex::default();
         if let Some(st)=st{
             for (seq,sent,body) in st.out.iter().skip(skip){
                 if rel_quiet(sent,tick){continue}
@@ -366,7 +410,7 @@ impl Prepared{
         }
         if overflow{
             if pk.n!=0{aux.push(pk.finish().0);}
-            pk=Packer::new(Vec::with_capacity(capacity),(id,ack,tick,next));
+            pk=Packer::new(snapshot_buffer(),(id,ack,tick,next));
         }
         let (snapshot,segments)=if snapshot_fits{write(&mut pk);pk.finish()}else{(Vec::new(),0)};
         Self{aux,snapshot,segments,sequences}
@@ -376,7 +420,7 @@ impl Prepared{
         let total=snapshot.len()+aux.iter().map(Vec::len).sum::<usize>();
         let prefix=aux.len();
         let held=128+aux.capacity()*std::mem::size_of::<Vec<u8>>()+prefix*DGRAM_MAX+
-            snapshot.capacity()+sequences.capacity()*std::mem::size_of::<(usize,u32)>();
+            snapshot.capacity()+sequences.allocation();
         debug_assert!(held<=storage.0);
         storage.resize_down(held);
         let receipt=funded_flight(s,tick,prefix,prefix+segments,sequences,storage);
@@ -388,6 +432,10 @@ impl Prepared{
             }
             for (j,data) in snapshot.chunks(MAX_SEGS*DGRAM_MAX).enumerate(){
                 port_queue::framed(s.sock,addr,data,data.len().div_ceil(DGRAM_MAX),receipt.offset(prefix+j*MAX_SEGS));
+            }
+            // framed() copied the payload into its bounded writer arena.
+            if tuning().inline_local_pool&&tuning().size_classes&&segments<=MAX_SEGS{
+                TX.with(|tx|tx.borrow_mut().recycle(snapshot));
             }
             return total as u64
         }
@@ -642,9 +690,18 @@ pub(crate) struct PortDemand{
     backlog:u64,metadata:u64,backing:u64,
 }
 impl PortDemand{
-    pub(crate) fn add(&mut self,w:&WireCost){
+    // Only these counters feed live pressure and the link warning.
+    // Expand the rest on sampled ticks, when the complete report is read.
+    #[inline]
+    pub(crate) fn add_pressure(&mut self,w:&WireCost){
         let near=w.near as u64;
-        self.viewers+=1;self.near+=near;self.far+=w.rows.saturating_sub(w.near) as u64;
+        self.viewers+=1;
+        self.unrepresentable+=w.missing as u64;
+        self.near_floor+=if near==0{42}else{near*13+30*near.div_ceil(105)+21};
+    }
+    pub(crate) fn add(&mut self,w:&WireCost){
+        self.add_pressure(w);
+        self.near+=w.near as u64;self.far+=w.rows.saturating_sub(w.near) as u64;
         self.first+=w.new as u64;self.retries+=w.retry as u64;
         debug_assert!(w.skipped<=w.datagrams);
         self.planned+=w.datagrams as u64;
@@ -656,14 +713,13 @@ impl PortDemand{
         }
         self.headers+=(offered*DATA_HDR) as u64;self.frames+=w.frames as u64;
         self.padding+=w.bytes.saturating_sub(w.logical().saturating_sub(w.missing)) as u64;
-        self.packets+=offered as u64;self.unrepresentable+=w.missing as u64;
+        self.packets+=offered as u64;
         self.tail+=w.tail as u64;
-        self.near_floor+=if near==0{42}else{near*13+30*near.div_ceil(105)+21};
         self.backlog+=w.backlog as u64;self.metadata+=w.metadata as u64;
         self.backing+=w.allocation as u64;
     }
 }
-pub(crate) fn report_demand(tick:u32,ports:&[PortDemand;16],diagnostics:bool)->bool{
+pub(crate) fn report_demand(tick:u32,ports:&[PortDemand;16],details:bool)->bool{
     let mut floor=0;let mut affected=0u16;let mut viewers=0;
     for (i,p) in ports.iter().enumerate(){
         if p.viewers!=0{affected|=1<<i;}
@@ -672,7 +728,7 @@ pub(crate) fn report_demand(tick:u32,ports:&[PortDemand;16],diagnostics:bool)->b
     if floor>250_000_000{
         eprintln!("link_insufficient tick={tick} viewers={viewers} active_ports={affected:#06x} near_floor={floor} missing_capacity={}",floor-250_000_000);
     }
-    if tick%6000==5999||diagnostics&&tick%101==0{
+    if details{
         let accepted=ACCEPTED_PACKETS.iter().map(|lane|lane.0.load(Ordering::Relaxed)).sum::<u64>();
         eprintln!("demand tick={tick} accepted_total={accepted} phase={} ports={ports:?} reserved={} exhausted={} stalled_ack={} split={} snapshot_unrepresentable={} missed={}",
             tick%4,RESERVED.load(Ordering::Relaxed),EXHAUSTED.load(Ordering::Relaxed),STALLED_ACK.load(Ordering::Relaxed),
@@ -684,6 +740,22 @@ pub(crate) fn report_demand(tick:u32,ports:&[PortDemand;16],diagnostics:bool)->b
 #[cfg(test)]
 mod delivery_tests{
     use super::*;
+    #[test]
+    fn unsampled_demand_preserves_all_pressure_inputs() {
+        let mut light = PortDemand::default();
+        let mut full = PortDemand::default();
+        for near in [0, 1, 104, 105, 106, 26773] {
+            let w = WireCost {near, rows:near+3, missing:usize::from(near==26773),
+                bytes:399, frames:9, datagrams:2, ..Default::default()};
+            light.add_pressure(&w);
+            full.add(&w);
+        }
+        assert_eq!((light.viewers,light.near_floor,light.unrepresentable),
+                   (full.viewers,full.near_floor,full.unrepresentable));
+        assert_eq!(light.unrepresentable,1);
+        assert_eq!(light.near_floor,42+13*(1+104+105+106+26773)+30*(1+1+1+2+255)+21*5);
+        assert_eq!(full.headers,12*DATA_HDR as u64);
+    }
     use tide::proto::{begin,end,Put,S_INFO,S_LEAVE,S_TICK_END};
     #[test]
     fn deferred_and_partial_offer_counts_never_wrap(){
@@ -723,6 +795,55 @@ mod delivery_tests{
         v.u32(t).u32(7).f32(1.).f32(2.).u8(0).u8(0);end(&mut v,at);
         assert_eq!(v.len(),21);v
     }
+    #[test]
+    fn exact_buffer_and_single_sequence_match_reference_across_gso_boundaries(){
+        let rows=vec![[73;13];MAX_SEGS*STATE_RECORDS_PER_DGRAM];
+        for count in [0,1,102,103,104,105,106,210,1100,4079,4198]{
+            let s=session();
+            let mut st=s.st.lock().unwrap();
+            let body=[1,0,S_INFO];
+            add(&mut st,&body);
+            let hdr=(s.id,1,7,1);
+            let tail=tail(hdr.2);
+            let mut size=Size::new();
+            size.reliable(body.len());
+            let n=size.finish(count,tail.len());
+            let mut expected=Packer::new(Vec::new(),(s.id,1,7,2));
+            expected.rel(1,&body);
+            expected.state(&rows,&[0..count],hdr.2);
+            expected.unrel(&tail);
+            let (reference,segments)=expected.finish();
+            assert_eq!(segments,n);
+            let cached=vec![0xfe;n*DGRAM_MAX];
+            let ptr=cached.as_ptr();
+            let reuse=tuning().inline_local_pool&&tuning().size_classes&&n<=MAX_SEGS&&async_senders()==0;
+            if reuse{TX.with(|tx|tx.borrow_mut().sizes.give_wire(cached));}
+            let packet=Prepared::encode(Some(&st),0,hdr,0,false,true,n,|pk|{
+                pk.state_counted(&rows,&[0..count],hdr.2,count,true);
+                pk.unrel(&tail);
+            });
+            assert_eq!(packet.snapshot,reference);
+            assert_eq!(packet.snapshot.capacity(),n*DGRAM_MAX);
+            if reuse{assert_eq!(packet.snapshot.as_ptr(),ptr);}
+            assert_eq!(packet.sequences.entries(),&[(0,1)]);
+            assert_eq!(packet.sequences.allocation(),0);
+            let r=flight(&s,7,0,n,packet.sequences);
+            drop(st);
+            assert_eq!(s.mailbox.tx.published_next.load(Ordering::Acquire),1);
+            r.accept(0,1);
+            assert_eq!(s.mailbox.tx.published_next.load(Ordering::Acquire),2);
+            if n>1{
+                assert_eq!(s.snapshot.load(Ordering::Acquire),0);
+                r.accept(1,n-1);
+            }
+            assert_eq!(s.snapshot.load(Ordering::Acquire),7);
+        }
+        let mut index=SequenceIndex::default();
+        for row in [(0,1),(0,4),(1,7),(41,31)]{index.push(row);}
+        assert_eq!(index.entries(),&[(0,1),(0,4),(1,7),(41,31)]);
+        assert!(index.allocation()>=std::mem::size_of_val(index.entries()));
+    }
+
     #[test]
     fn combined_boundaries_selection_and_counted_paths_agree(){
         let rows=vec![[3;13];26774];
@@ -857,7 +978,7 @@ mod delivery_tests{
         let mut st=old.st.lock().unwrap();
         st.acknowledge_mode(999,true);
         assert_eq!(st.out.front_seq(),Some(3));
-        let b=build(&st,9);assert_eq!(b.sequences,vec![(0,3),(1,4)]);
+        let b=build(&st,9);assert_eq!(b.sequences.entries(),&[(0,3),(1,4)]);
         assert_eq!(old.snapshot.load(Ordering::Relaxed),0);
         drop(st);
         assert_eq!(new.st.lock().unwrap().submitted_next,1);

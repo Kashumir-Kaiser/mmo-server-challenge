@@ -25,6 +25,9 @@ pub(crate) mod spatial_index;
 use spatial_workers::SpatialWorkers;
 use spatial_index::SpatialIndex;
 
+#[cfg(test)]
+pub(crate) fn test_surface_mode(x:f32,y:f32)->u8{current::mode(x,y,0)}
+
 // Compact authoritative movement/visibility row: no heap pointers or
 // transport handles. Order wide fields first to keep the hot stride small.
 #[repr(C)]
@@ -59,7 +62,12 @@ impl Player {
     #[inline]
     pub fn mode(&self)->u8{current::mode(self.x,self.y,self.layer)}
     pub fn flags(&self) -> u8 {
-        let mode=self.mode();
+        self.flags_in_cell(TerrainMap::cell_of(self.x,self.y))
+    }
+    #[inline]
+    pub(super) fn flags_in_cell(&self,cell:usize) -> u8 {
+        debug_assert_eq!(cell,TerrainMap::cell_of(self.x,self.y));
+        let mode=current::mode_in_cell(cell,self.layer);
         mode | self.role << 2 | if mode==1&&self.ferry&&self.role==0{16}else{0}
     }
     fn place(&self) -> Place {
@@ -111,7 +119,7 @@ impl SurveyPhaseLoads {
         self.slots[slot]=Some((port,phase as u8,estimate));
         phase as u8
     }
-    fn reduce(&mut self,views:&[View])->[crate::udp::PortDemand;16]{
+    fn reduce<const DETAILS:bool>(&mut self,views:&[View])->[crate::udp::PortDemand;16]{
         let mut ports=[crate::udp::PortDemand::default();16];
         for (slot,view) in self.slots.iter_mut().zip(views){
             let Some((port,phase,charge))=slot.as_mut()else{continue};
@@ -121,7 +129,9 @@ impl SurveyPhaseLoads {
                 let value=&mut self.far[*port][*phase as usize];
                 *value=*value-*charge+updated;*charge=updated;
             }
-            if let Some(p)=ports.get_mut(*port){p.add(cost);}
+            if let Some(p)=ports.get_mut(*port){
+                if DETAILS { p.add(cost); } else { p.add_pressure(cost); }
+            }
         }
         ports
     }
@@ -154,7 +164,7 @@ fn survey_bytes_break_count_ties_and_retire_exactly(){
     assert_eq!(loads.assign(4,0,130),2);
     let mut views:Vec<View>=(0..5).map(|_|View::default()).collect();
     views[4].wire_cost.full=true;views[4].wire_cost.rows=500;views[4].wire_cost.near=100;
-    loads.reduce(&views);loads.reduce(&views);
+    loads.reduce::<false>(&views);loads.reduce::<true>(&views);
     assert_eq!(loads.far[0][2],200+400*13);
     for i in 0..5{loads.close(i);}
     assert_eq!(loads.ports[0],[0;4]);assert_eq!(loads.far[0],[0;4]);
@@ -238,8 +248,10 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
 // Only called with AVX2 available and the specialized scalar movement
 // contract selected. Gather moving rows into a stack tile, resolve terrain,
 // then scatter only those rows. Sparse tiles use the scalar path instead.
-fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::movement::AxisTable) {
-    use crate::movement::{MoveTile,Movement,MOVE_LANES,NO_CELL};
+fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,_table:&crate::movement::AxisTable) {
+    use crate::movement::{MoveTile,MOVE_LANES};
+    #[cfg(feature="devtools")]
+    use crate::movement::{Movement,NO_CELL};
     for chunk in players.chunks_mut(MOVE_LANES) {
         let mut tile=MoveTile::default();
         for (i,p) in chunk.iter_mut().enumerate() {
@@ -249,7 +261,7 @@ fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::moveme
             if crate::dev::enabled()&&p.dev_speed>1&&!p.ferry {
                 // A developer override owns no persistent certificate here.
                 let mut scratch=NO_CELL;
-                step_player(p,map,Movement::Specialized,table,&mut scratch);
+                step_player(p,map,Movement::Specialized,_table,&mut scratch);
                 continue;
             }
             tile.set(i,p.x,p.y,p.dir.0,p.dir.1,p.layer);
@@ -1397,24 +1409,27 @@ impl World {
                     let p=self.players[slot].as_mut().expect("active movement slot");
                     let old=(p.x.to_bits(),p.y.to_bits());
                     step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
-                    spatial.after_step(slot,p,table);
-                    self.current.update(slot,p.x,p.y);
+                    if let Some(cell)=spatial.after_step(slot,p,table){
+                        self.current.update_cell(slot,cell);
+                    }
                     if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
                 }
             }else if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()){
                 for &slot in &self.movers.dense{
                     let p=self.players[slot].as_mut().expect("active movement slot");
                     step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
-                    spatial.after_step(slot,p,table);
-                    self.current.update(slot,p.x,p.y);
+                    if let Some(cell)=spatial.after_step(slot,p,table){
+                        self.current.update_cell(slot,cell);
+                    }
                 }
             }else{
                 for (slot,(p,cache)) in self.players.iter_mut().zip(&mut self.terrain_cache).enumerate(){
                     if let Some(p)=p{
                         if p.dir!=(0.,0.){
                             step_player(p,map,movement,table,cache);
-                            spatial.after_step(slot,p,table);
-                            self.current.update(slot,p.x,p.y);
+                            if let Some(cell)=spatial.after_step(slot,p,table){
+                                self.current.update_cell(slot,cell);
+                            }
                         }
                     }
                 }
@@ -1610,7 +1625,7 @@ impl World {
                         &[],
                         &v.tail,
                         &grid.wire,
-                        &v.runs,
+                        &mut v.runs,
                         selection,
                         direct_selection,
                         selection.map(|_|selected_count)
@@ -1808,8 +1823,13 @@ impl World {
         let mut reliable=0;let mut affected=0;
         for a in pressure{reliable+=a.0.into_inner();affected+=a.1.into_inner();}
         self.current.observe(tick,micros(started.elapsed()),false,reliable,affected,players.len()-self.free.len());
-        let demand=self.survey_phases.reduce(&self.views);
-        self.current.capacity(crate::udp::report_demand(tick,&demand,profile));
+        let details = tick%6000==5999 || sample_tick;
+        let demand = if details {
+            self.survey_phases.reduce::<true>(&self.views)
+        } else {
+            self.survey_phases.reduce::<false>(&self.views)
+        };
+        self.current.capacity(crate::udp::report_demand(tick,&demand,details));
         #[cfg(target_os="linux")]
         if let Some(ports)=crate::udp::port_queue::sample(){self.current.service(tick,ports);}
         self.broadcast.clear();
@@ -1988,6 +2008,7 @@ mod tests {
                 let spatial=w.spatial_index.as_ref().unwrap();
                 for (slot,p) in w.players.iter().enumerate(){
                     assert_eq!(spatial.base_cell(slot),p.as_ref().map(|p|crate::view::base_cell(p.x,p.y)));
+                    assert_eq!(w.current.slot_cell(slot),p.as_ref().map(|p|TerrainMap::cell_of(p.x,p.y)));
                 }
                 a.rebuild(&w.players,&w.cold);b.rebuild_indexed(&w.players,&w.cold,None,spatial);
                 assert_eq!(a.wire.as_slice(),b.wire.as_slice(),"mode={mode:?} tick={tick}");
@@ -2234,6 +2255,8 @@ mod tests {
     #[test]
     fn grouped_geometry_preserves_noncoincident_viewers_and_hysteresis() {
         let mut w=World::new(42,TerrainMap::open());
+        // Tile plans precede grouped geometry and can reorder STATE runs.
+        w.grid.force_tile_aoi(0);
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
         for id in 0..160u32 {
             w.join(id,peer.clone(),format!("Test{id}"));
@@ -2360,7 +2383,9 @@ mod tests {
                 // tick 4 changes flags while positions remain fixed.
                 if tick==2&&i%32==0{p.x+=0.125;}
                 if tick>=3{p.x+=0.25;}
-                p.layer=if tick>=4{1}else{0};
+                // Physical anchoring no longer changes the visual mode.
+                // A fishing role changes the actual wire flags on every row.
+                p.role=u8::from(tick>=4);
                 if tick>=5&&i%2==0{p.y+=0.25;}
                 p.seq=tick;
             }
@@ -2525,6 +2550,9 @@ mod tests {
         }
         scalar.force_view_reuse(false);
         cached.force_partial_reuse();
+        // Repeated positions otherwise take the representative path before
+        // the per-word cache whose hits this test checks.
+        cached.force_tile_hybrid(false);
         let (mut a,mut b)=(View::default(),View::default());
         let mut hit_after_move = false;
         let mut known = std::collections::BTreeSet::new();
@@ -2871,6 +2899,9 @@ mod tests {
         let n=1152usize;
         for i in 0..n{w.join(i as u32,peer.clone(),format!("T{i}"));}
         w.grid.force_cell_bounds(false);
+        // Temporal matrices take precedence over the reciprocal path.
+        w.grid.force_tile_horizon("off");
+        w.grid.force_tile_state_order(false);
         w.grid.force_group_aoi(0);
         w.grid.force_shared(0);
         w.grid.force_state_count(true);
@@ -2919,6 +2950,9 @@ mod tests {
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
         for i in 0..384u32{w.join(i,peer.clone(),format!("T{i}"));}
         w.grid.force_cell_bounds(false);
+        // Isolate partial bulk membership in reference STATE order.
+        w.grid.force_tile_horizon("off");
+        w.grid.force_tile_state_order(false);
         w.grid.force_group_aoi(0);
         w.grid.force_shared(0);
         w.grid.force_state_count(true);
@@ -2975,6 +3009,9 @@ mod tests {
             w.join(i,peer.clone(),format!("Test{i}"));
         }
         w.grid.force_cell_bounds(false);
+        // Compare the tile join and streaming scanner in the same order.
+        w.grid.force_tile_horizon("off");
+        w.grid.force_tile_state_order(false);
         w.grid.force_shared(0);
         w.grid.force_group_aoi(0);
         w.grid.force_state_count(true);
@@ -3024,6 +3061,9 @@ mod tests {
     #[test]
     fn shared_exact_geometry_preserves_individual_membership_and_self_exclusion() {
         let mut w=World::new(42,TerrainMap::open());
+        // Unshared positions must fall back to the streaming reference.
+        w.grid.force_tile_aoi(0);
+        w.grid.force_group_aoi(0);
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
         for id in 0..160u32 {
             w.join(id,peer.clone(),format!("Test{id}"));

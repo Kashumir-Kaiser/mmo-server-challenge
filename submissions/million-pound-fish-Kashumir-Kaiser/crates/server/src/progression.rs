@@ -220,9 +220,10 @@ impl Record {
         let rules=&catalog().mastery;
         let Some(&gain)=e.species.checked_sub(1).and_then(|i|rules.species_credit.get(i as usize)) else{return false;};
         let mut schools=0u8;let mut changed=false;
-        let mask=applied&learned;
-        for i in 0..crate::skills::COUNT{
-            if mask&(1u32<<i)==0{continue;}
+        let mut mask=applied&learned;
+        while mask!=0 {
+            let i=mask.trailing_zeros() as usize;
+            mask&=mask-1;
             let Some(skill)=crate::skills::definition(i as u8+1)else{continue;};
             schools|=1u8<<(skill.school-1);
             let xp=&mut self.technique_xp[i];

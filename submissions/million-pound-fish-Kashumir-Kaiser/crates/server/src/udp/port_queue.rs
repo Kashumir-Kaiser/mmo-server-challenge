@@ -502,7 +502,7 @@ mod tests{
     fn failed_prefix_fences_only_its_own_snapshot(){
         let s=super::super::delivery_tests::session();
         let next=super::super::delivery_tests::session();
-        let r=flight(&s,10,2,3,Vec::new());
+        let r=flight(&s,10,2,3,SequenceIndex::default());
         let mut b=Block::new(0);
         for i in 0..4{
             b.append(destination(),1,(42,1,if i<2{0}else{10},1),|pk|{

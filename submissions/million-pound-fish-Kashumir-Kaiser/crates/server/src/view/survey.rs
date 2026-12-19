@@ -6,7 +6,7 @@
 //! Every viewer owns only its survey tick and exceptional INFO arrivals.
 //! Actual historic coordinates, not assumed velocities, certify the
 //! bounds, so discontinuous dev moves also retain exact geometry.
-use super::{append_run, Grid, View, Window, PHASES, SIDE};
+use super::{append_run, Grid, GridLookup, View, Window, PHASES, SIDE};
 use crate::game::{Player,PlayerCold};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -122,6 +122,14 @@ impl Bounds {
     #[inline]
     fn class(self,x:f32,y:f32,r2:f32,len:usize)->Class{
         if self.count==0{return Class::Outside;}
+        // Most occupied cells away from a crowd contain one point.
+        // A lone historical survivor still cannot certify missing lanes.
+        if self.count==1{
+            let dx=self.min_x-x;
+            let dy=self.min_y-y;
+            return if dx*dx+dy*dy>r2{Class::Outside}
+                else if len==1{Class::Full}else{Class::Mixed};
+        }
         let axis=|p:f32,a:f32,b:f32|{
             let da=a-p;let db=b-p;
             let lo=if a<=p&&p<=b{0.}else{(da*da).min(db*db)};
@@ -441,21 +449,40 @@ fn select_except(runs:&mut Vec<std::ops::Range<usize>>,selection:&mut Vec<super:
     let count=if own<a||own>=b{b-a}else{b-a-1};
     if own<a||own>=b{
         if a<b{
-            selection.push(super::StateSelection{base:a,end:b,bits:0});
+            super::StateSelection::append_span(selection,a,b);
             stats.push_span(a,b,crate::udp::STATE_RECORDS_PER_DGRAM);
         }
     }else{
         if a<own{
-            selection.push(super::StateSelection{base:a,end:own,bits:0});
+            super::StateSelection::append_span(selection,a,own);
             stats.push_span(a,own,crate::udp::STATE_RECORDS_PER_DGRAM);
         }
         if own+1<b{
-            selection.push(super::StateSelection{base:own+1,end:b,bits:0});
+            super::StateSelection::append_span(selection,own+1,b);
             stats.push_span(own+1,b,crate::udp::STATE_RECORDS_PER_DGRAM);
         }
     }
     *selected_count+=count;
     count
+}
+// Survey rows contain one CellRun per distinct occupied column in
+// spatial-key order. The published rank is exactly an index into that
+// slice, even when a column contains many players or the row is empty.
+// Direct and binary profiles keep the original search as a fallback.
+#[inline]
+fn window_cells(grid:&Grid,y:usize,lo:usize,hi:usize)->&[CellRun]{
+    let g=&grid.survey;
+    let row=&g.cells[g.row_starts[y]..g.row_starts[y+1]];
+    let rank=match grid.lookup{
+        GridLookup::Persistent=>&grid.persistent.rows[y].rank,
+        GridLookup::Bitmap=>&grid.bitmap.rows[y],
+        _=>{
+            let start=row.partition_point(|c|c.col<lo);
+            let end=row.partition_point(|c|c.col<=hi);
+            return &row[start..end];
+        }
+    };
+    &row[rank.rank(lo)..rank.rank(hi+1)]
 }
 fn columns(w:Window,row:usize)->Option<(usize,usize)>{
     (w.ly as usize<=row&&row<=w.hy as usize).then_some((w.lo,w.hi))
@@ -588,17 +615,14 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
             }
         }
     }
-    let y0=before.map_or(now.ly,|w|w.ly.min(now.ly)) as usize;
-    let y1=before.map_or(now.hy,|w|w.hy.max(now.hy)) as usize;
+    let y0=before.map_or(now.ly,|w|w.ly.min(now.ly));
+    let y1=before.map_or(now.hy,|w|w.hy.max(now.hy));
     let plan=g.owners[own];
     let key=grid.keys[own] as usize;
     let mut candidates=0usize;
-    for y in y0..=y1{
+    for y in grid.scan_rows(0,y0,y1){
             let Some((lo,hi))=union_columns(now,before,y)else{continue;};
-            let row=&g.cells[g.row_starts[y]..g.row_starts[y+1]];
-            let a=row.partition_point(|c|c.col<lo);
-            let b=row.partition_point(|c|c.col<=hi);
-            for c in &row[a..b]{
+            for c in window_cells(grid,y,lo,hi){
                 let len=c.end-c.start;
                 let bits=if plan!=usize::MAX&&y.abs_diff(key/SIDE)<=7&&c.col.abs_diff(key%SIDE)<=7{
                     g.plans[plan+y*15+c.col-(key/SIDE*15+key%SIDE)]
@@ -614,7 +638,9 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
                 candidates+=len;
                 // Reuse the near classification on full-survey ticks.
                 // Only boundary runs need a second radius mask.
-                let near=if survey{shared_class(bits,c.now,p.x,p.y,NEAR2,len)}else{curr};
+                let near=if survey&&curr!=Class::Outside{
+                    shared_class(bits,c.now,p.x,p.y,NEAR2,len)
+                }else{curr};
                 // Steady interiors: no per-lane distance evaluation,
                 // membership access, or INFO/LEAVE bookkeeping at all.
                 if curr==Class::Full&&prev==Class::Full{
@@ -746,6 +772,152 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn prepare_lookup(grid:&mut Grid,mut keys:Vec<u32>,tick:u32){
+        keys.sort_unstable();
+        let slots:Vec<_>=(0..keys.len()).collect();
+        let ids:Vec<_>=(1..=keys.len() as u32).collect();
+        let xs:Vec<_>=keys.iter().map(|key|(key%400) as f32*25.).collect();
+        let ys:Vec<_>=keys.iter().map(|key|(key/400) as f32*25.).collect();
+        let rows:Vec<_>=(0..=SIDE).map(|r|
+            keys.partition_point(|&key|key<(r*SIDE) as u32)).collect();
+        grid.persistent.capture(&mut grid.keys,&mut grid.rows);
+        grid.keys=keys;
+        grid.rows=rows;
+        grid.persistent.rebuild(&grid.keys,&grid.rows);
+        grid.bitmap.rebuild(&grid.keys,&grid.rows);
+        grid.survey.prepare(&grid.keys,&xs,&ys,&ids,&slots,tick,u64::from(tick));
+    }
+    #[test]
+    fn occupied_windows_match_binary_search_after_layout_changes(){
+        let mut grid=Grid::default();
+        grid.force_survey(true);
+        let mut rng=tide::rng::SplitMix64(174);
+        for tick in 0..8{
+            let mut keys=vec![0,0,63,64,127,128,255,256,399,159_999];
+            // Duplicate columns, whole empty rows and movement within
+            // a row. Prefixes shift even on unmodified later rows.
+            for _ in 0..3000{
+                let row=2*rng.below(200);
+                let col=rng.below(400);
+                keys.push(row*400+col);
+            }
+            prepare_lookup(&mut grid,keys,tick);
+            for y in 0..SIDE{
+                for (lo,hi) in [(0,0),(0,399),(63,64),(126,128),(254,256),(383,399),(399,399)]{
+                    let slice=|grid:&Grid|{
+                        let cells=window_cells(grid,y,lo,hi);
+                        (cells.as_ptr(),cells.len())
+                    };
+                    grid.lookup=GridLookup::Binary;
+                    let expected=slice(&grid);
+                    for mode in [GridLookup::Bitmap,GridLookup::Persistent]{
+                        grid.lookup=mode;
+                        assert_eq!(slice(&grid),expected,"tick={tick} row={y} {lo}..={hi} {mode:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coalesced_cells_and_packed_masks_match_scalar_frame_accounting(){
+        use super::super::{SelectionStats,StateSelection};
+        let mut rng=tide::rng::SplitMix64(2026);
+        for cap in [1,2,7,31,32,63,64,65,crate::udp::STATE_RECORDS_PER_DGRAM]{
+            for _ in 0..80{
+                let mut stats=SelectionStats::default();
+                let mut items=vec![];
+                let mut expected=vec![];
+                let mut count=0;
+                let mut base=0;
+                for i in 0..24{
+                    let end=base+64;
+                    if i%6<3{
+                        let own=if i%6==2{base+31}else{usize::MAX};
+                        select_except(&mut expected,&mut items,&mut SelectionStats::default(),&mut count,base,end,own);
+                        if own==usize::MAX{stats.push_span(base,end,cap);}
+                        else{
+                            stats.push_span(base,own,cap);
+                            stats.push_span(own+1,end,cap);
+                        }
+                        if i==2{
+                            assert_eq!(items.len(),2);
+                            assert_eq!(items[0].end,own);
+                            assert_eq!(items[1].base,own+1);
+                        }
+                    }else{
+                        let bits=match i{
+                            3=>u64::MAX,4=>0xaaaa_aaaa_aaaa_aaaa,5=>1<<63,
+                            _=>rng.next_u64()>>rng.below(16)
+                        };
+                        stats.push_mask(base,end,bits,cap);
+                        if bits!=0{
+                            items.push(StateSelection{base,end,bits});
+                            append_bits(&mut expected,base,bits);
+                            count+=bits.count_ones() as usize;
+                        }
+                    }
+                    base=end;
+                }
+                let mut actual=vec![];
+                StateSelection::expand(&items,&mut actual);
+                assert_eq!(actual,expected);
+                assert_eq!(count,StateSelection::count(&items));
+                assert_eq!((stats.run_count(),stats.max_runs_per_frame()),StateSelection::classify(&items,cap));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="isolated survey costs, use --release --ignored --nocapture"]
+    fn benchmark_survey_windows_and_masks(){
+        use super::super::{SelectionStats,StateSelection};
+        use std::{hint::black_box,time::Instant};
+        let mut grid=Grid::default();
+        grid.force_survey(true);
+        let mut rng=tide::rng::SplitMix64(115);
+        let keys:Vec<_>=(0..22000).map(|_|rng.below((SIDE*SIDE) as u32)).collect();
+        let mut queries=Vec::new();
+        for (i,&key) in keys.iter().enumerate(){
+            let (x,y)=(key as usize%SIDE,key as usize/SIDE);
+            let radius=if i%4==0{7}else{2};
+            for row in y.saturating_sub(radius)..=(y+radius).min(SIDE-1){
+                queries.push((row,x.saturating_sub(radius),(x+radius).min(SIDE-1)));
+            }
+        }
+        prepare_lookup(&mut grid,keys,0);
+        let windows=|grid:&Grid|queries.iter().map(|&(y,lo,hi)|
+            window_cells(grid,y,lo,hi).len()).sum::<usize>();
+        grid.lookup=GridLookup::Binary;
+        let hits=windows(&grid);
+        let items:Vec<_>=(0..16384).map(|i|StateSelection{
+            base:i*64,end:(i+1)*64,bits:if i%4==0{u64::MAX}else{rng.next_u64()|1}
+        }).collect();
+        let cap=crate::udp::STATE_RECORDS_PER_DGRAM;
+        let expected=StateSelection::classify(&items,cap);
+        for trial in 0..7{
+            for optimized in [trial%2==0,trial%2!=0]{
+                grid.lookup=if optimized{GridLookup::Persistent}else{GridLookup::Binary};
+                let start=Instant::now();
+                for _ in 0..6{assert_eq!(windows(black_box(&grid)),hits);}
+                let window_ns=start.elapsed().as_secs_f64()*1e9/(6*queries.len()) as f64;
+                let start=Instant::now();
+                for _ in 0..32{
+                    let got=if optimized{
+                        let mut stats=SelectionStats::default();
+                        for item in black_box(&items){
+                            stats.push_mask(item.base,item.end,item.bits,cap);
+                        }
+                        (stats.run_count(),stats.max_runs_per_frame())
+                    }else{StateSelection::classify(black_box(&items),cap)};
+                    assert_eq!(got,expected);
+                }
+                let mask_ns=start.elapsed().as_secs_f64()*1e9/(32*items.len()) as f64;
+                eprintln!("optimized={optimized} ns/window={window_ns:.3} ns/mask={mask_ns:.3}");
+            }
+        }
+    }
+
     #[test]
     fn old_cell_lookup_and_compaction_keep_exact_identity_at_the_boundary(){
         let mut g=SurveyGrid::new(true);

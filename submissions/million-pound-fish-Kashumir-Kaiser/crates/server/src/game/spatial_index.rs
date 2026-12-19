@@ -86,14 +86,14 @@ impl SpatialIndex{
     // Call only after an actual ordinary authoritative movement step.
     // Direction is the current command, never inferred from positions.
     #[inline]
-    pub(super) fn after_step(&mut self,slot:usize,p:&Player,table:&AxisTable){
+    pub(super) fn after_step(&mut self,slot:usize,p:&Player,table:&AxisTable)->Option<usize>{
         let word=self.words[slot];
         if self.mode==Mode::Horizon&&word&HORIZON_MASK!=0{
             self.words[slot]=word-(1<<HORIZON_SHIFT);
             debug_assert_eq!(word&CELL_MASK,crate::view::base_cell(p.x,p.y));
             #[cfg(test)]
             {self.skipped+=1;}
-            return;
+            return None;
         }
         let key=table.spatial_cell(word&CELL_MASK,p.x,p.y);
         let changed=key!=word&CELL_MASK;
@@ -101,7 +101,9 @@ impl SpatialIndex{
             table.spatial_horizon(key,p.x,p.y,p.dir)
         }else{0};
         self.words[slot]=(word&DIRTY)|key|(steps<<HORIZON_SHIFT);
-        if changed{self.mark(slot);}
+        // Forward the exact new cell to the live density index. Even a
+        // row already dirty from a join can cross another boundary.
+        if changed{self.mark(slot);Some(key as usize)}else{None}
     }
 
     // Both consumers must finish before clearing the journal. The

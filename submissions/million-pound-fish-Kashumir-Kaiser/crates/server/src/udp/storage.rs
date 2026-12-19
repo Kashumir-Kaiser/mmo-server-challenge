@@ -523,7 +523,7 @@ mod storage_tests{
                 let s=delivery_tests::session();
                 let mut ticket=plan.ticket();
                 let (parts,events,stage)=prepare_parts(&mut Vec::new(),Visibility::default(),
-                    &plan,&[],&tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
+                    &plan,&[],tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
                 let mut st=s.st.lock().unwrap();
                 assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:1},1200,&mut ticket),Ok(true));
                 assert_eq!(st.out.len(),1);
@@ -555,13 +555,13 @@ mod storage_tests{
             let plan=Broadcast::default();
             LIMIT_BYTES.store(base+quiet.raw.0,Ordering::Release);
             let mut ticket=quiet.control_ticket(&plan,false);
-            assert!(prepare_parts(&mut raw,Visibility::default(),&plan,&[],&tuning(),
+            assert!(prepare_parts(&mut raw,Visibility::default(),&plan,&[],tuning(),
                 &mut ticket,&mut quiet).is_none());
             assert!(quiet.pending_control&&raw==expected);
             LIMIT_BYTES.store(base+quiet.raw.0+control_space(1,1),Ordering::Release);
             let mut ticket=quiet.control_ticket(&plan,false);
             let (parts,events,stage)=prepare_parts(&mut raw,Visibility::default(),&plan,&[],
-                &tuning(),&mut ticket,&mut quiet).unwrap();
+                tuning(),&mut ticket,&mut quiet).unwrap();
             let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
             assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:quiet.prefix},1201,&mut ticket),Ok(true));
             assert_eq!(st.out.at_index(0).2.bytes(),expected.as_slice());
@@ -583,7 +583,7 @@ mod storage_tests{
             let mut quiet=QuietTx::default();
             let mut ticket=quiet.control_ticket(&plan,false);
             let (parts,events,stage)=prepare_parts(&mut Vec::new(),wave(12960,16),&plan,&[],
-                &tuning(),&mut ticket,&mut quiet).unwrap();
+                tuning(),&mut ticket,&mut quiet).unwrap();
             let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
             assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:quiet.prefix},1200,&mut ticket),Ok(true));
             assert_eq!(st.out.at_index(0).2.bytes(),frame.as_slice());
@@ -600,7 +600,7 @@ mod storage_tests{
             let mut quiet=QuietTx::default();
             let mut ticket=plan.ticket();
             let (parts,events,stage)=prepare_parts(&mut Vec::new(),wave(12960,16),&plan,&[],
-                &tuning(),&mut ticket,&mut quiet).unwrap();
+                tuning(),&mut ticket,&mut quiet).unwrap();
             ticket.resize_down(200);
             LIMIT_BYTES.store(LIVE_BYTES.load(Ordering::Acquire),Ordering::Release);
             let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
@@ -613,7 +613,7 @@ mod storage_tests{
             LIMIT_BYTES.store(LIVE_BYTES.load(Ordering::Acquire)+512,Ordering::Release);
             let mut retry=quiet.control_ticket(&absent,false);
             let (parts,events,stage)=prepare_parts(&mut raw,Visibility::default(),&absent,&[],
-                &tuning(),&mut retry,&mut quiet).unwrap();
+                tuning(),&mut retry,&mut quiet).unwrap();
             // Leave just the preallocated queue positions available.
             retry.resize_down(0);
             assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:quiet.prefix},1201,&mut retry),Ok(false));
@@ -636,7 +636,7 @@ mod storage_tests{
             let plan=admit_broadcast(&frame,1).unwrap();
             let mut ticket=plan.ticket();
             let (parts,events,stage)=prepare_parts(&mut Vec::new(),wave(4320,16),&plan,&[],
-                &tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
+                tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
             let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
             assert_eq!(st.submit_ordered(Waiting{parts,events,stage,prefix:1},1200,&mut ticket),Ok(true));
             assert_eq!(st.out.len(),81);
@@ -686,7 +686,7 @@ mod storage_tests{
             let plan=admit_broadcast(&h,1).unwrap();
             let mut ticket=plan.ticket();
             let (mut parts,events,mut stage)=prepare_parts(&mut Vec::new(),wave(4320,16),
-                &plan,&[],&tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
+                &plan,&[],tuning(),&mut ticket,&mut QuietTx::default()).unwrap();
             let mut st=SessState{next_seq:1,submitted_next:1,..Default::default()};
             st.admit_parts(&mut parts,events,1200,&mut stage,&mut ticket).unwrap();
             let mut buf=[0u8;DGRAM_MAX];
@@ -746,7 +746,7 @@ mod storage_tests{
         quiet.defer_control(&mut raw,&h);
         raw.extend_from_slice(&[1,0,tide::proto::S_RESULT]);
         let (parts,_,_stage)=prepare_parts(&mut raw,wave(1,8),&Broadcast::default(),&[],
-            &tuning(),&mut Lease::default(),&mut quiet).unwrap();
+            tuning(),&mut Lease::default(),&mut quiet).unwrap();
         assert_eq!(parts.iter().map(|b|b.bytes()[2]).collect::<Vec<_>>(),
             vec![tide::proto::S_WELCOME,h[2],tide::proto::S_RESULT,S_INFO]);
         assert!(quiet.fixed.is_none());
@@ -772,7 +772,7 @@ mod storage_tests{
         v
     }
     fn commit(st:&mut SessState,v:Visibility){
-        let (mut parts,count,mut budget)=prepare_parts(&mut Vec::new(),v,&Broadcast::default(),&[],&tuning(),&mut Lease::default(),&mut QuietTx::default()).unwrap();
+        let (mut parts,count,mut budget)=prepare_parts(&mut Vec::new(),v,&Broadcast::default(),&[],tuning(),&mut Lease::default(),&mut QuietTx::default()).unwrap();
         let pointers=parts.iter().map(|b|b.bytes().as_ptr()).collect::<Vec<_>>();
         let old=st.out.len();
         assert!(st.commit_parts(&mut parts,count,1,&mut budget));

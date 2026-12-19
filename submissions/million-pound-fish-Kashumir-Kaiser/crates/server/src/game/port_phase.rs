@@ -825,8 +825,11 @@ mod tests{
         let mut views:Vec<View>=(0..4).map(|_|View::default()).collect();
         let hits:[AtomicUsize;4]=Default::default();
         let flushed:[AtomicUsize;3]=Default::default();
-        let total=plan.run(&mut views,1,&|slot,_|{
+        let total=plan.run(&mut views,1,&|slot,view|{
             hits[slot].fetch_add(1,Ordering::Relaxed);
+            // Production records the phase contribution in the viewer
+            // callback. Two 66-unit views should replace each port estimate.
+            view.record_port_work(1,66);
             (32,1)
         },&|port|{flushed[port].fetch_add(1,Ordering::Relaxed);},&||{});
         assert_eq!(total,(128,4));

@@ -44,7 +44,7 @@ const SOCK_BUF: usize = 32 << 20;
 pub(crate) const STATE_RECORDS_PER_DGRAM:usize=(DGRAM_MAX-DATA_HDR-9)/13;
 
 // Resolve configuration once, outside the packet and per-viewer loops.
-#[derive(Clone,Copy,Debug)]
+#[derive(Debug)]
 struct UdpTuning {
     fanout_counters:bool,
     lazy_limits:bool,
@@ -245,7 +245,7 @@ impl UdpTuning {
 }
 static TUNING:OnceLock<UdpTuning>=OnceLock::new();
 #[inline]
-fn tuning()->UdpTuning {*TUNING.get_or_init(UdpTuning::read)}
+fn tuning()->&'static UdpTuning {TUNING.get_or_init(UdpTuning::read)}
 
 // Traffic diagnostics do not participate in admission, retransmission,
 // rate limits or gameplay. Aggregate them on the owner thread and publish
@@ -850,14 +850,16 @@ impl SessState {
                 return;
             }
         }
+        // Keep the whole prefix charged until every owned body is gone.
+        // Release once per ACK instead of a contended RMW per packet.
+        let mut freed=0;
         while self.out.front_seq().is_some_and(|seq|seq<ack) {
             let m=self.out.pop_front().unwrap();
             self.out_bytes-=m.body.bytes().len();
-            let freed=m.body.private_bytes();
-            drop(m);
-            self.backing.resize_down(self.backing.0.saturating_sub(freed));
+            freed+=m.body.private_bytes();
             self.burst.visible-=self.burst.credit.pop_front().unwrap_or(0) as usize;
         }
+        self.backing.resize_down(self.backing.0.saturating_sub(freed));
         self.burst.release(self.out_bytes);
         self.release_empty();
     }
@@ -1120,10 +1122,22 @@ static PROBE_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static PROBE_TIME: Mutex<Option<Instant>> = Mutex::new(None);
 thread_local! { static PROBE_SEQ: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
+#[inline]
+fn probe_due(enabled:bool)->bool {
+    enabled && PROBE_SEQ.with(|n| { let i=n.get(); n.set(i.wrapping_add(1)); i % 4096 == 0 })
+}
+
+// Inline workers dispatch and service the same batch synchronously.
+// Sample actual syscalls without competing for the async handoff slot.
+#[inline]
+fn sample_inline(enabled:bool,descriptors:usize)->Option<(Instant,Instant,usize)> {
+    if descriptors==0 || !probe_due(enabled){return None}
+    let now=Instant::now();
+    Some((now,now,descriptors))
+}
+
 fn sample_dispatch(q: &SendBatch) {
-    if !tuning().fanout_counters { return; }
-    let sample = PROBE_SEQ.with(|n| { let i=n.get(); n.set(i.wrapping_add(1)); i % 4096 == 0 });
-    if !sample || PROBE_ADDR.load(Ordering::Relaxed) != 0 { return; }
+    if !probe_due(tuning().fanout_counters) || PROBE_ADDR.load(Ordering::Relaxed) != 0 { return; }
     let mut time = PROBE_TIME.lock().unwrap();
     if PROBE_ADDR.load(Ordering::Relaxed) == 0 {
         *time = Some(Instant::now());
@@ -1741,6 +1755,9 @@ impl CompactReturn {
         // record admits owners in original message order (cache policy
         // only); oversized batches are discarded rather than copied.
         batch.retain_mut(|out|{
+            // Recycled buffers must not pin a session, a failed flight or
+            // its storage lease until a producer happens to need a buffer.
+            out.receipt=None;
             let buf=std::mem::replace(&mut out.buf,PacketBuf::Own(Vec::new()));
             #[cfg(target_os="linux")]
             let buf=match buf{
@@ -3141,11 +3158,41 @@ impl Iterator for ClassBits{
 #[derive(Default)]
 struct SizePool {
     bins:[Vec<Vec<u8>>;CLASS_COUNT],
+    // Reliable packet storage is charged at exact wire capacity. Rounding
+    // up to a power of two can exceed a flight's existing reservation.
+    wire:Vec<Vec<Vec<u8>>>,
     bytes:usize,
     #[cfg(feature="udp-class-bitmap")]
     occupied:u16,
 }
 impl SizePool {
+    // Keep at most half the existing per-worker budget in exact sizes.
+    // A one-segment buffer (1400 bytes) is too small for every normal bin.
+    fn give_wire(&mut self,buf:Vec<u8>) {
+        let cap=buf.capacity();
+        let n=cap/DGRAM_MAX;
+        debug_assert!((1..=MAX_SEGS).contains(&n)&&cap==n*DGRAM_MAX);
+        if cap>LOCAL_CLASS_BUDGET.saturating_sub(self.bytes){return}
+        if self.wire.len()<n{self.wire.resize_with(n,Vec::new);}
+        let bin=&mut self.wire[n-1];
+        // A worker can finish a partial batch on all sixteen ports.
+        // The single-datagram class also serves quiet snapshots, so keep
+        // enough of those buffers to survive a complete worker flush.
+        const SINGLES:usize=16*BATCH;
+        const OTHER_BYTES:usize=(LOCAL_CLASS_BUDGET/2-SINGLES*DGRAM_MAX)/(MAX_SEGS-1);
+        let limit=if n==1{SINGLES}else{CLASS_LIMIT.min(OTHER_BYTES/cap)};
+        if bin.len()<limit{
+            self.bytes+=cap;
+            bin.push(buf);
+        }
+    }
+    fn take_wire(&mut self,segments:usize)->Option<Vec<u8>> {
+        let mut buf=self.wire.get_mut(segments.checked_sub(1)?)?.pop()?;
+        debug_assert_eq!(buf.capacity(),segments*DGRAM_MAX);
+        self.bytes-=buf.capacity();
+        buf.clear();
+        Some(buf)
+    }
     fn capacity_class(cap:usize)->Option<usize> {
         if cap<(1<<CLASS_MIN_LOG)||cap>(1<<CLASS_MAX_LOG){return None;}
         Some((cap.ilog2()-CLASS_MIN_LOG) as usize)
@@ -3432,8 +3479,14 @@ impl Tx {
         b.clear();b
     }
     fn recycle(&mut self,buf:Vec<u8>) {
-        if tuning().size_classes{self.sizes.give(buf);}
-        else if self.pool.len()<256{self.pool.push(buf);}
+        let options=tuning();
+        if options.size_classes{
+            let cap=buf.capacity();
+            if options.inline_local_pool&&cap%DGRAM_MAX==0&&
+                (DGRAM_MAX..=MAX_SEGS*DGRAM_MAX).contains(&cap)&&async_senders()==0{
+                self.sizes.give_wire(buf);
+            }else{self.sizes.give(buf);}
+        }else if self.pool.len()<256{self.pool.push(buf);}
     }
     #[cfg(target_os="linux")]
     fn keep_local_compact(&mut self,mut plan:Box<scatter::CompactPlan>,limit:usize){
@@ -3665,6 +3718,7 @@ impl Tx {
             }
         }
         let mut q = std::mem::take(&mut self.queues[sock]);
+        let sample=sample_inline(tuning().fanout_counters,q.len());
         #[cfg(target_os="linux")]
         let (dropped,bytes)={
             debug_assert!(!port_queue::active(),"queued ticks bypass Tx");
@@ -3675,6 +3729,7 @@ impl Tx {
         };
         #[cfg(not(target_os="linux"))]
         let (dropped, bytes) = send_batch(&sockets()[sock], &q);
+        report_service(sample,sock,1,dropped);
         self.traffic.sent(stats,bytes,dropped);
         for o in q.drain(..) {
             self.recycle_out(o.buf);
@@ -4375,7 +4430,7 @@ mod send_batch_tests {
                 let owned=scatter::OwnedPlan::new(plan,&rows,&runs,&tail);
                 let buf=if scatter{PacketBuf::Scatter(Box::new(owned))}
                     else{PacketBuf::OwnStride{bytes:owned.materialize(),stride:layout.stride()}};
-                let r=flight(&s,99,0,3,vec![]);
+                let r=flight(&s,99,0,3,SequenceIndex::default());
                 let row=Out::new(0,addr,buf,3).tracked(r.clone());
                 let mut offset=0;
                 let result=retry_plain(&row,None,|bytes|{
@@ -4405,7 +4460,7 @@ mod send_batch_tests {
             let parts=total.div_ceil(MAX_SEGS);
             for budget in [0,262144]{for start in 0..BATCH{for fail in 0..parts{
                 let bad=delivery_tests::session();
-                let receipt=flight(&bad,55,0,total,vec![]);
+                let receipt=flight(&bad,55,0,total,SequenceIndex::default());
                 let mut queue=Vec::new();
                 let mut seen=vec![0u8;start+63];
                 let mut accepted=Vec::new();
@@ -5392,6 +5447,48 @@ pub(crate) fn prepare_queued_snapshot(records:&mut crate::view::WireRows)->Optio
     None
 }
 
+/// The survey leaves the reusable range list empty. Preserve an existing
+/// list from the other visibility modes, which can also provide a selection.
+#[inline]
+fn prepare_state_runs<'a>(
+    runs: &mut Vec<std::ops::Range<usize>>,
+    selection: Option<&'a [crate::view::StateSelection]>,
+    direct: bool,
+) -> Option<&'a [crate::view::StateSelection]> {
+    if !runs.is_empty() { return None; }
+    let items = selection?;
+    if direct { return Some(items); }
+    crate::view::StateSelection::expand(items, runs);
+    None
+}
+
+#[test]
+fn deferred_pack_dispatch_preserves_spans_masks_and_existing_runs() {
+    use crate::view::StateSelection as Item;
+    let items = [
+        Item { base: 2, end: 63, bits: 0 },
+        Item { base: 63, end: 72, bits: 0 },
+        Item { base: 72, end: 136, bits: 0x5555_5555_5555_5555 },
+    ];
+    let mut runs = Vec::with_capacity(40);
+    let allocated = runs.as_ptr();
+    let selected = prepare_state_runs(&mut runs, Some(&items), true).unwrap();
+    assert!(std::ptr::eq(selected, &items[..]));
+    assert!(runs.is_empty());
+    assert!(prepare_state_runs(&mut runs, Some(&items), false).is_none());
+    let mut expected = vec![2..73];
+    expected.extend((74..136).step_by(2).map(|i| i..i+1));
+    assert_eq!(runs, expected);
+    assert_eq!(runs.as_ptr(), allocated);
+    for direct in [false, true] {
+        assert!(prepare_state_runs(&mut runs, Some(&items), direct).is_none());
+        assert_eq!(runs, expected);
+    }
+    runs.clear();
+    assert!(prepare_state_runs(&mut runs, None, true).is_none());
+    assert!(runs.is_empty());
+}
+
 /// Queue one tick's output for a client and send it: reliable messages
 /// (`events`, the shared broadcast chunks, `rel`) are added to the client's
 /// resend queue, then everything due goes out with the unreliable snapshot.
@@ -5406,7 +5503,7 @@ pub(crate) fn send_tick(
     rel: &[u8],
     unrel: &[u8],
     records: &[[u8; 13]],
-    runs: &[std::ops::Range<usize>],
+    runs: &mut Vec<std::ops::Range<usize>>,
     selection:Option<&[crate::view::StateSelection]>,
     selection_direct:bool,
     state_count_hint:Option<usize>,
@@ -5416,10 +5513,12 @@ pub(crate) fn send_tick(
     stats: &NetStats,
 ) -> u64 {
     let options=tuning();
+    // OnceLock sender configuration is fixed before the first tick.
+    let inline=inline_fanout_available();
     #[cfg(target_os="linux")]
-    let inline_owners=options.inline_owner_bank&&async_senders()==0;
+    let inline_owners=options.inline_owner_bank&&inline;
     #[cfg(target_os="linux")]
-    let inline_bodies=options.inline_body_bank&&async_senders()==0;
+    let inline_bodies=options.inline_body_bank&&inline;
     let sampled = options.fanout_counters && tick % 101 == 0 && s.id % 64 == (tick / 101) % 64;
     let split=options.split_reliable;
     // The count is needed for exact STATE header packing anyway. Compute
@@ -5471,10 +5570,10 @@ pub(crate) fn send_tick(
         let mut incomplete=visibility.failed;
         let staged_visibility=visibility.bytes!=0;
         let visibility=if incomplete{Visibility::default()}else{visibility};
-        let mut parts=prepare_parts(events,visibility,bcast,rel,&options,&mut ticket,quiet);
+        let mut parts=prepare_parts(events,visibility,bcast,rel,options,&mut ticket,quiet);
         if parts.is_none()&&staged_visibility&&(bcast.present||quiet.pending_control||quiet.fixed.is_some()){
             incomplete=true;
-            parts=prepare_parts(events,Visibility::default(),bcast,rel,&options,&mut ticket,quiet);
+            parts=prepare_parts(events,Visibility::default(),bcast,rel,options,&mut ticket,quiet);
         }
         let item=if let Some((parts,events,stage))=parts{
             Waiting{parts,events,stage,prefix:quiet.prefix}
@@ -5549,7 +5648,7 @@ pub(crate) fn send_tick(
             port_queue::capacity_failure(s.sock,tick,snapshot);
         }
     }
-    let write=|pk:&mut Packer|{
+    let write=|pk:&mut Packer,runs:&[std::ops::Range<usize>]|{
         if let Some(items)=selection{pk.state_selected(records,items,tick,state_count);}
         else{pk.state_counted(records,runs,tick,state_count,options.direct_pack);}
         pk.unrel(unrel);
@@ -5572,9 +5671,13 @@ pub(crate) fn send_tick(
         if !packet_storage.fund(need,&mut ticket){
             return stream_pressure(s,st,tick,hdr,stats,traffic,records,runs,selection,state_count,unrel,true)
         }
-        let plan=Prepared::encode(st.as_deref(),skip,hdr,stamp,overflow,snapshot<=255,snapshot,write);
+        let plan=Prepared::encode(st.as_deref(),skip,hdr,stamp,overflow,snapshot<=255,snapshot,|pk|write(pk,runs));
         debug_assert_eq!(plan.segments,if snapshot<=255{snapshot}else{0});
         drop(st);
+        if sampled&&plan.segments!=0{
+            eprintln!("udp_pack_sample tick={tick} session={} path=reliable state_records={state_count} datagrams={} contiguous_bytes_written={}",
+                s.id,plan.aux.len()+plan.segments,plan.snapshot.len()+plan.aux.iter().map(Vec::len).sum::<usize>());
+        }
         return plan.send(s,tick,queued,stats,packet_storage)
     }
     let wait=quiet_wait.unwrap();
@@ -5585,35 +5688,36 @@ pub(crate) fn send_tick(
     drop(st);
     #[cfg(target_os="linux")]
     if queued{
-        let receipt=if segments==1{Receipt::Single(s.clone(),tick)}else{flight(s,tick,0,segments,Vec::new())};
-        return port_queue::pack(receipt,s.sock,s.send_address(),segments,hdr,write)
+        let receipt=if segments==1{Receipt::Single(s.clone(),tick)}else{flight(s,tick,0,segments,SequenceIndex::default())};
+        return port_queue::pack(receipt,s.sock,s.send_address(),segments,hdr,|pk|write(pk,runs))
     }
     let tracked=|buf,n|Out::new(s.sock,s.send_address(),buf,n).tracked(Receipt::Single(s.clone(),tick));
     let single_capacity=DGRAM_MAX.saturating_sub(DATA_HDR+9+unrel.len())/13;
     if options.single_pack&&state_count<=single_capacity{
         let packet=TX.with(|tx|{
             let tx=&mut *tx.borrow_mut();
-            let mut pk=Packer::new(tx.buf(s.sock,if options.size_classes{DGRAM_MAX}else{0}),hdr);
+            let buf=if options.inline_local_pool&&options.size_classes&&inline{
+                tx.sizes.take_wire(1).unwrap_or_else(||Vec::with_capacity(DGRAM_MAX))
+            }else{tx.buf(s.sock,if options.size_classes{DGRAM_MAX}else{0})};
+            let mut pk=Packer::new(buf,hdr);
             let single=if let Some(items)=selection{
                 pk.single_state_selection(records,items,tick,state_count,unrel)
             }else{pk.single_state_tail(records,runs,tick,state_count,unrel)};
-            if single{Some(pk.buf)}
-            else{tx.recycle(pk.buf);None}
+            if !single{tx.recycle(pk.buf);return None}
+            let total=pk.buf.len() as u64;
+            tx.push(s.sock,tracked(PacketBuf::Own(pk.buf),1),stats);
+            Some(total)
         });
-        if let Some(buf)=packet{
-            let total=buf.len() as u64;
-            TX.with(|tx|tx.borrow_mut().push(s.sock,
-                tracked(PacketBuf::Own(buf),1),stats));
+        if let Some(total)=packet{
             if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=single_state state_records={state_count} datagrams=1 contiguous_bytes_written={total}",s.id);}
             return total;
         }
     }
-    let mut expanded_runs=Vec::new();
-    let direct_selection=selection.filter(|_|runs.is_empty()&&selection_direct);
-    let runs:&[std::ops::Range<usize>]=if runs.is_empty()&&direct_selection.is_none(){
-        if let Some(items)=selection{crate::view::StateSelection::expand(items,&mut expanded_runs);}
-        &expanded_runs
-    }else{runs};
+    // Queued, reliable, pressure and single-packet output all read the
+    // survey selection directly. Only expand for the remaining run-based
+    // packers, retaining the View's allocation across worker migrations.
+    let direct_selection=prepare_state_runs(runs,selection,selection_direct);
+    let runs=runs.as_slice();
     #[cfg(target_os="linux")]
     if direct_selection.is_none()&&options.grouped_scatter {
         if let Some(snapshot)=queued_snapshot{
@@ -5635,7 +5739,7 @@ pub(crate) fn send_tick(
                     let (wire,total)=(groups.wire,groups.total);
                     TX.with(|tx|{
                         let tx=&mut *tx.borrow_mut();
-                        let receipt=if groups.groups().len()==1{Receipt::Single(s.clone(),tick)}else{flight(s,tick,0,wire,Vec::new())};
+                        let receipt=if groups.groups().len()==1{Receipt::Single(s.clone(),tick)}else{flight(s,tick,0,wire,SequenceIndex::default())};
                         for group in groups.groups(){
                             let runs=group.runs();
                             let count=group.suffix_rows();
@@ -5733,7 +5837,7 @@ pub(crate) fn send_tick(
         }
     }
     #[cfg(target_os="linux")]
-    if direct_selection.is_none()&&state_count>=scatter::MIN_RECORDS&&(options.scatter&&async_senders()==0||
+    if direct_selection.is_none()&&state_count>=scatter::MIN_RECORDS&&(options.scatter&&inline||
         queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL) {
         if let Some(layout)=scatter::Layout::new_optimized(state_count,runs,unrel) {
 
@@ -5788,7 +5892,7 @@ pub(crate) fn send_tick(
         if !packet_storage.grow(512+segments*1500){
             return stream_pressure(s,None,tick,hdr,stats,traffic,records,runs,selection,state_count,unrel,true)
         }
-        let plan=Prepared::encode(None,0,hdr,0,false,true,segments,write);
+        let plan=Prepared::encode(None,0,hdr,0,false,true,segments,|pk|write(pk,runs));
         return plan.send(s,tick,false,stats,packet_storage)
     }
     TX.with(|tx| {
@@ -6873,6 +6977,52 @@ mod packing_tests {
     }
 
     #[test]
+    fn exact_packet_reuse_is_bounded_and_shares_the_worker_budget(){
+        let mut pool=SizePool::default();
+        assert!(pool.take_wire(0).is_none()&&pool.take_wire(MAX_SEGS+1).is_none());
+        for n in 1..=MAX_SEGS{
+            let mut packet=vec![123;n*DGRAM_MAX];
+            packet.truncate(17);
+            let ptr=packet.as_ptr();
+            pool.give_wire(packet);
+            assert!(pool.take_wire(n+1).is_none());
+            let borrowed=pool.take_wire(n).unwrap();
+            assert!(borrowed.is_empty());
+            assert_eq!(borrowed.as_ptr(),ptr);
+            assert_eq!(borrowed.capacity(),n*DGRAM_MAX);
+            assert_eq!(pool.bytes,0);
+        }
+        for n in 1..=MAX_SEGS{
+            let slots=if n==1{16*BATCH}else{CLASS_LIMIT};
+            for _ in 0..=slots{pool.give_wire(Vec::with_capacity(n*DGRAM_MAX));}
+            assert!(pool.wire[n-1].len()<=slots);
+        }
+        assert_eq!(pool.wire[0].len(),16*BATCH);
+        assert!(pool.bytes<=LOCAL_CLASS_BUDGET/2);
+        for _ in 0..CLASS_LIMIT{pool.give(Vec::with_capacity(1<<CLASS_MAX_LOG));}
+        assert!(pool.bytes<=LOCAL_CLASS_BUDGET);
+        for n in 1..=MAX_SEGS{
+            while let Some(buf)=pool.take_wire(n){assert_eq!(buf.capacity(),n*DGRAM_MAX);}
+        }
+        assert_eq!(pool.bytes,pool.bins.iter().flatten().map(Vec::capacity).sum::<usize>());
+    }
+
+    #[test]
+    fn inline_sampling_tracks_real_batches_only_when_enabled(){
+        PROBE_SEQ.with(|n|n.set(0));
+        assert!(sample_inline(false,8).is_none());
+        assert!(sample_inline(true,0).is_none());
+        for i in 0..=4096{
+            let sample=sample_inline(true,23);
+            assert_eq!(sample.is_some(),i%4096==0);
+            if let Some((queued,started,n))=sample{
+                assert_eq!(queued,started);
+                assert_eq!(n,23);
+            }
+        }
+    }
+
+    #[test]
     fn compact_reverse_record_reuses_batch_and_bounds_every_owner(){
         let addr="127.0.0.1:7000".parse().unwrap();
         let mut q=Vec::with_capacity(BATCH);
@@ -6885,9 +7035,15 @@ mod packing_tests {
         for cap in [4096,8192,524289]{
             q.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(cap)),1));
         }
+        let session=delivery_tests::session();
+        q[1].receipt=Some(Receipt::Single(session.clone(),1));
+        q[2].receipt=Some(flight(&session,2,0,1,SequenceIndex::default()));
+        q[2].accepted();
         let ptr=q.as_ptr();
         let batch_cost=q.capacity()*std::mem::size_of::<Out>();
         let record=CompactReturn::new(q,batch_cost+6144,false,true).unwrap();
+        assert!(record.batch.iter().all(|out|out.receipt.is_none()));
+        assert_eq!(Arc::strong_count(&session),1);
         assert_eq!(record.batch.as_ptr(),ptr);
         assert_eq!(record.batch.len(),2);
         assert_eq!(record.retained_capacity(),batch_cost+6144);
@@ -6975,7 +7131,8 @@ mod packing_tests {
         }
         for (lane,ptr,_p) in owners{
             let mut pool=pools[lane].lock().unwrap();
-            assert_eq!(pool.batch().unwrap().as_ptr(),ptr);
+            let batch=pool.batch().unwrap();
+            assert_eq!(batch.as_ptr(),ptr);
             assert_eq!(pool.bytes,2048);
             assert!(pool.batch().is_none());
         }
