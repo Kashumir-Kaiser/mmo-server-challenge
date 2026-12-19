@@ -53,12 +53,13 @@ class Angler:
                 if op == 129:
                     self.id, self.tick, self.x, self.y = struct.unpack_from('<IIff', body)
                 elif op == 135:
-                    tick, _, x, y, flags, layer = struct.unpack_from('<IIffBB', body)
+                    tick, move_seq, x, y, flags, layer = struct.unpack_from('<IIffBB', body)
                     if tick < self.tick:
                         continue
                     if tick > self.tick and self.id:
                         assert math.hypot(x-self.x,y-self.y) <= 5*(tick-self.tick)+0.05, 'Non-core movement detected'
                     self.mode = flags & 3
+                    self.move_seq = move_seq
                     self.tick, self.x, self.y, self.layer = tick, x, y, layer
                 elif op == 136:
                     self.latest['reject'] = tuple(body)
@@ -91,16 +92,19 @@ class Angler:
         await self.send(op, struct.pack('<I'+fmt, self.seq, *args))
 
     async def walk(self, x, y):
-        # Follow an exact axis-aligned route, stopping at each waypoint.
-        for axis, target in [('x', x), ('y', y)]:
-            current = getattr(self, axis)
-            if abs(current-target) <= 5:
-                continue
-            sign = 1. if target > current else -1.
-            await self.core(2, 'ff', sign if axis == 'x' else 0., sign if axis == 'y' else 0.)
-            await self.until(lambda: (getattr(self, axis)-target)*sign >= -2.5, timeout=12+abs(target-current)/100)
+        # The free surface is continuous. Travel straight to each waypoint,
+        # then correct any overshoot after the server acknowledges the stop.
+        for _ in range(5):
+            dx, dy = x-self.x, y-self.y
+            distance = math.hypot(dx, dy)
+            if distance <= 5:
+                return
+            ux, uy = dx/distance, dy/distance
+            await self.core(2, 'ff', ux, uy)
+            await self.until(lambda: (x-self.x)*ux + (y-self.y)*uy <= 2.5, timeout=12+distance/100)
             await self.core(2, 'ff', 0., 0.)
-            await asyncio.sleep(.15)
+            await self.until(lambda: self.move_seq == self.seq)
+        assert math.hypot(x-self.x, y-self.y) <= 5, (x, y, self.x, self.y)
 
     async def close(self):
         await self.socket.close()
@@ -223,7 +227,10 @@ async def main(url):
         owner,helper,thief,*party=group
         assert all(p.latest['inventory']['boat'] for p in players)
         assert all(p.latest['progression']['record']['xp']==0 for p in players)
-        await asyncio.gather(*(physical_ferry(p,(9712.5,7637.5,0)) for p in group))
+        await asyncio.gather(
+            *(physical_ferry(p,(9712.5,7637.5,0)) for p in group),
+            physical_ferry(deep,(9437.5,7712.5,0)),
+        )
         for partner, invited in [(helper, True), (thief, False)]:
             owner.latest.pop('fight', None)
             await owner.act('cast')
@@ -252,7 +259,8 @@ async def main(url):
             await p.act('join', target=owner.id)
             await p.until(lambda: any(m[0] == p.id and m[1] == 2 for m in p.latest.get('fight', {}).get('members', [])))
         await party[-1].act('join', target=owner.id)
-        await party[-1].until(lambda: 'full' in party[-1].latest.get('notice', {}).get('text', ''))
+        await party[-1].until(lambda: 'no unreserved slot' in party[-1].latest.get('notice', {}).get('text', ''))
+        await owner.until(lambda: len(owner.latest['fight']['members']) == 5)
         for p in [owner,helper,thief,*party[:2]]:
             p.latest.pop('ended', None)
         await owner.core(2, 'ff', 1., 0.)
@@ -278,6 +286,8 @@ async def main(url):
         await owner.close()
         players.remove(owner)
         await helper.until(lambda: 'ended' in helper.latest)
+        for event in ('inventory', 'progression'):
+            helper.latest.pop(event, None)
         await helper.act('resume', token=None)
         await helper.until(lambda: 'inventory' in helper.latest and 'progression' in helper.latest)
         assert 'payout' not in helper.latest
@@ -289,12 +299,14 @@ async def main(url):
         assert restored_owner.latest['progression']['record'] == owner_record
         assert restored_owner.latest['inventory']['count'] == owner_count
         print('Owner disconnect cancelled the shared encounter without granting rewards; account restored.', flush=True)
-        await physical_ferry(deep,(9437.5,7712.5,0))
         await deep.act('first_fish',turn_in=False)
         await deep.until(lambda: deep.latest['inventory']['quest']=='active')
         await physical_ferry(deep,(9787.5,8262.5,0))
+        # The ferry is open before First Fish, but a fresh wallet cannot pay.
+        assert deep.latest['inventory']['cash'] < deep.latest['inventory']['ferry_fare']
         await deep.act('travel',destination=4,order=deep.latest['inventory']['ferry_order'])
-        await deep.until(lambda: 'Complete Old Tern' in deep.latest.get('notice',{}).get('text',''))
+        await deep.until(lambda: '25-coin ferry fare' in deep.latest.get('notice',{}).get('text',''))
+        assert deep.latest['inventory']['ferry_ticket'] is None
         await deep.walk(9812.5,8262.5)
         await deep.walk(9812.5,8287.5)
         await deep.core(4,'B',1)
@@ -361,7 +373,8 @@ async def main(url):
         await deep.until(lambda: deep.layer == 2)
         deep.latest.pop('fight',None)
         await deep.act('cast')
-        await deep.until(lambda: deep.latest['fight']['weight'] == 1_000_000)
+        await deep.until(lambda: 'fight' in deep.latest)
+        assert deep.latest['fight']['weight'] == 1_000_000
         before=deep.latest['progression']['record']['xp']
         await fish([deep], deep, boss=True)
         gain=deep.latest['payout']['xp']

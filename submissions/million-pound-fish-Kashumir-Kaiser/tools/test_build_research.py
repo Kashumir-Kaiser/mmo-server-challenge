@@ -121,6 +121,21 @@ class TrainingEvidence(unittest.TestCase):
                 self.assertFalse(item["accepted"])
                 self.assertTrue(item["data_plane_missing"])
 
+    def test_inline_service_without_a_sender_ring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case, scene = self.fixture(tmp, send=False)
+            log = case / "server.log"
+            original = log.read_text()
+            for count in (0, 16):
+                log.write_text(original + f"\nudp_send_sample socket=3 descriptors={count} "
+                               "service_batches=1 dispatch_to_service_us=0 service_us=12 service_drops=0\n")
+                item = evidence(case, scene, 0, permit_light=True)
+                self.assertEqual(item["accepted"], count > 0)
+                work = item["sampled_work"]
+                self.assertEqual(work["send"]["descriptors"], count)
+                self.assertEqual(work["sender_max_queue_wait_us"], 0)
+                self.assertEqual(work["ring_samples"], 0)
+
     def test_generator_void_and_semantic_failure_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             case, scene = self.fixture(tmp, void=True)

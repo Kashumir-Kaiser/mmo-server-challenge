@@ -11,7 +11,6 @@ import math
 from bridge_smoke import Angler, fish, flow_solution, physical_ferry, rhythm_targets
 
 DOCK = (9712.5, 7637.5, 0)
-HEAD = (9437.5, 7712.5, 0)
 REQUESTS = itertools.count(1)
 
 
@@ -45,17 +44,31 @@ async def solo(p):
 
 
 async def license_angler(p):
-    assert not p.latest['inventory']['boat']
-    await physical_ferry(p, HEAD)
+    # The starter skiff is available immediately. Trade and duel access
+    # depend on completing First Fish, independently of boat ownership.
+    assert p.latest['inventory']['boat'] and p.latest['inventory']['quest'] == 'available'
+    # Call the fleet guide from the stationary skiff at spawn.
+    assert p.mode == 1
     await p.act('first_fish', turn_in=False)
     await p.until(lambda: p.latest['inventory']['quest'] == 'active')
-    await physical_ferry(p, DOCK)
     await solo(p)
     assert p.latest['inventory']['quest'] == 'ready'
-    await physical_ferry(p, HEAD)
+    material = p.latest['inventory']['material']
     await p.act('first_fish', turn_in=True)
-    await p.until(lambda: p.latest['inventory']['boat'])
-    await physical_ferry(p, DOCK)
+    await p.until(lambda: p.latest['inventory']['quest'] == 'complete')
+    assert p.latest['inventory']['boat'] and p.latest['inventory']['material'] == material + 1
+
+
+async def meet_at_market(a, b):
+    # A line blocks another solo cast within 40 units. Travel together
+    # once both players have received their first-catch rewards.
+    if math.hypot(a.x-b.x, a.y-b.y) <= 40:
+        await license_angler(a)
+        await license_angler(b)
+    else:
+        await asyncio.gather(license_angler(a), license_angler(b))
+    await asyncio.gather(physical_ferry(a, DOCK), physical_ferry(b, DOCK))
+    assert math.hypot(a.x-b.x, a.y-b.y) <= 40
 
 
 async def trade(p, op, **args):
@@ -220,9 +233,8 @@ async def main(url):
         b=await Angler.open(url)
         players.append(b)
         assert all(p.latest['inventory']['cash']==0 for p in players)
-        await license_angler(a)
-        await license_angler(b)
-        assert math.hypot(a.x-b.x,a.y-b.y)<=40
+        await meet_at_market(a, b)
+        print('Both anglers completed First Fish and met at the market.', flush=True)
         party,seat=await form_party(a,b)
         await exchange(a,b)
         b=await interrupted_trade(a,b,url,players,party,seat)

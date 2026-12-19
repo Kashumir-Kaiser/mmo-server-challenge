@@ -1032,11 +1032,13 @@ def positive(s):
 
 def self_test():
     assert PROFILES["threshold"] == THRESHOLD
-    assert THRESHOLD_WORKERS == 6 and THRESHOLD_SENDERS == 0
-    assert profile_threads("threshold", THRESHOLD) == (6, 0)
+    assert THRESHOLD_WORKERS == 8 and THRESHOLD_SENDERS == 0
+    assert profile_threads("threshold", THRESHOLD) == (8, 0)
     assert profile_threads("threshold-async-active", ACTIVE_ASYNC) == (4, 2)
     assert profile_threads("threshold-legacy", LEGACY_THRESHOLD) == (4, 2)
-    assert profile_threads("threshold-inline-active", ACTIVE_INLINE) == (6, 0)
+    assert profile_threads("threshold-inline-active", ACTIVE_INLINE) == (8, 0)
+    assert THRESHOLD["TIDE_CURRENT"] == "on"
+    assert THRESHOLD["TIDE_AOI_HISTORY"] == "survey"
     assert THRESHOLD["TIDE_TX_GROUPED_SCATTER"] == "on"
     assert THRESHOLD["TIDE_TX_GROUP_SHAPE_REUSE"] == "on"
     assert THRESHOLD["TIDE_TX_PLAN_HOT_REUSE"] == "on"
