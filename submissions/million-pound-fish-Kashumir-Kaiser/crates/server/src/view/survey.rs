@@ -82,7 +82,7 @@ struct Aligned {
     frame:usize,
     xs:Vec<f32>,
     ys:Vec<f32>,
-    // Only the steady age-four publication allocates aligned arrays.
+    // Only the steady age-four publication allocates aligned coordinates.
     // Store the bits in current spatial row order, once for all viewers.
     present:Vec<u64>,
     all_near_known:bool,
@@ -294,12 +294,21 @@ impl SurveyGrid {
             a.retired.sort_unstable_by_key(|p|(p.y.to_bits(),p.id));
         }
         self.layout_epoch=Some(layout_epoch);
-        let steady=&mut self.aligned[AGES-1];
+        let (young,steady)=self.aligned.split_at_mut(AGES-1);
+        let steady=&mut steady[0];
+        // Near-only publications need identity, not coordinates, once
+        // displacement is certified. One bit per row and age lets a
+        // 64-lane batch span cells with different arrival histories.
+        // Start with survivors so quiet publications need no bit writes.
+        for a in young.iter_mut(){
+            a.present.clear();
+            if n>=WIDTH{a.present.resize(n.div_ceil(WIDTH),u64::MAX);}
+        }
         let historical=&self.frames[steady.frame];
         steady.xs.resize(n,ABSENT);steady.ys.resize(n,ABSENT);
-        steady.present.resize(n.div_ceil(64),0);steady.present.fill(0);
-        // One historical bounds visit per current row. Short ages are
-        // resolved only for the viewers and runs actually needing them.
+        steady.present.resize(n.div_ceil(WIDTH),0);steady.present.fill(u64::MAX);
+        // One historical bounds visit per current row. Short ages still
+        // use exact historic points whenever displacement is uncertain.
         self.cells.clear();self.row_starts.clear();
         self.row_starts.resize(SIDE+1,0);
         let mut row=0;
@@ -319,9 +328,15 @@ impl SurveyGrid {
                         let p=historical.points[slot];
                         debug_assert_eq!(p.id,ids[row]);
                         steady.xs[row]=p.x;steady.ys[row]=p.y;
-                        steady.present[row/64]|=1u64<<(row%64);
                         old.add(p.x,p.y);
-                    }else{steady.xs[row]=ABSENT;steady.ys[row]=ABSENT;}
+                    }else{
+                        steady.xs[row]=ABSENT;steady.ys[row]=ABSENT;
+                        let keep=!(1u64<<(row%WIDTH));
+                        steady.present[row/WIDTH]&=keep;
+                        if n>=WIDTH&&usize::from(life)<young.len(){
+                            for a in &mut young[usize::from(life)..]{a.present[row/WIDTH]&=keep;}
+                        }
+                    }
                     row+=1;
                 }
                 self.cells.push(CellRun{col:key as usize%SIDE,start,end:row,now,old,tenure});
@@ -426,11 +441,17 @@ fn append_bits(runs:&mut Vec<std::ops::Range<usize>>,base:usize,mut bits:u64){
     }
 }
 #[inline]
-fn mask(class:Class,xs:&[f32],ys:&[f32],x:f32,y:f32,r2:f32,grid:&Grid)->u64{
+fn mask(class:Class,start:usize,end:usize,xs:&[f32],ys:&[f32],x:f32,y:f32,r2:f32,grid:&Grid)->u64{
     match class{
         Class::Outside=>0,
-        Class::Full=>all_bits(xs.len()),
-        Class::Mixed=>grid.kernel.masks_wide(xs,ys,x,y,r2).0,
+        Class::Full=>all_bits(end-start),
+        Class::Mixed=>{
+            // A short scalar tail is disproportionately expensive for
+            // small windows. Round to a full AVX2 vector where the
+            // published arrays permit it, discarding all extra lanes.
+            let stop=(start+(end-start).next_multiple_of(8)).min(xs.len());
+            grid.kernel.masks_wide(&xs[start..stop],&ys[start..stop],x,y,r2).0&all_bits(end-start)
+        }
     }
 }
 #[inline]
@@ -619,57 +640,77 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
     let y1=before.map_or(now.hy,|w|w.hy.max(now.hy));
     let plan=g.owners[own];
     let key=grid.keys[own] as usize;
+    // Only the steady survey and displacement-certified near views
+    // have exact prior data in current spatial order. Other ages, cold
+    // joins and uncertified near views retain their original lookup.
+    let wide=age==Some(AGES)||near_known&&grid.ids.len()>=WIDTH;
     let mut candidates=0usize;
     for y in grid.scan_rows(0,y0,y1){
             let Some((lo,hi))=union_columns(now,before,y)else{continue;};
-            for c in window_cells(grid,y,lo,hi){
-                let len=c.end-c.start;
-                let bits=if plan!=usize::MAX&&y.abs_diff(key/SIDE)<=7&&c.col.abs_diff(key%SIDE)<=7{
-                    g.plans[plan+y*15+c.col-(key/SIDE*15+key%SIDE)]
-                }else{0};
-                let curr=shared_class(bits>>if survey{2}else{0},c.now,p.x,p.y,r2,len);
-                if !survey&&curr==Class::Outside{continue;}
-                let prev=prior.map_or(Class::Outside,|(age,center,_)|{
-                    if near_known&&usize::from(c.tenure)>age{Class::Full}
-                    else if age==AGES-1{shared_class(bits>>4,c.old,center.x,center.y,FULL2,len)}
-                    else{Class::Mixed}
-                });
-                if curr==Class::Outside&&prev==Class::Outside{continue;}
-                candidates+=len;
-                // Reuse the near classification on full-survey ticks.
-                // Only boundary runs need a second radius mask.
-                let near=if survey&&curr!=Class::Outside{
-                    shared_class(bits,c.now,p.x,p.y,NEAR2,len)
-                }else{curr};
+            let cells=window_cells(grid,y,lo,hi);
+            // A row window is contiguous even across empty columns.
+            // Fuse short cells into wide masks. Large occupied cells
+            // keep their cheaper whole-cell certificates. Candidates
+            // count all lanes actually inspected in either path.
+            let packed=match cells{
+                [first,_,..,last] if wide&&last.end-first.start<=cells.len()*(WIDTH/2)=>Some(last.end),
+                _=>None,
+            };
+            let groups=if packed.is_some(){&cells[..1]}else{cells};
+            for c in groups{
+                let (stop,curr,prev,near)=if let Some(end)=packed{
+                    // Four 25-unit rows apart implies at least 75 units
+                    // of vertical separation, safely outside NEAR2.
+                    let near=if survey&&y.abs_diff(key/SIDE)>3{Class::Outside}else{Class::Mixed};
+                    (end,Class::Mixed,Class::Mixed,near)
+                }else{
+                    let len=c.end-c.start;
+                    let bits=if plan!=usize::MAX&&y.abs_diff(key/SIDE)<=7&&c.col.abs_diff(key%SIDE)<=7{
+                        g.plans[plan+y*15+c.col-(key/SIDE*15+key%SIDE)]
+                    }else{0};
+                    let curr=shared_class(bits>>if survey{2}else{0},c.now,p.x,p.y,r2,len);
+                    if !survey&&curr==Class::Outside{continue;}
+                    let prev=prior.map_or(Class::Outside,|(age,center,_)|{
+                        if near_known&&usize::from(c.tenure)>age{Class::Full}
+                        else if age==AGES-1{shared_class(bits>>4,c.old,center.x,center.y,FULL2,len)}
+                        else{Class::Mixed}
+                    });
+                    if curr==Class::Outside&&prev==Class::Outside{continue;}
+                    let near=if survey&&curr!=Class::Outside{
+                        shared_class(bits,c.now,p.x,p.y,NEAR2,len)
+                    }else{curr};
+                    (c.end,curr,prev,near)
+                };
+                candidates+=stop-c.start;
                 // Steady interiors: no per-lane distance evaluation,
                 // membership access, or INFO/LEAVE bookkeeping at all.
                 if curr==Class::Full&&prev==Class::Full{
-                    let count=select_except(runs,selection,selection_stats,selected_count,c.start,c.end,own);
+                    let count=select_except(runs,selection,selection_stats,selected_count,c.start,stop,own);
                     if near==Class::Full{wire_cost.near+=count;}
                     else if near==Class::Mixed{
                         // Never rebuild membership or fragment a full span
                         // just to measure the 50-unit boundary.
-                        for start in (c.start..c.end).step_by(WIDTH){
-                            let end=(start+WIDTH).min(c.end);
-                            let bits=mask(near,&grid.xs[start..end],&grid.ys[start..end],p.x,p.y,NEAR2,grid);
+                        for start in (c.start..stop).step_by(WIDTH){
+                            let end=(start+WIDTH).min(stop);
+                            let bits=mask(near,start,end,&grid.xs,&grid.ys,p.x,p.y,NEAR2,grid);
                             wire_cost.near+=bits.count_ones() as usize-usize::from((start..end).contains(&own));
                         }
                     }
                     if COUNT{*state_count+=count;}
                     continue;
                 }
-                for start in (c.start..c.end).step_by(WIDTH){
-                    let end=(start+WIDTH).min(c.end);
+                for start in (c.start..stop).step_by(WIDTH){
+                    let end=(start+WIDTH).min(stop);
                     let own_bit=if (start..end).contains(&own){1u64<<(own-start)}else{0};
-                    let current=mask(curr,&grid.xs[start..end],&grid.ys[start..end],p.x,p.y,r2,grid)&!own_bit;
+                    let current=mask(curr,start,end,&grid.xs,&grid.ys,p.x,p.y,r2,grid)&!own_bit;
                     if current==0&&!survey{continue;}
                     let previous=prior.map_or(0,|(age,center,a)|{
                         match prev{
                             Class::Full=>all_bits(end-start),
                             Class::Outside=>0,
+                            Class::Mixed if near_known&&!a.present.is_empty()=>a.present_mask(start,end-start),
                             Class::Mixed if age==AGES-1=>{
-                                if near_known{a.present_mask(start,end-start)}
-                                else{mask(prev,&a.xs[start..end],&a.ys[start..end],center.x,center.y,FULL2,grid)}
+                                mask(prev,start,end,&a.xs,&a.ys,center.x,center.y,FULL2,grid)
                             }
                             Class::Mixed=>{
                                 let old=&g.frames[a.frame];
@@ -723,15 +764,20 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
                         }
                     }
                     if current!=0{
-                        selection.push(super::StateSelection{base:start,end,bits:current});
-                        selection_stats.push_mask(start,end,current,crate::udp::STATE_RECORDS_PER_DGRAM);
+                        if current==all_bits(end-start){
+                            super::StateSelection::append_span(selection,start,end);
+                            selection_stats.push_span(start,end,crate::udp::STATE_RECORDS_PER_DGRAM);
+                        }else{
+                            selection.push(super::StateSelection{base:start,end,bits:current});
+                            selection_stats.push_mask(start,end,current,crate::udp::STATE_RECORDS_PER_DGRAM);
+                        }
                         #[cfg(test)]
                         append_bits(runs,start,current);
                         let selected=current.count_ones() as usize;
                         *selected_count+=selected;
                         wire_cost.near+=if !survey||near==Class::Full{selected}
                             else if near==Class::Outside{0}
-                            else{(current&mask(near,&grid.xs[start..end],&grid.ys[start..end],p.x,p.y,NEAR2,grid)).count_ones() as usize};
+                            else{(current&mask(near,start,end,&grid.xs,&grid.ys,p.x,p.y,NEAR2,grid)).count_ones() as usize};
                         if COUNT{*state_count+=selected;}
                     }
                 }
@@ -978,6 +1024,69 @@ mod tests{
             }
         }
     }
+    #[test]
+    fn identity_batches_follow_current_order_across_churn_and_tick_wrap(){
+        const N:usize=5137;
+        let mut g=SurveyGrid::new(true);
+        let mut ids:Vec<_>=(1..=N as u32).collect();
+        let mut slots:Vec<_>=(0..N).collect();
+        let mut history=Vec::new();
+        for t in 0..10usize{
+            let tick=(u32::MAX-5).wrapping_add(t as u32);
+            for slot in (t..N).step_by(103){
+                g.retire(ids[slot],slot,tick);
+                ids[slot]+=N as u32;
+            }
+            // Cross cell boundaries while retaining the displacement
+            // certificate. Retirement replaces identities in-place.
+            let x=|slot:usize|5000.+(slot%17) as f32*25.+((slot+t)%5) as f32-2.;
+            let y=|slot:usize|5000.+(slot%9) as f32*25.;
+            let key=|slot:usize|super::super::base_cell(x(slot),y(slot));
+            slots.sort_unstable_by_key(|&slot|(key(slot),slot));
+            let keys:Vec<_>=slots.iter().copied().map(key).collect();
+            let xs:Vec<_>=slots.iter().copied().map(x).collect();
+            let ys:Vec<_>=slots.iter().copied().map(y).collect();
+            let ordered:Vec<_>=slots.iter().map(|&slot|ids[slot]).collect();
+            g.prepare(&keys,&xs,&ys,&ordered,&slots,tick,t as u64);
+            history.push(ids.clone());
+            for age in 1..=t.min(AGES){
+                let a=&g.aligned[age-1];
+                assert!(a.all_near_known);
+                for start in (0..N).step_by(61){
+                    let n=WIDTH.min(N-start);
+                    let expected=(0..n).fold(0,|bits,i|{
+                        let slot=slots[start+i];
+                        bits|(u64::from(ids[slot]==history[t-age][slot])<<i)
+                    });
+                    assert_eq!(a.present_mask(start,n),expected,"tick={tick} age={age} start={start}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_vector_tails_cannot_include_the_next_cell(){
+        let mut grid=Grid::default();
+        let xs:Vec<_>=(0..2*WIDTH+3).map(|i|match i%8{
+            0=>ABSENT,1=>50.,2=>50.001,3=>150.,4=>150.001,_=>0.,
+        }).collect();
+        let ys=vec![0.;xs.len()];
+        for name in ["scalar","auto","avx2-asm","avx512"]{
+            let Ok(kernel)=crate::kernels::Dispatch::select(name)else{continue};
+            grid.kernel=kernel;
+            for start in 0..xs.len(){
+                for end in start+1..=(start+WIDTH).min(xs.len()){
+                    for radius in [NEAR2,FULL2]{
+                        let expected=(start..end).fold(0,|bits,i|
+                            bits|(u64::from(xs[i]*xs[i]<=radius)<<(i-start)));
+                        let got=mask(Class::Mixed,start,end,&xs,&ys,0.,0.,radius,&grid);
+                        assert_eq!(got,expected,"{name} {start}..{end} radius²={radius}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn shared_near_guard_survives_wrap_and_rejects_teleport(){
         let mut g=SurveyGrid::new(true);

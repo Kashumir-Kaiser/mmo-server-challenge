@@ -15,6 +15,39 @@ pub(super) fn mode_in_cell(cell:usize,layer:u8)->u8 {
 }
 
 const EMPTY:usize=usize::MAX;
+// Count live players in the one world. Handshakes and retired slots
+// never take a seat. The incoming player counts for launch placement.
+const FLEET_LIMIT: usize = 5_000;
+const OFFSHORE_SAMPLES: usize = 16;
+
+// A separate draw stream means an offshore launch never consumes a
+// normal deck entry, nor perturbs the event path or the USE economy.
+struct Offshore {
+    sites: [Vec<(u16,u16)>;3],
+    rng: tide::rng::SplitMix64,
+}
+impl Offshore {
+    fn new(seed: u64, map: &TerrainMap) -> Self {
+        let mut sites: [Vec<(u16,u16)>;3] = Default::default();
+        // Cell centers keep the entire launch jitter within open water.
+        // Stagger adjacent rows. Neighborhood checks include players on
+        // the old lattice and all moving players.
+        for (j,row) in (2usize..398).step_by(3).enumerate() {
+            for col in (2+j%2..398).step_by(3) {
+                let cell=row*400+col;
+                if WATER[cell]!=b'W'||!map.allowed(cell,0){continue;}
+                let (x,y)=(25*col+12,25*row+12);
+                for (k,cx) in [1625,4625,7625].into_iter().enumerate(){
+                    let d=x.abs_diff(cx).pow(2)+y.abs_diff(4775).pow(2);
+                    if (1800*1800..=4900*4900).contains(&d) {
+                        sites[k].push((x as u16,y as u16));
+                    }
+                }
+            }
+        }
+        Self {sites, rng:tide::rng::SplitMix64(seed^0x4f46_4653_484f_5245)}
+    }
+}
 // Each row has 13 words for 400 cells plus a zero sentinel. A spawn
 // or forecast window is at most 15 columns, so two adjacent words
 // cover every query, including windows straddling a word boundary.
@@ -94,6 +127,8 @@ impl Trials{
 }
 pub(super) struct Current {
     choices:[Vec<(usize,u16,u16)>;3],
+    offshore:Offshore,
+    crowded:bool,
     cursor:[usize;3],
     last:Vec<u64>,
     serial:u64,
@@ -148,6 +183,7 @@ impl Current {
     }
     pub(super) fn new(seed:u64,map:&TerrainMap)->Self {
         let mut s=Self{choices:Default::default(),cursor:[0;3],last:vec![],serial:0,
+            offshore:Offshore::new(seed,map),crowded:false,
             seed:seed^0x464c454554,cell:vec![],counts:vec![0;160000],
             occupied:Vec::with_capacity(160000),index:vec![EMPTY;160000],
             rows:(0..400).map(|_| OccupiedRow::default()).collect(),
@@ -205,8 +241,24 @@ impl Current {
         }
         (near,outer-near)
     }
-    pub(super) fn spawn(&mut self,hx:f64)->(f32,f32){
+    pub(super) fn spawn(&mut self,hx:f64,online:usize)->(f32,f32){
         let k=if hx<3125.{0}else if hx<6125.{1}else{2};
+        if online>=FLEET_LIMIT && !self.offshore.sites[k].is_empty() {
+            // Sample with replacement. A crowded point can lose every
+            // draw instead of being compulsory at the end of a deck.
+            let size=self.offshore.sites[k].len() as u32;
+            let mut best=(u64::MAX,u64::MAX,0u16,0u16);
+            for _ in 0..OFFSHORE_SAMPLES {
+                let i=self.offshore.rng.below(size) as usize;
+                let (x,y)=self.offshore.sites[k][i];
+                let (near,far)=self.neighbors(x as f32,y as f32);
+                let score=(4*near+far,near);
+                if score<(best.0,best.1){best=(score.0,score.1,x,y);}
+                if score.0==0{break;}
+            }
+            let mut jitter=||self.offshore.rng.below(65536) as f32*(3./65535.)-1.5;
+            return (best.2 as f32+jitter(),best.3 as f32+jitter());
+        }
         let size=self.choices[k].len();
         if size==0{return crate::harbor::spawn(0)}
         if self.cursor[k]==size{self.shuffle(k);}
@@ -289,7 +341,7 @@ impl Current {
         }
     }
     pub(super) fn decision(&self,tick:u32)->Admission{
-        if !self.enabled||self.port_blocked||self.input_us>5000||
+        if !self.enabled||self.crowded||self.port_blocked||self.input_us>5000||
             !matches!(self.profile,Profile::Burst|Profile::Recovery){return Admission::Inline}
         let t=&self.trials;
         if t.active.is_some_and(|a|tick.wrapping_sub(a)<t.length){return Admission::Continue}
@@ -499,6 +551,23 @@ impl Current {
         }
         (lo,hi,peak,growing,ring,crossing)
     }
+    pub(super) fn population(&mut self,online:usize,tick:u32){
+        let crowded=self.enabled && online>FLEET_LIMIT;
+        if self.crowded==crowded{return;}
+        self.crowded=crowded;
+        self.trials.stop();
+        self.safe=0;
+        // The first regular decision needs a fresh pressure history.
+        // Recovery already holds the burst workers through quiet ticks.
+        if !crowded {
+            self.ring=[0;4];
+            self.baseline=[0;4];
+            for cell in self.prior_hot.drain(..){self.previous[cell]=0;}
+        }
+        if self.diagnostics {
+            eprintln!("fleet tick={tick} online={online} offshore={crowded}");
+        }
+    }
     pub(super) fn plan(&mut self,points:impl Iterator<Item=(f32,f32)>,tick:u32,
             deadline:std::time::Instant,delay:u64,hx:f64,hy:f64)->Profile{
         if !self.enabled{return Profile::Normal}
@@ -511,8 +580,11 @@ impl Current {
         // The first 700 ticks after relocation force Burst regardless of
         // geometry. The last one must republish the ring and per-cell
         // history for the first unscheduled tick. Only that publication
-        // affects recovery. Keep full observations for diagnostics.
-        if scheduled && phase < 699 && !self.diagnostics {
+        // affects recovery. Keep full diagnostics for the normal fleet.
+        // Above the normal fleet limit, commit to the burst scheduler.
+        // Direct delivery and the measured six/eight worker chooser stay
+        // active. Neither needs a second all-player geometry pass.
+        if self.crowded || (scheduled && phase < 699 && !self.diagnostics) {
             self.safe=0;
             self.profile=Profile::Burst;
             return self.profile;
@@ -674,6 +746,123 @@ mod tests{
         s.remove(0);assert_eq!(s.neighbors(1000.,1000.),(1,2));
     }
     #[test]
+    fn launch_5001_is_offshore_and_drain_resumes_the_same_deck() {
+        let map = TerrainMap::open();
+        let mut game = Current::new(42, &map);
+        let mut control = Current::new(42, &map);
+        for (k,cx) in [1625.,4625.,7625.].into_iter().enumerate() {
+            assert_eq!(game.offshore.sites[k].len(), [6711,10187,6627][k]);
+            for &(x,y) in &game.offshore.sites[k] {
+                for a in [x as f32-1.5, x as f32+1.5] {
+                    for b in [y as f32-1.5, y as f32+1.5] {
+                        assert!(map.allowed_at(a,b,0));
+                        assert_eq!(WATER[TerrainMap::cell_of(a,b)],b'W');
+                        let d = (a as f64-cx).hypot(b as f64-4775.);
+                        assert!((1797.8..4902.2).contains(&d));
+                    }
+                }
+            }
+            for online in [4998,4999] {
+                assert_eq!(game.spawn(cx,online),control.spawn(cx,online));
+            }
+            let before = game.serial;
+            for slot in 5000..5300 {
+                let (x,y) = game.spawn(cx,slot);
+                assert_eq!(WATER[TerrainMap::cell_of(x,y)],b'W');
+                let d = (x as f64-cx).hypot(y as f64-4775.);
+                assert!((1797.8..4902.2).contains(&d));
+                game.update(slot,x,y);
+                assert!(game.neighbors(x,y).0>0);
+            }
+            assert_eq!(game.serial,before);
+            for slot in 5000..5300 { game.remove(slot); }
+            assert!(game.occupied.is_empty());
+            assert_eq!(game.spawn(cx,4999),control.spawn(cx,4999));
+            assert_eq!(game.cursor,control.cursor);
+            assert_eq!(game.last,control.last);
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated launch density comparison, run with --ignored --nocapture"]
+    fn compare_fleet_launch_density() {
+        // Hold existing skiffs stationary. Count actual distances without
+        // the cell-box approximation used to score prospective launches.
+        // Each unordered pair is measured once, at the later arrival.
+        fn launch(cx:f64, offshore:bool) -> [(u64,u64,u64);2] {
+            let mut s = Current::new(42,&TerrainMap::open());
+            let mut cells = vec![Vec::<(f32,f32)>::new();160000];
+            let mut counts = [(0,0,0);2];
+            let (mut crowded,mut near,mut far) = (0,0,0);
+            for slot in 0..22000 {
+                let (x,y) = s.spawn(cx,if offshore {slot} else {0});
+                let cell = TerrainMap::cell_of(x,y);
+                let (col,row) = (cell%400,cell/400);
+                if slot>=FLEET_LIMIT {
+                    let prior = near;
+                    for r in row.saturating_sub(7)..=(row+7).min(399) {
+                        for c in col.saturating_sub(7)..=(col+7).min(399) {
+                            for &(a,b) in &cells[400*r+c] {
+                                let d = (x-a)*(x-a)+(y-b)*(y-b);
+                                if d<=2500. {near+=1;} else if d<=22500. {far+=1;}
+                            }
+                        }
+                    }
+                    crowded+=u64::from(near>prior);
+                }
+                cells[cell].push((x,y));
+                s.update(slot,x,y);
+                if slot==9999 {counts[0]=(crowded,near,far);}
+            }
+            counts[1]=(crowded,near,far);
+            counts
+        }
+        for cx in [1625.,4625.,7625.] {
+            let deck = launch(cx,false);
+            let offshore = launch(cx,true);
+            for (i,n) in [10000,22000].into_iter().enumerate() {
+                eprintln!("x={cx} online={n} (crowded, near, far-only) deck={:?} offshore={:?}",
+                    deck[i],offshore[i]);
+                assert!(offshore[i].0<deck[i].0);
+                assert!(4*offshore[i].1+offshore[i].2 < 4*deck[i].1+deck[i].2);
+            }
+        }
+    }
+
+    #[test]
+    fn population_crossing_stops_queue_and_recovers_with_fresh_geometry() {
+        let mut s = Current::new(42,&TerrainMap::open());
+        s.enabled = true;
+        s.diagnostics = true;
+        s.profile = Profile::Burst;
+        s.trials.active = Some(5);
+        s.trials.length = 4;
+        s.previous[23] = 12;
+        s.prior_hot.push(23);
+        s.ring = [1,2,3,4];
+        s.baseline = [123;4];
+        s.population(5000,6);
+        assert_eq!(s.decision(6),Admission::Continue);
+        for (tick,online) in [(7,5001),(8,7000),(9,5001)] {
+            s.population(online,tick);
+            let points = std::iter::from_fn(|| panic!("unexpected pressure pass"));
+            assert_eq!(s.plan(points,tick,std::time::Instant::now(),0,0.,0.),Profile::Burst);
+            assert_eq!(s.decision(tick),Admission::Inline);
+        }
+        assert_eq!(s.trials.stops,1);
+        s.population(5000,10);
+        assert_eq!(s.ring,[0;4]);
+        assert_eq!(s.baseline,[0;4]);
+        assert_eq!(s.previous[23],0);
+        assert!(s.prior_hot.is_empty());
+        for tick in 10..18 {
+            let deadline = std::time::Instant::now()+std::time::Duration::from_secs(1);
+            let result = s.plan(std::iter::empty(),tick,deadline,0,0.,0.);
+            assert_eq!(result,if tick<17 {Profile::Recovery} else {Profile::Normal});
+        }
+    }
+
+    #[test]
     fn fleet_and_travel_modes_match_the_publication(){
         let map=TerrainMap::parse(include_str!("../../../../terrain.txt")).unwrap();
         let mut s=Current::new(42,&map);
@@ -681,7 +870,7 @@ mod tests{
         for cx in [1625.,4625.,7625.]{
             let mut seen=std::collections::HashSet::new();
             for slot in 0..1000{
-                let (x,y)=s.spawn(cx);
+                let (x,y)=s.spawn(cx,slot);
                 assert_eq!(mode(x,y,0),1);
                 assert!(map.allowed_at(x,y,0));
                 assert!(seen.insert(TerrainMap::cell_of(x,y)));

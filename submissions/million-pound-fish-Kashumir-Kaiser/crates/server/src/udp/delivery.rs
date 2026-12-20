@@ -13,8 +13,19 @@ static MISSED:AtomicU64=AtomicU64::new(0);
 #[repr(align(64))]
 struct AcceptedLane(AtomicU64);
 static ACCEPTED_PACKETS:[AcceptedLane;64]=[const{AcceptedLane(AtomicU64::new(0))};64];
-fn accepted_packets(s:&Session,n:usize){
-    if n!=0{ACCEPTED_PACKETS[s.id as usize&63].0.fetch_add(n as u64,Ordering::Relaxed);}
+// Only the aggregate is read. Give each sender a stable cache line
+// instead of having every worker write to every session-ID shard.
+// More than 64 senders safely share the atomic counters on wraparound.
+static NEXT_ACCEPTED_LANE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ACCEPTED_LANE: &'static AcceptedLane =
+        &ACCEPTED_PACKETS[NEXT_ACCEPTED_LANE.fetch_add(1, Ordering::Relaxed) % ACCEPTED_PACKETS.len()];
+}
+#[inline]
+fn accepted_packets(n: usize) {
+    if n != 0 {
+        ACCEPTED_LANE.with(|lane| lane.0.fetch_add(n as u64, Ordering::Relaxed));
+    }
 }
 
 #[derive(Default)]
@@ -300,13 +311,13 @@ impl Receipt{
     }
     fn accept(&self,offset:usize,n:usize){
         match self{
-            Self::Single(s,t)=>{accepted_packets(s,n);s.snapshot.store(*t,Ordering::Release);},
+            Self::Single(s,t)=>{accepted_packets(n);s.snapshot.store(*t,Ordering::Release);},
             Self::Group(f,i)=>{
                 let begin=i+offset;
                 if f.accepted.load(Ordering::Acquire)!=begin{return}
                 let end=begin+n;
                 let s=&f.session;
-                accepted_packets(s,n);
+                accepted_packets(n);
                 let sequences=f.sequences.entries();
                 let at=sequences.partition_point(|&(seg,_)|seg<begin);
                 if sequences.get(at).is_some_and(|&(seg,_)|seg<end){
@@ -634,7 +645,7 @@ fn stream_pressure(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>
         allow_state&&stream_state(&mut buf,(hdr.0,hdr.1,tick,next),records,runs,selection,count,tail,&mut send)
     });
     traffic.finish_stream(attempts,packets,complete);
-    accepted_packets(s,packets);
+    accepted_packets(packets);
     if complete{
         s.snapshot.store(tick,Ordering::Release);
     }else{

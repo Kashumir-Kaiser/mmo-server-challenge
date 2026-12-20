@@ -101,6 +101,25 @@ for cx in (1625,4625,7625):
             assert hypot(max(0,abs(a-x)-3),max(0,abs(b-y)-3))>155
 assert counts==[1437,1887,1433]
 assert 3900+51.5*2**0.5<3973
+assert 'FLEET_LIMIT: usize = 5_000' in rust and '1800*1800..=4900*4900' in rust
+offshore=[]
+for cx in (1625,4625,7625):
+    water=set()
+    for j,r in enumerate(range(2,398,3)):
+        for c in range(2+j%2,398,3):
+            x,y=25*c+12,25*r+12
+            if surface[r][c]!='W' or not 1800<=hypot(x-cx,y-4775)<=4900:
+                continue
+            assert int(rows[r][c])&1 and (x,y) not in water
+            water.add((x,y))
+            for u,v in product((x-1.5,x+1.5),(y-1.5,y+1.5)):
+                assert (u//25,v//25)==(c,r)
+    offshore.append(len(water))
+    # All allowed event points in this venue lie inside its 100 × 100 box.
+    assert sum(abs(25*(a+0.5)-cx)<=50 and abs(25*(b+0.5)-4775)<=50 for a,b in anchors)==16
+assert offshore==[6711,10187,6627]
+assert 1800-hypot(51.5,51.5)>1727 and 4900+hypot(51.5,51.5)<4973
+print('Offshore water sites for arrivals above 5,000',offshore)
 print('Map',states,'states, fleet',counts,'anchors',len(anchors),'SHA256',hashlib.sha256(masks.encode()).hexdigest())
 # Exact pooled samples. Each representative stands for 5500 connections.
 def replay(swap):

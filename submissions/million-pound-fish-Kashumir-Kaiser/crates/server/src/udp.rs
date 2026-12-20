@@ -3904,7 +3904,7 @@ fn retry_plain(row:&Out,sources:Option<&scatter::InlineSources>,
     result.drops=n-result.accepted;
     if matches!(&row.receipt,Some(Receipt::Single(..))){
         if result.drops==0{row.accepted();}else{
-            if let Some(Receipt::Single(s,_))=&row.receipt{accepted_packets(s,result.accepted);}
+            accepted_packets(result.accepted);
             MISSED.fetch_add(1,Ordering::Relaxed);
         }
     }
@@ -4127,13 +4127,10 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
         addrs,
         iovs,cmsgs,shared_control,msgs,control_ready,shared_ready,
     }=bank;
-    let mut batch_stride=None;
-    let common_stride=q.iter().map(|o|o.as_ref()).filter(|o|o.segment_count()>1).all(|o|{
-        let stride=o.gso_stride();
-        if batch_stride.is_some_and(|old|old!=stride){false}
-        else{batch_stride=Some(stride);true}
-    });
-    let shared_gso=shared_gso&&common_stride;
+    // Pin the first offload stride to shared storage for this syscall.
+    // Other strides get independent controls. No prescan of a full batch
+    // or rewrite of a control already referenced by an earlier row.
+    let mut shared_stride=None;
     let shared_ptr=shared_control.as_mut_ptr();
     let mut shared_len:libc::size_t=0;
     // The normal contiguous batch keeps its original stack iovecs. For
@@ -4290,7 +4287,9 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
             // Linux ancillary headers require alignment; u64 backing words
             // supply it on our Linux targets. The initialized storage is
             // large enough for the header and the u16 GSO segment size.
-            if shared_gso&&shared_len!=0 {
+            let stride=o.gso_stride();
+            let share=shared_gso&&shared_stride.is_none_or(|v|v==stride);
+            if share&&shared_len!=0 {
                 // Linux reads ancillary data for sendmsg/sendmmsg. It
                 // does not write the user control buffer. All GSO
                 // messages here use the same constant segment size.
@@ -4300,14 +4299,14 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 unsafe {
                     let space = libc::CMSG_SPACE(2) as usize;
                     assert!(space <= size_of::<[u64; 4]>());
-                    let storage=if shared_gso{shared_ptr}else{cmsgs[i].as_mut_ptr()};
+                    let storage=if share{shared_ptr}else{cmsgs[i].as_mut_ptr()};
                     h.msg_control=storage.cast();
                     h.msg_controllen=space as _;
                     // sendmmsg reads (never writes) ancillary bytes.
                     // Cached storage contains only the constant
                     // UDP_SEGMENT header and segment size, no pointers.
                     let bit=1u64<<i;
-                    let initialized=REARM&&template&&if shared_gso{*shared_ready}else{*control_ready&bit!=0};
+                    let initialized=REARM&&template&&if share{*shared_ready}else{*control_ready&bit!=0};
                     if !initialized{
                         storage.write([0;4]);
                         let c = libc::CMSG_FIRSTHDR(&*h);
@@ -4316,13 +4315,13 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                         (*c).cmsg_type=UDP_SEGMENT;
                         (*c).cmsg_len=libc::CMSG_LEN(2) as _;
                         if REARM&&template{
-                            if shared_gso{*shared_ready=true;}else{*control_ready|=bit;}
+                            if share{*shared_ready=true;}else{*control_ready|=bit;}
                         }
                     }
                     let c=libc::CMSG_FIRSTHDR(&*h);
                     assert!(!c.is_null());
-                    ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,o.gso_stride() as u16);
-                    if shared_gso{shared_len=space as _;}
+                    ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,stride as u16);
+                    if share{shared_stride=Some(stride);shared_len=space as _;}
                 }
             }
         }
@@ -4844,6 +4843,48 @@ mod send_batch_tests {
     }
 
     #[test]
+    fn mixed_gso_strides_share_only_matching_controls() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr = test_send_address(rx.local_addr().unwrap());
+        let mut bank = TxDescriptors::new(true);
+        let mut scratch = ScatterScratch::default();
+        let mut packet = [0; DGRAM_MAX];
+        // Reuse all descriptor slots with a different shared stride every turn.
+        for (a, b) in [(1400,1395), (1395,1400), (1390,1395)] {
+            let q: Vec<_> = [a, b, 0, a, b].into_iter().enumerate().map(|(i,stride)| {
+                let bytes = vec![i as u8 + 1; stride * 2 + 17];
+                if stride == 0 {
+                    Out::new(0,addr,PacketBuf::Own(bytes),1)
+                } else {
+                    Out::new(0,addr,PacketBuf::OwnStride{bytes,stride},3)
+                }
+            }).collect();
+            let mut outcome = Ok(0);
+            submit_descriptors::<false,_,true>(&tx,&q,&mut scratch,true,None,0,
+                &mut bank,true,None,false,Some(&mut outcome));
+            // SAFETY: bank initialization and submission initialized these rows.
+            let control = |i:usize| unsafe { bank.msgs[i].assume_init_ref() }.msg_hdr.msg_control;
+            assert_eq!(control(0),control(3));
+            assert_ne!(control(0),control(1));
+            assert_ne!(control(0),control(4));
+            assert!(control(2).is_null());
+            if let Err(code) = outcome {
+                assert!(unsupported_gso(code,3));
+                continue;
+            }
+            assert_eq!(outcome, Ok(q.len()));
+            for row in &q {
+                for expected in row.buf.bytes().chunks(row.gso_stride()) {
+                    let n = rx.recv(&mut packet).unwrap();
+                    assert_eq!(&packet[..n], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shared_gso_control_matches_independent_control_on_loopback(){
         // Some CI kernels do not support UDP_SEGMENT. Probe the
         // reference first; if it succeeds, require byte-for-byte parity.
@@ -4947,7 +4988,7 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
                         retry+=1;std::thread::yield_now();
                     }
                     _=>{
-                        if let Some(Receipt::Single(s,_))=&o.receipt{accepted_packets(s,pos);}
+                        if matches!(&o.receipt,Some(Receipt::Single(..))){accepted_packets(pos);}
                         all=false;dropped+=o.segment_count()-pos;break
                     }
                 }
@@ -4959,46 +5000,75 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     (dropped, bytes)
 }
 
-/// Packs one client's tick into DGRAM_MAX-byte segments of one buffer.
-struct SelectionCursor<'a>{
-    items:&'a[crate::view::StateSelection],
-    index:usize,
-    mask:Option<u64>,
-    pending:Option<std::ops::Range<usize>>,
+// Survey snapshots are already in wire order. Keep a partial span or
+// bitmask across datagram boundaries instead of expanding it into runs.
+struct SelectionCursor<'a> {
+    items: std::slice::Iter<'a, crate::view::StateSelection>,
+    current: crate::view::StateSelection,
 }
-impl<'a> SelectionCursor<'a>{
-    fn new(items:&'a[crate::view::StateSelection])->Self{
-        Self{items,index:0,mask:None,pending:None}
+impl<'a> SelectionCursor<'a> {
+    #[inline]
+    fn new(items: &'a [crate::view::StateSelection]) -> Self {
+        Self { items: items.iter(), current: Default::default() }
     }
-    fn next_run(&mut self)->Option<std::ops::Range<usize>>{
-        loop{
-            let item=*self.items.get(self.index)?;
-            if item.bits==0{
-                self.index+=1;
-                if item.base<item.end{return Some(item.base..item.end);}
-                continue;
+
+    // One capacity check for the whole STATE payload. The frame count
+    // bounds every destination slice, even if a survey count is wrong.
+    #[inline]
+    fn append(&mut self, buf: &mut Vec<u8>, records: &[[u8; 13]], count: usize) {
+        assert!(count <= STATE_RECORDS_PER_DGRAM);
+        let bytes = count * 13;
+        let start = buf.len();
+        buf.reserve(bytes);
+        let (mut dst, _) = buf.spare_capacity_mut()[..bytes].as_chunks_mut::<13>();
+        while !dst.is_empty() {
+            let item = &mut self.current;
+            while item.base == item.end {
+                *item = *self.items.next().expect("selection population count");
             }
-            let bits=self.mask.unwrap_or(item.bits);
-            let first=bits.trailing_zeros() as usize;
-            let len=(bits>>first).trailing_ones() as usize;
-            let start=item.base+first;
-            let end=(start+len).min(item.end);
-            let stop=first+len;
-            let remaining=if stop==64{0}else{bits&(u64::MAX<<stop)};
-            if remaining==0{self.mask=None;self.index+=1;}else{self.mask=Some(remaining);}
-            return Some(start..end);
+            let (row, n) = if item.bits == 0 {
+                let row = item.base;
+                let n = (item.end - row).min(dst.len());
+                item.base += n;
+                (row, n)
+            } else {
+                let mut bits = item.bits;
+                // When the word contains no eight consecutive rows, copy
+                // selected records directly with fixed-width loads. Long
+                // runs below still use a single bulk copy per span.
+                let pairs = bits & (bits >> 1);
+                let quads = pairs & (pairs >> 2);
+                if quads & (quads >> 4) == 0 {
+                    let rows = &records[item.base..item.end];
+                    while bits != 0 && !dst.is_empty() {
+                        dst[0].write_copy_of_slice(&rows[bits.trailing_zeros() as usize]);
+                        dst = &mut dst[1..];
+                        bits &= bits - 1;
+                    }
+                    item.bits = bits;
+                    if bits == 0 { item.base = item.end; }
+                    continue;
+                }
+                let first = bits.trailing_zeros();
+                let row = item.base + first as usize;
+                let n = ((bits >> first).trailing_ones() as usize).min(dst.len());
+                assert!(row + n <= item.end, "mask outside selection");
+                let stop = first + n as u32;
+                item.bits = bits.checked_shr(stop).unwrap_or(0);
+                item.base = if item.bits == 0 { item.end } else { row + n };
+                (row, n)
+            };
+            let (span, rest) = dst.split_at_mut(n);
+            span.as_flattened_mut().write_copy_of_slice(records[row..row+n].as_flattened());
+            dst = rest;
         }
-    }
-    fn take(&mut self,limit:usize)->Option<std::ops::Range<usize>>{
-        if self.pending.is_none(){self.pending=self.next_run();}
-        let run=self.pending.as_mut()?;
-        let end=(run.start+limit).min(run.end);
-        let selected=run.start..end;
-        run.start=end;
-        if run.is_empty(){self.pending=None;}
-        Some(selected)
+        // SAFETY: every row of the reserved prefix was initialized before
+        // advancing dst. No reference into the buffer survives this call.
+        unsafe { buf.set_len(start + bytes); }
     }
 }
+
+/// Packs one client's tick into DGRAM_MAX-byte segments of one buffer.
 struct Packer {
     buf: Vec<u8>,
     start: usize, // where the current datagram begins
@@ -5119,16 +5189,10 @@ impl Packer {
             header[..2].copy_from_slice(&(7+13*count as u16).to_le_bytes());
             header[7..9].copy_from_slice(&(count as u16).to_le_bytes());
             self.buf.extend_from_slice(&header);
-            let mut left=count;
-            while left!=0{
-                let run=cursor.take(left).expect("selection population count");
-                let run_len=run.len();
-                self.buf.extend_from_slice(records[run].as_flattened());
-                left-=run_len;
-            }
+            cursor.append(&mut self.buf,records,count);
             remaining-=count;
         }
-        debug_assert!(cursor.take(1).is_none());
+        debug_assert!(cursor.current.base==cursor.current.end&&cursor.items.all(|r|r.base==r.end));
     }
     // Monomorphize both paths: the backend selection is outside the
     // frame/span loops, not a branch on every copied record.
@@ -5303,8 +5367,7 @@ impl Packer {
             h[3..7].copy_from_slice(&tick.to_le_bytes());
             h[7..9].copy_from_slice(&(count as u16).to_le_bytes());
             self.buf.extend_from_slice(&h);
-            crate::view::StateSelection::for_each_run(selection,|run|
-                self.buf.extend_from_slice(records[run].as_flattened()));
+            SelectionCursor::new(selection).append(&mut self.buf,records,count);
         }
         self.buf.extend_from_slice(tail);
         debug_assert_eq!(self.buf.len(),DATA_HDR+frame+tail.len());
@@ -5716,6 +5779,10 @@ pub(crate) fn send_tick(
     // Queued, reliable, pressure and single-packet output all read the
     // survey selection directly. Only expand for the remaining run-based
     // packers, retaining the View's allocation across worker migrations.
+    // Smaller snapshots cannot enter any scatter plan. Keep their
+    // original masks all the way to the contiguous packer too.
+    #[cfg(target_os="linux")]
+    let selection_direct=selection_direct||state_count<scatter::MIN_RECORDS;
     let direct_selection=prepare_state_runs(runs,selection,selection_direct);
     let runs=runs.as_slice();
     #[cfg(target_os="linux")]
@@ -5863,7 +5930,7 @@ pub(crate) fn send_tick(
             }
             let plan=scatter::Plan::from_layout(hdr,layout);
             if let Some(n)=plan.send(&sockets()[s.sock],s.sock,s.send_address(),records,runs,unrel) {
-                accepted_packets(s,layout.segs);
+                accepted_packets(layout.segs);
                 s.snapshot.store(tick,Ordering::Release);
                 port_queue::account_direct(s.sock,n);
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
@@ -6354,6 +6421,57 @@ mod packing_tests {
                             assert_eq!((xs,xt,xb.bytes()),(ys,yt,yb.bytes()));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn survey_masks_and_spans_match_reference_at_every_first_frame_split() {
+        use crate::view::StateSelection as Item;
+        let records: Vec<[u8; 13]> = (0..2304)
+            .map(|row|std::array::from_fn(|i| (row * 31 + i * 7) as u8)).collect();
+        let hdr = (98, 7, 99, 4);
+        let mut tail = [0; 21];
+        tail[0] = 19;
+        tail[2] = tide::proto::S_TICK_END;
+        let mut mixed = vec![Item::default()];
+        let masks = [1 << 63, u64::MAX, 0xaaaa_aaaa_aaaa_aaaa, 0x5e9c_d032_4e98_0922,
+            0xff00_0000_00ff_0000, 0x8100_0000_00ff_0001, 0x7f, 0];
+        for i in 0..32 {
+            let base = i * 64;
+            mixed.push(Item { base, end:base + 64, bits:masks[i % masks.len()] });
+        }
+        mixed.push(Item { base:2048, end:2304, bits:0 });
+        for len in [0,1,2,3,7,8,9,16,mixed.len()] {
+            let items = &mixed[..len];
+            let mut runs = Vec::new();
+            Item::expand(items, &mut runs);
+            let count = Item::count(items);
+            for first in 0..=STATE_RECORDS_PER_DGRAM {
+                // Start partway through an arena like the queued writer. The
+                // reliable body leaves exactly 'first' rows of STATE room.
+                let base = if first == STATE_RECORDS_PER_DGRAM { 0 } else { 17 };
+                let setup = || {
+                    let mut pk = Packer::new(vec![0xfe; base], hdr);
+                    if base != 0 {
+                        let bytes = DGRAM_MAX - DATA_HDR - REL_HDR - 9 - first * 13;
+                        pk.rel(3, &vec![42; bytes]);
+                    }
+                    pk
+                };
+                let mut reference = setup();
+                old_state(&mut reference, &records, &runs, hdr.2);
+                reference.unrel(&tail);
+                let expected = reference.finish_from(base);
+                let mut pk = setup();
+                pk.state_selected(&records, items, hdr.2, count);
+                pk.unrel(&tail);
+                assert_eq!(pk.finish_from(base), expected, "items={len} first={first}");
+                if base == 0 && expected.1 == 1 {
+                    let mut pk = setup();
+                    assert!(pk.single_state_selection(&records,items,hdr.2,count,&tail));
+                    assert_eq!(pk.buf,expected.0);
                 }
             }
         }

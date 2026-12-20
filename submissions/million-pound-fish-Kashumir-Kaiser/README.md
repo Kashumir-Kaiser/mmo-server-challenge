@@ -1,6 +1,6 @@
 # Million-Pound Fish
 
-A shared pixel-art fishing world. Start in a skiff in the fleet around one of three fishing grounds. Follow the moving Big Frenzy, stop to fish or head ashore in Ternhaven. See [navigation and scheduling](docs/current.md) and the [optimization results](docs/optimization-results.md).
+A shared pixel-art fishing world. Start in a skiff around one of three fishing grounds. Follow the moving Big Frenzy, stop to fish or head ashore in Ternhaven. With 5,000 other players already online, new skiffs start farther offshore. You can still radio Old Tern and catch your first fish where you launch. See [navigation and scheduling](docs/current.md), the [high-population results](docs/offshore-load.md) and the [earlier performance review](docs/optimization-results.md).
 
 ## Play
 

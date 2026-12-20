@@ -1,5 +1,7 @@
 # Million-Pound Fish performance review
 
+This review covers the changes through [d67349e](https://github.com/Kashumir-Kaiser/mmo-server-challenge/commit/d67349e575da74c4fa564b87d03a33fc34828b7c). The [next round of measurements](offshore-load.md) uses that revision as the control.
+
 This pass keeps the fishing economy, quest progression, crew and duel rules, map coordinates, collision data and protocol intact. Only the Million-Pound Fish submission changed. The baseline is [52bfd5a](https://github.com/Kashumir-Kaiser/mmo-server-challenge/commit/52bfd5a9c32f7add284c83fc4394d9a7c7a08aa8), which adds the missing array initializer to 9ccb701 so it builds with Rust 1.100.1. The [server revision](https://github.com/Kashumir-Kaiser/mmo-server-challenge/commit/bc1d3b74f3b581edb77bdc2bedd5ed1188d8ba5b) contains the performance changes.
 
 ## Local referee runs

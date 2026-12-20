@@ -807,6 +807,29 @@ def profile_threads(profile, settings):
         senders = 0
     return workers, senders
 
+def host_cpu_sample(path=Path("/proc/stat")):
+    """Linux guest-wide ticks, independent of server and referee affinity."""
+    try:
+        with path.open() as source:
+            fields = source.readline().split()
+        if len(fields) < 9 or fields[0] != "cpu":
+            return None
+        # user through steal. Later guest counters are already in user/nice.
+        ticks = list(map(int, fields[1:9]))
+        return sum(ticks), ticks[7]
+    except (OSError, ValueError):
+        return None
+
+
+def host_steal_pct(start, end):
+    if start is None or end is None:
+        return None
+    total, stolen = end[0] - start[0], end[1] - start[1]
+    if total <= 0 or not 0 <= stolen <= total:
+        return None
+    return round(100 * stolen / total, 3)
+
+
 def run_case(args, profile, seed, out):
     out.mkdir()
     server = args.baseline_server if profile == "baseline" else args.server
@@ -922,9 +945,13 @@ def run_case(args, profile, seed, out):
                     try:
                         bot_env = os.environ.copy()
                         bot_env.pop("LD_PRELOAD", None)
+                        cpu_start = host_cpu_sample()
                         code = subprocess.run(bcmd, stdout=bot_log,
                                               stderr=subprocess.STDOUT,
                                               env=bot_env, timeout=timeout).returncode
+                        # A noisy VM can distort both sides of a local pair.
+                        # Record context only. The referee owns the verdict.
+                        row["host_steal_pct"] = host_steal_pct(cpu_start, host_cpu_sample())
                     except subprocess.TimeoutExpired:
                         row["status"] = "timeout"
         finally:
@@ -1031,6 +1058,19 @@ def positive(s):
     return n
 
 def self_test():
+    import tempfile
+    with tempfile.TemporaryDirectory() as scratch:
+        stat = Path(scratch) / "stat"
+        assert host_cpu_sample(stat) is None
+        stat.write_text("cpu  1 2 3 4 5 6 7 8 12 50\ncpu0 1 1 1 1 1 1 1 1\n")
+        assert host_cpu_sample(stat) == (36, 8)
+        stat.write_text("cpu 1 2 3\n")
+        assert host_cpu_sample(stat) is None
+    assert host_steal_pct((36, 8), (236, 38)) == 15
+    assert host_steal_pct(None, (1, 0)) is None
+    assert host_steal_pct((36, 8), (36, 8)) is None
+    assert host_steal_pct((36, 8), (46, 7)) is None
+    assert host_steal_pct((36, 8), (46, 19)) is None
     assert PROFILES["threshold"] == THRESHOLD
     assert THRESHOLD_WORKERS == 8 and THRESHOLD_SENDERS == 0
     assert profile_threads("threshold", THRESHOLD) == (8, 0)

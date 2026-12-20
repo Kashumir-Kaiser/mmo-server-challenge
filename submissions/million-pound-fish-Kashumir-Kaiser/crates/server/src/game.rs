@@ -1166,7 +1166,9 @@ impl World {
             }
         }
     }
-    fn spawn_location(&mut self)->(f32,f32){self.current.spawn(self.big.x)}
+    fn spawn_location(&mut self)->(f32,f32){
+        self.current.spawn(self.big.x,self.players.len()-self.free.len())
+    }
     fn update_spawn_position(&mut self,slot:usize,x:f32,y:f32){self.current.update(slot,x,y);}
     fn remove_spawn_position(&mut self,slot:usize){self.current.remove(slot);}
     fn retry_inputs(&mut self){
@@ -1879,6 +1881,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
             preview.advance(&w.map);
             w.current.preview=Some((preview.x,preview.y));
         }
+        w.current.population(w.players.len()-w.free.len(),w.tick);
         let profile=w.current.plan(w.grid.positions(),w.tick,deadline,micros(start.saturating_duration_since(deadline)),w.big.x,w.big.y);
         w.spatial_workers.profile(profile);
         w.grid.prepare_shared(w.tick);
