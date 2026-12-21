@@ -95,7 +95,7 @@ struct Movers {
 struct SurveyPhaseLoads {
     ports:Vec<[usize;4]>,
     next:Vec<usize>,
-    slots:Vec<Option<(usize,u8,u64)>>,
+    slots:Vec<Option<(usize,u8,[u64;2])>>,
     far:Vec<[u64;4]>,
 }
 impl SurveyPhaseLoads {
@@ -118,7 +118,7 @@ impl SurveyPhaseLoads {
         self.ports[port][phase]+=1;
         self.next[port]=(phase+1)%4;
         self.far[port][phase]+=estimate;
-        self.slots[slot]=Some((port,phase as u8,estimate));
+        self.slots[slot]=Some((port,phase as u8,[estimate,0]));
         phase as u8
     }
     fn reduce<const DETAILS:bool>(&mut self,views:&[View])->[crate::udp::PortDemand;16]{
@@ -127,9 +127,22 @@ impl SurveyPhaseLoads {
             let Some((port,phase,charge))=slot.as_mut()else{continue};
             let cost=&view.wire_cost;
             if cost.full{
-                let updated=13*cost.rows.saturating_sub(cost.near) as u64;
-                let value=&mut self.far[*port][*phase as usize];
-                *value=*value-*charge+updated;*charge=updated;
+                let bytes=13*cost.rows.saturating_sub(cost.near) as u64;
+                let updated=if !view.split_active(){[bytes,0]}else{
+                    match cost.bands{
+                        1=>[bytes,charge[1]],
+                        2=>[charge[0],bytes],
+                        _=>[bytes-bytes/2,bytes/2],
+                    }
+                };
+                // Preserve the other band's estimate between its visits.
+                let primary=*phase as usize;
+                for band in 0..2{
+                    if charge[band]==updated[band]{continue;}
+                    let value=&mut self.far[*port][primary^(band*2)];
+                    *value=*value-charge[band]+updated[band];
+                }
+                *charge=updated;
             }
             if let Some(p)=ports.get_mut(*port){
                 if DETAILS { p.add(cost); } else { p.add_pressure(cost); }
@@ -139,7 +152,8 @@ impl SurveyPhaseLoads {
     }
     fn close(&mut self,slot:usize){
         let Some((port,phase,charge))=self.slots.get_mut(slot).and_then(Option::take)else{return;};
-        self.far[port][phase as usize]-=charge;
+        self.far[port][phase as usize]-=charge[0];
+        self.far[port][phase as usize^2]-=charge[1];
         self.ports[port][phase as usize]-=1;
     }
 }
@@ -1782,8 +1796,8 @@ impl World {
                 }
                 self.current.admit(tick,decision,whole,queued_route);
                 if request&&!queued_route{route=None;}
-                if eligible&&self.current.enabled&&!request&&limit==8&&workers==8&&
-                    self.port_phase.prepare_ranges(players,&self.views,tick,route.is_some()){
+                if eligible&&self.current.enabled&&!request&&matches!(limit,6|8)&&workers==8&&
+                    self.port_phase.prepare_ranges(players,&self.views,tick,route.is_some(),limit){
                     route_kind=Route::Ranges;
                     self.port_phase.run_ranges(&mut self.views,tick,&process,&flush_port,&flush_worker)
                 }else if let Some(cuts)=route{
@@ -1869,6 +1883,9 @@ impl World {
         } else {
             self.survey_phases.reduce::<false>(&self.views)
         };
+        if self.current.enabled&&matches!(mode,FanoutMode::SpatialOwned)&&!queued_route{
+            self.port_phase.forecast(tick,median,last,&demand);
+        }
         self.current.capacity(crate::udp::report_demand(tick,&demand,details));
         #[cfg(target_os="linux")]
         if let Some(ports)=crate::udp::port_queue::sample(){self.current.service(tick,ports);}
@@ -2751,12 +2768,13 @@ mod tests {
 
     #[test]
     fn pinned_survey_recovers_old_departures_and_slot_reuse(){
+        for split in [false,true]{
         for phase in 0..4u32{
             for skipped in [1u32,4,12]{
                 let mut w=World::new(77,TerrainMap::open());
                 let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
                 for i in 1..=3{w.join(i,peer.clone(),format!("P{i}"));}
-                w.grid.force_survey(true);
+                if split{w.grid.force_split_survey();}else{w.grid.force_survey(true);}
                 let mut view=View::default();
                 view.set_survey_phase(phase as u8);
                 let base=1196+phase;
@@ -2790,6 +2808,104 @@ mod tests {
                 }
             }
         }
+        }
+    }
+
+    #[test]
+    fn adaptive_surveys_split_and_reunite_only_on_committed_frames(){
+        let mut w=World::new(77,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=3200u32{w.join(i,peer.clone(),format!("Fish{i}"));}
+        w.grid.force_adaptive_survey();
+        let mut view=View::default();view.set_survey_phase(0);
+        let mut loads=SurveyPhaseLoads::default();assert_eq!(loads.join(0,0),0);
+        for tick in 0..=16u32{
+            for p in w.players.iter_mut().flatten(){
+                p.y=5000.;
+                p.x=if p.id<=5{5000.}else if tick>=4&&p.id>21{5500.}else{5100.};
+            }
+            w.grid.rebuild(&w.players,&w.cold);w.grid.prepare_shared(tick);
+            let p=w.players[0].as_ref().unwrap();
+            let mut vis=crate::udp::Visibility::default();
+            view.build_delivery(0,p,&w.cold,&w.grid,tick,Some(&mut vis));
+            assert!(!vis.failed);
+            assert_eq!(view.wire_cost.near,4);
+            let full=matches!(tick,0|1|12|13|16);
+            let last=if tick>=4{21}else{3200};
+            let expected=(2..=last).filter(|&id|id<=5||full||tick<=12&&id%2*2==tick%4).count();
+            assert_eq!(view.selected_count,expected,"tick {tick}");
+            if !matches!(tick,0|1|4|6){assert_eq!(vis.bytes,0,"duplicate transition at {tick}");}
+            // A failed cold survey must stay single. A failed merge
+            // retains both prior histories until the next retry commits.
+            view.finish_survey(tick,view.wire_cost.full,tick==0||tick==12);
+            assert_eq!(view.split_active(),(1..=12).contains(&tick),"tick {tick}");
+            view.wire_cost.rows=view.selected_count;
+            loads.reduce::<false>(std::slice::from_ref(&view));
+            match tick{
+                1=>assert_eq!(loads.far[0].iter().sum::<u64>(),3195*13),
+                6=>assert_eq!(loads.far[0],[8*13,0,8*13,0]),
+                13=>assert_eq!(loads.far[0],[16*13,0,0,0]),
+                _=>{}
+            }
+        }
+        loads.close(0);assert_eq!(loads.far[0],[0;4]);
+    }
+
+    // Isolate the cost of selecting rows and staging INFO/LEAVE. This
+    // uses the test-only selection oracle and excludes socket delivery.
+    #[test]
+    #[ignore = "release comparison of the same moving crowd under each survey schedule"]
+    fn compare_moving_surveys(){
+        const N:usize=8000;
+        const V:usize=512;
+        let mut w=World::new(77,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 1..=N as u32{w.join(i,peer.clone(),format!("Fish{i:04}"));}
+        let mut rng=tide::rng::SplitMix64(143);
+        let mut axis=||rng.below(65536) as f32/65536.-0.5;
+        let origins:Vec<_>=(0..N).map(|_|(axis(),axis())).collect();
+        for mode in ["off","on","adaptive","adaptive","on","off"]{
+            w.grid=Grid::default();
+            match mode{
+                "adaptive"=>w.grid.force_adaptive_survey(),
+                "on"=>w.grid.force_split_survey(),
+                _=>w.grid.force_survey(true),
+            }
+            w.grid.force_record("incremental");w.grid.force_incremental("reuse");
+            w.grid.force_persistent_lookup();w.grid.force_state_count(true);
+            let mut views:Vec<_>=(0..V).map(|i|{
+                let mut v=View::default();v.set_survey_phase(((i/2)%4) as u8);v
+            }).collect();
+            let mut sizes=Vec::new();
+            let mut elapsed=std::time::Duration::ZERO;
+            let mut messages=0;
+            for tick in 0..28u32{
+                // Two streams moving towards each other at 5 units/tick.
+                let distance=140.-5.*tick as f32;
+                for (p,&(x,y)) in w.players.iter_mut().flatten().zip(&origins){
+                    p.x=5000.+300.*x+if p.id%4<2{distance}else{-distance};
+                    p.y=5000.+250.*y;
+                }
+                w.grid.rebuild(&w.players,&w.cold);w.grid.prepare_shared(tick);
+                let begin=std::time::Instant::now();
+                for (i,v) in views.iter_mut().enumerate(){
+                    let mut vis=crate::udp::Visibility::default();
+                    let p=w.players[i].as_ref().unwrap();
+                    v.build_delivery(i,p,&w.cold,&w.grid,tick,Some(&mut vis));
+                    assert!(!vis.failed);
+                    v.finish_survey(tick,v.wire_cost.full,false);
+                    if tick>=4{
+                        sizes.push(v.selected_count);
+                        messages+=vis.bytes;
+                    }
+                }
+                if tick>=4{elapsed+=begin.elapsed();}
+            }
+            sizes.sort_unstable();
+            eprintln!("split={mode} views={} ns/view={} p99_rows={} max_rows={} rows={} reliable_bytes={messages}",
+                sizes.len(),elapsed.as_nanos()/sizes.len() as u128,sizes[sizes.len()*99/100],
+                sizes.last().unwrap(),sizes.iter().sum::<usize>());
+        }
     }
 
     // Independent protocol-semantic oracle: the new mode deliberately
@@ -2798,13 +2914,15 @@ mod tests {
     #[test]
     fn history_survey_matches_oracle_through_joins_retires_and_teleports(){
         use std::collections::BTreeSet;
+        for (split,mode) in [(false,"full"),(true,"full"),(true,"packed"),(true,"compact"),(true,"incremental")]{
         let mut w=World::new(77,TerrainMap::open());
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
         for i in 1..=160u32{w.join(i,peer.clone(),format!("H{i}"));}
-        w.grid.force_survey(true);w.grid.force_state_count(true);
+        if split{w.grid.force_split_survey();}else{w.grid.force_survey(true);}
+        w.grid.force_record(mode);w.grid.force_state_count(true);
+        if mode=="incremental"{w.grid.force_incremental("reuse");w.grid.force_persistent_lookup();}
         let mut views:Vec<_>=(0..16).map(|_|View::default()).collect();
         let mut known:Vec<BTreeSet<u32>>=(0..16).map(|_|BTreeSet::new()).collect();
-        let mut last=[None;16];
         for tick in 0..40u32{
             w.tick=tick;
             if tick==7||tick==19{
@@ -2822,15 +2940,16 @@ mod tests {
             w.grid.rebuild(&w.players,&w.cold);w.grid.prepare_shared(tick);
             for i in 0..16{
                 let p=w.players[i].as_ref().unwrap();
-                let is_survey=last[i].is_none_or(|t:u32|tick.wrapping_sub(t)>=4)||tick%4==p.id%4;
-                let r2=if is_survey{22500.}else{2500.};
+                let due=|id:u32|tick==0||tick%4==(p.id%4+if split{2*(id%2)}else{0})%4;
+                let mut near=0;
                 let expected:BTreeSet<_>=w.players.iter().flatten().filter(|q|{
                     let dx=q.x-p.x;let dy=q.y-p.y;
-                    q.id!=p.id&&dx*dx+dy*dy<=r2
+                    if q.id!=p.id&&dx*dx+dy*dy<=2500.{near+=1;}
+                    q.id!=p.id&&dx*dx+dy*dy<=if due(q.id){22500.}else{2500.}
                 }).map(|q|q.id).collect();
                 let old=known[i].clone();
-                if is_survey{known[i]=expected.clone();last[i]=Some(tick);}
-                else{known[i].extend(expected.iter().copied());}
+                known[i].retain(|&id|!due(id));
+                known[i].extend(expected.iter().copied());
                 let v=&mut views[i];v.events.clear();
                 v.build(i,p,&w.cold,&w.grid,tick);
                 let mut actual=BTreeSet::new();
@@ -2838,6 +2957,7 @@ mod tests {
                     assert!(actual.insert(u32::from_le_bytes(w.grid.wire[row][..4].try_into().unwrap())));
                 }
                 assert_eq!(actual,expected,"tick {tick} viewer {i}");
+                assert_eq!(v.wire_cost.near,near,"mode={mode} split={split} tick={tick}");
                 assert_eq!(v.state_count,expected.len());
                 let(mut info,mut leave)=(BTreeSet::new(),BTreeSet::new());
                 for_each_frame(&v.events,|op,body|{
@@ -2852,6 +2972,7 @@ mod tests {
                 assert_eq!(info,known[i].difference(&old).copied().collect());
                 assert_eq!(leave,old.difference(&known[i]).copied().collect());
             }
+        }
         }
     }
 

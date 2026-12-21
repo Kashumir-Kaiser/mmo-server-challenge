@@ -6,6 +6,9 @@ Use `TIDE_VIEW_REUSE=stationary` for whole-view reuse and `partial` to also reus
 
 | Fanout.lean declaration | Production operation and scope |
 |---|---|
+| `xor_two_turn`, `staggered_bands`, `four_tick_service`, `same_band_after_wrap`, `near_only_turn` | `survey::scan` schedules the second half two ticks after the first. The arithmetic covers every phase and the 32-bit tick wrap. |
+| `common_publication`, `band_emits_near`, `fused_near_margin`, `fused_near_no_events` | `View::finish_survey` changes modes on a common committed frame. `View::fuse_near` checks survival and bounded displacement before sharing the near scan. The displacement lemma is an integer upper bound. |
+| `next_group_ready`, `prefix_stops_suffix`, `one_ready_group`, `largest_inline_train` | `walk_inline` and `Train::take` use disjoint contiguous offsets, accepted prefix lengths and a 46-segment ceiling. The loopback test checks actual datagrams. |
 | `repair_trace`, `mask_hit`, `two_word_guard`, `word_guard_masks` | `PartialMasks::resolve`, `Geometry::prepare`, `View::apply_tiles_mode`. The trace covers an arbitrary tick sequence per directed identity, including emit, membership, INFO and LEAVE. Equality of certified inputs is a hypothesis. Rust checks current viewer coordinate bits, key, ordered 16-row word revisions, offset, length and due status. A newly scanned cell runs normally. Cache collisions replace a slot. |
 | `certified_or_exact` | Full, outside and mixed tile classification. The native rounded rectangle hypothesis is specified in NativeBounds.lean. Uncertain geometry uses the existing kernel. |
 | `lane_membership`, `each_lane_once`, `due_lane`, `departure_bit`, `near_between_due`, `retention_band` | `apply_geometry_mode`, `append_mask`, `Membership::departures`. Finite ordered lanes exclude invalid tail indices. Threshold comparisons consume rounded kernel results. Self and membership decisions stay directed on both sides of a shared distance. |
@@ -16,6 +19,8 @@ Use `TIDE_VIEW_REUSE=stationary` for whole-view reuse and `partial` to also reus
 | `free_only_account`, `hotspot_same_oracle`, `early_use_quiet`, `legal_use_once`, `terrain_before_unlock`, `locked_layer` | `World::handle` checks cooldown before the reference RNG, adds one reward, and prioritizes terrain validity in LAYER. Tests compare the actual serialized result and next draw across a rejected USE and tick wrap. Hotspot coordinates still come from the shared seeded generator. |
 
 ## Counter interpretation
+
+- `inline_window` reports reliable snapshots in three size classes of 1–40, 41–46 and 47 or more segments. Deferred snapshots share a send round with other clients. The descriptor counters measure kernel acceptance. `syscall_worker_us` sums worker time and can exceed elapsed time when sends overlap.
 
 - `fanout_sample` reports totals for the sampled viewers. Near and far-only records are counted from emitted runs. Tile geometry, bulk membership and membership/INFO/run-emission timers cover the dense tile path. Direct exact lanes include partial-cache misses and ordinary direct kernel calls. Temporal and symmetric precomputation have separate costs. Worker times are sampled sums, and prior-wait/flush durations are elapsed wall time.
 - `udp_plan_sample` reports resident and inspected blocks, readiness and preparation time. `udp_pack_sample` splits shared-body construction or contiguous copying from enqueue. The contiguous byte count includes headers and padding. Scatter still incurs descriptor/header work and copies private fragments.

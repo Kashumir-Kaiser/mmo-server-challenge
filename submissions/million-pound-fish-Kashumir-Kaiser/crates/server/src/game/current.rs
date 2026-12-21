@@ -25,8 +25,17 @@ const OFFSHORE_SAMPLES: usize = 16;
 struct Offshore {
     sites: [Vec<(u16,u16)>;3],
     rng: tide::rng::SplitMix64,
+    clear_route:bool,
 }
 impl Offshore {
+    // A 50-unit pad half-width, 300-unit arrival spread, 150-unit view
+    // and the launch jitter. This rectangle only breaks density ties.
+    fn approach(x:u16,y:u16)->bool{
+        (1625-502..=7625+502).contains(&x)&&y.abs_diff(4775)<=502
+    }
+    fn score(&self,near:u64,far:u64,x:u16,y:u16)->(u64,u64,bool){
+        (4*near+far,near,self.clear_route&&Self::approach(x,y))
+    }
     fn new(seed: u64, map: &TerrainMap) -> Self {
         let mut sites: [Vec<(u16,u16)>;3] = Default::default();
         // Cell centers keep the entire launch jitter within open water.
@@ -45,7 +54,10 @@ impl Offshore {
                 }
             }
         }
-        Self {sites, rng:tide::rng::SplitMix64(seed^0x4f46_4653_484f_5245)}
+        let clear_route=match std::env::var("TIDE_SPAWN_CLEAR_ROUTE").as_deref().unwrap_or("off"){
+            "on"=>true,"off"=>false,v=>panic!("unknown TIDE_SPAWN_CLEAR_ROUTE={v}"),
+        };
+        Self {sites,clear_route,rng:tide::rng::SplitMix64(seed^0x4f46_4653_484f_5245)}
     }
 }
 // Each row has 13 words for 400 cells plus a zero sentinel. A spawn
@@ -249,17 +261,17 @@ impl Current {
             // Sample with replacement. A crowded point can lose every
             // draw instead of being compulsory at the end of a deck.
             let size=self.offshore.sites[k].len() as u32;
-            let mut best=(u64::MAX,u64::MAX,0u16,0u16);
+            let mut best=((u64::MAX,u64::MAX,true),0u16,0u16);
             for _ in 0..OFFSHORE_SAMPLES {
                 let i=self.offshore.rng.below(size) as usize;
                 let (x,y)=self.offshore.sites[k][i];
                 let (near,far)=self.neighbors(x as f32,y as f32);
-                let score=(4*near+far,near);
-                if score<(best.0,best.1){best=(score.0,score.1,x,y);}
-                if score.0==0{break;}
+                let score=self.offshore.score(near,far,x,y);
+                if score<best.0{best=(score,x,y);}
+                if score==(0,0,false){break;}
             }
             let mut jitter=||self.offshore.rng.below(65536) as f32*(3./65535.)-1.5;
-            return (best.2 as f32+jitter(),best.3 as f32+jitter());
+            return (best.1 as f32+jitter(),best.2 as f32+jitter());
         }
         let size=self.choices[k].len();
         if size==0{return crate::harbor::spawn(0)}
@@ -755,6 +767,29 @@ mod tests{
         assert_eq!(s.neighbors(1000.,1000.),(2,2));
         assert_eq!(s.neighbors(998.5,1000.),(2,2));
         s.remove(0);assert_eq!(s.neighbors(1000.,1000.),(1,2));
+    }
+    #[test]
+    fn travel_route_only_breaks_equal_density_above_the_launch_threshold(){
+        let mut a=Current::new(42,&TerrainMap::open());
+        let mut b=Current::new(42,&TerrainMap::open());
+        a.offshore.clear_route=true;b.offshore.clear_route=false;
+        for x in [1123,1625,4625,7625,8127]{
+            for y in [4273,4775,5277]{
+                assert!(a.offshore.score(0,0,x,y)>a.offshore.score(0,0,x,5500));
+                assert!(a.offshore.score(0,0,x,y)<a.offshore.score(0,1,x,5500));
+                assert_eq!(b.offshore.score(0,0,x,y),b.offshore.score(0,0,x,5500));
+            }
+        }
+        for n in [0,4999]{assert_eq!(a.spawn(4625.,n),b.spawn(4625.,n));}
+        for x in [1625.,4625.,7625.]{
+            let inside=|s:&mut Current|(0..500).filter(|_|{
+                let (x,y)=s.spawn(x,5000);
+                Offshore::approach(x as u16,y as u16)
+            }).count();
+            assert_eq!(inside(&mut a),0);
+            assert!(inside(&mut b)>0);
+        }
+        assert_eq!(a.spawn(4625.,4999),b.spawn(4625.,4999));
     }
     #[test]
     fn launch_5001_is_offshore_and_drain_resumes_the_same_deck() {

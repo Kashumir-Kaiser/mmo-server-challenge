@@ -5,11 +5,13 @@ use crate::udp::WireCost;
 
 #[derive(Default,Clone,Copy)]
 struct Totals{
+    inline:crate::udp::InlineMeter,
     views:u64,rows:u64,runs:u64,probes:u64,ready:u64,bypass:u64,
     samples:u64,build_ns:u64,send_ns:u64,flush_us:u64,
 }
 impl Totals{
     fn merge(&mut self,v:Self){
+        self.inline.merge(v.inline);
         self.views+=v.views;self.rows+=v.rows;self.runs+=v.runs;
         self.probes+=v.probes;self.ready+=v.ready;self.bypass+=v.bypass;
         self.samples+=v.samples;self.build_ns+=v.build_ns;self.send_ns+=v.send_ns;
@@ -58,7 +60,8 @@ impl Meter{
     // six-worker suffix pass. No locks or shared increments per viewer.
     pub(super) fn finish(&self,us:u64){
         let i=rayon::current_thread_index().unwrap_or(self.workers.len()-1);
-        let totals=LOCAL.with(Cell::take);
+        let mut totals=LOCAL.with(Cell::take);
+        totals.inline=crate::udp::take_inline_meter();
         let mut w=self.workers[i].lock().unwrap();
         w.totals.merge(totals);
         w.finish=w.finish.max(us);
@@ -95,6 +98,10 @@ impl Meter{
         let [gap,median,last,at]=std::mem::take(&mut self.worst);
         let [clamps,retries,matches]=crate::udp::retry_window();
         let peak=std::mem::take(&mut self.peak);
+        let mut tx=crate::udp::InlineMeter::default();
+        for phase in p{tx.merge(phase.inline);}
+        eprintln!("inline_window tick={tick} reliable_1_40_41_46_47_plus={:?} deferred={} sendmmsg_calls={} descriptors_requested={} descriptors_accepted={} syscall_worker_us={}",
+            tx.sizes,tx.deferred,tx.calls,tx.requested,tx.accepted,tx.ns/1000);
         eprintln!(concat!("fanout_window tick={} workers_6_8_other={:?} routes_other_whole_split6_ranges_spatial_queued={:?}",
             " skew_tick={} median_us={} last_us={} gap_us={} longest_overrun={} ack_clamps={} accepted_retries={} retry_last_clamp_matches={}",
             " phase_views={:?} rows={:?} runs={:?} cache_attempts={:?} cache_ready={:?} cache_bypass={:?}",

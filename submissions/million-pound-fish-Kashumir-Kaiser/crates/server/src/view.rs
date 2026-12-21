@@ -2448,7 +2448,7 @@ impl Grid {
                 match self.sort {
                     _ if self.survey.enabled()=>self.packed.par_sort_unstable_by_key(|&word|{
                         let r=unpack_record(word);
-                        survey::sort_key(r,players)
+                        survey::sort_key(r,players,self.survey.split)
                     }),
                     // Key-only stable radix is sufficient for ordinary
                     // masks. BMI2 needs ascending identity in each cell.
@@ -2474,7 +2474,7 @@ impl Grid {
                     self.records.push(Record{key:r.key,slot,id:r.id,x:p.x,y:p.y,flags:r.flags(p)});
                 }
                 if self.survey.enabled(){
-                    self.records.par_sort_unstable_by_key(|p|(p.key,survey::subcell(p.x,p.y),p.id));
+                    self.records.par_sort_unstable_by_key(|p|(p.key,survey::order_code(p.id,p.x,p.y,self.survey.split),p.id));
                 }else{match self.sort {
                     GridSort::Comparison if self.membership.ordered()=>
                         self.records.par_sort_unstable_by_key(|p|(p.key,p.id)),
@@ -2493,7 +2493,7 @@ impl Grid {
                     self.compact.push(CompactRecord::new(slot,p,!self.survey.enabled()));
                 }
                 if self.survey.enabled(){
-                    self.compact.par_sort_unstable_by_key(|&r|survey::sort_key(r,players));
+                    self.compact.par_sort_unstable_by_key(|&r|survey::sort_key(r,players,self.survey.split));
                 }else{match self.sort {
                     GridSort::Comparison if self.membership.ordered()=>
                         self.compact.par_sort_unstable_by_key(|p|p.order()),
@@ -2526,7 +2526,7 @@ impl Grid {
                     }
                 }
                 if !phased{
-                    unchanged=self.survey_order.publish(&mut self.compact,players,unchanged);
+                    unchanged=self.survey_order.publish(&mut self.compact,players,unchanged,self.survey.split);
                 }
             }
         }
@@ -3331,14 +3331,15 @@ pub struct View {
     partial_masks: Option<Box<tile::PartialMasks>>,
     reuse_plans:Option<Box<reuse::Plans>>,
     survey:survey::SurveyView,
+    second_survey:Option<Box<survey::SurveyView>>,
+    adaptive_survey:bool,
+    quiet_surveys:u8,
     #[cfg(test)]
     pub(crate) reuse_hits:usize,
 }
 impl View {
     pub(crate) fn selection(&self)->Option<&[StateSelection]>{self.selection_mode.then_some(&self.selection)}
-    pub(crate) fn finish_survey(&mut self,tick:u32,full:bool,failed:bool){
-        self.survey.finish(tick,full,failed);
-    }
+    pub(crate) fn split_active(&self)->bool{self.second_survey.is_some()}
     pub(crate) fn set_survey_phase(&mut self,phase:u8){
         assert!((phase as usize)<PHASES);
         self.survey.phase=Some(phase);
@@ -3395,11 +3396,18 @@ impl View {
 impl Grid {
     #[cfg(test)]
     pub(crate) fn force_partial_reuse(&mut self) { self.view_reuse = reuse::Mode::Partial; }
-    pub(crate) fn survey_name(&self)->&'static str{if self.survey.enabled(){"survey"}else{"off"}}
+    pub(crate) fn survey_name(&self)->&'static str{
+        if self.survey.adaptive{"survey-adaptive"}else if self.survey.split{"survey-split"}
+        else if self.survey.enabled(){"survey"}else{"off"}
+    }
     pub(crate) fn survey_retire(&mut self,id:u32,slot:usize,tick:u32){self.survey.retire(id,slot,tick);}
     pub(crate) fn survey_id_retired(&self,id:u32,tick:u32)->bool{self.survey.retired_recently(id,tick)}
     #[cfg(test)]
     pub(crate) fn force_survey(&mut self,on:bool){self.survey=survey::SurveyGrid::new(on);}
+    #[cfg(test)]
+    pub(crate) fn force_split_survey(&mut self){self.force_survey(true);self.survey.split=true;}
+    #[cfg(test)]
+    pub(crate) fn force_adaptive_survey(&mut self){self.force_split_survey();self.survey.adaptive=true;}
     pub(crate) fn positions(&self)->impl Iterator<Item=(f32,f32)>+'_ {
         self.xs.iter().copied().zip(self.ys.iter().copied())
     }

@@ -76,14 +76,19 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_SHARED_REUSE": "off",
     "TIDE_FANOUT_COUNTERS": "0",
     "TIDE_AOI_HISTORY": "off",
+    "TIDE_SURVEY_SPLIT": "off",
+    "TIDE_TX_READY_GROUP": "0",
+    "TIDE_TX_RELIABLE_GSO": "40",
     "TIDE_TX_BATCH_WIDTH": "32",
     "TIDE_TX_BATCH_BYTES": "0",
     "TIDE_TX_INLINE_SNAPSHOT": "off",
     "TIDE_PORT_COST": "work",
     "TIDE_PORT_PARTITION": "dynamic",
     "TIDE_CURRENT": "off",
+    "TIDE_SPAWN_CLEAR_ROUTE": "off",
     "TIDE_PORT_PIPELINE":"off",
     "TIDE_FAN_PORT_ADAPTIVE": "off",
+    "TIDE_FAN_EARLY_RANGES": "0",
     "TIDE_FAN_SPATIAL_PARTITION": "nearest",
     "TIDE_TX_PLAN_MEMO": "off",
     "TIDE_TX_HEADER_REUSE": "off",
@@ -131,12 +136,15 @@ MODE_VALUES = {
     "TIDE_TX_SHARED_REUSE": {"off", "repeat", "persistent"},
     "TIDE_FANOUT_COUNTERS": {"0", "1"},
     "TIDE_AOI_HISTORY": {"off", "survey"},
+    "TIDE_SURVEY_SPLIT": {"on", "adaptive", "off"},
     "TIDE_TX_INLINE_SNAPSHOT": {"off", "on"},
     "TIDE_PORT_COST": {"work", "elapsed"},
     "TIDE_PORT_PARTITION": {"dynamic", "bounded"},
     "TIDE_CURRENT": {"off","on"},
+    "TIDE_SPAWN_CLEAR_ROUTE": {"off","on"},
     "TIDE_PORT_PIPELINE":{"off","on"},
     "TIDE_FAN_PORT_ADAPTIVE": {"off", "on"},
+    "TIDE_FAN_EARLY_RANGES": {"0","64","80","96","128"},
     "TIDE_FAN_SPATIAL_PARTITION": {"nearest", "minimax"},
     "TIDE_TX_PLAN_MEMO": {"off", "on"},
     "TIDE_TX_HEADER_REUSE": {"off", "on"},
@@ -175,7 +183,8 @@ MODE_VALUES = {
 }
 
 def validate_mode(key, value):
-    limits = {"TIDE_TX_BATCH_WIDTH": (1, 64), "TIDE_TX_BATCH_BYTES": (0, 4 << 20)}
+    limits = {"TIDE_TX_BATCH_WIDTH": (1, 64), "TIDE_TX_BATCH_BYTES": (0, 4 << 20),
+              "TIDE_TX_READY_GROUP": (0, 64), "TIDE_TX_RELIABLE_GSO": (40, 46)}
     if key in limits:
         lo, hi = limits[key]
         if not value.isascii() or not value.isdecimal() or not lo <= int(value) <= hi:
@@ -207,6 +216,10 @@ _LEGACY, LEGACY_WORKERS, LEGACY_SENDERS = load_threshold("threshold-legacy.env")
 # A complete registry prevents new active settings leaking into historical
 # one-factor experiments through a saved tuning config.
 LEGACY_THRESHOLD = {**DEFAULT, **_LEGACY}
+# Keep the same worker layout, tuning and terrain for each comparison.
+BEFORE_CONVERGENCE = {**THRESHOLD, "TIDE_SURVEY_SPLIT": "off", "TIDE_TX_READY_GROUP": "0",
+                      "TIDE_TX_RELIABLE_GSO": "40", "TIDE_FAN_EARLY_RANGES": "0",
+                      "TIDE_SPAWN_CLEAR_ROUTE": "off"}
 # The active default is adaptive inline: exclusive port ownership when
 # balanced, otherwise spatial minimax and weighted stealing. The async
 # control explicitly disables port ownership and uses the 4+2 pipeline.
@@ -237,6 +250,14 @@ PROFILES = {
     "default": {},
     "threshold": THRESHOLD,
     "threshold-active": THRESHOLD,
+    "threshold-active-control": BEFORE_CONVERGENCE,
+    "threshold-active-ready40": {**BEFORE_CONVERGENCE, "TIDE_TX_READY_GROUP": "64"},
+    "threshold-active-ready46": {**BEFORE_CONVERGENCE, "TIDE_TX_READY_GROUP": "64",
+                                 "TIDE_TX_RELIABLE_GSO": "46"},
+    "threshold-active-split": {**BEFORE_CONVERGENCE, "TIDE_SURVEY_SPLIT": "on"},
+    "threshold-active-adaptive-split": {**BEFORE_CONVERGENCE, "TIDE_SURVEY_SPLIT": "adaptive"},
+    "threshold-active-ranges": {**BEFORE_CONVERGENCE, "TIDE_FAN_EARLY_RANGES": "80"},
+    "threshold-active-route": {**BEFORE_CONVERGENCE, "TIDE_SPAWN_CLEAR_ROUTE": "on"},
     "threshold-async-active": ACTIVE_ASYNC,
     "threshold-active-no-grouped": {**THRESHOLD, "TIDE_TX_GROUPED_SCATTER": "off"},
     "threshold-active-no-group-shape": {**THRESHOLD, "TIDE_TX_GROUP_SHAPE_REUSE": "off"},
@@ -1074,6 +1095,11 @@ def self_test():
     assert PROFILES["threshold"] == THRESHOLD
     assert THRESHOLD_WORKERS == 8 and THRESHOLD_SENDERS == 0
     assert profile_threads("threshold", THRESHOLD) == (8, 0)
+    for suffix, changed in (("control", 0), ("ready40", 1), ("ready46", 2),
+                            ("split", 1), ("adaptive-split", 1), ("ranges", 1), ("route", 1)):
+        key = "threshold-active-" + suffix
+        assert profile_threads(key, PROFILES[key]) == (8, 0)
+        assert sum(PROFILES[key][k] != v for k, v in BEFORE_CONVERGENCE.items()) == changed
     assert profile_threads("threshold-async-active", ACTIVE_ASYNC) == (4, 2)
     assert profile_threads("threshold-legacy", LEGACY_THRESHOLD) == (4, 2)
     assert profile_threads("threshold-inline-active", ACTIVE_INLINE) == (8, 0)

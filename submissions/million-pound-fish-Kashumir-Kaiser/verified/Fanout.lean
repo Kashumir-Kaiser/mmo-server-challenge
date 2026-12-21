@@ -1467,4 +1467,73 @@ theorem extent_lookup_same_reduction {R E : Type}
     (same : a = b) :
     reduce (spans a) = reduce (spans b) := by rw [same]
 
+/- The two fixed subject bands share a publication. Band 1 moves the
+   viewer's survey turn forward two slots in the same four-tick cycle. -/
+def bandTurn (phase band : Nat) := (phase + 2 * band) % 4
+
+theorem xor_two_turn : ∀ phase : Fin 4,
+    (phase.val ^^^ 2) = bandTurn phase.val 1 := by decide
+
+theorem staggered_bands (phase : Nat) :
+    bandTurn phase 0 ≠ bandTurn phase 1 := by
+  unfold bandTurn
+  omega
+
+theorem four_tick_service (tick phase band : Nat) :
+    ∃ wait : Nat, wait < 4 ∧ (tick + wait) % 4 = bandTurn phase band := by
+  refine ⟨(bandTurn phase band + 4 - tick % 4) % 4, ?_, ?_⟩
+  · omega
+  · unfold bandTurn
+    omega
+
+theorem same_band_after_wrap (tick phase band : Nat) :
+    ((tick % 4294967296) % 4 = bandTurn phase band) ↔
+    (tick % 4 = bandTurn phase band) := by
+  have h : tick % 4294967296 % 4 = tick % 4 := Nat.mod_mod_of_dvd tick (by decide)
+  rw [h]
+
+theorem band_emits_near (g : Lane) (old : Bool)
+    (live : g.live = true) (other : g.sameId = false) (near : g.near = true)
+    (entry : g.entry = true) (keep : g.keep = true) :
+    (transition g old).emit = true := by
+  simp [transition, live, other, near, entry, keep]
+
+/- The survey backend uses the same 150-unit radius for entry and
+   retention. A successful full survey therefore supersedes either
+   band's prior membership, allowing a shared frame at mode changes. -/
+theorem common_publication (inside old : Bool) :
+    (transition ⟨true,false,true,false,inside,inside⟩ old).known = inside := by
+  cases inside <;> cases old <;> rfl
+
+theorem near_only_turn (tick phase band : Nat) (skip : tick % 2 ≠ phase % 2) :
+    tick % 4 ≠ bandTurn phase band := by
+  unfold bandTurn
+  omega
+
+/- Conditional on the measured displacement bound for each axis of
+   both surviving players, the triangle inequality leaves four units
+   of slack. Native comparisons are checked by the separate audit. -/
+theorem fused_near_margin (shift : Nat) (bounded : shift ≤ 24) :
+    50 + 2 * shift + 2 * shift ≤ 146 := by omega
+
+theorem fused_near_no_events (inside : Bool) :
+    transition ⟨true,false,false,true,inside,inside⟩ true =
+      ⟨true,true,false,false⟩ := rfl
+
+/- A failed prefix, including a partial plain UDP fallback, cannot make
+   the next nonempty group ready. Other sessions have distinct cursors. -/
+theorem next_group_ready (offset accepted count : Nat) :
+    offset + accepted = offset + count ↔ accepted = count := by omega
+
+theorem prefix_stops_suffix (start accepted size next : Nat)
+    (short : accepted < size) (suffix : start + size ≤ next) :
+    start + accepted < next := by omega
+
+theorem one_ready_group (front a b size : Nat)
+    (positive : 0 < size) (separate : a + size ≤ b) :
+    ¬ (front = a ∧ front = b) := by omega
+
+theorem largest_inline_train (n : Nat) (bound : n ≤ 46) :
+    n * 1400 ≤ 65507 ∧ 47 * 1400 > 65507 := by omega
+
 end MpfFanout
