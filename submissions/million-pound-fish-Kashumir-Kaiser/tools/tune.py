@@ -14,7 +14,8 @@ import shlex
 import subprocess
 import sys
 
-from bench import DEFAULT, PROFILES, runtime_setting, positive, digest, read_tuning_config
+from bench import (DEFAULT, PROFILES, runtime_setting, positive, digest,
+                   profile_threads, read_tuning_config)
 
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
@@ -37,8 +38,8 @@ GROUPS = {
     "rx-adaptive": [{"TIDE_RX_ADAPTIVE": k,"TIDE_RX_WIDTH": str(n)} for n in (16,32,64) for k in ("off","on")],
     "tx-shared-gso": [{"TIDE_TX_SHARED_GSO": k} for k in ("off","on")],
     # Screen the complete sender paths, not a memcpy-only microbenchmark.
-    # Both choices use the same sender count; scatter requires queued
-    # snapshots and may need the original threshold sender settings.
+    # Both choices use the same sender count. Inline snapshot workers
+    # and asynchronous senders can both serve queued scatter plans.
     "tx-shared-layout": [
         {"TIDE_TX_SHARED_STATE": "copy", "TIDE_TX_QUEUED_SCATTER": "off",
          "TIDE_TX_PARTIAL_SCATTER": "0"},
@@ -176,18 +177,34 @@ GROUPS = {
     ],
 }
 
+def start_config(profile, settings=(), saved=None, workers=None, senders=None):
+    # Match bench.py's precedence. Keep the exact control, including dormant
+    # switches which may become active when a trial changes sender count.
+    opts = {**(saved["settings"] if saved else DEFAULT), **PROFILES[profile], **dict(settings)}
+    default_workers, default_senders = profile_threads(profile, opts)
+    if workers is None:
+        workers = saved["workers"] if saved else (default_workers or 6)
+    if senders is None:
+        senders = saved["senders"] if saved else (default_senders or 0)
+    return {"settings": opts, "workers": workers, "senders": senders}
+
 def normalize(cfg):
     # Normalize ineffective/incompatible experiments, not gameplay.
     cfg = {"settings": dict(cfg["settings"]), "workers": cfg["workers"],
            "senders": cfg["senders"]}
     s = cfg["settings"]
+    if s["TIDE_FANOUT"] == "port-phase":
+        cfg["senders"] = 0
     if cfg["senders"] == 0:
-        s.update(TIDE_TX_RING="0", TIDE_TX_QUEUE="0", TIDE_TX_SHARDED_POOL="off", TIDE_TX_QUEUED_SCATTER="off")
+        s.update(TIDE_TX_RING="0", TIDE_TX_QUEUE="0", TIDE_TX_SHARDED_POOL="off")
+        if s["TIDE_TX_INLINE_SNAPSHOT"] == "off":
+            s["TIDE_TX_QUEUED_SCATTER"] = "off"
     else:
         s["TIDE_TX_SCATTER"] = "off"
     if s["TIDE_TX_QUEUED_SCATTER"] == "off":
         s.update(TIDE_TX_SNAPSHOT_MOVE="off", TIDE_TX_IOV_REUSE="off", TIDE_TX_SCATTER_COMPACT="off")
-    if s["TIDE_TX_SCATTER_COMPACT"] == "off" or s["TIDE_TX_SHARDED_POOL"] == "off":
+    # Inline TX returns compact plans to its own local cache.
+    if s["TIDE_TX_SCATTER_COMPACT"] == "off" or (cfg["senders"] and s["TIDE_TX_SHARDED_POOL"] == "off"):
         s["TIDE_TX_SCATTER_POOL"] = "off"
     if s["TIDE_RX_BATCH"] == "0":
         s["TIDE_RX_GRO"] = "off"
@@ -248,7 +265,7 @@ def apply(cfg, change):
     return normalize(out)
 
 def key(cfg):
-    return json.dumps(cfg, sort_keys=True, separators=(",",":"))
+    return json.dumps(normalize(cfg), sort_keys=True, separators=(",",":"))
 
 def save(path, obj):
     tmp = path.with_suffix(path.suffix+".tmp")
@@ -300,10 +317,23 @@ def hold(a, cfg, seed, secs, trial):
     return row
 
 def self_test():
-    c=normalize({"settings":dict(DEFAULT),"workers":6,"senders":0})
+    c=start_config("default")
     assert apply(c,{"TIDE_TX_RING":"32"})==c
     c=apply(c,{"senders":2,"TIDE_TX_RING":"32","TIDE_TX_QUEUE":"8"})
     assert c["settings"]["TIDE_TX_QUEUE"]=="0"
+    active=start_config("threshold")
+    assert (active["workers"],active["senders"])==profile_threads("threshold",PROFILES["threshold"])
+    assert active["settings"]=={**DEFAULT,**PROFILES["threshold"]}
+    assert key(active)==key(apply(active,{}))
+    trial=apply(active,{"workers":4})
+    for knob in ("QUEUED_SCATTER","SNAPSHOT_MOVE","IOV_REUSE","SCATTER_COMPACT","SCATTER_POOL"):
+        assert trial["settings"]["TIDE_TX_"+knob]=="on",knob
+    assert apply(trial,{"TIDE_TX_INLINE_SNAPSHOT":"off"})["settings"]["TIDE_TX_QUEUED_SCATTER"]=="off"
+    assert apply(start_config("threshold-inline-active"),{"senders":2})["senders"]==0
+    asynchronous=start_config("threshold-async-active")
+    assert (asynchronous["workers"],asynchronous["senders"])==(4,2)
+    override=start_config("threshold",saved=asynchronous,senders=0)
+    assert (override["workers"],override["senders"])==(4,0)
     a={"seed":1,"status":"pass","exit":0,"score":100,
        "tick_p99":7,"bytes_per_player_s":1000,"input_p99":12}
     assert rank([a],[1],100)==[7,1000,12]
@@ -354,16 +384,16 @@ def main():
         return 0
     if not sys.platform.startswith("linux"):
         p.error("use Linux or WSL2")
-    anchor = {"settings": dict(DEFAULT), "workers": 6, "senders": 0}
+    saved = None
     if a.config is not None:
         try:
-            anchor = read_tuning_config(a.config)
+            saved = read_tuning_config(a.config)
         except (OSError, ValueError) as e:
             p.error(f"cannot load --config: {e}")
-    if a.workers is None:
-        a.workers = anchor["workers"]
-    if a.senders is None:
-        a.senders = anchor["senders"]
+    base = start_config(a.start_profile,a.setting,saved,a.workers,a.senders)
+    a.workers, a.senders = base["workers"], base["senders"]
+    if base["settings"]["TIDE_FANOUT"] == "port-phase" and a.senders:
+        p.error("port-phase requires --senders 0")
     if a.port>65520 or a.senders<0 or a.final_secs<300:
         p.error("invalid port, sender count or final hold shorter than 300 seconds")
     if (len(set(a.seeds))!=len(a.seeds) or len(set(a.final_seeds))!=len(a.final_seeds)
@@ -383,8 +413,6 @@ def main():
                             "bot_sha256":digest(a.bot),"terrain_sha256":digest(a.terrain),
                             "allocator_sha256":digest(a.server_preload) if a.server_preload else None,
                             "note":"Fixed-population local search; not official capacity or global optimum"})
-    base=normalize({"settings":{**anchor["settings"],**PROFILES[a.start_profile],**dict(a.setting)},
-                    "workers":a.workers,"senders":a.senders})
     results={}
     def evaluate(cfg,group):
         k=key(cfg)

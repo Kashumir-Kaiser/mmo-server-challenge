@@ -19,10 +19,14 @@ use tide::{
 
 mod spatial_workers;
 mod port_phase;
+mod current;
 use port_phase::PortPhase;
 pub(crate) mod spatial_index;
 use spatial_workers::SpatialWorkers;
 use spatial_index::SpatialIndex;
+
+#[cfg(test)]
+pub(crate) fn test_surface_mode(x:f32,y:f32)->u8{current::mode(x,y,0)}
 
 // Compact authoritative movement/visibility row: no heap pointers or
 // transport handles. Order wide fields first to keep the hot stride small.
@@ -47,19 +51,30 @@ pub struct Player {
 pub(crate) struct PlayerCold {
     pub(crate) name:String,
     shared:Peer,
+    conn:u32,
+    joined:u32,
+    fish_epoch:u64,
     use_total:u64,
     last_use:Option<u32>,
     chat_attempt:Option<u32>,
 }
 impl Player {
+    #[inline]
+    pub fn mode(&self)->u8{current::mode(self.x,self.y,self.layer)}
     pub fn flags(&self) -> u8 {
-        self.layer | self.role << 2 | if self.layer==1&&self.ferry&&self.role==0{16}else{0}
+        self.flags_in_cell(TerrainMap::cell_of(self.x,self.y))
+    }
+    #[inline]
+    pub(super) fn flags_in_cell(&self,cell:usize) -> u8 {
+        debug_assert_eq!(cell,TerrainMap::cell_of(self.x,self.y));
+        let mode=current::mode_in_cell(cell,self.layer);
+        mode | self.role << 2 | if mode==1&&self.ferry&&self.role==0{16}else{0}
     }
     fn place(&self) -> Place {
         Place {
             x: self.x,
             y: self.y,
-            layer: self.layer,
+            layer: self.mode(),
             still: self.dir == (0., 0.),
         }
     }
@@ -78,31 +93,81 @@ struct Movers {
 struct SurveyPhaseLoads {
     ports:Vec<[usize;4]>,
     next:Vec<usize>,
-    slots:Vec<Option<(usize,u8)>>,
+    slots:Vec<Option<(usize,u8,u64)>>,
+    far:Vec<[u64;4]>,
 }
 impl SurveyPhaseLoads {
-    fn join(&mut self,slot:usize,port:usize)->u8 {
+    #[cfg(test)]
+    fn join(&mut self,slot:usize,port:usize)->u8{self.assign(slot,port,0)}
+    fn assign(&mut self,slot:usize,port:usize,estimate:u64)->u8 {
         if self.ports.len()<=port{
             self.ports.resize(port+1,[0;4]);
-            self.next.resize(port+1,0);
+            self.far.resize(port+1,[0;4]);
+            self.next.extend((self.next.len()..=port).map(|p|p%4));
         }
         if self.slots.len()<=slot{self.slots.resize(slot+1,None);}
         assert!(self.slots[slot].is_none(),"duplicate survey-phase viewer");
         let start=self.next[port]%4;
         let offset=(0..4).min_by_key(|offset|{
             let candidate=(start+*offset)%4;
-            (self.ports[port][candidate],*offset)
+            (self.ports[port][candidate],self.far[port][candidate],*offset)
         }).unwrap();
         let phase=(start+offset)%4;
         self.ports[port][phase]+=1;
         self.next[port]=(phase+1)%4;
-        self.slots[slot]=Some((port,phase as u8));
+        self.far[port][phase]+=estimate;
+        self.slots[slot]=Some((port,phase as u8,estimate));
         phase as u8
     }
+    fn reduce<const DETAILS:bool>(&mut self,views:&[View])->[crate::udp::PortDemand;16]{
+        let mut ports=[crate::udp::PortDemand::default();16];
+        for (slot,view) in self.slots.iter_mut().zip(views){
+            let Some((port,phase,charge))=slot.as_mut()else{continue};
+            let cost=&view.wire_cost;
+            if cost.full{
+                let updated=13*cost.rows.saturating_sub(cost.near) as u64;
+                let value=&mut self.far[*port][*phase as usize];
+                *value=*value-*charge+updated;*charge=updated;
+            }
+            if let Some(p)=ports.get_mut(*port){
+                if DETAILS { p.add(cost); } else { p.add_pressure(cost); }
+            }
+        }
+        ports
+    }
     fn close(&mut self,slot:usize){
-        let Some((port,phase))=self.slots.get_mut(slot).and_then(Option::take)else{return;};
+        let Some((port,phase,charge))=self.slots.get_mut(slot).and_then(Option::take)else{return;};
+        self.far[port][phase as usize]-=charge;
         self.ports[port][phase as usize]-=1;
     }
+}
+#[test]
+fn first_survey_turns_are_staggered_even_for_sparse_port_joins(){
+    let mut phases=SurveyPhaseLoads::default();
+    let mut first=[0;4];
+    for p in (0..16).rev(){
+        let phase=phases.join(p,p) as usize;
+        assert_eq!(phase,p%4);
+        first[phase]+=1;
+    }
+    assert_eq!(first,[4;4]);
+    for i in 16..64{phases.join(i,i%16);}
+    for p in 0..16{
+        assert_eq!(phases.ports[p],[1;4]);
+        phases.close(p);assert_eq!(phases.join(p,p), (p%4) as u8);
+    }
+}
+#[test]
+fn survey_bytes_break_count_ties_and_retire_exactly(){
+    let mut loads=SurveyPhaseLoads::default();
+    for (i,n) in [500,300,200,400].into_iter().enumerate(){assert_eq!(loads.assign(i,0,n),i as u8);}
+    assert_eq!(loads.assign(4,0,130),2);
+    let mut views:Vec<View>=(0..5).map(|_|View::default()).collect();
+    views[4].wire_cost.full=true;views[4].wire_cost.rows=500;views[4].wire_cost.near=100;
+    loads.reduce::<false>(&views);loads.reduce::<true>(&views);
+    assert_eq!(loads.far[0][2],200+400*13);
+    for i in 0..5{loads.close(i);}
+    assert_eq!(loads.ports[0],[0;4]);assert_eq!(loads.far[0],[0;4]);
 }
 impl Movers {
     const ABSENT:usize=usize::MAX;
@@ -125,118 +190,6 @@ impl Movers {
             self.reverse[self.dense[index]]=index;
         }
     }
-}
-
-#[derive(Clone,Copy,Default)]
-struct SpawnCell {
-    near_full:u16,
-    far_full:u16,
-    edge:u16,
-}
-impl SpawnCell {
-    #[inline]
-    fn ambiguous(self)->bool{self.edge!=0}
-}
-const SPAWN_GRID:usize=400;
-const SPAWN_CELL: f32=25.;
-const NO_SPAWN_CELL:usize=usize::MAX;
-fn spawn_cell_index(x:f32,y:f32)->usize{
-    let column=cell(x) as usize;
-    let row=cell(y) as usize;
-    row*SPAWN_GRID+column
-}
-fn spawn_bounds()->(f32,f32,f32,f32){
-    static BOUNDS:std::sync::OnceLock<(f32,f32,f32,f32)>=std::sync::OnceLock::new();
-    *BOUNDS.get_or_init(||{
-        let count=crate::harbor::spawn_count();
-        let (x,y)=crate::harbor::spawn(0);
-        let mut bounds=(x-150.,y-150.,x+150.,y+150.);
-        for index in 1..count{
-            let (x,y)=crate::harbor::spawn(index);
-            bounds.0=bounds.0.min(x-150.);bounds.1=bounds.1.min(y-150.);
-            bounds.2=bounds.2.max(x+150.);bounds.3=bounds.3.max(y+150.);
-        }
-        bounds
-    })
-}
-fn spawn_cells()->&'static[SpawnCell]{
-    static CELLS:std::sync::OnceLock<Vec<SpawnCell>>=std::sync::OnceLock::new();
-    CELLS.get_or_init(||{
-        let count=crate::harbor::spawn_count();
-        assert!(count<=u16::BITS as usize,"spawn masks support at most 16 locations");
-        (0..SPAWN_GRID*SPAWN_GRID).map(|index|{
-            let column=index%SPAWN_GRID;let row=index/SPAWN_GRID;
-            let left=column as f32*SPAWN_CELL;let right=left+SPAWN_CELL;
-            let top=row as f32*SPAWN_CELL;let bottom=top+SPAWN_CELL;
-            let mut cell=SpawnCell::default();
-            for spawn in 0..count{
-                let (sx,sy)=crate::harbor::spawn(spawn);
-                let dx_min=if sx<left{left-sx}else if sx>right{sx-right}else{0.};
-                let dy_min=if sy<top{top-sy}else if sy>bottom{sy-bottom}else{0.};
-                let dx_max=(sx-left).abs().max((sx-right).abs());
-                let dy_max=(sy-top).abs().max((sy-bottom).abs());
-                let min=dx_min*dx_min+dy_min*dy_min;
-                let max=dx_max*dx_max+dy_max*dy_max;
-                let bit=1u16<<spawn;
-                if max<=2500.{cell.near_full|=bit;}
-                else if min<=2500.{cell.edge|=bit;}
-                if min>2500.&&max<=22500.{cell.far_full|=bit;}
-                else if min<=22500.&&max>2500.{cell.edge|=bit;}
-            }
-            cell
-        }).collect()
-    })
-}
-fn spawn_membership_in_cell(x:f32,y:f32,cell_index:usize)->[u16;2]{
-    let cell=spawn_cells()[cell_index];
-    let mut near=cell.near_full;let mut far=cell.far_full;
-    let mut edge=cell.edge;
-    while edge!=0{
-        let index=edge.trailing_zeros() as usize;edge&=edge-1;
-        let (sx,sy)=crate::harbor::spawn(index);
-        let dx=x-sx;let dy=y-sy;let distance=dx*dx+dy*dy;
-        let bit=1u16<<index;
-        if distance<=2500.{near|=bit;}
-        else if distance<=22500.{far|=bit;}
-    }
-    [near,far]
-}
-fn update_spawn_membership(loads:&mut[[usize;2]],membership:&mut Vec<[u16;2]>,
-                           cells:&mut Vec<usize>,positions:&mut Vec<[u32;2]>,
-                           slot:usize,x:f32,y:f32){
-    if membership.len()<=slot{
-        membership.resize(slot+1,[0;2]);
-        cells.resize(slot+1,NO_SPAWN_CELL);
-        positions.resize(slot+1,[u32::MAX;2]);
-    }
-    let position=[x.to_bits(),y.to_bits()];
-    if positions[slot]==position{return;}
-    let (min_x,min_y,max_x,max_y)=spawn_bounds();
-    let cell=if x<min_x||x>max_x||y<min_y||y>max_y{NO_SPAWN_CELL}
-        else{spawn_cell_index(x,y)};
-    let old_cell=cells[slot];
-    if old_cell==cell&&(cell==NO_SPAWN_CELL||!spawn_cells()[cell].ambiguous()){
-        cells[slot]=cell;positions[slot]=position;return;
-    }
-    let next=if cell==NO_SPAWN_CELL{[0;2]}else{spawn_membership_in_cell(x,y,cell)};
-    let previous=membership[slot];
-    if previous!=next{
-        for band in 0..2{
-            let mut changed=previous[band]^next[band];
-            while changed!=0{
-                let index=changed.trailing_zeros() as usize;
-                changed&=changed-1;
-                let bit=1u16<<index;
-                if next[band]&bit==0{
-                    loads[index][band]=loads[index][band].saturating_sub(1);
-                }else{
-                    loads[index][band]+=1;
-                }
-            }
-        }
-        membership[slot]=next;
-    }
-    cells[slot]=cell;positions[slot]=position;
 }
 
 #[derive(Clone,Copy,Debug)]
@@ -276,6 +229,10 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
         return;
     }
     use crate::movement::Movement;
+    if p.layer==0&&table.full_surface{
+        (p.x,p.y)=tide::core::step_pos(p.x,p.y,p.dir.0,p.dir.1);
+        return;
+    }
     (p.x,p.y)=match movement {
         Movement::Reference=>step_terrain(map,p.x,p.y,p.dir.0,p.dir.1,p.layer),
         Movement::Specialized=>crate::movement::step_certified(map,table,cache,p.x,p.y,p.dir.0,p.dir.1,p.layer),
@@ -291,8 +248,10 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
 // Only called with AVX2 available and the specialized scalar movement
 // contract selected. Gather moving rows into a stack tile, resolve terrain,
 // then scatter only those rows. Sparse tiles use the scalar path instead.
-fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::movement::AxisTable) {
-    use crate::movement::{MoveTile,Movement,MOVE_LANES,NO_CELL};
+fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,_table:&crate::movement::AxisTable) {
+    use crate::movement::{MoveTile,MOVE_LANES};
+    #[cfg(feature="devtools")]
+    use crate::movement::{Movement,NO_CELL};
     for chunk in players.chunks_mut(MOVE_LANES) {
         let mut tile=MoveTile::default();
         for (i,p) in chunk.iter_mut().enumerate() {
@@ -302,7 +261,7 @@ fn step_tiles(players:&mut [Option<Player>],map:&TerrainMap,table:&crate::moveme
             if crate::dev::enabled()&&p.dev_speed>1&&!p.ferry {
                 // A developer override owns no persistent certificate here.
                 let mut scratch=NO_CELL;
-                step_player(p,map,Movement::Specialized,table,&mut scratch);
+                step_player(p,map,Movement::Specialized,_table,&mut scratch);
                 continue;
             }
             tile.set(i,p.x,p.y,p.dir.0,p.dir.1,p.layer);
@@ -564,6 +523,10 @@ impl<'a> AffineTiles<'a>{
     }
     // SAFETY: the caller just completed visit() for this slot and retains
     // its exclusive worker ownership through the publication barrier.
+    unsafe fn port_cost(&self,slot:usize,phase:usize)->u64{
+        assert!(slot<self.len);
+        unsafe{(&*self.ptr.add(slot)).port_work_contributions()[phase]}
+    }
     unsafe fn take_port_work_delta(&self,slot:usize)->i64{
         assert!(slot<self.len);
         unsafe{(&mut *self.ptr.add(slot)).take_port_work_delta()}
@@ -874,6 +837,70 @@ impl PendingHandshakes{
     }
 }
 
+// One simulation-owned FIFO. A blocked row fences only subsequent rows
+// for the same live generation. Payload and deque replacement are bounded.
+const DELAY_LIMIT:usize=64<<20;
+const INPUT_LIMIT:usize=48<<20;
+enum Delayed{
+    Input(CMsg),
+    Core([u8;17],usize),
+    Frame(Vec<u8>),
+    Flags(u8,bool,bool,bool),
+}
+impl Delayed{
+    fn heap(&self)->usize{
+        match self{
+            Self::Frame(v)|Self::Input(CMsg::Game(v))=>v.capacity(),
+            Self::Input(CMsg::Hello{name})=>name.capacity(),
+            _=>0,
+        }
+    }
+}
+struct PendingRow{slot:usize,id:u32,conn:u32,tick:u32,item:Delayed}
+#[derive(Default)]
+struct PendingWork{
+    rows:std::collections::VecDeque<PendingRow>,
+    refused:u64,
+    heap:usize,
+}
+impl PendingWork{
+    fn reserve(&mut self,count:usize,heap:usize,limit:usize)->bool{
+        let stride=std::mem::size_of::<PendingRow>();
+        let old=self.rows.capacity();
+        let needed=self.rows.len()+count;
+        let bytes=self.heap.saturating_add(heap);
+        if needed<=old{return bytes.saturating_add(old*stride)<=limit}
+        // Account for old and replacement simultaneously. Do not allow a
+        // new request to spend the capacity reserved for completion rows.
+        let target=needed.max((old*2).min(old+4096)).max(64);
+        if bytes.saturating_add((old+target)*stride)>limit{return false}
+        self.rows.try_reserve_exact(target-self.rows.len()).is_ok()
+    }
+    fn push(&mut self,view:&mut View,row:PendingRow){
+        debug_assert!(self.rows.len()<self.rows.capacity());
+        let cost=row.item.heap();
+        self.heap+=cost;
+        view.held_bytes+=cost+std::mem::size_of::<PendingRow>();
+        self.rows.push_back(row);
+        debug_assert!(self.heap+self.rows.capacity()*std::mem::size_of::<PendingRow>()<=DELAY_LIMIT);
+    }
+}
+fn use_response(c:&mut PlayerCold,rng:&mut SplitMix64,tick:u32,seq:u32)->([u8;17],usize){
+    let mut bytes=[0;17];
+    if c.last_use.is_some_and(|last|tick.wrapping_sub(last)<core().use_.cooldown_ticks){
+        bytes[..5].copy_from_slice(&[3,0,S_REJECT,C_USE,15]);
+        return (bytes,5)
+    }
+    c.last_use=Some(tick);
+    let idx=core().roll(rng.f64());
+    c.use_total+=core().use_.outcomes[idx].reward;
+    bytes[0]=15;bytes[2]=S_RESULT;
+    bytes[3..7].copy_from_slice(&seq.to_le_bytes());
+    bytes[7..9].copy_from_slice(&(idx as u16).to_le_bytes());
+    bytes[9..].copy_from_slice(&c.use_total.to_le_bytes());
+    (bytes,17)
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
@@ -897,17 +924,14 @@ pub struct World {
     grid: Grid,
     fish: Worker,
     fish_event_move:bool,
+    delayed:PendingWork,
     chat_ingress:crate::chat::Ingress,
     players: Vec<Option<Player>>,
     cold:Vec<Option<PlayerCold>>,
     views: Vec<View>,
     free: Vec<usize>,
     survey_phases:SurveyPhaseLoads,
-    spawn_cursor:usize,
-    spawn_loads:Vec<[usize;2]>,
-    spawn_membership:Vec<[u16;2]>,
-    spawn_cell:Vec<usize>,
-    spawn_position:Vec<[u32;2]>,
+    current:current::Current,
     next_id: u32,
     pending: PendingHandshakes,
     conn: SlotIndex,
@@ -982,6 +1006,7 @@ impl World {
                     .unwrap()
                     .as_nanos() as u64,
             ),
+            current:current::Current::new(seed,&map),
             map,
             movement,
             axis_table,
@@ -1007,22 +1032,19 @@ impl World {
                     .as_nanos() as u64,
             ),
             fish_event_move,
+            delayed:PendingWork::default(),
             chat_ingress:Default::default(),
             players: vec![],
             cold:vec![],
             views: vec![],
             free: vec![],
             survey_phases:SurveyPhaseLoads::default(),
-            spawn_cursor:0,
-            spawn_loads:vec![[0;2];crate::harbor::spawn_count()],
-            spawn_membership:Vec::new(),
-            spawn_cell:Vec::new(),
-            spawn_position:Vec::new(),
+
             next_id: 1,
             pending: PendingHandshakes::configured(),
             conn: SlotIndex::new(world_index),
             ids: SlotIndex::new(world_index),
-            broadcast: vec![],
+            broadcast: Vec::with_capacity(19),
         }
     }
     fn join(&mut self, conn: u32, peer: Peer, raw: String) {
@@ -1050,12 +1072,24 @@ impl World {
             self.views.push(View::default());
             self.players.len() - 1
         });
+        if matches!(&peer,Peer::Udp(_)){
+            let v=&mut self.views[slot];
+            if !v.quiet_tx.begin_raw(&mut v.events){
+                // Admission failed before publishing a player or WELCOME.
+                self.views[slot]=View::default();
+                self.free.push(slot);
+                peer.kill();
+                return
+            }
+        }
         let survey_port=match &peer{Peer::Udp(session)=>session.sock,_=>16};
-        let survey_phase=self.survey_phases.join(slot,survey_port);
+        let far=self.current.neighbors(x,y).1;
+        let survey_phase=self.survey_phases.assign(slot,survey_port,13*far);
         self.views[slot].set_survey_phase(survey_phase);
         self.conn.insert(conn, slot);
         self.ids.insert(id, slot);
         if let Some(live)=self.live_slots.as_mut(){live.set(slot,true);}
+        self.views[slot].quiet_tx.control_emitted();
         let out = &mut self.views[slot].events;
         let i = begin(out, S_WELCOME);
         out.u32(id).u32(self.tick).f32(x).f32(y).str(&name);
@@ -1072,7 +1106,7 @@ impl World {
         }else if self.adaptive_port{
             if let Peer::Udp(session)=&peer{self.port_phase.join(slot,session.sock);}
         }
-        self.cold[slot]=Some(PlayerCold{name,shared:peer,use_total:0,last_use:None,chat_attempt:None});
+        self.cold[slot]=Some(PlayerCold{name,shared:peer,conn,joined:self.tick,fish_epoch:self.fish.epoch(),use_total:0,last_use:None,chat_attempt:None});
         self.players[slot] = Some(Player {
             id,
             x,
@@ -1105,7 +1139,7 @@ impl World {
                     self.motion_tiles.clear(slot);
                     if let Some(spatial)=self.spatial_index.as_mut(){spatial.close(slot);}
                     let p = self.players[slot].take().unwrap();
-                    self.cold[slot].take().expect("live cold row");
+                    let cold=self.cold[slot].take().expect("live cold row");
                     self.remove_spawn_position(slot);
                     if self.port_phase.contains(slot){
                         self.port_phase.close(slot,self.views[slot].port_work_contributions());
@@ -1113,7 +1147,7 @@ impl World {
                     self.survey_phases.close(slot);
                     self.ids.remove(&p.id);
                     self.grid.survey_retire(p.id,slot,self.tick);
-                    self.fish.push(Input::Disconnect(p.id));
+                    self.fish.retire(self.tick,p.id,cold.fish_epoch);
                     self.views[slot] = View::default();
                     if let Some(live)=self.live_slots.as_mut(){live.set(slot,false);}
                     self.free.push(slot);
@@ -1133,40 +1167,96 @@ impl World {
         }
     }
     fn spawn_location(&mut self)->(f32,f32){
-        let count=crate::harbor::spawn_count();
-        assert!(count>0,"at least one starter spawn is required");
-        let start=self.spawn_cursor%count;
-        let mut best=(usize::MAX,usize::MAX);
-        for offset in 0..count{
-            let index=(start+offset)%count;
-            let [near,far]=self.spawn_loads[index];
-            let score=4*near+far;
-            if score<best.0{best=(score,index);}
+        self.current.spawn(self.big.x,self.players.len()-self.free.len())
+    }
+    fn update_spawn_position(&mut self,slot:usize,x:f32,y:f32){self.current.update(slot,x,y);}
+    fn remove_spawn_position(&mut self,slot:usize){self.current.remove(slot);}
+    fn retry_inputs(&mut self){
+        if self.delayed.rows.is_empty(){return}
+        for row in &self.delayed.rows{self.views[row.slot].held_bytes=0;}
+        for _ in 0..self.delayed.rows.len(){
+            let row=self.delayed.rows.pop_front().unwrap();
+            self.delayed.heap-=row.item.heap();
+            let slot=row.slot;
+            if !self.players[slot].as_ref().is_some_and(|p|p.id==row.id)
+                ||!self.cold[slot].as_ref().is_some_and(|c|c.conn==row.conn){continue}
+            self.dispatch(slot,row.tick,row.item,true);
         }
-        self.spawn_cursor=(best.1+1)%count;
-        crate::harbor::spawn(best.1)
+        if self.delayed.rows.is_empty()&&self.delayed.rows.capacity()>4096{
+            self.delayed.rows=Default::default();
+        }
     }
-    fn update_spawn_position(&mut self,slot:usize,x:f32,y:f32){
-        update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-            &mut self.spawn_cell,&mut self.spawn_position,slot,x,y);
+    fn handle(&mut self,slot:usize,msg:CMsg){
+        self.dispatch(slot,self.tick,Delayed::Input(msg),false);
     }
-    fn remove_spawn_position(&mut self,slot:usize){
-        let Some(previous)=self.spawn_membership.get_mut(slot)else{return;};
-        for index in 0..self.spawn_loads.len(){
-            let bit=1u16<<index;
-            for band in 0..2{
-                if previous[band]&bit!=0{
-                    self.spawn_loads[index][band]=self.spawn_loads[index][band].saturating_sub(1);
-                }
+    fn dispatch(&mut self,slot:usize,received:u32,mut item:Delayed,retrying:bool){
+        let p=self.players[slot].as_ref().unwrap();
+        let v=&mut self.views[slot];
+        let c=self.cold[slot].as_mut().unwrap();
+        let extra=match &item{
+            Delayed::Input(CMsg::Use{..})=>17,
+            Delayed::Input(CMsg::Hello{..}|CMsg::Layer{..})=>5,
+            #[cfg(feature="devtools")]
+            Delayed::Input(CMsg::Game(_))=>256,
+            Delayed::Frame(bytes)=>bytes.len(),
+            Delayed::Core(_,n)=>*n,
+            _=>0,
+        };
+        let input=matches!(item,Delayed::Input(_));
+        let worker_slots=match &item{
+            Delayed::Input(CMsg::Game(_))=>2,
+            Delayed::Input(CMsg::Layer{..})=>1,
+            Delayed::Input(CMsg::Move{..}) if p.armed||p.role!=0=>1,
+            _=>0,
+        };
+        let ready=v.held_bytes==0&&(worker_slots==0||self.fish.room(worker_slots));
+        if ready&&self.fish_event_move{
+            if let Delayed::Frame(frame)=&mut item{
+                if v.quiet_tx.take_reply(&mut v.events,frame){return}
             }
         }
-        *previous=[0;2];
-        if let Some(cell)=self.spawn_cell.get_mut(slot){*cell=NO_SPAWN_CELL;}
-        if let Some(position)=self.spawn_position.get_mut(slot){*position=[u32::MAX;2];}
+        if !ready||(extra!=0&&!v.quiet_tx.reserve_raw(&mut v.events,extra,true)){
+            let n=item.heap()+std::mem::size_of::<PendingRow>();
+            if v.held_bytes.saturating_add(n)>crate::net::MAX_BACKLOG{
+                c.shared.kill();return
+            }
+            // Inputs can enter only with space for their output. If raw
+            // credit is unavailable freeze the result in the charged row.
+            if !self.delayed.reserve(1,item.heap(),if input&&!retrying{INPUT_LIMIT}else{DELAY_LIMIT}){
+                // A completion was prefunded before dequeue. A retry
+                // just released its own row. Only new input can hit this.
+                debug_assert!(input&&!retrying);
+                self.delayed.refused=self.delayed.refused.saturating_add(1);
+                return
+            }
+            if let Delayed::Input(CMsg::Use{seq})=&item{
+                let (bytes,n)=use_response(c,&mut self.rng,received,*seq);
+                item=Delayed::Core(bytes,n);
+            }
+            self.delayed.push(v,PendingRow{slot,id:p.id,conn:c.conn,tick:received,item});
+            return
+        }
+        match item{
+            Delayed::Input(msg)=>self.apply_input(slot,msg,received),
+            Delayed::Core(bytes,n)=>{
+                v.quiet_tx.control_emitted();
+                v.events.extend_from_slice(&bytes[..n]);
+            }
+            Delayed::Frame(mut frame)=>append_fish_frame(&mut v.events,&mut frame,
+                self.fish_event_move&&matches!(&c.shared,Peer::Tcp(_))),
+            Delayed::Flags(role,boat,deep,ferry)=>{
+                let p=self.players[slot].as_mut().unwrap();
+                p.role=role;p.boat=boat;p.deep=deep;p.ferry=ferry;
+            }
+        }
     }
-    fn handle(&mut self, slot: usize, msg: CMsg) {
-        let p = self.players[slot].as_mut().unwrap();
-        let out = &mut self.views[slot].events;
+    fn apply_input(&mut self,slot:usize,msg:CMsg,received:u32){
+        let p=self.players[slot].as_mut().unwrap();
+        let view=&mut self.views[slot];
+        if matches!(&msg,CMsg::Use{..}|CMsg::Hello{..}|CMsg::Layer{..}){
+            view.quiet_tx.control_emitted();
+        }
+        let out=&mut view.events;
         match msg {
             CMsg::Move { seq, dx, dy } => {
                 let dir=unit_dir(dx,dy);
@@ -1185,24 +1275,14 @@ impl World {
                 if wake||!self.sim_iteration.indexed(){self.movers.set(slot,p.dir!=(0.,0.));}
                 p.seq = seq;
                 if (p.armed||p.role!=0) && p.dir != (0., 0.) {
-                    self.fish.push(Input::Leave(p.id));
+                    self.fish.push_at(received,Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0
                 }
             }
             CMsg::Use { seq } => {
-                let c=self.cold[slot].as_mut().unwrap();
-                if c.last_use
-                    .is_some_and(|last| self.tick.wrapping_sub(last) < core().use_.cooldown_ticks)
-                {
-                    return reject(out, C_USE, 15);
-                }
-                c.last_use = Some(self.tick);
-                let idx = core().roll(self.rng.f64());
-                c.use_total += core().use_.outcomes[idx].reward;
-                let i = begin(out, S_RESULT);
-                out.u32(seq).u16(idx as u16).u64(c.use_total);
-                end(out, i);
+                let (bytes,n)=use_response(self.cold[slot].as_mut().unwrap(),&mut self.rng,received,seq);
+                out.extend_from_slice(&bytes[..n]);
             }
             CMsg::Layer { layer, .. } => {
                 if layer >= 4 || !self.map.allowed_at(p.x, p.y, layer) {
@@ -1212,7 +1292,7 @@ impl World {
                     return reject(out, C_LAYER, 17);
                 }
                 if p.layer != layer {
-                    self.fish.push(Input::Leave(p.id));
+                    self.fish.push_at(received,Input::Leave(p.id));
                     p.armed = false;
                     p.role = 0;
                     p.layer = layer;
@@ -1236,7 +1316,7 @@ impl World {
                     let nearby=if channel==crate::chat::Channel::Local{
                         self.grid.chat_near(&self.players,id,place.x,place.y,place.layer)
                     }else{Vec::new()};
-                    self.fish.push(Input::Chat(crate::chat::Submission{sender:id,name,channel,party,request,text,nearby}));
+                    self.fish.push_at(received,Input::Chat(crate::chat::Submission{sender:id,name,channel,party,request,text,nearby}));
                     return;
                 }
                 #[cfg(feature="devtools")]
@@ -1265,6 +1345,7 @@ impl World {
                         serde_json::to_writer(&mut *out,&serde_json::json!({"type":"notice","text":"Dev: No active sighting at this tick, or unknown destination. Check the atlas schedule."})).unwrap();
                         end(out,i);return;
                     };
+                    let layer=if layer==2{2}else{0};
                     let allowed=self.map.allowed_at(x,y,layer)&&(self.map.is_free(layer)||match layer{1|3=>p.boat,2=>p.deep,_=>false});
                     if !allowed{
                         let i=begin(out,0xb1);
@@ -1272,12 +1353,12 @@ impl World {
                         end(out,i);return;
                     }
                     // This is deliberately compiled out of scored builds.
-                    self.fish.push(Input::Leave(id));
+                    self.fish.push_at(received,Input::Leave(id));
                     p.x=x;p.y=y;p.layer=layer;p.dir=(0.,0.);p.role=0;p.armed=false;
                     self.terrain_cache[slot]=crate::movement::NO_CELL;
                     self.motion_tiles.clear(slot);
                     self.movers.remove(slot);
-                    self.fish.push(Input::Act(id,p.place(),None,action,false));
+                    self.fish.push_at(received,Input::Act(id,p.place(),None,action,false));
                     self.update_spawn_position(slot,x,y);
                     return;
                 }
@@ -1300,11 +1381,16 @@ impl World {
                 let shoal = place.layer!=2 && matches!(&action,
                     crate::fish::Action::Cast | crate::fish::Action::CastAccess{boss:None,species:None,window:None,..})
                     && (place.x - self.big.x as f32).hypot(place.y - self.big.y as f32) <= 200.;
-                self.fish.push(Input::Act(id, place, target, action, shoal));
+                self.fish.push_at(received,Input::Act(id, place, target, action, shoal));
             }
             CMsg::Hello { .. } => reject(out, C_HELLO, 1),
             CMsg::Ext => {}
         }
+    }
+    fn reply_slot(&self,id:u32,published:u32)->Option<usize>{
+        let slot=self.ids.get(&id)?;
+        let joined=self.cold[slot].as_ref()?.joined;
+        (published.wrapping_sub(joined)<(1<<31)).then_some(slot)
     }
     fn simulate(&mut self) {
         if self.tick % 20 == 0 {
@@ -1325,27 +1411,27 @@ impl World {
                     let p=self.players[slot].as_mut().expect("active movement slot");
                     let old=(p.x.to_bits(),p.y.to_bits());
                     step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
-                    spatial.after_step(slot,p,table);
-                    update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                        &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                    if let Some(cell)=spatial.after_step(slot,p,table){
+                        self.current.update_cell(slot,cell);
+                    }
                     if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
                 }
             }else if self.sim_iteration.use_index(self.movers.dense.len(),self.players.len()){
                 for &slot in &self.movers.dense{
                     let p=self.players[slot].as_mut().expect("active movement slot");
                     step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
-                    spatial.after_step(slot,p,table);
-                    update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                        &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                    if let Some(cell)=spatial.after_step(slot,p,table){
+                        self.current.update_cell(slot,cell);
+                    }
                 }
             }else{
                 for (slot,(p,cache)) in self.players.iter_mut().zip(&mut self.terrain_cache).enumerate(){
                     if let Some(p)=p{
                         if p.dir!=(0.,0.){
                             step_player(p,map,movement,table,cache);
-                            spatial.after_step(slot,p,table);
-                            update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                                &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                            if let Some(cell)=spatial.after_step(slot,p,table){
+                                self.current.update_cell(slot,cell);
+                            }
                         }
                     }
                 }
@@ -1362,8 +1448,7 @@ impl World {
                 debug_assert_ne!(p.dir,(0.,0.));
                 let old=(p.x.to_bits(),p.y.to_bits());
                 step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
-                update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                    &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                self.current.update(slot,p.x,p.y);
                 if old==(p.x.to_bits(),p.y.to_bits()){self.movers.remove(slot);}else{i+=1;}
             }
             spawn_updated=true;
@@ -1372,8 +1457,7 @@ impl World {
                 let p=self.players[slot].as_mut().expect("active movement slot");
                 debug_assert_ne!(p.dir,(0.,0.));
                 step_player(p,map,movement,table,&mut self.terrain_cache[slot]);
-                update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                    &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                self.current.update(slot,p.x,p.y);
             }
             spawn_updated=true;
         }else if self.simd_movement&&self.sim_iteration.persistent() {
@@ -1396,8 +1480,7 @@ impl World {
             for (slot,(p,cache)) in self.players.iter_mut().zip(&mut self.terrain_cache).enumerate() {
                 if let Some(p)=p {if p.dir!=(0.,0.){
                     step_player(p,map,movement,table,cache);
-                    update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                        &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                    self.current.update(slot,p.x,p.y);
                 }}
             }
             spawn_updated=true;
@@ -1409,8 +1492,7 @@ impl World {
                         // across two players through this scratch-only path.
                         let mut scratch=crate::movement::NO_CELL;
                         step_player(p,map,movement,table,&mut scratch);
-                        update_spawn_membership(&mut self.spawn_loads,&mut self.spawn_membership,
-                            &mut self.spawn_cell,&mut self.spawn_position,slot,p.x,p.y);
+                        self.current.update(slot,p.x,p.y);
                     }
                 }
             }
@@ -1429,23 +1511,24 @@ impl World {
             self.big.seek((self.tick / 1200) as u64, &self.map);
             hotspot(&mut self.broadcast, self.tick, &self.big)
         }
-        while let Some(mut reply) = self.fish.reply() {
-            for (id,frame) in &mut reply.frames {
-                if let Some(slot)=self.ids.get(id) {
-                    append_fish_frame(&mut self.views[slot].events,frame,self.fish_event_move);
+        // Reserve room for one bounded completion before removing it
+        // from the channel. Never wait for command space on this thread.
+        for _ in 0..crate::fish::REPLY_DRAIN{
+            if !self.fish.started()||!self.delayed.reserve(crate::fish::REPLY_ROWS,
+                crate::fish::REPLY_BYTES,DELAY_LIMIT){break}
+            let Some(mut reply)=self.fish.reply()else{break};
+            let published=reply.tick;
+            for (id,frame) in &mut reply.frames{
+                if let Some(slot)=self.reply_slot(*id,published){
+                    self.dispatch(slot,published,Delayed::Frame(std::mem::take(frame)),false);
                 }
             }
-            for &(id,role,boat,deep,ferry) in &reply.players {
-                if let Some(slot) = self.ids.get(&id) {
-                    let p = self.players[slot].as_mut().unwrap();
-                    p.role = role;
-                    p.boat = boat;
-                    p.deep = deep;
-                    p.ferry = ferry
+            for &(id,role,boat,deep,ferry) in &reply.players{
+                if let Some(slot)=self.reply_slot(id,published){
+                    self.dispatch(slot,published,Delayed::Flags(role,boat,deep,ferry),false);
                 }
             }
             self.fish.recycle_reply(reply);
-            // Extension replies never write player positions or layers.
         }
         self.fish.flush(self.tick);
     }
@@ -1472,7 +1555,29 @@ impl World {
         let flush_worker = || { crate::udp::flush_current_worker(stats); mark_finish(); };
         crate::udp::before_fanout();
         let previous_wait = sample_origin.map(|t| t.elapsed());
-        let chunks = crate::udp::chunk_broadcast(&self.broadcast);
+        let live=self.players.len()-self.free.len();
+        crate::udp::protect_control(live,rayon::current_num_threads());
+        crate::udp::refresh_storage(self.tick);
+        let chunks=if self.broadcast.is_empty(){crate::udp::Broadcast::default()}else{
+            // The publication is immutable here. No viewer has built events,
+            // advanced a survey or consumed this control update yet.
+            let cold=&self.cold;
+            let peers=||cold.iter().flatten().filter_map(|p|match &p.shared{
+                Peer::Udp(s)=>Some(s), Peer::Tcp(_)=>None,
+            });
+            let population=peers().count();
+            match crate::udp::control_or_retry(&self.broadcast,population,self.tick,||{
+                for s in peers(){s.retire_pending();}
+            }){
+                Ok(plan)=>plan,
+                Err(_)=>{
+                    crate::udp::record_control_fault(self.tick);
+                    // Keep surveying. Per-peer credit may still suffice for
+                    // departures or a standalone control packet.
+                    crate::udp::Broadcast::defer(&self.broadcast)
+                }
+            }
+        };
         let broadcast = &self.broadcast;
         let players = &self.players;
         let cold=&self.cold;
@@ -1481,14 +1586,27 @@ impl World {
         let tick = self.tick;
         let mode=self.fanout_mode;
         let phase_cost=self.spatial_workers.phase_cost();
+        use std::sync::atomic::AtomicU64;
+        #[repr(align(64))]
+        #[derive(Default)]
+        struct Pressure(AtomicU64,AtomicU64);
+        let pressure:[Pressure;64]=std::array::from_fn(|_|Pressure::default());
+        let started=Instant::now();
+        #[cfg(target_os="linux")]
+        crate::udp::port_queue::start_sample(tick%101==0);
         let process=|i:usize,v:&mut View|->(u64,usize) {
                 let Some(p)=players[i].as_ref()else{return (0,0);};
                 let sample = sample_tick && i % 64 == ((tick / 101) % 64) as usize;
                 if sample { v.tile_sample = Some(Box::default()); }
                 let start = sample.then(Instant::now);
                 let before = sample.then(|| v.partial_counts());
-                let candidates = v.build(i,p,cold,grid,tick);
                 let peer=&cold[i].as_ref().expect("live cold row").shared;
+                v.quiet_tx.before_visibility=Some(v.events.len());
+                let mut visibility=crate::udp::Visibility::default();
+                let candidates=match peer{
+                    Peer::Udp(_)=>v.build_delivery(i,p,cold,grid,tick,Some(&mut visibility)),
+                    Peer::Tcp(_)=>v.build(i,p,cold,grid,tick),
+                };
                 let built = sample.then(Instant::now);
                 let shared_prefix=v.common_prefix.and_then(|(key,rows)|
                     grid.tile_owned_prefix(key,tick)
@@ -1497,16 +1615,19 @@ impl World {
                 let selected_count=v.selected_count;
                 let selected_runs=v.selection_run_count;
                 let direct_selection=v.direct_selection;
+                let reliable=(v.events.len()+visibility.bytes) as u64;
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
                         s,
+                        &mut v.wire_cost,
                         &mut v.quiet_tx,
                         &mut v.events,
+                        visibility,
                         &chunks,
                         &[],
                         &v.tail,
                         &grid.wire,
-                        &v.runs,
+                        &mut v.runs,
                         selection,
                         direct_selection,
                         selection.map(|_|selected_count)
@@ -1544,6 +1665,10 @@ impl World {
                         n as u64
                     }
                 };
+                if matches!(peer,Peer::Udp(_)){
+                    if !v.selection_mode{v.wire_cost.near=v.near_records(p,grid);}
+                    v.wire_cost.bytes=bytes as usize;
+                }
                 if let (Some(start), Some(built), Some(before)) = (start, built, before) {
                     let send_ns = built.elapsed().as_nanos() as u64;
                     let after = v.partial_counts();
@@ -1551,7 +1676,7 @@ impl World {
                         .unwrap_or_else(||v.runs.iter().map(|r| r.len() as u64).sum());
                     let run_count=selection.map(|_|selected_runs).unwrap_or(v.runs.len());
                     let detail = v.tile_sample.take().unwrap();
-                    let near = v.near_records(p, grid) as u64;
+                    let near=if matches!(peer,Peer::Udp(_)){v.wire_cost.near as u64}else{v.near_records(p,grid) as u64};
                     let build_ns = built.duration_since(start).as_nanos() as u64;
                     if let Some(workers) = &worker_ns {
                         let index = rayon::current_thread_index().unwrap_or(workers.len()-1);
@@ -1564,14 +1689,24 @@ impl World {
                         counter.fetch_add(value, Ordering::Relaxed);
                     }
                 }
-                v.events.clear();
-                let cost=64u64.saturating_add(candidates as u64).saturating_add(bytes/32);
+                if reliable>0{
+                    let a=&pressure[i&63];
+                    a.0.fetch_add(reliable,Ordering::Relaxed);a.1.fetch_add(1,Ordering::Relaxed);
+                }
+                if v.selection_mode&&matches!(peer,Peer::Udp(_))&&(v.wire_cost.full||v.wire_cost.rebase){
+                    v.finish_survey(tick,v.wire_cost.full,v.wire_cost.rebase);
+                }
+                if !v.wire_cost.retain{
+                    v.quiet_tx.cleanup(&mut v.events);
+                }
+                let pieces=if v.selection_mode{selected_runs}else{v.runs.len()};
+                let cost=(64+candidates as u64+bytes/32+reliable/4+pieces as u64*3+bytes.div_ceil(1400)*8).min(u32::MAX as u64);
                 v.record_port_work(tick,cost);
                 if matches!(mode,FanoutMode::Weighted|FanoutMode::AffineBalanced) {
                     // Previous candidate and byte counts approximate the
                     // distance/membership and encoding workload. New viewers
                     // retain a nonzero base cost until their first build.
-                    v.work_hint=64+candidates as u64+bytes/32;
+                    v.work_hint=cost;
                 }else if matches!(mode,FanoutMode::SpatialOwned){
                     // Observe the same four subject phases as visibility;
                     // keep the aggregate for cold phases and the control.
@@ -1580,6 +1715,8 @@ impl World {
                 if sample_tick && !matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) { mark_finish(); }
                 (bytes,candidates)
         };
+        let mut route_workers=0;
+        let mut queued_route=false;
         let totals=match mode {
             FanoutMode::Rayon=>self.views.par_iter_mut().enumerate()
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
@@ -1595,16 +1732,42 @@ impl World {
                 // Only a complete UDP directory can replace the ordinary
                 // spatial traversal. Async delivery and mixed transports
                 // always retain spatial ownership and its tick barrier.
-                let use_port=self.adaptive_port&&crate::udp::inline_fanout_available()&&
-                    self.port_phase.registered()==players.len()-self.free.len()&&
-                    self.port_phase.prepare_adaptive(players,tick,workers);
-                if use_port{
+                #[cfg(target_os="linux")]
+                let pool=workers>=8&&crate::udp::port_queue::available();
+                #[cfg(not(target_os="linux"))]
+                let pool=false;
+                let eligible=self.adaptive_port&&crate::udp::inline_fanout_available()&&
+                    self.port_phase.registered()==players.len()-self.free.len();
+                let decision=if eligible&&pool{self.current.decision(tick)}else{current::Admission::Inline};
+                let request=decision!=current::Admission::Inline;
+                let inline_limit=self.current.workers(workers,tick);
+                let limit=if request{6}else{inline_limit};
+                route_workers=inline_limit;
+                let mut route=if eligible{
+                    let allow_cut=limit==6&&!request&&self.current.enabled;
+                    self.port_phase.choose(players,tick,limit,allow_cut.then_some(self.views.as_slice()))
+                }else{None};
+                let whole=matches!(&route,Some(None));
+                #[cfg(target_os="linux")]
+                {
+                    queued_route=request&&whole&&crate::udp::port_queue::begin(true);
+                    if !queued_route{crate::udp::port_queue::begin(false);}
+                }
+                self.current.admit(tick,decision,whole,queued_route);
+                if request&&!queued_route{route=None;}
+                if let Some(cuts)=route{
+                    route_workers=limit;
+                    if let Some(cuts)=cuts{
+                        self.port_phase.run_six(&mut self.views,tick,cuts,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
+                    }else{
+                    self.port_phase.cap(limit);
                     self.port_phase.run(&mut self.views,tick,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
+                    }
                 }else{
                     if let Some(spatial)=self.spatial_index.as_ref(){
-                        self.spatial_workers.prepare_indexed(players,&self.views,tick,workers,spatial);
+                        self.spatial_workers.prepare_indexed(players,&self.views,tick,inline_limit,spatial);
                     }else{
-                        self.spatial_workers.prepare(players,&self.views,tick,workers);
+                        self.spatial_workers.prepare(players,&self.views,tick,inline_limit);
                     }
                     self.spatial_workers.run_accounted(&mut self.views,&process,&flush_worker,
                         tick as usize%4,Some(&mut self.port_phase))
@@ -1641,6 +1804,15 @@ impl World {
         if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) {
             crate::udp::finish_affine_tick(stats);
         }else{crate::udp::flush_workers(stats);}
+        #[cfg(target_os="linux")]
+        if crate::udp::port_queue::active(){
+            let wait=crate::udp::port_queue::drain();
+            self.current.feedback(tick,wait,micros(started.elapsed()));
+        }
+        if self.current.enabled&&route_workers!=0{
+            self.current.record_route(tick,route_workers,micros(started.elapsed()),totals.0,totals.1,
+                players.len()-self.free.len(),queued_route);
+        }
         if let (Some(wait), Some(flush)) = (previous_wait, flush_start) {
             let flush_us = flush.elapsed().as_micros();
             let [viewers,candidates,records,runs,hit,miss,build,send,near,geom,member,exact,info,leave,plan,exact_shared,group_exact,group_avoided] = counts.map(|c| c.into_inner());
@@ -1650,6 +1822,18 @@ impl World {
                 .map(|(i,v)| (v.load(Ordering::Relaxed),i)).max().unwrap();
             eprintln!("fanout_sample tick={tick} viewers={viewers} candidates={candidates} state_records={records} runs={runs} partial_hit_lanes={hit} partial_miss_lanes={miss} view_build_ns_sum={build} send_tick_ns_sum={send} near_records={near} far_only_records={} tile_geometry_ns={geom} membership_ns={member} info_encode_ns={info} leave_encode_ns={leave} state_run_plan_ns={plan} last_worker={last_worker} last_worker_finish_ns={last_ns} tile_direct_exact_lanes={exact} tile_shared_exact_lanes={exact_shared} tile_group_exact_lanes={group_exact} tile_group_avoided_lanes={group_avoided} busiest_sampled_worker={} busiest_sampled_ns={} previous_wait_us={} flush_call_us={flush_us}",records-near,slowest.1,slowest.0,wait.as_micros());
         }
+        let mut reliable=0;let mut affected=0;
+        for a in pressure{reliable+=a.0.into_inner();affected+=a.1.into_inner();}
+        self.current.observe(tick,micros(started.elapsed()),false,reliable,affected,players.len()-self.free.len());
+        let details = tick%6000==5999 || sample_tick;
+        let demand = if details {
+            self.survey_phases.reduce::<true>(&self.views)
+        } else {
+            self.survey_phases.reduce::<false>(&self.views)
+        };
+        self.current.capacity(crate::udp::report_demand(tick,&demand,details));
+        #[cfg(target_os="linux")]
+        if let Some(ports)=crate::udp::port_queue::sample(){self.current.service(tick,ports);}
         self.broadcast.clear();
         totals
     }
@@ -1657,6 +1841,8 @@ impl World {
 fn micros(d: Duration) -> u64 { d.as_micros() as u64 }
 
 pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
+    #[cfg(target_os="linux")]
+    crate::udp::port_queue::init(stats.clone());
     let mut deadline = Instant::now();
     let mut scratch = Vec::new();
     let mut inbox_batches:Vec<Vec<Vec<NetEv>>>=(0..ios.len()).map(|_|Vec::new()).collect();
@@ -1664,14 +1850,25 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     let (mut candidates, mut bytes) = (0, 0);
     while !crate::training::requested() {
         let start = Instant::now();
+        let mut input_events=0;
         for (io,batches) in ios.iter().zip(&mut inbox_batches) {
             io.inbox.lock().unwrap().take(&mut scratch,batches);
+            input_events+=scratch.len();
             for ev in scratch.drain(..) { w.event(ev) }
             for batch in batches.iter_mut(){
+                input_events+=batch.len();
                 for ev in batch.drain(..){w.event(ev);}
             }
         }
+        // Process closes and generation changes before retrying older work.
+        w.retry_inputs();
+        if w.tick%20==0&&w.delayed.refused!=0{
+            eprintln!("delayed_input tick={} refused={} queued={} payload={}",w.tick,
+                std::mem::take(&mut w.delayed.refused),w.delayed.rows.len(),w.delayed.heap);
+        }
         let input_done = Instant::now();
+        w.current.input_events=input_events;
+        w.current.input_us=micros(input_done-start);
         w.simulate();
         let sim_done = Instant::now();
         if let Some(spatial)=w.spatial_index.as_ref(){
@@ -1679,6 +1876,14 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
             w.grid.rebuild_indexed(&w.players,&w.cold,slots,spatial);
         }else if let Some(live)=w.live_slots.as_mut(){w.grid.rebuild_live(&w.players,&w.cold,live.sorted());}
         else{w.grid.rebuild(&w.players,&w.cold);}
+        if w.current.enabled&&w.tick%1200==1196{
+            let mut preview=w.big.clone();
+            preview.advance(&w.map);
+            w.current.preview=Some((preview.x,preview.y));
+        }
+        w.current.population(w.players.len()-w.free.len(),w.tick);
+        let profile=w.current.plan(w.grid.positions(),w.tick,deadline,micros(start.saturating_duration_since(deadline)),w.big.x,w.big.y);
+        w.spatial_workers.profile(profile);
         w.grid.prepare_shared(w.tick);
         let grid_done = Instant::now();
         let (b, c) = w.fanout(&stats);
@@ -1689,6 +1894,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         for io in &ios { io.tick_flush() }
         w.tick += 1;
         let done = Instant::now();
+        w.current.overrun=done.saturating_duration_since(deadline)>=Duration::from_millis(50);
         samples.push([
             micros(input_done - start),
             micros(sim_done - input_done),
@@ -1723,6 +1929,8 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
     crate::udp::finish_pending_ticks();
+    #[cfg(target_os="linux")]
+    crate::udp::port_queue::stop();
 }
 
 #[cfg(test)]
@@ -1803,6 +2011,7 @@ mod tests {
                 let spatial=w.spatial_index.as_ref().unwrap();
                 for (slot,p) in w.players.iter().enumerate(){
                     assert_eq!(spatial.base_cell(slot),p.as_ref().map(|p|crate::view::base_cell(p.x,p.y)));
+                    assert_eq!(w.current.slot_cell(slot),p.as_ref().map(|p|TerrainMap::cell_of(p.x,p.y)));
                 }
                 a.rebuild(&w.players,&w.cold);b.rebuild_indexed(&w.players,&w.cold,None,spatial);
                 assert_eq!(a.wire.as_slice(),b.wire.as_slice(),"mode={mode:?} tick={tick}");
@@ -1993,13 +2202,13 @@ mod tests {
             let p=w.players[(id-1) as usize].as_mut().unwrap();p.x=1000.+id as f32;p.y=1000.;p.layer=0;
         }
         w.grid.rebuild(&w.players,&w.cold);
-        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,0),(2..=25).collect::<Vec<_>>());
-        w.players[1].as_mut().unwrap().layer=1;
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),(2..=25).collect::<Vec<_>>());
+        w.players[1].as_mut().unwrap().layer=2;
         w.players[2].as_mut().unwrap().x=1101.01;
         w.players[3].as_mut().unwrap().id=99;
-        let list=w.grid.chat_near(&w.players,1,1001.,1000.,0);
+        let list=w.grid.chat_near(&w.players,1,1001.,1000.,1);
         assert_eq!(list.len(),24);assert!(!list.contains(&2)&&!list.contains(&3)&&!list.contains(&4)&&!list.contains(&99));
-        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,1),vec![2]);
+        assert_eq!(w.grid.chat_near(&w.players,1,1001.,1000.,2),vec![2]);
         assert!(w.grid.chat_near(&w.players,1,5000.,5000.,0).is_empty());
     }
     #[test]
@@ -2049,6 +2258,8 @@ mod tests {
     #[test]
     fn grouped_geometry_preserves_noncoincident_viewers_and_hysteresis() {
         let mut w=World::new(42,TerrainMap::open());
+        // Tile plans precede grouped geometry and can reorder STATE runs.
+        w.grid.force_tile_aoi(0);
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
         for id in 0..160u32 {
             w.join(id,peer.clone(),format!("Test{id}"));
@@ -2175,7 +2386,9 @@ mod tests {
                 // tick 4 changes flags while positions remain fixed.
                 if tick==2&&i%32==0{p.x+=0.125;}
                 if tick>=3{p.x+=0.25;}
-                p.layer=if tick>=4{1}else{0};
+                // Physical anchoring no longer changes the visual mode.
+                // A fishing role changes the actual wire flags on every row.
+                p.role=u8::from(tick>=4);
                 if tick>=5&&i%2==0{p.y+=0.25;}
                 p.seq=tick;
             }
@@ -2340,6 +2553,9 @@ mod tests {
         }
         scalar.force_view_reuse(false);
         cached.force_partial_reuse();
+        // Repeated positions otherwise take the representative path before
+        // the per-word cache whose hits this test checks.
+        cached.force_tile_hybrid(false);
         let (mut a,mut b)=(View::default(),View::default());
         let mut hit_after_move = false;
         let mut known = std::collections::BTreeSet::new();
@@ -2405,6 +2621,49 @@ mod tests {
             if tick >= 4 && b.partial_counts().0 > 0 { hit_after_move = true; }
         }
         assert!(hit_after_move);
+    }
+
+    #[test]
+    fn pinned_survey_recovers_old_departures_and_slot_reuse(){
+        for phase in 0..4u32{
+            for skipped in [1u32,4,12]{
+                let mut w=World::new(77,TerrainMap::open());
+                let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+                for i in 1..=3{w.join(i,peer.clone(),format!("P{i}"));}
+                w.grid.force_survey(true);
+                let mut view=View::default();
+                view.set_survey_phase(phase as u8);
+                let base=1196+phase;
+                let old=w.players[1].as_ref().unwrap().id;
+                for tick in base..=base+4+skipped{
+                    w.tick=tick;
+                    if tick==base+4{
+                        w.event(NetEv::Close{conn:2});
+                        w.join(4,peer.clone(),"New".into());
+                    }
+                    for p in w.players.iter_mut().flatten(){p.x=5000.;p.y=5000.;}
+                    w.grid.rebuild(&w.players,&w.cold);w.grid.prepare_shared(tick);
+                    let p=w.players[0].as_ref().unwrap();
+                    view.events.clear();
+                    if tick>=base+4&&tick<base+4+skipped{
+                        let mut vis=crate::udp::Visibility::default();
+                        view.build_delivery(0,p,&w.cold,&w.grid,tick,Some(&mut vis));
+                        view.finish_survey(tick,true,true);
+                        continue
+                    }
+                    view.build(0,p,&w.cold,&w.grid,tick);
+                    if tick==base+4+skipped{
+                        let mut transitions=vec![];
+                        for_each_frame(&view.events,|op,body|{
+                            let offset=if op==S_LEAVE{6}else{0};
+                            transitions.push((op,u32::from_le_bytes(body[offset..offset+4].try_into().unwrap())));
+                            true
+                        }).unwrap();
+                        assert_eq!(transitions,vec![(S_LEAVE,old),(S_INFO,w.players[1].as_ref().unwrap().id)]);
+                    }
+                }
+            }
+        }
     }
 
     // Independent protocol-semantic oracle: the new mode deliberately
@@ -2643,6 +2902,9 @@ mod tests {
         let n=1152usize;
         for i in 0..n{w.join(i as u32,peer.clone(),format!("T{i}"));}
         w.grid.force_cell_bounds(false);
+        // Temporal matrices take precedence over the reciprocal path.
+        w.grid.force_tile_horizon("off");
+        w.grid.force_tile_state_order(false);
         w.grid.force_group_aoi(0);
         w.grid.force_shared(0);
         w.grid.force_state_count(true);
@@ -2691,6 +2953,9 @@ mod tests {
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
         for i in 0..384u32{w.join(i,peer.clone(),format!("T{i}"));}
         w.grid.force_cell_bounds(false);
+        // Isolate partial bulk membership in reference STATE order.
+        w.grid.force_tile_horizon("off");
+        w.grid.force_tile_state_order(false);
         w.grid.force_group_aoi(0);
         w.grid.force_shared(0);
         w.grid.force_state_count(true);
@@ -2747,6 +3012,9 @@ mod tests {
             w.join(i,peer.clone(),format!("Test{i}"));
         }
         w.grid.force_cell_bounds(false);
+        // Compare the tile join and streaming scanner in the same order.
+        w.grid.force_tile_horizon("off");
+        w.grid.force_tile_state_order(false);
         w.grid.force_shared(0);
         w.grid.force_group_aoi(0);
         w.grid.force_state_count(true);
@@ -2796,6 +3064,9 @@ mod tests {
     #[test]
     fn shared_exact_geometry_preserves_individual_membership_and_self_exclusion() {
         let mut w=World::new(42,TerrainMap::open());
+        // Unshared positions must fall back to the streaming reference.
+        w.grid.force_tile_aoi(0);
+        w.grid.force_group_aoi(0);
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
         for id in 0..160u32 {
             w.join(id,peer.clone(),format!("Test{id}"));
@@ -3325,6 +3596,55 @@ mod tests {
                 assert_eq!(w.broadcast,expected);
             }
         }
+    }
+
+    #[test]
+    fn delayed_results_use_receipt_ticks_and_keep_separate_recipient_order(){
+        let mut direct=World::new(73,TerrainMap::open());
+        let mut deferred=World::new(73,TerrainMap::open());
+        for w in [&mut direct,&mut deferred]{
+            for conn in 1..=2{
+                let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+                w.join(conn,peer,format!("Test{conn}"));
+                w.views[conn as usize-1].events.clear();
+            }
+            w.rng=SplitMix64(73);
+        }
+        deferred.views[0].held_bytes=1;
+        for (tick,seq) in [(100,1),(119,2),(120,3)]{
+            for w in [&mut direct,&mut deferred]{
+                w.tick=tick;
+                w.handle(0,CMsg::Use{seq});
+            }
+        }
+        assert_eq!(direct.views[0].events.len(),17+5+17);
+        assert!(deferred.views[0].events.is_empty());
+        let balance=direct.cold[0].as_ref().unwrap().use_total;
+        assert_eq!(deferred.cold[0].as_ref().unwrap().use_total,balance);
+        for slot in 0..2{
+            deferred.dispatch(slot,120,Delayed::Frame(vec![1,0,0xb1]),false);
+            deferred.dispatch(slot,120,Delayed::Flags(2,true,true,false),false);
+        }
+        assert_eq!(deferred.players[0].as_ref().unwrap().role,0);
+        assert_eq!(deferred.players[1].as_ref().unwrap().role,2);
+        assert_eq!(deferred.views[1].events,[1,0,0xb1]);
+        deferred.tick=125;
+        deferred.retry_inputs();
+        direct.views[0].events.extend_from_slice(&[1,0,0xb1]);
+        assert_eq!(direct.views[0].events,deferred.views[0].events);
+        assert_eq!(deferred.players[0].as_ref().unwrap().role,2);
+        assert_eq!(deferred.cold[0].as_ref().unwrap().use_total,balance);
+        assert_eq!(direct.rng.0,deferred.rng.0);
+        assert!(deferred.delayed.rows.is_empty());
+        deferred.views[0].held_bytes=1;
+        deferred.dispatch(0,125,Delayed::Flags(3,false,false,false),false);
+        deferred.event(NetEv::Close{conn:1});
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        deferred.join(3,peer,"New".into());
+        deferred.retry_inputs();
+        assert_eq!(deferred.players[0].as_ref().unwrap().role,0);
+        assert_eq!(deferred.delayed.heap,0);
+        assert!(!deferred.delayed.reserve(1,DELAY_LIMIT,DELAY_LIMIT));
     }
 
     #[test]

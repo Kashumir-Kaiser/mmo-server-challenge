@@ -5,10 +5,10 @@ export function atVillageHead(x,y,layer){
   return starterHeadAt(x,y,layer);
 }
 const states={
-  available:['Available','Accept quest','Welcome to the green. Would you bring me news of your first catch? You can cast from the beach or the local fishing pier.'],
-  active:['In progress','Quest in progress','Stand at the shore or on a fishing pier, cast with Space and land a fish. Then come tell me how it went.'],
+  available:['Available','Accept quest','Ready for your first catch? Cast from a skiff, a beach or a fishing pier.'],
+  active:['In progress','Quest in progress','Stop moving and cast. Land a fish, then call the fleet guide or visit a village head.'],
   ready:['Ready to report','Report catch & claim reward','You landed one! Tell me about it and take a crafting material. The fish stays in your pack.'],
-  complete:['Completed','Quest completed','The village has another angler! Your first-catch tutorial is complete. Your starter skiff was available from the beginning; launch from any shore.']
+  complete:['Completed','Quest completed','The village has another angler! Your first-catch tutorial is complete. Your skiff launches automatically.']
 };
 const keys=Object.keys(states);
 export function createQuestUI(find,send,near,now){
@@ -39,12 +39,12 @@ export function createQuestUI(find,send,near,now){
   function click(){
     if(pending||!Object.hasOwn(states,state))return false;
     if(!near()){message='Move closer to a village head on the village green.';render();return false;}
-    if(state!=='available'&&state!=='ready'){message=state==='active'?'Land a fish, then return to any village head.':'You have already claimed this reward.';render();return false;}
+    if(state!=='available'&&state!=='ready'){message=state==='active'?'Land a fish, then call the fleet guide from a stopped skiff or visit a village head.':'You have already claimed this reward.';render();return false;}
     pending={from:state,at:now()};message='';
     render();send('first_fish',{turn_in:state==='ready'});return true;
   }
   function notice(text){
-    if((text==='Speak to a village head on the village green.'||text==='Speak to Old Tern on the village green.')&&pending){pending=null;message=text;render();return true;}
+    if((text.startsWith('Stop your skiff')||text==='Speak to a village head on the village green.'||text==='Speak to Old Tern on the village green.')&&pending){pending=null;message=text;render();return true;}
     return false;
   }
   function frame(){

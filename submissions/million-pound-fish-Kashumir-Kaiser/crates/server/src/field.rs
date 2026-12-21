@@ -62,7 +62,7 @@ mod tests{
             for cell in std::iter::once(&g.cell).chain(g.route.iter()){
                 let(x,y)=position(*cell);
                 for(dx,dy)in [(0.,0.),(75.,0.),(-75.,0.),(0.,75.),(0.,-75.)]{
-                    assert!(map.allowed_at(x+dx,y+dy,1));assert_eq!(crate::quest::region(x+dx,y+dy,1),Some(g.region));
+                    assert!(map.allowed_at(x+dx,y+dy,0));assert_eq!(crate::quest::region(x+dx,y+dy,1),Some(g.region));
                 }
             }
             let start=(4800-g.offset)%4800;

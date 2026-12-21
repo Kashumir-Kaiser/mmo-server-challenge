@@ -254,6 +254,7 @@ impl BoundaryTransitions {
 }
 
 pub struct AxisTable {
+    pub(crate) full_surface:bool,
     lower:[f32;GRID+1],
     regions:Option<RegionMasks>,
     clearance:Option<Clearance>,
@@ -282,10 +283,11 @@ impl AxisTable {
         lower[GRID]=f32::INFINITY; // the clamped final cell includes SIZE
         assert!(lower.windows(2).all(|w|w[0]<w[1]));
         assert_eq!(cell(0.),0);assert_eq!(cell(SIZE),GRID-1);
-        Self{lower,regions:None,clearance:None,transitions:None}
+        Self{full_surface:false,lower,regions:None,clearance:None,transitions:None}
     }
     pub fn for_map(map:&TerrainMap,mode:Movement)->Self {
         let mut table=Self::new();
+        table.full_surface=map.cells.iter().all(|m|m&1!=0);
         if matches!(mode,Movement::Region){table.regions=Some(RegionMasks::new(map));}
         if matches!(mode,Movement::Certified|Movement::Specialized){
             table.clearance=Some(Clearance::new(map));
@@ -807,12 +809,16 @@ mod tests {
         let map=TerrainMap::parse(include_str!("../../../terrain.txt"))
             .expect("bundled terrain");
         let table=AxisTable::for_map(&map,Movement::Specialized);
-        assert!(map.allowed(247*GRID+318,0));
-        assert!(!map.allowed(247*GRID+319,0));
-        for (x,want) in [(7960.0f32,7965.0f32),(7972.0,7972.0)]{
+        assert!(table.full_surface);
+        assert!(map.allowed(189*GRID+66,1));
+        assert!(!map.allowed(189*GRID+67,1));
+        // Anchor confinement is physical. A crossing at the same point
+        // or the old village obstruction is unrestricted on the surface.
+        for (x,y,layer,want) in [(1660.0f32,4737.5,1,1665.0f32),(1672.,4737.5,1,1672.),
+                                  (1672.,4737.5,0,1677.),(7972.,6187.5,0,7977.)]{
             let mut cache=NO_CELL;
-            let actual=step_certified(&map,&table,&mut cache,x,6187.5,1.,0.,0);
-            let reference=step_terrain(&map,x,6187.5,1.,0.,0);
+            let actual=step_certified(&map,&table,&mut cache,x,y,1.,0.,layer);
+            let reference=step_terrain(&map,x,y,1.,0.,layer);
             assert_eq!(actual.0.to_bits(),want.to_bits());
             assert_eq!((actual.0.to_bits(),actual.1.to_bits()),
                 (reference.0.to_bits(),reference.1.to_bits()));

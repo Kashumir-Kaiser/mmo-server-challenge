@@ -80,19 +80,19 @@ export function createVegetationPlan(mask){
     b.push({...item,x:X-cx*SPAN,y:Y-cy*SPAN});bins.set(k,b);
    }
  }
- for(const [x,y,k,v] of STARTER_TOWN.props)if(k==='tree'&&mask(x,y)===0){
+ for(const [x,y,k,v] of STARTER_TOWN.props)if(k==='tree'&&mask(x,y)===1){
   const orchard=x<=358&&y>=320&&y<340;
   add(x,y,'tree',orchard?2:y>=340?1:0,orchard?1:v);
  }
- for(const [x,y,v] of STARTER_TOWN.forest)if(mask(x,y)===0)add(x,y,'tree',2,v,false,true);
+ for(const [x,y,v] of STARTER_TOWN.forest)if(mask(x,y)===1)add(x,y,'tree',2,v,false,true);
  const b=ISLAND_BOUNDS;
- for(let y=b.top;y<=b.bottom;y++)for(let x=b.left;x<=b.right;x++)if(palmCell(x,y)&&mask(x,y)===0){
+ for(let y=b.top;y<=b.bottom;y++)for(let x=b.left;x<=b.right;x++)if(palmCell(x,y)&&mask(x,y)===1){
   add(x,y,'palm',0,0);
-  // Twin stems in a subset of existing blockers create irregular clumps.
+  // Twin stems in a subset of palm cells create irregular clumps.
   if(hash(x,y)%5<3)add(x,y,'palm',0,1,true);
  }
  for(const i of CENTRAL_ISLANDS)for(const [dx,dy] of i.trees){
-  const x=i.cx+dx,y=i.cy+dy;if(mask(x,y)===0)add(x,y,'schooltree',i.theme,hash(x,y)%3);
+  const x=i.cx+dx,y=i.cy+dy;if(mask(x,y)===8)add(x,y,'schooltree',i.theme,hash(x,y)%3);
  }
  function near(x,y){
   let count=0;

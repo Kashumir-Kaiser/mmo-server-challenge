@@ -190,6 +190,12 @@ struct CompactRecord {
 }
 impl CompactRecord {
     #[inline]
+    fn flags(self, p: &Player) -> u8 {
+        // Survey keys are base cells. The legacy subject phase adds
+        // a whole number of grids and does not affect surface type.
+        p.flags_in_cell(self.key as usize % (SIDE * SIDE))
+    }
+    #[inline]
     fn new(slot:usize,p:&Player,phased:bool)->Self {
         let base=cell(p.y)*SIDE as u32+cell(p.x);
         let key=if phased{(p.id%PHASES as u32)*(SIDE*SIDE) as u32+base}else{base};
@@ -1350,7 +1356,7 @@ impl SnapshotSource<'_> {
         };
         let p=players[r.slot].as_ref().expect("live snapshot row");
         debug_assert_eq!(p.id,r.id);
-        Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()}
+        Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:r.flags(p)}
     }
 }
 #[inline]
@@ -1368,7 +1374,7 @@ fn reusable_wire_row(old:&[u8;13],record:CompactRecord,p:&Player)->bool{
     u32::from_le_bytes([old[0],old[1],old[2],old[3]])==record.id&&
         u32::from_le_bytes([old[4],old[5],old[6],old[7]])==p.x.to_bits()&&
         u32::from_le_bytes([old[8],old[9],old[10],old[11]])==p.y.to_bits()&&
-        old[12]==p.flags()
+        old[12]==record.flags(p)
 }
 
 fn publish_incremental_delta(compact:&[CompactRecord],players:&[Option<Player>],cold:&[Option<PlayerCold>],
@@ -1388,7 +1394,7 @@ fn publish_incremental_delta(compact:&[CompactRecord],players:&[Option<Player>],
                     .filter(|old|reusable_wire_row(old,r,p));
                 *key=r.key;*x=p.x;*y=p.y;*id=r.id;*slot=r.slot;
                 *bytes=old.copied().unwrap_or_else(||encode_state_record(Record{
-                    key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()}));
+                    key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:r.flags(p)}));
             });
         if info_enabled{
             info.resize_with(players.len(),InfoFrame::default);
@@ -1412,7 +1418,7 @@ fn publish_incremental_delta(compact:&[CompactRecord],players:&[Option<Player>],
             .filter(|old|reusable_wire_row(old,r,p));
         keys.push(r.key);xs.push(p.x);ys.push(p.y);ids.push(r.id);slots.push(r.slot);
         wire.push(old.copied().unwrap_or_else(||encode_state_record(Record{
-            key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()})));
+            key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:r.flags(p)})));
         if info_enabled{
             let frame=&mut info[r.slot];
             if frame.id!=r.id||frame.len==0{
@@ -1784,6 +1790,18 @@ impl Default for StateCount {
 #[derive(Clone,Copy,Default)]
 pub(crate) struct StateSelection{pub(crate) base:usize,pub(crate) end:usize,pub(crate) bits:u64}
 impl StateSelection{
+    // Coalesce consecutive accepted cells before any packet path walks
+    // them. A masked cell or the viewer's own row always breaks the span.
+    #[inline]
+    fn append_span(items:&mut Vec<Self>,base:usize,end:usize){
+        if let Some(last)=items.last_mut(){
+            if last.bits==0&&last.end==base{
+                last.end=end;
+                return;
+            }
+        }
+        items.push(Self{base,end,bits:0});
+    }
     pub(crate) fn for_each_run(items:&[Self],mut emit:impl FnMut(std::ops::Range<usize>)){
         for item in items{
             if item.bits==0{
@@ -1844,33 +1862,60 @@ pub(crate) struct SelectionStats{
     last_end:Option<usize>,
 }
 impl SelectionStats{
-    fn push_run(&mut self,start:usize,end:usize,capacity:usize){
+    #[inline]
+    pub(crate) fn push_span(&mut self,start:usize,end:usize,capacity:usize){
         if start>=end{return;}
         let continued=self.last_end==Some(start);
-        if !continued{self.runs+=1;}
-        let mut at=start;
-        while at<end{
-            if self.frame_used==0||!continued&&at==start{self.frame_runs+=1;}
-            let take=(end-at).min(capacity-self.frame_used);
-            at+=take;self.frame_used+=take;
+        self.runs+=usize::from(!continued);
+        self.frame_runs+=usize::from(self.frame_used==0||!continued);
+        self.frame_used+=end-start;
+        if self.frame_used>=capacity{
+            // Every further packet touched by this span has just one run.
+            self.max_frame_runs=self.max_frame_runs.max(self.frame_runs);
+            self.frame_used%=capacity;
+            self.frame_runs=usize::from(self.frame_used!=0);
+        }
+        self.last_end=Some(end);
+    }
+    // Count transitions in parallel within a packet. A sequence that
+    // crosses a packet boundary is one global run but counts in both
+    // packets. Split only at the selected row that fills the packet.
+    #[inline]
+    pub(crate) fn push_mask(&mut self,base:usize,end:usize,mut bits:u64,capacity:usize){
+        debug_assert!(capacity!=0&&end>=base&&end-base<=64);
+        debug_assert!(bits==0||64-bits.leading_zeros() as usize<=end-base);
+        let mut count=bits.count_ones() as usize;
+        while count!=0{
+            let room=capacity-self.frame_used;
+            let part=if count<=room{bits}else{Self::first_selected(bits,room)};
+            let start=base+part.trailing_zeros() as usize;
+            let continued=self.last_end==Some(start);
+            let runs=(part&!(part<<1)).count_ones() as usize;
+            self.runs+=runs-usize::from(continued);
+            self.frame_runs+=runs-usize::from(continued&&self.frame_used!=0);
+            self.last_end=Some(base+(64-part.leading_zeros() as usize));
+            self.frame_used+=count.min(room);
             if self.frame_used==capacity{
                 self.max_frame_runs=self.max_frame_runs.max(self.frame_runs);
                 self.frame_used=0;self.frame_runs=0;
             }
+            if count<=room{break;}
+            bits^=part;
+            count-=room;
         }
-        self.last_end=Some(end);
     }
-    pub(crate) fn push_span(&mut self,start:usize,end:usize,capacity:usize){
-        self.push_run(start,end,capacity);
-    }
-    pub(crate) fn push_mask(&mut self,base:usize,end:usize,mut bits:u64,capacity:usize){
-        while bits!=0{
-            let first=bits.trailing_zeros() as usize;
-            let len=(bits>>first).trailing_ones() as usize;
-            let start=base+first;
-            self.push_run(start,(start+len).min(end),capacity);
-            let stop=first+len;
-            bits=if stop==64{0}else{bits&(u64::MAX<<stop)};
+    #[inline]
+    fn first_selected(bits:u64,n:usize)->u64{
+        debug_assert!(n>0&&n<bits.count_ones() as usize);
+        #[cfg(all(target_arch="x86_64",target_feature="bmi2"))]
+        // SAFETY: the native build targets BMI2. The strict count bound
+        // above also makes n < 64, so no full-width shift is possible.
+        unsafe{std::arch::x86_64::_pdep_u64((1u64<<n)-1,bits)}
+        #[cfg(not(all(target_arch="x86_64",target_feature="bmi2")))]
+        {
+            let mut tail=bits;
+            for _ in 0..n{tail&=tail-1;}
+            bits^tail
         }
     }
     pub(crate) fn run_count(&self)->usize{self.runs}
@@ -2144,7 +2189,7 @@ impl Grid {
                     if examined>=CANDIDATE_LIMIT{break 'phases;}
                     examined+=1;
                     let Some(p)=players.get(self.slots[i]).and_then(Option::as_ref)else{continue;};
-                    if p.id!=self.ids[i]||p.id==sender||p.layer!=layer{continue;}
+                    if p.id!=self.ids[i]||p.id==sender||p.mode()!=layer{continue;}
                     let d=(p.x-x).powi(2)+(p.y-y).powi(2);
                     if d<=R*R{found.push((d,p.id));}
                 }
@@ -2184,7 +2229,7 @@ impl Grid {
             let r=if PACKED{unpack_record(self.packed[i])}else{self.compact[i]};
             let p=players[r.slot].as_ref().unwrap();
             debug_assert_eq!(r.id,p.id);
-            self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()},cold);
+            self.snapshot_record(Record{key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:r.flags(p)},cold);
         }
     }
     fn publish_parallel(&mut self,players:&[Option<Player>],cold:&[Option<PlayerCold>],packed:bool) {
@@ -2242,7 +2287,7 @@ impl Grid {
         for (i,&r) in self.compact.iter().enumerate(){
             let p=players[r.slot].as_ref().expect("unchanged live slot");
             debug_assert_eq!(p.id,r.id);
-            let flags=p.flags();
+            let flags=r.flags(p);
             let position_changed=p.x.to_bits()!=self.xs[i].to_bits()||p.y.to_bits()!=self.ys[i].to_bits();
             if position_changed||flags!=self.wire[i][12]{
                 self.xs[i]=p.x;self.ys[i]=p.y;
@@ -2282,7 +2327,7 @@ impl Grid {
                 debug_assert_eq!(p.id,r.id);
                 self.xs[i]=p.x;self.ys[i]=p.y;
                 self.wire.rows[i]=encode_state_record(Record{
-                    key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags:p.flags()});
+                    key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags:r.flags(p)});
                 if info{
                     let frame=&mut self.info[r.slot];
                     if frame.id!=r.id||frame.len==0{
@@ -2320,7 +2365,7 @@ impl Grid {
             let p=players[r.slot].as_ref().expect("unchanged live slot");
             debug_assert_eq!(p.id,r.id);
             *x=p.x;*y=p.y;
-            *wire=encode_state_record(Record{key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags:p.flags()});
+            *wire=encode_state_record(Record{key:r.key,id:r.id,slot:r.slot,x:p.x,y:p.y,flags:r.flags(p)});
         }
         if self.snapshot_parallel.0!=0&&n>=self.snapshot_parallel.0{
             (self.compact.as_slice(),self.xs.as_mut_slice(),self.ys.as_mut_slice(),self.wire.rows.as_mut_slice())
@@ -2422,7 +2467,7 @@ impl Grid {
                 self.records.clear();
                 for (slot,p) in live.clone() {
                     let r=CompactRecord::new(slot,p,!self.survey.enabled());
-                    self.records.push(Record{key:r.key,slot,id:r.id,x:p.x,y:p.y,flags:p.flags()});
+                    self.records.push(Record{key:r.key,slot,id:r.id,x:p.x,y:p.y,flags:r.flags(p)});
                 }
                 if self.survey.enabled(){
                     self.records.par_sort_unstable_by_key(|p|(p.key,p.id));
@@ -3256,10 +3301,12 @@ pub struct View {
     port_work_delta:i64,
     // Single fanout owner; reset with View on every slot replacement.
     pub(crate) quiet_tx:crate::udp::QuietTx,
+    pub(crate) wire_cost:crate::udp::WireCost,
     known: [Membership; PHASES],
     due_next: Membership,
     left: Vec<u32>,
     pub events: Vec<u8>,
+    pub(crate) held_bytes:usize,
     pub runs: Vec<std::ops::Range<usize>>,
     pub(crate) selection:Vec<StateSelection>,
     pub(crate) selection_stats:SelectionStats,
@@ -3280,19 +3327,8 @@ pub struct View {
 }
 impl View {
     pub(crate) fn selection(&self)->Option<&[StateSelection]>{self.selection_mode.then_some(&self.selection)}
-    fn select_span(&mut self,start:usize,end:usize){
-        if start<end{
-            self.selection_stats.push_span(start,end,crate::udp::STATE_RECORDS_PER_DGRAM);
-            self.selected_count+=end-start;
-            self.selection.push(StateSelection{base:start,end,bits:0});
-        }
-    }
-    fn select_mask(&mut self,base:usize,end:usize,bits:u64){
-        if bits!=0{
-            self.selection_stats.push_mask(base,end,bits,crate::udp::STATE_RECORDS_PER_DGRAM);
-            self.selected_count+=bits.count_ones() as usize;
-            self.selection.push(StateSelection{base,end,bits});
-        }
+    pub(crate) fn finish_survey(&mut self,tick:u32,full:bool,failed:bool){
+        self.survey.finish(tick,full,failed);
     }
     pub(crate) fn set_survey_phase(&mut self,phase:u8){
         assert!((phase as usize)<PHASES);
@@ -3355,6 +3391,9 @@ impl Grid {
     pub(crate) fn survey_id_retired(&self,id:u32,tick:u32)->bool{self.survey.retired_recently(id,tick)}
     #[cfg(test)]
     pub(crate) fn force_survey(&mut self,on:bool){self.survey=survey::SurveyGrid::new(on);}
+    pub(crate) fn positions(&self)->impl Iterator<Item=(f32,f32)>+'_ {
+        self.xs.iter().copied().zip(self.ys.iter().copied())
+    }
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         if self.survey.enabled(){
             self.survey.prepare(&self.keys,&self.xs,&self.ys,&self.ids,&self.slots,tick,self.layout_epoch);
@@ -3672,14 +3711,19 @@ impl View {
         grid: &Grid,
         tick: u32,
     ) -> usize {
-        if grid.counts_state(){self.build_mode::<true>(slot,p,cold,grid,tick)}
-        else{self.build_mode::<false>(slot,p,cold,grid,tick)}
+        self.build_delivery(slot,p,cold,grid,tick,None)
+    }
+    pub(crate) fn build_delivery(&mut self,slot:usize,p:&Player,cold:&[Option<PlayerCold>],
+        grid:&Grid,tick:u32,delivery:Option<&mut crate::udp::Visibility>)->usize{
+        if grid.counts_state(){self.build_mode::<true>(slot,p,cold,grid,tick,delivery)}
+        else{self.build_mode::<false>(slot,p,cold,grid,tick,delivery)}
     }
     fn build_mode<const COUNT:bool>(&mut self,slot:usize,p:&Player,cold:&[Option<PlayerCold>],
-                                    grid:&Grid,tick:u32)->usize {
+        grid:&Grid,tick:u32,delivery:Option<&mut crate::udp::Visibility>)->usize {
         self.runs.clear();
         self.selection.clear();
         self.selection_stats=SelectionStats::default();
+        self.wire_cost=Default::default();
         self.selection_mode=grid.survey.enabled();
         self.selected_count=0;
         self.selection_run_count=0;
@@ -3688,20 +3732,35 @@ impl View {
         self.common_prefix=None;
         self.tail.clear();
         if grid.survey.enabled(){
-            let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick);
+            let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick,delivery);
             self.selection_run_count=self.selection_stats.run_count();
             self.direct_selection=self.selection_run_count>32&&
                 self.selection_stats.max_runs_per_frame()>24;
-            #[cfg(not(test))]
-            if !self.direct_selection{
-                StateSelection::expand(&self.selection,&mut self.runs);
-            }
+            // TCP, queued UDP, single packets and reliable retries all
+            // consume selections directly. Only the scatter path that
+            // actually requires coalesced ranges expands them in send_tick.
             self.write_tail(p,tick);
             debug_assert_eq!(self.selected_count,StateSelection::count(&self.selection));
             debug_assert!(!COUNT||self.state_count==self.selected_count);
             #[cfg(test)]
-            debug_assert_eq!(self.state_count,self.runs.iter().map(|r|r.len()).sum::<usize>());
+            {
+                let mut expanded=Vec::new();
+                StateSelection::expand(&self.selection,&mut expanded);
+                assert_eq!(expanded,self.runs);
+                assert_eq!(self.selected_count,self.runs.iter().map(|r|r.len()).sum::<usize>());
+            }
             return candidates;
+        }
+        if let Some(out)=delivery{
+            // The optional subject-phase engine mutates its membership
+            // while writing. Reserve its entire upper bound before it starts.
+            let known=&self.known[tick as usize%PHASES];
+            let old=known.active_words.len()*64+known.sparse.len();
+            let bytes=grid.ids.len()*24+old*4+old.div_ceil(300)*9;
+            if !self.quiet_tx.reserve_raw(&mut self.events,bytes,false){
+                out.failed=true;
+                return 0
+            }
         }
         if grid.view_reuse.enabled(){
             if let Some(candidates)=self.reuse_begin::<COUNT>(p,grid,tick){

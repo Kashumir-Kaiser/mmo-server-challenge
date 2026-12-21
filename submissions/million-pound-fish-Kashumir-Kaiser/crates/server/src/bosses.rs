@@ -104,7 +104,7 @@ mod tests{
         for b in catalog(){
             let(x,y)=position(b);
             for (dx,dy) in [(0.,0.),(50.,0.),(-50.,0.),(0.,50.),(0.,-50.)]{
-                assert!(map.allowed_at(x+dx,y+dy,1));
+                assert!(map.allowed_at(x+dx,y+dy,0));
                 assert_eq!(crate::quest::region(x+dx,y+dy,1),Some(b.id));
                 assert!(near(b,x+dx,y+dy,1));assert!(!near(b,x+dx,y+dy,3));
             }

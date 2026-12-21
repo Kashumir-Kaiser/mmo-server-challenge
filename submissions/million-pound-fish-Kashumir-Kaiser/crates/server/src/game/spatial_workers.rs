@@ -159,6 +159,7 @@ fn radix(input:&[Job],output:&mut[Job],shift:usize){
 
 pub(super) struct SpatialWorkers{
     interval:u32,
+    baseline:Option<(u32,usize)>,
     partition:Partition,
     delta_order:bool,
     adaptive:bool,
@@ -212,12 +213,21 @@ impl Default for SpatialWorkers{
 }
 impl SpatialWorkers{
     fn new(interval:u32)->Self{
-        Self{interval,partition:Partition::Nearest,delta_order:false,adaptive:false,
+        Self{interval,baseline:None,partition:Partition::Nearest,delta_order:false,adaptive:false,
             phase_cost:false,weighted_steal:false,steal_batch:0,cursors:Vec::new(),delta_jobs:Vec::new(),workers:0,keys:Vec::new(),indexed_epoch:None,jobs:Vec::new(),scratch:Vec::new(),
             cuts:Vec::new(),offsets:Vec::new(),prefix:Vec::new(),proposed:Vec::new(),
             proposed_offsets:Vec::new(),
             #[cfg(test)]
             rebuilds:0}
+    }
+    pub(super) fn profile(&mut self,p:super::current::Profile){
+        use super::current::Profile::*;
+        let (interval,steal)=*self.baseline.get_or_insert((self.interval,self.steal_batch));
+        let (period,width)=match p{
+            Normal=>(interval,steal),Prepare=>(2,16),Burst=>(1,8),Recovery=>(2,8)
+        };
+        self.interval=period;
+        self.steal_batch=if steal==0{0}else{steal.min(width)};
     }
     pub(super) fn interval(&self)->u32{self.interval}
     pub(super) fn phase_cost(&self)->bool{self.phase_cost}
@@ -386,7 +396,7 @@ impl SpatialWorkers{
     pub(super) fn run_accounted<F,G>(&self,views:&mut[View],process:&F,finish:&G,
         phase:usize,mut port_phase:Option<&mut PortPhase>)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync{
-        assert_eq!(self.workers,rayon::current_num_threads());
+        assert!(self.workers<=rayon::current_num_threads());
         debug_assert_eq!(self.offsets.len(),self.workers+1);
         debug_assert_eq!(self.offsets.last().copied(),Some(self.jobs.len()));
         #[cfg(debug_assertions)]
@@ -418,6 +428,7 @@ impl SpatialWorkers{
             let mut totals=(0,0);
             let mut port_deltas=[0i64;INLINE_PORT_DELTAS];
             let mut overflow_deltas=Vec::<(usize,i64)>::new();
+            if worker>=self.workers{return (totals,port_deltas,overflow_deltas)}
             let mut visit=|range:Range<usize>|{
                 for job in &self.jobs[range]{
                     // SAFETY: prepare enumerates each live slot exactly once.
@@ -448,7 +459,6 @@ impl SpatialWorkers{
             finish();
             (totals,port_deltas,overflow_deltas)
         });
-        drop(port_lookup);
         let mut totals=(0,0);
         for (worker_totals,deltas,overflow) in workers{
             totals=add_totals(totals,worker_totals);

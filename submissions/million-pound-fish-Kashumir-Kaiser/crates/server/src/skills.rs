@@ -101,6 +101,9 @@ pub fn unlocked(completed:u16)->u32{u32::from(completed)&((1u32<<BASE_COUNT)-1)}
 fn owned(mask:u32,id:u8)->bool{(1..=COUNT as u8).contains(&id)&&mask&(1u32<<(id-1))!=0}
 pub fn learned(book:&crate::quest::Book,p:&crate::progression::Record)->u32{
     let mut mask=unlocked(book.completed_mask());
+    // Every advanced technique needs a positive rank and an earlier
+    // technique, so an empty base mask cannot start an unlock chain.
+    if mask==0 || p.rank==0 {return mask;}
     for s in &catalog()[BASE_COUNT..]{
         if p.rank>=s.rank&&p.school_xp[(s.school-1) as usize]>=s.mastery&&book.completed(s.quest)
             &&owned(mask,s.prerequisite)&&p.technique_xp[(s.prerequisite-1) as usize]>=s.proficiency

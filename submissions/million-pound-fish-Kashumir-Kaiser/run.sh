@@ -11,7 +11,7 @@ case "${TIDE_PROFILE:-threshold}" in
         # official machine. Do not oversubscribe the fan affinity list
         # or require BMI2 on a portable non-x86 host.
         available=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
-        if [ "$available" -lt 4 ] && [ "${TIDE_WORKERS+x}" != x ]; then
+        if [ "$available" -lt 8 ] && [ "${TIDE_WORKERS+x}" != x ]; then
             export TIDE_WORKERS="$available"
         fi
         if [ "$available" -lt 8 ] || [ ! -r /sys/devices/system/cpu/cpu0/topology/thread_siblings_list ]; then

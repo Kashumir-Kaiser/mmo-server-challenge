@@ -1,12 +1,8 @@
-# Compiler and hardware optimization
+# Build-time research (optimization branch only)
 
-The certified five-unit visibility lookup is enabled in main's threshold
-profile. The existing native scoring build, run entrypoint and official referee
-are unchanged. The compiler and hardware optimization tools below are
-owner-run and do not automatically replace the official release binary.
-Their build defaults use main's release features; choose `--features ''` for a
-feature-free comparison. Native correctness checks passed on the research branch;
-PGO, BOLT and full-load performance still require actual measurements.
+No new branch, official build change, or referee modification is required.
+All commands below are **owner-run**. Nothing is measured or validated merely
+by generating these scripts.
 
 Run from `submissions/million-pound-fish-Kashumir-Kaiser`. Use the unmodified
 upstream tide-bot binary (the default path is the repository root target).
@@ -90,10 +86,7 @@ the source/toolchain/flags. BOLT checks symbol and relocation sections, hashes
 the exact linked baseline and its training profile, and compares only with
 that baseline. Retain the pre-rewrite executable in baseline/tide-server if
 instrumentation or rewriting fails. Use --input with an already linked
-relocatable ELF instead if desired. No ordinary submission artifact changes. To run an evaluated candidate locally,
-pass its absolute binary path to tools/bench.py; to install a chosen build for
-local play, copy it into target/release/tide-server after stopping the server.
-Do not commit compiled binaries or profile data.
+relocatable ELF instead if desired. No ordinary submission artifact changes.
 
 ## Budgeted build replay
 
@@ -207,6 +200,113 @@ instead of feeding it to subsequent tuning. Increase population toward
 12k, 16k and 20k only when independent five-minute holds justify it.
 No kernel or compiler speedup is claimed until the owner runs these checks.
 
-The standalone research helper tests, generated C checks, and additional Rust
-regressions remain on `optimization`. The arithmetic certificate source is in
-`verified/NativeBounds.lean` and can be checked using the pinned Lean toolchain.
+Owner-run helper tests (no compiler or server launch):
+```sh
+python3 tools/test_build_research.py
+```
+
+## Automatic PGO in build.sh (optimization branch)
+
+The default build now runs tools/auto_pgo.py. This is a self-contained
+native PGO recipe, not a request to alter the official scorer. It first
+publishes an uninstrumented native control, then builds a loopback
+instrumented server and ordinary terrain-aware UDP training client,
+collects actual LLVM execution counts, merges them with the matching
+llvm-profdata, and builds the final release. Only successful completed
+profile-use binaries replace the control.
+
+The client is vendored at crates/pgo-client from the pinned root bot
+source. It builds against the entry's common crate; no path outside the
+submission is used. It is not a scored executable. All normal server
+gameplay, wire messages, account rules, terrain, and runtime entrypoints
+are unchanged. There are no training-only player behaviors in the
+server; the existing training shutdown hook only flushes profiles.
+
+Owner-run cold build (ensure the matching LLVM tools are available):
+```sh
+TIDE_PGO_FRESH=1 ./build.sh
+cat target/auto-pgo/latest.json
+```
+
+The build targets 510 of 600 seconds, leaves 8 seconds for publication,
+and initially reserves the larger of 110s or 85% (server-only) /
+120% (whole-target) of the observed control build time plus 10s.
+After building the instrumented binary it updates that estimate using
+115% of its observed build time plus 10s, retaining the cold-control
+reserve for whole-target builds. The default recipe is native CPU,
+-O3, ThinLTO, 8 codegen units, debug=0, and the existing main release
+Cargo feature set. These are experimental build-time choices, not
+measured optima. Server-crate-only instrumentation uses cargo rustc's
+final-target flags so unchanged dependencies can be reused. The
+whole-target alternative is TIDE_PGO_SCOPE=all; it uses standard encoded
+PGO flags for all target crates and separate build directories.
+
+The default training request is 1,200 clients, up to 65 seconds after
+login/settling, seed 617, automatically sized client shards (up to four by default),
+and a density target of 16 sampled STATE records per viewer. Every accepted
+profile requires observed STATE packing, sender service and received UDP
+traffic. A valid lower-density profile can be retained and is explicitly
+labeled light rather than dense; it is not a capacity or hotspot claim.
+Duration can be reduced before a scene starts if remaining time is
+limited. Incomplete/invalid/void workloads do not donate profiles.
+A short build-time scene is not a claim of a full hotspot-redistribution
+training run. Use the existing offline pgo.py multi-scene workflow or
+larger owner-run build budget when you need richer evidence. Do not use
+official hidden/evaluation seeds for training.
+
+```sh
+# Same compiler recipe, without instrumentation or training:
+TIDE_BUILD_PGO=off ./build.sh
+# Fail rather than report success if PGO is unavailable:
+TIDE_BUILD_PGO=required ./build.sh
+# Select full-target PGO (may consume more build time):
+TIDE_PGO_SCOPE=all TIDE_PGO_FRESH=1 ./build.sh
+# Explicit longer offline collection (not an official 600s build):
+python3 tools/auto_pgo.py --budget-secs 1500 --target-secs 1400 \
+  --count 2000 --secs 130 --fresh --mode required
+```
+
+Optional TIDE_PGO_LTO, TIDE_PGO_CGU, TIDE_PGO_FEATURES, TIDE_PGO_PROFILE,
+TIDE_PGO_TRAIN_COUNT, TIDE_PGO_TRAIN_SECS, TIDE_PGO_MIN_RECORDS,
+TIDE_PGO_TRAIN_SEED, TIDE_PGO_BOT_THREADS, TIDE_PGO_FINAL_RESERVE,
+TIDE_PGO_BUDGET_SECS, TIDE_PGO_TARGET_SECS are explicit build-time
+controls. Match the runtime configuration used during training and
+evaluation. The default is this branch's existing threshold profile,
+not an automatic change to runtime selection. Manual --setting overrides
+are recorded. Set TIDE_PGO_FRESH=1 to disregard prior cached profiles.
+
+Each build keeps its manifest, control, instrumented and optimized
+executables (when built), raw profiles and training logs under
+target/auto-pgo/runs/. The selected executable is installed atomically
+at target/release/tide-server, which the unchanged run.sh launches.
+A clean-source profile cache under target/auto-pgo/profiles/ is keyed
+by commit, toolchain, target CPU features, flags, Cargo features, LLVM
+tools, runtime config, training request and terrain. Replays verify the
+profile's SHA-256 and accepted workload evidence. An explicitly supplied
+TIDE_PGO_SAVED_MANIFEST must be an auto_pgo profile.json with its
+content-addressed profdata file adjacent; a textual benchmark log is
+not a compiler profile. Cache reuse is not guaranteed across source
+revisions, machines or toolchains. Never commit binary or profile output.
+
+Compare the exact control and optimized binaries from the same run
+using the unmodified external bot and independent seeds, outside build
+time. Inspect the latest manifest first: fallback-control is successful
+publication of the control, not PGO. completed-pgo is successful
+profile-use compilation, not measured speedup. BOLT remains a separate
+offline experiment until PGO's build-time and hold behavior are measured.
+
+### Automatic training retries
+
+The builder now samples all STATE output layouts, including ordinary
+contiguous packing and queued/inline scatter. The old diagnostic only
+sampled successful shared-cache packing, incorrectly making that particular
+optimization a prerequisite for training. Detailed rejection reasons and
+all attempt reports are retained in manifest.json under training_attempts.
+A generator-void scene never contributes a profile: the next attempt uses
+about two-thirds of its population and more client shards if available.
+Valid light profiles may be retained while another independent scene is
+attempted; the highest-quality accepted profile alone is merged. A semantic
+or server failure rejects PGO. Timeouts and retries preserve the final
+compile and profile-merge budget. TIDE_PGO_ATTEMPTS (default 3) controls
+retry limits; TIDE_PGO_BOT_THREADS explicitly overrides the initial shard
+count. The official bot, referee limits, gameplay and scoring are unchanged.

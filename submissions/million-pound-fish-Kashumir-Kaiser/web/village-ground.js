@@ -191,6 +191,38 @@ export function paintVillageGrass(r,x,y,green=false){
   r(u,v,2,1,j%3?'#a6b477':'#738d54');if(!green&&j%3===0)r(u,v-1,1,2,'#789056');
  }
 }
+// Low ground cover in empty yards and along the tideline. Keep the stems
+// and their contact shade inside the cell, away from paths and entrances.
+export function paintVerge(r,x,y,beach){
+ const seed=hash(x,y);
+ if(beach){
+  if(seed%6!==0)return;
+  const u=6+(seed>>>8)%19,v=7+(seed>>>17)%19;
+  if(seed&64){
+   r(u-4,v+2,8,2,'#be996c');r(u-4,v,9,1,'#cc8056');
+   r(u-1,v-3,2,5,'#df8958');r(u-2,v+1,5,2,'#d98455');
+   r(u-3,v+3,2,1,'#c67455');r(u+2,v+2,2,2,'#d98650');
+   r(u-1,v-1,2,2,'#ffdb8e');r(u+2,v,1,1,'#ffc681');
+  }else{
+   r(u-4,v+2,9,1,'#bf9e73');r(u-3,v-1,6,4,'#be8769');r(u-2,v-2,4,4,'#e4a67b');
+   for(let j=-2;j<=2;j+=2)r(u+j,v-1,1,3,'#ffedc7');
+   r(u-1,v+2,2,1,'#f7dba6');r(u+4,v-3,1,1,'#fff6da');
+  }
+  return;
+ }
+ if(noise(x*32,y*32,78)<.34||seed%4!==0)return;
+ const cx=10+(seed>>>10)%12,cy=10+(seed>>>20)%14;
+ const petals=y<290?'#ffe6a0':y>350?'#c4c0ee':'#f2ad89';
+ for(let i=0;i<4;i++){
+  const h=hash(x+i*79,y-31*i),u=cx-7+h%15,v=cy-3+(h>>>9)%8;
+  r(u-2,v,6,2,'#748d54');r(u-1,v-2,3,3,'#5e804c');
+  r(u-2,v-1,2,1,'#bbca77');r(u+1,v-2,2,1,'#a4bd6c');
+  if(i<3){
+   r(u,v-4,1,4,'#537349');r(u-1,v-4,3,2,i===0?'#fff3c4':petals);
+   r(u,v-5,1,2,'#fff1b5');r(u,v-3,1,1,'#d4914a');
+  }
+ }
+}
 function soilPatch(r){
  for(let v=-11;v<=11;v++){
   const h=Math.floor(13*Math.sqrt(Math.max(0,1-(v/11.5)**2))),a=16-h,b=16+h+1;

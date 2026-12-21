@@ -29,6 +29,10 @@ use tide::proto::{for_each_frame, parse_client, CMsg};
 use tide::udp::*;
 #[cfg(target_os="linux")]
 mod scatter;
+#[cfg(target_os="linux")]
+pub(crate) mod port_queue;
+include!("udp/storage.rs");
+include!("udp/delivery.rs");
 
 /// Resend an unacked reliable message after this many ticks (clients ack
 /// every 100 ms, so this only fires for real losses).
@@ -40,7 +44,7 @@ const SOCK_BUF: usize = 32 << 20;
 pub(crate) const STATE_RECORDS_PER_DGRAM:usize=(DGRAM_MAX-DATA_HDR-9)/13;
 
 // Resolve configuration once, outside the packet and per-viewer loops.
-#[derive(Clone,Copy,Debug)]
+#[derive(Debug)]
 struct UdpTuning {
     fanout_counters:bool,
     lazy_limits:bool,
@@ -241,7 +245,7 @@ impl UdpTuning {
 }
 static TUNING:OnceLock<UdpTuning>=OnceLock::new();
 #[inline]
-fn tuning()->UdpTuning {*TUNING.get_or_init(UdpTuning::read)}
+fn tuning()->&'static UdpTuning {TUNING.get_or_init(UdpTuning::read)}
 
 // Traffic diagnostics do not participate in admission, retransmission,
 // rate limits or gameplay. Aggregate them on the owner thread and publish
@@ -305,10 +309,9 @@ impl EventMove {
 }
 enum Body {
     Own(Vec<u8>),
-    Shared(Arc<Vec<u8>>),
     Inline {len:u8,data:[u8;INLINE_BODY]},
-    Slice {data:Arc<[u8]>,start:u32,end:u32},
-    VecSlice {data:Arc<Vec<u8>>,start:u32,end:u32},
+    Slice {data:Arc<Slab>,start:u32,end:u32},
+    VecSlice {data:Arc<Slab>,start:u32,end:u32},
 }
 impl Body {
     #[inline]
@@ -323,10 +326,9 @@ impl Body {
     fn bytes(&self)->&[u8] {
         match self {
             Self::Own(v)=>v,
-            Self::Shared(a)=>a,
             Self::Inline{len,data}=>&data[..*len as usize],
-            Self::Slice{data,start,end}=>&data[*start as usize..*end as usize],
-            Self::VecSlice{data,start,end}=>&data[*start as usize..*end as usize],
+            Self::Slice{data,start,end}=>&data.bytes[*start as usize..*end as usize],
+            Self::VecSlice{data,start,end}=>&data.bytes[*start as usize..*end as usize],
         }
     }
 }
@@ -335,12 +337,18 @@ impl Body {
 // In slab mode copy a bounded, already-owned tick stream once; the chunks
 // share it until cumulatively acknowledged. Avoid retaining unparsed tails
 // by allocating only the valid frame prefix.
-fn body_chunks(buf:&[u8],mode:BodyMode,mut emit:impl FnMut(Body)) {
+#[cfg(test)]
+fn body_chunks(buf:&[u8],mode:BodyMode,emit:impl FnMut(Body)){
+    let mut stage=Lease::default();
+    assert!(stage.grow(buf.len()+64));
+    split_bodies(buf,mode,&mut stage,emit);
+}
+fn split_bodies(buf:&[u8],mode:BodyMode,stage:&mut Lease,mut emit:impl FnMut(Body)) {
     if mode==BodyMode::Slab && buf.len()>REL_MAX && buf.len()<=MAX_REL_SLAB {
         let mut used=0usize;
         split_frames(buf,|c|used+=c.len());
         if used>REL_MAX {
-            let shared:Arc<[u8]>=Arc::from(&buf[..used]);
+            let shared=Slab::fund(buf[..used].to_vec(),stage);
             let mut offset=0usize;
             split_frames(&buf[..used],|c|{
                 let end=offset+c.len();
@@ -360,7 +368,13 @@ fn body_chunks(buf:&[u8],mode:BodyMode,mut emit:impl FnMut(Body)) {
 // Transfer only fully framed, bounded allocations. The shared form
 // owns the original Vec allocation, not a copy into Arc<[u8]>.
 // Retaining a large capacity for a tiny payload would be counterproductive.
-fn event_chunks(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,mut emit:impl FnMut(Body)) {
+#[cfg(test)]
+fn event_chunks(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,emit:impl FnMut(Body)){
+    let mut stage=Lease::default();
+    assert!(stage.grow(buf.capacity()+64));
+    split_events(buf,mode,transfer,&mut stage,emit);
+}
+fn split_events(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,stage:&mut Lease,mut emit:impl FnMut(Body)) {
     if transfer!=EventMove::Off&&buf.len()>=128&&buf.len()<=MAX_REL_SLAB
         &&buf.capacity()<=2*buf.len() {
         let (mut used,mut chunks,mut noninline)=(0usize,0usize,0usize);
@@ -373,9 +387,9 @@ fn event_chunks(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,mut emit:impl 
             return;
         }
         if used==buf.len()&&chunks>1&&noninline>1&&transfer==EventMove::Shared {
-            let data=Arc::new(std::mem::take(buf));
+            let data=Slab::fund(std::mem::take(buf),stage);
             let mut start=0usize;
-            split_frames(&data,|c|{
+            split_frames(&data.bytes,|c|{
                 let end=start+c.len();
                 if mode!=BodyMode::Vector&&c.len()<=INLINE_BODY {
                     emit(Body::copy(c,mode));
@@ -387,7 +401,7 @@ fn event_chunks(buf:&mut Vec<u8>,mode:BodyMode,transfer:EventMove,mut emit:impl 
             return;
         }
     }
-    body_chunks(buf,mode,emit);
+    split_bodies(buf,mode,stage,emit);
 }
 
 struct RelOut {
@@ -500,6 +514,12 @@ struct RelQueue {
     bodies:VecDeque<Body>,
 }
 impl RelQueue {
+    fn capacity(&self)->usize{
+        #[cfg(not(feature="udp-queue-soa"))]
+        {self.entries.capacity()}
+        #[cfg(feature="udp-queue-soa")]
+        {self.meta.capacity().min(self.bodies.capacity())}
+    }
     #[inline]
     fn len(&self)->usize {
         #[cfg(not(feature="udp-queue-soa"))]
@@ -798,6 +818,10 @@ impl ResendHint {
 #[derive(Default)]
 pub struct SessState {
     out: RelQueue,
+    submitted_next:u32,
+    burst:Burst,
+    rings:Lease,backing:Lease,
+    waiting:VecDeque<Waiting>,
     next_seq: u32,
     out_bytes: usize,
     rx: RxReliable,
@@ -808,6 +832,7 @@ impl SessState {
         self.acknowledge_mode(ack,tuning().ack_clear);
     }
     fn acknowledge_mode(&mut self,ack:u32,clear:bool) {
+        let ack=ack.min(self.submitted_next);
         // Entries are assigned consecutively by send_tick and only a
         // prefix can be removed. Check the actual endpoints and length
         // before using the no-wrap interval proof. For an entire covered
@@ -819,13 +844,24 @@ impl SessState {
             if last<ack&&last.checked_sub(first).is_some_and(|n|n as usize==self.out.len()-1) {
                 self.out.clear();
                 self.out_bytes=0;
+                self.burst.release(0);
+                self.burst.visible=0;self.burst.credit.clear();
+                self.release_empty();
                 return;
             }
         }
+        // Keep the whole prefix charged until every owned body is gone.
+        // Release once per ACK instead of a contended RMW per packet.
+        let mut freed=0;
         while self.out.front_seq().is_some_and(|seq|seq<ack) {
             let m=self.out.pop_front().unwrap();
             self.out_bytes-=m.body.bytes().len();
+            freed+=m.body.private_bytes();
+            self.burst.visible-=self.burst.credit.pop_front().unwrap_or(0) as usize;
         }
+        self.backing.resize_down(self.backing.0.saturating_sub(freed));
+        self.burst.release(self.out_bytes);
+        self.release_empty();
     }
 }
 
@@ -847,6 +883,12 @@ impl QuietMode{
 const QUIET_EMPTY:u32=u32::MAX;
 #[derive(Default)]
 pub(crate) struct QuietTx {
+    pending_control:bool,
+    prefix:usize,
+    metered:bool,
+    raw:Lease,
+    pub(crate) before_visibility:Option<usize>,
+    fixed:Option<(usize,[u8;FRAME_BYTES])>,
     last:u32,
     next:u32,
     ack:u32,
@@ -877,7 +919,7 @@ impl QuietTx {
     #[inline]
     fn record(&mut self,mode:QuietMode,st:&SessState,ack:Option<u32>,tick:u32,track:bool){
         if mode==QuietMode::Off{return;}
-        self.last=tick;self.next=st.next_seq;
+        self.last=tick;self.next=st.submitted_next;
         if st.out.is_empty(){
             debug_assert_eq!(st.out_bytes,0);
             self.wait=QUIET_EMPTY;
@@ -1013,6 +1055,7 @@ pub struct Session {
     native_addr:NativeAddress,
     pub sock: usize,
     pub kill: AtomicBool,
+    snapshot:AtomicU32,
     st: Mutex<SessState>,
     mailbox:ReliableMailbox,
     kill_notice:Option<KillNotice>,
@@ -1079,10 +1122,22 @@ static PROBE_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static PROBE_TIME: Mutex<Option<Instant>> = Mutex::new(None);
 thread_local! { static PROBE_SEQ: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
+#[inline]
+fn probe_due(enabled:bool)->bool {
+    enabled && PROBE_SEQ.with(|n| { let i=n.get(); n.set(i.wrapping_add(1)); i % 4096 == 0 })
+}
+
+// Inline workers dispatch and service the same batch synchronously.
+// Sample actual syscalls without competing for the async handoff slot.
+#[inline]
+fn sample_inline(enabled:bool,descriptors:usize)->Option<(Instant,Instant,usize)> {
+    if descriptors==0 || !probe_due(enabled){return None}
+    let now=Instant::now();
+    Some((now,now,descriptors))
+}
+
 fn sample_dispatch(q: &SendBatch) {
-    if !tuning().fanout_counters { return; }
-    let sample = PROBE_SEQ.with(|n| { let i=n.get(); n.set(i.wrapping_add(1)); i % 4096 == 0 });
-    if !sample || PROBE_ADDR.load(Ordering::Relaxed) != 0 { return; }
+    if !probe_due(tuning().fanout_counters) || PROBE_ADDR.load(Ordering::Relaxed) != 0 { return; }
     let mut time = PROBE_TIME.lock().unwrap();
     if PROBE_ADDR.load(Ordering::Relaxed) == 0 {
         *time = Some(Instant::now());
@@ -1380,7 +1435,7 @@ fn contiguous_group_end(owners:&[Option<SendBatch>;4],start:usize,count:usize)->
         }
         len+=next.len();end+=1;
     }
-    if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()){
+    if end>start+1&&owners[start..end].iter().flatten().flatten().any(|o|o.buf.is_scatter()||matches!(&o.receipt,Some(Receipt::Group(f,_)) if f.aux>0||f.total!=o.segment_count())){
         return start+1;
     }
     end
@@ -1700,6 +1755,9 @@ impl CompactReturn {
         // record admits owners in original message order (cache policy
         // only); oversized batches are discarded rather than copied.
         batch.retain_mut(|out|{
+            // Recycled buffers must not pin a session, a failed flight or
+            // its storage lease until a producer happens to need a buffer.
+            out.receipt=None;
             let buf=std::mem::replace(&mut out.buf,PacketBuf::Own(Vec::new()));
             #[cfg(target_os="linux")]
             let buf=match buf{
@@ -2588,7 +2646,10 @@ impl IoThread {
                 d[1..].copy_from_slice(&l.s.id.to_le_bytes());
                 self.reply(addr, &d);
             }
-            l.s.kill.store(true, Ordering::Relaxed);
+            l.s.kill.store(true, Ordering::Release);
+            let mut st=l.s.st.lock().unwrap();
+            st.out.clear();st.out_bytes=0;st.burst=Burst::default();
+            drop(st);
             self.inbox.push(NetEv::Close { conn: l.conn });
             self.stats.closed.fetch_add(1, Ordering::Relaxed);
         }
@@ -2626,7 +2687,7 @@ impl IoThread {
                 }
                 let conn = next_conn_id();
                 let id = (self.cookie(addr, nonce, u64::MAX) as u32) | 1;
-                let s = Arc::new(Session {
+                let s = Arc::new(Session {snapshot:AtomicU32::new(0),
                     id,
                     addr,
                     #[cfg(all(target_os="linux",feature="udp-native-address"))]
@@ -2634,7 +2695,7 @@ impl IoThread {
                     sock: self.idx,
                     kill: AtomicBool::new(false),
                     st: Mutex::new(SessState {
-                        next_seq:1,rx:RxReliable::new(),..Default::default()
+                        next_seq:1,submitted_next:1,rx:RxReliable::new(),..Default::default()
                     }),
                     mailbox:ReliableMailbox::new(),
                     kill_notice:self.idle.as_ref().map(|index|KillNotice{conn,queue:index.kills.clone()}),
@@ -3025,6 +3086,7 @@ type OutSegments=u8;
 type OutSegments=usize;
 
 struct Out {
+    receipt:Option<Receipt>,
     sock:OutSocket,
     addr:SendAddress,
     buf:PacketBuf,
@@ -3037,7 +3099,7 @@ impl Out{
         #[cfg(feature="udp-compact-out")]
         let (sock,segs)=(u16::try_from(sock).expect("UDP socket index"),
             u8::try_from(segs).expect("UDP segment count"));
-        Self{sock,addr,buf,segs}
+        Self{sock,addr,buf,segs,receipt:None}
     }
     #[inline]
     fn socket_index(&self)->usize{self.sock as usize}
@@ -3096,11 +3158,41 @@ impl Iterator for ClassBits{
 #[derive(Default)]
 struct SizePool {
     bins:[Vec<Vec<u8>>;CLASS_COUNT],
+    // Reliable packet storage is charged at exact wire capacity. Rounding
+    // up to a power of two can exceed a flight's existing reservation.
+    wire:Vec<Vec<Vec<u8>>>,
     bytes:usize,
     #[cfg(feature="udp-class-bitmap")]
     occupied:u16,
 }
 impl SizePool {
+    // Keep at most half the existing per-worker budget in exact sizes.
+    // A one-segment buffer (1400 bytes) is too small for every normal bin.
+    fn give_wire(&mut self,buf:Vec<u8>) {
+        let cap=buf.capacity();
+        let n=cap/DGRAM_MAX;
+        debug_assert!((1..=MAX_SEGS).contains(&n)&&cap==n*DGRAM_MAX);
+        if cap>LOCAL_CLASS_BUDGET.saturating_sub(self.bytes){return}
+        if self.wire.len()<n{self.wire.resize_with(n,Vec::new);}
+        let bin=&mut self.wire[n-1];
+        // A worker can finish a partial batch on all sixteen ports.
+        // The single-datagram class also serves quiet snapshots, so keep
+        // enough of those buffers to survive a complete worker flush.
+        const SINGLES:usize=16*BATCH;
+        const OTHER_BYTES:usize=(LOCAL_CLASS_BUDGET/2-SINGLES*DGRAM_MAX)/(MAX_SEGS-1);
+        let limit=if n==1{SINGLES}else{CLASS_LIMIT.min(OTHER_BYTES/cap)};
+        if bin.len()<limit{
+            self.bytes+=cap;
+            bin.push(buf);
+        }
+    }
+    fn take_wire(&mut self,segments:usize)->Option<Vec<u8>> {
+        let mut buf=self.wire.get_mut(segments.checked_sub(1)?)?.pop()?;
+        debug_assert_eq!(buf.capacity(),segments*DGRAM_MAX);
+        self.bytes-=buf.capacity();
+        buf.clear();
+        Some(buf)
+    }
     fn capacity_class(cap:usize)->Option<usize> {
         if cap<(1<<CLASS_MIN_LOG)||cap>(1<<CLASS_MAX_LOG){return None;}
         Some((cap.ilog2()-CLASS_MIN_LOG) as usize)
@@ -3387,8 +3479,14 @@ impl Tx {
         b.clear();b
     }
     fn recycle(&mut self,buf:Vec<u8>) {
-        if tuning().size_classes{self.sizes.give(buf);}
-        else if self.pool.len()<256{self.pool.push(buf);}
+        let options=tuning();
+        if options.size_classes{
+            let cap=buf.capacity();
+            if options.inline_local_pool&&cap%DGRAM_MAX==0&&
+                (DGRAM_MAX..=MAX_SEGS*DGRAM_MAX).contains(&cap)&&async_senders()==0{
+                self.sizes.give_wire(buf);
+            }else{self.sizes.give(buf);}
+        }else if self.pool.len()<256{self.pool.push(buf);}
     }
     #[cfg(target_os="linux")]
     fn keep_local_compact(&mut self,mut plan:Box<scatter::CompactPlan>,limit:usize){
@@ -3620,10 +3718,18 @@ impl Tx {
             }
         }
         let mut q = std::mem::take(&mut self.queues[sock]);
+        let sample=sample_inline(tuning().fanout_counters,q.len());
         #[cfg(target_os="linux")]
-        let (dropped,bytes)=send_batch_in(&sockets()[sock],&q,Some(&self.inline_sources));
+        let (dropped,bytes)={
+            debug_assert!(!port_queue::active(),"queued ticks bypass Tx");
+            WIDENED.with(|v|v.set(0));
+            let result=send_batch_in(&sockets()[sock],&q,Some(&self.inline_sources));
+            port_queue::account(sock,&q,result,WIDENED.with(|v|v.replace(0)));
+            result
+        };
         #[cfg(not(target_os="linux"))]
         let (dropped, bytes) = send_batch(&sockets()[sock], &q);
+        report_service(sample,sock,1,dropped);
         self.traffic.sent(stats,bytes,dropped);
         for o in q.drain(..) {
             self.recycle_out(o.buf);
@@ -3671,6 +3777,8 @@ pub(crate) fn flush_current_port(port:usize,stats:&NetStats) {
     // The port-phase fanout assigns one exclusive producer to each socket.
     // Flush before taking another port; no asynchronous owner transfer.
     debug_assert_eq!(async_senders(),0);
+    #[cfg(target_os="linux")]
+    if port_queue::active(){port_queue::flush(port);return}
     TX.with(|tx|tx.borrow_mut().flush_one(port,stats));
 }
 pub(crate) fn flush_current_worker(stats:&NetStats) {
@@ -3719,15 +3827,88 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
 }
 #[cfg(target_os="linux")]
 fn send_batch_in(sock:&UdpSocket,q:&[Out],sources:Option<&scatter::InlineSources>)->(usize,usize){
-    // Production queues never exceed BATCH; chunking also bounds stack
-    // storage if another caller supplies a longer slice.
-    let (mut dropped, mut bytes) = (0, 0);
-    for chunk in q.chunks(BATCH) {
-        let (d, b) = send_chunk(sock, chunk,sources);
-        dropped += d;
-        bytes += b;
+    walk_inline(q,|chunk|send_chunk(sock,chunk,sources))
+}
+
+// Independent descriptors share syscalls. A dependent range may start
+// only after the preceding syscall has committed that flight's prefix.
+// Adjacent reliable-only packets can share a call, never its snapshot.
+#[cfg(target_os="linux")]
+fn walk_inline(q:&[Out],mut submit:impl FnMut(&[Out])->(usize,usize))->(usize,usize){
+    let (mut i,mut lost,mut bytes)=(0,0,0);
+    while i<q.len(){
+        let limit=(i+BATCH).min(q.len());
+        let mut end=i+1;
+        if let Some(Receipt::Group(f,k))=&q[i].receipt{
+            if !q[i].receipt.as_ref().unwrap().ready(0){
+                lost+=q[i].segment_count();
+                i+=1;
+                continue
+            }
+            if *k<f.aux{
+                while end<limit&&matches!(&q[end].receipt,Some(Receipt::Group(b,j))
+                    if Arc::ptr_eq(f,b)&&*j==*k+end-i&&*j<f.aux){end+=1;}
+            }else if *k==0&&f.total==q[i].segment_count(){
+                end=independent_end(q,end,limit);
+            }
+        }else{
+            end=independent_end(q,end,limit);
+        }
+        let (d,b)=submit(&q[i..end]);
+        lost+=d;bytes+=b;i=end;
     }
-    (dropped, bytes)
+    (lost,bytes)
+}
+#[cfg(target_os="linux")]
+fn independent_end(q:&[Out],mut end:usize,limit:usize)->usize{
+    while end<limit{
+        if let Some(Receipt::Group(f,k))=&q[end].receipt{
+            if *k!=0||f.aux!=0||f.total!=q[end].segment_count()||
+                f.accepted.load(Ordering::Acquire)!=0{break}
+        }
+        end+=1;
+    }
+    end
+}
+
+#[cfg(target_os="linux")]
+thread_local!{
+    // Only consulted at the outer inline accounting boundary. The FIFO
+    // already uses the standard stride and accounts plain sends directly.
+    static WIDENED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+#[cfg(target_os="linux")]
+fn unsupported_gso(errno:i32,segments:usize)->bool{
+    segments>1&&matches!(errno,libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP|libc::ENOPROTOOPT)
+}
+#[cfg(target_os="linux")]
+#[derive(Default,Debug,PartialEq,Eq)]
+struct PlainResult{bytes:usize,accepted:usize,drops:usize,extra:usize}
+
+#[cfg(target_os="linux")]
+fn retry_plain(row:&Out,sources:Option<&scatter::InlineSources>,
+    mut send:impl FnMut(&[u8])->bool)->PlainResult{
+    let n=row.segment_count();
+    let expanded=match &row.buf{
+        PacketBuf::OwnStride{bytes,stride}=>Some(expand_gso_stride(bytes.clone(),n,*stride)),
+        other=>other.materialize_scatter(sources,n),
+    };
+    let payload=expanded.as_deref().unwrap_or_else(||row.buf.bytes());
+    debug_assert_eq!(payload.len().div_ceil(DGRAM_MAX),n);
+    let mut result=PlainResult{extra:payload.len()-row.batch_bytes(),..Default::default()};
+    for data in payload.chunks(DGRAM_MAX){
+        if !send(data){break}
+        if let Some(r@Receipt::Group(..))=&row.receipt{r.accept(result.accepted,1);}
+        result.accepted+=1;result.bytes+=data.len();
+    }
+    result.drops=n-result.accepted;
+    if matches!(&row.receipt,Some(Receipt::Single(..))){
+        if result.drops==0{row.accepted();}else{
+            accepted_packets(result.accepted);
+            MISSED.fetch_add(1,Ordering::Relaxed);
+        }
+    }
+    result
 }
 
 // Linux descriptor storage is independent of the packet/plan owners.
@@ -3924,6 +4105,15 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
     kinds:Option<BatchKinds>,boundaries:u64,bank:&mut TxDescriptors,template:bool,
     sources:Option<&scatter::InlineSources>,fused:bool)->(usize,usize){
+    submit_descriptors::<MIXED,T,REARM>(sock,q,scratch,shared_gso,kinds,boundaries,bank,template,sources,fused,None)
+}
+// A queued sender can request one nonblocking syscall. Its caller owns
+// retry scheduling, so no failed suffix is consumed by the inline loop.
+#[cfg(target_os="linux")]
+fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
+    sock:&UdpSocket,q:&[T],scratch:&mut ScatterScratch,shared_gso:bool,
+    kinds:Option<BatchKinds>,boundaries:u64,bank:&mut TxDescriptors,template:bool,
+    sources:Option<&scatter::InlineSources>,fused:bool,attempt:Option<&mut Result<usize,i32>>)->(usize,usize){
     use std::{mem::size_of, os::fd::AsRawFd, ptr};
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
@@ -3937,13 +4127,10 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
         addrs,
         iovs,cmsgs,shared_control,msgs,control_ready,shared_ready,
     }=bank;
-    let mut batch_stride=None;
-    let common_stride=q.iter().map(|o|o.as_ref()).filter(|o|o.segment_count()>1).all(|o|{
-        let stride=o.gso_stride();
-        if batch_stride.is_some_and(|old|old!=stride){false}
-        else{batch_stride=Some(stride);true}
-    });
-    let shared_gso=shared_gso&&common_stride;
+    // Pin the first offload stride to shared storage for this syscall.
+    // Other strides get independent controls. No prescan of a full batch
+    // or rewrite of a control already referenced by an earlier row.
+    let mut shared_stride=None;
     let shared_ptr=shared_control.as_mut_ptr();
     let mut shared_len:libc::size_t=0;
     // The normal contiguous batch keeps its original stack iovecs. For
@@ -4100,7 +4287,9 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
             // Linux ancillary headers require alignment; u64 backing words
             // supply it on our Linux targets. The initialized storage is
             // large enough for the header and the u16 GSO segment size.
-            if shared_gso&&shared_len!=0 {
+            let stride=o.gso_stride();
+            let share=shared_gso&&shared_stride.is_none_or(|v|v==stride);
+            if share&&shared_len!=0 {
                 // Linux reads ancillary data for sendmsg/sendmmsg. It
                 // does not write the user control buffer. All GSO
                 // messages here use the same constant segment size.
@@ -4110,14 +4299,14 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 unsafe {
                     let space = libc::CMSG_SPACE(2) as usize;
                     assert!(space <= size_of::<[u64; 4]>());
-                    let storage=if shared_gso{shared_ptr}else{cmsgs[i].as_mut_ptr()};
+                    let storage=if share{shared_ptr}else{cmsgs[i].as_mut_ptr()};
                     h.msg_control=storage.cast();
                     h.msg_controllen=space as _;
                     // sendmmsg reads (never writes) ancillary bytes.
                     // Cached storage contains only the constant
                     // UDP_SEGMENT header and segment size, no pointers.
                     let bit=1u64<<i;
-                    let initialized=REARM&&template&&if shared_gso{*shared_ready}else{*control_ready&bit!=0};
+                    let initialized=REARM&&template&&if share{*shared_ready}else{*control_ready&bit!=0};
                     if !initialized{
                         storage.write([0;4]);
                         let c = libc::CMSG_FIRSTHDR(&*h);
@@ -4126,57 +4315,69 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                         (*c).cmsg_type=UDP_SEGMENT;
                         (*c).cmsg_len=libc::CMSG_LEN(2) as _;
                         if REARM&&template{
-                            if shared_gso{*shared_ready=true;}else{*control_ready|=bit;}
+                            if share{*shared_ready=true;}else{*control_ready|=bit;}
                         }
                     }
                     let c=libc::CMSG_FIRSTHDR(&*h);
                     assert!(!c.is_null());
-                    ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,o.gso_stride() as u16);
-                    if shared_gso{shared_len=space as _;}
+                    ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,stride as u16);
+                    if share{shared_stride=Some(stride);shared_len=space as _;}
                 }
             }
         }
     }
+    if let Some(outcome)=attempt{
+        // SAFETY: identical descriptor preparation and lifetimes to the
+        // synchronous loop. The kernel consumes only the accepted prefix.
+        let n=unsafe{libc::sendmmsg(sock.as_raw_fd(),msgs.as_mut_ptr().cast(),q.len() as u32,libc::MSG_DONTWAIT)};
+        *outcome=if n<0{Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))}
+            else{Ok(n as usize)};
+        return (0,0)
+    }
     let (mut done, mut bytes, mut dropped) = (0usize, 0usize, 0usize);
+    let mut retries=0;
     while done < q.len() {
+        let requested=q.len()-done;
         // SAFETY: every descriptor in this slice is initialized and points
         // to live address, iovec, optional ancillary data and packet storage.
         // sendmmsg is synchronous; it cannot retain these pointers.
         let r = unsafe {
             libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr().add(done).cast(),
-                (q.len() - done) as u32, 0)
+                requested as u32, 0)
         };
         if r <= 0 {
             if r<0 {
                 let err=std::io::Error::last_os_error();
-                if err.kind()==ErrorKind::Interrupted{continue;}
+                port_queue::attempt(q[done].as_ref().socket_index(),requested,
+                    Err(err.raw_os_error().unwrap_or(libc::EIO)));
+                if err.kind()==ErrorKind::Interrupted&&retries<4{retries+=1;continue;}
                 // sendmmsg with zero progress cannot have sent the
                 // failing message. On a layout-specific rejection, retry
                 // only that message with its ordinary 1,400-byte layout.
-                // EAGAIN and other errors keep the original drop policy.
-                if matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
-                    let row=q[done].as_ref();
-                    if let PacketBuf::OwnStride{bytes:source,stride}=&row.buf{
-                        let payload=expand_gso_stride(source.clone(),row.segment_count(),*stride);
-                        let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
-                        let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
-                            &mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()),None);
-                        if d==0{bytes+=b;done+=1;continue;}
-                    }
-                    if MIXED{
-                        if let Some(payload)=row.buf.materialize_scatter(sources,row.segment_count()) {
-                            let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
-                            // Contiguous retry cannot require scatter
-                            // descriptors or reborrow the TLS vector.
-                            let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
-                                &mut ScatterScratch::default(),shared_gso,
-                                kinds.map(|_|BatchKinds::default()),None);
-                            if d==0{bytes+=b;done+=1;continue;}
-                        }
-                    }
+                if (err.kind()==ErrorKind::WouldBlock || err.raw_os_error()==Some(libc::ENOBUFS))&&retries<4{
+                    retries+=1;std::thread::yield_now();continue
                 }
+                let row=q[done].as_ref();
+                if unsupported_gso(err.raw_os_error().unwrap_or(0),row.segment_count()){
+                    let result=retry_plain(row,sources,|data|{
+                        let one=Out::new(row.socket_index(),row.addr,PacketBuf::Own(data.to_vec()),1);
+                        let (lost,n)=send_chunk_with_in(sock,std::slice::from_ref(&one),
+                            &mut ScatterScratch::default(),false,None,None);
+                        debug_assert!(lost!=0||n==data.len());
+                        lost==0
+                    });
+                    // This descriptor has now been resolved once. Never
+                    // fall through and charge its already accepted prefix.
+                    debug_assert_eq!(result.accepted+result.drops,row.segment_count());
+                    WIDENED.with(|v|v.set(v.get().saturating_add(result.extra)));
+                    bytes+=result.bytes;dropped+=result.drops;
+                    done+=1;retries=0;continue
+                }
+            }else{
+                port_queue::attempt(q[done].as_ref().socket_index(),requested,Ok(0));
+                if retries<4{retries+=1;std::thread::yield_now();continue}
             }
-            if boundaries!=0{
+            if boundaries!=0&&q[done].as_ref().receipt.is_none(){
                 // Preserve the old per-batch failure scope. A failed
                 // message drops only the remainder of its ORIGINAL
                 // batch. Later original batches still get an attempt.
@@ -4185,10 +4386,23 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 dropped+=q[done..end].iter().map(|o|o.as_ref().segment_count()).sum::<usize>();
                 done=end;continue;
             }
+            // One tracked client cannot discard a healthy suffix.
+            // Independent auxiliary batches belong to a single flight.
+            let row=q[done].as_ref();
+            if let Some(receipt)=&row.receipt{
+                if matches!(receipt,Receipt::Group(f,_) if f.aux>0){break}
+                if matches!(receipt,Receipt::Single(..)){MISSED.fetch_add(1,Ordering::Relaxed);}
+                dropped+=row.segment_count();done+=1;retries=0;continue
+            }
             break;
         }
-        for m in &msgs[done..done + r as usize] {
-            bytes += unsafe { m.assume_init_ref() }.msg_len as usize;
+        if (r as usize)<requested{
+            port_queue::attempt(q[done].as_ref().socket_index(),requested,Ok(r as usize));
+        }
+        retries=0;
+        for i in done..done + r as usize {
+            q[i].as_ref().accepted();
+            bytes += unsafe { msgs[i].assume_init_ref() }.msg_len as usize;
         }
         done += r as usize;
     }
@@ -4199,6 +4413,95 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
 mod send_batch_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn offload_rejection_commits_exact_plain_prefix(){
+        let addr=test_send_address("127.0.0.1:7000".parse().unwrap());
+        let rows=Arc::new(vec![[17u8;13];300]);
+        let mut tail=[0u8;21];tail[0]=19;tail[2]=tide::proto::S_TICK_END;
+        let runs=[0..300];
+        for code in [libc::EINVAL,libc::EMSGSIZE,libc::EOPNOTSUPP,libc::ENOPROTOOPT]{
+            assert!(unsupported_gso(code,3));assert!(!unsupported_gso(code,1));
+            for scatter in [false,true]{for cut in 0..=3{
+                let s=delivery_tests::session();
+                let layout=scatter::Layout::new_optimized(300,&runs,&tail).unwrap();
+                let plan=scatter::Plan::from_layout((42,1,99,1),layout);
+                let owned=scatter::OwnedPlan::new(plan,&rows,&runs,&tail);
+                let buf=if scatter{PacketBuf::Scatter(Box::new(owned))}
+                    else{PacketBuf::OwnStride{bytes:owned.materialize(),stride:layout.stride()}};
+                let r=flight(&s,99,0,3,SequenceIndex::default());
+                let row=Out::new(0,addr,buf,3).tracked(r.clone());
+                let mut offset=0;
+                let result=retry_plain(&row,None,|bytes|{
+                    assert_eq!(parse_data(bytes).unwrap().seg as usize,offset);
+                    if offset==cut{return false}
+                    offset+=1;true
+                });
+                let bytes=[0,1400,2800,4021][cut];
+                assert_eq!(result.accepted,cut);
+                assert_eq!(result.bytes,bytes);
+                assert_eq!(result.drops,3-cut);
+                let offered=port_queue::offered_bytes(std::slice::from_ref(&row),result.drops,result.bytes,result.extra);
+                assert_eq!(offered,4021);
+                assert_eq!(offered-result.bytes,[4021,2621,1221,0][cut]);
+                assert!(r.ready(cut));
+                assert_eq!(s.snapshot.load(Ordering::Acquire),if cut==3{99}else{0});
+            }}
+        }
+        assert!(!unsupported_gso(libc::EAGAIN,3));
+    }
+
+    #[test]
+    fn flight_failure_is_local_at_every_descriptor_boundary(){
+        let addr=test_send_address("127.0.0.1:7000".parse().unwrap());
+        for rows in [4201usize,20000]{
+            let total=Size::new().finish(rows,21);
+            let parts=total.div_ceil(MAX_SEGS);
+            for budget in [0,262144]{for start in 0..BATCH{for fail in 0..parts{
+                let bad=delivery_tests::session();
+                let receipt=flight(&bad,55,0,total,SequenceIndex::default());
+                let mut queue=Vec::new();
+                let mut seen=vec![0u8;start+63];
+                let mut accepted=Vec::new();
+                let mut lost=0;
+                let mut used=0;
+                let mut flush=|q:&mut Vec<Out>|{
+                    let (d,_)=walk_inline(q,|batch|{
+                        let mut dropped=0;
+                        for row in batch{
+                            if let Some(Receipt::Group(_,pos))=&row.receipt{
+                                assert_eq!(batch.len(),1);
+                                if *pos==fail*MAX_SEGS{dropped+=row.segment_count();continue}
+                                accepted.push(*pos);
+                                row.accepted();
+                            }else{seen[row.buf.bytes()[0] as usize]+=1;}
+                        }
+                        (dropped,0)
+                    });
+                    lost+=d;q.clear();
+                };
+                for i in 0..start+parts+63{
+                    let row=if (start..start+parts).contains(&i){
+                        let pos=(i-start)*MAX_SEGS;
+                        let n=(total-pos).min(MAX_SEGS);
+                        Out::new(0,addr,PacketBuf::Own(vec![0;n*DGRAM_MAX]),n).tracked(receipt.offset(pos))
+                    }else{
+                        let id=if i<start{i}else{i-parts};
+                        Out::new(0,addr,PacketBuf::Own(vec![id as u8;42]),1)
+                    };
+                    if queue.len()==BATCH||batch_would_exceed(queue.len(),used,row.batch_bytes(),budget){
+                        flush(&mut queue);used=0;
+                    }
+                    used+=row.batch_bytes();queue.push(row);
+                }
+                flush(&mut queue);drop(flush);
+                assert!(seen.iter().all(|&n|n==1));
+                assert_eq!(accepted,(0..fail).map(|i|i*MAX_SEGS).collect::<Vec<_>>());
+                assert_eq!(lost,total-fail*MAX_SEGS);
+                assert_eq!(bad.snapshot.load(Ordering::Acquire),0);
+            }}}
+        }
+    }
 
     fn loopback_batch(tx: UdpSocket, rx: UdpSocket) {
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -4368,7 +4671,7 @@ mod send_batch_tests {
             assert!(std::panic::catch_unwind(||Out::new(65536,addr,PacketBuf::Own(Vec::new()),1)).is_err());
             assert!(std::panic::catch_unwind(||Out::new(0,addr,PacketBuf::Own(Vec::new()),256)).is_err());
             #[allow(dead_code)]
-            struct ReferenceOut{sock:usize,addr:SendAddress,buf:PacketBuf,segs:usize}
+            struct ReferenceOut{receipt:Option<Receipt>,sock:usize,addr:SendAddress,buf:PacketBuf,segs:usize}
             assert!(std::mem::size_of::<Out>()<=std::mem::size_of::<ReferenceOut>());
         }
         #[cfg(not(feature="udp-compact-out"))]
@@ -4540,6 +4843,48 @@ mod send_batch_tests {
     }
 
     #[test]
+    fn mixed_gso_strides_share_only_matching_controls() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr = test_send_address(rx.local_addr().unwrap());
+        let mut bank = TxDescriptors::new(true);
+        let mut scratch = ScatterScratch::default();
+        let mut packet = [0; DGRAM_MAX];
+        // Reuse all descriptor slots with a different shared stride every turn.
+        for (a, b) in [(1400,1395), (1395,1400), (1390,1395)] {
+            let q: Vec<_> = [a, b, 0, a, b].into_iter().enumerate().map(|(i,stride)| {
+                let bytes = vec![i as u8 + 1; stride * 2 + 17];
+                if stride == 0 {
+                    Out::new(0,addr,PacketBuf::Own(bytes),1)
+                } else {
+                    Out::new(0,addr,PacketBuf::OwnStride{bytes,stride},3)
+                }
+            }).collect();
+            let mut outcome = Ok(0);
+            submit_descriptors::<false,_,true>(&tx,&q,&mut scratch,true,None,0,
+                &mut bank,true,None,false,Some(&mut outcome));
+            // SAFETY: bank initialization and submission initialized these rows.
+            let control = |i:usize| unsafe { bank.msgs[i].assume_init_ref() }.msg_hdr.msg_control;
+            assert_eq!(control(0),control(3));
+            assert_ne!(control(0),control(1));
+            assert_ne!(control(0),control(4));
+            assert!(control(2).is_null());
+            if let Err(code) = outcome {
+                assert!(unsupported_gso(code,3));
+                continue;
+            }
+            assert_eq!(outcome, Ok(q.len()));
+            for row in &q {
+                for expected in row.buf.bytes().chunks(row.gso_stride()) {
+                    let n = rx.recv(&mut packet).unwrap();
+                    assert_eq!(&packet[..n], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shared_gso_control_matches_independent_control_on_loopback(){
         // Some CI kernels do not support UDP_SEGMENT. Probe the
         // reference first; if it succeeds, require byte-for-byte parity.
@@ -4628,56 +4973,102 @@ mod send_batch_tests {
 fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let (mut dropped, mut bytes) = (0, 0);
     for o in q {
-        for d in o.buf.bytes().chunks(DGRAM_MAX) {
-            match sock.send_to(d, o.addr) {
-                Ok(n) => bytes += n,
-                Err(_) => dropped += 1,
+        if o.receipt.as_ref().is_some_and(|r|!r.ready(0)){dropped+=o.segment_count();continue}
+        let mut all=true;
+        for (pos,d) in o.buf.bytes().chunks(DGRAM_MAX).enumerate(){
+            let mut retry=0;
+            loop{
+                match sock.send_to(d,o.addr){
+                    Ok(n) if n==d.len()=>{
+                        bytes+=n;
+                        if let Some(r@Receipt::Group(..))=&o.receipt{r.accept(pos,1);}
+                        break
+                    }
+                    Err(e) if retry<4&&matches!(e.kind(),ErrorKind::WouldBlock|ErrorKind::Interrupted)=>{
+                        retry+=1;std::thread::yield_now();
+                    }
+                    _=>{
+                        if matches!(&o.receipt,Some(Receipt::Single(..))){accepted_packets(pos);}
+                        all=false;dropped+=o.segment_count()-pos;break
+                    }
+                }
             }
+            if !all{break}
         }
+        if all&&matches!(&o.receipt,Some(Receipt::Single(..))){o.accepted();}
     }
     (dropped, bytes)
 }
 
-/// Packs one client's tick into DGRAM_MAX-byte segments of one buffer.
-struct SelectionCursor<'a>{
-    items:&'a[crate::view::StateSelection],
-    index:usize,
-    mask:Option<u64>,
-    pending:Option<std::ops::Range<usize>>,
+// Survey snapshots are already in wire order. Keep a partial span or
+// bitmask across datagram boundaries instead of expanding it into runs.
+struct SelectionCursor<'a> {
+    items: std::slice::Iter<'a, crate::view::StateSelection>,
+    current: crate::view::StateSelection,
 }
-impl<'a> SelectionCursor<'a>{
-    fn new(items:&'a[crate::view::StateSelection])->Self{
-        Self{items,index:0,mask:None,pending:None}
+impl<'a> SelectionCursor<'a> {
+    #[inline]
+    fn new(items: &'a [crate::view::StateSelection]) -> Self {
+        Self { items: items.iter(), current: Default::default() }
     }
-    fn next_run(&mut self)->Option<std::ops::Range<usize>>{
-        loop{
-            let item=*self.items.get(self.index)?;
-            if item.bits==0{
-                self.index+=1;
-                if item.base<item.end{return Some(item.base..item.end);}
-                continue;
+
+    // One capacity check for the whole STATE payload. The frame count
+    // bounds every destination slice, even if a survey count is wrong.
+    #[inline]
+    fn append(&mut self, buf: &mut Vec<u8>, records: &[[u8; 13]], count: usize) {
+        assert!(count <= STATE_RECORDS_PER_DGRAM);
+        let bytes = count * 13;
+        let start = buf.len();
+        buf.reserve(bytes);
+        let (mut dst, _) = buf.spare_capacity_mut()[..bytes].as_chunks_mut::<13>();
+        while !dst.is_empty() {
+            let item = &mut self.current;
+            while item.base == item.end {
+                *item = *self.items.next().expect("selection population count");
             }
-            let bits=self.mask.unwrap_or(item.bits);
-            let first=bits.trailing_zeros() as usize;
-            let len=(bits>>first).trailing_ones() as usize;
-            let start=item.base+first;
-            let end=(start+len).min(item.end);
-            let stop=first+len;
-            let remaining=if stop==64{0}else{bits&(u64::MAX<<stop)};
-            if remaining==0{self.mask=None;self.index+=1;}else{self.mask=Some(remaining);}
-            return Some(start..end);
+            let (row, n) = if item.bits == 0 {
+                let row = item.base;
+                let n = (item.end - row).min(dst.len());
+                item.base += n;
+                (row, n)
+            } else {
+                let mut bits = item.bits;
+                // When the word contains no eight consecutive rows, copy
+                // selected records directly with fixed-width loads. Long
+                // runs below still use a single bulk copy per span.
+                let pairs = bits & (bits >> 1);
+                let quads = pairs & (pairs >> 2);
+                if quads & (quads >> 4) == 0 {
+                    let rows = &records[item.base..item.end];
+                    while bits != 0 && !dst.is_empty() {
+                        dst[0].write_copy_of_slice(&rows[bits.trailing_zeros() as usize]);
+                        dst = &mut dst[1..];
+                        bits &= bits - 1;
+                    }
+                    item.bits = bits;
+                    if bits == 0 { item.base = item.end; }
+                    continue;
+                }
+                let first = bits.trailing_zeros();
+                let row = item.base + first as usize;
+                let n = ((bits >> first).trailing_ones() as usize).min(dst.len());
+                assert!(row + n <= item.end, "mask outside selection");
+                let stop = first + n as u32;
+                item.bits = bits.checked_shr(stop).unwrap_or(0);
+                item.base = if item.bits == 0 { item.end } else { row + n };
+                (row, n)
+            };
+            let (span, rest) = dst.split_at_mut(n);
+            span.as_flattened_mut().write_copy_of_slice(records[row..row+n].as_flattened());
+            dst = rest;
         }
-    }
-    fn take(&mut self,limit:usize)->Option<std::ops::Range<usize>>{
-        if self.pending.is_none(){self.pending=self.next_run();}
-        let run=self.pending.as_mut()?;
-        let end=(run.start+limit).min(run.end);
-        let selected=run.start..end;
-        run.start=end;
-        if run.is_empty(){self.pending=None;}
-        Some(selected)
+        // SAFETY: every row of the reserved prefix was initialized before
+        // advancing dst. No reference into the buffer survives this call.
+        unsafe { buf.set_len(start + bytes); }
     }
 }
+
+/// Packs one client's tick into DGRAM_MAX-byte segments of one buffer.
 struct Packer {
     buf: Vec<u8>,
     start: usize, // where the current datagram begins
@@ -4708,6 +5099,7 @@ impl Packer {
         p
     }
     fn open(&mut self) {
+        assert!(self.segs<255,"DATA segment index overflow");
         self.start = self.buf.len();
         self.header[17] = self.segs as u8;
         self.nrel_at = self.start + DATA_HDR - 2;
@@ -4728,6 +5120,7 @@ impl Packer {
         self.open();
     }
     fn rel(&mut self, seq: u32, body: &[u8]) {
+        assert!(body.len()<=DGRAM_MAX-DATA_HDR-REL_HDR);
         if REL_HDR + body.len() > self.room() && self.has_content() {
             self.next();
         }
@@ -4796,16 +5189,10 @@ impl Packer {
             header[..2].copy_from_slice(&(7+13*count as u16).to_le_bytes());
             header[7..9].copy_from_slice(&(count as u16).to_le_bytes());
             self.buf.extend_from_slice(&header);
-            let mut left=count;
-            while left!=0{
-                let run=cursor.take(left).expect("selection population count");
-                let run_len=run.len();
-                self.buf.extend_from_slice(records[run].as_flattened());
-                left-=run_len;
-            }
+            cursor.append(&mut self.buf,records,count);
             remaining-=count;
         }
-        debug_assert!(cursor.take(1).is_none());
+        debug_assert!(cursor.current.base==cursor.current.end&&cursor.items.all(|r|r.base==r.end));
     }
     // Monomorphize both paths: the backend selection is outside the
     // frame/span loops, not a branch on every copied record.
@@ -4980,8 +5367,7 @@ impl Packer {
             h[3..7].copy_from_slice(&tick.to_le_bytes());
             h[7..9].copy_from_slice(&(count as u16).to_le_bytes());
             self.buf.extend_from_slice(&h);
-            crate::view::StateSelection::for_each_run(selection,|run|
-                self.buf.extend_from_slice(records[run].as_flattened()));
+            SelectionCursor::new(selection).append(&mut self.buf,records,count);
         }
         self.buf.extend_from_slice(tail);
         debug_assert_eq!(self.buf.len(),DATA_HDR+frame+tail.len());
@@ -5098,11 +5484,13 @@ impl Packer {
         self.finish()
     }
 
-    fn finish(mut self) -> (Vec<u8>, usize) {
+    fn finish(self) -> (Vec<u8>, usize) {self.finish_from(0)}
+    fn finish_from(mut self,base:usize) -> (Vec<u8>, usize) {
         set_nrel(&mut self.buf, self.nrel_at, self.n);
+        assert!((1..=255).contains(&self.segs),"invalid DATA segment count");
         // now we know how many datagrams this tick took
         for k in 0..self.segs {
-            self.buf[k * DGRAM_MAX + NSEG_AT] = self.segs as u8;
+            self.buf[base + k * DGRAM_MAX + NSEG_AT] = self.segs as u8;
         }
         (self.buf, self.segs)
     }
@@ -5122,19 +5510,63 @@ pub(crate) fn prepare_queued_snapshot(records:&mut crate::view::WireRows)->Optio
     None
 }
 
+/// The survey leaves the reusable range list empty. Preserve an existing
+/// list from the other visibility modes, which can also provide a selection.
+#[inline]
+fn prepare_state_runs<'a>(
+    runs: &mut Vec<std::ops::Range<usize>>,
+    selection: Option<&'a [crate::view::StateSelection]>,
+    direct: bool,
+) -> Option<&'a [crate::view::StateSelection]> {
+    if !runs.is_empty() { return None; }
+    let items = selection?;
+    if direct { return Some(items); }
+    crate::view::StateSelection::expand(items, runs);
+    None
+}
+
+#[test]
+fn deferred_pack_dispatch_preserves_spans_masks_and_existing_runs() {
+    use crate::view::StateSelection as Item;
+    let items = [
+        Item { base: 2, end: 63, bits: 0 },
+        Item { base: 63, end: 72, bits: 0 },
+        Item { base: 72, end: 136, bits: 0x5555_5555_5555_5555 },
+    ];
+    let mut runs = Vec::with_capacity(40);
+    let allocated = runs.as_ptr();
+    let selected = prepare_state_runs(&mut runs, Some(&items), true).unwrap();
+    assert!(std::ptr::eq(selected, &items[..]));
+    assert!(runs.is_empty());
+    assert!(prepare_state_runs(&mut runs, Some(&items), false).is_none());
+    let mut expected = vec![2..73];
+    expected.extend((74..136).step_by(2).map(|i| i..i+1));
+    assert_eq!(runs, expected);
+    assert_eq!(runs.as_ptr(), allocated);
+    for direct in [false, true] {
+        assert!(prepare_state_runs(&mut runs, Some(&items), direct).is_none());
+        assert_eq!(runs, expected);
+    }
+    runs.clear();
+    assert!(prepare_state_runs(&mut runs, None, true).is_none());
+    assert!(runs.is_empty());
+}
+
 /// Queue one tick's output for a client and send it: reliable messages
 /// (`events`, the shared broadcast chunks, `rel`) are added to the client's
 /// resend queue, then everything due goes out with the unreliable snapshot.
 /// Returns the bytes queued.
 pub(crate) fn send_tick(
-    s: &Session,
+    s: &Arc<Session>,
+    traffic:&mut WireCost,
     quiet: &mut QuietTx,
     events: &mut Vec<u8>,
-    bcast: &[Arc<Vec<u8>>],
+    visibility:Visibility,
+    bcast: &Broadcast,
     rel: &[u8],
     unrel: &[u8],
     records: &[[u8; 13]],
-    runs: &[std::ops::Range<usize>],
+    runs: &mut Vec<std::ops::Range<usize>>,
     selection:Option<&[crate::view::StateSelection]>,
     selection_direct:bool,
     state_count_hint:Option<usize>,
@@ -5144,10 +5576,12 @@ pub(crate) fn send_tick(
     stats: &NetStats,
 ) -> u64 {
     let options=tuning();
+    // OnceLock sender configuration is fixed before the first tick.
+    let inline=inline_fanout_available();
     #[cfg(target_os="linux")]
-    let inline_owners=options.inline_owner_bank&&async_senders()==0;
+    let inline_owners=options.inline_owner_bank&&inline;
     #[cfg(target_os="linux")]
-    let inline_bodies=options.inline_body_bank&&async_senders()==0;
+    let inline_bodies=options.inline_body_bank&&inline;
     let sampled = options.fanout_counters && tick % 101 == 0 && s.id % 64 == (tick / 101) % 64;
     let split=options.split_reliable;
     // The count is needed for exact STATE header packing anyway. Compute
@@ -5157,10 +5591,14 @@ pub(crate) fn send_tick(
     // event, any changed ACK for a nonempty queue, a reached deadline,
     // or a missed tick restores the locked authoritative path.
     let quiet_mode=if split{options.quiet_tx}else{QuietMode::Off};
-    let cached=if quiet_mode!=QuietMode::Off&&events.is_empty()&&bcast.is_empty()&&rel.is_empty(){
+    let measure=options.fanout_counters&&tick%101==0;
+    let cached=if !measure&&!quiet.pending_control&&quiet_mode!=QuietMode::Off&&events.is_empty()&&!visibility.failed&&visibility.bytes==0&&!bcast.present&&rel.is_empty(){
         quiet.resume(tick,||s.mailbox.rx.peer_ack.load(Ordering::Acquire))
     }else{None};
-    let (mut st,skip,mut next_wait,hdr,observed_ack)=if let Some(next)=cached{
+    let mut ticket=quiet.control_ticket(bcast,visibility.priority);
+    let mut packet_storage=Lease::default();
+    let mut hold=false;
+    let (mut st,skip,next_wait,hdr,observed_ack)=if let Some(next)=cached{
         // The reliable frontier was already published by the last
         // locked tick. A current recv_next is still required on EVERY
         // DATA header. No state/packet delivery is skipped.
@@ -5168,7 +5606,10 @@ pub(crate) fn send_tick(
             (s.id,s.mailbox.rx.recv_next.load(Ordering::Acquire),tick,next),None)
     }else{
         if quiet_mode!=QuietMode::Off{quiet.invalidate();}
+        // Retire ACKs even on pressure. Never report a failed process
+        // allocation as a per-peer backlog or acknowledgement fault.
         let mut st=s.st.lock().unwrap();
+        if s.kill.load(Ordering::Acquire){return 0}
         let observed_ack=if split&&(!options.ack_owner||!st.out.is_empty()){
             let ack=s.mailbox.rx.peer_ack.load(Ordering::Acquire);
             st.acknowledge_mode(ack,options.ack_clear);
@@ -5178,76 +5619,172 @@ pub(crate) fn send_tick(
         let remaining=if options.resend_hint{st.resend.remaining(tick)}else{0};
         let skip=if remaining>0{old_len}else{0};
         let next_wait=if skip>0{remaining}else{RESEND_TICKS};
-        let add = |st: &mut SessState, body: Body| {
-            st.out_bytes += body.bytes().len();
-            let seq = st.next_seq;
-            st.next_seq += 1;
-            st.out.push_back(RelOut {
-                seq,
-                body,
-                sent_tick: NEVER,
-            });
+        let front=st.out.front_seq().unwrap_or(st.next_seq);
+        let submitted=st.submitted_next;
+        if !st.burst.check(tick,front,submitted){
+            STALLED_ACK.fetch_add(1,Ordering::Relaxed);
+            stats.slow_kicks.fetch_add(1,Ordering::Relaxed);
+            drop(st);s.request_kill();return 0
+        }
+        let pending=st.waiting.iter().flat_map(|w|w.parts.iter())
+            .fold(st.out_bytes,|n,b|n.saturating_add(b.bytes().len()));
+        let raw=events.len()+FRAME_BYTES*(usize::from(quiet.fixed.is_some())+usize::from(bcast.present));
+        if pending.saturating_add(raw)>HARD_LIMIT{drop(st);s.slow_peer(stats);return 0}
+        let mut incomplete=visibility.failed;
+        let staged_visibility=visibility.bytes!=0;
+        let visibility=if incomplete{Visibility::default()}else{visibility};
+        let mut parts=prepare_parts(events,visibility,bcast,rel,options,&mut ticket,quiet);
+        if parts.is_none()&&staged_visibility&&(bcast.present||quiet.pending_control||quiet.fixed.is_some()){
+            incomplete=true;
+            parts=prepare_parts(events,Visibility::default(),bcast,rel,options,&mut ticket,quiet);
+        }
+        let item=if let Some((parts,events,stage))=parts{
+            Waiting{parts,events,stage,prefix:quiet.prefix}
+        }else{
+            // No input was moved. Keep it ahead of future events and
+            // re-survey rather than publish STATE with missing INFO.
+            if bcast.present{quiet.defer_control(events,&bcast.frame);}
+            traffic.retain=true;
+            Waiting{parts:Vec::new(),events:0,stage:Lease::default(),prefix:0}
         };
-        event_chunks(events,options.rel_body,options.event_move,|body|add(&mut st,body));
-        for b in bcast {
-            add(&mut st, Body::Shared(b.clone()));
-        }
-        body_chunks(rel,options.rel_body,|body|add(&mut st,body));
-        if st.out_bytes > MAX_BACKLOG {
-            // the client stopped acking: drop it
-            st.resend.wait=0;
-            stats.slow_kicks.fetch_add(1, Ordering::Relaxed);
-            s.request_kill();
-            return 0;
-        }
+        traffic.rebase=incomplete||(traffic.retain&&staged_visibility);
+        hold=match st.submit_ordered(item,tick,&mut ticket){
+            Ok(drained)=>!drained||traffic.rebase||traffic.retain,
+            Err(AdmitError::PeerLimit)=>{drop(st);s.slow_peer(stats);return 0}
+            Err(AdmitError::Storage)=>true,
+        };
+        quiet.pending_control=traffic.retain||quiet.fixed.is_some()||!st.waiting.is_empty();
         let recv_next=if split{s.mailbox.rx.recv_next.load(Ordering::Acquire)}else{st.rx.next};
-        let hdr=(s.id,recv_next,tick,st.next_seq);
+        let hdr=(s.id,recv_next,tick,st.submitted_next);
         (Some(st),skip,next_wait,hdr,observed_ack)
     };
     #[cfg(not(target_os="linux"))]
     let _=queued_snapshot;
-    let single_capacity=DGRAM_MAX.saturating_sub(DATA_HDR+9+unrel.len())/13;
-    if options.single_pack&&state_count<=single_capacity{
-        let deadline=st.as_ref().map_or(Some(next_wait),|st|
-            st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                .map(|wait|wait.min(next_wait)));
-        if let Some(wait)=deadline{
-            let packet=TX.with(|tx|{
-                let tx=&mut *tx.borrow_mut();
-                let mut pk=Packer::new(tx.buf(s.sock,if options.size_classes{DGRAM_MAX}else{0}),hdr);
-                let single=if let Some(items)=selection{
-                    pk.single_state_selection(records,items,tick,state_count,unrel)
-                }else{pk.single_state_tail(records,runs,tick,state_count,unrel)};
-                if single{Some(pk.buf)}
-                else{tx.recycle(pk.buf);None}
-            });
-            if let Some(buf)=packet{
-                if let Some(st)=st.as_mut(){
-                    if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                    if options.resend_hint{st.resend.record(tick,wait);}
-                    quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
+    #[cfg(target_os="linux")]
+    let queued=port_queue::active();
+    #[cfg(not(target_os="linux"))]
+    let queued=false;
+    if hold{
+        quiet.invalidate();
+        return stream_pressure(s,st,tick,hdr,stats,traffic,records,runs,selection,state_count,unrel,false)
+    }
+    let quiet_wait=st.as_ref().map_or(Some(next_wait),|state|
+        state.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
+            .map(|wait|wait.min(next_wait)));
+    let mut layout=Size::new();
+    if quiet_wait.is_none(){
+        if let Some(state)=st.as_ref(){
+            for (_,sent,body) in state.out.iter().skip(skip){
+                if !rel_quiet(sent,tick){
+                    let len=body.bytes().len();
+                    layout.reliable(len);
+                    if sent==NEVER{traffic.new+=len;}else{traffic.retry+=len;}
+                    traffic.frames+=REL_HDR;
                 }
-                let total=buf.len() as u64;
-                drop(st);
-                TX.with(|tx|tx.borrow_mut().push(s.sock,
-                    Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),1),stats));
-                if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=single_state state_records={state_count} datagrams=1 contiguous_bytes_written={total}",s.id);}
-                return total;
             }
         }
     }
-    let mut expanded_runs=Vec::new();
-    let direct_selection=selection.filter(|_|runs.is_empty()&&selection_direct);
-    let runs:&[std::ops::Range<usize>]=if runs.is_empty()&&direct_selection.is_none(){
-        if let Some(items)=selection{crate::view::StateSelection::expand(items,&mut expanded_runs);}
-        &expanded_runs
-    }else{runs};
-    // Both scatter candidates use the same immutable queue and skip
-    // prefix. Cache both success and rejection, but evaluate only if
-    // the packet geometry needs the predicate. Successful scans also
-    // compute the next safe resend deadline, avoiding future rescans.
+    let segments=layout.finish(state_count,unrel.len());
+    let overflow=segments>255;
+    let snapshot=if overflow{Size::new().finish(state_count,unrel.len())}else{segments};
+    let base=if overflow{Size::new()}else{layout};
+    let first=state_count.min(base.room.saturating_sub(9)/13);
+    traffic.frames+=9*(usize::from(first>0)+(state_count-first).div_ceil(STATE_RECORDS_PER_DGRAM));
+    traffic.datagrams=snapshot+if overflow&&traffic.new+traffic.retry!=0{layout.segments}else{0};
+    traffic.rows=state_count;
+    traffic.tail=unrel.len();
+    if let Some(state)=st.as_ref(){
+        traffic.backlog=state.out_bytes;
+        if measure{traffic.metadata=state.out.metadata()+state.burst.credit.capacity()*2;
+            traffic.allocation=state.out.allocation();}
+        if state.burst.since.is_some(){quiet.invalidate();}
+    }
+    if overflow{
+        OVERFLOW.fetch_add(1,Ordering::Relaxed);
+        if snapshot>255{
+            UNREPRESENTABLE.fetch_add(1,Ordering::Relaxed);
+            MISSED.fetch_add(1,Ordering::Relaxed);
+            traffic.missed_snapshot=true;
+            traffic.skipped=snapshot;
+            traffic.missing=snapshot*DATA_HDR+state_count*13+unrel.len()+9*state_count.div_ceil(STATE_RECORDS_PER_DGRAM);
+            #[cfg(target_os="linux")]
+            port_queue::capacity_failure(s.sock,tick,snapshot);
+        }
+    }
+    let write=|pk:&mut Packer,runs:&[std::ops::Range<usize>]|{
+        if let Some(items)=selection{pk.state_selected(records,items,tick,state_count);}
+        else{pk.state_counted(records,runs,tick,state_count,options.direct_pack);}
+        pk.unrel(unrel);
+    };
+    if quiet_wait.is_none()||overflow{
+        quiet.invalidate();
+        if let Some(state)=st.as_mut(){state.resend.wait=0;}
+        if overflow&&tick==0{
+            if snapshot<=255{MISSED.fetch_add(1,Ordering::Relaxed);}
+            traffic.missed_snapshot=true;
+            traffic.skipped=traffic.datagrams;
+            traffic.missing=traffic.logical();return 0
+        }
+        let stamp=s.snapshot.load(Ordering::Acquire);
+        // Charge the actual planned datagrams, the sequence index and
+        // allocation headers. A dense snapshot cannot consume the ticket
+        // needed to drain one control packet.
+        let entries=st.as_ref().map_or(0,|v|v.out.len()-skip);
+        let need=512+traffic.datagrams*1500+entries*32;
+        if !packet_storage.fund(need,&mut ticket){
+            return stream_pressure(s,st,tick,hdr,stats,traffic,records,runs,selection,state_count,unrel,true)
+        }
+        let plan=Prepared::encode(st.as_deref(),skip,hdr,stamp,overflow,snapshot<=255,snapshot,|pk|write(pk,runs));
+        debug_assert_eq!(plan.segments,if snapshot<=255{snapshot}else{0});
+        drop(st);
+        if sampled&&plan.segments!=0{
+            eprintln!("udp_pack_sample tick={tick} session={} path=reliable state_records={state_count} datagrams={} contiguous_bytes_written={}",
+                s.id,plan.aux.len()+plan.segments,plan.snapshot.len()+plan.aux.iter().map(Vec::len).sum::<usize>());
+        }
+        return plan.send(s,tick,queued,stats,packet_storage)
+    }
+    let wait=quiet_wait.unwrap();
+    if let Some(state)=st.as_mut(){
+        if options.resend_hint{state.resend.record(tick,wait);}
+        if state.burst.since.is_none(){quiet.record(quiet_mode,state,observed_ack,tick,options.resend_hint);}
+    }
+    drop(st);
     #[cfg(target_os="linux")]
-    let mut scatter_wait:Option<Option<u32>>=None;
+    if queued{
+        let receipt=if segments==1{Receipt::Single(s.clone(),tick)}else{flight(s,tick,0,segments,SequenceIndex::default())};
+        return port_queue::pack(receipt,s.sock,s.send_address(),segments,hdr,|pk|write(pk,runs))
+    }
+    let tracked=|buf,n|Out::new(s.sock,s.send_address(),buf,n).tracked(Receipt::Single(s.clone(),tick));
+    let single_capacity=DGRAM_MAX.saturating_sub(DATA_HDR+9+unrel.len())/13;
+    if options.single_pack&&state_count<=single_capacity{
+        let packet=TX.with(|tx|{
+            let tx=&mut *tx.borrow_mut();
+            let buf=if options.inline_local_pool&&options.size_classes&&inline{
+                tx.sizes.take_wire(1).unwrap_or_else(||Vec::with_capacity(DGRAM_MAX))
+            }else{tx.buf(s.sock,if options.size_classes{DGRAM_MAX}else{0})};
+            let mut pk=Packer::new(buf,hdr);
+            let single=if let Some(items)=selection{
+                pk.single_state_selection(records,items,tick,state_count,unrel)
+            }else{pk.single_state_tail(records,runs,tick,state_count,unrel)};
+            if !single{tx.recycle(pk.buf);return None}
+            let total=pk.buf.len() as u64;
+            tx.push(s.sock,tracked(PacketBuf::Own(pk.buf),1),stats);
+            Some(total)
+        });
+        if let Some(total)=packet{
+            if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=single_state state_records={state_count} datagrams=1 contiguous_bytes_written={total}",s.id);}
+            return total;
+        }
+    }
+    // Queued, reliable, pressure and single-packet output all read the
+    // survey selection directly. Only expand for the remaining run-based
+    // packers, retaining the View's allocation across worker migrations.
+    // Smaller snapshots cannot enter any scatter plan. Keep their
+    // original masks all the way to the contiguous packer too.
+    #[cfg(target_os="linux")]
+    let selection_direct=selection_direct||state_count<scatter::MIN_RECORDS;
+    let direct_selection=prepare_state_runs(runs,selection,selection_direct);
+    let runs=runs.as_slice();
     #[cfg(target_os="linux")]
     if direct_selection.is_none()&&options.grouped_scatter {
         if let Some(snapshot)=queued_snapshot{
@@ -5263,44 +5800,33 @@ pub(crate) fn send_tick(
             // and full-frame memo paths. All larger views and aligned
             // common prefixes can use this combined plan.
             if state_count>=scatter::MIN_RECORDS&&(prefix.is_some()||scatter::Layout::for_count(state_count,unrel).is_none()){
-                let deadline=*scatter_wait.get_or_insert_with(||{
-                    st.as_ref().map_or(Some(next_wait),|st|
-                        st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                            .map(|wait|wait.min(next_wait)))
-                });
-                if let Some(wait)=deadline{
-                    let mut groups=TX.with(|tx|std::mem::take(&mut tx.borrow_mut().grouped_scratch));
-                    if groups.prepare_optimized_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
-                        if let Some(st)=st.as_mut(){
-                            if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                            if options.resend_hint{st.resend.record(tick,wait);}
-                            quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
+                let mut groups=TX.with(|tx|std::mem::take(&mut tx.borrow_mut().grouped_scratch));
+                if groups.prepare_optimized_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
+
+                    let (wire,total)=(groups.wire,groups.total);
+                    TX.with(|tx|{
+                        let tx=&mut *tx.borrow_mut();
+                        let receipt=if groups.groups().len()==1{Receipt::Single(s.clone(),tick)}else{flight(s,tick,0,wire,SequenceIndex::default())};
+                        for group in groups.groups(){
+                            let runs=group.runs();
+                            let count=group.suffix_rows();
+                            let body=if count!=0&&options.shared_state==scatter::SharedStateMode::Scatter&&
+                                tx.shared_state.prepare(records,runs,tick,count){
+                                tx.shared_state.plan_source(runs,count,
+                                    inline_bodies.then_some(&mut tx.inline_sources.bodies))
+                            }else{None};
+                            let mut plan=tx.compact_plan(s.sock);
+                            plan.fill_group_in(hdr,group,groups.wire,snapshot,group.tail(groups.wire,unrel),
+                                prefix.map(|(owner,start,_)|(owner,start)),body,
+                                inline_owners.then_some(&mut tx.inline_sources));
+                            tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),group.layout.segs).tracked(receipt.offset(group.first)),stats);
                         }
-                        drop(st);
-                        let (wire,total)=(groups.wire,groups.total);
-                        TX.with(|tx|{
-                            let tx=&mut *tx.borrow_mut();
-                            for group in groups.groups(){
-                                let runs=group.runs();
-                                let count=group.suffix_rows();
-                                let body=if count!=0&&options.shared_state==scatter::SharedStateMode::Scatter&&
-                                    tx.shared_state.prepare(records,runs,tick,count){
-                                    tx.shared_state.plan_source(runs,count,
-                                        inline_bodies.then_some(&mut tx.inline_sources.bodies))
-                                }else{None};
-                                let mut plan=tx.compact_plan(s.sock);
-                                plan.fill_group_in(hdr,group,groups.wire,snapshot,group.tail(groups.wire,unrel),
-                                    prefix.map(|(owner,start,_)|(owner,start)),body,
-                                    inline_owners.then_some(&mut tx.inline_sources));
-                                tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),group.layout.segs),stats);
-                            }
-                            tx.grouped_scratch=groups;
-                        });
-                        if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=grouped_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,wire);}
-                        return total as u64;
-                    }
-                    TX.with(|tx|tx.borrow_mut().grouped_scratch=groups);
+                        tx.grouped_scratch=groups;
+                    });
+                    if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=grouped_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,wire);}
+                    return total as u64;
                 }
+                TX.with(|tx|tx.borrow_mut().grouped_scratch=groups);
             }
         }
     }
@@ -5313,27 +5839,14 @@ pub(crate) fn send_tick(
             if let Some(suffix)=used.map(|n|&scratch[..n]).filter(|suffix|
                 prefix.rows<=state_count&&prefix.bytes.len()==prefix.rows*13&&
                 scatter::CompactPlan::fits(suffix,unrel)){
-                let deadline=*scatter_wait.get_or_insert_with(||{
-                    st.as_ref().map_or(Some(next_wait),|st|
-                        st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                            .map(|wait|wait.min(next_wait)))
+            TX.with(|tx|{
+                    let tx=&mut *tx.borrow_mut();
+                    let mut plan=tx.compact_plan(s.sock);
+                    plan.fill_prefix_in(hdr,layout,snapshot,suffix,unrel,owner,prefix.start,prefix.rows,
+                        inline_owners.then_some(&mut tx.inline_sources));
+                    tx.push(s.sock,tracked(PacketBuf::ScatterCompact(plan),layout.segs),stats);
                 });
-                if let Some(wait)=deadline{
-                    if let Some(st)=st.as_mut(){
-                        if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                        if options.resend_hint{st.resend.record(tick,wait);}
-                        quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
-                    }
-                    drop(st);
-                    TX.with(|tx|{
-                        let tx=&mut *tx.borrow_mut();
-                        let mut plan=tx.compact_plan(s.sock);
-                        plan.fill_prefix_in(hdr,layout,snapshot,suffix,unrel,owner,prefix.start,prefix.rows,
-                            inline_owners.then_some(&mut tx.inline_sources));
-                        tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterCompact(plan),layout.segs),stats);
-                    });
-                    return layout.total as u64;
-                }
+                return layout.total as u64;
             }
         }
     }}
@@ -5341,19 +5854,13 @@ pub(crate) fn send_tick(
     if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
         if let Some(layout)=scatter::Layout::optimized_for_count(state_count,unrel){
             let prepare_start = sampled.then(Instant::now);
-            let deadline=*scatter_wait.get_or_insert_with(||{
-                st.as_ref().map_or(Some(next_wait),|st|
-                    st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                        .map(|wait|wait.min(next_wait)))
-            });
-            let eligible=deadline.is_some();
-            let ready = eligible && TX.with(|tx|{
+            let ready = TX.with(|tx|{
                 let mut tx=tx.borrow_mut();
                 if let Some(selection)=direct_selection{
                     tx.shared_state.prepare_selection(records,selection,tick,state_count)
                 }else{tx.shared_state.prepare(records,runs,tick,state_count)}
             });
-            if sampled && eligible {
+            if sampled {
                 let prepare_ns = prepare_start.unwrap().elapsed().as_nanos();
                 let (hits,blocks,private_so_far,memo_hit,frame_reused,frame_allocated,frame_free) = TX.with(|tx| {
                     let tx=tx.borrow();
@@ -5364,14 +5871,7 @@ pub(crate) fn send_tick(
                 eprintln!("udp_plan_sample tick={tick} session={} ready={ready} memo_hit={memo_hit} resident_blocks={hits} inspected_blocks={blocks} private_blocks_this_worker_tick={private_so_far} eligibility_and_prepare_ns={prepare_ns} frame_reused_total={frame_reused} frame_allocated_total={frame_allocated} frame_free={frame_free}",s.id);
             }
             if ready {
-                if let Some(st)=st.as_mut(){
-                    if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                    if options.resend_hint{
-                        st.resend.record(tick,deadline.expect("quiet shared snapshot"));
-                    }
-                    quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
-                }
-                drop(st);
+
                 TX.with(|tx|{
                     let tx=&mut *tx.borrow_mut();
                     let build_start = sampled.then(Instant::now);
@@ -5394,7 +5894,7 @@ pub(crate) fn send_tick(
                         }
                     };
                     let enqueue_start = sampled.then(Instant::now);
-                    tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
+                    tx.push(s.sock,tracked(buf,layout.segs),stats);
                     if let (Some(start), Some(enqueue)) = (build_start, enqueue_start) {
                         eprintln!("udp_pack_sample tick={tick} session={} shared_scatter={scatter} state_records={state_count} datagrams={} contiguous_bytes_written={} plan_or_copy_ns={} enqueue_ns={}",s.id,layout.segs,if scatter {0} else {layout.total},enqueue.duration_since(start).as_nanos(),enqueue.elapsed().as_nanos());
                     }
@@ -5404,22 +5904,11 @@ pub(crate) fn send_tick(
         }
     }
     #[cfg(target_os="linux")]
-    if direct_selection.is_none()&&state_count>=scatter::MIN_RECORDS&&(options.scatter&&async_senders()==0||
-        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&
-        scatter_wait.get_or_insert_with(||{
-            st.as_ref().map_or(Some(next_wait),|st|
-                st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
-                    .map(|wait|wait.min(next_wait)))
-        }).is_some() {
+    if direct_selection.is_none()&&state_count>=scatter::MIN_RECORDS&&(options.scatter&&inline||
+        queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL) {
         if let Some(layout)=scatter::Layout::new_optimized(state_count,runs,unrel) {
-            if let Some(st)=st.as_mut(){
-                if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
-                if options.resend_hint {
-                    st.resend.record(tick,scatter_wait.flatten().expect("quiet scatter snapshot"));
-                }
-                quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
-            }
-            drop(st);
+
+
             if let Some(snapshot)=queued_snapshot {
                 TX.with(|tx|{
                     let tx=&mut *tx.borrow_mut();
@@ -5432,7 +5921,7 @@ pub(crate) fn send_tick(
                         let plan=scatter::Plan::from_layout(hdr,layout);
                         PacketBuf::Scatter(Box::new(scatter::OwnedPlan::new(plan,snapshot,runs,unrel)))
                     };
-                    tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
+                    tx.push(s.sock,tracked(buf,layout.segs),stats);
                 });
                 if sampled {
                     eprintln!("udp_pack_sample tick={tick} session={} path=queued_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,layout.segs);
@@ -5440,9 +5929,10 @@ pub(crate) fn send_tick(
                 return layout.total as u64;
             }
             let plan=scatter::Plan::from_layout(hdr,layout);
-            // Borrow grid records only during synchronous sendmsg. Due
-            // reliable prefixes and ineligible snapshots still use Packer.
-            if let Some(n)=plan.send(&sockets()[s.sock],s.send_address(),records,runs,unrel) {
+            if let Some(n)=plan.send(&sockets()[s.sock],s.sock,s.send_address(),records,runs,unrel) {
+                accepted_packets(layout.segs);
+                s.snapshot.store(tick,Ordering::Release);
+                port_queue::account_direct(s.sock,n);
                 TX.with(|tx|tx.borrow_mut().traffic.sent(stats,n,0));
                 if sampled {
                     eprintln!("udp_pack_sample tick={tick} session={} path=inline_scatter state_records={state_count} datagrams={} contiguous_bytes_written=0",s.id,layout.segs);
@@ -5460,115 +5950,41 @@ pub(crate) fn send_tick(
                 if sampled {
                     eprintln!("udp_pack_sample tick={tick} session={} path=scatter_fallback state_records={state_count} datagrams={segs} contiguous_bytes_written={total}",s.id);
                 }
-                tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),segs),stats);
+                tx.push(s.sock,tracked(PacketBuf::Own(buf),segs),stats);
                 total
             });
         }
     }
+    if segments>MAX_SEGS{
+        if !packet_storage.grow(512+segments*1500){
+            return stream_pressure(s,None,tick,hdr,stats,traffic,records,runs,selection,state_count,unrel,true)
+        }
+        let plan=Prepared::encode(None,0,hdr,0,false,true,segments,|pk|write(pk,runs));
+        return plan.send(s,tick,false,stats,packet_storage)
+    }
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
-        // A full empty datagram fits this many STATE records. Reserve
-        // full-segment capacity plus a bounded allowance for reliable
-        // data; this is a sizing hint, never a packet/visibility limit.
+        // Reserve a quiet packet using its exact record count.
         const STATE_PER_DGRAM:usize=(DGRAM_MAX-DATA_HDR-9)/13;
         let need=if options.size_classes {
             state_count.div_ceil(STATE_PER_DGRAM).saturating_mul(DGRAM_MAX)
                 .saturating_add(DATA_HDR+9+unrel.len())
-                .saturating_add(st.as_ref().map_or(0,|st|st.out_bytes.min(4*DGRAM_MAX)))
         }else{0};
-        let mut pk=Packer::new(tx.buf(s.sock,need),hdr);
-        // VecDeque's exact-size iterator skips the acknowledged/quiet
-        // prefix without traversing it. Preserve original sequence order
-        // for every message due now, including the newly appended suffix.
-        if let Some(st)=st.as_mut(){
-            if sampled {
-                let retransmits = st.out.iter().skip(skip).filter(|(_,sent,_)|
-                    *sent != NEVER && tick.wrapping_sub(*sent) >= RESEND_TICKS).count();
-                eprintln!("udp_reliable_sample tick={tick} session={} retransmitted_frames={retransmits}",s.id);
-            }
-            st.out.emit_due(skip,tick,options.resend_hint,&mut next_wait,options.rel_scan_avx2,|seq,bytes|pk.rel(seq,bytes));
-            if options.resend_hint{st.resend.record(tick,next_wait);}
-            if split {
-                // Publish only after assigning the prefix and copying every
-                // due message. Valid ACKs can refer to this frontier once
-                // any datagram of the tick reaches the peer.
-                s.mailbox.publish_next(st.next_seq,options.ack_fast);
-            }
-            quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
-        }
-        // All reliable bytes and sequence/ack state are now copied into
-        // the owned packer. STATE and tail use immutable tick data only.
-        // In the experimental path RX can progress during the large copy.
-        #[cfg(target_os="linux")]
-        if direct_selection.is_none(){if let Some(snapshot)=queued_snapshot {
-            if options.queued_scatter {
-                // The same authoritative reliable prefix is already
-                // encoded. Admission does not modify it on failure.
-                if let Some(plan)=tx.reliable_plan(&mut pk,snapshot,runs,tick,state_count,unrel,
-                    s.sock,options.reliable_meta_pool,inline_owners){
-                    drop(st);
-                    let total=plan.total as u64;
-                    let segs=plan.segs;
-                    if sampled {
-                        eprintln!("udp_pack_sample tick={tick} session={} path=reliable_scatter state_records={state_count} datagrams={segs} contiguous_bytes_written={}",s.id,plan.prefix_bytes());
-                    }
-                    tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterReliable(plan),segs),stats);
-                    return total;
-                }
-            }
-        }}
-        let (buf,segs)=if let Some(selection)=direct_selection{
-            if options.early_unlock{
-                drop(st);
-                pk.finish_tick_selection(records,selection,tick,state_count,unrel)
-            }else{
-                let packed=pk.finish_tick_selection(records,selection,tick,state_count,unrel);
-                drop(st);
-                packed
-            }
-        }else if options.early_unlock {
-            drop(st);
-            pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix.as_ref().map(|p|p.bytes))
+        let pk=Packer::new(tx.buf(s.sock,need),hdr);
+        let (buf,segs)=if let Some(items)=direct_selection{
+            pk.finish_tick_selection(records,items,tick,state_count,unrel)
         }else{
-            let packed=pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix.as_ref().map(|p|p.bytes));
-            drop(st);
-            packed
+            pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,
+                options.planned_pack,common_prefix.as_ref().map(|p|p.bytes))
         };
         let total = buf.len() as u64;
         if sampled {
             eprintln!("udp_pack_sample tick={tick} session={} path=contiguous state_records={state_count} datagrams={segs} contiguous_bytes_written={total}",s.id);
         }
-        if segs <= MAX_SEGS {
-            tx.push(
-                s.sock,
-                Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),segs),
-                stats,
-            );
-        } else {
-            // GSO limits one message to MAX_SEGS segments. Slice the
-            // immutable packed snapshot without copying any payload bytes.
-            let bytes = Arc::new(buf);
-            let stride = MAX_SEGS * DGRAM_MAX;
-            for start in (0..bytes.len()).step_by(stride) {
-                let end = (start + stride).min(bytes.len());
-                let segs = (end - start).div_ceil(DGRAM_MAX);
-                tx.push(s.sock, Out::new(s.sock,s.send_address(),PacketBuf::Shared { bytes: bytes.clone(), range: start..end },segs), stats);
-            }
-            // If all chunks were sent inline before the loop finished,
-            // the producer may be the last owner rather than the sender.
-            if let Some(buf) = Arc::into_inner(bytes) {
-                tx.recycle(buf);
-            }
-        }
+        debug_assert!(segs<=MAX_SEGS);
+        tx.push(s.sock,tracked(PacketBuf::Own(buf),segs),stats);
         total
     })
-}
-
-/// Split this tick's broadcast bytes into shared reliable chunks (once per tick).
-pub fn chunk_broadcast(bcast: &[u8]) -> Vec<Arc<Vec<u8>>> {
-    let mut v = Vec::new();
-    split_frames(bcast, |c| v.push(Arc::new(c.to_vec())));
-    v
 }
 
 // Match the shared transport parser even on truncated headers, arbitrary
@@ -5982,7 +6398,7 @@ mod packing_tests {
     #[test]
     fn whole_ack_clear_matches_prefix_reference(){
         fn make(first:u32,n:usize,mode:BodyMode)->SessState {
-            let mut st=SessState::default();
+            let mut st=SessState{submitted_next:u32::MAX,..Default::default()};
             for i in 0..n {
                 let seq=first.wrapping_add(i as u32);
                 let data=vec![i as u8;(i*17)%65];
@@ -6005,6 +6421,57 @@ mod packing_tests {
                             assert_eq!((xs,xt,xb.bytes()),(ys,yt,yb.bytes()));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn survey_masks_and_spans_match_reference_at_every_first_frame_split() {
+        use crate::view::StateSelection as Item;
+        let records: Vec<[u8; 13]> = (0..2304)
+            .map(|row|std::array::from_fn(|i| (row * 31 + i * 7) as u8)).collect();
+        let hdr = (98, 7, 99, 4);
+        let mut tail = [0; 21];
+        tail[0] = 19;
+        tail[2] = tide::proto::S_TICK_END;
+        let mut mixed = vec![Item::default()];
+        let masks = [1 << 63, u64::MAX, 0xaaaa_aaaa_aaaa_aaaa, 0x5e9c_d032_4e98_0922,
+            0xff00_0000_00ff_0000, 0x8100_0000_00ff_0001, 0x7f, 0];
+        for i in 0..32 {
+            let base = i * 64;
+            mixed.push(Item { base, end:base + 64, bits:masks[i % masks.len()] });
+        }
+        mixed.push(Item { base:2048, end:2304, bits:0 });
+        for len in [0,1,2,3,7,8,9,16,mixed.len()] {
+            let items = &mixed[..len];
+            let mut runs = Vec::new();
+            Item::expand(items, &mut runs);
+            let count = Item::count(items);
+            for first in 0..=STATE_RECORDS_PER_DGRAM {
+                // Start partway through an arena like the queued writer. The
+                // reliable body leaves exactly 'first' rows of STATE room.
+                let base = if first == STATE_RECORDS_PER_DGRAM { 0 } else { 17 };
+                let setup = || {
+                    let mut pk = Packer::new(vec![0xfe; base], hdr);
+                    if base != 0 {
+                        let bytes = DGRAM_MAX - DATA_HDR - REL_HDR - 9 - first * 13;
+                        pk.rel(3, &vec![42; bytes]);
+                    }
+                    pk
+                };
+                let mut reference = setup();
+                old_state(&mut reference, &records, &runs, hdr.2);
+                reference.unrel(&tail);
+                let expected = reference.finish_from(base);
+                let mut pk = setup();
+                pk.state_selected(&records, items, hdr.2, count);
+                pk.unrel(&tail);
+                assert_eq!(pk.finish_from(base), expected, "items={len} first={first}");
+                if base == 0 && expected.1 == 1 {
+                    let mut pk = setup();
+                    assert!(pk.single_state_selection(&records,items,hdr.2,count,&tail));
+                    assert_eq!(pk.buf,expected.0);
                 }
             }
         }
@@ -6072,6 +6539,14 @@ mod packing_tests {
                         let mut old=Packer::new(Vec::new(),hdr);
                         let mut new=Packer::new(Vec::with_capacity(19),hdr);
                         if reliable{old.rel(1,&[1,0,S_INFO]);new.rel(1,&[1,0,S_INFO]);}
+                        let mut layout=Size::new();
+                        if reliable{layout.reliable(3);}
+                        // Tails with two frames can straddle segments. At
+                        // the limit, verify explicit rejection, never a u8 wrap.
+                        if layout.finish(n,extra.len())>255{
+                            assert!(n>=255*FIT);
+                            continue
+                        }
                         let (expected,segs)=old.finish_tick(&records,&runs,hdr.2,n,&extra,false,false);
                         let (actual,got)=new.finish_tick(&records,&runs,hdr.2,n,&extra,true,true);
                         assert_eq!(got,segs);
@@ -6620,6 +7095,52 @@ mod packing_tests {
     }
 
     #[test]
+    fn exact_packet_reuse_is_bounded_and_shares_the_worker_budget(){
+        let mut pool=SizePool::default();
+        assert!(pool.take_wire(0).is_none()&&pool.take_wire(MAX_SEGS+1).is_none());
+        for n in 1..=MAX_SEGS{
+            let mut packet=vec![123;n*DGRAM_MAX];
+            packet.truncate(17);
+            let ptr=packet.as_ptr();
+            pool.give_wire(packet);
+            assert!(pool.take_wire(n+1).is_none());
+            let borrowed=pool.take_wire(n).unwrap();
+            assert!(borrowed.is_empty());
+            assert_eq!(borrowed.as_ptr(),ptr);
+            assert_eq!(borrowed.capacity(),n*DGRAM_MAX);
+            assert_eq!(pool.bytes,0);
+        }
+        for n in 1..=MAX_SEGS{
+            let slots=if n==1{16*BATCH}else{CLASS_LIMIT};
+            for _ in 0..=slots{pool.give_wire(Vec::with_capacity(n*DGRAM_MAX));}
+            assert!(pool.wire[n-1].len()<=slots);
+        }
+        assert_eq!(pool.wire[0].len(),16*BATCH);
+        assert!(pool.bytes<=LOCAL_CLASS_BUDGET/2);
+        for _ in 0..CLASS_LIMIT{pool.give(Vec::with_capacity(1<<CLASS_MAX_LOG));}
+        assert!(pool.bytes<=LOCAL_CLASS_BUDGET);
+        for n in 1..=MAX_SEGS{
+            while let Some(buf)=pool.take_wire(n){assert_eq!(buf.capacity(),n*DGRAM_MAX);}
+        }
+        assert_eq!(pool.bytes,pool.bins.iter().flatten().map(Vec::capacity).sum::<usize>());
+    }
+
+    #[test]
+    fn inline_sampling_tracks_real_batches_only_when_enabled(){
+        PROBE_SEQ.with(|n|n.set(0));
+        assert!(sample_inline(false,8).is_none());
+        assert!(sample_inline(true,0).is_none());
+        for i in 0..=4096{
+            let sample=sample_inline(true,23);
+            assert_eq!(sample.is_some(),i%4096==0);
+            if let Some((queued,started,n))=sample{
+                assert_eq!(queued,started);
+                assert_eq!(n,23);
+            }
+        }
+    }
+
+    #[test]
     fn compact_reverse_record_reuses_batch_and_bounds_every_owner(){
         let addr="127.0.0.1:7000".parse().unwrap();
         let mut q=Vec::with_capacity(BATCH);
@@ -6632,9 +7153,15 @@ mod packing_tests {
         for cap in [4096,8192,524289]{
             q.push(Out::new(0,test_send_address(addr),PacketBuf::Own(Vec::with_capacity(cap)),1));
         }
+        let session=delivery_tests::session();
+        q[1].receipt=Some(Receipt::Single(session.clone(),1));
+        q[2].receipt=Some(flight(&session,2,0,1,SequenceIndex::default()));
+        q[2].accepted();
         let ptr=q.as_ptr();
         let batch_cost=q.capacity()*std::mem::size_of::<Out>();
         let record=CompactReturn::new(q,batch_cost+6144,false,true).unwrap();
+        assert!(record.batch.iter().all(|out|out.receipt.is_none()));
+        assert_eq!(Arc::strong_count(&session),1);
         assert_eq!(record.batch.as_ptr(),ptr);
         assert_eq!(record.batch.len(),2);
         assert_eq!(record.retained_capacity(),batch_cost+6144);
@@ -6722,7 +7249,8 @@ mod packing_tests {
         }
         for (lane,ptr,_p) in owners{
             let mut pool=pools[lane].lock().unwrap();
-            assert_eq!(pool.batch().unwrap().as_ptr(),ptr);
+            let batch=pool.batch().unwrap();
+            assert_eq!(batch.as_ptr(),ptr);
             assert_eq!(pool.bytes,2048);
             assert!(pool.batch().is_none());
         }
@@ -6844,7 +7372,7 @@ mod packing_tests {
         let mut expected=Vec::new();
         split_frames(&buf,|c|expected.push(c.to_vec()));
         for mode in [BodyMode::Vector,BodyMode::Inline,BodyMode::Slab] {
-            let mut state=SessState::default();
+            let mut state=SessState{submitted_next:u32::MAX,..Default::default()};
             body_chunks(&buf,mode,|body|{
                 state.out_bytes+=body.bytes().len();
                 let seq=state.out.len() as u32+1;
@@ -6894,7 +7422,7 @@ mod packing_tests {
     #[test]
     fn direct_receive_index_checks_full_address_and_cookie_under_collisions_and_reuse() {
         fn local(addr:SocketAddr,id:u32,conn:u32)->Local {
-            Local{s:Arc::new(Session{id,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
+            Local{s:Arc::new(Session{snapshot:AtomicU32::new(0),id,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
                 st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),kill_notice:None}),
                 conn,nonce:0,last_rx:Instant::now(),idle_check:None,msgs:1,bytes:11,rate_epoch:0,rx:None}
         }
@@ -6998,7 +7526,7 @@ mod packing_tests {
                 let last_rx=origin+Duration::from_millis(i as u64);
                 let check=index.schedule(addr,last_rx);
                 sessions.insert(addr,Local{
-                    s:Arc::new(Session{id:i*2+1,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
+                    s:Arc::new(Session{snapshot:AtomicU32::new(0),id:i*2+1,addr,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(addr),sock:0,kill:AtomicBool::new(false),
                         st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),
                         kill_notice:Some(KillNotice{conn:i,queue:index.kills.clone()})}),
                     conn:i,nonce:0,last_rx,idle_check:Some(check),msgs:0,bytes:0,rate_epoch:0,rx:None,
@@ -7012,7 +7540,7 @@ mod packing_tests {
             old.s.request_kill();old.s.request_kill();
             let check=index.schedule(reused,origin);
             sessions.insert(reused,Local{
-                s:Arc::new(Session{id:999,addr:reused,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(reused),sock:0,kill:AtomicBool::new(false),
+                s:Arc::new(Session{snapshot:AtomicU32::new(0),id:999,addr:reused,#[cfg(all(target_os="linux",feature="udp-native-address"))] native_addr:NativeAddress::new(reused),sock:0,kill:AtomicBool::new(false),
                     st:Mutex::new(SessState::default()),mailbox:ReliableMailbox::new(),
                     kill_notice:Some(KillNotice{conn:999,queue:index.kills.clone()})}),
                 conn:999,nonce:0,last_rx:origin,idle_check:Some(check),msgs:0,bytes:0,rate_epoch:0,rx:None,
@@ -7048,7 +7576,7 @@ mod packing_tests {
     #[test]
     fn quiet_certificate_empty_deadline_ack_gap_and_wrap(){
         let mut q=QuietTx::default();
-        let mut st=SessState{next_seq:7,..Default::default()};
+        let mut st=SessState{next_seq:7,submitted_next:7,..Default::default()};
         assert_eq!(q.resume(1,||panic!("invalid certificate read ACK")),None);
         q.record(QuietMode::Empty,&st,None,1,true);
         assert_eq!(q.resume(2,||panic!("empty queue read ACK")),Some(7));
@@ -7079,8 +7607,8 @@ mod packing_tests {
     fn quiet_certificate_matches_reference_reliable_queue_under_loss_and_churn(){
         for mode in [QuietMode::Empty,QuietMode::Deadline]{
             let mut q=QuietTx::default();
-            let mut a=SessState{next_seq:1,..Default::default()};
-            let mut b=SessState{next_seq:1,..Default::default()};
+            let mut a=SessState{next_seq:1,submitted_next:1,..Default::default()};
+            let mut b=SessState{next_seq:1,submitted_next:1,..Default::default()};
             let mut rng=tide::rng::SplitMix64(0x81a4);
             let mut ack=1;
             let mut tick=NEVER-100;
@@ -7102,6 +7630,7 @@ mod packing_tests {
                 }
                 let mut wait=RESEND_TICKS;
                 a.out.emit_due(0,tick,true,&mut wait,false,|seq,bytes|expected.push((seq,bytes.to_vec())));
+                a.submitted_next=a.next_seq;
                 a.resend.record(tick,wait);
                 let mut actual=Vec::new();
                 let empty=b.out.is_empty();
@@ -7127,6 +7656,7 @@ mod packing_tests {
                         b.out.push_back(RelOut{seq,body,sent_tick:NEVER});
                     }
                     b.out.emit_due(skip,tick,true,&mut wait,false,|seq,bytes|actual.push((seq,bytes.to_vec())));
+                    b.submitted_next=b.next_seq;
                     b.resend.record(tick,wait);
                     q.record(mode,&b,Some(ack),tick,true);
                 }

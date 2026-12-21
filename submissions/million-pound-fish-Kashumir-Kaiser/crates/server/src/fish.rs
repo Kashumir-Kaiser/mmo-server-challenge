@@ -705,12 +705,24 @@ impl FramePool {
 #[derive(Default, Debug)]
 pub struct FishOut {
     pool:FramePool,
-    #[cfg(not(test))]
     frames: Vec<(u32, Vec<u8>)>,
+    publisher:Option<(std::sync::mpsc::SyncSender<Reply>,u32,usize)>,
     #[cfg(test)]
     values: Vec<(u32, Value)>,
+    #[cfg(test)]
+    raw_frames: bool,
 }
 impl FishOut {
+    fn encoded() -> Self {
+        Self {
+            #[cfg(test)]
+            raw_frames: true,
+            ..Self::default()
+        }
+    }
+    #[cfg(test)]
+    fn collect_values(&self) -> bool { self.publisher.is_none() && !self.raw_frames }
+
     fn encode(&mut self,message:&impl serde::Serialize)->Vec<u8> {
         if recycle_replies(){encode_fish_frame(self.pool.take(),message)}else{fish_frame(message)}
     }
@@ -726,34 +738,63 @@ impl FishOut {
     }
     fn reclaim(&mut self,storage:&mut ReplyStorage) {
         self.pool.merge(std::mem::take(&mut storage.pool));
-        #[cfg(not(test))]
         if self.frames.is_empty()&&storage.frames.capacity()>self.frames.capacity() {
             std::mem::swap(&mut self.frames,&mut storage.frames);
         }
     }
-    fn emit_frame(&mut self, id: u32, bytes: Vec<u8>) {
-        #[cfg(not(test))]
-        self.frames.push((id, bytes));
+    // One serialization per identical fanout. Retain the original frame for
+    // the last recipient, including the common case of a single recipient.
+    fn emit_shared(&mut self, recipients: impl IntoIterator<Item = u32>, message: &impl serde::Serialize) {
+        let mut ids = recipients.into_iter();
+        let Some(mut pending) = ids.next() else { return };
+        let frame = self.encode(message);
+        for id in ids {
+            self.copy_frame(pending, &frame);
+            pending = id;
+        }
+        self.emit_frame(pending, frame);
+    }
+    fn emit_frame(&mut self, id: u32, mut bytes: Vec<u8>) {
+        // Direct gameplay fixtures inspect JSON. Worker tests exercise the
+        // same channel, frame limits and ownership transfers as production.
         #[cfg(test)]
-        {
+        if self.collect_values() {
             assert_eq!(bytes[2], 0xb1);
             assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]) as usize, bytes.len()-2);
             self.values.push((id, serde_json::from_slice(&bytes[3..]).unwrap()));
             if recycle_replies(){self.pool.give(bytes);}
+            return;
         }
+        // Apply channel pressure during fanout, before an entire
+        // world-sized reply can accumulate in the worker.
+        if let Some((tx,tick,used))=&mut self.publisher {
+            if bytes.capacity()>REPLY_BYTES{bytes.shrink_to_fit();}
+            assert!(bytes.capacity()<=REPLY_BYTES);
+            if self.frames.len()==REPLY_ROWS||*used+bytes.capacity()>REPLY_BYTES {
+                let mut part=Reply::empty(*tick);
+                part.frames=std::mem::take(&mut self.frames);
+                if tx.send(part).is_err(){return}
+                *used=0;
+            }
+            *used+=bytes.capacity();
+        }
+        self.frames.push((id,bytes));
     }
     // Compatibility path for less frequent messages still built with json!.
     fn push(&mut self, (id, message): (u32, Value)) {
-        #[cfg(not(test))]
-        self.emit(id, message);
         #[cfg(test)]
-        self.values.push((id, message));
+        if self.collect_values() {
+            self.values.push((id, message));
+            return;
+        }
+        self.emit(id, message);
     }
     fn take_frames(&mut self) -> Vec<(u32, Vec<u8>)> {
-        #[cfg(not(test))]
-        { std::mem::take(&mut self.frames) }
         #[cfg(test)]
-        { self.values.drain(..).map(|(id, value)| (id, fish_frame(&value))).collect() }
+        if self.collect_values() {
+            return self.values.drain(..).map(|(id, value)| (id, fish_frame(&value))).collect();
+        }
+        std::mem::take(&mut self.frames)
     }
 }
 #[cfg(test)]
@@ -766,6 +807,26 @@ impl std::ops::DerefMut for FishOut {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.values }
 }
 
+// Field order matches the existing serde_json object encoding. The
+// transient message body is borrowed, including for the personal echo.
+#[derive(serde::Serialize)]
+struct ChatMessage<'a> {
+    channel: crate::chat::Channel,
+    delivered: Option<u8>,
+    name: &'a str,
+    party: Option<u32>,
+    request: Option<u32>,
+    sender: u32,
+    serial: u64,
+    text: &'a str,
+    tick: u32,
+    #[serde(rename = "type")] tag: &'static str,
+}
+#[derive(serde::Serialize)]
+struct TokenMessage<'a> {
+    token: &'a str,
+    #[serde(rename = "type")] tag: &'static str,
+}
 #[derive(serde::Serialize)]
 struct NoticeMessage<'a> {
     #[serde(rename = "type")] tag: &'static str,
@@ -1638,6 +1699,85 @@ fn verify(kind: u8, seed: u16, log: &[[u16; 2]], elapsed: u32) -> Option<(u16, u
     Some((last, quality))
 }
 
+// An account snapshot depends only on gear. Keep tokens, invitations,
+// party/guild updates and other per-session messages outside this encoder.
+impl FishOut {
+    fn snapshot(&mut self, id: u32, g: &Gear) {
+        self.progression(id, g);
+        self.inventory(id, g);
+        self.supplies(id, g);
+        self.relics(id, g);
+        self.skiff(id, g);
+        self.ecology(id, g);
+        self.spirit(id, g);
+        self.tavern_intel(id, g);
+        self.legendary_titles(id, g);
+    }
+
+    fn fresh_snapshot(&mut self, id: u32) {
+        // Encode from an isolated default, never from another player's
+        // account. All ten extension frames retain their own wire boundaries.
+        static DEFAULT: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+        let frames = DEFAULT.get_or_init(|| {
+            let mut out = FishOut::encoded();
+            out.snapshot(0, &Gear::default());
+            out.take_frames().into_iter().map(|(_, frame)| frame).collect()
+        });
+        for frame in frames {
+            self.copy_frame(id, frame);
+        }
+    }
+    fn progression(&mut self, id: u32, g: &Gear) {
+        let p=&g.progression;
+        self.emit(id, RecordMessage { tag: "progression", record: p });
+    }
+    fn inventory(&mut self, id: u32, g: &Gear) {
+        let quests=g.master_quests.snapshot(g.quest_gear());
+        // Keep the two messages in the original order and within REL_MAX.
+        self.emit(id, QuestRows { tag: "tide_contracts", rows: &quests[crate::quest::BASE_COUNT..] });
+        self.emit(id, InventoryMessage {
+            tag: "inventory", quest: g.first_fish, school_quests: &quests[..crate::quest::BASE_COUNT],
+            training_unlocks: g.master_quests.unlocks(), boss_permits: g.master_quests.permits(),
+            boss_cleared: g.bosses.cleared(), boss_ready: g.bosses.ready(),
+            supply_orders: g.supply_orders, learned_skills: g.learned_skills(),
+            skill_slots: g.skill_loadout.slots(), species_seen: g.species_seen,
+            regional_parts: g.regional_parts, blueprints: g.blueprints,
+            fittings: g.fittings.owned(), fitting: g.fittings.equipped(),
+            kit: g.tackle.snapshot(g.progression.rank), refine: g.tackle.refinement_snapshot(),
+            boat: true, deep: g.first_fish==FirstFish::Complete&&g.blank>0,
+            ferry_fare: crate::harbor::FERRY_FARE, ferry_order: g.ferry_order, ferry_ticket: g.ferry_ticket,
+            cash: g.cash, material: g.material, blank: g.blank, line: g.line,
+            count: g.bag.len(), fish: g.bag.last(), finish: g.craft.map(|v|v.1),
+        });
+    }
+    fn supplies(&mut self, id: u32, g: &Gear) {
+        let stock=g.supplies.snapshot();
+        self.emit(id,RecordMessage{tag:"supplies",record:stock});
+    }
+    fn relics(&mut self, id: u32, g: &Gear) {
+        let record=g.tackle.relic_snapshot();
+        self.emit(id,RecordMessage{tag:"relics",record:record});
+    }
+    fn skiff(&mut self, id: u32, g: &Gear) {
+        let record=g.skiff.snapshot();
+        self.emit(id,RecordMessage{tag:"skiff",record:record});
+    }
+    fn ecology(&mut self, id: u32, g: &Gear) {
+        self.push((id,json!({"type":"ecology","seen":g.ecology_seen,"field_seen":g.field_seen,"grounds":g.secret_grounds})));
+    }
+    fn spirit(&mut self, id: u32, g: &Gear) {
+        let record=g.spirit.snapshot();
+        self.emit(id,RecordMessage{tag:"spirit",record:record});
+    }
+    fn tavern_intel(&mut self, id: u32, g: &Gear) {
+        let charts=g.tavern.charts();
+        self.push((id,json!({"type":"tavern_intel","charts":charts})));
+    }
+    fn legendary_titles(&mut self, id: u32, g: &Gear) {
+        self.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended(),"career_title":g.career.active(),"mastery_collections":g.mastery_collections.claimed(),"crown":g.crown.mask(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete)})));
+    }
+}
+
 impl Fishery {
     pub fn role(&self, id: u32) -> u8 {
         self.roles.get(&id).map_or(0, |m| m.1)
@@ -1678,6 +1818,7 @@ impl Fishery {
         let sb:&crate::social_safety::Safety=&self.accounts.rows[b.slot].safety;
         if sa.ignores(&b.token)||sb.ignores(&a.token){None}else{Some(sb)}
     }
+    #[cfg(test)]
     fn ignored_pair(&self,a:u32,b:u32)->bool{self.allowed_target(a,b).is_none()}
     fn permits_invite(&self,from:u32,to:u32)->bool{
         self.allowed_target(from,to).is_some_and(|s|s.invites)
@@ -1697,7 +1838,7 @@ impl Fishery {
     }
     fn chat(&mut self,msg:crate::chat::Submission,tick:u32){
         use crate::chat::Channel;
-        let crate::chat::Submission{sender,name,channel,party,request,text,nearby}=msg;
+        let crate::chat::Submission{sender,name,channel,party,request,text,mut nearby}=msg;
         // Chat must never implicitly create a new fishing account.
         let Some(session)=self.tokens.entry(&sender)else{return;};
         let key=&session.token;
@@ -1706,7 +1847,7 @@ impl Fishery {
         }
         let clean=match crate::chat::text(&text){Ok(s)=>s,Err(reason)=>return self.chat_reject(sender,request,reason)};
         let mut recipients=match (channel,party){
-            (Channel::Local,None)=>nearby.into_iter().take(crate::chat::LOCAL_LIMIT).collect::<Vec<_>>(),
+            (Channel::Local,None)=>{nearby.truncate(crate::chat::LOCAL_LIMIT);nearby},
             (Channel::Party,Some(id))=>match self.parties.online_members(id,key){
                 Some(members)=>members,
                 None=>return self.chat_reject(sender,request,"Your party changed. Refresh the roster."),
@@ -1716,21 +1857,29 @@ impl Fishery {
         // The world supplies local IDs from its authoritative spatial index;
         // the party book supplies online connections from actual membership.
         recipients.sort_unstable();recipients.dedup();
-        let serial=self.chat_budget.next();
-        let event=json!({"type":"chat_message","serial":serial,"sender":sender,"name":name,"channel":channel,"party":party,"tick":tick,"text":clean,"request":null,"delivered":null});
-        let mut delivered=0u8;
-        for id in recipients{
-            if id==sender||self.ignored_pair(sender,id){continue;}
-            if !self.chat_budget.available(tick){break;}
-            let Some(slot)=self.tokens.get_slot(&id)else{continue;};
-            let g=&mut self.accounts.rows[slot];
-            if channel==Channel::Local&&!g.safety.local_chat{continue;}
-            if !g.chat.receive(tick){continue;}
-            self.out.push((id,event.clone()));self.chat_budget.delivered();delivered+=1;
-        }
+        let mut event=ChatMessage {
+            tag:"chat_message", serial:self.chat_budget.next(), sender, name:&name,
+            channel, party, tick, text:clean, request:None, delivered:None,
+        };
+        // Compact the existing ID buffer in place. Fetch each target session
+        // only once for both directions of ignore checks and rate accounting.
+        recipients.retain(|&id| {
+            if id==sender {return false;}
+            let Some(target)=self.tokens.entry(&id) else {return false;};
+            if self.accounts.rows[session.slot].safety.ignores(&target.token){return false;}
+            let g=&mut self.accounts.rows[target.slot];
+            if g.safety.ignores(key) || !self.chat_budget.available(tick) {return false;}
+            if channel==Channel::Local && !g.safety.local_chat {return false;}
+            if !g.chat.receive(tick){return false;}
+            self.chat_budget.delivered();
+            true
+        });
+        let delivered=recipients.len() as u8;
+        self.out.emit_shared(recipients,&event);
         // Echo only after the bounded delivery attempt, never optimistically.
-        let mut echo=event;echo["request"]=json!(request);echo["delivered"]=json!(delivered);
-        self.out.push((sender,echo));
+        event.request=Some(request);
+        event.delivered=Some(delivered);
+        self.out.emit(sender,event);
     }
     fn duel_board(&mut self,id:u32,request:Option<u32>,tick:u32,reason:Option<&str>){
         if let Some(slot)=self.tokens.get_slot(&id){
@@ -1839,48 +1988,26 @@ impl Fishery {
         self.out.emit(id, NoticeMessage { tag: "notice", text })
     }
     fn inventory(&mut self, id: u32) {
-        let g = &self.accounts.rows[self.tokens.slot(&id)];
-        let quests=g.master_quests.snapshot(g.quest_gear());
-        // Keep the two messages in the original order and within REL_MAX.
-        self.out.emit(id, QuestRows { tag: "tide_contracts", rows: &quests[crate::quest::BASE_COUNT..] });
-        self.out.emit(id, InventoryMessage {
-            tag: "inventory", quest: g.first_fish, school_quests: &quests[..crate::quest::BASE_COUNT],
-            training_unlocks: g.master_quests.unlocks(), boss_permits: g.master_quests.permits(),
-            boss_cleared: g.bosses.cleared(), boss_ready: g.bosses.ready(),
-            supply_orders: g.supply_orders, learned_skills: g.learned_skills(),
-            skill_slots: g.skill_loadout.slots(), species_seen: g.species_seen,
-            regional_parts: g.regional_parts, blueprints: g.blueprints,
-            fittings: g.fittings.owned(), fitting: g.fittings.equipped(),
-            kit: g.tackle.snapshot(g.progression.rank), refine: g.tackle.refinement_snapshot(),
-            boat: true, deep: g.first_fish==FirstFish::Complete&&g.blank>0,
-            ferry_fare: crate::harbor::FERRY_FARE, ferry_order: g.ferry_order, ferry_ticket: g.ferry_ticket,
-            cash: g.cash, material: g.material, blank: g.blank, line: g.line,
-            count: g.bag.len(), fish: g.bag.last(), finish: g.craft.map(|v|v.1),
-        });
+        self.out.inventory(id, &self.accounts.rows[self.tokens.slot(&id)]);
     }
-    fn ecology(&mut self,id:u32){
-        let g=&self.accounts.rows[self.tokens.slot(&id)];
-        self.out.push((id,json!({"type":"ecology","seen":g.ecology_seen,"field_seen":g.field_seen,"grounds":g.secret_grounds})));
+    fn ecology(&mut self, id: u32) {
+        self.out.ecology(id, &self.accounts.rows[self.tokens.slot(&id)]);
     }
-    fn skiff(&mut self,id:u32){
-        let record=self.accounts.rows[self.tokens.slot(&id)].skiff.snapshot();
-        self.out.emit(id,RecordMessage{tag:"skiff",record:record});
+    fn skiff(&mut self, id: u32) {
+        self.out.skiff(id, &self.accounts.rows[self.tokens.slot(&id)]);
     }
-    fn relics(&mut self,id:u32){
-        let record=self.accounts.rows[self.tokens.slot(&id)].tackle.relic_snapshot();
-        self.out.emit(id,RecordMessage{tag:"relics",record:record});
+    fn relics(&mut self, id: u32) {
+        self.out.relics(id, &self.accounts.rows[self.tokens.slot(&id)]);
     }
-    fn legendary_titles(&mut self,id:u32){
-        let g=&self.accounts.rows[self.tokens.slot(&id)];
-        self.out.push((id,json!({"type":"legendary_titles","titles":g.legendary.titles(),"ascended":g.bosses.ascended(),"career_title":g.career.active(),"mastery_collections":g.mastery_collections.claimed(),"crown":g.crown.mask(&g.progression,g.bosses.ascended(),g.first_fish==FirstFish::Complete)})));
+    fn legendary_titles(&mut self, id: u32) {
+        self.out.legendary_titles(id, &self.accounts.rows[self.tokens.slot(&id)]);
     }
     fn legendary_board(&mut self,id:u32,t:&crate::legendary::Trial,request:u32){
         let g=&self.accounts.rows[self.tokens.slot(&id)];
         self.out.push((id,json!({"type":"legendary_board","guest":t.guest,"request":request,"state":g.legendary.state(t,g.legendary_gate(t))})));
     }
-    fn tavern_intel(&mut self,id:u32){
-        let charts=self.accounts.rows[self.tokens.slot(&id)].tavern.charts();
-        self.out.push((id,json!({"type":"tavern_intel","charts":charts})));
+    fn tavern_intel(&mut self, id: u32) {
+        self.out.tavern_intel(id, &self.accounts.rows[self.tokens.slot(&id)]);
     }
     fn tavern_board(&mut self,id:u32,d:&crate::tavern::Inn,request:u32,tick:u32){
         let g=&self.accounts.rows[self.tokens.slot(&id)];
@@ -2052,17 +2179,14 @@ impl Fishery {
         let book=&self.accounts.rows[self.tokens.slot(&id)].records;
         self.out.push((id,json!({"type":"atlas_records","region":region,"request":request,"rows":book.rows(region),"counts":book.counts(),"claimed":book.claimed(),"summary":book.summary()})));
     }
-    fn spirit(&mut self,id:u32){
-        let record=self.accounts.rows[self.tokens.slot(&id)].spirit.snapshot();
-        self.out.emit(id,RecordMessage{tag:"spirit",record:record});
+    fn spirit(&mut self, id: u32) {
+        self.out.spirit(id, &self.accounts.rows[self.tokens.slot(&id)]);
     }
-    fn supplies(&mut self,id:u32){
-        let stock=self.accounts.rows[self.tokens.slot(&id)].supplies.snapshot();
-        self.out.emit(id,RecordMessage{tag:"supplies",record:stock});
+    fn supplies(&mut self, id: u32) {
+        self.out.supplies(id, &self.accounts.rows[self.tokens.slot(&id)]);
     }
     fn progression(&mut self, id: u32) {
-        let p=&self.accounts.rows[self.tokens.slot(&id)].progression;
-        self.out.emit(id, RecordMessage { tag: "progression", record: p });
+        self.out.progression(id, &self.accounts.rows[self.tokens.slot(&id)]);
     }
     fn skill_snapshot(round:u64,m:&Member,g:&Gear)->SkillMessage {
         SkillMessage { tag:"skill_state", round, focus:m.skills.focus, ready:m.skills.ready,
@@ -2269,8 +2393,8 @@ impl Fishery {
                 (key,slot)
             };
             self.accounts.online[slot]=true;
-            self.tokens.insert(id,key.clone(),slot);
-            self.out.push((id, json!({"type":"token","token":key})));
+            self.tokens.insert(id,key,slot);
+            self.out.emit(id, TokenMessage{tag:"token",token:&self.tokens[&id]});
             // Only an existing party generates a reconnect push. Solo accounts
             // get their first party snapshot on demand when opening the social UI.
             let affected=self.parties.connect(&self.tokens[&id],id);
@@ -2279,13 +2403,18 @@ impl Fishery {
             self.guild_updates(affected,None);
             #[cfg(feature="devtools")]
             if self.dev_mode{self.out.push((id,json!({"type":"dev_mode","enabled":true})));}
-            if !matches!(action, Action::Resume { .. }) {
-                self.progression(id);
-                self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);
+            let fresh = restored.is_none();
+            #[cfg(feature="devtools")]
+            let fresh = fresh && !self.dev_mode;
+            if fresh {
+                self.out.fresh_snapshot(id);
+            } else {
+                self.out.snapshot(id, &self.accounts.rows[slot]);
             }
+            if matches!(action, Action::Resume { .. }) { return; }
         }
         match action {
-            Action::Resume { .. } => { self.progression(id); self.inventory(id); self.supplies(id); self.relics(id); self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id); }
+            Action::Resume { .. } => self.out.snapshot(id, &self.accounts.rows[self.tokens.slot(&id)]),
             Action::Chat{..}=>unreachable!("chat uses dedicated input"),
             Action::SafetyBoard{request}|Action::SafetySet{request,..}|Action::SafetyIgnore{request,..}|Action::SafetyUnignore{request,..}=>{
                 let key=&self.tokens[&id];
@@ -2470,7 +2599,8 @@ impl Fishery {
                 g.spirit.revision=spirit_revision.saturating_add(1);g.chat=chat;g.duel=duel;g.ranking_career=ranking_career;g.ranking_read=ranking_read;g.contracts=contracts;g.trade_rate=trade_rate;g.safety=safety;g.guild_account=guild_account;
                 // Keep order generations monotonic across test resets.
                 g.ferry_order=ferry_order;g.supply_orders=supply_orders;g.bag_revision=bag_revision.saturating_add(1);g.progression.build_revision=build_revision.saturating_add(1);g.tackle.revision=kit_revision.saturating_add(1);g.supplies.revision=supplies_revision.saturating_add(1);g.skiff.revision=skiff_revision.saturating_add(1);
-                self.progression(id);self.inventory(id);self.supplies(id);self.relics(id);self.skiff(id);self.ecology(id);self.spirit(id);self.tavern_intel(id);self.legendary_titles(id);self.notice(id,match preset{
+                self.out.snapshot(id, &self.accounts.rows[self.tokens.slot(&id)]);
+                self.notice(id,match preset{
                     Preset::Everything=>"Dev: Everything unlocked. Inventory replenished.",
                     Preset::Ascended=>"Dev: All legendary mastery seals earned; ascended challenges and their rewards are available.",
                     Preset::Prestige=>"Dev: Sovereign and mastery codices claimed; prestige cycles are available from level zero.",
@@ -2490,8 +2620,8 @@ impl Fishery {
             #[cfg(feature="devtools")]
             Action::DevSpeed { .. } => { /* consumed by the dev movement handler */ }
             Action::FirstFish { turn_in } => {
-                if !place.village_head() {
-                    return self.notice(id, "Speak to a village head on the village green.");
+                if !place.village_head() && !(place.layer==1&&place.still) {
+                    return self.notice(id, "Stop your skiff to call the fleet guide, or speak to a village head.");
                 }
                 let g = &mut self.accounts.rows[self.tokens.slot(&id)];
                 g.first_fish = match (g.first_fish, turn_in) {
@@ -3328,7 +3458,7 @@ impl Fishery {
                 if role!=3{
                     if let Some(plan)=Self::crew_plan(f){
                         let msg=json!({"type":"crew_plan","round":f.round,"plans":plan.as_slice()});
-                        for ally in f.members.iter().filter(|m|m.role!=3){self.out.push((ally.id,msg.clone()));}
+                        self.out.emit_shared(f.members.iter().filter(|m|m.role!=3).map(|m|m.id),&msg);
                     }
                 }
             }
@@ -3530,9 +3660,11 @@ impl Fishery {
         if let Some(c)=combo{
             if let Some(run)=&mut f.contract{run.combo=true;}
             let msg=json!({"type":"crew_result","round":f.round,"combo":c.id,"owner":c.owner,"helper":c.helper});
-            for m in f.members.iter_mut().filter(|m|m.role!=3){
-                c.recover(m.id,&mut m.combat);self.out.push((m.id,msg.clone()));
-            }
+            let allies=f.members.iter_mut().filter(|m|m.role!=3).map(|m|{
+                c.recover(m.id,&mut m.combat);
+                m.id
+            });
+            self.out.emit_shared(allies,&msg);
         }
         let ranks = rank_members(&f.members);
         let regional_boss=crate::bosses::by_species(f.species);
@@ -3781,18 +3913,20 @@ impl Fishery {
                 g.festivals.credit(credit,m.misses,tick);
                 if let Some(run)=f.tournament{self.tournaments.credit(&self.tokens[&m.id],run,f.line,credit,tick);}
                 let xp=g.progression.credit(credit);
-                let learned=g.learned_skills();
+                // A catch with no applied skill cannot credit mastery. Its
+                // inventory still calculates the current unlock mask below.
+                let learned=if m.applied_skills==0 {0} else {g.learned_skills()};
                 let mastered_before=g.progression.mastered_mask(m.applied_skills);
                 let mastery_changed=g.progression.credit_mastery(credit,m.applied_skills,learned);
                 let school_crown_changed=mastery_changed&&schools_before!=g.progression.school_xp&&g.progression.all_schools_mastered();
                 let perfected=if mastery_changed{g.progression.mastered_mask(m.applied_skills)&!mastered_before}else{0};
                 let changed=mastery_changed||before!=(g.progression.xp,g.progression.catches,g.progression.shares,g.progression.best,g.progression.crew_best);
                 self.out.push((m.id,json!({"type":"payout","winner":winner,"weight":f.weight,"species":f.species,"score":m.score,"cash":cash,"first_clear":first_clear,"ascended_clear":ascended_clear,"xp":xp,"perfected":perfected,"guardian_core":guardian_core,"abyssal_essence":abyssal_essence,"new_schematics":new_schematics})));
-                if changed { self.progression(m.id); }
-                self.inventory(m.id);
-                if guardian_core!=0||abyssal_essence{self.relics(m.id);}
-                if ascended_clear||solo_crown||school_crown_changed{self.legendary_titles(m.id);}
-                if discovery&&f.species>crate::species::BASE_COUNT as u8{self.ecology(m.id);}
+                if changed { self.out.progression(m.id, g); }
+                self.out.inventory(m.id, g);
+                if guardian_core!=0||abyssal_essence{self.out.relics(m.id, g);}
+                if ascended_clear||solo_crown||school_crown_changed{self.out.legendary_titles(m.id, g);}
+                if discovery&&f.species>crate::species::BASE_COUNT as u8{self.out.ecology(m.id, g);}
                 self.roles.remove(&m.id);
                 self.changed.push(m.id);
             }
@@ -3807,8 +3941,8 @@ impl Fishery {
         for m in &f.members {
             self.roles.remove(&m.id);
             self.changed.push(m.id);
-            self.out.push((m.id, json!({"type":"ended","text":reason})))
         }
+        self.out.emit_shared(f.members.iter().map(|m|m.id),&NoticeMessage{tag:"ended",text:reason});
     }
     pub fn leave(&mut self, id: u32) {
         self.cancel_trade(id,"Trade cancelled. Angler left or changed layer.");
@@ -3865,11 +3999,27 @@ pub enum Input {
     Leave(u32),
     Disconnect(u32),
 }
+pub(crate) const REPLY_ROWS:usize=256;
+pub(crate) const REPLY_BYTES:usize=512<<10;
+pub(crate) const REPLY_DRAIN:usize=8;
+const WORK_ROWS:usize=4096;
+const WORK_HEAP:usize=8<<20;
+const WORK_DEPTH:usize=2;
+const REPLY_DEPTH:usize=4;
+
 pub struct Reply {
+    pub(crate) tick:u32,
+    final_chunk:bool,
     pub frames: Vec<(u32, Vec<u8>)>,
     pub players: Vec<(u32, u8, bool, bool, bool)>,
     deadline: Option<u32>,
     input_buffer: Vec<Input>,
+    issued_buffer: Vec<u32>,
+}
+impl Reply{
+    fn empty(tick:u32)->Self{
+        Self{tick,frames:Vec::new(),players:Vec::new(),deadline:None,final_chunk:false,input_buffer:Vec::new(),issued_buffer:Vec::new()}
+    }
 }
 type PlayerFlags=(u32,u8,bool,bool,bool);
 #[derive(Default)]
@@ -3892,14 +4042,20 @@ impl ReplyStorage {
 }
 struct WorkBatch {
     tick:u32,
+    issued:Vec<u32>,
     inputs:Vec<Input>,
     recycled:ReplyStorage,
 }
 pub struct Worker {
-    send:Option<std::sync::mpsc::Sender<WorkBatch>>,
+    send:Option<std::sync::mpsc::SyncSender<WorkBatch>>,
     receive:Option<std::sync::mpsc::Receiver<Reply>>,
     seed:u64,
     pub inputs:Vec<Input>,
+    issued:Vec<u32>,
+    heap:usize,
+    saturated:bool,
+    epoch:u64,
+    retired:std::collections::VecDeque<(u32,u32)>,
     deadline:Option<u32>,
     recycled:ReplyStorage,
 }
@@ -3907,14 +4063,14 @@ impl Worker {
     // Core-only worlds allocate no worker channels or species tables. The
     // seed is captured at world creation to preserve the original RNG stream.
     pub fn new(seed:u64)->Self {
-        Self{send:None,receive:None,seed,inputs:Vec::new(),deadline:None,
+        Self{send:None,receive:None,seed,inputs:Vec::new(),issued:Vec::new(),heap:0,saturated:false,epoch:0,retired:Default::default(),deadline:None,
             recycled:ReplyStorage::default()}
     }
     fn start(&mut self) {
         if self.send.is_some(){return;}
         let seed=self.seed;
-        let (send,commands)=std::sync::mpsc::channel::<WorkBatch>();
-        let (results, receive) = std::sync::mpsc::channel();
+        let (send,commands)=std::sync::mpsc::sync_channel::<WorkBatch>(WORK_DEPTH);
+        let (results, receive) = std::sync::mpsc::sync_channel::<Reply>(REPLY_DEPTH);
         std::thread::Builder::new()
             .name("fishery".into())
             .spawn(move || {
@@ -3925,9 +4081,11 @@ impl Worker {
                 #[cfg(feature="devtools")]
                 {game.dev_mode=crate::dev::enabled();}
                 let mut rng = SplitMix64(seed);
-                for WorkBatch{tick,mut inputs,mut recycled} in commands {
+                for WorkBatch{tick,mut inputs,mut issued,mut recycled} in commands {
                     if recycle_replies(){game.out.reclaim(&mut recycled);}
-                    for input in inputs.drain(..) {
+                    game.out.publisher=Some((results.clone(),tick,0));
+                    debug_assert_eq!(inputs.len(),issued.len());
+                    for (input,tick) in inputs.drain(..).zip(issued.drain(..)) {
                         match input {
                             Input::Act(id, place, target, action, shoal) => {
                                 game.act(id, place, target, action, tick, shoal, &mut rng);
@@ -3941,25 +4099,25 @@ impl Worker {
                     game.advance(tick, &mut rng);
                     game.changed.sort_unstable();
                     game.changed.dedup();
-                    // Reuse the worker's change-list allocation every batch.
-                    let mut changed = std::mem::take(&mut game.changed);
-                    let mut players=recycled.players;
-                    players.extend(changed.iter().copied().map(|id|game.player_flags(id)));
-                    changed.clear();
-                    game.changed = changed;
-                    let frames = game.out.take_frames();
-                    let deadline = game.deadlines.first().map(|((t, _), _)| t);
-                    if results
-                        .send(Reply {
-                            players,
-                            frames,
-                            deadline,
-                            input_buffer: inputs,
-                        })
-                        .is_err()
-                    {
-                        break;
+                    // emit_frame has already bounded and sent every full
+                    // prefix. Move its tail directly to the channel and fill
+                    // spare rows with flags in sorted, deduplicated ID order.
+                    let mut chunk=Reply::empty(tick);
+                    chunk.frames=game.out.take_frames();
+                    chunk.players=recycled.players;
+                    for &id in &game.changed {
+                        if chunk.frames.len()+chunk.players.len()==REPLY_ROWS {
+                            if results.send(chunk).is_err(){return}
+                            chunk=Reply::empty(tick);
+                        }
+                        chunk.players.push(game.player_flags(id));
                     }
+                    game.changed.clear();
+                    chunk.final_chunk=true;
+                    chunk.deadline=game.deadlines.first().map(|((t, _), _)| t);
+                    if inputs.capacity()<=WORK_ROWS{chunk.input_buffer=inputs;}
+                    if issued.capacity()<=WORK_ROWS{chunk.issued_buffer=issued;}
+                    if results.send(chunk).is_err(){break}
                 }
             })
             .expect("start fishery");
@@ -3969,11 +4127,41 @@ impl Worker {
     // Leave/disconnect before the first extension event have no fishery
     // account, role, invitation or pending fight to clean up. After the
     // worker starts, forward EVERY input, including incoming-target cleanup.
-    pub fn push(&mut self,input:Input) {
+    pub(crate) fn started(&self)->bool{self.send.is_some()}
+    pub(crate) fn epoch(&self)->u64{self.epoch}
+    pub(crate) fn retire(&mut self,tick:u32,id:u32,joined:u64){
+        if self.send.is_none(){return}
+        if self.room(1){self.push_at(tick,Input::Disconnect(id));}
+        else if joined!=self.epoch{
+            // No new actions may enter until these retirements drain.
+            // At most the live population at the last action can qualify.
+            self.retired.push_back((tick,id));
+        }
+    }
+    pub(crate) fn room(&self,n:usize)->bool{
+        self.retired.is_empty()&&!self.saturated&&self.inputs.len()+n<=WORK_ROWS&&self.heap+(256<<10)<=WORK_HEAP
+    }
+    #[cfg(test)]
+    pub fn push(&mut self,input:Input){self.push_at(0,input);}
+    pub(crate) fn push_at(&mut self,tick:u32,input:Input) {
         if self.send.is_none(){
             if !matches!(&input,Input::Act(..)|Input::Chat(..)){return;}
             self.start();
         }
+        if matches!(&input,Input::Act(..)|Input::Chat(..)){self.epoch=self.epoch.wrapping_add(1);}
+        self.heap+=match &input{
+            Input::Chat(c)=>c.text.capacity()+c.name.capacity()+4*c.nearby.capacity(),
+            Input::Act(_,_,_,a,_)=>match a{
+                Action::Resume{token}=>token.as_ref().map_or(0,String::capacity),
+                Action::SafetyIgnore{name,..}|Action::RankingEnroll{name,..}|Action::GuildCreate{name,..}=>name.capacity(),
+                Action::Check{log,..}=>4*log.capacity(),
+                Action::Craft{part}=>part.capacity(),
+                Action::Chat{text,..}=>text.capacity(),
+                _=>0,
+            },
+            _=>0,
+        };
+        self.issued.push(tick);
         self.inputs.push(input);
     }
     // Called only after the world has copied all frames and applied flags.
@@ -3984,30 +4172,196 @@ impl Worker {
     }
     pub fn reply(&mut self) -> Option<Reply> {
         let mut r = self.receive.as_ref()?.try_recv().ok()?;
-        self.deadline = r.deadline;
+        if r.final_chunk{self.deadline=r.deadline;}
         // Keep the larger empty allocation when possible. A pending command
         // batch must never be overwritten or reordered.
         if self.inputs.is_empty() && r.input_buffer.capacity() > self.inputs.capacity() {
             std::mem::swap(&mut self.inputs, &mut r.input_buffer);
         }
+        if self.issued.is_empty() && r.issued_buffer.capacity() > self.issued.capacity() {
+            std::mem::swap(&mut self.issued, &mut r.issued_buffer);
+        }
         Some(r)
     }
     pub fn flush(&mut self, tick: u32) {
         if self.send.is_none(){return;}
+        while self.inputs.len()<WORK_ROWS{
+            let Some((issued,id))=self.retired.pop_front()else{break};
+            self.push_at(issued,Input::Disconnect(id));
+        }
         if self.inputs.is_empty() && !self.deadline.is_some_and(|t| t <= tick) {
+            self.saturated=false;
             return;
         }
-        self.deadline = None;
-        self.send.as_ref().expect("started fishery")
-            .send(WorkBatch{tick,inputs:std::mem::take(&mut self.inputs),
-                recycled:std::mem::take(&mut self.recycled)})
-            .expect("fishery worker exited")
+        let batch=WorkBatch{tick,issued:std::mem::take(&mut self.issued),
+            inputs:std::mem::take(&mut self.inputs),recycled:std::mem::take(&mut self.recycled)};
+        match self.send.as_ref().unwrap().try_send(batch){
+            Ok(())=>{self.deadline=None;self.heap=0;self.saturated=false;}
+            Err(std::sync::mpsc::TrySendError::Full(batch))=>{
+                self.saturated=true;
+                self.inputs=batch.inputs;
+                self.issued=batch.issued;
+                self.recycled=batch.recycled;
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_))=>panic!("fishery worker exited"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fresh_snapshot_matches_live_bytes_and_never_replays_personal_state() {
+        let mut out = FishOut::encoded();
+        out.snapshot(77, &Gear::default());
+        let live = out.take_frames();
+        assert_eq!(live.len(), 10);
+        out.fresh_snapshot(77);
+        assert_eq!(out.take_frames(), live);
+        assert!(live.iter().all(|(_, bytes)| bytes.len() <= tide::udp::REL_MAX));
+
+        let mut game = Fishery::default();
+        game.out = FishOut::encoded();
+        let mut rng = SplitMix64(22);
+        game.act(1, dock(), None, Action::Resume{token:None}, 0, false, &mut rng);
+        let key = game.tokens[&1].clone();
+        let first = game.out.take_frames();
+        assert_eq!(first[0].1, fish_frame(&json!({"type":"token","token":key})));
+        let gear = game.accounts.get_mut(&key).unwrap();
+        gear.cash = 12345;
+        gear.bag.push((753, 100, 2));
+        let mut expected = FishOut::encoded();
+        expected.snapshot(2, gear);
+
+        game.disconnect(1);
+        game.act(2, dock(), None, Action::Resume{token:Some(key.clone())}, 2, false, &mut rng);
+        let resumed = game.out.take_frames();
+        assert_eq!(resumed[0].1, first[0].1);
+        assert_eq!(resumed[1..], expected.take_frames());
+        game.act(77, dock(), None, Action::Resume{token:None}, 3, false, &mut rng);
+        let next = game.out.take_frames();
+        assert_ne!(next[0].1, first[0].1);
+        assert_eq!(next[1..], live);
+    }
+
+    #[test]
+    fn worker_keeps_frame_and_flag_order_across_channel_pressure() {
+        let mut worker = Worker::new(601);
+        let count = REPLY_ROWS as u32 + 1;
+        for id in (1..=count).rev() {
+            worker.push_at(10, Input::Act(id, dock(), None, Action::Resume{token:None}, false));
+        }
+        let input = worker.inputs.as_ptr();
+        let issued = worker.issued.as_ptr();
+        worker.flush(11);
+        let mut frame_ids = Vec::new();
+        let mut flags = Vec::new();
+        let mut parts = 0;
+        loop {
+            let part = worker.receive.as_ref().unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10)).expect("fishery reply");
+            parts += 1;
+            assert_eq!(part.tick, 11);
+            assert!(part.frames.len() + part.players.len() <= REPLY_ROWS);
+            assert!(part.frames.iter().map(|(_, f)| f.capacity()).sum::<usize>() <= REPLY_BYTES);
+            assert!(flags.is_empty() || part.frames.is_empty());
+            frame_ids.extend(part.frames.iter().map(|(id, _)| *id));
+            flags.extend_from_slice(&part.players);
+            if part.final_chunk {
+                assert_eq!(part.input_buffer.as_ptr(), input);
+                assert_eq!(part.issued_buffer.as_ptr(), issued);
+                assert!(part.input_buffer.is_empty() && part.issued_buffer.is_empty());
+                break;
+            }
+            assert!(part.deadline.is_none());
+            assert_eq!(part.input_buffer.capacity() + part.issued_buffer.capacity(), 0);
+        }
+        assert!(parts > REPLY_DEPTH);
+        let expected: Vec<_> = (1..=count).rev().flat_map(|id| std::iter::repeat_n(id,11)).collect();
+        assert_eq!(frame_ids, expected);
+        assert_eq!(flags, (1..=count).map(|id|(id,0,true,false,false)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn bounded_frame_tail_flushes_by_capacity_and_preserves_exact_limit() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let mut out = FishOut::default();
+        out.publisher = Some((tx, 123, 0));
+        let message = json!({"type":"notice","text":"hi"});
+        for id in 1..=3 {
+            out.emit_frame(id, encode_fish_frame(Vec::with_capacity(REPLY_BYTES/2), &message));
+            if id <= 2 { assert!(rx.try_recv().is_err()); }
+        }
+        let prefix = rx.try_recv().unwrap();
+        assert_eq!(prefix.tick, 123);
+        assert!(!prefix.final_chunk);
+        assert_eq!(prefix.frames.iter().map(|f|f.0).collect::<Vec<_>>(), [1,2]);
+        assert_eq!(out.take_frames(), vec![(3, fish_frame(&message))]);
+    }
+
+    #[test]
+    fn identical_fanout_serializes_once_and_keeps_echo_personal() {
+        #[derive(Default)]
+        struct Counted(std::cell::Cell<usize>);
+        impl serde::Serialize for Counted {
+            fn serialize<S: serde::Serializer>(&self, s:S) -> Result<S::Ok,S::Error> {
+                self.0.set(self.0.get()+1);
+                s.serialize_str("shared")
+            }
+        }
+        let mut out = FishOut::encoded();
+        let value = Counted::default();
+        out.emit_shared([], &value);
+        assert_eq!(value.0.get(), 0);
+        out.emit_shared(1..=24, &value);
+        assert_eq!(value.0.get(), 1);
+        let frames = out.take_frames();
+        assert_eq!(frames.len(), 24);
+        for (i, (id, bytes)) in frames.iter().enumerate() {
+            assert_eq!(*id, i as u32+1);
+            assert_eq!(*bytes, fish_frame(&"shared"));
+        }
+        let mut game = Fishery::default();
+        game.out = out;
+        let mut rng = SplitMix64(901);
+        for id in 1..=4 {
+            game.act(id, dock(), None, Action::Resume{token:None}, 0, false, &mut rng);
+        }
+        game.out.take_frames();
+        let message = "Xin chào 🎣";
+        game.chat(crate::chat::Submission{sender:1,name:"Sam".into(),channel:crate::chat::Channel::Local,
+            party:None,request:130,text:format!("  {message}  "),nearby:vec![3,2,4,4,1]},11);
+        let mut wire = json!({"type":"chat_message","serial":1,"sender":1,"name":"Sam",
+            "channel":"local","party":null,"tick":11,"text":message,"request":null,"delivered":null});
+        let mut expected = (2..=4).map(|id|(id,fish_frame(&wire))).collect::<Vec<_>>();
+        wire["request"]=json!(130);
+        wire["delivered"]=json!(3);
+        expected.push((1,fish_frame(&wire)));
+        assert_eq!(game.out.take_frames(), expected);
+    }
+
+    #[test]
+    fn full_channel_preserves_issued_ticks_and_retirement_order(){
+        let mut w=Worker::new(1);
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        w.send=Some(tx);
+        w.push_at(100,Input::Leave(3));
+        w.flush(101);
+        w.push_at(102,Input::Leave(4));
+        w.flush(103);
+        assert!(!w.room(1));
+        w.epoch=1;
+        w.retire(104,5,0);
+        w.retire(105,6,1);
+        assert_eq!(w.retired.len(),1);
+        assert_eq!(rx.try_recv().unwrap().issued,vec![100]);
+        w.flush(106);
+        let batch=rx.try_recv().unwrap();
+        assert_eq!(batch.issued,vec![102,104]);
+        assert!(matches!(batch.inputs.as_slice(),[Input::Leave(4),Input::Disconnect(5)]));
+        assert!(w.room(1));
+    }
     #[test]
     fn untouched_worker_cleanup_never_starts_fishery(){
         let mut worker=Worker::new(0x67_31);
@@ -4824,6 +5178,26 @@ mod tests {
             assert_eq!(game.accounts[&token].check_cursor, ((i + 1) % 4) as usize);
             game.leave(1);
         }
+    }
+
+    #[test]
+    fn fleet_guide_requires_a_stopped_skiff_and_pays_only_once(){
+        let mut game=Fishery::default();
+        let mut rng=SplitMix64(42);
+        let mut place=Place{x:3000.,y:4775.,layer:1,still:false};
+        game.act(1,place,None,Action::FirstFish{turn_in:false},0,false,&mut rng);
+        let token=game.tokens[&1].clone();
+        assert!(game.accounts[&token].first_fish==FirstFish::Available);
+        place.still=true;
+        game.act(1,place,None,Action::FirstFish{turn_in:false},1,false,&mut rng);
+        assert!(game.accounts[&token].first_fish==FirstFish::Active);
+        game.act(1,place,None,Action::Cast,2,false,&mut rng);
+        let fight=game.fights.get_mut(&1).unwrap();
+        fight.remaining=1;fight.members[0].answer=Some((10,150));
+        game.resolve(1,20,&mut rng);
+        for t in [21,22]{game.act(1,place,None,Action::FirstFish{turn_in:true},t,false,&mut rng);}
+        assert!(game.accounts[&token].first_fish==FirstFish::Complete);
+        assert_eq!(game.accounts[&token].material,1);
     }
 
     #[test]
@@ -8033,11 +8407,28 @@ mod tests {
     }
     #[test]
     fn shore_pier_and_launch_cells_are_fishable() {
-        for (x,y,valid) in [(9675.,7625.,true),(9812.5,7637.5,true),(9824.9,7649.9,true),(9825.,7637.5,false),(9812.5,7662.5,true),(9712.5,8262.5,true)] {assert_eq!(Place{x,y,..dock()}.dock(),valid);}
-        let mut g = Fishery::default();
-        let mut rng = SplitMix64(42);
-        g.act(1, Place { x: 9812.5, ..dock() }, None, Action::Cast, 0, false, &mut rng);
-        assert!(g.fights.contains_key(&1));
+        // The physical surface is layer 0 throughout. A wet launch and
+        // open water put the angler in a skiff, even beside a dry pier.
+        for (x, y, mode, is_dock, can_cast) in [
+            (9675., 7625., 0, true, true),       // pier start
+            (9812.5, 7637.5, 0, true, true),     // pier end
+            (9824.9, 7649.9, 0, true, true),     // last dry corner
+            (9825., 7637.5, 1, false, true),     // open water
+            (9812.5, 7662.5, 1, false, true),    // starter slip
+            (9712.5, 8262.5, 0, true, true),     // ferry deck on coast
+            (9837.5, 7737.5, 0, true, true),     // shore
+            (4962.5, 6137.5, 3, true, true),     // central pier
+            (4962.5, 6162.5, 1, false, true),    // central slip
+            (9512.5, 7637.5, 0, false, false),   // dry inland
+        ] {
+            let layer = crate::game::test_surface_mode(x,y);
+            let at = Place { x, y, layer, still:true };
+            assert_eq!(layer, mode, "mode at ({x}, {y})");
+            assert_eq!(at.dock(), is_dock, "dock at ({x}, {y})");
+            let mut game = Fishery::default();
+            game.act(1, at, None, Action::Cast, 0, false, &mut SplitMix64(42));
+            assert_eq!(game.fights.contains_key(&1), can_cast, "cast at ({x}, {y})");
+        }
     }
     #[test]
     fn reserved_party_and_departures() {

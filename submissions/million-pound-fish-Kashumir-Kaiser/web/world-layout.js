@@ -1,3 +1,4 @@
+import {surface} from './grounds.js';
 // Ternhaven: one mainland, twelve internal sectors, two eastern quays.
 // Coordinates agree with tools/map.py and server harbor.rs.
 import {centralSlip} from './central-islands.js';
@@ -80,15 +81,7 @@ export function mainland(x,y){
   return !!bounds&&x>=bounds[0]&&x<=bounds[1]&&!STARTER_DOCKS.some(d=>x>=d.start&&Math.abs(y-d.row)<=2);
 }
 export const abyssCell=(x,y)=>(x-ABYSS_CELL.x)**2+(y-ABYSS_CELL.y)**2<=ABYSS_CELL.radius**2;
-export function ridgeHeight(x,y){
-  if(!mainland(x,y)||districtCell(x,y))return 0;
-  let height=0;
-  for(const [cx,cy,rx,ry] of RIDGE_PEAKS){
-    const a=rx*rx,b=ry*ry,full=a*b,rest=full-(x-cx)**2*b-(y-cy)**2*a;
-    if(rest>0)height=Math.max(height,Math.floor(12*rest/full));
-  }
-  return height;
-}
+export function ridgeHeight(){return 0;}
 export const mountainCell=(x,y)=>ridgeHeight(x,y)>=10;
 // A small static cache of distance to the true shoreline, in terrain cells.
 const beachCache=new Uint8Array(160000);
@@ -124,7 +117,15 @@ export const isSlipCell=(x,y)=>pierPart(x,y)==="slip"||centralSlip(x,y);
 // Traversal overlap does not turn a beach or wooden pier into a new
 // painted water slip. Preserve the authored terrain raster for art/chart.
 export function visualTerrainMask(m,x,y){
- return (m&2)&&(m&9)&&!isSlipCell(x,y)?m&~2:m;
+ switch(surface(x,y)){
+   case 'L':case 'D':return 1;
+   case 'C':case 'd':return 8;
+   case 'S':return 3;
+   case 's':return 10;
+   case 'V':return 6;
+   case undefined:return 0;
+   default:return 2;
+ }
 }
 export const starterAt=(x,y)=>{if(!Number.isFinite(x)||!Number.isFinite(y))return false;const c=Math.floor(x/25),r=Math.floor(y/25);return mainland(c,r)||pierPart(c,r)!==null;};
 export const fishingPier=(x,y)=>STARTER_DOCKS.some(d=>d.fish&&x>=d.start*25&&x<(d.end+1)*25&&y>=d.row*25&&y<(d.row+1)*25);

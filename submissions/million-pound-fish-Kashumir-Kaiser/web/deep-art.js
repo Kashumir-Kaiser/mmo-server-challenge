@@ -1,6 +1,6 @@
 // Cosmetic bathymetry and wildlife. Coordinates are terrain-cell indices;
 // only the caller's authoritative mask can decide whether a tile is diveable.
-import { trenchDepth } from './island-art.js';
+import { trenchDepth, paintDepthBands } from './island-art.js';
 const floorColors=['#477d7c','#407477','#396a72','#32636e','#2b5967','#275160','#224a59','#1e4354','#1b3c4e','#173648','#142f42','#102a3c'];
 export function lakeDepth(x,y){
   return trenchDepth(x,y);
@@ -36,6 +36,23 @@ export function createDeepArt(sprite,blit){
     p([[2,7],[4,3],[9,2],[12,5],[10,8],[5,8]],mid);
     r(5,3,4,1,light);r(3,5,2,1,light);r(11,7,2,1,dark);
   }));
+  // Cold-water tube sponges cluster around the basin's stone outcrops.
+  const sponges=Array.from({length:2},(_,variant)=>sprite(26,24,(r,p)=>{
+    const [shadow,stem,rim,glow]=variant?['#252d4b','#564e71','#a77399','#dfaa9f']:['#103548','#255264','#4a9a9a','#92d2b7'];
+    r(1,20,24,3,'#0c2335');r(4,23,15,1,'#0c2335');
+    for(const [u,v] of (variant?[[5,12],[11,4],[18,9],[15,14]]:[[5,9],[12,3],[19,7],[9,13],[16,15]])){
+      const x=variant?25-u:u;
+      const bend=x<9?4:x>16?-3:1;
+      for(let y=v;y<21;y++){
+        const d=x+Math.round(bend*(y-v)/(21-v));
+        r(d-2,y,5,1,shadow);r(d-1,y,3,1,stem);if(y<16)r(d-2,y,1,1,rim);
+      }
+      r(x-3,v-1,7,4,shadow);r(x-3,v-1,7,2,rim);r(x-2,v-2,5,1,glow);r(x-1,v-1,3,1,shadow);
+      r(x-4,v,1,1,glow);r(x+2,v-3,1,1,rim);
+    }
+    p([[1,22],[4,17],[8,16],[11,18],[15,18],[18,16],[22,17],[25,22]],'#193646');
+    r(5,17,4,1,'#537086');r(16,18,5,1,'#42747c');r(12,21,2,1,rim);
+  }));
   const star=sprite(9,9,(r,p)=>{
     p([[4,0],[5,3],[8,2],[9,4],[6,5],[7,8],[5,8],[4,6],[1,8],[0,6],[2,4],[0,3],[1,2],[3,3]],'#a6836a');
     r(4,3,1,2,'#d7ba90');r(3,4,3,1,'#d7ba90');r(4,4,1,1,'#edd3ac');
@@ -48,9 +65,8 @@ export function createDeepArt(sprite,blit){
   }))));
   function paintTile(g,sx,sy,x,y,hash,anchors){
     const h=mix(hash),depth=lakeDepth(x,y),band=Math.floor(depth/3);
-    const shade=Math.max(0,Math.min(11,depth+(h%7===0?1:0)));
     const r=(u,v,w,hh,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,hh);};
-    r(0,0,32,32,floorColors[shade]);
+    paintDepthBands(r,x,y,floorColors);
     // Broken sand ripples and sediment strokes, with restrained contrast at depth.
     const dark=floorColors[Math.min(11,depth+2)],light=floorColors[Math.max(0,depth-2)];
     for(let i=0;i<4;i++){
@@ -58,7 +74,8 @@ export function createDeepArt(sprite,blit){
       r(u,v,len,1,dark);if(band<3&&i%2===0)r(u+1,v-1,Math.max(1,len-2),1,light);
     }
     const prop=(h>>>8)%12;
-    if(prop<3){blit(g,rocks[Math.min(2,band)],sx+3+(h%12),sy+13+(h>>>18)%7);}
+    if(band===3&&prop===4&&(h>>>16)%2===0){blit(g,sponges[h&1],sx+1+h%5,sy+4+(h>>>19)%4);}
+    else if(prop<3){blit(g,rocks[Math.min(2,band)],sx+3+(h%12),sy+13+(h>>>18)%7);}
     else if(prop<5&&band<3){blit(g,coral[band],sx+4+(h%10),sy+10+(h>>>19)%6);}
     else if(prop<8&&band<2){
       r(7,27,14,2,dark);anchors.push({x:sx+7,y:sy+8,kind:'kelp',band,seed:h});

@@ -208,7 +208,11 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 #claim{width:100%;margin-top:4px;background:#e0be7b;color:#253d40}
 #neighbors{display:grid;gap:5px}.neighbor-card{padding:7px 8px;background:#27494d;border-left:3px solid #819b92;min-width:0}
 .neighbor-card[data-role=owner]{border-left-color:#d7b477}.neighbor-card[data-role=helper]{border-left-color:#8ec4a4}.neighbor-card[data-role=intruder]{border-left-color:#df9589}
-.neighbor-card span{display:grid;min-width:0;gap:1px}.neighbor-card strong{overflow-wrap:anywhere}.neighbor-card small{color:#acc7b9;font-size:10px}.neighbor-card button{flex:none}
+.neighbor-card span{display:grid;min-width:0;gap:1px}.neighbor-card strong{overflow-wrap:anywhere}
+#neighbors .neighbor-card{flex-wrap:wrap}
+#neighbors .focus-angler{overflow-wrap:anywhere;text-align:left;text-decoration:underline;text-underline-offset:3px;font-weight:700;color:var(--foam);background:transparent;border:1px solid transparent;box-shadow:none;padding:3px}
+#neighbors .focus-angler[aria-pressed=true]{color:var(--gold);border-color:currentColor}
+.neighbor-card small{color:#acc7b9;font-size:10px}.neighbor-card button{flex:none}
 .invitation-card{display:grid;gap:5px;padding:8px;background:#514e3d;border:1px solid #cdb17a;color:#f5dba6;margin:5px 0}
 #scores{margin:5px 0;padding:0 0 0 23px}#scores li{padding:5px 4px;border-bottom:1px solid #456765;color:#e6d3ae}
 .map-frame{pointer-events:auto;padding:5px;border:2px solid #8f9e89}.map-heading{display:flex;align-items:center;justify-content:space-between;gap:3px}.map-heading small{font-size:8px;letter-spacing:.07em;color:#bdcdb9}.map-heading button{padding:0 3px;font-size:14px;line-height:16px;min-width:22px}
@@ -514,3 +518,93 @@ p{margin:.4em 0}.location,.map-frame,#bearing,#messages,.actions,#tools,#dpad,#p
 .guild-card>summary{cursor:pointer;font-weight:700;color:#e8c991;margin-bottom:8px}.guild-card #guild-name{box-sizing:border-box;width:100%;margin:4px 0 7px;padding:6px;background:#18383e;color:#f1d9ac;border:1px solid #789488}.guild-milestone{margin:7px 0 10px}.guild-milestone p{margin:4px 0;font-size:.83em}.guild-milestone small{display:block;color:#d5d1b1}.guild-milestone button{margin-top:6px}#guild-feedback{font-size:.82em;color:#dfcca3}
 
 .legacy-card{margin:8px 0;padding:9px;border-color:#c3a36e}.legacy-card summary{cursor:pointer;color:#f1d49b;font-weight:700}.legacy-card p{font-size:.85em;margin:6px 0}.legacy-card small{color:#d5d1b1}
+
+/* The three grounds share a quiet, opaque instrument panel. */
+:root{--ink:#152e32;--sea:#18363b;--cream:#f5e8c8;--muted:#a7c4b7;--gold:#e1b776;--foam:#86e0d0;--alarm:#ff967c;--left:max(10px,env(safe-area-inset-left));--top:max(10px,env(safe-area-inset-top));--right:max(10px,env(safe-area-inset-right));--bottom:max(10px,env(safe-area-inset-bottom))}
+.helm{display:contents}
+#scene:has(#login:not([hidden])) .helm,#scene.fighting .helm{display:none}
+.instrument{position:absolute;top:var(--top);left:var(--left);display:grid;justify-items:start;gap:6px;max-width:min(320px,54vw);pointer-events:none}
+.instrument .location,.instrument #tools{position:static;max-width:100%}
+.instrument #tools{pointer-events:auto}
+.location,#bearing,#messages,.map-frame,#panel,#login,#fight-hud,#check{background:var(--sea);color:var(--cream);border:1px solid #7da292;border-radius:5px;box-shadow:0 2px 0 #10292cb3}
+.location{border-left:3px solid var(--gold);padding:8px 12px}
+.location strong{color:#ffe6ab;line-height:1.2}
+.location small,#island-time,#bearing small,#panel small,#login small,#fight-hud small,#check small{font:500 12px/1.35 system-ui,sans-serif;color:var(--muted);font-variant-numeric:tabular-nums}
+.location :is(#frenzy,#stacked),#bearing-direction{color:var(--foam)}
+#fight-focus:empty{display:none}
+#scene #fight-focus,#scene .location #stacked{white-space:normal;overflow-wrap:anywhere;color:var(--foam)}
+#travel-mode{color:var(--cream)}
+#bearing strong,#messages,.actions button,#panel button,#panel p,#items{font-size:14px}
+#messages{bottom:calc(var(--bottom) + 54px);left:var(--left)}
+#bearing{right:var(--right);bottom:var(--bottom)}
+.actions{left:var(--left);bottom:var(--bottom);gap:6px;flex-wrap:wrap;max-width:70vw}
+button{touch-action:manipulation}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--foam);outline-offset:2px}
+#cast,#strike,#login button[type=submit],#quest-choice:not(:disabled){background:var(--gold);color:var(--ink);border-color:#ffdda0;font-weight:700}
+#boat,#track-current[aria-pressed=true]{background:var(--foam);color:var(--ink);font-weight:700}
+#boat:not(:disabled):hover,#cast:not(:disabled):hover{background:#ffe6ab;color:var(--ink)}
+#more-actions{display:none}
+#combat-hud #combat-attack,#recovery-feedback{color:var(--alarm)}
+#panel{padding-top:0;scroll-padding-top:56px;font-variant-numeric:tabular-nums}
+#panel>header{position:sticky;top:0;background:var(--sea);z-index:4;padding:10px 0;gap:8px}
+#panel>header h2{color:#ffe6ab;font:700 20px/1.15 Georgia,serif}
+#panel .ledger-tabs{display:flex;overflow-x:auto;gap:5px;scrollbar-width:thin;overscroll-behavior-x:contain;touch-action:pan-x pan-y}
+#panel [data-ledger]{flex:0 0 auto}
+#panel [data-ledger][aria-pressed=true]{box-shadow:inset 0 -3px var(--gold);color:#ffe6ab}
+.current-controls{display:flex;gap:6px;margin:8px 0}
+.current-controls button{flex:1}
+.map-frame{top:var(--top);right:var(--right)}
+#npc-dialogue{background:#f3e3ba;color:#3d453c}
+#npc-line{font-size:14px}
+#scene.fighting .instrument,#scene:has(#login:not([hidden])) .instrument{display:none}
+@media(pointer:coarse),(max-width:700px),(max-height:480px){
+  #scene button,#login .hat-options button,#scene .skill-slot{min-height:44px;min-width:44px}
+  #scene .hat-options{flex-wrap:wrap}
+  .helm{position:absolute;top:var(--top);left:var(--left);right:var(--right);display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:5px;pointer-events:none}
+  .helm .instrument,.helm .map-frame,.helm #bearing{position:static;max-width:100%;min-width:0}
+  .helm .instrument{gap:4px;justify-self:start}
+  .helm .map-frame{pointer-events:auto}
+  .helm #tools{flex-wrap:wrap}
+  .helm #bearing{grid-column:1/-1;justify-self:start}
+  .helm #objective{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #connection:empty,.location :is(#connection,#local-tide,#local-field,#local-conditions,#island-time){display:none}
+  .location{padding:4px 7px;width:100%;font-size:13px}
+  .location strong,.location small,#bearing strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #bearing{padding:4px 7px}
+  #bearing>div:last-child{display:flex;align-items:center;gap:5px;min-width:0}
+  #bearing small{white-space:nowrap}
+  .map-frame canvas{width:78px}
+  #tools kbd,.actions kbd{display:none}
+  #dpad{grid-template-columns:repeat(3,44px);gap:3px;bottom:var(--bottom);left:var(--left)}
+  .actions{left:auto;right:var(--right);bottom:var(--bottom);display:grid;grid-template-columns:minmax(0,1fr) 52px;gap:4px;width:min(245px,calc(100vw - 150px - var(--left) - var(--right)));max-width:none;align-content:end}
+  .actions button{font-size:13px;line-height:1.15;padding:4px}
+  .actions #more-actions{display:block;grid-column:2;grid-row:1/3}
+  .actions #cast{grid-column:1;grid-row:2}
+  .actions :is(#talk,#boat,#deep){grid-column:1;grid-row:1}
+  .actions:not(.expanded)>button:not(#cast,#more-actions,#talk,#boat,#deep),
+  .actions:not(.expanded):has(:is(#boat,#deep):not([hidden])) #talk:not([data-radio]),
+  .actions:not(.expanded):has(#talk[data-radio]) :is(#boat,#deep),
+  .actions:not(.expanded):has(#boat:not([hidden])) #deep{display:none}
+  .actions.expanded{display:flex;flex-direction:column;flex-wrap:nowrap;overflow:auto;max-height:60dvh;justify-content:start;align-content:stretch;touch-action:pan-y;background:var(--sea);padding:6px;z-index:3}
+  .actions.expanded #more-actions{order:-1}
+  #messages{bottom:calc(102px + var(--bottom));max-width:calc(100% - 2 * var(--left));font-size:12px}
+  #messages #notice{max-height:3.9em;overflow:auto;pointer-events:auto;touch-action:pan-y}
+  #scene #skill-wheel{width:140px;height:174px}
+  #scene .skill-ring{width:136px;height:136px;flex:none}
+  #panel .workshop-upgrades,#panel .supply-actions{grid-template-columns:1fr}
+}
+@media(max-height:480px){
+  .helm{grid-template-columns:minmax(146px,30%) minmax(0,1fr) auto}
+  .helm .map-frame{grid-column:3;grid-row:1}
+  .helm #bearing{grid-column:2;grid-row:1;justify-self:center}
+  .location strong{font-size:14px}
+  .helm #bearing .compass-disc{flex-shrink:0}
+  #bearing>div:last-child{flex-wrap:wrap;gap:1px 5px}
+  #messages{max-width:32vw;bottom:calc(var(--bottom) + 101px)}
+  #messages #notice{max-height:2.75em}
+  #scene.fighting #fight-hud{max-height:calc(100dvh - 15px);overflow-y:auto;touch-action:pan-y;pointer-events:auto;max-width:40vw}
+}
+@media(prefers-reduced-motion:reduce){
+  #scene *,#scene *::before,#scene *::after{transition:none!important;scroll-behavior:auto}
+  #scene :is(.title-art *,#catch-result,#npc-dialogue){animation:none!important}
+}

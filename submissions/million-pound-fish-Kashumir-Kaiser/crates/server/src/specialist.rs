@@ -37,7 +37,7 @@ mod tests{
     #[test]
     fn specialists_are_on_legal_terrain_and_services_cannot_cross(){
         let map=tide::map::TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
-        for d in &rules().sites{let(x,y)=position(d);assert!(map.allowed_at(x,y,d.layer));assert!(near(d,x,y,d.layer));assert!(!near(d,x+37.,y,d.layer));assert!(!near(d,x,y,1));}
+        for d in &rules().sites{let(x,y)=position(d);assert!(map.allowed_at(x,y,0));assert!(near(d,x,y,d.layer));assert!(!near(d,x+37.,y,d.layer));assert!(!near(d,x,y,1));}
         assert_eq!((labor(0),labor(75),labor(1100)),(0,68,990));
         assert!(!allowed(Kind::Forge,Service::BuySkiff));assert!(!allowed(Kind::Bait,Service::Forge));assert!(!allowed(Kind::Medicine,Service::Collect));
         assert!(site(6).is_none());assert!(recipe(0).is_none());assert!(recipe(7).is_none());
