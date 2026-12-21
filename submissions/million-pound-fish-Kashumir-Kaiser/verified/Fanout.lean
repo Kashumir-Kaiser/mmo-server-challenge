@@ -1600,3 +1600,88 @@ theorem lookahead (lo hi i ahead : Nat) (distance : ahead = 2 ∨ ahead = 4)
     lo ≤ lo + i ∧ lo + i < lo + i + ahead ∧ lo + i + ahead < hi := by omega
 
 end MpfFanout.Tail
+
+namespace MpfFanout.Convergence
+
+/-- Microseconds from the scheduled start. Admission only changes the
+    earliest handoff. The two-lane ownership and retirement model above
+    still governs completion. -/
+def lead (finish budget : Nat) : Nat :=
+  min (finish - 47000) (2 * min budget 1500)
+
+def opens (finish budget : Nat) : Nat := 50000 - lead finish budget
+
+theorem bounded (finish budget : Nat) :
+    47000 ≤ opens finish budget ∧ opens finish budget ≤ 50000 ∧
+    lead finish budget ≤ 2 * budget := by
+  unfold opens lead
+  omega
+
+theorem low_pressure (finish budget : Nat) (h : finish ≤ 47000) :
+    opens finish budget = 50000 := by
+  unfold opens lead
+  omega
+
+theorem monotone_pressure (a b budget : Nat) (h : a ≤ b) :
+    opens b budget ≤ opens a budget := by
+  unfold opens lead
+  omega
+
+theorem one_phase_back (t : BitVec 32) :
+    (t - 4) &&& 3 = t &&& 3 := by bv_decide
+
+/-- Both masks use the same already-rounded squared distance. The
+    thresholds are the binary32 bit patterns of 2500 and 22500.
+    On finite nonnegative distances the encoding is monotone. -/
+theorem nested_masks (d : Nat) (live other : Bool) :
+    (live && other && decide (d ≤ 0x46afc800) && decide (d ≤ 0x451c4000)) =
+    (live && other && decide (d ≤ 0x451c4000)) := by
+  by_cases h : d ≤ 0x451c4000
+  · have g : d ≤ 0x46afc800 := by omega
+    simp [h, g]
+  · simp [h]
+
+/-- Certificates apply only to the steady, due phase with aligned
+    history. Retirements and exceptional arrivals run independently. -/
+def steady (inside old self : Bool) : Effect :=
+  transition ⟨true,self,true,false,inside,inside⟩ (old && !self)
+
+theorem skip_outside (self : Bool) :
+    steady false false self = ⟨false,false,false,false⟩ := by
+  cases self <;> rfl
+
+theorem interior (self : Bool) :
+    steady true true self = ⟨!self,!self,false,false⟩ := by
+  cases self <;> rfl
+
+theorem retain_exit :
+    (steady false true false).leave = true := by rfl
+
+/-- A near-only selection may use the identity mask when every current
+    near survivor was already inside the full radius. -/
+theorem certified_arrival (near present prior : Bool)
+    (cert : near = true → prior = present) :
+    (near && !prior) = (near && !present) := by
+  cases near with
+  | false => rfl
+  | true => simp [cert rfl]
+
+theorem adjacent_span (start mid stop row : Nat) (a : start ≤ mid) (b : mid ≤ stop) :
+    (start ≤ row ∧ row < stop) ↔
+    ((start ≤ row ∧ row < mid) ∨ (mid ≤ row ∧ row < stop)) := by omega
+
+theorem plan_extent (lo hi center row : Nat)
+    (a : center ≤ lo + 8) (b : hi ≤ center + 8)
+    (l : lo ≤ row) (r : row ≤ hi) :
+    center ≤ row + 8 ∧ row ≤ center + 8 := by omega
+
+theorem split_unique (start mid stop row : Nat)
+    (l : start ≤ row) (r : row < stop) :
+    ((start ≤ row ∧ row < mid) ↔ ¬ (mid ≤ row ∧ row < stop)) := by omega
+
+theorem gated_load (current old rows : Nat)
+    (sameSize : current ≤ old + current / 8)
+    (dense : 128 * old ≤ rows) :
+    112 * current ≤ rows := by omega
+
+end MpfFanout.Convergence

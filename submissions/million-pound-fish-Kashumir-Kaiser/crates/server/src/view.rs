@@ -3444,6 +3444,14 @@ impl Grid {
     pub(crate) fn positions(&self)->impl Iterator<Item=(f32,f32)>+'_ {
         self.xs.iter().copied().zip(self.ys.iter().copied())
     }
+    pub(crate) fn convergence(&mut self,active:bool){
+        self.survey.converging=self.survey.combine && active;
+    }
+    #[cfg(test)]
+    pub(crate) fn force_convergence(&mut self,active:bool){
+        self.survey.combine=true;
+        self.convergence(active);
+    }
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         if self.survey.enabled(){
             self.survey.prepare(&self.keys,&self.xs,&self.ys,&self.ids,&self.slots,tick,self.layout_epoch);

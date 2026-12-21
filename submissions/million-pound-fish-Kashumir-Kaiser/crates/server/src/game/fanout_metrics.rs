@@ -8,12 +8,13 @@ pub(super) use system::enter;
 #[derive(Default,Clone,Copy)]
 struct Totals{
     inline:crate::udp::InlineMeter,
-    views:u64,rows:u64,runs:u64,probes:u64,ready:u64,bypass:u64,
+    views:u64,rows:u64,runs:u64,probes:u64,ready:u64,bypass:u64,shared:u64,
     samples:u64,build_ns:u64,send_ns:u64,flush_us:u64,
 }
 impl Totals{
     fn merge(&mut self,v:Self){
         self.inline.merge(v.inline);
+        self.shared+=v.shared;
         self.views+=v.views;self.rows+=v.rows;self.runs+=v.runs;
         self.probes+=v.probes;self.ready+=v.ready;self.bypass+=v.bypass;
         self.samples+=v.samples;self.build_ns+=v.build_ns;self.send_ns+=v.send_ns;
@@ -27,6 +28,7 @@ pub(super) fn view(rows:usize,runs:usize,wire:&WireCost,times:Option<(u64,u64)>)
     LOCAL.with(|local|{
         let mut m=local.get();
         m.views+=1;m.rows+=rows as u64;m.runs+=runs as u64;
+        m.shared+=u64::from(wire.shared_survey);
         m.probes+=u64::from(wire.cache_attempts);
         m.ready+=u64::from(wire.cache_ready);
         m.bypass+=u64::from(wire.cache_bypass);
@@ -112,11 +114,12 @@ impl Meter{
         eprintln!(concat!("fanout_window tick={} workers_6_8_other={:?} routes_other_whole_split6_ranges_spatial_queued={:?}",
             " skew_tick={} median_us={} last_us={} gap_us={} longest_overrun={} ack_clamps={} accepted_retries={} retry_last_clamp_matches={}",
             " phase_views={:?} rows={:?} runs={:?} cache_attempts={:?} cache_ready={:?} cache_bypass={:?}",
-            " sample_n={:?} build_ns_per_sample={:?} pack_send_ns_per_sample={:?} worker_flush_us={:?}"),
+            " sample_n={:?} build_ns_per_sample={:?} pack_send_ns_per_sample={:?} worker_flush_us={:?} shared_surveys={}"),
             tick,widths,routes,at,median,last,gap,peak,clamps,retries,matches,
             p.map(|v|v.views),p.map(|v|v.rows),p.map(|v|v.runs),p.map(|v|v.probes),
             p.map(|v|v.ready),p.map(|v|v.bypass),p.map(|v|v.samples),
-            p.map(|v|v.build_ns/v.samples.max(1)),p.map(|v|v.send_ns/v.samples.max(1)),p.map(|v|v.flush_us));
+            p.map(|v|v.build_ns/v.samples.max(1)),p.map(|v|v.send_ns/v.samples.max(1)),p.map(|v|v.flush_us),
+            p.iter().map(|v|v.shared).sum::<u64>());
     }
 }
 

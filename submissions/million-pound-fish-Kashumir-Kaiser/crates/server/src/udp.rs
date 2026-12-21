@@ -3808,6 +3808,11 @@ impl Tx {
         self.queues[sock] = q;
     }
     fn drain_port(&mut self,sock:usize,stats:&NetStats){
+        self.drain_port_with_tail(sock,stats,None);
+    }
+    fn drain_port_with_tail(&mut self,sock:usize,stats:&NetStats,window:Option<TailWindow>){
+        #[cfg(not(target_os="linux"))]
+        let _=window;
         self.flush_one(sock,stats);
         #[cfg(target_os="linux")]
         if self.pending.get(sock).is_some_and(|p|!p.trains.is_empty()){
@@ -3817,6 +3822,13 @@ impl Tx {
             // prefix, including partial fallback to plain datagrams.
             while !pending.trains.is_empty(){
                 pending.round(sock,tuning().reliable_gso,|out|self.push_one(sock,out,stats));
+                // Prefixes stay synchronous. Only the last independent
+                // round can transfer, and offer rechecks every receipt.
+                if pending.trains.is_empty(){
+                    if let Some(w)=window.filter(|w|w.predictive()){
+                        port_queue::tail::offer(w,self,sock);
+                    }
+                }
                 self.flush_one(sock,stats);
             }
             pending.visits=0;
@@ -3878,7 +3890,7 @@ pub(crate) fn flush_current_port(port:usize,stats:&NetStats,late:Option<TailWind
         let mut tx=cell.borrow_mut();
         #[cfg(target_os="linux")]
         if let Some(window)=late{port_queue::tail::offer(window,&mut tx,port);}
-        tx.drain_port(port,stats);
+        tx.drain_port_with_tail(port,stats,late);
     });
 }
 pub(crate) fn finish_worker(stats:&NetStats,late:Option<TailWindow>) {
@@ -3890,7 +3902,11 @@ pub(crate) fn finish_worker(stats:&NetStats,late:Option<TailWindow>) {
         if let Some(window)=late{
             // Spatial workers may still own final batches on multiple ports.
             for port in 0..tx.queues.len(){
-                if !tx.queues[port].is_empty(){port_queue::tail::offer(window,&mut tx,port);}
+                if window.predictive() && tx.pending.get(port).is_some_and(|p|!p.trains.is_empty()){
+                    tx.drain_port_with_tail(port,stats,Some(window));
+                }else if !tx.queues[port].is_empty(){
+                    port_queue::tail::offer(window,&mut tx,port);
+                }
             }
         }
         tx.flush_all(stats);

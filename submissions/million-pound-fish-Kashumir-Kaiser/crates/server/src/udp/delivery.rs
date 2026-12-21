@@ -721,6 +721,7 @@ fn stream_pressure(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>
 // Written by the exclusive View owner, reduced once after workers join.
 #[derive(Default,Clone,Copy)]
 pub(crate) struct WireCost{
+    pub(crate) shared_survey:bool,
     pub(crate) cache_attempts:u16,pub(crate) cache_ready:u16,pub(crate) cache_bypass:u16,
     pub(crate) retain:bool,pub(crate) rebase:bool,
     pub(crate) full:bool,pub(crate) bands:u8,pub(crate) near:usize,pub(crate) rows:usize,
