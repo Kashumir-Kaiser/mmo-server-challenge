@@ -52,7 +52,9 @@ def samples(log, name):
         yield {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", match.group(1))}
 
 
-def evidence(case, scene, runner_exit):
+def evidence(case, scene, runner_exit, *, permit_light=False):
+    # Only the automatic build may retain a valid lower-density profile.
+    # Offline hotspot experiments continue to enforce their requested gates.
     case = Path(case)
     record = {"case": str(case), "runner_exit": runner_exit, "scene": scene,
               "accepted": False}
@@ -87,8 +89,14 @@ def evidence(case, scene, runner_exit):
                   bot_log_sha256=digest(case / "bot.log"),
                   referee_valid=report.get("valid"), referee_score=report.get("score"),
                   odds_conclusive=report.get("odds_conclusive"), counters=counters)
+    # Do not hide semantic failures behind a generator-void verdict.
+    if counters.get("proto_violations") or report.get("odds_pass") is False:
+        return finish("semantic-failure", "protocol violations or USE odds failure")
     if report.get("void") or step.get("verdict") == "void" or summary.get("bot_exit") == 3:
-        return finish("generator-void", "load generator overloaded")
+        loops = counters.get("loop_iters", 0)
+        slow = counters.get("loop_slow", 0)
+        record["generator_slow_fraction"] = slow / loops if loops else None
+        return finish("generator-void", f"load generator overloaded ({slow}/{loops} slow loops)")
     if report.get("odds_pass") is not True:
         return finish("semantic-failure", "USE odds failed or are unavailable")
     if summary.get("bot_exit") not in (0, 2) or runner_exit not in (0, 1):
@@ -141,7 +149,7 @@ def evidence(case, scene, runner_exit):
         "plan_samples": len(plan),
         "plan": sums(plan, ("resident_blocks", "inspected_blocks")),
         "pack_samples": len(pack),
-        "pack": sums(pack, ("datagrams", "contiguous_bytes_written")),
+        "pack": sums(pack, ("state_records", "datagrams", "contiguous_bytes_written")),
         "send_samples": len(send),
         "send": sums(send, ("descriptors", "service_batches", "service_drops")),
         "sender_max_queue_wait_us": max((s.get("dispatch_to_service_us", 0) for s in send), default=None),
@@ -150,10 +158,35 @@ def evidence(case, scene, runner_exit):
                                                 for s in ring), default=None),
         "note": "Sampled cohorts across the full run; sums are not total server counts.",
     }
-    if scene["min_records_per_viewer"]:
-        if (max(ratios, default=0) < scene["min_records_per_viewer"]
-                or not any(s.get("state_records", 0) for s in fan) or not pack or not send):
-            return finish("incomplete", "dense STATE/sender work not observed in diagnostic samples")
+    # A pack sample may be contiguous, queued scatter, inline scatter or
+    # shared cache. Legacy logs have no state_records field on pack lines.
+    # Never substitute a ring publication alone for actual UDP delivery.
+    records_seen = any(s.get("state_records", 0) > 0 for s in fan)
+    packed = any(s.get("datagrams", 0) > 0 and s.get("state_records", 1) > 0 for s in pack)
+    sender = any(s.get("descriptors", 0) > 0 for s in send)
+    received = counters.get("dgrams_in", 0) > 0 and counters.get("bytes_in", 0) > 0
+    peak = max(ratios, default=0)
+    missing = []
+    if not records_seen:
+        missing.append("no sampled STATE records")
+    if not packed:
+        missing.append("no sampled STATE packing")
+    if not sender:
+        missing.append("no sampled sender service")
+    if permit_light and not received:
+        missing.append("no received UDP traffic")
+    record["density_target_met"] = peak >= scene["min_records_per_viewer"]
+    record["data_plane_missing"] = missing
+    record["workload_quality"] = (
+        "unverified" if missing else
+        "dense" if record["density_target_met"] and scene["min_records_per_viewer"] > 0 else "light")
+    if scene["min_records_per_viewer"] or permit_light:
+        if missing:
+            return finish("incomplete", "; ".join(missing) +
+                          f" (fanout={len(fan)}, pack={len(pack)}, send={len(send)})")
+        if not record["density_target_met"] and not permit_light:
+            return finish("incomplete", f"density {peak:.2f} records/viewer below "
+                          f"{scene['min_records_per_viewer']}; actual packing/sending observed")
     if report.get("valid") is True:
         if report.get("score") != scene["count"] and not failures:
             return finish("non-timing-failure", "unexplained referee score miss")
@@ -162,7 +195,8 @@ def evidence(case, scene, runner_exit):
     inconclusive = report.get("odds_conclusive") is False
     status = ("timing-miss-odds-inconclusive" if inconclusive else "timing-miss") if failures else (
         "odds-inconclusive" if inconclusive else "pass")
-    return finish(status, "completed workload; not a capacity verdict")
+    return finish(status, f"completed {record['workload_quality']} workload; "
+                  f"peak sampled records/viewer={peak:.2f}; not a capacity verdict")
 
 
 def profile_records(paths):

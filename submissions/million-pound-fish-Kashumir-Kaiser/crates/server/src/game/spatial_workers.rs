@@ -3,6 +3,7 @@
 //! departed viewer cells require a rebuilt order. The owner schedule is
 //! not the subject grid and never limits any viewer's AOI.
 use super::{add_totals,AffineTiles,Player,View,spatial_index::SpatialIndex};
+use super::port_phase::PortPhase;
 use std::{ops::Range,sync::atomic::{AtomicUsize,Ordering}};
 
 // Each cache-line-separated cursor owns the unclaimed suffix of one
@@ -83,6 +84,7 @@ fn next_claim(cursors:&[ClaimCursor],offsets:&[usize],home:usize,policy:ClaimPol
 
 const ABSENT:u32=u32::MAX;
 const RADIX:usize=512; // two 9-bit passes cover all 400x400 cells
+const INLINE_PORT_DELTAS:usize=16;
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
 struct Job{key:u32,slot:usize}
 impl Job{
@@ -379,6 +381,11 @@ impl SpatialWorkers{
 
     pub(super) fn run<F,G>(&self,views:&mut[View],process:&F,finish:&G)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync{
+        self.run_accounted(views,process,finish,0,None)
+    }
+    pub(super) fn run_accounted<F,G>(&self,views:&mut[View],process:&F,finish:&G,
+        phase:usize,mut port_phase:Option<&mut PortPhase>)->(u64,usize)
+    where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync{
         assert_eq!(self.workers,rayon::current_num_threads());
         debug_assert_eq!(self.offsets.len(),self.workers+1);
         debug_assert_eq!(self.offsets.last().copied(),Some(self.jobs.len()));
@@ -405,9 +412,12 @@ impl SpatialWorkers{
                 cursor.0.store(start,Ordering::Relaxed);
             }
         }
-        rayon::broadcast(|ctx|{
+        let port_lookup=port_phase.as_deref();
+        let workers=rayon::broadcast(|ctx|{
             let worker=ctx.index();
             let mut totals=(0,0);
+            let mut port_deltas=[0i64;INLINE_PORT_DELTAS];
+            let mut overflow_deltas=Vec::<(usize,i64)>::new();
             let mut visit=|range:Range<usize>|{
                 for job in &self.jobs[range]{
                     // SAFETY: prepare enumerates each live slot exactly once.
@@ -416,6 +426,16 @@ impl SpatialWorkers{
                     // No borrow survives visit(), and broadcast joins before
                     // any new publication or cursor reset.
                     totals=add_totals(totals,unsafe{tiles.visit(job.slot,1,process)});
+                    let delta=unsafe{tiles.take_port_work_delta(job.slot)};
+                    if delta!=0{
+                        if let Some(port)=port_lookup.and_then(|p|p.port_for_slot(job.slot)){
+                            if let Some(value)=port_deltas.get_mut(port){
+                                *value=value.saturating_add(delta);
+                            }else if let Some((_,value))=overflow_deltas.iter_mut().find(|(at,_)|*at==port){
+                                *value=value.saturating_add(delta);
+                            }else{overflow_deltas.push((port,delta));}
+                        }
+                    }
                 }
             };
             if steal{
@@ -426,8 +446,18 @@ impl SpatialWorkers{
                 visit(self.offsets[worker]..self.offsets[worker+1]);
             }
             finish();
-            totals
-        }).into_iter().fold((0,0),add_totals)
+            (totals,port_deltas,overflow_deltas)
+        });
+        drop(port_lookup);
+        let mut totals=(0,0);
+        for (worker_totals,deltas,overflow) in workers{
+            totals=add_totals(totals,worker_totals);
+            if let Some(ports)=port_phase.as_deref_mut(){
+                ports.apply_inline_work_deltas(phase,&deltas);
+                ports.apply_work_deltas(phase,&overflow);
+            }
+        }
+        totals
     }
 }
 

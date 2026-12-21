@@ -19,7 +19,8 @@ impl Default for PartialScatter {
     }
 }
 
-const MAX_SPANS:usize=24;
+// A 105-row STATE frame can contain at most 53 disjoint selected spans.
+const MAX_SPANS:usize=53;
 const BODY_CAP:usize=DGRAM_MAX-DATA_HDR;
 const MAX_REPEAT_RUNS:usize=128;
 const MEMO_SLOTS:usize=256;
@@ -137,12 +138,17 @@ impl Default for ReuseMode{
     }
 }
 
-#[derive(Clone,Copy,Default,Eq)]
+#[derive(Clone,Copy,Eq)]
 struct BlockKey{
     spans:[(u32,u32);MAX_SPANS],
     used:usize,
     count:usize,
     hash:u64,
+}
+impl Default for BlockKey {
+    fn default() -> Self {
+        Self { spans: [(0, 0); MAX_SPANS], used: 0, count: 0, hash: 0 }
+    }
 }
 impl PartialEq for BlockKey {
     #[inline]
@@ -287,7 +293,8 @@ impl SharedBody{
             }else{emit(&headers.headers[i][..DATA_HDR]);}
             if let Some(block)=block{
                 let start=if self.fresh_headers{STATE_HEADER}else{0};
-                let end=if i+1==headers.segs{block.len}else{BODY_CAP};
+                let end=if i+1==headers.segs{block.len}
+                    else{headers.stride.saturating_sub(DATA_HDR).min(BODY_CAP)};
                 emit(&block.bytes[start..end]);
             }
             if i+1==headers.segs{emit(tail);}
@@ -541,6 +548,28 @@ impl Cache{
         if run.is_some()||spans.next().is_some(){return None;}
         Some(())
     }
+    fn make_keys_selection(&mut self,records_len:usize,
+        selection:&[crate::view::StateSelection],mut count:usize)->Option<()>{
+        self.keys.clear();
+        let keys=&mut self.keys;
+        let mut left=count.min(FIT);
+        let mut key=BlockKey::default();
+        let mut invalid=false;
+        crate::view::StateSelection::for_each_run(selection,|mut run|{
+            if invalid||run.start>=run.end||run.end>records_len{invalid=true;return;}
+            while !run.is_empty(){
+                let n=left.min(run.len());
+                if n==0||key.push(run.start,n).is_none(){invalid=true;return;}
+                run.start+=n;left-=n;count-=n;
+                if left==0{
+                    key.finish();keys.push(key);key=BlockKey::default();
+                    left=count.min(FIT);
+                }
+            }
+        });
+        if invalid||count!=0||key.count!=0{return None;}
+        Some(())
+    }
     #[inline]
     fn find(&self,key:&BlockKey)->Option<&Arc<FrameBlock>>{
         let entry=self.entries[key.slot()].as_ref()?;
@@ -659,15 +688,29 @@ impl Cache{
         self.clear_last_plan();
         self.clear_resolved();
         if self.make_keys(records.len(),runs,count).is_none(){return false;}
+        self.finish_prepare(records,tick,Some(runs),count)
+    }
+    pub(in crate::udp) fn prepare_selection(&mut self,records:&[[u8;RECORD]],
+        selection:&[crate::view::StateSelection],tick:u32,count:usize)->bool{
+        self.begin(tick,records);
+        self.memo_hit=false;self.memo_key=None;
+        self.clear_repeat();self.clear_resolved();
+        if self.make_keys_selection(records.len(),selection,count).is_none(){return false;}
+        self.finish_prepare(records,tick,None,count)
+    }
+    fn finish_prepare(&mut self,records:&[[u8;RECORD]],tick:u32,
+        repeat_runs:Option<&[Range<usize>]>,count:usize)->bool{
         for i in 0..self.keys.len(){
             let key=self.keys[i];self.observe(key,records,tick);
         }
         // Recheck exact keys after observation: another frame of the
         // same view might have evicted a colliding direct-map slot.
         let hits=if self.resolve_mode.0{self.resolve_keys()}else{self.keys.iter().filter(|k|self.find(k).is_some()).count()};
-        let ready=hits!=0&&hits*2>=self.keys.len();
-        if ready&&self.reuse!=ReuseMode::Off&&runs.len()<=MAX_REPEAT_RUNS{
-            self.last_runs.extend_from_slice(runs);self.last_count=Some(count);
+        let ready=hits!=0&&(!self.partial.0||hits*2>=self.keys.len());
+        if ready&&self.reuse!=ReuseMode::Off{
+            if let Some(runs)=repeat_runs.filter(|runs|runs.len()<=MAX_REPEAT_RUNS){
+                self.last_runs.extend_from_slice(runs);self.last_count=Some(count);
+            }
         }
         let missing = self.keys.len() - hits;
         if self.partial.0 && ready && missing > 0
@@ -786,6 +829,14 @@ impl Cache{
         }
         self.plan_for(runs,count).map(|body|bank.adopt(body))
     }
+    pub(in crate::udp) fn plan_source_current(&mut self,
+        bank:Option<&mut BodyBank>)->Option<BodyRef>{
+        let Some(bank)=bank else{return self.plan().map(BodyRef::Owned);};
+        if (self.memo_hit||self.memo_key.is_none())&&self.last_plan.is_some(){
+            return Some(bank.acquire(self.last_plan.as_ref().unwrap()));
+        }
+        self.plan().map(|body|bank.adopt(body))
+    }
     // Called only after all synchronous queues are drained. An evicted
     // body may now be uniquely owned and eligible for the existing pool.
     // Remaining cache references are released by ordinary end_tick().
@@ -820,7 +871,8 @@ impl Cache{
             header[17]=i as u8;buf.extend_from_slice(&header);
             if let Some(key)=self.keys.get(i){
                 if let Some(block)=self.find_at(i,key){
-                    let len=if i+1==layout.segs{block.len}else{BODY_CAP};
+                    let len=if i+1==layout.segs{block.len}
+                        else{layout.stride.saturating_sub(DATA_HDR).min(BODY_CAP)};
                     let start=if self.reuse==ReuseMode::Persistent{
                         buf.extend_from_slice(&key.header(tick));STATE_HEADER
                     }else{0};
@@ -831,7 +883,7 @@ impl Cache{
                 }
             }
             if i+1==layout.segs{buf.extend_from_slice(tail);}
-            else{buf.resize((i+1)*DGRAM_MAX,0);}
+            else{buf.resize((i+1)*layout.stride,0);}
         }
         debug_assert_eq!(buf.len(),layout.total);
         buf

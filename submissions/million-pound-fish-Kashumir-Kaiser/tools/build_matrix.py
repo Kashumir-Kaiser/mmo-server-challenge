@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from bench import DEFAULT, PROFILES, COMPETITION_FEATURES, runtime_setting
+from bench import DEFAULT, PROFILES, runtime_setting
 
 ENTRY = Path(__file__).resolve().parents[1]
 ROOT = ENTRY.parents[1]
@@ -111,7 +111,7 @@ def main():
     p.add_argument("--run", action="store_true", help="run local holds after building")
     p.add_argument("--profile", choices=[x for x in PROFILES if x != "baseline"],
                    default="threshold", help="same runtime settings for every binary")
-    p.add_argument("--features", default=COMPETITION_FEATURES, help="same Cargo features for every binary")
+    p.add_argument("--features", default="", help="same Cargo features for every binary")
     p.add_argument("--setting", type=runtime_setting, action="append", default=[])
     p.add_argument("--terrain", type=Path, default=ENTRY / "terrain.txt")
     p.add_argument("--count", type=positive, default=2000)

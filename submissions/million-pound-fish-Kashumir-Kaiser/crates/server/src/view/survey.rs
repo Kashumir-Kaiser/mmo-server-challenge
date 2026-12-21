@@ -24,6 +24,8 @@ const ABSENT:f32=-1_000_000.;
 struct Point {id:u32,x:f32,y:f32}
 #[derive(Default)]
 struct Frame {tick:Option<u32>,points:Vec<Point>}
+#[derive(Clone,Copy)]
+struct Retirement {slot:usize,id:u32}
 #[derive(Default)]
 struct Aligned {
     tick:Option<u32>,
@@ -89,15 +91,20 @@ struct CellRun {
 pub(super) struct SurveyGrid {
     enabled:bool,
     tick:Option<u32>,
+    layout_epoch:Option<u64>,
     cursor:usize,
     frames:[Frame;HISTORY],
     aligned:[Aligned;AGES],
     cells:Vec<CellRun>,
     row_starts:Vec<usize>,
-    id_rows:HashMap<u32,usize>,
+    // Direct authoritative slot lookup; the row identity is checked by
+    // the viewer before the index is trusted.
+    slot_rows:Vec<usize>,
     // No wire identity can be reassigned while a past survey can refer
     // to it, even if the u32 allocator wraps immediately after retirement.
     recent_ids:HashMap<u32,u32>,
+    retirement_ticks:[Option<u32>;HISTORY],
+    retirements:[Vec<Retirement>;HISTORY],
 }
 impl Default for SurveyGrid {
     fn default()->Self{
@@ -115,22 +122,36 @@ impl Default for SurveyGrid {
 }
 impl SurveyGrid {
     pub(super) fn new(enabled:bool)->Self{
-        Self{enabled,tick:None,cursor:0,frames:Default::default(),aligned:Default::default(),
-            cells:Vec::new(),row_starts:Vec::new(),id_rows:HashMap::new(),recent_ids:HashMap::new()}
+        Self{enabled,tick:None,layout_epoch:None,cursor:0,frames:Default::default(),aligned:Default::default(),
+            cells:Vec::new(),row_starts:Vec::new(),slot_rows:Vec::new(),recent_ids:HashMap::new(),
+            retirement_ticks:[None;HISTORY],retirements:std::array::from_fn(|_|Vec::new())}
     }
     pub(super) fn enabled(&self)->bool{self.enabled}
-    pub(super) fn retire(&mut self,id:u32,tick:u32){
-        if self.enabled{self.recent_ids.insert(id,tick);}
+    pub(super) fn prior_slot_rows(&self)->Option<&[usize]>{
+        self.tick.map(|_|self.slot_rows.as_slice())
+    }
+    pub(super) fn retire(&mut self,id:u32,slot:usize,tick:u32){
+        if self.enabled{
+            self.recent_ids.insert(id,tick);
+            let index=tick as usize%HISTORY;
+            if self.retirement_ticks[index]!=Some(tick){
+                self.retirements[index].clear();
+                self.retirement_ticks[index]=Some(tick);
+            }
+            self.retirements[index].push(Retirement{slot,id});
+        }
     }
     pub(super) fn retired_recently(&self,id:u32,tick:u32)->bool{
         self.enabled&&self.recent_ids.get(&id).is_some_and(|&old|tick.wrapping_sub(old)<=HISTORY as u32)
     }
     pub(super) fn prepare(&mut self,keys:&[u32],xs:&[f32],ys:&[f32],
-                          ids:&[u32],slots:&[usize],tick:u32){
+                          ids:&[u32],slots:&[usize],tick:u32,layout_epoch:u64){
         assert!(self.enabled);
         let n=ids.len();
         debug_assert_eq!(n,keys.len());debug_assert_eq!(n,xs.len());
         debug_assert_eq!(n,ys.len());debug_assert_eq!(n,slots.len());
+        let same_layout=self.tick==Some(tick.wrapping_sub(1))
+            &&self.layout_epoch==Some(layout_epoch);
         if self.tick!=Some(tick){self.cursor=(self.cursor+1)%HISTORY;}
         self.tick=Some(tick);
         self.recent_ids.retain(|_,old|tick.wrapping_sub(*old)<=HISTORY as u32);
@@ -140,14 +161,42 @@ impl SurveyGrid {
             let cap=slots.iter().copied().max().map_or(0,|s|s+1);
             current.points.resize(cap,Point::default());
             current.points.fill(Point::default());
-            self.id_rows.clear();
+            self.slot_rows.resize(cap,usize::MAX);
+            self.slot_rows.fill(usize::MAX);
             for row in 0..n{
                 current.points[slots[row]]=Point{id:ids[row],x:xs[row],y:ys[row]};
-                self.id_rows.insert(ids[row],row);
+                self.slot_rows[slots[row]]=row;
             }
         }
-        let current=&self.frames[self.cursor];
-        for (age,a) in self.aligned.iter_mut().enumerate(){
+        if same_layout{
+            // The row-to-slot publication is certified unchanged. Shift
+            // prior alignments by age and validate identities only in the
+            // newly added age-zero frame.
+            self.aligned.swap(2,3);self.aligned.swap(1,2);self.aligned.swap(0,1);
+            let prior_tick=tick.wrapping_sub(1);
+            let a=&mut self.aligned[0];
+            a.tick=None;a.retired.clear();a.shift=0.;a.all_near_known=false;
+            if let Some(old)=self.frames.iter().find(|f|f.tick==Some(prior_tick)){
+                a.tick=Some(prior_tick);
+                a.xs.resize(n,ABSENT);a.ys.resize(n,ABSENT);
+                a.present.resize(n.div_ceil(64),0);a.present.fill(0);
+                for row in 0..n{
+                    let p=old.points.get(slots[row]).copied().unwrap_or_default();
+                    debug_assert_eq!(p.id,ids[row],"certified survey row identity");
+                    if p.id==ids[row]{
+                        a.xs[row]=p.x;a.ys[row]=p.y;
+                        a.present[row/64]|=1u64<<(row%64);
+                        a.shift=a.shift.max((p.x-xs[row]).abs()).max((p.y-ys[row]).abs());
+                    }else{a.xs[row]=ABSENT;a.ys[row]=ABSENT;}
+                }
+            }
+            a.all_near_known=a.tick.is_some()&&a.shift<=24.;
+            let step_shift=a.shift;
+            for older in self.aligned.iter_mut().skip(1){
+                older.shift+=step_shift;
+                older.all_near_known=older.tick.is_some()&&older.shift<=24.;
+            }
+        }else{for (age,a) in self.aligned.iter_mut().enumerate(){
             let prior_tick=tick.wrapping_sub(age as u32+1);
             a.tick=None;a.retired.clear();a.shift=0.;a.all_near_known=false;
             let Some(old)=self.frames.iter().find(|f|f.tick==Some(prior_tick))else{continue;};
@@ -166,19 +215,25 @@ impl SurveyGrid {
             // its measured shift is at most a.shift. The old per-viewer
             // guard 2*(shift+viewer)<=99 holds globally if shift<=24.
             a.all_near_known=a.shift<=24.;
-            for (slot,p) in old.points.iter().copied().enumerate(){
-                if p.id!=0&&current.points.get(slot).map(|q|q.id)!=Some(p.id){
-                    a.retired.push(p);
+            for elapsed in 0..=age{
+                let retired_tick=tick.wrapping_sub(elapsed as u32);
+                let index=retired_tick as usize%HISTORY;
+                if self.retirement_ticks[index]!=Some(retired_tick){continue;}
+                for event in &self.retirements[index]{
+                    if let Some(p)=old.points.get(event.slot).copied().filter(|p|p.id==event.id){
+                        a.retired.push(p);
+                    }
                 }
             }
-        }
+        }}
+        self.layout_epoch=Some(layout_epoch);
         // Compact metadata only for occupied phase/cell runs. Five
         // independent actual-coordinate extrema are enough to prove
         // all-inside/all-outside without visiting any lane.
         self.cells.clear();self.row_starts.clear();
-        self.row_starts.resize(PHASES*SIDE+1,0);
+        self.row_starts.resize(SIDE+1,0);
         let mut row=0;
-        for grid_row in 0..PHASES*SIDE{
+        for grid_row in 0..SIDE{
             self.row_starts[grid_row]=self.cells.len();
             while row<n&&keys[row] as usize/SIDE==grid_row{
                 let start=row;let key=keys[row];
@@ -195,7 +250,7 @@ impl SurveyGrid {
                 self.cells.push(CellRun{col:key as usize%SIDE,start,end:row,now,old});
             }
         }
-        self.row_starts[PHASES*SIDE]=self.cells.len();
+        self.row_starts[SIDE]=self.cells.len();
         debug_assert_eq!(row,n);
     }
 }
@@ -203,6 +258,7 @@ impl SurveyGrid {
 #[derive(Default)]
 pub(super) struct SurveyView {
     last:Option<u32>,
+    pub(super) phase:Option<u8>,
     // Only subjects not known at last survey, announced immediately
     // by the near path. Ordinary existing subjects require no set.
     fresh:HashMap<u32,usize>,
@@ -239,6 +295,31 @@ fn append_except(runs:&mut Vec<std::ops::Range<usize>>,a:usize,b:usize,own:usize
     if own+1<b{append_run(runs,own+1,b);}
     b-a-1
 }
+fn select_except(runs:&mut Vec<std::ops::Range<usize>>,selection:&mut Vec<super::StateSelection>,
+                 stats:&mut super::SelectionStats,selected_count:&mut usize,
+                 a:usize,b:usize,own:usize)->usize{
+    #[cfg(test)]
+    let count=append_except(runs,a,b,own);
+    #[cfg(not(test))]
+    let count=if own<a||own>=b{b-a}else{b-a-1};
+    if own<a||own>=b{
+        if a<b{
+            selection.push(super::StateSelection{base:a,end:b,bits:0});
+            stats.push_span(a,b,crate::udp::STATE_RECORDS_PER_DGRAM);
+        }
+    }else{
+        if a<own{
+            selection.push(super::StateSelection{base:a,end:own,bits:0});
+            stats.push_span(a,own,crate::udp::STATE_RECORDS_PER_DGRAM);
+        }
+        if own+1<b{
+            selection.push(super::StateSelection{base:own+1,end:b,bits:0});
+            stats.push_span(own+1,b,crate::udp::STATE_RECORDS_PER_DGRAM);
+        }
+    }
+    *selected_count+=count;
+    count
+}
 fn columns(w:Window,row:usize)->Option<(usize,usize)>{
     (w.ly as usize<=row&&row<=w.hy as usize).then_some((w.lo,w.hi))
 }
@@ -253,13 +334,16 @@ fn union_columns(a:Window,b:Option<Window>,row:usize)->Option<(usize,usize)>{
 // publication. Cold joins perform a complete survey. The same stable
 // viewer cohort surveys at least once in every four consecutive ticks.
 pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>],
-                                     grid:&Grid,tick:u32)->usize{
+                                     grid:&Grid,slot:usize,tick:u32)->usize{
+    let View{survey:state,left,runs,selection,selection_stats,selected_count,state_count,events,..}=view;
     let g=&grid.survey;
     assert_eq!(g.tick,Some(tick),"temporal history must be published before fanout");
-    let own=g.id_rows[&p.id];
-    let state=&mut view.survey;
+    let own=g.slot_rows.get(slot).copied()
+        .filter(|&row|row<grid.ids.len()&&grid.slots[row]==slot&&grid.ids[row]==p.id)
+        .expect("viewer slot must identify its current spatial row");
     let age=state.last.map(|t|tick.wrapping_sub(t) as usize);
-    let survey=age.is_none_or(|a|a>=4)||tick%4==p.id%4;
+    let phase=state.phase.unwrap_or((p.id%PHASES as u32) as u8);
+    let survey=age.is_none_or(|a|a>=4)||tick%4==u32::from(phase);
     let prior=age.map(|a|{
         assert!((1..=AGES).contains(&a),"live viewer missed temporal publication");
         let stamp=tick.wrapping_sub(a as u32);
@@ -284,27 +368,25 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
     let r2=if survey{FULL2}else{NEAR2};
     let now=Window::new(p.x,p.y,if survey{151.}else{51.});
     let before=if survey{prior.map(|(_,center,a)|Window::new(center.x,center.y,151.+a.shift))}else{None};
-    view.left.clear();state.info_rows.clear();
+    left.clear();state.info_rows.clear();
     if survey{
         let current=&g.frames[g.cursor];
         for (&id,&s) in &state.fresh{
             let still=current.points.get(s).is_some_and(|q|q.id==id&&within(*q,p.x,p.y,FULL2));
-            if !still{view.left.push(id);}
+            if !still{left.push(id);}
         }
         if let Some((_,center,a))=prior{
             for &q in &a.retired{
-                if q.id!=p.id&&within(q,center.x,center.y,FULL2){view.left.push(q.id);}
+                if q.id!=p.id&&within(q,center.x,center.y,FULL2){left.push(q.id);}
             }
         }
     }
     let y0=before.map_or(now.ly,|w|w.ly.min(now.ly)) as usize;
     let y1=before.map_or(now.hy,|w|w.hy.max(now.hy)) as usize;
     let mut candidates=0usize;
-    for phase in 0..PHASES{
-        for y in y0..=y1{
+    for y in y0..=y1{
             let Some((lo,hi))=union_columns(now,before,y)else{continue;};
-            let r=phase*SIDE+y;
-            let row=&g.cells[g.row_starts[r]..g.row_starts[r+1]];
+            let row=&g.cells[g.row_starts[y]..g.row_starts[y+1]];
             let a=row.partition_point(|c|c.col<lo);
             let b=row.partition_point(|c|c.col<=hi);
             for c in &row[a..b]{
@@ -322,8 +404,8 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                 // Steady interiors: no per-lane distance evaluation,
                 // membership access, or INFO/LEAVE bookkeeping at all.
                 if curr==Class::Full&&prev==Class::Full{
-                    let count=append_except(&mut view.runs,c.start,c.end,own);
-                    if COUNT{view.state_count+=count;}
+                    let count=select_except(runs,selection,selection_stats,selected_count,c.start,c.end,own);
+                    if COUNT{*state_count+=count;}
                     continue;
                 }
                 for start in (c.start..c.end).step_by(WIDTH){
@@ -351,23 +433,29 @@ pub(super) fn build<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<Pla
                     if survey{
                         let mut leave=previous&!current;
                         while leave!=0{
-                            view.left.push(grid.ids[start+leave.trailing_zeros() as usize]);
+                            left.push(grid.ids[start+leave.trailing_zeros() as usize]);
                             leave&=leave-1;
                         }
                     }
-                    if current!=0{append_bits(&mut view.runs,start,current);}
-                    if COUNT{view.state_count+=current.count_ones() as usize;}
+                    if current!=0{
+                        selection.push(super::StateSelection{base:start,end,bits:current});
+                        selection_stats.push_mask(start,end,current,crate::udp::STATE_RECORDS_PER_DGRAM);
+                        #[cfg(test)]
+                        append_bits(runs,start,current);
+                        let selected=current.count_ones() as usize;
+                        *selected_count+=selected;
+                        if COUNT{*state_count+=selected;}
+                    }
                 }
             }
-        }
     }
-    for ids in view.left.chunks(300){
-        let at=begin(&mut view.events,S_LEAVE);
-        view.events.u32(tick).u16(ids.len() as u16);
-        for id in ids{view.events.u32(*id);}
-        end(&mut view.events,at);
+    for ids in left.chunks(300){
+        let at=begin(events,S_LEAVE);
+        events.u32(tick).u16(ids.len() as u16);
+        for id in ids{events.u32(*id);}
+        end(events,at);
     }
-    for &row in &state.info_rows{grid.append_info(cold,row,&mut view.events);}
+    for &row in &state.info_rows{grid.append_info(cold,row,events);}
     if survey{state.fresh.clear();state.last=Some(tick);}
     candidates
 }

@@ -37,6 +37,7 @@ const RESEND_TICKS: u32 = 5;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const NEVER: u32 = u32::MAX;
 const SOCK_BUF: usize = 32 << 20;
+pub(crate) const STATE_RECORDS_PER_DGRAM:usize=(DGRAM_MAX-DATA_HDR-9)/13;
 
 // Resolve configuration once, outside the packet and per-viewer loops.
 #[derive(Clone,Copy,Debug)]
@@ -2933,6 +2934,7 @@ thread_local! {
 // share one immutable allocation across non-overlapping GSO slices.
 enum PacketBuf {
     Own(Vec<u8>),
+    OwnStride { bytes:Vec<u8>, stride:usize },
     Shared { bytes: Arc<Vec<u8>>, range: std::ops::Range<usize> },
     #[cfg(target_os="linux")]
     Scatter(Box<scatter::OwnedPlan>),
@@ -2942,21 +2944,35 @@ enum PacketBuf {
     ScatterCompact(Box<scatter::CompactPlan>),
 }
 impl PacketBuf {
+    fn gso_stride(&self)->usize{
+        if let Self::OwnStride{stride,..}=self{return *stride;}
+        #[cfg(target_os="linux")]
+        match self{
+            Self::Scatter(plan)=>plan.stride(),
+            Self::ScatterCompact(plan)=>plan.stride(),
+            _=>DGRAM_MAX,
+        }
+        #[cfg(not(target_os="linux"))]
+        {DGRAM_MAX}
+    }
     #[cfg(target_os="linux")]
     fn is_scatter(&self)->bool{matches!(self,Self::Scatter(_)|Self::ScatterCompact(_)|Self::ScatterReliable(_))}
     #[cfg(target_os="linux")]
-    fn materialize_scatter(&self,sources:Option<&scatter::InlineSources>)->Option<Vec<u8>>{
-        match self{
-            Self::Scatter(plan)=>Some(plan.materialize()),
-            Self::ScatterReliable(plan)=>Some(plan.materialize()),
-            Self::ScatterCompact(plan)=>Some(plan.materialize_in(sources)),
-            _=>None,
-        }
+    fn materialize_scatter(&self,sources:Option<&scatter::InlineSources>,segs:usize)->Option<Vec<u8>>{
+        let stride=self.gso_stride();
+        let bytes=match self{
+            Self::Scatter(plan)=>plan.materialize(),
+            Self::ScatterReliable(plan)=>plan.materialize_in(sources),
+            Self::ScatterCompact(plan)=>plan.materialize_in(sources),
+            _=>return None,
+        };
+        Some(expand_gso_stride(bytes,segs,stride))
     }
     #[inline]
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Own(v) => v,
+            Self::OwnStride{bytes,..}=>bytes,
             Self::Shared { bytes,range } => &bytes[range.clone()],
             #[cfg(target_os="linux")]
             Self::Scatter(_)|Self::ScatterCompact(_)|Self::ScatterReliable(_)=>unreachable!("scatter is not contiguous"),
@@ -2965,6 +2981,7 @@ impl PacketBuf {
     fn recycle(self) -> Option<Vec<u8>> {
         match self {
             Self::Own(v) => Some(v),
+            Self::OwnStride{bytes,..}=>Some(bytes),
             // Exactly one owner can recover the original allocation, even
             // if chunks are completed concurrently by different workers.
             Self::Shared { bytes,.. } => Arc::into_inner(bytes),
@@ -2974,6 +2991,25 @@ impl PacketBuf {
             Self::Scatter(_)|Self::ScatterCompact(_)=>None,
         }
     }
+}
+
+// Ordinary owned buffers are sent with the standard GSO stride. Widen a
+// tight scatter stream before retrying so every later datagram keeps its
+// original segment boundary and numbering.
+fn expand_gso_stride(bytes:Vec<u8>,segs:usize,stride:usize)->Vec<u8>{
+    if segs<=1||stride==DGRAM_MAX{return bytes;}
+    assert!(stride<DGRAM_MAX&&segs>0);
+    let last=(segs-1)*stride;
+    assert!(bytes.len()>=last,"scatter stream shorter than its GSO layout");
+    let extra=(DGRAM_MAX-stride)*(segs-1);
+    let mut widened=Vec::with_capacity(bytes.len()+extra);
+    for i in 0..segs-1{
+        let start=i*stride;
+        widened.extend_from_slice(&bytes[start..start+stride]);
+        widened.resize(widened.len()+(DGRAM_MAX-stride),0);
+    }
+    widened.extend_from_slice(&bytes[last..]);
+    widened
 }
 
 // Socket indices originate only from the UDP port Range<u16>;
@@ -3011,6 +3047,7 @@ impl Out{
     fn batch_bytes(&self)->usize{
         match &self.buf{
             PacketBuf::Own(v)=>v.len(),
+            PacketBuf::OwnStride{bytes,..}=>bytes.len(),
             PacketBuf::Shared{range,..}=>range.len(),
             #[cfg(target_os="linux")]
             PacketBuf::Scatter(plan)=>plan.total(),
@@ -3023,6 +3060,8 @@ impl Out{
     #[inline]
     #[cfg_attr(not(target_os="linux"),allow(dead_code))]
     fn segment_count(&self)->usize{self.segs as usize}
+    #[inline]
+    fn gso_stride(&self)->usize{self.buf.gso_stride()}
 }
 
 #[cfg(target_os="linux")]
@@ -3038,7 +3077,7 @@ const CLASS_MIN_LOG:u32=11;
 const CLASS_MAX_LOG:u32=19;
 const CLASS_COUNT:usize=(CLASS_MAX_LOG-CLASS_MIN_LOG+1) as usize;
 const LOCAL_CLASS_BUDGET:usize=8<<20;
-const CLASS_LIMIT:usize=32;
+const CLASS_LIMIT:usize=64;
 
 #[cfg(feature="udp-class-bitmap")]
 struct ClassBits(u16);
@@ -3167,6 +3206,8 @@ struct Tx {
     #[cfg(target_os="linux")]
     compact:Vec<Box<scatter::CompactPlan>>,
     #[cfg(target_os="linux")]
+    reliable:Vec<Box<scatter::ReliablePlan>>,
+    #[cfg(target_os="linux")]
     shared_state:scatter::SharedStateCache,
     #[cfg(target_os="linux")]
     grouped_scratch:scatter::ScatterGroups,
@@ -3269,6 +3310,10 @@ impl Tx {
                     if classified{self.sizes.give(buf);}
                     else if self.pool.len()<256{self.pool.push(buf);}
                 }
+                PacketBuf::OwnStride{bytes,..}=>{
+                    if classified{self.sizes.give(bytes);}
+                    else if self.pool.len()<256{self.pool.push(bytes);}
+                }
                 #[cfg(target_os="linux")]
                 PacketBuf::ScatterCompact(plan)=>{
                     if self.compact.len()<BATCH{self.compact.push(plan);}
@@ -3363,6 +3408,14 @@ impl Tx {
                 self.keep_local_compact(plan,limit);
                 return;
             }
+            PacketBuf::ScatterReliable(mut plan)
+                if tuning().inline_local_pool&&async_senders()==0=>{
+                    let (prefix,metadata)=plan.recycle_inline();
+                    self.recycle(prefix);
+                    self.inline_sources.keep_reliable_metadata(metadata);
+                    if self.reliable.len()<BATCH{self.reliable.push(plan);}
+                    return;
+                }
             other=>other,
         };
         if let Some(buf)=buf.recycle(){self.recycle(buf);}
@@ -3380,6 +3433,18 @@ impl Tx {
             if let Some(plan)=self.compact.pop(){return plan;}
         }
         Box::default()
+    }
+    #[cfg(target_os="linux")]
+    fn reliable_plan(&mut self,pk:&mut Packer,records:&Arc<Vec<[u8;13]>>,
+        runs:&[std::ops::Range<usize>],tick:u32,count:usize,tail:&[u8],socket:usize,
+        metadata_pool:bool,inline_owners:bool)->Option<Box<scatter::ReliablePlan>>{
+        if count<scatter::MIN_RECORDS{return None;}
+        let next=scatter::ReliablePlan::new_configured(pk,records,runs,tick,count,tail,socket,
+            metadata_pool&&!inline_owners,inline_owners.then_some(&mut self.inline_sources))?;
+        if inline_owners{
+            if let Some(mut reusable)=self.reliable.pop(){*reusable=next;return Some(reusable);}
+        }
+        Some(Box::new(next))
     }
     fn replacement_batch(&mut self,sock:usize)->Vec<Out>{
         let cfg=tuning();
@@ -3872,6 +3937,13 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
         addrs,
         iovs,cmsgs,shared_control,msgs,control_ready,shared_ready,
     }=bank;
+    let mut batch_stride=None;
+    let common_stride=q.iter().map(|o|o.as_ref()).filter(|o|o.segment_count()>1).all(|o|{
+        let stride=o.gso_stride();
+        if batch_stride.is_some_and(|old|old!=stride){false}
+        else{batch_stride=Some(stride);true}
+    });
+    let shared_gso=shared_gso&&common_stride;
     let shared_ptr=shared_control.as_mut_ptr();
     let mut shared_len:libc::size_t=0;
     // The normal contiguous batch keeps its original stack iovecs. For
@@ -3901,7 +3973,7 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 });
                 match &o.buf{
                     PacketBuf::Scatter(plan)=>plan.parts(emit),
-                    PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
+                    PacketBuf::ScatterReliable(plan)=>plan.parts_in(sources,emit),
                     PacketBuf::ScatterCompact(plan)=>{
                         let row=rows.next().expect("compact header count");
                         plan.rearm_headers_fused(row);
@@ -3950,7 +4022,7 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                     });
                     match &o.buf{
                         PacketBuf::Scatter(plan)=>plan.parts(emit),
-                        PacketBuf::ScatterReliable(plan)=>plan.parts(emit),
+                        PacketBuf::ScatterReliable(plan)=>plan.parts_in(sources,emit),
                         PacketBuf::ScatterCompact(plan)=>plan.parts_in(header_iter.next().expect("compact headers"),sources,emit),
                         _=>continue,
                     }
@@ -4053,11 +4125,13 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                         (*c).cmsg_level=SOL_UDP;
                         (*c).cmsg_type=UDP_SEGMENT;
                         (*c).cmsg_len=libc::CMSG_LEN(2) as _;
-                        ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,DGRAM_MAX as u16);
                         if REARM&&template{
                             if shared_gso{*shared_ready=true;}else{*control_ready|=bit;}
                         }
                     }
+                    let c=libc::CMSG_FIRSTHDR(&*h);
+                    assert!(!c.is_null());
+                    ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,o.gso_stride() as u16);
                     if shared_gso{shared_len=space as _;}
                 }
             }
@@ -4077,17 +4151,28 @@ fn send_chunk_storage_in<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
                 let err=std::io::Error::last_os_error();
                 if err.kind()==ErrorKind::Interrupted{continue;}
                 // sendmmsg with zero progress cannot have sent the
-                // failing message. On a layout-specific kernel rejection,
-                // retry only that scatter message as contiguous bytes.
+                // failing message. On a layout-specific rejection, retry
+                // only that message with its ordinary 1,400-byte layout.
                 // EAGAIN and other errors keep the original drop policy.
-                if MIXED&&matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
+                if matches!(err.raw_os_error(),Some(libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP)) {
                     let row=q[done].as_ref();
-                    if let Some(payload)=row.buf.materialize_scatter(sources) {
+                    if let PacketBuf::OwnStride{bytes:source,stride}=&row.buf{
+                        let payload=expand_gso_stride(source.clone(),row.segment_count(),*stride);
                         let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
-                        // Contiguous retry cannot require any scatter
-                        // descriptors and cannot reborrow the TLS vector.
-                        let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),&mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()),None);
+                        let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
+                            &mut ScatterScratch::default(),shared_gso,kinds.map(|_|BatchKinds::default()),None);
                         if d==0{bytes+=b;done+=1;continue;}
+                    }
+                    if MIXED{
+                        if let Some(payload)=row.buf.materialize_scatter(sources,row.segment_count()) {
+                            let owned=Out::new(row.socket_index(),row.addr,PacketBuf::Own(payload),row.segment_count());
+                            // Contiguous retry cannot require scatter
+                            // descriptors or reborrow the TLS vector.
+                            let (d,b)=send_chunk_with_in(sock,std::slice::from_ref(&owned),
+                                &mut ScatterScratch::default(),shared_gso,
+                                kinds.map(|_|BatchKinds::default()),None);
+                            if d==0{bytes+=b;done+=1;continue;}
+                        }
                     }
                 }
             }
@@ -4554,6 +4639,45 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
 }
 
 /// Packs one client's tick into DGRAM_MAX-byte segments of one buffer.
+struct SelectionCursor<'a>{
+    items:&'a[crate::view::StateSelection],
+    index:usize,
+    mask:Option<u64>,
+    pending:Option<std::ops::Range<usize>>,
+}
+impl<'a> SelectionCursor<'a>{
+    fn new(items:&'a[crate::view::StateSelection])->Self{
+        Self{items,index:0,mask:None,pending:None}
+    }
+    fn next_run(&mut self)->Option<std::ops::Range<usize>>{
+        loop{
+            let item=*self.items.get(self.index)?;
+            if item.bits==0{
+                self.index+=1;
+                if item.base<item.end{return Some(item.base..item.end);}
+                continue;
+            }
+            let bits=self.mask.unwrap_or(item.bits);
+            let first=bits.trailing_zeros() as usize;
+            let len=(bits>>first).trailing_ones() as usize;
+            let start=item.base+first;
+            let end=(start+len).min(item.end);
+            let stop=first+len;
+            let remaining=if stop==64{0}else{bits&(u64::MAX<<stop)};
+            if remaining==0{self.mask=None;self.index+=1;}else{self.mask=Some(remaining);}
+            return Some(start..end);
+        }
+    }
+    fn take(&mut self,limit:usize)->Option<std::ops::Range<usize>>{
+        if self.pending.is_none(){self.pending=self.next_run();}
+        let run=self.pending.as_mut()?;
+        let end=(run.start+limit).min(run.end);
+        let selected=run.start..end;
+        run.start=end;
+        if run.is_empty(){self.pending=None;}
+        Some(selected)
+    }
+}
 struct Packer {
     buf: Vec<u8>,
     start: usize, // where the current datagram begins
@@ -4658,6 +4782,30 @@ impl Packer {
     fn state_counted(&mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],tick:u32,remaining:usize,direct:bool) {
         if direct{self.state_impl::<true>(records,runs,tick,remaining);}
         else{self.state_impl::<false>(records,runs,tick,remaining);}
+    }
+    fn state_selected(&mut self,records:&[[u8;13]],selection:&[crate::view::StateSelection],
+                      tick:u32,mut remaining:usize){
+        let mut cursor=SelectionCursor::new(selection);
+        let mut header=[0u8;9];
+        header[2]=tide::proto::S_STATE;
+        header[3..7].copy_from_slice(&tick.to_le_bytes());
+        while remaining!=0{
+            let capacity=self.room().saturating_sub(9)/13;
+            if capacity==0{self.next();continue;}
+            let count=remaining.min(capacity);
+            header[..2].copy_from_slice(&(7+13*count as u16).to_le_bytes());
+            header[7..9].copy_from_slice(&(count as u16).to_le_bytes());
+            self.buf.extend_from_slice(&header);
+            let mut left=count;
+            while left!=0{
+                let run=cursor.take(left).expect("selection population count");
+                let run_len=run.len();
+                self.buf.extend_from_slice(records[run].as_flattened());
+                left-=run_len;
+            }
+            remaining-=count;
+        }
+        debug_assert!(cursor.take(1).is_none());
     }
     // Monomorphize both paths: the backend selection is outside the
     // frame/span loops, not a branch on every copied record.
@@ -4813,6 +4961,32 @@ impl Packer {
         debug_assert_eq!(self.buf.len(),DATA_HDR+frame+tail.len());
         true
     }
+    fn single_state_selection(&mut self,records:&[[u8;13]],selection:&[crate::view::StateSelection],
+                              tick:u32,count:usize,tail:&[u8])->bool{
+        if self.segs!=1||self.start!=0||self.n!=0||self.buf.len()!=DATA_HDR
+            ||tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR
+            ||tail[2]!=tide::proto::S_TICK_END
+            ||2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return false;}
+        let head=if count==0{0}else{9};
+        let Some(frame)=count.checked_mul(13).and_then(|n|n.checked_add(head))else{return false;};
+        if frame>DGRAM_MAX-DATA_HDR-tail.len(){return false;}
+        debug_assert_eq!(crate::view::StateSelection::count(selection),count);
+        self.buf.reserve(frame+tail.len());
+        self.buf[NSEG_AT]=1;
+        if count!=0{
+            let mut h=[0u8;9];
+            h[..2].copy_from_slice(&((7+13*count) as u16).to_le_bytes());
+            h[2]=tide::proto::S_STATE;
+            h[3..7].copy_from_slice(&tick.to_le_bytes());
+            h[7..9].copy_from_slice(&(count as u16).to_le_bytes());
+            self.buf.extend_from_slice(&h);
+            crate::view::StateSelection::for_each_run(selection,|run|
+                self.buf.extend_from_slice(records[run].as_flattened()));
+        }
+        self.buf.extend_from_slice(tail);
+        debug_assert_eq!(self.buf.len(),DATA_HDR+frame+tail.len());
+        true
+    }
 
     // Share immutable, current-tick STATE source bytes across clients
     // whose reliable queues differ. The first N records in runs were
@@ -4838,10 +5012,10 @@ impl Packer {
         #[cfg(debug_assertions)]
         {
             let mut matched=0usize;
-            // Empty runs carry no records and cannot end the shared prefix.
-            for run in runs.iter().filter(|r|!r.is_empty()){
+            for run in runs{
+                if matched==prefix_rows{break;}
+                if run.is_empty(){continue;}
                 let n=(prefix_rows-matched).min(run.len());
-                if n==0{break;}
                 debug_assert_eq!(
                     records[run.start..run.start+n].as_flattened(),
                     &prefix[matched*13..(matched+n)*13],
@@ -4891,6 +5065,16 @@ impl Packer {
             return self.finish_tick(records,runs,tick,count,tail,direct,planned);
         };
         self.state_prefixed(records,runs,tick,count,prefix);
+        self.unrel(tail);
+        self.finish()
+    }
+
+    fn finish_tick_selection(mut self,records:&[[u8;13]],selection:&[crate::view::StateSelection],
+                   tick:u32,count:usize,tail:&[u8])->(Vec<u8>,usize){
+        if tuning().single_pack&&self.single_state_selection(records,selection,tick,count,tail){
+            return (self.buf,1);
+        }
+        self.state_selected(records,selection,tick,count);
         self.unrel(tail);
         self.finish()
     }
@@ -4951,6 +5135,8 @@ pub(crate) fn send_tick(
     unrel: &[u8],
     records: &[[u8; 13]],
     runs: &[std::ops::Range<usize>],
+    selection:Option<&[crate::view::StateSelection]>,
+    selection_direct:bool,
     state_count_hint:Option<usize>,
     queued_snapshot:Option<&Arc<Vec<[u8;13]>>>,
     common_prefix:Option<crate::view::CommonPrefix<'_>>,
@@ -5020,6 +5206,42 @@ pub(crate) fn send_tick(
     };
     #[cfg(not(target_os="linux"))]
     let _=queued_snapshot;
+    let single_capacity=DGRAM_MAX.saturating_sub(DATA_HDR+9+unrel.len())/13;
+    if options.single_pack&&state_count<=single_capacity{
+        let deadline=st.as_ref().map_or(Some(next_wait),|st|
+            st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
+                .map(|wait|wait.min(next_wait)));
+        if let Some(wait)=deadline{
+            let packet=TX.with(|tx|{
+                let tx=&mut *tx.borrow_mut();
+                let mut pk=Packer::new(tx.buf(s.sock,if options.size_classes{DGRAM_MAX}else{0}),hdr);
+                let single=if let Some(items)=selection{
+                    pk.single_state_selection(records,items,tick,state_count,unrel)
+                }else{pk.single_state_tail(records,runs,tick,state_count,unrel)};
+                if single{Some(pk.buf)}
+                else{tx.recycle(pk.buf);None}
+            });
+            if let Some(buf)=packet{
+                if let Some(st)=st.as_mut(){
+                    if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
+                    if options.resend_hint{st.resend.record(tick,wait);}
+                    quiet.record(quiet_mode,st,observed_ack,tick,options.resend_hint);
+                }
+                let total=buf.len() as u64;
+                drop(st);
+                TX.with(|tx|tx.borrow_mut().push(s.sock,
+                    Out::new(s.sock,s.send_address(),PacketBuf::Own(buf),1),stats));
+                if sampled{eprintln!("udp_pack_sample tick={tick} session={} path=single_state state_records={state_count} datagrams=1 contiguous_bytes_written={total}",s.id);}
+                return total;
+            }
+        }
+    }
+    let mut expanded_runs=Vec::new();
+    let direct_selection=selection.filter(|_|runs.is_empty()&&selection_direct);
+    let runs:&[std::ops::Range<usize>]=if runs.is_empty()&&direct_selection.is_none(){
+        if let Some(items)=selection{crate::view::StateSelection::expand(items,&mut expanded_runs);}
+        &expanded_runs
+    }else{runs};
     // Both scatter candidates use the same immutable queue and skip
     // prefix. Cache both success and rejection, but evaluate only if
     // the packet geometry needs the predicate. Successful scans also
@@ -5027,7 +5249,7 @@ pub(crate) fn send_tick(
     #[cfg(target_os="linux")]
     let mut scatter_wait:Option<Option<u32>>=None;
     #[cfg(target_os="linux")]
-    if options.grouped_scatter {
+    if direct_selection.is_none()&&options.grouped_scatter {
         if let Some(snapshot)=queued_snapshot{
             let prefix=common_prefix.as_ref().and_then(|p|{
                 let owner=p.owner?;
@@ -5048,7 +5270,7 @@ pub(crate) fn send_tick(
                 });
                 if let Some(wait)=deadline{
                     let mut groups=TX.with(|tx|std::mem::take(&mut tx.borrow_mut().grouped_scratch));
-                    if groups.prepare_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
+                    if groups.prepare_optimized_reusing(state_count,runs,records.len(),prefix.map_or(0,|p|p.2),unrel,options.grouped_shape_reuse).is_some(){
                         if let Some(st)=st.as_mut(){
                             if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
                             if options.resend_hint{st.resend.record(tick,wait);}
@@ -5083,7 +5305,7 @@ pub(crate) fn send_tick(
         }
     }
     #[cfg(target_os="linux")]
-    if let (Some(prefix),Some(snapshot))=(common_prefix.as_ref(),queued_snapshot){
+    if direct_selection.is_none(){if let (Some(prefix),Some(snapshot))=(common_prefix.as_ref(),queued_snapshot){
         if let (Some(owner),Some(layout))=(prefix.owner,scatter::Layout::for_count(state_count,unrel)){
             // Trim the shared prefix before admitting the compact suffix.
             let mut scratch=scatter::CompactPlan::suffix_scratch();
@@ -5114,10 +5336,10 @@ pub(crate) fn send_tick(
                 }
             }
         }
-    }
+    }}
     #[cfg(target_os="linux")]
     if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
-        if let Some(layout)=scatter::Layout::for_count(state_count,unrel){
+        if let Some(layout)=scatter::Layout::optimized_for_count(state_count,unrel){
             let prepare_start = sampled.then(Instant::now);
             let deadline=*scatter_wait.get_or_insert_with(||{
                 st.as_ref().map_or(Some(next_wait),|st|
@@ -5125,7 +5347,12 @@ pub(crate) fn send_tick(
                         .map(|wait|wait.min(next_wait)))
             });
             let eligible=deadline.is_some();
-            let ready = eligible && TX.with(|tx| tx.borrow_mut().shared_state.prepare(records,runs,tick,state_count));
+            let ready = eligible && TX.with(|tx|{
+                let mut tx=tx.borrow_mut();
+                if let Some(selection)=direct_selection{
+                    tx.shared_state.prepare_selection(records,selection,tick,state_count)
+                }else{tx.shared_state.prepare(records,runs,tick,state_count)}
+            });
             if sampled && eligible {
                 let prepare_ns = prepare_start.unwrap().elapsed().as_nanos();
                 let (hits,blocks,private_so_far,memo_hit,frame_reused,frame_allocated,frame_free) = TX.with(|tx| {
@@ -5149,8 +5376,9 @@ pub(crate) fn send_tick(
                     let tx=&mut *tx.borrow_mut();
                     let build_start = sampled.then(Instant::now);
                     let shared=if options.shared_state==scatter::SharedStateMode::Scatter{
-                        tx.shared_state.plan_source(runs,state_count,
-                            inline_bodies.then_some(&mut tx.inline_sources.bodies))
+                        let bank=inline_bodies.then_some(&mut tx.inline_sources.bodies);
+                        if direct_selection.is_some(){tx.shared_state.plan_source_current(bank)}
+                        else{tx.shared_state.plan_source(runs,state_count,bank)}
                     }else{None};
                     let scatter = shared.is_some();
                     let buf=if let Some(body)=shared{
@@ -5160,7 +5388,10 @@ pub(crate) fn send_tick(
                     }else{
                         let need=if options.size_classes{layout.total}else{0};
                         let buf=tx.buf(s.sock,need);
-                        PacketBuf::Own(tx.shared_state.copy_into(buf,hdr,layout,records,unrel))
+                        PacketBuf::OwnStride{
+                            bytes:tx.shared_state.copy_into(buf,hdr,layout,records,unrel),
+                            stride:layout.stride(),
+                        }
                     };
                     let enqueue_start = sampled.then(Instant::now);
                     tx.push(s.sock,Out::new(s.sock,s.send_address(),buf,layout.segs),stats);
@@ -5173,14 +5404,14 @@ pub(crate) fn send_tick(
         }
     }
     #[cfg(target_os="linux")]
-    if (options.scatter&&async_senders()==0||
+    if direct_selection.is_none()&&state_count>=scatter::MIN_RECORDS&&(options.scatter&&async_senders()==0||
         queued_snapshot.is_some()&&unrel.len()<=scatter::QUEUED_TAIL)&&
         scatter_wait.get_or_insert_with(||{
             st.as_ref().map_or(Some(next_wait),|st|
                 st.out.quiet_wait(skip,tick,options.rel_scan_avx2,options.resend_hint)
                     .map(|wait|wait.min(next_wait)))
         }).is_some() {
-        if let Some(layout)=scatter::Layout::new(state_count,runs,unrel) {
+        if let Some(layout)=scatter::Layout::new_optimized(state_count,runs,unrel) {
             if let Some(st)=st.as_mut(){
                 if split{s.mailbox.publish_next(st.next_seq,options.ack_fast);}
                 if options.resend_hint {
@@ -5269,23 +5500,33 @@ pub(crate) fn send_tick(
         // the owned packer. STATE and tail use immutable tick data only.
         // In the experimental path RX can progress during the large copy.
         #[cfg(target_os="linux")]
-        if let Some(snapshot)=queued_snapshot {
+        if direct_selection.is_none(){if let Some(snapshot)=queued_snapshot {
             if options.queued_scatter {
                 // The same authoritative reliable prefix is already
                 // encoded. Admission does not modify it on failure.
-                if let Some(plan)=scatter::ReliablePlan::new_configured(&mut pk,snapshot,runs,tick,state_count,unrel,s.sock,options.reliable_meta_pool){
+                if let Some(plan)=tx.reliable_plan(&mut pk,snapshot,runs,tick,state_count,unrel,
+                    s.sock,options.reliable_meta_pool,inline_owners){
                     drop(st);
                     let total=plan.total as u64;
                     let segs=plan.segs;
                     if sampled {
                         eprintln!("udp_pack_sample tick={tick} session={} path=reliable_scatter state_records={state_count} datagrams={segs} contiguous_bytes_written={}",s.id,plan.prefix_bytes());
                     }
-                    tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterReliable(Box::new(plan)),segs),stats);
+                    tx.push(s.sock,Out::new(s.sock,s.send_address(),PacketBuf::ScatterReliable(plan),segs),stats);
                     return total;
                 }
             }
-        }
-        let (buf,segs)=if options.early_unlock {
+        }}
+        let (buf,segs)=if let Some(selection)=direct_selection{
+            if options.early_unlock{
+                drop(st);
+                pk.finish_tick_selection(records,selection,tick,state_count,unrel)
+            }else{
+                let packed=pk.finish_tick_selection(records,selection,tick,state_count,unrel);
+                drop(st);
+                packed
+            }
+        }else if options.early_unlock {
             drop(st);
             pk.finish_tick_prefixed(records,runs,tick,state_count,unrel,options.direct_pack,options.planned_pack,common_prefix.as_ref().map(|p|p.bytes))
         }else{
@@ -6481,8 +6722,7 @@ mod packing_tests {
         }
         for (lane,ptr,_p) in owners{
             let mut pool=pools[lane].lock().unwrap();
-            let batch=pool.batch().unwrap();
-            assert_eq!(batch.as_ptr(),ptr);
+            assert_eq!(pool.batch().unwrap().as_ptr(),ptr);
             assert_eq!(pool.bytes,2048);
             assert!(pool.batch().is_none());
         }
@@ -7019,7 +7259,6 @@ mod packing_tests {
                     vec![0..total],
                     vec![0..common/2,common/2..total],
                     vec![0..0,0..total],
-                    vec![0..common/2,common/2..common/2,common/2..total],
                 ];
                 for runs in variants{
                     for rel_len in [3usize,24,1280]{

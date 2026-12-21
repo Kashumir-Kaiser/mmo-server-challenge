@@ -1,8 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-# CI and the official host compile and run on the same CPU.
-# No fast-math, PGO training, prebuilt binary, or external build dependency.
-export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=native"
-cargo build --release --locked -p tide-server --features compact-accounts,udp-mailbox-isolated,udp-queue-soa,udp-lazy-reorder,udp-native-address,udp-class-bitmap,udp-compact-out
-cp terrain.txt web/terrain.txt
+# Use the same ordinary server code for every player. PGO training happens
+# only on an isolated loopback instance before the release is published.
+# TIDE_BUILD_PGO=off builds the matched uninstrumented compiler control.
+exec python3 tools/auto_pgo.py

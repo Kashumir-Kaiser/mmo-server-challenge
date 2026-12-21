@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-from bench import DEFAULT, PROFILES, COMPETITION_FEATURES, digest, positive, runtime_setting
+from bench import DEFAULT, PROFILES, digest, positive, runtime_setting
 from build_matrix import VARIANTS, atomic_json, build_env
 from profile_training import evidence, profile_records
 from research_host import build_identity, identity_key, run_until, training_context
@@ -84,9 +84,9 @@ def checked_profile(manifest_path, profile, identity, runtime, context, bot, ter
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--recipe", choices=["plain", "saved-pgo", "bounded-pgo"], default="plain")
-    p.add_argument("--variant", choices=VARIANTS, default="native-fat")
+    p.add_argument("--variant", choices=VARIANTS, default="generic-fat")
     p.add_argument("--native-cpu")
-    p.add_argument("--features", default=COMPETITION_FEATURES)
+    p.add_argument("--features", default="")
     p.add_argument("--budget-secs", type=positive, default=600)
     p.add_argument("--target-secs", type=positive, default=510)
     p.add_argument("--final-reserve-secs", type=positive, default=150)

@@ -19,7 +19,7 @@ import sys
 import time
 
 from profile_training import evidence, profile_records
-from bench import DEFAULT, PROFILES, COMPETITION_FEATURES, digest, positive, runtime_setting
+from bench import DEFAULT, PROFILES, digest, positive, runtime_setting
 from build_matrix import build_env
 
 ENTRY = Path(__file__).resolve().parents[1]
@@ -64,7 +64,7 @@ def main():
     p.add_argument("--opt-level",type=int,choices=[2,3],default=3)
     p.add_argument("--layouts",nargs="+",choices=LAYOUTS,default=["functions"])
     p.add_argument("--runtime-profile",choices=[x for x in PROFILES if x!="baseline"],default="threshold")
-    p.add_argument("--features",default=None,help="Cargo features for a new linked baseline")
+    p.add_argument("--features",default="",help="Cargo features for a new linked baseline")
     p.add_argument("--train-warmup",choices=["instant","ramp"],default="instant")
     p.add_argument("--train-step-secs",type=positive,default=10)
     p.add_argument("--train-counters",choices=["0","1"],default="1")
@@ -93,10 +93,8 @@ def main():
     a=p.parse_args()
     if not sys.platform.startswith("linux") or platform.machine()!="x86_64":
         p.error("use the Linux x86_64 target or compatible host")
-    if a.input and (a.pgo_profile or a.features is not None):
+    if a.input and (a.pgo_profile or a.features):
         p.error("--pgo-profile/--features are for a new build; --input is already linked")
-    if not a.input and a.features is None:
-        a.features=COMPETITION_FEATURES
     if min(a.min_periods, a.min_records) < 0 or (a.min_records and a.train_counters != "1"):
         p.error("invalid workload evidence requirements")
     if a.port>65520 or (a.senders is not None and a.senders<0) or a.eval_secs<300:

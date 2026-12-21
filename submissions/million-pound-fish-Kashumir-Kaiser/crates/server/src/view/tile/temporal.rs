@@ -28,16 +28,38 @@ impl AnchorRow{
         (f64::from(x)-f64::from(self.x)).abs()<=1.0&&
         (f64::from(y)-f64::from(self.y)).abs()<=1.0
     }
-    fn extent(self)->ViewerExtent{
-        ViewerExtent{min_x:self.x-2.,max_x:self.x+2.,
-            min_y:self.y-2.,max_y:self.y+2.,count:1}
+    fn extent(self,shift_x:f32,shift_y:f32)->ViewerExtent{
+        let x=self.x+shift_x;let y=self.y+shift_y;
+        ViewerExtent{min_x:x-2.,max_x:x+2.,min_y:y-2.,max_y:y+2.,count:1}
     }
 }
 struct Anchor{
     version:u64,
     seen:u64,
     age:u8,
+    shift_x:f32,
+    shift_y:f32,
     rows:Box<[AnchorRow]>,
+}
+impl Anchor{
+    fn common_shift(&self,t:&super::SubjectTile,grid:&Grid,mode:HorizonMode)->Option<(f32,f32)>{
+        if self.rows.len()!=t.end-t.start{return None;}
+        if self.rows.iter().enumerate().any(|(i,row)|row.id!=grid.ids[t.start+i]){return None;}
+        if mode==HorizonMode::Stationary{
+            return self.rows.iter().enumerate().all(|(i,row)|{
+                let j=t.start+i;
+                row.x.to_bits()==grid.xs[j].to_bits()&&row.y.to_bits()==grid.ys[j].to_bits()
+            }).then_some((0.,0.));
+        }
+        let dx=grid.xs[t.start]-self.rows[0].x;
+        let dy=grid.ys[t.start]-self.rows[0].y;
+        let within=self.rows.iter().enumerate().all(|(i,row)|{
+            let j=t.start+i;
+            (f64::from(grid.xs[j])-(f64::from(row.x)+f64::from(dx))).abs()<=1.0&&
+            (f64::from(grid.ys[j])-(f64::from(row.y)+f64::from(dy))).abs()<=1.0
+        });
+        within.then_some((dx,dy))
+    }
 }
 
 #[derive(Clone,Copy,Default)]
@@ -50,6 +72,7 @@ struct Matrix{
     last_used:u64,
     viewer_start:usize,viewer_end:usize,
     stride:usize,
+    relative_x:f32,relative_y:f32,
     // Empty matrices record an unprofitable certificate, so we do not
     // repeatedly classify the same ambiguous anchor pair each tick.
     words:Box<[GuardWord]>,
@@ -79,20 +102,17 @@ impl TemporalCache{
             let n=t.end-t.start;
             if n<MIN_SIDE||n>MAX_ANCHOR_ROWS-rows{continue;}
             rows+=n;
-            let same=self.anchors.get(&t.key).is_some_and(|a|
-                a.rows.len()==n&&a.rows.iter().enumerate().all(|(i,r)|{
-                    let j=t.start+i;
-                    r.matches(grid.ids[j],grid.xs[j],grid.ys[j],mode)
-                }));
-            if same{
+            let shift=self.anchors.get(&t.key).and_then(|a|a.common_shift(t,grid,mode));
+            if let Some((shift_x,shift_y))=shift{
                 let a=self.anchors.get_mut(&t.key).unwrap();
                 a.seen=self.clock;a.age=a.age.saturating_add(1);
+                a.shift_x=shift_x;a.shift_y=shift_y;
             }else{
                 self.next_version=self.next_version.checked_add(1).expect("tile anchor version exhausted");
                 let positions=(t.start..t.end).map(|i|AnchorRow{
                     id:grid.ids[i],x:grid.xs[i],y:grid.ys[i]}).collect::<Vec<_>>().into_boxed_slice();
                 self.anchors.insert(t.key,Anchor{
-                    version:self.next_version,seen:self.clock,age:0,rows:positions});
+                    version:self.next_version,seen:self.clock,age:0,shift_x:0.,shift_y:0.,rows:positions});
             }
         }
         // The identity sequence, not merely the row count or global grid
@@ -149,16 +169,24 @@ impl TemporalCache{
                 let far=b.key as usize/(SIDE*SIDE)==due;
                 let key=PairKey{viewer:a.key,subject:b.key,far};
                 if let Some(&idx)=self.index.get(&key){
-                    let m=self.entries[idx].as_mut().expect("published temporal matrix");
-                    debug_assert_eq!((m.a_version,m.b_version),(aa.version,bb.version));
-                    m.last_used=self.clock;
-                    m.viewer_start=a.start;m.viewer_end=a.end;
-                    if !m.words.is_empty(){
-                        self.refs[pi][phase]=idx as u32;
-                        #[cfg(test)]
-                        {self.hits+=1;}
+                    let relative_x=aa.shift_x-bb.shift_x;
+                    let relative_y=aa.shift_y-bb.shift_y;
+                    let reusable=self.entries[idx].as_ref().is_some_and(|m|
+                        m.a_version==aa.version&&m.b_version==bb.version&&
+                        m.relative_x.to_bits()==relative_x.to_bits()&&
+                        m.relative_y.to_bits()==relative_y.to_bits());
+                    if reusable{
+                        let m=self.entries[idx].as_mut().expect("published temporal matrix");
+                        m.last_used=self.clock;m.viewer_start=a.start;m.viewer_end=a.end;
+                        if !m.words.is_empty(){
+                            self.refs[pi][phase]=idx as u32;
+                            #[cfg(test)]
+                            {self.hits+=1;}
+                        }
+                        continue;
                     }
-                    continue;
+                    let stale=self.entries[idx].take().expect("published temporal matrix");
+                    self.words-=stale.words.len();self.free.push(idx);self.index.remove(&key);
                 }
                 if self.index.len()>=MAX_ENTRIES{continue;}
                 let an=a.end-a.start;
@@ -178,7 +206,8 @@ impl TemporalCache{
                             let (outer,entry)=grid.kernel.masks_wide(&grid.xs[start..end],
                                 &grid.ys[start..end],grid.xs[a.start+i],grid.ys[a.start+i],r2);
                             GuardWord{outer,entry,valid:low_mask(subjects.len())}
-                        }else{guard_word(*v,subjects,r2)};
+                        }else{guard_word(*v,subjects,aa.shift_x,aa.shift_y,
+                            bb.shift_x,bb.shift_y,r2)};
                         stable+=w.valid.count_ones() as usize;
                         masks.push(w);
                     }
@@ -190,7 +219,8 @@ impl TemporalCache{
                 let masks=masks.into_boxed_slice();
                 self.words+=masks.len();
                 let m=Matrix{key,a_version:aa.version,b_version:bb.version,last_used:self.clock,
-                    viewer_start:a.start,viewer_end:a.end,stride,words:masks};
+                    viewer_start:a.start,viewer_end:a.end,stride,
+                    relative_x:aa.shift_x-bb.shift_x,relative_y:aa.shift_y-bb.shift_y,words:masks};
                 let useful=!m.words.is_empty();
                 let idx=if let Some(i)=self.free.pop(){self.entries[i]=Some(m);i}
                     else{let i=self.entries.len();self.entries.push(Some(m));i};
@@ -213,12 +243,13 @@ impl TemporalCache{
 #[inline]
 fn low_mask(n:usize)->u64{if n==64{u64::MAX}else{(1u64<<n)-1}}
 
-fn guard_word(viewer:AnchorRow,subjects:&[AnchorRow],r2:f32)->GuardWord{
-    let v=viewer.extent();
+fn guard_word(viewer:AnchorRow,subjects:&[AnchorRow],viewer_x:f32,viewer_y:f32,
+              subject_x:f32,subject_y:f32,r2:f32)->GuardWord{
+    let v=viewer.extent(viewer_x,viewer_y);
     let mut word=GuardWord::default();
     for (i,s) in subjects.iter().enumerate(){
         let bit=1u64<<i;
-        match classify(s.extent(),v,r2){
+        match classify(s.extent(subject_x,subject_y),v,r2){
             Class::Outside=>word.valid|=bit,
             Class::Full=>{word.valid|=bit;word.outer|=bit;word.entry|=bit;}
             Class::Shell=>{word.valid|=bit;word.outer|=bit;}
@@ -286,7 +317,7 @@ mod tests{
                         AnchorRow{id:i as u32+2,x:v.x+d+(rng.below(2401) as f32-1200.)/100.,
                             y:v.y+(rng.below(2001) as f32-1000.)/100.}
                     }).collect();
-                    let words:Vec<_>=subjects.chunks(64).map(|s|guard_word(v,s,r2)).collect();
+                    let words:Vec<_>=subjects.chunks(64).map(|s|guard_word(v,s,0.,0.,0.,0.,r2)).collect();
                     stable+=words.iter().map(|w|w.valid.count_ones()).sum::<u32>();
                     ambiguous+=subjects.len() as u32-words.iter().map(|w|w.valid.count_ones()).sum::<u32>();
                     let px=v.x+(rng.below(201) as f32-100.)/100.;

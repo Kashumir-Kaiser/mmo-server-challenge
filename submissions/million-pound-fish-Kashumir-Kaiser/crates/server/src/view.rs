@@ -190,13 +190,15 @@ struct CompactRecord {
 }
 impl CompactRecord {
     #[inline]
-    fn new(slot:usize,p:&Player)->Self {
-        let row=(p.id%PHASES as u32)*SIDE as u32+cell(p.y);
-        Self{key:row*SIDE as u32+cell(p.x),id:p.id,slot}
+    fn new(slot:usize,p:&Player,phased:bool)->Self {
+        let base=cell(p.y)*SIDE as u32+cell(p.x);
+        let key=if phased{(p.id%PHASES as u32)*(SIDE*SIDE) as u32+base}else{base};
+        Self{key,id:p.id,slot}
     }
     #[inline]
-    fn from_cell(slot:usize,p:&Player,base:u32)->Self{
-        Self{key:(p.id%PHASES as u32)*(SIDE*SIDE) as u32+base,id:p.id,slot}
+    fn from_cell(slot:usize,p:&Player,base:u32,phased:bool)->Self{
+        let key=if phased{(p.id%PHASES as u32)*(SIDE*SIDE) as u32+base}else{base};
+        Self{key,id:p.id,slot}
     }
     #[inline]
     fn order(self)->(u32,u32) {(self.key,self.id)}
@@ -261,11 +263,12 @@ impl IncrementalMode {
 struct IncrementalScratch {
     retained: Vec<CompactRecord>,
     moved: Vec<CompactRecord>,
+    removed_rows:Vec<usize>,
     seen: Vec<bool>,
 }
 impl IncrementalScratch {
     fn rebuild<'a>(&mut self, records:&mut Vec<CompactRecord>, players:&'a[Option<Player>],
-                   live:impl Iterator<Item=(usize,&'a Player)>) {
+                   live:impl Iterator<Item=(usize,&'a Player)>,phased:bool) {
         self.retained.clear();self.moved.clear();
         self.seen.resize(players.len(),false);
         self.seen.fill(false);
@@ -273,12 +276,12 @@ impl IncrementalScratch {
             let Some(p)=players.get(old.slot).and_then(Option::as_ref) else {continue;};
             if p.id!=old.id {continue;}
             self.seen[old.slot]=true;
-            let new=CompactRecord::new(old.slot,p);
+            let new=CompactRecord::new(old.slot,p,phased);
             if old.key==new.key {self.retained.push(new);}
             else {self.moved.push(new);}
         }
         for (slot,p) in live {
-            if !self.seen[slot] {self.moved.push(CompactRecord::new(slot,p));}
+            if !self.seen[slot] {self.moved.push(CompactRecord::new(slot,p,phased));}
         }
         self.merge(records);
     }
@@ -291,12 +294,12 @@ impl IncrementalScratch {
     fn rebuild_lazy<'a>(&mut self,records:&mut Vec<CompactRecord>,
                         players:&'a[Option<Player>],
                         live:impl Iterator<Item=(usize,&'a Player)>+Clone,
-                        live_count:Option<usize>,mut changes:Option<&mut RowChanges>)->bool {
+                        live_count:Option<usize>,mut changes:Option<&mut RowChanges>,phased:bool)->bool {
         let count=live_count.unwrap_or_else(||live.clone().count());
         let mut prefix=0;
         for &old in records.iter(){
             let Some(p)=players.get(old.slot).and_then(Option::as_ref)else{break;};
-            if p.id!=old.id||CompactRecord::new(old.slot,p).key!=old.key{break;}
+            if p.id!=old.id||CompactRecord::new(old.slot,p,phased).key!=old.key{break;}
             prefix+=1;
         }
         if prefix==records.len()&&prefix==count {
@@ -311,7 +314,7 @@ impl IncrementalScratch {
                 if let Some(changes)=changes.as_deref_mut(){changes.mark(old.key,-1);}
                 continue;
             };
-            let new=CompactRecord::new(old.slot,p);
+            let new=CompactRecord::new(old.slot,p,phased);
             if old.key==new.key{self.retained.push(new);}
             else{
                 if let Some(changes)=changes.as_deref_mut(){
@@ -330,7 +333,7 @@ impl IncrementalScratch {
             for r in self.retained.iter().chain(&self.moved){self.seen[r.slot]=true;}
             for (slot,p) in live {
                 if !self.seen[slot]{
-                    let new=CompactRecord::new(slot,p);
+                    let new=CompactRecord::new(slot,p,phased);
                     if let Some(changes)=changes.as_deref_mut(){changes.mark(new.key,1);}
                     self.moved.push(new);
                 }
@@ -347,20 +350,38 @@ impl IncrementalScratch {
     // Only dirty slots are dereferenced and rebuilt. A quiet publication
     // need not even traverse the old record array.
     fn rebuild_events(&mut self,records:&mut Vec<CompactRecord>,players:&[Option<Player>],
-                      spatial:&SpatialIndex,mut changes:Option<&mut RowChanges>)->bool{
+                      spatial:&SpatialIndex,mut changes:Option<&mut RowChanges>,phased:bool,
+                      slot_rows:Option<&[usize]>)->bool{
         if spatial.changed().is_empty(){return true;}
         if let Some(changes)=changes.as_deref_mut(){changes.clear();}
         self.retained.clear();self.moved.clear();
-        for &old in records.iter(){
-            if spatial.is_dirty(old.slot){
-                if let Some(changes)=changes.as_deref_mut(){changes.mark(old.key,-1);}
-            }else{self.retained.push(old);}
+        if let Some(slot_rows)=slot_rows{
+            self.removed_rows.clear();
+            for &slot in spatial.changed(){
+                let Some(&row)=slot_rows.get(slot)else{continue;};
+                if row<records.len()&&records[row].slot==slot{self.removed_rows.push(row);}
+            }
+            self.removed_rows.sort_unstable();
+            let mut start=0;
+            for &row in &self.removed_rows{
+                if row<start{continue;}
+                if let Some(changes)=changes.as_deref_mut(){changes.mark(records[row].key,-1);}
+                self.retained.extend_from_slice(&records[start..row]);
+                start=row+1;
+            }
+            self.retained.extend_from_slice(&records[start..]);
+        }else{
+            for &old in records.iter(){
+                if spatial.is_dirty(old.slot){
+                    if let Some(changes)=changes.as_deref_mut(){changes.mark(old.key,-1);}
+                }else{self.retained.push(old);}
+            }
         }
         for &slot in spatial.changed(){
             if let Some(p)=players[slot].as_ref(){
                 let base=spatial.base_cell(slot).expect("indexed live slot");
-                let new=CompactRecord::from_cell(slot,p,base);
-                debug_assert_eq!(new.key,CompactRecord::new(slot,p).key);
+                let new=CompactRecord::from_cell(slot,p,base,phased);
+                debug_assert_eq!(new.key,CompactRecord::new(slot,p,phased).key);
                 if let Some(changes)=changes.as_deref_mut(){changes.mark(new.key,1);}
                 self.moved.push(new);
             }else{debug_assert_eq!(spatial.base_cell(slot),None);}
@@ -1342,6 +1363,65 @@ fn encode_state_record(p:Record)->[u8;13] {
     wire
 }
 
+#[inline]
+fn reusable_wire_row(old:&[u8;13],record:CompactRecord,p:&Player)->bool{
+    u32::from_le_bytes([old[0],old[1],old[2],old[3]])==record.id&&
+        u32::from_le_bytes([old[4],old[5],old[6],old[7]])==p.x.to_bits()&&
+        u32::from_le_bytes([old[8],old[9],old[10],old[11]])==p.y.to_bits()&&
+        old[12]==p.flags()
+}
+
+fn publish_incremental_delta(compact:&[CompactRecord],players:&[Option<Player>],cold:&[Option<PlayerCold>],
+    prior_slots:&[usize],prior_wire:&[[u8;13]],info_enabled:bool,info:&mut Vec<InfoFrame>,
+    keys:&mut Vec<u32>,xs:&mut Vec<f32>,ys:&mut Vec<f32>,ids:&mut Vec<u32>,slots:&mut Vec<usize>,
+    wire:&mut Vec<[u8;13]>,parallel:bool){
+    let n=compact.len();
+    if parallel{
+        keys.resize(n,0);xs.resize(n,0.);ys.resize(n,0.);
+        ids.resize(n,0);slots.resize(n,0);wire.resize(n,[0;13]);
+        (compact,keys.as_mut_slice(),xs.as_mut_slice(),ys.as_mut_slice(),ids.as_mut_slice(),
+            slots.as_mut_slice(),wire.as_mut_slice())
+            .into_par_iter().with_min_len(512)
+            .for_each(|(&r,key,x,y,id,slot,bytes)|{
+                let p=players[r.slot].as_ref().expect("live snapshot row");
+                let old=prior_slots.get(r.slot).and_then(|&row|prior_wire.get(row))
+                    .filter(|old|reusable_wire_row(old,r,p));
+                *key=r.key;*x=p.x;*y=p.y;*id=r.id;*slot=r.slot;
+                *bytes=old.copied().unwrap_or_else(||encode_state_record(Record{
+                    key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()}));
+            });
+        if info_enabled{
+            info.resize_with(players.len(),InfoFrame::default);
+            info.par_iter_mut().zip(players.par_iter()).zip(cold.par_iter())
+                .with_min_len(512).for_each(|((frame,p),c)|{
+                    if let Some(p)=p{
+                        if frame.id!=p.id||frame.len==0{
+                            frame.refresh(p.id,&c.as_ref().expect("live cold row").name);
+                        }
+                    }
+                });
+        }
+        return;
+    }
+    keys.clear();xs.clear();ys.clear();ids.clear();slots.clear();wire.clear();
+    keys.reserve(n);xs.reserve(n);ys.reserve(n);ids.reserve(n);slots.reserve(n);wire.reserve(n);
+    if info_enabled{info.resize_with(players.len(),InfoFrame::default);}
+    for &r in compact{
+        let p=players[r.slot].as_ref().expect("live snapshot row");
+        let old=prior_slots.get(r.slot).and_then(|&row|prior_wire.get(row))
+            .filter(|old|reusable_wire_row(old,r,p));
+        keys.push(r.key);xs.push(p.x);ys.push(p.y);ids.push(r.id);slots.push(r.slot);
+        wire.push(old.copied().unwrap_or_else(||encode_state_record(Record{
+            key:r.key,slot:r.slot,id:r.id,x:p.x,y:p.y,flags:p.flags()})));
+        if info_enabled{
+            let frame=&mut info[r.slot];
+            if frame.id!=r.id||frame.len==0{
+                frame.refresh(r.id,&cold[r.slot].as_ref().expect("live cold row").name);
+            }
+        }
+    }
+}
+
 // Geometry depends on coordinates, the immutable subject snapshot, and
 // the due phase, not the viewer's identity or previous membership.
 // Share only bit-identical coordinates: no quantization or fuzzy reuse.
@@ -1701,6 +1781,104 @@ impl Default for StateCount {
     }
 }
 
+#[derive(Clone,Copy,Default)]
+pub(crate) struct StateSelection{pub(crate) base:usize,pub(crate) end:usize,pub(crate) bits:u64}
+impl StateSelection{
+    pub(crate) fn for_each_run(items:&[Self],mut emit:impl FnMut(std::ops::Range<usize>)){
+        for item in items{
+            if item.bits==0{
+                if item.base<item.end{emit(item.base..item.end);}
+                continue;
+            }
+            let mut bits=item.bits;
+            while bits!=0{
+                let first=bits.trailing_zeros() as usize;
+                let len=(bits>>first).trailing_ones() as usize;
+                let start=item.base+first;
+                emit(start..(start+len).min(item.end));
+                let stop=first+len;
+                bits=if stop==64{0}else{bits&(u64::MAX<<stop)};
+            }
+        }
+    }
+    pub(crate) fn count(items:&[Self])->usize{
+        items.iter().map(|item|if item.bits==0{item.end-item.base}else{item.bits.count_ones() as usize}).sum()
+    }
+    pub(crate) fn classify(items:&[Self],frame_capacity:usize)->(usize,usize){
+        assert!(frame_capacity>0);
+        let mut total_runs=0;let mut last_end=None;
+        let mut frame_used=0;let mut frame_runs=0;let mut maximum=0;
+        Self::for_each_run(items,|run|{
+            let continued=last_end==Some(run.start);
+            if !continued{total_runs+=1;}
+            let mut at=run.start;
+            while at<run.end{
+                if frame_used==0||!continued&&at==run.start{frame_runs+=1;}
+                let take=(run.end-at).min(frame_capacity-frame_used);
+                at+=take;frame_used+=take;
+                if frame_used==frame_capacity{
+                    maximum=maximum.max(frame_runs);
+                    frame_used=0;frame_runs=0;
+                }
+            }
+            last_end=Some(run.end);
+        });
+        (total_runs,maximum.max(frame_runs))
+    }
+    pub(crate) fn expand(items:&[Self],runs:&mut Vec<std::ops::Range<usize>>){
+        Self::for_each_run(items,|run|{
+            if let Some(last)=runs.last_mut().filter(|last|last.end==run.start){last.end=run.end;}
+            else{runs.push(run);}
+        });
+    }
+}
+
+// Gather selection geometry as the survey emits spans and masks. Packet
+// dispatch then reuses these totals instead of walking all mask runs again.
+#[derive(Default)]
+pub(crate) struct SelectionStats{
+    runs:usize,
+    frame_used:usize,
+    frame_runs:usize,
+    max_frame_runs:usize,
+    last_end:Option<usize>,
+}
+impl SelectionStats{
+    fn push_run(&mut self,start:usize,end:usize,capacity:usize){
+        if start>=end{return;}
+        let continued=self.last_end==Some(start);
+        if !continued{self.runs+=1;}
+        let mut at=start;
+        while at<end{
+            if self.frame_used==0||!continued&&at==start{self.frame_runs+=1;}
+            let take=(end-at).min(capacity-self.frame_used);
+            at+=take;self.frame_used+=take;
+            if self.frame_used==capacity{
+                self.max_frame_runs=self.max_frame_runs.max(self.frame_runs);
+                self.frame_used=0;self.frame_runs=0;
+            }
+        }
+        self.last_end=Some(end);
+    }
+    pub(crate) fn push_span(&mut self,start:usize,end:usize,capacity:usize){
+        self.push_run(start,end,capacity);
+    }
+    pub(crate) fn push_mask(&mut self,base:usize,end:usize,mut bits:u64,capacity:usize){
+        while bits!=0{
+            let first=bits.trailing_zeros() as usize;
+            let len=(bits>>first).trailing_ones() as usize;
+            let start=base+first;
+            self.push_run(start,(start+len).min(end),capacity);
+            let stop=first+len;
+            bits=if stop==64{0}else{bits&(u64::MAX<<stop)};
+        }
+    }
+    pub(crate) fn run_count(&self)->usize{self.runs}
+    pub(crate) fn max_runs_per_frame(&self)->usize{
+        self.max_frame_runs.max(self.frame_runs)
+    }
+}
+
 // Borrowed publication certificate. Queued UDP plans clone the owner,
 // never a borrowed slice. The contiguous fallback still uses bytes.
 pub(crate) struct CommonPrefix<'a>{
@@ -1955,11 +2133,12 @@ impl Grid {
     // the next rebuild. Bound even pathological crowds before sorting.
     pub fn chat_near(&self,players:&[Option<Player>],sender:u32,x:f32,y:f32,layer:u8)->Vec<u32>{
         use crate::chat::{LOCAL_RADIUS as R,LOCAL_LIMIT,CANDIDATE_LIMIT};
-        if self.rows.len()!=1601{return Vec::new();}
+        let phases=if self.survey.enabled(){1}else{PHASES};
+        if self.rows.len()!=phases*SIDE+1{return Vec::new();}
         let mut found=Vec::new();let mut examined=0;
-        'phases:for phase in 0..4{
+        'phases:for phase in 0..phases{
             for cy in cell(y-R)..=cell(y+R){
-                let row=phase*400+cy as usize;
+                let row=phase*SIDE+cy as usize;
                 let (a,b)=self.range(row,cell(x-R) as usize,cell(x+R) as usize);
                 for i in a..b {
                     if examined>=CANDIDATE_LIMIT{break 'phases;}
@@ -2189,7 +2368,13 @@ impl Grid {
         self.geometry_publication=self.geometry_publication.checked_add(1).expect("geometry publication exhausted");
         self.geometry_delta_valid=false;
         let event_source=if self.incremental_mode==IncrementalMode::Reuse&&matches!(self.record_mode,GridRecord::Incremental){spatial}else{None};
-        let event_delta=event_source.filter(|s|self.structural_ready&&self.spatial_epoch==Some(s.previous_epoch()));
+        let event_delta=event_source.filter(|s|self.structural_ready&&
+            self.spatial_epoch==Some(s.previous_epoch())&&
+            (s.changed().is_empty()||s.changed().len().saturating_mul(4)<self.compact.len()));
+        let prior_wire=if event_delta.is_some_and(|spatial|!spatial.changed().is_empty())
+            &&self.survey.prior_slot_rows().is_some(){
+            Some(self.wire.publish())
+        }else{None};
         self.spatial_epoch=event_source.map(SpatialIndex::epoch);
         self.shared.tick=None;self.grouped.tick=None;self.tiles.invalidate();self.reuse_geometry.invalidate();
         let mut unchanged=false;
@@ -2198,13 +2383,14 @@ impl Grid {
         let dirty_update=self.dirty_rows.0.is_some()&&self.structural_ready
             &&self.incremental_mode==IncrementalMode::Reuse
             &&matches!(self.record_mode,GridRecord::Incremental)
-            &&matches!(self.lookup,GridLookup::Persistent)&&self.persistent.initialized;
+            &&matches!(self.lookup,GridLookup::Persistent)&&self.persistent.initialized
+            &&!self.survey.enabled();
         let mut packed_active=false;
         if matches!(self.record_mode,GridRecord::Packed) {
             self.packed.clear();
             packed_active=true;
             for (slot,p) in live.clone() {
-                if let Some(word)=pack_record(CompactRecord::new(slot,p)) {
+                if let Some(word)=pack_record(CompactRecord::new(slot,p,!self.survey.enabled())) {
                     self.packed.push(word);
                 } else {
                     // Whole-snapshot fallback avoids merging incompatible
@@ -2214,6 +2400,7 @@ impl Grid {
             }
             if packed_active {
                 match self.sort {
+                    _ if self.survey.enabled()=>self.packed.par_sort_unstable(),
                     // Key-only stable radix is sufficient for ordinary
                     // masks. BMI2 needs ascending identity in each cell.
                     GridSort::Radix if !self.membership.ordered()=>
@@ -2234,10 +2421,12 @@ impl Grid {
             GridRecord::Full=>{
                 self.records.clear();
                 for (slot,p) in live.clone() {
-                    let r=CompactRecord::new(slot,p);
+                    let r=CompactRecord::new(slot,p,!self.survey.enabled());
                     self.records.push(Record{key:r.key,slot,id:r.id,x:p.x,y:p.y,flags:p.flags()});
                 }
-                match self.sort {
+                if self.survey.enabled(){
+                    self.records.par_sort_unstable_by_key(|p|(p.key,p.id));
+                }else{match self.sort {
                     GridSort::Comparison if self.membership.ordered()=>
                         self.records.par_sort_unstable_by_key(|p|(p.key,p.id)),
                     GridSort::Comparison=>self.records.par_sort_unstable_by_key(|p|p.key),
@@ -2246,15 +2435,17 @@ impl Grid {
                     GridSort::Hierarchical=>hierarchical_sort(&mut self.records,&mut self.radix_scratch,|p|p.key),
                     GridSort::RadixParallel=>self.parallel_sort.radix(&mut self.records,&mut self.radix_scratch,|p|p.key),
                     GridSort::HierarchicalParallel=>self.parallel_sort.hierarchical(&mut self.records,&mut self.radix_scratch,|p|p.key),
-                }
+                }}
             }
             GridRecord::Packed if packed_active=>{},
             GridRecord::Compact|GridRecord::Packed=>{
                 self.compact.clear();
                 for (slot,p) in live.clone() {
-                    self.compact.push(CompactRecord::new(slot,p));
+                    self.compact.push(CompactRecord::new(slot,p,!self.survey.enabled()));
                 }
-                match self.sort {
+                if self.survey.enabled(){
+                    self.compact.par_sort_unstable_by_key(|p|p.order());
+                }else{match self.sort {
                     GridSort::Comparison if self.membership.ordered()=>
                         self.compact.par_sort_unstable_by_key(|p|p.order()),
                     GridSort::Comparison=>self.compact.par_sort_unstable_by_key(|p|p.key),
@@ -2263,21 +2454,23 @@ impl Grid {
                     GridSort::Hierarchical=>hierarchical_sort(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                     GridSort::RadixParallel=>self.parallel_sort.radix(&mut self.compact,&mut self.compact_scratch,|p|p.key),
                     GridSort::HierarchicalParallel=>self.parallel_sort.hierarchical(&mut self.compact,&mut self.compact_scratch,|p|p.key),
-                }
+                }}
             }
             GridRecord::Incremental=>{
+                let phased=!self.survey.enabled();
                 if self.incremental_mode==IncrementalMode::Reference {
-                    self.incremental.rebuild(&mut self.compact,players,live);
+                    self.incremental.rebuild(&mut self.compact,players,live,phased);
                 }else{
                     let changes=if dirty_update{self.dirty_rows.0.as_deref_mut()}else{None};
                     if let Some(spatial)=event_delta{
-                        unchanged=self.incremental.rebuild_events(&mut self.compact,players,spatial,changes);
+                        unchanged=self.incremental.rebuild_events(&mut self.compact,players,spatial,changes,phased,
+                            self.survey.prior_slot_rows());
                         #[cfg(test)]
                         if unchanged{self.event_reuses+=1;}
                     }else{
                         // First publication or missed journal: the existing
                         // exact scan establishes a fresh structural baseline.
-                        unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes);
+                        unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes,phased);
                     }
                 }
             }
@@ -2297,16 +2490,28 @@ impl Grid {
             GridRecord::Packed if packed_active=>self.packed.len(),
             _=>self.compact.len(),
         };
+        let prior_slots=prior_wire.as_ref().and_then(|_|self.survey.prior_slot_rows());
         self.wire.begin_rebuild();
         if self.snapshot_parallel.0!=0&&n>=self.snapshot_parallel.0 {
-            self.publish_parallel(players,cold,packed_active);
+            if let (Some(old_wire),Some(prior_slots))=(prior_wire.as_ref(),prior_slots){
+                publish_incremental_delta(&self.compact,players,cold,prior_slots,old_wire,
+                    self.info_cache.enabled(),&mut self.info,&mut self.keys,&mut self.xs,&mut self.ys,
+                    &mut self.ids,&mut self.slots,&mut self.wire.rows,true);
+            }else{self.publish_parallel(players,cold,packed_active);}
         }else{
         self.keys.clear();self.xs.clear();self.ys.clear();
         self.ids.clear();self.slots.clear();self.wire.rows.clear();
         if self.info_cache.enabled() {
             self.info.resize_with(players.len(),InfoFrame::default);
         }
-        match self.record_mode {
+        let incremental_delta=matches!(self.record_mode,GridRecord::Incremental)&&
+            prior_wire.as_ref().is_some()&&prior_slots.is_some();
+        if incremental_delta{
+            publish_incremental_delta(&self.compact,players,cold,prior_slots.unwrap(),
+                prior_wire.as_ref().unwrap(),self.info_cache.enabled(),&mut self.info,
+                &mut self.keys,&mut self.xs,&mut self.ys,&mut self.ids,&mut self.slots,
+                &mut self.wire.rows,false);
+        }else{match self.record_mode {
             GridRecord::Full=>{
                 for i in 0..self.records.len() {
                     let p=self.records[i];
@@ -2321,7 +2526,7 @@ impl Grid {
                 if self.gather_prefetch.0==0 {self.gather_sorted::<false,false>(players,cold);}
                 else{self.gather_sorted::<false,true>(players,cold);}
             }
-        }
+        }}
         } // sequential publication
         if dirty_update{
             let changes=self.dirty_rows.0.as_deref().expect("dirty row journal");
@@ -2332,7 +2537,8 @@ impl Grid {
         }else{
             self.rows.clear();
             let mut at = 0;
-            for row in 0..=PHASES * SIDE {
+            let row_count=if self.survey.enabled(){SIDE}else{PHASES*SIDE};
+            for row in 0..=row_count {
                 while at < self.keys.len() && self.keys[at] < (row * SIDE) as u32 {
                     at += 1;
                 }
@@ -3045,6 +3251,9 @@ pub struct View {
     // Four subject phases; zero is an unobserved phase. Compact hints
     // affect scheduling only and are reset with the authoritative View.
     phase_work_hint:[u32;PHASES],
+    // Exact rolling port contributions. Zero means the cold 64-unit base.
+    port_work_hint:[u32;PHASES],
+    port_work_delta:i64,
     // Single fanout owner; reset with View on every slot replacement.
     pub(crate) quiet_tx:crate::udp::QuietTx,
     known: [Membership; PHASES],
@@ -3052,6 +3261,12 @@ pub struct View {
     left: Vec<u32>,
     pub events: Vec<u8>,
     pub runs: Vec<std::ops::Range<usize>>,
+    pub(crate) selection:Vec<StateSelection>,
+    pub(crate) selection_stats:SelectionStats,
+    pub(crate) selection_mode:bool,
+    pub(crate) selected_count:usize,
+    pub(crate) selection_run_count:usize,
+    pub(crate) direct_selection:bool,
     pub(crate) state_count:usize,
     // Only set by the tile path after its common run prefix has been
     // appended. Reset before replay and every build/slot replacement.
@@ -3064,6 +3279,25 @@ pub struct View {
     pub(crate) reuse_hits:usize,
 }
 impl View {
+    pub(crate) fn selection(&self)->Option<&[StateSelection]>{self.selection_mode.then_some(&self.selection)}
+    fn select_span(&mut self,start:usize,end:usize){
+        if start<end{
+            self.selection_stats.push_span(start,end,crate::udp::STATE_RECORDS_PER_DGRAM);
+            self.selected_count+=end-start;
+            self.selection.push(StateSelection{base:start,end,bits:0});
+        }
+    }
+    fn select_mask(&mut self,base:usize,end:usize,bits:u64){
+        if bits!=0{
+            self.selection_stats.push_mask(base,end,bits,crate::udp::STATE_RECORDS_PER_DGRAM);
+            self.selected_count+=bits.count_ones() as usize;
+            self.selection.push(StateSelection{base,end,bits});
+        }
+    }
+    pub(crate) fn set_survey_phase(&mut self,phase:u8){
+        assert!((phase as usize)<PHASES);
+        self.survey.phase=Some(phase);
+    }
     #[inline]
     pub(crate) fn record_spatial_work(&mut self,tick:u32,cost:u64,phase_specific:bool){
         if phase_specific{
@@ -3075,6 +3309,21 @@ impl View {
         };
     }
     #[inline]
+    pub(crate) fn record_port_work(&mut self,tick:u32,cost:u64){
+        let phase=tick as usize%PHASES;
+        let old=self.port_work_hint[phase].max(64) as i64;
+        let new=cost.clamp(64,u32::MAX as u64) as u32;
+        self.port_work_hint[phase]=new;
+        self.port_work_delta=new as i64-old;
+    }
+    #[inline]
+    pub(crate) fn take_port_work_delta(&mut self)->i64{
+        std::mem::take(&mut self.port_work_delta)
+    }
+    pub(crate) fn port_work_contributions(&self)->[u64;PHASES]{
+        self.port_work_hint.map(|cost|cost.max(64) as u64)
+    }
+    #[inline]
     pub(crate) fn spatial_work_hint(&self,tick:u32,phase_specific:bool)->u64{
         if phase_specific{
             let hint=self.phase_work_hint[tick as usize%PHASES];
@@ -3083,11 +3332,16 @@ impl View {
         self.work_hint.max(64)
     }
     pub(crate) fn near_records(&self, p: &Player, grid: &Grid) -> usize {
-        self.runs.iter().flat_map(|r| r.clone()).filter(|&i| {
-            let dx = grid.xs[i] - p.x;
-            let dy = grid.ys[i] - p.y;
-            dx*dx + dy*dy <= 2500.0
-        }).count()
+        let mut count=0;
+        let mut inspect=|run:std::ops::Range<usize>|{
+            count+=run.filter(|&i|{
+                let dx=grid.xs[i]-p.x;let dy=grid.ys[i]-p.y;
+                dx*dx+dy*dy<=2500.0
+            }).count();
+        };
+        if let Some(selection)=self.selection(){StateSelection::for_each_run(selection,&mut inspect);}
+        else{for run in &self.runs{inspect(run.clone());}}
+        count
     }
     pub(crate) fn partial_counts(&self) -> (u64,u64) {
         self.partial_masks.as_ref().map_or((0,0), |cache| cache.counts())
@@ -3097,13 +3351,13 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn force_partial_reuse(&mut self) { self.view_reuse = reuse::Mode::Partial; }
     pub(crate) fn survey_name(&self)->&'static str{if self.survey.enabled(){"survey"}else{"off"}}
-    pub(crate) fn survey_retire(&mut self,id:u32,tick:u32){self.survey.retire(id,tick);}
+    pub(crate) fn survey_retire(&mut self,id:u32,slot:usize,tick:u32){self.survey.retire(id,slot,tick);}
     pub(crate) fn survey_id_retired(&self,id:u32,tick:u32)->bool{self.survey.retired_recently(id,tick)}
     #[cfg(test)]
     pub(crate) fn force_survey(&mut self,on:bool){self.survey=survey::SurveyGrid::new(on);}
     pub(crate) fn prepare_shared(&mut self,tick:u32) {
         if self.survey.enabled(){
-            self.survey.prepare(&self.keys,&self.xs,&self.ys,&self.ids,&self.slots,tick);
+            self.survey.prepare(&self.keys,&self.xs,&self.ys,&self.ids,&self.slots,tick,self.layout_epoch);
             return;
         }
         self.prepare_exact(tick);
@@ -3412,24 +3666,41 @@ impl View {
     }
     pub(crate) fn build(
         &mut self,
+        slot:usize,
         p: &Player,
         cold:&[Option<PlayerCold>],
         grid: &Grid,
         tick: u32,
     ) -> usize {
-        if grid.counts_state(){self.build_mode::<true>(p,cold,grid,tick)}
-        else{self.build_mode::<false>(p,cold,grid,tick)}
+        if grid.counts_state(){self.build_mode::<true>(slot,p,cold,grid,tick)}
+        else{self.build_mode::<false>(slot,p,cold,grid,tick)}
     }
-    fn build_mode<const COUNT:bool>(&mut self,p:&Player,cold:&[Option<PlayerCold>],
+    fn build_mode<const COUNT:bool>(&mut self,slot:usize,p:&Player,cold:&[Option<PlayerCold>],
                                     grid:&Grid,tick:u32)->usize {
         self.runs.clear();
+        self.selection.clear();
+        self.selection_stats=SelectionStats::default();
+        self.selection_mode=grid.survey.enabled();
+        self.selected_count=0;
+        self.selection_run_count=0;
+        self.direct_selection=false;
         self.state_count=0;
         self.common_prefix=None;
         self.tail.clear();
         if grid.survey.enabled(){
-            let candidates=survey::build::<COUNT>(self,p,cold,grid,tick);
+            let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick);
+            self.selection_run_count=self.selection_stats.run_count();
+            self.direct_selection=self.selection_run_count>32&&
+                self.selection_stats.max_runs_per_frame()>24;
+            #[cfg(not(test))]
+            if !self.direct_selection{
+                StateSelection::expand(&self.selection,&mut self.runs);
+            }
             self.write_tail(p,tick);
-            debug_assert!(!COUNT||self.state_count==self.runs.iter().map(|r|r.len()).sum::<usize>());
+            debug_assert_eq!(self.selected_count,StateSelection::count(&self.selection));
+            debug_assert!(!COUNT||self.state_count==self.selected_count);
+            #[cfg(test)]
+            debug_assert_eq!(self.state_count,self.runs.iter().map(|r|r.len()).sum::<usize>());
             return candidates;
         }
         if grid.view_reuse.enabled(){

@@ -100,18 +100,11 @@ RESEARCH_DEFAULTS = {
     "TIDE_VIEW_REPLAY": "reference",
     "TIDE_WIRE_REUSE": "off",
     "TIDE_WIRE_DENSE_SUFFIX": "off",
-    "TIDE_INTERACTION_MAP": "off",
     "TIDE_SPATIAL_EVENTS": "off",
     "TIDE_PENDING_EXPIRY": "scan",
     "TIDE_TX_QUIET": "off",
 }
 DEFAULT.update(RESEARCH_DEFAULTS)
-# Match the native release feature set used by main's build.sh. These
-# remain overrideable for isolated compiler and layout comparisons.
-COMPETITION_FEATURES = (
-    "compact-accounts,udp-mailbox-isolated,udp-queue-soa,udp-lazy-reorder,"
-    "udp-native-address,udp-class-bitmap,udp-compact-out"
-)
 # These are mode selectors, not boolean toggles. Validate before the
 # server is spawned so a typo cannot waste an entire benchmark attempt.
 MODE_VALUES = {
@@ -159,7 +152,6 @@ MODE_VALUES = {
     "TIDE_VIEW_REPLAY": {"reference", "bulk"},
     "TIDE_WIRE_REUSE": {"off", "on"},
     "TIDE_WIRE_DENSE_SUFFIX": {"off", "on"},
-    "TIDE_INTERACTION_MAP": {"off", "on"},
     "TIDE_SPATIAL_EVENTS": {"off", "event", "horizon"},
     "TIDE_PENDING_EXPIRY": {"scan", "indexed"},
     "TIDE_TX_QUIET": {"off", "empty", "deadline"},
@@ -1060,8 +1052,6 @@ def self_test():
     assert THRESHOLD["TIDE_WIRE_DENSE_SUFFIX"] == "on"
     assert THRESHOLD["TIDE_TILE_EXTENT_DELTA"] == "on"
     assert THRESHOLD["TIDE_TILE_EXTENT_LOOKUP"] == "adaptive"
-    assert THRESHOLD["TIDE_INTERACTION_MAP"] == "on"
-    assert THRESHOLD["TIDE_SIM_ITER"] == "sleeping"
     assert THRESHOLD["TIDE_VIEW_REPLAY"] == "bulk"
     assert ACTIVE_ASYNC["TIDE_FAN_PORT_ADAPTIVE"] == "off"
     assert PROFILES["threshold-active-spatial-only"]["TIDE_FAN_PORT_ADAPTIVE"] == "off"

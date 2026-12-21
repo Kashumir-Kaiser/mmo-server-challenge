@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from bench import DEFAULT, PROFILES, COMPETITION_FEATURES, digest, runtime_setting
+from bench import DEFAULT, PROFILES, digest, runtime_setting
 from build_matrix import atomic_json, build_env
 from profile_training import evidence, profile_records, scene_arg, scenes_for
 from research_host import build_identity, training_context
@@ -55,14 +55,14 @@ def build(out, host, flags, base_env, features):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
-    p.add_argument("--target-cpu", default="native",
+    p.add_argument("--target-cpu", default="generic",
                    help="generic, native, or a supported LLVM target CPU")
     p.add_argument("--lto", choices=["fat", "thin", "off"], default="fat")
     p.add_argument("--codegen-units", type=positive, default=1)
     p.add_argument("--opt-level", type=int, choices=[2,3], default=3)
     p.add_argument("--runtime-profile", choices=[x for x in PROFILES if x != "baseline"],
                    default="threshold")
-    p.add_argument("--features", default=COMPETITION_FEATURES, help="same Cargo features for all builds")
+    p.add_argument("--features", default="", help="same Cargo features for all builds")
     p.add_argument("--setting", type=runtime_setting, action="append", default=[])
     p.add_argument("--terrain", type=Path, default=ENTRY / "terrain.txt")
     p.add_argument("--mix", choices=["smoke", "hotspot"], default="smoke")

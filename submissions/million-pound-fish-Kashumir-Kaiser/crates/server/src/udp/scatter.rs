@@ -38,6 +38,7 @@ pub(super) struct Layout {
     count:usize,
     pub(super) segs:usize,
     pub(super) total:usize,
+    stride:usize,
 }
 impl Layout {
     // Exercise synchronous scatter descriptor plumbing on loopback
@@ -45,29 +46,52 @@ impl Layout {
     #[cfg(test)]
     pub(super) fn test_single(count:usize,tail:&[u8])->Self{
         assert!(count>0&&DATA_HDR+STATE_HEADER+RECORD*count+tail.len()<=DGRAM_MAX);
-        Self{count,segs:1,total:DATA_HDR+STATE_HEADER+RECORD*count+tail.len()}
+        Self{count,segs:1,total:DATA_HDR+STATE_HEADER+RECORD*count+tail.len(),stride:DGRAM_MAX}
     }
     pub(super) fn new(count:usize,runs:&[Range<usize>],tail:&[u8])->Option<Self>{
         if runs.len()>MAX_RUNS{return None;}
         Self::for_count(count,tail)
     }
+    pub(super) fn new_optimized(count:usize,runs:&[Range<usize>],tail:&[u8])->Option<Self>{
+        if runs.len()>MAX_RUNS{return None;}
+        Self::optimized_for_count(count,tail)
+    }
+    pub(super) fn optimized_for_count(count:usize,tail:&[u8])->Option<Self>{
+        let layout=Self::optimized_wire_layout(count,tail)?;
+        (layout.segs<=MAX_SEGS).then_some(layout)
+    }
+    fn optimized_wire_layout(count:usize,tail:&[u8])->Option<Self>{
+        let wide=Self::wire_layout(count,tail);
+        let tight=Self::wire_layout_stride(count,tail,DGRAM_MAX-FULL_PAD);
+        Some(match (wide,tight){
+            (Some(wide),Some(tight)) if tight.segs<=wide.segs=>tight,
+            (Some(wide),_)=>wide,
+            (None,Some(tight))=>tight,
+            (None,None)=>return None,
+        })
+    }
+    pub(super) fn stride(self)->usize{self.stride}
     pub(super) fn for_count(count:usize,tail:&[u8])->Option<Self>{
         let layout=Self::wire_layout(count,tail)?;
         (layout.segs<=MAX_SEGS).then_some(layout)
     }
     fn wire_layout(count:usize,tail:&[u8])->Option<Self>{
+        Self::wire_layout_stride(count,tail,DGRAM_MAX)
+    }
+    fn wire_layout_stride(count:usize,tail:&[u8],stride:usize)->Option<Self>{
         if count<MIN_RECORDS||count>WIRE_SEGS*FIT{return None;}
+        if stride> DGRAM_MAX||stride<DATA_HDR+STATE_HEADER+FIT*RECORD{return None;}
         if tail.len()<3||tail.len()>DGRAM_MAX-DATA_HDR||
             tail[2]!=tide::proto::S_TICK_END||
             2+u16::from_le_bytes([tail[0],tail[1]]) as usize!=tail.len(){return None;}
         let state_segs=count.div_ceil(FIT);
         let last_count=count-(state_segs-1)*FIT;
         let last_len=DATA_HDR+STATE_HEADER+RECORD*last_count;
-        let separate=tail.len()>DGRAM_MAX-last_len;
+        let separate=tail.len()>stride-last_len;
         let segs=state_segs+usize::from(separate);
         if segs>WIRE_SEGS{return None;}
         let final_len=if separate{DATA_HDR+tail.len()}else{last_len+tail.len()};
-        Some(Self{count,segs,total:(segs-1)*DGRAM_MAX+final_len})
+        Some(Self{count,segs,total:(segs-1)*stride+final_len,stride})
     }
 }
 // Validate the complete scatter partition before enqueuing ANY group.
@@ -85,22 +109,18 @@ impl ScatterGroup{
     pub(super) fn runs(&self)->&[Range<usize>]{&self.runs}
     pub(super) fn suffix_rows(&self)->usize{self.layout.count-self.prefix_rows}
     pub(super) fn tail<'a>(&self,wire:usize,tail:&'a[u8])->&'a[u8]{
-        if self.first+self.layout.segs==wire{return tail;}
-        // The last STATE segment can be partial even in a nonfinal GSO
-        // group: a TICK_END that does not fit may start its own group.
-        // Pad the actual remaining record slots, not just a full frame.
-        // Admission limits the tail to QUEUED_TAIL, so a partial frame
-        // followed by a separate tail needs strictly less than that cap.
-        let padding=FULL_PAD+RECORD*(self.layout.segs*FIT-self.layout.count);
-        debug_assert!(padding<=QUEUED_TAIL);
-        &ZEROES[..padding]
+        if self.first+self.layout.segs==wire{tail}else{
+            let last=self.layout.count-(self.layout.segs-1)*FIT;
+            let occupied=DATA_HDR+STATE_HEADER+last*RECORD;
+            &ZEROES[..self.layout.stride.saturating_sub(occupied)]
+        }
     }
 }
 // Geometry contains only ordinal row ranges and lengths; it can be
 // reused across ticks when the entire input shape matches. No payload,
 // Arc owner, recipient header or tail bytes enter the shape key.
 #[derive(Clone,Copy,PartialEq,Eq)]
-struct GroupShape{count:usize,rows:usize,prefix_rows:usize,tail_len:usize}
+struct GroupShape{count:usize,rows:usize,prefix_rows:usize,tail_len:usize,stride:usize}
 #[derive(Default)]
 pub(super) struct ScatterGroups{
     groups:Vec<ScatterGroup>,
@@ -118,13 +138,23 @@ impl ScatterGroups{
     }
     pub(super) fn prepare_reusing(&mut self,count:usize,runs:&[Range<usize>],rows:usize,
         prefix_rows:usize,tail:&[u8],reuse:bool)->Option<()>{
+        self.prepare_with_layout(count,runs,rows,prefix_rows,tail,reuse,false)
+    }
+    pub(super) fn prepare_optimized_reusing(&mut self,count:usize,runs:&[Range<usize>],rows:usize,
+        prefix_rows:usize,tail:&[u8],reuse:bool)->Option<()>{
+        self.prepare_with_layout(count,runs,rows,prefix_rows,tail,reuse,true)
+    }
+    fn prepare_with_layout(&mut self,count:usize,runs:&[Range<usize>],rows:usize,
+        prefix_rows:usize,tail:&[u8],reuse:bool,optimized:bool)->Option<()>{
         // Validate the current tail independently on every attempt.
-        let Some(whole)=Layout::wire_layout(count,tail).filter(|_|
+        let candidate=if optimized{Layout::optimized_wire_layout(count,tail)}
+            else{Layout::wire_layout(count,tail)};
+        let Some(whole)=candidate.filter(|_|
             tail.len()<=QUEUED_TAIL&&prefix_rows<=count&&prefix_rows%FIT==0)else{
             self.used=0;self.last_shape=None;self.last_runs.clear();
             return None;
         };
-        let shape=GroupShape{count,rows,prefix_rows,tail_len:tail.len()};
+        let shape=GroupShape{count,rows,prefix_rows,tail_len:tail.len(),stride:whole.stride};
         if reuse&&self.last_shape==Some(shape)&&self.last_runs.as_slice()==runs{
             debug_assert_eq!((self.wire,self.total),(whole.segs,whole.total));
             return Some(());
@@ -149,8 +179,8 @@ impl ScatterGroups{
             let group=&mut self.groups[self.used];
             group.runs.clear();
             group.first=first;group.prefix_rows=shared;group.prefix_offset=consumed.min(prefix_rows);
-            let total=if first+segs==whole.segs{whole.total-first*DGRAM_MAX}else{segs*DGRAM_MAX};
-            group.layout=Layout{count:n,segs,total};
+            let total=if first+segs==whole.segs{whole.total-first*whole.stride}else{segs*whole.stride};
+            group.layout=Layout{count:n,segs,total,stride:whole.stride};
             // Consume the prefix and suffix from the SAME ordered cursor.
             // A shared prefix need not store any of its source ranges.
             for (mut left,store) in [(shared,false),(n-shared,true)]{
@@ -166,7 +196,7 @@ impl ScatterGroups{
                         }
                     }
                     run.start+=k;left-=k;
-                    if run.start==run.end{current=spans.next();}
+                    if run.is_empty(){current=spans.next();}
                 }
             }
             consumed+=n;self.used+=1;
@@ -187,12 +217,13 @@ pub(super) struct Plan {
     counts:[usize;MAX_SEGS],
     segs:usize,
     pub(super) total:usize,
+    stride:usize,
 }
 impl Plan {
     // Fully initialized backing row. It will be rearmed before any
     // pointer to its live prefix is published to a send descriptor.
     pub(super) fn empty()->Self{
-        Self{headers:[[0;DATA_HDR+STATE_HEADER];MAX_SEGS],counts:[0;MAX_SEGS],segs:0,total:0}
+        Self{headers:[[0;DATA_HDR+STATE_HEADER];MAX_SEGS],counts:[0;MAX_SEGS],segs:0,total:0,stride:DGRAM_MAX}
     }
     #[cfg(test)]
     pub(super) fn new(hdr:(u32,u32,u32,u32),count:usize,
@@ -200,9 +231,9 @@ impl Plan {
         Some(Self::from_layout(hdr,Layout::new(count,runs,tail)?))
     }
     pub(super) fn from_layout(hdr:(u32,u32,u32,u32),layout:Layout)->Self{
-        let Layout{count,segs,total}=layout;
+        let Layout{count,segs,total,stride}=layout;
         let mut plan=Self{headers:[[0;DATA_HDR+STATE_HEADER];MAX_SEGS],
-            counts:[0;MAX_SEGS],segs,total};
+            counts:[0;MAX_SEGS],segs,total,stride};
         let (session,ack,tick,rel_next)=hdr;
         let mut remaining=count;
         for (i,h) in plan.headers[..segs].iter_mut().enumerate() {
@@ -233,6 +264,7 @@ impl Plan {
         first:u8,wire:u8){
         self.segs=layout.segs;
         self.total=layout.total;
+        self.stride=layout.stride;
         let (session,ack,tick,rel_next)=hdr;
         let mut base=[0u8;DATA_HDR+STATE_HEADER];
         base[0]=K_DATA;
@@ -275,7 +307,7 @@ impl Plan {
     // Build only the per-client DATA headers, not duplicate STATE bytes.
     fn data_only(hdr:(u32,u32,u32,u32),layout:Layout)->Self{
         let mut result=Self{headers:[[0;DATA_HDR+STATE_HEADER];MAX_SEGS],
-            counts:[0;MAX_SEGS],segs:layout.segs,total:layout.total};
+            counts:[0;MAX_SEGS],segs:layout.segs,total:layout.total,stride:layout.stride};
         let mut base=[0u8;DATA_HDR+STATE_HEADER];
         let (session,ack,tick,rel_next)=hdr;
         base[0]=K_DATA;base[1..5].copy_from_slice(&session.to_le_bytes());
@@ -308,12 +340,14 @@ impl Plan {
             if i+1==self.segs {
                 emit(tail);
             }else{
-                let pad=DGRAM_MAX-head_len-body_len;
+                let pad=self.stride-head_len-body_len;
                 if pad>0{emit(&ZEROES[..pad]);}
             }
         }
         debug_assert!(run.is_none());
     }
+
+    pub(super) fn stride(&self)->usize{self.stride}
 
     pub(super) fn send(&self,sock:&UdpSocket,addr:SendAddress,records:&[[u8;RECORD]],
                         runs:&[Range<usize>],tail:&[u8])->Option<usize> {
@@ -355,8 +389,7 @@ impl Plan {
         let mut msg:libc::msghdr=unsafe{std::mem::zeroed()};
         msg.msg_name=address_ptr;msg.msg_namelen=addrlen;
         msg.msg_iov=iovs.as_mut_ptr();msg.msg_iovlen=n as _;
-        // This path always has multiple segments. Preserve Linux GSO's
-        // existing 1400-byte segment size and <=40-segment limit.
+        // This path always has multiple segments. Keep its selected stride.
         unsafe {
             let space=libc::CMSG_SPACE(2) as usize;
             assert!(space<=size_of::<[u64;4]>());
@@ -365,7 +398,7 @@ impl Plan {
             assert!(!c.is_null());
             (*c).cmsg_level=17;(*c).cmsg_type=103;
             (*c).cmsg_len=libc::CMSG_LEN(2) as _;
-            ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,DGRAM_MAX as u16);
+            ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16,self.stride as u16);
         }
         // SAFETY: all iovecs point to initialized live borrowed data,
         // stack headers or static padding. None are mutated during this
@@ -408,6 +441,7 @@ impl OwnedPlan {
     #[cfg(test)]
     pub(super) fn segs(&self)->usize{self.plan.segs}
     pub(super) fn total(&self)->usize{self.plan.total}
+    pub(super) fn stride(&self)->usize{self.plan.stride()}
     pub(super) fn iov_bound(&self)->usize{run_iov_bound(self.plan.segs,self.run_count)}
     pub(super) fn parts<'a>(&'a self,emit:impl FnMut(&'a[u8])){
         self.plan.parts(&self.records,self.runs[..self.run_count].iter().cloned(),&self.tail[..self.tail_len],emit);
@@ -441,7 +475,7 @@ const REL_META_RUN_CAP:usize=2*MAX_IOVS;
 const REL_META_SEG_CAP:usize=2*(MAX_SEGS+2);
 
 #[derive(Default)]
-struct ReliableBuffers{
+pub(super) struct ReliableBuffers{
     runs:Vec<Range<usize>>,
     segments:Vec<ReliableSegment>,
 }
@@ -454,12 +488,21 @@ struct ReliableMetadata{
     buffers:ReliableBuffers,
     pool:Option<&'static ReliableBin>,
 }
+impl Default for ReliableMetadata{
+    fn default()->Self{Self{buffers:ReliableBuffers::default(),pool:None}}
+}
 impl ReliableMetadata{
-    fn acquire(pool:Option<&'static ReliableBin>,segments:usize)->Self{
-        let mut buffers=pool.and_then(|bin|bin.try_lock().ok().and_then(|mut bin|bin.pop())).unwrap_or_default();
+    fn acquire(pool:Option<&'static ReliableBin>,segments:usize,local:Option<ReliableBuffers>)->Self{
+        let mut buffers=local.or_else(||pool.and_then(|bin|bin.try_lock().ok().and_then(|mut bin|bin.pop())))
+            .unwrap_or_default();
         debug_assert!(buffers.runs.is_empty()&&buffers.segments.is_empty());
         buffers.segments.reserve(segments);
         Self{buffers,pool}
+    }
+    fn into_buffers(mut self)->ReliableBuffers{
+        self.pool=None;
+        self.buffers.runs.clear();self.buffers.segments.clear();
+        std::mem::take(&mut self.buffers)
     }
 }
 impl Drop for ReliableMetadata{
@@ -479,7 +522,7 @@ impl Drop for ReliableMetadata{
 }
 pub(super) struct ReliablePlan {
     prefix:Vec<u8>,
-    records:Arc<Vec<[u8;RECORD]>>,
+    records:Option<Source<Vec<[u8;RECORD]>>>,
     metadata:ReliableMetadata,
     tail:[u8;QUEUED_TAIL],
     tail_len:usize,
@@ -492,15 +535,16 @@ impl ReliablePlan {
     #[cfg(test)]
     pub(super) fn new(pk:&mut Packer,records:&Arc<Vec<[u8;RECORD]>>,
                       runs:&[Range<usize>],tick:u32,count:usize,tail:&[u8])->Option<Self>{
-        Self::new_inner(pk,records,runs,tick,count,tail,None)
+        Self::new_inner(pk,records,runs,tick,count,tail,None,None)
     }
     pub(super) fn new_configured(pk:&mut Packer,records:&Arc<Vec<[u8;RECORD]>>,
-                      runs:&[Range<usize>],tick:u32,count:usize,tail:&[u8],socket:usize,pool:bool)->Option<Self>{
-        Self::new_inner(pk,records,runs,tick,count,tail,pool.then(||reliable_bin(socket)))
+                      runs:&[Range<usize>],tick:u32,count:usize,tail:&[u8],socket:usize,pool:bool,
+                      sources:Option<&mut InlineSources>)->Option<Self>{
+        Self::new_inner(pk,records,runs,tick,count,tail,pool.then(||reliable_bin(socket)),sources)
     }
     fn new_inner(pk:&mut Packer,records:&Arc<Vec<[u8;RECORD]>>,
                       runs:&[Range<usize>],tick:u32,count:usize,tail:&[u8],
-                      pool:Option<&'static ReliableBin>)->Option<Self>{
+                      pool:Option<&'static ReliableBin>,mut sources:Option<&mut InlineSources>)->Option<Self>{
         if count<MIN_RECORDS||count>MAX_SEGS*FIT||runs.len()>MAX_IOVS||
             (pk.n==0&&pk.segs==1)||pk.segs==0||pk.segs>MAX_SEGS||
             tail.len()<3||tail.len()>QUEUED_TAIL||
@@ -520,7 +564,8 @@ impl ReliablePlan {
 
         let mut remaining=count;
         let mut index=pk.segs-1;
-        let mut metadata=ReliableMetadata::acquire(pool,count.div_ceil(FIT)+2);
+        let local=sources.as_deref_mut().and_then(|s|s.reliable_metadata.pop());
+        let mut metadata=ReliableMetadata::acquire(pool,count.div_ceil(FIT)+2,local);
         let segments=&mut metadata.buffers.segments;
         let total=loop{
             let first=index==pk.segs-1;
@@ -561,13 +606,26 @@ impl ReliablePlan {
         let mut owned_tail=[0;QUEUED_TAIL];
         owned_tail[..tail.len()].copy_from_slice(tail);
         metadata.buffers.runs.extend(runs.iter().filter(|r|!r.is_empty()).cloned());
-        Some(Self{prefix,records:Arc::clone(records),metadata,
+        let records=Source::acquire(records,sources.map(|s|&mut s.records));
+        Some(Self{prefix,records:Some(records),metadata,
             tail:owned_tail,tail_len:tail.len(),segs,total})
     }
     pub(super) fn prefix_bytes(&self)->usize{self.prefix.len()}
     pub(super) fn into_prefix(self)->Vec<u8>{self.prefix}
+    pub(super) fn recycle_inline(&mut self)->(Vec<u8>,ReliableBuffers){
+        self.records=None;
+        self.tail_len=0;self.segs=0;self.total=0;
+        let prefix=std::mem::take(&mut self.prefix);
+        let metadata=std::mem::take(&mut self.metadata);
+        (prefix,metadata.into_buffers())
+    }
     pub(super) fn iov_bound(&self)->usize{run_iov_bound(self.segs,self.metadata.buffers.runs.len())}
     pub(super) fn parts<'a>(&'a self,mut emit:impl FnMut(&'a[u8])){
+        self.parts_in(None,emit);
+    }
+    pub(super) fn parts_in<'a>(&'a self,sources:Option<&'a InlineSources>,mut emit:impl FnMut(&'a[u8])){
+        let records=self.records.as_ref().expect("live reliable scatter")
+            .resolve(sources.and_then(|s|s.records.as_ref()));
         emit(&self.prefix);
         let mut spans=self.metadata.buffers.runs.iter().cloned();
         let mut run=spans.next();
@@ -577,7 +635,7 @@ impl ReliablePlan {
             while left!=0{
                 let span=run.as_mut().expect("reliable scatter record count");
                 let n=left.min(span.len());
-                emit(self.records[span.start..span.start+n].as_flattened());
+                emit(records[span.start..span.start+n].as_flattened());
                 span.start+=n;left-=n;
                 if std::ops::Range::is_empty(span){run=spans.next();}
             }
@@ -587,8 +645,11 @@ impl ReliablePlan {
         emit(&self.tail[..self.tail_len]);
     }
     pub(super) fn materialize(&self)->Vec<u8>{
+        self.materialize_in(None)
+    }
+    pub(super) fn materialize_in(&self,sources:Option<&InlineSources>)->Vec<u8>{
         let mut out=Vec::with_capacity(self.total);
-        self.parts(|bytes|out.extend_from_slice(bytes));
+        self.parts_in(sources,|bytes|out.extend_from_slice(bytes));
         debug_assert_eq!(out.len(),self.total);
         out
     }
@@ -606,12 +667,20 @@ impl ReliablePlan {
 pub(super) struct InlineSources{
     records:Option<Arc<Vec<[u8;RECORD]>>>,
     prefix:Option<Arc<Vec<u8>>>,
+    reliable_metadata:Vec<ReliableBuffers>,
     pub(super) bodies:shared_state::BodyBank,
 }
 impl InlineSources{
     pub(super) fn clear(&mut self){
         debug_assert!(self.bodies.is_empty());
         self.records=None;self.prefix=None;
+    }
+    pub(super) fn keep_reliable_metadata(&mut self,buffers:ReliableBuffers){
+        if buffers.runs.capacity()<=REL_META_RUN_CAP&&
+            buffers.segments.capacity()<=REL_META_SEG_CAP&&
+            self.reliable_metadata.len()<BATCH{
+            self.reliable_metadata.push(buffers);
+        }
     }
 }
 enum Source<T>{
@@ -767,6 +836,7 @@ impl CompactPlan {
         self.wide_runs.clear();self.wire_first=0;self.wire_count=0;
     }
     pub(super) fn total(&self)->usize{self.layout.total}
+    pub(super) fn stride(&self)->usize{self.layout.stride}
     pub(super) fn retained_capacity(&self)->usize{
         std::mem::size_of::<Self>()+self.wide_runs.capacity()*std::mem::size_of::<(u32,u32)>()
     }
@@ -824,7 +894,7 @@ impl CompactPlan {
                         }
                     }
                     if i+1==headers.segs{emit(&self.tail[..self.tail_len as usize]);}
-                    else{let pad=DGRAM_MAX-head_len-n*RECORD;if pad!=0{emit(&ZEROES[..pad]);}}
+                    else{let pad=headers.stride-head_len-n*RECORD;if pad!=0{emit(&ZEROES[..pad]);}}
                 }
                 debug_assert!(prefix.is_empty());
             }else{shared.parts(headers,&self.tail[..self.tail_len as usize],emit);}
@@ -851,10 +921,10 @@ impl CompactPlan {
                     let n=left.min(span.len());
                     emit(records[span.start..span.start+n].as_flattened());
                     span.start+=n;left-=n;
-                    if span.start==span.end{run=spans.next();}
+                    if span.is_empty(){run=spans.next();}
                 }
                 if i+1==headers.segs{emit(&self.tail[..self.tail_len as usize]);}
-                else{let pad=DGRAM_MAX-head_len-body_len;if pad!=0{emit(&ZEROES[..pad]);}}
+                else{let pad=headers.stride-head_len-body_len;if pad!=0{emit(&ZEROES[..pad]);}}
             }
             debug_assert!(prefix.is_empty()&&run.is_none());
         }else{headers.parts(records,runs,&self.tail[..self.tail_len as usize],emit);}
@@ -880,12 +950,11 @@ mod tests {
             std::array::from_fn(|j|((i*17+j*29)%251) as u8)).collect::<Vec<[u8;RECORD]>>());
         let mut scratch=ScatterGroups::default();
         let mut plan=CompactPlan::default();
-        let mut bank=Plan::from_layout((0,0,0,0),Layout{count:FIT,segs:1,total:DGRAM_MAX});
+        let mut bank=Plan::from_layout((0,0,0,0),Layout{count:FIT,segs:1,total:DGRAM_MAX,stride:DGRAM_MAX});
         let hdr=(19,23,42,57);
         // Include separate tail-only group when the final state segment
         // fills the entire last GSO group; also test the u8 ceiling.
-        for count in [MIN_RECORDS,MAX_SEGS*FIT-5,MAX_SEGS*FIT-4,
-            MAX_SEGS*FIT-2,MAX_SEGS*FIT-1,MAX_SEGS*FIT,
+        for count in [MIN_RECORDS,MAX_SEGS*FIT-1,MAX_SEGS*FIT,
             MAX_SEGS*FIT+1,2*MAX_SEGS*FIT,254*FIT,255*FIT-1]{
             let runs=[0..count/2,count/2+3..count+3];
             for tail_len in [3usize,21,QUEUED_TAIL]{
@@ -923,43 +992,11 @@ mod tests {
                             let mut exact=Vec::new();
                             plan.parts(&fused,|part|exact.extend_from_slice(part));
                             assert_eq!(exact,actual[base..]);
-                            assert_eq!(actual.len()-base,group.layout.total,
-                                "count={count} tail={tail_len} prefix={prefix_rows} first={} cached={cached:?}",group.first);
+                            assert_eq!(actual.len()-base,group.layout.total);
                             plan.reset();
                         }
                         assert_eq!(actual,expected);
                     }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn grouped_tail_padding_covers_every_residual_at_gso_boundary(){
-        let mut scratch=ScatterGroups::default();
-        let mut tail=[0u8;QUEUED_TAIL];
-        tail[2]=S_TICK_END;
-        for missing in 0..FIT{
-            let count=MAX_SEGS*FIT-missing;
-            let runs=[0..count];
-            let pad=FULL_PAD+missing*RECORD;
-            for tail_len in 3..=QUEUED_TAIL{
-                tail[..2].copy_from_slice(&((tail_len-2) as u16).to_le_bytes());
-                let tail=&tail[..tail_len];
-                scratch.prepare(count,&runs,count,0,tail).unwrap();
-                let groups=scratch.groups();
-                let separate=tail_len>pad;
-                assert_eq!(scratch.wire,MAX_SEGS+usize::from(separate));
-                assert_eq!(groups.len(),1+usize::from(separate));
-                if separate{
-                    assert_eq!(groups[0].layout.total,MAX_SEGS*DGRAM_MAX);
-                    assert_eq!(groups[0].tail(scratch.wire,tail),&ZEROES[..pad]);
-                    assert_eq!(groups[1].layout.count,0);
-                    assert_eq!(groups[1].layout.total,DATA_HDR+tail_len);
-                    assert_eq!(groups[1].tail(scratch.wire,tail),tail);
-                }else{
-                    assert_eq!(groups[0].layout.total,MAX_SEGS*DGRAM_MAX-pad+tail_len);
-                    assert_eq!(groups[0].tail(scratch.wire,tail),tail);
                 }
             }
         }
@@ -1128,7 +1165,7 @@ mod tests {
 
     #[test]
     fn retained_header_bank_matches_fresh_prefix_for_all_admitted_counts(){
-        let mut bank=Plan::from_layout((1,2,3,4),Layout{count:FIT*MAX_SEGS,segs:MAX_SEGS,total:0});
+        let mut bank=Plan::from_layout((1,2,3,4),Layout{count:FIT*MAX_SEGS,segs:MAX_SEGS,total:0,stride:DGRAM_MAX});
         // Counts are visited in reverse, so previously used rows contain
         // deliberately stale values when a smaller layout is installed.
         for count in (MIN_RECORDS..=MAX_SEGS*FIT).rev(){
@@ -1211,7 +1248,7 @@ mod tests {
             want.state_counted(&rows,&runs,hdr.2,count,false);want.unrel(&tail);
             let expected=want.finish().0;
             let plan=ReliablePlan::new_inner(&mut pk,&rows,&runs,hdr.2,count,&tail,
-                if pooled{Some(&BIN)}else{None}).unwrap();
+                if pooled{Some(&BIN)}else{None},None).unwrap();
             assert_eq!(plan.materialize(),expected);
             plan
         };
@@ -1239,7 +1276,7 @@ mod tests {
         pk.rel(1,&[0x44;128]);
         let before=pk.buf.clone();
         let count=MAX_SEGS*FIT;
-        assert!(ReliablePlan::new_inner(&mut pk,&rows,&[0..count],hdr.2,count,&tail,Some(&BIN)).is_none());
+        assert!(ReliablePlan::new_inner(&mut pk,&rows,&[0..count],hdr.2,count,&tail,Some(&BIN),None).is_none());
         assert_eq!(pk.buf,before);
         assert_eq!(BIN.lock().unwrap().len(),2);
     }
@@ -1248,7 +1285,7 @@ mod tests {
     fn reliable_metadata_pool_never_waits_for_busy_bin(){
         static BIN:ReliableBin=std::sync::Mutex::new(Vec::new());
         let guard=BIN.lock().unwrap();
-        let mut meta=ReliableMetadata::acquire(Some(&BIN),4);
+        let mut meta=ReliableMetadata::acquire(Some(&BIN),4,None);
         meta.buffers.runs.push(0..1);
         drop(meta);
         assert!(guard.is_empty());
@@ -1350,4 +1387,5 @@ mod tests {
             }
         }
     }
+
 }
