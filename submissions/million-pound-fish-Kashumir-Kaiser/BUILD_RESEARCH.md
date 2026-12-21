@@ -241,18 +241,19 @@ final-target flags so unchanged dependencies can be reused. The
 whole-target alternative is TIDE_PGO_SCOPE=all; it uses standard encoded
 PGO flags for all target crates and separate build directories.
 
-The default training request is 1,200 clients, up to 65 seconds after
-login/settling, seed 617, automatically sized client shards (up to four by default),
-and a density target of 16 sampled STATE records per viewer. Every accepted
-profile requires observed STATE packing, sender service and received UDP
-traffic. A valid lower-density profile can be retained and is explicitly
-labeled light rather than dense; it is not a capacity or hotspot claim.
-Duration can be reduced before a scene starts if remaining time is
-limited. Incomplete/invalid/void workloads do not donate profiles.
-A short build-time scene is not a claim of a full hotspot-redistribution
-training run. Use the existing offline pgo.py multi-scene workflow or
-larger owner-run build budget when you need richer evidence. Do not use
-official hidden/evaluation seeds for training.
+The first training scene requests 1,200 clients, a 65-second hold and
+seed 617. Its target is 16 sampled STATE rows per viewer. A completed
+light scene can serve as the fallback. Each accepted scene needs evidence
+of UDP delivery, STATE packing and sender service.
+
+After accepting a baseline, the builder can spend one remaining attempt
+on a 5,600-client moving crowd with an independent seed. The default
+95-second hold must fit at least 90 seconds plus join, shutdown, merge
+and final compilation reserves. The extra profile requires a recorded
+hotspot period, at least 64 sampled rows per viewer after relocation
+and a post-relocation update with more than 105 rows across multiple
+datagrams. The normal gameplay and transport paths serve both workloads.
+Set TIDE_PGO_DENSE_COUNT=0 to disable the second scene.
 
 ```sh
 # Same compiler recipe, without instrumentation or training:
@@ -268,6 +269,7 @@ python3 tools/auto_pgo.py --budget-secs 1500 --target-secs 1400 \
 
 Optional TIDE_PGO_LTO, TIDE_PGO_CGU, TIDE_PGO_FEATURES, TIDE_PGO_PROFILE,
 TIDE_PGO_TRAIN_COUNT, TIDE_PGO_TRAIN_SECS, TIDE_PGO_MIN_RECORDS,
+TIDE_PGO_DENSE_COUNT, TIDE_PGO_DENSE_SECS,
 TIDE_PGO_TRAIN_SEED, TIDE_PGO_BOT_THREADS, TIDE_PGO_FINAL_RESERVE,
 TIDE_PGO_BUDGET_SECS, TIDE_PGO_TARGET_SECS are explicit build-time
 controls. Match the runtime configuration used during training and
@@ -302,11 +304,10 @@ contiguous packing and queued/inline scatter. The old diagnostic only
 sampled successful shared-cache packing, incorrectly making that particular
 optimization a prerequisite for training. Detailed rejection reasons and
 all attempt reports are retained in manifest.json under training_attempts.
-A generator-void scene never contributes a profile: the next attempt uses
-about two-thirds of its population and more client shards if available.
-Valid light profiles may be retained while another independent scene is
-attempted; the highest-quality accepted profile alone is merged. A semantic
-or server failure rejects PGO. Timeouts and retries preserve the final
-compile and profile-merge budget. TIDE_PGO_ATTEMPTS (default 3) controls
-retry limits; TIDE_PGO_BOT_THREADS explicitly overrides the initial shard
-count. The official bot, referee limits, gameplay and scoring are unchanged.
+A generator-void baseline can retry at about two thirds of its population
+with more shards if available. LLVM merges a validated moving scene into
+a separate candidate file. A timeout, generator overload, incomplete
+evidence or a rejected optional merge leaves the accepted baseline intact.
+A semantic or server failure rejects PGO. TIDE_PGO_ATTEMPTS (default 3)
+bounds all attempts including the moving scene. TIDE_PGO_BOT_THREADS
+overrides the initial shard count. The official bot, referee limits, gameplay and scoring are unchanged.

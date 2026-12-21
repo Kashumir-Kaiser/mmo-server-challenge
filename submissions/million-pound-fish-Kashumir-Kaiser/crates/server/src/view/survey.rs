@@ -12,6 +12,76 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tide::proto::*;
 
+use super::CompactRecord;
+
+// A coordinate at the inclusive world edge belongs to the last quarter.
+// This key is for permutation only. Distance tests still read the original f32.
+#[inline]
+pub(super) fn subcell(x:f32,y:f32)->u8{
+    fn axis(v:f32)->u8{
+        let q=((v/6.25) as u32).min(4*SIDE as u32-1) as u8;
+        (q&1)|((q&2)<<1)
+    }
+    axis(x)|(axis(y)<<1)
+}
+pub(super) fn sort_key(r:CompactRecord,players:&[Option<Player>])->(u32,u8,u32){
+    let p=players[r.slot].as_ref().expect("live survey row");
+    (r.key,subcell(p.x,p.y),r.id)
+}
+
+#[derive(Default)]
+pub(super) struct PublicationOrder{
+    pub(super) canonical:Vec<CompactRecord>,
+    pub(super) slot_rows:Vec<usize>,
+    groups:Vec<std::ops::Range<usize>>,
+    codes:Vec<u8>,
+}
+impl PublicationOrder{
+    // Stable counting sort within each occupied cell. Revisit multi-row
+    // cells even on a quiet base-cell journal. A different permutation
+    // invalidates layout reuse, including the historical inverse slot map.
+    pub(super) fn publish(&mut self,out:&mut Vec<CompactRecord>,players:&[Option<Player>],
+                          unchanged:bool)->bool{
+        let source=&self.canonical;
+        if !unchanged{
+            self.slot_rows.resize(players.len(),usize::MAX);
+            self.slot_rows.fill(usize::MAX);
+            self.codes.resize(source.len(),0);
+            self.groups.clear();
+            out.clone_from(source);
+            let mut first=0;
+            for (i,r) in source.iter().enumerate(){
+                self.slot_rows[r.slot]=i;
+                if i+1==source.len()||source[i+1].key!=r.key{
+                    if first<i{self.groups.push(first..i+1);}
+                    first=i+1;
+                }
+            }
+        }
+        let mut same=unchanged;
+        for group in &self.groups{
+            let mut offsets=[0usize;16];
+            let mut moved=!unchanged;
+            for i in group.clone(){
+                let code=sort_key(source[i],players).1;
+                moved|=self.codes[i]!=code;
+                self.codes[i]=code;
+                offsets[code as usize]+=1;
+            }
+            if !moved{continue}
+            let mut at=group.start;
+            for n in &mut offsets{let count=*n;*n=at;at+=count;}
+            for i in group.clone(){
+                let next=&mut offsets[self.codes[i] as usize];
+                same&=out[*next].slot==source[i].slot;
+                out[*next]=source[i];
+                *next+=1;
+            }
+        }
+        same
+    }
+}
+
 const HISTORY:usize=5;
 const AGES:usize=HISTORY-1;
 const WIDTH:usize=crate::kernels::WIDE_LANES;

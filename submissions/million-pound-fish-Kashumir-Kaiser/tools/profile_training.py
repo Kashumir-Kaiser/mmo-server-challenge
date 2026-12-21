@@ -167,6 +167,20 @@ def evidence(case, scene, runner_exit, *, permit_light=False):
     received = counters.get("dgrams_in", 0) > 0 and counters.get("bytes_in", 0) > 0
     peak = max(ratios, default=0)
     missing = []
+    if scene.get("moving"):
+        # Require actual post-relocation survey work and a multi-datagram
+        # STATE update. Population and elapsed time alone do not prove either.
+        after = [s for s in fan if s.get("tick", 0) >= 1200]
+        moving_peak = max((s.get("state_records", 0) / s["viewers"] for s in after), default=0)
+        multi = sum(s.get("tick", 0) >= 1200 and s.get("datagrams", 0) >= 2
+                    and s.get("state_records", 0) > 105 for s in pack)
+        record["sampled_work"].update(post_jump_peak=moving_peak, post_jump_multi=multi)
+        if moving_peak < scene["min_records_per_viewer"]:
+            missing.append("insufficient surveyed rows after relocation")
+        if not multi:
+            missing.append("no multi-datagram STATE after relocation")
+        if not received:
+            missing.append("no UDP traffic in moving scene")
     if not records_seen:
         missing.append("no sampled STATE records")
     if not packed:

@@ -627,7 +627,7 @@ theorem first_touch_other_word_unchanged
       intro h
       apply notIn
       simp [h]
-    simp [List.filter,hr,ih hs]
+    simp only [List.filter, decide_eq_true hr, ↓reduceIte, ih hs]
 
 theorem first_touch_removed_first (self second : Nat) (rest : List Nat)
     (different : second ≠ self) (absent : self ∉ rest) :
@@ -763,9 +763,9 @@ theorem borrowed_record_bytes {α : Type} (rows : List (List α)) :
   rw [List.take_append_drop]
 
 theorem private_prefix_scatter_bytes {α : Type}
-    (prefix header records padding tail : List α) :
-    prefix ++ (header ++ records) ++ (padding ++ tail) =
-      prefix ++ header ++ records ++ padding ++ tail := by
+    (pref header records padding tail : List α) :
+    pref ++ (header ++ records) ++ (padding ++ tail) =
+      pref ++ header ++ records ++ padding ++ tail := by
   simp only [List.append_assoc]
 
 -- Abstract ownership partition: the directory is frozen throughout
@@ -865,9 +865,9 @@ theorem resend_ack_prefix_wait (removed retained : List (Option Nat)) :
 
 -- The newest entry is checked first by quiet_wait. If it is NEVER,
 -- the whole suffix is due regardless of the earlier timestamps.
-theorem resend_new_tail_rejects (prefix : List (Option Nat)) :
-    resendQueueWait (prefix ++ [none]) = 0 := by
-  induction prefix with
+theorem resend_new_tail_rejects (pref : List (Option Nat)) :
+    resendQueueWait (pref ++ [none]) = 0 := by
+  induction pref with
   | nil => rfl
   | cons row rows ih =>
     simp [resendQueueWait,resendRowWait,ih]
@@ -876,10 +876,10 @@ def dueAfter (elapsed : Nat) : Option Nat → Bool
   | none => true
   | some age => decide (5 ≤ age+elapsed)
 
-theorem resend_quiet_prefix_empty (prefix : List (Option Nat)) (elapsed : Nat)
-    (before : elapsed < resendQueueWait prefix) :
-    prefix.filter (dueAfter elapsed) = [] := by
-  induction prefix with
+theorem resend_quiet_prefix_empty (pref : List (Option Nat)) (elapsed : Nat)
+    (before : elapsed < resendQueueWait pref) :
+    pref.filter (dueAfter elapsed) = [] := by
+  induction pref with
   | nil => rfl
   | cons row rows ih =>
     have one : elapsed < resendRowWait row :=
@@ -893,11 +893,11 @@ theorem resend_quiet_prefix_empty (prefix : List (Option Nat)) (elapsed : Nat)
 
 -- Exact output order is preserved when the old certified prefix is
 -- skipped: all due entries in the appended suffix are still visited.
-theorem resend_skip_prefix_exact (prefix suffix : List (Option Nat))
-    (elapsed : Nat) (before : elapsed < resendQueueWait prefix) :
-    (prefix ++ suffix).filter (dueAfter elapsed) =
+theorem resend_skip_prefix_exact (pref suffix : List (Option Nat))
+    (elapsed : Nat) (before : elapsed < resendQueueWait pref) :
+    (pref ++ suffix).filter (dueAfter elapsed) =
       suffix.filter (dueAfter elapsed) := by
-  simp [List.filter_append,resend_quiet_prefix_empty prefix elapsed before]
+  simp [List.filter_append,resend_quiet_prefix_empty pref elapsed before]
 
 def cumulativeAck (old incoming published : Nat) : Nat :=
   max old (min incoming published)
@@ -943,12 +943,13 @@ theorem retained_batch_within_budget (count queued next budget : Nat)
     (hc : count ≠ 0) (hb : budget ≠ 0)
     (keep : flushBefore count queued next budget = false) :
     queued + next ≤ budget := by
-  by_contra h
+  apply Classical.byContradiction
+  intro h
   have over : budget < queued + next := by omega
   simp [flushBefore, hc, hb, over] at keep
 
-theorem flush_preserves_fifo {α : Type} (prefix suffix : List α) (next : α) :
-    prefix ++ ([next] ++ suffix) = (prefix ++ [next]) ++ suffix := by
+theorem flush_preserves_fifo {α : Type} (pref suffix : List α) (next : α) :
+    pref ++ ([next] ++ suffix) = (pref ++ [next]) ++ suffix := by
   simp [List.append_assoc]
 
 /-- Sorting port jobs does not change the set of recipients when the
@@ -970,12 +971,12 @@ def greedyReach (step : Nat → Nat) (start : Nat) : Nat → Nat
     reaches at least as far as every other feasible ordered partition.
     This is the key greedy feasibility argument for nonnegative weights. -/
 theorem greedy_prefix_dominates
-    (prefix : Nat → Nat) (mono : ∀ a b, a ≤ b → prefix a ≤ prefix b)
+    (pref : Nat → Nat) (mono : ∀ a b, a ≤ b → pref a ≤ pref b)
     (limit : Nat) (step : Nat → Nat)
     (forward : ∀ a, a ≤ step a)
-    (maximal : ∀ a b, a ≤ b → prefix b ≤ prefix a + limit → b ≤ step a)
+    (maximal : ∀ a b, a ≤ b → pref b ≤ pref a + limit → b ≤ step a)
     (cuts : Nat → Nat) (start : cuts 0 = 0)
-    (budget : ∀ n, prefix (cuts (n+1)) ≤ prefix (cuts n) + limit) :
+    (budget : ∀ n, pref (cuts (n+1)) ≤ pref (cuts n) + limit) :
     ∀ n, cuts n ≤ greedyReach step 0 n := by
   intro n
   induction n with
@@ -999,7 +1000,8 @@ theorem minimum_from_predecessor
     valid best ∧ ∀ k, valid k → best ≤ k := by
   refine ⟨ok, ?_⟩
   intro k hk
-  by_contra h
+  apply Classical.byContradiction
+  intro h
   have positive : 0 < best := by omega
   have below : k ≤ best-1 := by omega
   exact reject positive (mono k (best-1) below hk)
@@ -1122,10 +1124,10 @@ theorem shared_prefix_suffix_exact {α : Type} (stream : List α) (n : Nat) :
 
 /-- An in-range local GSO index yields an in-range global wire index.
     The wire count is bounded separately from per-message capacity. -/
-theorem grouped_wire_index_bound (first local groupCount wireCount : Nat)
-    (inside : local < groupCount) (ends : first + groupCount ≤ wireCount)
+theorem grouped_wire_index_bound (first segment groupCount wireCount : Nat)
+    (inside : segment < groupCount) (ends : first + groupCount ≤ wireCount)
     (wireFits : wireCount ≤ 255) :
-    first + local < wireCount ∧ first + local < 256 := by omega
+    first + segment < wireCount ∧ first + segment < 256 := by omega
 
 theorem grouped_full_message_bound (segs : Nat) (bounded : segs ≤ 40) :
     segs * 1400 ≤ 56000 := by omega
@@ -1329,21 +1331,21 @@ theorem scatter_shared_fragment_bound (segments headers bodies tails : Nat)
     the authoritative current publication. No incomplete delta is
     admitted as a geometry certificate. -/
 theorem dense_suffix_refresh_exact {R : Type}
-    (prefix : Nat) (validated fresh current : Nat → R)
-    (hp : ∀ i, i < prefix → validated i = current i)
-    (hs : ∀ i, prefix ≤ i → fresh i = current i) :
-    (fun i => if i < prefix then validated i else fresh i) = current := by
+    (pref : Nat) (validated fresh current : Nat → R)
+    (hp : ∀ i, i < pref → validated i = current i)
+    (hs : ∀ i, pref ≤ i → fresh i = current i) :
+    (fun i => if i < pref then validated i else fresh i) = current := by
   funext i
-  by_cases h : i < prefix
+  by_cases h : i < pref
   · simp [h, hp i h]
   · simp [h, hs i (Nat.le_of_not_gt h)]
 
 /-- The dense restart used prefix + total row visits; continuation visits
     the already checked prefix and only the unvisited suffix. -/
-theorem dense_suffix_visit_count (prefix total : Nat)
-    (within : prefix ≤ total) :
-    prefix + (total - prefix) = total ∧
-    total ≤ prefix + total := by omega
+theorem dense_suffix_visit_count (pref total : Nat)
+    (within : pref ≤ total) :
+    pref + (total - pref) = total ∧
+    total ≤ pref + total := by omega
 
 /-- A complete coordinate-change journal certifies an unchanged
     tile whenever none of its constituent rows are marked. Any pure

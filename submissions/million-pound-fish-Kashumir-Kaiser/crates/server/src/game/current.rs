@@ -155,6 +155,8 @@ pub(super) struct Current {
     pub(super) input_events:usize,
     pub(super) input_us:u64,
     late_peak:[u64;4],
+    // Require one on-time rotation before probing another route.
+    recovery_ticks:u8,
     pub(super) preview:Option<(f64,f64)>,
     diagnostics:bool,
     fan_us:u64,
@@ -193,7 +195,7 @@ impl Current {
             prior_hot:Vec::with_capacity(256),heavy:Vec::with_capacity(3000),
             boxes:Vec::with_capacity(24000),durations:[0;4],inline_baseline:[0;4],
             trial_load:Default::default(),last_load:Default::default(),inline:Default::default(),
-            input_events:0,input_us:0,late_peak:[0;4],preview:None,
+            input_events:0,input_us:0,late_peak:[0;4],recovery_ticks:0,preview:None,
             diagnostics:std::env::var("TIDE_FANOUT_COUNTERS").as_deref()==Ok("1"),fan_us:0,
             demand:[0;4],sent:[[0;4];16],service_debt:[0;2],cumulative:[0;3],
             port_debt:[[0;2];16],port_peak:[[0;2];16],port_blocked:false,pressure_ticks:0,
@@ -310,13 +312,18 @@ impl Current {
         if !self.enabled{return n}
         if self.profile==Profile::Normal{return n.min(6)}
         if n!=8||self.port_blocked||self.input_us>5000{return n}
-        // Hold eight on an abrupt surge. A sustained CPU overrun alone
-        // must not permanently suppress the other worker count.
-        if (self.surge||self.overrun)&&self.pressure_ticks<=4{return n}
         let phase=tick as usize%4;
         let six=self.inline[0][phase];
         let eight=self.inline[1][phase];
         let fresh=|s:Observation|s.us!=0&&tick.wrapping_sub(s.tick)<=32;
+        if self.recovery_ticks!=0{
+            // Ignore the probe clock while paying down a start delay.
+            // Do not discard a known winner just because its alternative
+            // expires while no speculative measurements are allowed.
+            let comparable=|s:Observation|fresh(s)&&s.similar(self.last_load[phase]);
+            return if comparable(six)&&(!comparable(eight)||six.us<eight.us){6}else{8}
+        }
+        if (self.surge||self.overrun)&&self.pressure_ticks<=4{return n}
         let probe=(tick/4)%4==tick%4;
         let wins=six.similar(eight)&&six.similar(self.last_load[phase])
             &&(six.us as u128)*100<(eight.us as u128)*96;
@@ -344,6 +351,7 @@ impl Current {
         if !self.enabled||self.crowded||self.port_blocked||self.input_us>5000||
             !matches!(self.profile,Profile::Burst|Profile::Recovery){return Admission::Inline}
         let t=&self.trials;
+        if self.recovery_ticks!=0{return Admission::Inline}
         if t.active.is_some_and(|a|tick.wrapping_sub(a)<t.length){return Admission::Continue}
         let seen=t.sweep.is_some_and(|a|tick.wrapping_sub(a)<4)&&t.rejected&(1<<(tick%4))!=0;
         if !seen&&t.cooldown.is_none_or(|a|tick.wrapping_sub(a)>=TRIAL_INTERVAL)
@@ -575,6 +583,9 @@ impl Current {
         if phase==0{self.preview=None;}
         let idx=(tick%4) as usize;
         self.late_peak[idx]=delay;
+        // A short timer wakeup slip is normal even on an idle machine.
+        self.recovery_ticks=if self.overrun||delay>=1000{4}
+            else{self.recovery_ticks.saturating_sub(1)};
         self.pressure_ticks=if self.surge||self.overrun{self.pressure_ticks.saturating_add(1)}else{0};
         let scheduled=tick>=1200&&phase<700;
         // The first 700 ticks after relocation force Burst regardless of
@@ -992,6 +1003,24 @@ mod tests{
             assert_eq!((lo,hi,crossing),(79600,79600,80000));
             for i in 0..400{s.remove(i);}
         }
+    }
+    #[test]
+    fn backlog_uses_measured_workers_and_resumes_after_one_clear_cycle(){
+        let mut s=Current::new(42,&TerrainMap::open());
+        s.enabled=true;s.profile=Profile::Burst;s.crowded=true;
+        let now=std::time::Instant::now();
+        s.record_route(1212,8,40000,100000,9000,12000,false);
+        s.plan(std::iter::empty(),1216,now,1400,0.,0.);
+        assert_eq!(s.workers(8,1216),8); // scheduled cold six probe
+        assert_eq!(s.decision(1216),Admission::Inline);
+        s.record_route(1216,6,35000,100000,9000,12000,false);
+        assert_eq!(s.workers(8,1220),6);
+        s.record_route(1220,8,33000,100000,9000,12000,false);
+        assert_eq!(s.workers(8,1224),8);
+        for t in 1221..1225{s.plan(std::iter::empty(),t,now,60,0.,0.);}
+        assert_eq!(s.recovery_ticks,0);
+        s.record_route(1260,8,40000,100000,9000,12000,false);
+        assert_eq!(s.workers(8,1264),6);
     }
     #[test]
     fn burst_resamples_both_plans_and_adapts_when_the_winner_changes(){

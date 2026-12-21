@@ -19,6 +19,8 @@ use tide::{
 
 mod spatial_workers;
 mod port_phase;
+mod fanout_metrics;
+use fanout_metrics::Route;
 mod current;
 use port_phase::PortPhase;
 pub(crate) mod spatial_index;
@@ -931,6 +933,7 @@ pub struct World {
     views: Vec<View>,
     free: Vec<usize>,
     survey_phases:SurveyPhaseLoads,
+    meter:fanout_metrics::Meter,
     current:current::Current,
     next_id: u32,
     pending: PendingHandshakes,
@@ -1039,6 +1042,7 @@ impl World {
             views: vec![],
             free: vec![],
             survey_phases:SurveyPhaseLoads::default(),
+            meter:Default::default(),
 
             next_id: 1,
             pending: PendingHandshakes::configured(),
@@ -1552,7 +1556,7 @@ impl World {
                 times[worker].store(origin.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         };
-        let flush_worker = || { crate::udp::flush_current_worker(stats); mark_finish(); };
+        self.meter.start();
         crate::udp::before_fanout();
         let previous_wait = sample_origin.map(|t| t.elapsed());
         let live=self.players.len()-self.free.len();
@@ -1594,11 +1598,25 @@ impl World {
         let started=Instant::now();
         #[cfg(target_os="linux")]
         crate::udp::port_queue::start_sample(tick%101==0);
+        let meter=&self.meter;
+        let flush_port=|port|{
+            let t=Instant::now();
+            crate::udp::flush_current_port(port,stats);
+            fanout_metrics::flush(micros(t.elapsed()));
+        };
+        let flush_worker=||{
+            let t=Instant::now();
+            crate::udp::flush_current_worker(stats);
+            fanout_metrics::flush(micros(t.elapsed()));
+            meter.finish(micros(started.elapsed()));
+            mark_finish();
+        };
         let process=|i:usize,v:&mut View|->(u64,usize) {
                 let Some(p)=players[i].as_ref()else{return (0,0);};
                 let sample = sample_tick && i % 64 == ((tick / 101) % 64) as usize;
                 if sample { v.tile_sample = Some(Box::default()); }
-                let start = sample.then(Instant::now);
+                let timed=i%64==((tick/4)%64) as usize;
+                let start = (sample||timed).then(Instant::now);
                 let before = sample.then(|| v.partial_counts());
                 let peer=&cold[i].as_ref().expect("live cold row").shared;
                 v.quiet_tx.before_visibility=Some(v.events.len());
@@ -1607,14 +1625,13 @@ impl World {
                     Peer::Udp(_)=>v.build_delivery(i,p,cold,grid,tick,Some(&mut visibility)),
                     Peer::Tcp(_)=>v.build(i,p,cold,grid,tick),
                 };
-                let built = sample.then(Instant::now);
+                let built = (sample||timed).then(Instant::now);
                 let shared_prefix=v.common_prefix.and_then(|(key,rows)|
                     grid.tile_owned_prefix(key,tick)
                         .filter(|prefix|rows==prefix.rows));
                 let selection=if v.selection_mode{Some(v.selection.as_slice())}else{None};
                 let selected_count=v.selected_count;
                 let selected_runs=v.selection_run_count;
-                let direct_selection=v.direct_selection;
                 let reliable=(v.events.len()+visibility.bytes) as u64;
                 let bytes = match peer {
                     Peer::Udp(s) => crate::udp::send_tick(
@@ -1629,7 +1646,7 @@ impl World {
                         &grid.wire,
                         &mut v.runs,
                         selection,
-                        direct_selection,
+                        &v.selection_stats,
                         selection.map(|_|selected_count)
                             .or_else(||grid.counts_state().then_some(v.state_count)),
                         queued_snapshot.as_ref(),
@@ -1669,6 +1686,15 @@ impl World {
                     if !v.selection_mode{v.wire_cost.near=v.near_records(p,grid);}
                     v.wire_cost.bytes=bytes as usize;
                 }
+                let times=if timed{
+                    let built=built.unwrap();
+                    Some((built.duration_since(start.unwrap()).as_nanos() as u64,built.elapsed().as_nanos() as u64))
+                }else{None};
+                let pieces=if v.selection_mode{selected_runs}else{v.runs.len()};
+                let selected=if v.selection_mode{selected_count}else if matches!(peer,Peer::Udp(_)){
+                    v.wire_cost.rows
+                }else{v.runs.iter().map(|r|r.len()).sum()};
+                fanout_metrics::view(selected,pieces,&v.wire_cost,times);
                 if let (Some(start), Some(built), Some(before)) = (start, built, before) {
                     let send_ns = built.elapsed().as_nanos() as u64;
                     let after = v.partial_counts();
@@ -1699,7 +1725,6 @@ impl World {
                 if !v.wire_cost.retain{
                     v.quiet_tx.cleanup(&mut v.events);
                 }
-                let pieces=if v.selection_mode{selected_runs}else{v.runs.len()};
                 let cost=(64+candidates as u64+bytes/32+reliable/4+pieces as u64*3+bytes.div_ceil(1400)*8).min(u32::MAX as u64);
                 v.record_port_work(tick,cost);
                 if matches!(mode,FanoutMode::Weighted|FanoutMode::AffineBalanced) {
@@ -1715,7 +1740,8 @@ impl World {
                 if sample_tick && !matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) { mark_finish(); }
                 (bytes,candidates)
         };
-        let mut route_workers=0;
+        let mut route_kind=Route::Other;
+        let mut route_workers=rayon::current_num_threads();
         let mut queued_route=false;
         let totals=match mode {
             FanoutMode::Rayon=>self.views.par_iter_mut().enumerate()
@@ -1724,8 +1750,9 @@ impl World {
                 .map(|(i,v)|process(i,v)).reduce(||(0,0),add_totals),
             FanoutMode::Spatial=>spatial_fanout(players,&mut self.views,&process),
             FanoutMode::PortPhase=>{
+                route_kind=Route::Whole;
                 self.port_phase.prepare(players,tick);
-                self.port_phase.run(&mut self.views,tick,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
+                self.port_phase.run(&mut self.views,tick,&process,&flush_port,&flush_worker)
             }
             FanoutMode::SpatialOwned=>{
                 let workers=rayon::current_num_threads();
@@ -1755,15 +1782,22 @@ impl World {
                 }
                 self.current.admit(tick,decision,whole,queued_route);
                 if request&&!queued_route{route=None;}
-                if let Some(cuts)=route{
+                if eligible&&self.current.enabled&&!request&&limit==8&&workers==8&&
+                    self.port_phase.prepare_ranges(players,&self.views,tick,route.is_some()){
+                    route_kind=Route::Ranges;
+                    self.port_phase.run_ranges(&mut self.views,tick,&process,&flush_port,&flush_worker)
+                }else if let Some(cuts)=route{
                     route_workers=limit;
                     if let Some(cuts)=cuts{
-                        self.port_phase.run_six(&mut self.views,tick,cuts,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
+                        route_kind=Route::SplitSix;
+                        self.port_phase.run_six(&mut self.views,tick,cuts,&process,&flush_port,&flush_worker)
                     }else{
-                    self.port_phase.cap(limit);
-                    self.port_phase.run(&mut self.views,tick,&process,&|port|crate::udp::flush_current_port(port,stats),&flush_worker)
+                        route_kind=if queued_route{Route::Queued}else{Route::Whole};
+                        self.port_phase.cap(limit);
+                        self.port_phase.run(&mut self.views,tick,&process,&flush_port,&flush_worker)
                     }
                 }else{
+                    route_kind=Route::Spatial;
                     if let Some(spatial)=self.spatial_index.as_ref(){
                         self.spatial_workers.prepare_indexed(players,&self.views,tick,inline_limit,spatial);
                     }else{
@@ -1803,13 +1837,17 @@ impl World {
         let flush_start = sample_tick.then(Instant::now);
         if matches!(mode,FanoutMode::Affine|FanoutMode::AffineBalanced|FanoutMode::SpatialOwned|FanoutMode::PortPhase) {
             crate::udp::finish_affine_tick(stats);
-        }else{crate::udp::flush_workers(stats);}
+        }else{crate::udp::flush_workers(flush_worker);}
         #[cfg(target_os="linux")]
         if crate::udp::port_queue::active(){
             let wait=crate::udp::port_queue::drain();
             self.current.feedback(tick,wait,micros(started.elapsed()));
         }
-        if self.current.enabled&&route_workers!=0{
+        let (median,last)=self.meter.collect(tick,route_kind,route_workers);
+        if self.current.enabled&&matches!(mode,FanoutMode::SpatialOwned){
+            if route_workers==8&&!queued_route{
+                self.port_phase.finish_skew(tick,median,last,route_kind==Route::Ranges);
+            }
             self.current.record_route(tick,route_workers,micros(started.elapsed()),totals.0,totals.1,
                 players.len()-self.free.len(),queued_route);
         }
@@ -1895,6 +1933,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         w.tick += 1;
         let done = Instant::now();
         w.current.overrun=done.saturating_duration_since(deadline)>=Duration::from_millis(50);
+        w.meter.work(micros(done-start));
         samples.push([
             micros(input_done - start),
             micros(sim_done - input_done),
@@ -1921,6 +1960,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 bytes / 5 / w.ids.len().max(1) as u64, stats.tx_drops.load(Ordering::Relaxed),
                 p95[5], p99[5], p99[0], p99[1], p99[2], p99[4], p99[6], overruns
             );
+            w.meter.report(w.tick);
             samples.clear();
             bytes = 0;
             candidates = 0;
@@ -2621,6 +2661,92 @@ mod tests {
             if tick >= 4 && b.partial_counts().0 > 0 { hit_after_move = true; }
         }
         assert!(hit_after_move);
+    }
+
+    #[test]
+    fn morton_survey_reorders_quiet_cells_without_moving_journal_rows(){
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut index=SpatialIndex::new(spatial_index::Mode::Event);
+        for i in 0..64usize{
+            w.join(i as u32+1,peer.clone(),format!("M{i}"));
+            let p=w.players[i].as_mut().unwrap();
+            p.x=5000.+((15-i%16)%4) as f32*6.25;
+            p.y=5000.+((15-i%16)/4) as f32*6.25;
+            index.join(i,p);
+        }
+        let mut reference=Grid::default();
+        reference.force_record("full");reference.force_survey(true);
+        let mut grid=Grid::default();
+        grid.force_survey(true);grid.force_record("incremental");
+        grid.force_incremental("reuse");grid.force_persistent_lookup();
+        let mut view=View::default();
+        for tick in 0..12{
+            if tick==1{w.players[0].as_mut().unwrap().x=5000.;}
+            if tick==3||tick==7{
+                index.close(0);
+                let p=w.players[0].as_mut().unwrap();
+                p.x=if tick==3{5026.}else{5001.};
+                index.join(0,p);
+            }
+            if tick==5{
+                index.close(22);
+                w.event(NetEv::Close{conn:23});
+                w.join(120,peer.clone(),"Again".into());
+                let p=w.players[22].as_mut().unwrap();p.x=5001.;p.y=5001.;
+                index.join(22,p);
+            }
+            grid.rebuild_indexed(&w.players,&w.cold,None,&index);
+            reference.rebuild(&w.players,&w.cold);
+            assert_eq!(grid.wire.as_slice(),reference.wire.as_slice(),"tick={tick}");
+            if tick==0{
+                let ids:Vec<_>=grid.wire.iter().map(|r|u32::from_le_bytes(r[..4].try_into().unwrap())).collect();
+                let first:Vec<_>=[15,31,47,63,14,30,46,62,11,27,43,59].map(|i:usize|w.players[i].as_ref().unwrap().id).to_vec();
+                assert_eq!(&ids[..first.len()],&first);
+            }
+            grid.prepare_shared(tick);
+            view.events.clear();
+            view.build(0,w.players[0].as_ref().unwrap(),&w.cold,&grid,tick);
+            assert_eq!(view.selected_count,63);
+            index.finish_tick();
+        }
+        assert!(grid.event_reuses()>0);
+    }
+
+    #[test]
+    fn morton_boundary_selection_coalesces_interleaved_ids_without_changing_membership(){
+        let mut w=World::new(81,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        for i in 0..=1024u32{w.join(i+1,peer.clone(),format!("B{i}"));}
+        let mut grid=Grid::default();
+        grid.force_record("incremental");grid.force_survey(true);grid.force_incremental("reuse");
+        let mut view=View::default();
+        view.set_survey_phase(0);
+        for tick in 0..=8u32{
+            // 130²+65² < 150² < 140²+65². Both destinations are in
+            // one base cell, alternating by ID in the maintenance order.
+            let mut expected=Vec::new();
+            for (slot,p) in w.players.iter_mut().enumerate(){
+                let p=p.as_mut().unwrap();
+                if slot==0{p.x=5000.;p.y=5000.;continue;}
+                let inside=(slot+tick as usize/4)%2==0;
+                p.x=if inside{5130.}else{5140.};p.y=5065.;
+                if inside&&tick%4==0{expected.push(p.id);}
+            }
+            grid.rebuild(&w.players,&w.cold);
+            grid.prepare_shared(tick);
+            view.events.clear();
+            view.build(0,w.players[0].as_ref().unwrap(),&w.cold,&grid,tick);
+            let mut actual=Vec::new();
+            for span in &view.runs{
+                for row in &grid.wire[span.clone()]{
+                    actual.push(u32::from_le_bytes(row[..4].try_into().unwrap()));
+                }
+            }
+            assert_eq!(actual,expected);
+            assert_eq!(view.selection_run_count,usize::from(tick%4==0));
+            assert_eq!(view.selected_count,expected.len());
+        }
     }
 
     #[test]

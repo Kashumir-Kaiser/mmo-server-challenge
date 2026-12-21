@@ -1939,6 +1939,7 @@ pub struct Grid {
     radix_scratch: Vec<Record>,
     parallel_sort:ParallelSortScratch,
     compact: Vec<CompactRecord>,
+    survey_order:survey::PublicationOrder,
     compact_scratch: Vec<CompactRecord>,
     packed:Vec<u64>,
     packed_scratch:Vec<u64>,
@@ -2116,7 +2117,7 @@ impl Grid {
         self.record_mode=match name {"full"=>GridRecord::Full,"compact"=>GridRecord::Compact,
             "incremental"=>GridRecord::Incremental,"packed"=>GridRecord::Packed,_=>panic!("unknown record mode")};
         // Incremental input must already be sorted by (key,id).
-        self.compact.clear();self.packed.clear();self.structural_ready=false;
+        self.compact.clear();self.survey_order=Default::default();self.packed.clear();self.structural_ready=false;
     }
     #[cfg(test)]
     pub(crate) fn force_info_cache(&mut self,on:bool) {
@@ -2445,7 +2446,10 @@ impl Grid {
             }
             if packed_active {
                 match self.sort {
-                    _ if self.survey.enabled()=>self.packed.par_sort_unstable(),
+                    _ if self.survey.enabled()=>self.packed.par_sort_unstable_by_key(|&word|{
+                        let r=unpack_record(word);
+                        survey::sort_key(r,players)
+                    }),
                     // Key-only stable radix is sufficient for ordinary
                     // masks. BMI2 needs ascending identity in each cell.
                     GridSort::Radix if !self.membership.ordered()=>
@@ -2470,7 +2474,7 @@ impl Grid {
                     self.records.push(Record{key:r.key,slot,id:r.id,x:p.x,y:p.y,flags:r.flags(p)});
                 }
                 if self.survey.enabled(){
-                    self.records.par_sort_unstable_by_key(|p|(p.key,p.id));
+                    self.records.par_sort_unstable_by_key(|p|(p.key,survey::subcell(p.x,p.y),p.id));
                 }else{match self.sort {
                     GridSort::Comparison if self.membership.ordered()=>
                         self.records.par_sort_unstable_by_key(|p|(p.key,p.id)),
@@ -2489,7 +2493,7 @@ impl Grid {
                     self.compact.push(CompactRecord::new(slot,p,!self.survey.enabled()));
                 }
                 if self.survey.enabled(){
-                    self.compact.par_sort_unstable_by_key(|p|p.order());
+                    self.compact.par_sort_unstable_by_key(|&r|survey::sort_key(r,players));
                 }else{match self.sort {
                     GridSort::Comparison if self.membership.ordered()=>
                         self.compact.par_sort_unstable_by_key(|p|p.order()),
@@ -2503,20 +2507,26 @@ impl Grid {
             }
             GridRecord::Incremental=>{
                 let phased=!self.survey.enabled();
+                // Journal removals always address the (cell,id) array.
+                // Wire reuse below always addresses the last published array.
+                let records=if phased{&mut self.compact}else{&mut self.survey_order.canonical};
                 if self.incremental_mode==IncrementalMode::Reference {
-                    self.incremental.rebuild(&mut self.compact,players,live,phased);
+                    self.incremental.rebuild(records,players,live,phased);
                 }else{
                     let changes=if dirty_update{self.dirty_rows.0.as_deref_mut()}else{None};
                     if let Some(spatial)=event_delta{
-                        unchanged=self.incremental.rebuild_events(&mut self.compact,players,spatial,changes,phased,
-                            self.survey.prior_slot_rows());
+                        unchanged=self.incremental.rebuild_events(records,players,spatial,changes,phased,
+                            (!phased).then_some(self.survey_order.slot_rows.as_slice()));
                         #[cfg(test)]
                         if unchanged{self.event_reuses+=1;}
                     }else{
                         // First publication or missed journal: the existing
                         // exact scan establishes a fresh structural baseline.
-                        unchanged=self.incremental.rebuild_lazy(&mut self.compact,players,live,live_count,changes,phased);
+                        unchanged=self.incremental.rebuild_lazy(records,players,live,live_count,changes,phased);
                     }
+                }
+                if !phased{
+                    unchanged=self.survey_order.publish(&mut self.compact,players,unchanged);
                 }
             }
         }
@@ -3313,7 +3323,6 @@ pub struct View {
     pub(crate) selection_mode:bool,
     pub(crate) selected_count:usize,
     pub(crate) selection_run_count:usize,
-    pub(crate) direct_selection:bool,
     pub(crate) state_count:usize,
     // Only set by the tile path after its common run prefix has been
     // appended. Reset before replay and every build/slot replacement.
@@ -3727,15 +3736,12 @@ impl View {
         self.selection_mode=grid.survey.enabled();
         self.selected_count=0;
         self.selection_run_count=0;
-        self.direct_selection=false;
         self.state_count=0;
         self.common_prefix=None;
         self.tail.clear();
         if grid.survey.enabled(){
             let candidates=survey::build::<COUNT>(self,p,cold,grid,slot,tick,delivery);
             self.selection_run_count=self.selection_stats.run_count();
-            self.direct_selection=self.selection_run_count>32&&
-                self.selection_stats.max_runs_per_frame()>24;
             // TCP, queued UDP, single packets and reliable retries all
             // consume selections directly. Only the scatter path that
             // actually requires coalesced ranges expands them in send_tick.

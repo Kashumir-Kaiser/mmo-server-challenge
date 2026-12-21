@@ -224,14 +224,15 @@ impl SessState{
             }
         }
     }
-    fn accepted(&mut self,seq:u32,tick:u32){
-        let Some(base)=self.out.front_seq() else{return};
+    fn accepted(&mut self,seq:u32,tick:u32)->bool{
+        let Some(base)=self.out.front_seq() else{return false};
         let index=seq.wrapping_sub(base) as usize;
         #[cfg(feature="udp-queue-soa")]
         let row=self.out.meta.get_mut(index);
         #[cfg(not(feature="udp-queue-soa"))]
         let row=self.out.entries.get_mut(index);
         if let Some(m)=row.filter(|m|m.seq==seq){
+            let retry=m.sent_tick!=NEVER;
             m.sent_tick=tick;
             if seq==self.submitted_next{
                 if self.burst.since.is_some()&&base==seq{
@@ -240,7 +241,9 @@ impl SessState{
                 }
                 self.submitted_next+=1;
             }
+            return retry;
         }
+        false
     }
 }
 
@@ -324,7 +327,7 @@ impl Receipt{
                     let mut st=s.st.lock().unwrap();
                     for &(seg,seq) in &sequences[at..]{
                         if seg>=end{break}
-                        st.accepted(seq,f.tick);
+                        if st.accepted(seq,f.tick){s.mailbox.accepted_retry(seq);}
                     }
                     s.mailbox.publish_next(st.submitted_next,true);
                 }
@@ -505,7 +508,7 @@ impl RelQueue{
         {let m=&self.entries[i];(m.seq,m.sent_tick,&m.body)}
     }
 }
-fn stream_prefix(st:&mut SessState,tick:u32,hdr:(u32,u32,u32,u32),buf:&mut [u8;DGRAM_MAX],
+fn stream_prefix(st:&mut SessState,mailbox:&ReliableMailbox,tick:u32,hdr:(u32,u32,u32,u32),buf:&mut [u8;DGRAM_MAX],
                  mut send:impl FnMut(&[u8])->bool)->bool{
     st.resend.wait=0;
     let mut index=0;
@@ -532,7 +535,7 @@ fn stream_prefix(st:&mut SessState,tick:u32,hdr:(u32,u32,u32,u32),buf:&mut [u8;D
         if tick==hdr.2{return false}
         stream_header(buf,(hdr.0,hdr.1,hdr.2,next),0,1,count);
         if !send(&buf[..used]){return false}
-        for &seq in &seqs[..count]{st.accepted(seq,tick);}
+        for &seq in &seqs[..count]{if st.accepted(seq,tick){mailbox.accepted_retry(seq);}}
     }
     st.submitted_next==st.next_seq
 }
@@ -636,7 +639,7 @@ fn stream_pressure(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>
         let mut next=hdr.3;
         if let Some(mut state)=st{
             let stamp=s.snapshot.load(Ordering::Acquire);
-            let drained=stream_prefix(&mut state,tick,(hdr.0,hdr.1,stamp,next),&mut buf,&mut send);
+            let drained=stream_prefix(&mut state,&s.mailbox,tick,(hdr.0,hdr.1,stamp,next),&mut buf,&mut send);
             next=state.submitted_next;
             s.mailbox.publish_next(next,true);
             drop(state);
@@ -661,6 +664,7 @@ fn stream_pressure(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>
 // Written by the exclusive View owner, reduced once after workers join.
 #[derive(Default,Clone,Copy)]
 pub(crate) struct WireCost{
+    pub(crate) cache_attempts:u16,pub(crate) cache_ready:u16,pub(crate) cache_bypass:u16,
     pub(crate) retain:bool,pub(crate) rebase:bool,
     pub(crate) full:bool,pub(crate) near:usize,pub(crate) rows:usize,
     pub(crate) bytes:usize,tail:usize,frames:usize,new:usize,retry:usize,

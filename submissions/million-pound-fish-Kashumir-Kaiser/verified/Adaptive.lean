@@ -31,9 +31,13 @@ theorem resample (t : Nat) (oldWin : Bool) :
       (t+4*j)/4%4 = (t+4*j)%4 ∧
       workerTable[key true false true oldWin]? = some 6 := by
   refine ⟨(t%4 + 4 - (t/4)%4)%4, ?_, ?_, ?_, ?_⟩
-  · omega
-  · omega
-  · omega
+  · exact Nat.mod_lt _ (by decide)
+  · rw [Nat.add_mul_mod_self_left]
+  · rw [Nat.add_mul_div_left _ _ (by decide), Nat.add_mul_mod_self_left,
+        Nat.add_mod_mod, ← Nat.mod_add_mod]
+    have h : t / 4 % 4 ≤ t % 4 + 4 := by omega
+    rw [Nat.add_comm (t / 4 % 4), Nat.sub_add_cancel h,
+        Nat.add_mod_right, Nat.mod_mod]
   · simp [lookup]
 
 def width (dy : Nat) : Nat := if dy = 4 then 3 else 4
@@ -128,7 +132,7 @@ inductive Trace : List Nat → List Nat → List Nat → Prop where
 theorem ordered {xs past rest : List Nat} (trace : Trace xs past rest) :
     past ++ rest = xs := by
   induction trace with
-  | start _ => rfl
+  | start => rfl
   | resolve _ ih => rw [List.append_assoc]; exact ih
   | retry _ ih => exact ih
 
@@ -234,10 +238,56 @@ def available (start offset : Nat) : Bool :=
 theorem viableWithinSweep :
     ∀ start target : Fin 4, ∃ d : Fin 4,
       phaseAt start.val d.val = target.val ∧ available start.val d.val = true := by
-  decide
+  intro start target
+  let d : Fin 4 := ⟨(target.val + 4 - start.val) % 4, Nat.mod_lt _ (by decide)⟩
+  refine ⟨d, ?_⟩
+  exact (by decide : ∀ a b : Fin 4,
+    phaseAt a.val ((b.val + 4 - a.val) % 4) = b.val ∧
+      available a.val ((b.val + 4 - a.val) % 4) = true) start target
 
 theorem wrapGuard : elapsed 115 4294967292 < trialInterval ∧
     elapsed 116 4294967292 = trialInterval := by decide
+
+-- Survey publication interleaves two low bits from each axis. The
+-- resulting bucket fits the histogram and determines both quarters.
+def quarterKey (x y : Fin 4) : Nat :=
+  x.val % 2 + 2 * (y.val % 2) + 4 * (x.val / 2) + 8 * (y.val / 2)
+
+theorem quarterBounds : ∀ x y : Fin 4, quarterKey x y < 16 := by decide
+
+theorem quarterIdentity : ∀ x y u v : Fin 4,
+    quarterKey x y = quarterKey u v → x = u ∧ y = v := by decide
+
+-- Each cut partitions the unclaimed suffix. The jobs may be scheduled
+-- in any order without assigning an index to two workers.
+theorem splitOwnership (lo cut hi i : Nat) (a : lo ≤ cut) (b : cut ≤ hi) :
+    ((lo ≤ i ∧ i < hi) ↔ (lo ≤ i ∧ i < cut) ∨ (cut ≤ i ∧ i < hi)) ∧
+    ¬ ((lo ≤ i ∧ i < cut) ∧ (cut ≤ i ∧ i < hi)) := by omega
+
+-- One contiguous selected span may cross a frame. Conversely, the
+-- source addresses 0,2,...,208 fill a frame with 105 separate spans.
+theorem disjointFrameExample :
+    (1400 - 21 - 9) / 13 = 105 ∧ 53 < 105 ∧
+    ∀ i j : Nat, i < j → j < 105 → 2*i + 1 < 2*j := by
+  refine ⟨by decide, by decide, ?_⟩
+  intro i j _ _
+  omega
+
+-- Admission is an optimization only. A prefix ending beyond the key
+-- capacity implies at least one unrepresentable aligned frame.
+theorem keyCapacity (a b : Nat) :
+    max a b ≤ 53 ↔ a ≤ 53 ∧ b ≤ 53 := by omega
+
+-- The diagnostic interval [published,ack) is disjoint from the range
+-- retired by this ACK, even when a peer reports an arbitrary high value.
+theorem clampPreservesUnsent (ack published seq : Nat) (unsent : published ≤ seq) :
+    ¬ (seq < min ack published) := by omega
+
+-- During backlog, suppressing the probe bit in the cold-six case
+-- forces eight until there is a comparable six-worker measurement.
+theorem recoveryNoColdProbe (eight wins : Bool) :
+    workerTable[key eight false false wins]? = some 8 := by
+  cases eight <;> cases wins <;> decide
 
 def arrayText (xs : List Nat) : String :=
   "[" ++ String.intercalate ", " (xs.map fun x => toString x) ++ "]"

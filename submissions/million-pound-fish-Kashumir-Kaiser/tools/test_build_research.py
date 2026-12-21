@@ -9,6 +9,7 @@ from budget_build import checked_profile
 from kernel_probe import choose
 from research_host import identity_key
 from profile_training import evidence
+from auto_pgo import moving_scene
 
 
 class ProbeSelection(unittest.TestCase):
@@ -101,6 +102,29 @@ class TrainingEvidence(unittest.TestCase):
             lines.append("udp_send_sample socket=0 descriptors=1 service_batches=1")
         (case / "server.log").write_text("\n".join(lines))
         return case, scene
+
+    def test_moving_scene_respects_budget_and_requires_real_multi_packet_work(self):
+        self.assertIsNone(moving_scene(5600, 95, 16, 157))
+        self.assertIsNone(moving_scene(0, 95, 16, 240))
+        self.assertIsNone(moving_scene(5000, 95, 16, 240))
+        self.assertEqual(moving_scene(5600, 95, 16, 158)["seconds"], 90)
+        self.assertEqual(moving_scene(5600, 95, 16, 240)["seconds"], 95)
+        with tempfile.TemporaryDirectory() as tmp:
+            case, scene = self.fixture(tmp, records=100)
+            scene.update(moving=True, min_periods=1, min_records_per_viewer=64)
+            report = json.loads((case / "referee.json").read_text())
+            report["steps"][0]["counters"].update(chase_n=4, chase_near=3)
+            (case / "referee.json").write_text(json.dumps(report))
+            (case / "bot.log").write_text(
+                "hotspot period: 2 of 4 chasers inside the radius (50%), 3 within 1.5 radii")
+            self.assertFalse(evidence(case, scene, 0)["accepted"])
+            with (case / "server.log").open("a") as log:
+                log.write("\nfanout_sample tick=1717 viewers=2 state_records=192\n")
+                log.write("udp_pack_sample tick=1717 datagrams=2 state_records=105\n")
+            self.assertFalse(evidence(case, scene, 0)["accepted"])
+            with (case / "server.log").open("a") as log:
+                log.write("udp_pack_sample tick=1717 datagrams=3 state_records=256\n")
+            self.assertTrue(evidence(case, scene, 0)["accepted"])
 
     def test_dense_and_light_are_distinct(self):
         with tempfile.TemporaryDirectory() as tmp:

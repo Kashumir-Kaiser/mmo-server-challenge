@@ -642,9 +642,9 @@ mod storage_tests{
             assert_eq!(st.out.len(),81);
             assert!(!Lease::default().fund(186104,&mut ticket));
             let mut buf=[0u8;DGRAM_MAX];
-            assert!(!stream_prefix(&mut st,1200,(42,1,1199,1),&mut buf,|_|false));
+            assert!(!stream_prefix(&mut st,&ReliableMailbox::new(),1200,(42,1,1199,1),&mut buf,|_|false));
             assert_eq!(st.submitted_next,1);
-            assert!(stream_prefix(&mut st,1200,(42,1,1199,1),&mut buf,|_|true));
+            assert!(stream_prefix(&mut st,&ReliableMailbox::new(),1200,(42,1,1199,1),&mut buf,|_|true));
             assert_eq!(st.submitted_next,82);
         }
         assert_eq!(LIVE_BYTES.load(Ordering::Acquire),base);
@@ -721,7 +721,7 @@ mod storage_tests{
                 }
                 accepted+=1;true
             };
-            let prefix=stream_prefix(&mut st,1200,(42,1,1199,1),&mut buf,&mut submit);
+            let prefix=stream_prefix(&mut st,&ReliableMailbox::new(),1200,(42,1,1199,1),&mut buf,&mut submit);
             let done=prefix&&stream_state(&mut buf,(42,1,1200,st.submitted_next),&rows,
                 &[0..rows.len()],None,rows.len(),&tail,&mut submit);
             assert_eq!(accepted,cut);
