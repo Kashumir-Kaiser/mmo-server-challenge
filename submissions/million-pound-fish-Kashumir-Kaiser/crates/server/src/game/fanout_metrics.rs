@@ -2,6 +2,8 @@
 //! two per-view clocks are sampled (a rotating 1/64 within each phase).
 use std::{cell::Cell, sync::Mutex};
 use crate::udp::WireCost;
+mod system;
+pub(super) use system::enter;
 
 #[derive(Default,Clone,Copy)]
 struct Totals{
@@ -37,11 +39,12 @@ pub(super) fn flush(us:u64){
 }
 
 #[derive(Default)]
-struct Worker{totals:Totals,finish:u64}
+struct Worker{totals:Totals,finish:u64,usage:system::Usage}
 #[derive(Default)]
 pub(super) struct Meter{
     workers:Vec<Mutex<Worker>>,
     finishes:Vec<u64>,
+    system:system::Window,
     phases:[Totals;4],
     routes:[u32;6],
     widths:[u32;3],
@@ -54,6 +57,7 @@ pub(super) enum Route{Other,Whole,SplitSix,Ranges,Spatial,Queued}
 
 impl Meter{
     pub(super) fn start(&mut self){
+        self.system.start();
         self.workers.resize_with(rayon::current_num_threads()+1,Default::default);
     }
     // Published once per worker at its flush, including a possible second
@@ -63,6 +67,7 @@ impl Meter{
         let mut totals=LOCAL.with(Cell::take);
         totals.inline=crate::udp::take_inline_meter();
         let mut w=self.workers[i].lock().unwrap();
+        w.usage.finish();
         w.totals.merge(totals);
         w.finish=w.finish.max(us);
     }
@@ -71,8 +76,9 @@ impl Meter{
         self.widths[match width{6=>0,8=>1,_=>2}]+=1;
         self.finishes.clear();
         let phase=tick as usize%4;
-        for slot in &mut self.workers{
+        for (i,slot) in self.workers.iter_mut().enumerate(){
             let w=std::mem::take(slot.get_mut().unwrap());
+            self.system.observe(tick,i,w.finish,w.usage);
             self.phases[phase].merge(w.totals);
             if w.totals.views>0{self.finishes.push(w.finish);}
         }
@@ -92,6 +98,7 @@ impl Meter{
         self.peak=self.peak.max(self.streak);
     }
     pub(super) fn report(&mut self,tick:u32){
+        self.system.report(tick);
         let p=std::mem::take(&mut self.phases);
         let routes=std::mem::take(&mut self.routes);
         let widths=std::mem::take(&mut self.widths);

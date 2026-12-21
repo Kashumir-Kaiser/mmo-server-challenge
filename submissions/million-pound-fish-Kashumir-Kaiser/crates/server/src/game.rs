@@ -511,17 +511,46 @@ impl AffinePlan {
 struct AffineTiles<'a>{
     ptr:*mut View,
     len:usize,
+    prefetch:Option<&'a [Option<PlayerCold>]>,
     _borrow:std::marker::PhantomData<&'a mut [View]>,
 }
-// SAFETY: the only access operation is unsafe visit(), whose caller
-// partitions the source slice into disjoint, exclusively assigned tiles.
+// SAFETY: all accesses, including lookahead, stay inside the caller's
+// disjoint, exclusively assigned tiles. The peer directory is immutable.
 // View: Send is statically required by construction.
 unsafe impl Sync for AffineTiles<'_>{}
 impl<'a> AffineTiles<'a>{
     fn new(views:&'a mut [View])->Self{
         fn require_send<T:Send>(){}
         require_send::<View>();
-        Self{ptr:views.as_mut_ptr(),len:views.len(),_borrow:std::marker::PhantomData}
+        Self{ptr:views.as_mut_ptr(),len:views.len(),prefetch:None,_borrow:std::marker::PhantomData}
+    }
+    fn scheduled(views:&'a mut [View],prefetch:Option<&'a [Option<PlayerCold>]>)->Self{
+        Self{prefetch,..Self::new(views)}
+    }
+    // SAFETY: jobs is the already claimed, still exclusive part of one
+    // worker's schedule. No visit() borrow may overlap this call. A second
+    // worker can claim the very next range, even on the same socket.
+    #[inline(always)]
+    unsafe fn warm<T>(&self,jobs:&[T],i:usize,slot:impl Fn(&T)->usize){
+        #[cfg(target_arch="x86_64")]
+        if let Some(cold)=self.prefetch{
+            if let Some(job)=jobs.get(i+4){
+                let s=slot(job);
+                assert!(s<self.len);
+                unsafe{(&*self.ptr.add(s)).prefetch_fields();}
+                if let Some(peer)=cold.get(s){crate::view::prefetch_ref(peer);}
+            }
+            if let Some(job)=jobs.get(i+2){
+                let s=slot(job);
+                assert!(s<self.len);
+                unsafe{(&*self.ptr.add(s)).prefetch_buffers();}
+                if let Some(Some(p))=cold.get(s){
+                    if let Peer::Udp(session)=&p.shared{crate::view::prefetch_ref(session.as_ref());}
+                }
+            }
+        }
+        #[cfg(not(target_arch="x86_64"))]
+        let _=(jobs,i,slot);
     }
     // SAFETY requirement: this tile is owned by the invoking broadcast
     // worker, no other thread accesses its indices, and no tile borrow
@@ -931,6 +960,7 @@ pub struct World {
     live_slots:Option<LiveSlots>,
     spatial_index:Option<SpatialIndex>,
     fanout_mode: FanoutMode,
+    fan_prefetch:bool,
     fanout_prefix: Vec<u64>,
     affine_plan:AffinePlan,
     spatial_workers:SpatialWorkers,
@@ -1000,6 +1030,7 @@ impl World {
             &&crate::movement::avx2_available()&&(!sim_iteration.persistent()||persistent_allowed);
         if sim_iteration.simd()&&!simd_movement {eprintln!("SIMD movement unavailable, incompatible movement mode, or persistent dev overrides; using scalar traversal");}
         let fanout_mode=FanoutMode::default();
+        let fan_prefetch=cfg!(target_arch="x86_64")&&std::env::var("TIDE_FAN_PREFETCH").as_deref()==Ok("on");
         let affine_plan=AffinePlan::default();
         let spatial_workers=SpatialWorkers::default();
         let adaptive_port=match std::env::var("TIDE_FAN_PORT_ADAPTIVE").as_deref().unwrap_or("off"){
@@ -1034,7 +1065,7 @@ impl World {
             movers:Movers::default(),
             live_slots:LiveSlots::configured(),
             spatial_index,
-            fanout_mode,
+            fanout_mode,fan_prefetch,
             fanout_prefix:Vec::new(),
             affine_plan,
             spatial_workers,
@@ -1550,7 +1581,7 @@ impl World {
         }
         self.fish.flush(self.tick);
     }
-    fn fanout(&mut self, stats: &NetStats) -> (u64, usize) {
+    fn fanout(&mut self, stats: &NetStats, tail:Option<crate::udp::TailWindow>) -> (u64, usize) {
         // In the deferred-ring candidate, all previous tick sends must
         // complete BEFORE publishing any current tick packet. Input,
         // simulation and immutable grid preparation can overlap them.
@@ -1600,6 +1631,7 @@ impl World {
         let players = &self.players;
         let cold=&self.cold;
         let queued_snapshot=crate::udp::prepare_queued_snapshot(&mut self.grid.wire);
+        let prefetch=self.fan_prefetch.then_some(cold.as_slice());
         let grid = &self.grid;
         let tick = self.tick;
         let mode=self.fanout_mode;
@@ -1613,14 +1645,18 @@ impl World {
         #[cfg(target_os="linux")]
         crate::udp::port_queue::start_sample(tick%101==0);
         let meter=&self.meter;
+        #[cfg(target_os="linux")]
+        let late=|now|tail.filter(|w|w.due(now));
+        #[cfg(not(target_os="linux"))]
+        let late=|_|tail;
         let flush_port=|port|{
             let t=Instant::now();
-            crate::udp::flush_current_port(port,stats);
+            crate::udp::flush_current_port(port,stats,late(t));
             fanout_metrics::flush(micros(t.elapsed()));
         };
         let flush_worker=||{
             let t=Instant::now();
-            crate::udp::flush_current_worker(stats);
+            crate::udp::finish_worker(stats,late(t));
             fanout_metrics::flush(micros(t.elapsed()));
             meter.finish(micros(started.elapsed()));
             mark_finish();
@@ -1766,7 +1802,7 @@ impl World {
             FanoutMode::PortPhase=>{
                 route_kind=Route::Whole;
                 self.port_phase.prepare(players,tick);
-                self.port_phase.run(&mut self.views,tick,&process,&flush_port,&flush_worker)
+                self.port_phase.run(AffineTiles::scheduled(&mut self.views,prefetch),tick,&process,&flush_port,&flush_worker)
             }
             FanoutMode::SpatialOwned=>{
                 let workers=rayon::current_num_threads();
@@ -1799,16 +1835,16 @@ impl World {
                 if eligible&&self.current.enabled&&!request&&matches!(limit,6|8)&&workers==8&&
                     self.port_phase.prepare_ranges(players,&self.views,tick,route.is_some(),limit){
                     route_kind=Route::Ranges;
-                    self.port_phase.run_ranges(&mut self.views,tick,&process,&flush_port,&flush_worker)
+                    self.port_phase.run_ranges(AffineTiles::scheduled(&mut self.views,prefetch),tick,&process,&flush_port,&flush_worker)
                 }else if let Some(cuts)=route{
                     route_workers=limit;
                     if let Some(cuts)=cuts{
                         route_kind=Route::SplitSix;
-                        self.port_phase.run_six(&mut self.views,tick,cuts,&process,&flush_port,&flush_worker)
+                        self.port_phase.run_six(AffineTiles::scheduled(&mut self.views,prefetch),tick,cuts,&process,&flush_port,&flush_worker)
                     }else{
                         route_kind=if queued_route{Route::Queued}else{Route::Whole};
                         self.port_phase.cap(limit);
-                        self.port_phase.run(&mut self.views,tick,&process,&flush_port,&flush_worker)
+                        self.port_phase.run(AffineTiles::scheduled(&mut self.views,prefetch),tick,&process,&flush_port,&flush_worker)
                     }
                 }else{
                     route_kind=Route::Spatial;
@@ -1817,7 +1853,7 @@ impl World {
                     }else{
                         self.spatial_workers.prepare(players,&self.views,tick,inline_limit);
                     }
-                    self.spatial_workers.run_accounted(&mut self.views,&process,&flush_worker,
+                    self.spatial_workers.run_accounted(&mut self.views,prefetch,&process,&flush_worker,
                         tick as usize%4,Some(&mut self.port_phase))
                 }
             }
@@ -1888,7 +1924,9 @@ impl World {
         }
         self.current.capacity(crate::udp::report_demand(tick,&demand,details));
         #[cfg(target_os="linux")]
-        if let Some(ports)=crate::udp::port_queue::sample(){self.current.service(tick,ports);}
+        if tail.is_none()||!crate::udp::port_queue::tail::outstanding(){
+            if let Some(ports)=crate::udp::port_queue::sample(){self.current.service(tick,ports);}
+        }
         self.broadcast.clear();
         totals
     }
@@ -1898,6 +1936,8 @@ fn micros(d: Duration) -> u64 { d.as_micros() as u64 }
 pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     #[cfg(target_os="linux")]
     crate::udp::port_queue::init(stats.clone());
+    #[cfg(target_os="linux")]
+    let mut overlap=crate::udp::port_queue::tail::Overlap::new();
     let mut deadline = Instant::now();
     let mut scratch = Vec::new();
     let mut inbox_batches:Vec<Vec<Vec<NetEv>>>=(0..ios.len()).map(|_|Vec::new()).collect();
@@ -1931,6 +1971,21 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
             w.grid.rebuild_indexed(&w.players,&w.cold,slots,spatial);
         }else if let Some(live)=w.live_slots.as_mut(){w.grid.rebuild_live(&w.players,&w.cold,live.sorted());}
         else{w.grid.rebuild(&w.players,&w.cold);}
+        // A late, owned tail may overlap input, simulation and grid rebuild.
+        // Finish every previous receipt before feedback, routing, residency
+        // changes or publishing any new tick. Charge service to its own tick.
+        #[cfg(target_os="linux")]
+        let tail={
+            let prep=micros(start.elapsed());
+            if overlap.retire(){
+                if let Some(ports)=crate::udp::port_queue::sample(){
+                    w.current.service(w.tick.wrapping_sub(1),ports);
+                }
+            }
+            overlap.window(deadline,prep)
+        };
+        #[cfg(not(target_os="linux"))]
+        let tail=None;
         if w.current.enabled&&w.tick%1200==1196{
             let mut preview=w.big.clone();
             preview.advance(&w.map);
@@ -1941,7 +1996,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         w.spatial_workers.profile(profile);
         w.grid.prepare_shared(w.tick);
         let grid_done = Instant::now();
-        let (b, c) = w.fanout(&stats);
+        let (b, c) = w.fanout(&stats,tail);
         if let Some(spatial)=w.spatial_index.as_mut(){spatial.finish_tick();}
         let fan_done = Instant::now();
         bytes += b;
@@ -1978,6 +2033,8 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 p95[5], p99[5], p99[0], p99[1], p99[2], p99[4], p99[6], overruns
             );
             w.meter.report(w.tick);
+            #[cfg(target_os="linux")]
+            overlap.report(w.tick);
             samples.clear();
             bytes = 0;
             candidates = 0;
@@ -1987,7 +2044,14 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     }
     crate::udp::finish_pending_ticks();
     #[cfg(target_os="linux")]
-    crate::udp::port_queue::stop();
+    {
+        if overlap.retire(){
+            if let Some(ports)=crate::udp::port_queue::sample(){
+                w.current.service(w.tick.wrapping_sub(1),ports);
+            }
+        }
+        crate::udp::port_queue::stop();
+    }
 }
 
 #[cfg(test)]

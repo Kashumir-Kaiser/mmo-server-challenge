@@ -1316,6 +1316,14 @@ fn prefetch_row<T>(rows:&[T],slot:usize) {
     let _=(rows,slot);
 }
 
+#[cfg(target_arch="x86_64")]
+#[inline(always)]
+pub(crate) fn prefetch_ref<T>(value:&T) {
+    use std::arch::x86_64::{_mm_prefetch,_MM_HINT_T0};
+    // SAFETY: the reference is live and initialized. This is a read hint only.
+    unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(value).cast()); }
+}
+
 // A snapshot's output arrays are indexed by sorted position, so
 // disjoint mutable slices allow safe parallel publication without locks,
 // atomics, temporary per-worker copies, or unsafely initialized vectors.
@@ -3338,6 +3346,31 @@ pub struct View {
     pub(crate) reuse_hits:usize,
 }
 impl View {
+    #[cfg(target_arch="x86_64")]
+    #[inline(always)]
+    pub(crate) fn prefetch_fields(&self){
+        prefetch_ref(&self.survey);
+        prefetch_ref(&self.selection);
+        prefetch_ref(&self.events);
+        prefetch_ref(&self.quiet_tx);
+    }
+    #[cfg(target_arch="x86_64")]
+    #[inline(always)]
+    pub(crate) fn prefetch_buffers(&self){
+        // Empty Vecs may retain storage. Only hint real allocations and never
+        // form references to the uninitialized spare capacity.
+        fn buffer<T>(v:&Vec<T>){
+            use std::arch::x86_64::{_mm_prefetch,_MM_HINT_T0};
+            if v.capacity()!=0 && std::mem::size_of::<T>()!=0 {
+                // SAFETY: first byte of a live allocation, no load or store.
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(v.as_ptr().cast()); }
+            }
+        }
+        buffer(&self.selection);
+        buffer(&self.runs);
+        buffer(&self.events);
+        buffer(&self.tail);
+    }
     pub(crate) fn selection(&self)->Option<&[StateSelection]>{self.selection_mode.then_some(&self.selection)}
     pub(crate) fn split_active(&self)->bool{self.second_survey.is_some()}
     pub(crate) fn set_survey_phase(&mut self,phase:u8){

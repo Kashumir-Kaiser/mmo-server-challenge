@@ -1,6 +1,7 @@
 //! Optional whole-port pipeline. The simulation thread changes owners only
 //! after a joined broadcast and acquire checks on all FIFO retirement counts.
 use super::*;
+pub(crate) mod tail;
 use std::sync::mpsc::{sync_channel,Receiver,SyncSender};
 const P:usize=16;
 const DEPTH:usize=4;
@@ -49,6 +50,7 @@ struct Port{
     pending:AtomicU64,
 }
 struct Dispatcher{
+    tails:[tail::Tail;2],
     ports:Vec<Port>,stats:Arc<NetStats>,oldest:AtomicU64,assisted:AtomicU64,
     stop:AtomicBool,
 }
@@ -153,7 +155,7 @@ pub(crate) fn init(stats:Arc<NetStats>){
             ports.push(Port{ready:Mutex::new(VecDeque::with_capacity(DEPTH)),
                 owner:Mutex::new(Owner::default()),recycle:tx,pending:AtomicU64::new(0)});
         }
-        let dispatch=Arc::new(Dispatcher{ports,stats,oldest:AtomicU64::new(0),
+        let dispatch=Arc::new(Dispatcher{tails:Default::default(),ports,stats,oldest:AtomicU64::new(0),
             assisted:AtomicU64::new(0),stop:AtomicBool::new(false)});
         let mut lanes=Vec::new();
         for lane in 0..2{
@@ -169,6 +171,7 @@ pub(crate) fn init(stats:Arc<NetStats>){
 }
 pub(crate) fn begin(request:bool)->bool{
     let Some(pool)=POOL.get()else{return false};
+    debug_assert!(!request || !tail::outstanding());
     pool.active.store(request,Ordering::Release);request
 }
 pub(crate) fn active()->bool{POOL.get().is_some_and(|p|p.active.load(Ordering::Acquire))}
@@ -197,6 +200,7 @@ pub(crate) fn drain()->u64{
 pub(crate) fn stop(){
     if let Some(pool)=POOL.get(){
         drain();
+        debug_assert!(!tail::outstanding());
         pool.dispatch.stop.store(true,Ordering::Release);
         for l in &pool.lanes{
             let _=l.wake.try_send(());
@@ -429,6 +433,7 @@ fn writer(lane:usize,wake:Receiver<()>,d:&Dispatcher){
     let mut cursor=lane;
     let mut tx=Descriptors::new();
     while !d.stop.load(Ordering::Acquire){
+        if d.tails[lane].send(sockets(),&d.stats){continue;}
         if let Some(p)=next_port(&mut cursor,|i|i%2==lane&&d.ports[i].pending.load(Ordering::Acquire)>0){
             if !tx.turn(d,p,false,&sockets()[p]){std::thread::yield_now();}
         }else if wake.recv().is_err(){return}
@@ -546,7 +551,7 @@ mod tests{
         }
         let port=Port{ready:Mutex::new(ready),owner:Mutex::new(Owner::default()),
             recycle:tx,pending:AtomicU64::new(2)};
-        let d=Dispatcher{ports:vec![port],stats:Arc::new(NetStats::default()),
+        let d=Dispatcher{tails:Default::default(),ports:vec![port],stats:Arc::new(NetStats::default()),
             stop:AtomicBool::new(false),oldest:AtomicU64::new(0),assisted:AtomicU64::new(0)};
         let mut tx=Descriptors::new();
         let held=d.ports[0].owner.lock().unwrap();

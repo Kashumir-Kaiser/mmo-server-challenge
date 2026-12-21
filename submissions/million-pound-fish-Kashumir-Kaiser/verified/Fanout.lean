@@ -1537,3 +1537,66 @@ theorem largest_inline_train (n : Nat) (bound : n ≤ 46) :
     n * 1400 ≤ 65507 ∧ 47 * 1400 > 65507 := by omega
 
 end MpfFanout
+
+namespace MpfFanout.Tail
+
+/- A lane admits one owned final batch in an epoch. After the producer
+   join there are no more offers. send is one mutex-protected completion
+   attempt by a writer or by the simulation at the fence. The model counts
+   whole submission attempts, not kernel acceptance or physical delivery. -/
+inductive State where
+  | empty | ready | done
+  deriving DecidableEq
+
+def offer : State → State
+  | .empty => .ready
+  | s => s
+
+def send : State → State
+  | .ready => .done
+  | s => s
+
+def count : State → Nat
+  | .ready => 1
+  | _ => 0
+
+abbrev safe (s : State) : Prop := s ≠ .ready
+
+theorem one_slot (s : State) : offer (offer s) = offer s ∧ offer s ≠ .empty := by
+  cases s <;> decide
+
+theorem fence (s : State) :
+    safe (send s) ∧ send (send s) = send s ∧ count s + count (send s) = count s := by
+  cases s <;> decide
+
+theorem late_race (writerFirst : Bool) :
+    let s := offer .empty
+    let prior := if writerFirst then send s else s
+    (if writerFirst then count s else 0) + count prior = 1 ∧ send prior = .done := by
+  cases writerFirst <;> decide
+
+theorem both_retired (a b : State) :
+    safe (send a) ∧ safe (send b) ∧ count a + count b ≤ 2 := by
+  cases a <;> cases b <;> decide
+
+theorem tail_limit (budget cost : Nat) :
+    262144 * budget / max cost budget ≤ 262144 := by
+  apply Nat.div_le_of_le_mul
+  rw [Nat.mul_comm (max cost budget)]
+  exact Nat.mul_le_mul_left _ (Nat.le_max_right _ _)
+
+theorem at_most_two (a b x y : Nat) (ha : a ≤ 262144) (hb : b ≤ 262144)
+    (hx : x ≤ 64) (hy : y ≤ 64) :
+    a + b ≤ 524288 ∧ x + y ≤ 128 := by omega
+
+theorem final_ready (cursor first size total : Nat) (ready : cursor = first)
+    (last : first + size = total) (positive : 0 < size) :
+    cursor < total ∧ cursor + size = total := by omega
+
+/- Slice indices only. The native schedule must supply a disjoint list of
+   live viewer slots, as in the other fanout ownership theorems. -/
+theorem lookahead (lo hi i ahead : Nat) (distance : ahead = 2 ∨ ahead = 4)
+    (present : i + ahead < hi - lo) :
+    lo ≤ lo + i ∧ lo + i < lo + i + ahead ∧ lo + i + ahead < hi := by omega
+
+end MpfFanout.Tail

@@ -391,9 +391,9 @@ impl SpatialWorkers{
 
     pub(super) fn run<F,G>(&self,views:&mut[View],process:&F,finish:&G)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync{
-        self.run_accounted(views,process,finish,0,None)
+        self.run_accounted(views,None,process,finish,0,None)
     }
-    pub(super) fn run_accounted<F,G>(&self,views:&mut[View],process:&F,finish:&G,
+    pub(super) fn run_accounted<F,G>(&self,views:&mut[View],cold:Option<&[Option<super::PlayerCold>]>,process:&F,finish:&G,
         phase:usize,mut port_phase:Option<&mut PortPhase>)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,G:Fn()+Sync{
         assert!(self.workers<=rayon::current_num_threads());
@@ -410,7 +410,7 @@ impl SpatialWorkers{
             }
             assert!(visited.iter().zip(&self.keys).all(|(&seen,&key)| seen == (key != ABSENT)));
         }
-        let tiles=AffineTiles::new(views);
+        let tiles=AffineTiles::scheduled(views,cold);
         let steal=self.steal_batch!=0&&self.workers>1;
         let policy=if steal&&self.weighted_steal{
             assert_eq!(self.prefix.len(),self.jobs.len()+1);
@@ -429,8 +429,12 @@ impl SpatialWorkers{
             let mut port_deltas=[0i64;INLINE_PORT_DELTAS];
             let mut overflow_deltas=Vec::<(usize,i64)>::new();
             if worker>=self.workers{return (totals,port_deltas,overflow_deltas)}
+            super::fanout_metrics::enter();
             let mut visit=|range:Range<usize>|{
-                for job in &self.jobs[range]{
+                let claimed=&self.jobs[range];
+                for (i,job) in claimed.iter().enumerate(){
+                    // SAFETY: look ahead only inside this successful claim.
+                    unsafe{tiles.warm(claimed,i,|j|j.slot);}
                     // SAFETY: prepare enumerates each live slot exactly once.
                     // Static ranges are disjoint; in steal mode successful
                     // monotone CAS claims partition each immutable range.
@@ -615,11 +619,11 @@ mod tests{
             assert_eq!(plan.offsets,[0,32,64,96,128]);
             let visits:Vec<_>=(0..128).map(|_|AtomicUsize::new(0)).collect();
             let finishes=AtomicUsize::new(0);
-            for _ in 0..2{
-                let totals=plan.run(&mut w.views,&|slot,_|{
+            for on in [false,true]{
+                let totals=plan.run_accounted(&mut w.views,on.then_some(w.cold.as_slice()),&|slot,_|{
                     visits[slot].fetch_add(1,Ordering::Relaxed);
                     (1,1)
-                },&||{finishes.fetch_add(1,Ordering::Relaxed);});
+                },&||{finishes.fetch_add(1,Ordering::Relaxed);},0,None);
                 assert_eq!(totals,(128,128));
             }
             assert!(visits.iter().all(|v|v.load(Ordering::Relaxed)==2));

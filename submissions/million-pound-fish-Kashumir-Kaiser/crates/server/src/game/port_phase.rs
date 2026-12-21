@@ -514,11 +514,10 @@ impl PortPhase{
         for lane in 0..2{load[4+lane]+=prefix_load[lane];}
         Some(SplitPlan{ranks,cuts,finish:load.into_iter().max()?})
     }
-    pub(super) fn run_six<F,H,G>(&mut self,views:&mut[View],tick:u32,plan:SplitPlan,
+    pub(super) fn run_six<F,H,G>(&mut self,tiles:AffineTiles<'_>,tick:u32,plan:SplitPlan,
         process:&F,flush:&H,finish:&G)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,H:Fn(usize)+Sync,G:Fn()+Sync{
         assert!(rayon::current_num_threads()>=6);
-        let tiles=AffineTiles::new(views);
         let phase=tick as usize%4;
         let SplitPlan{ranks,cuts,..}=plan;
         let hand:[AtomicUsize;4]=Default::default();
@@ -526,7 +525,10 @@ impl PortPhase{
             let port=self.order[ranks[rank]];
             let mut total=(0,0);
             let mut cost=0u64;
-            for &slot in &self.ports[port][start..end]{
+            let claimed=&self.ports[port][start..end];
+            for (i,&slot) in claimed.iter().enumerate(){
+                // SAFETY: same exclusive claim as visit below, including both lookahead slots.
+                unsafe{tiles.warm(claimed,i,|&s|s);}
                 // SAFETY: ports are disjoint and split intervals are
                 // half-open, exhaustive and claimed exactly once.
                 total=add_totals(total,unsafe{tiles.visit(slot,1,process)});
@@ -542,6 +544,7 @@ impl PortPhase{
         let mut total=rayon::broadcast(|ctx|{
             let w=ctx.index();let mut t=(0,0);
             if w>=6{return t}
+            super::fanout_metrics::enter();
             if w>=4{
                 for i in [[0,3],[1,2]][w-4]{
                     t=add_totals(t,part(12+i,0,cuts[i],w));
@@ -561,6 +564,7 @@ impl PortPhase{
             let rest=rayon::broadcast(|ctx|{
                 let i=ctx.index();
                 if i>=4||hand[i].load(Ordering::Acquire)==2{return (0,0)}
+                super::fanout_metrics::enter();
                 let t=part(12+i,cuts[i],len(12+i),i);finish();t
             }).into_iter().fold((0,0),add_totals);
             total=add_totals(total,rest);
@@ -640,23 +644,26 @@ impl PortPhase{
         self.ranges.sort_unstable_by_key(|j|(Reverse(j.cost),j.port,j.slots.start));
         divided
     }
-    pub(super) fn run_ranges<F,H,G>(&mut self,views:&mut[View],tick:u32,
+    pub(super) fn run_ranges<F,H,G>(&mut self,tiles:AffineTiles<'_>,tick:u32,
         process:&F,flush:&H,finish:&G)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,H:Fn(usize)+Sync,G:Fn()+Sync{
         assert_eq!(rayon::current_num_threads(),8);
         #[cfg(target_os="linux")]
         assert!(!crate::udp::port_queue::active());
         let phase=tick as usize%4;
-        let tiles=AffineTiles::new(views);
         let next=AtomicUsize::new(0);
         let totals=rayon::broadcast(|ctx|{
             let mut total=(0,0);
             if ctx.index()>=self.active_limit{return total}
+            super::fanout_metrics::enter();
             while let Some(job)=self.ranges.get(next.fetch_add(1,Ordering::Relaxed)){
                 let port=job.port;
                 let started=Instant::now();
                 let mut work=0u64;
-                for &slot in &self.ports[port][job.slots.clone()]{
+                let claimed=&self.ports[port][job.slots.clone()];
+                for (i,&slot) in claimed.iter().enumerate(){
+                    // SAFETY: same exclusive claim as visit below, including both lookahead slots.
+                    unsafe{tiles.warm(claimed,i,|&s|s);}
                     // SAFETY: join/close keep ports disjoint. prepare_ranges
                     // partitions each port by adjacent half-open cuts. An
                     // atomic claim owns that complete range until flush.
@@ -682,9 +689,8 @@ impl PortPhase{
     }
 
     pub(super) fn cap(&mut self,limit:usize){self.active_limit=limit;}
-    pub(super) fn run<F,H,G>(&mut self,views:&mut[View],tick:u32,process:&F,flush_port:&H,finish:&G)->(u64,usize)
+    pub(super) fn run<F,H,G>(&mut self,tiles:AffineTiles<'_>,tick:u32,process:&F,flush_port:&H,finish:&G)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,H:Fn(usize)+Sync,G:Fn()+Sync{
-        let tiles=AffineTiles::new(views);
         let next=AtomicUsize::new(0);
         let assignment=self.assignment.as_ref();
         let pending=AtomicU64::new(if assignment.is_some(){(1u64<<self.order.len())-1}else{0});
@@ -708,6 +714,7 @@ impl PortPhase{
         let totals=rayon::broadcast(|ctx|{
             let mut total=(0,0);
             if limit!=0&&ctx.index()>=limit{return total;}
+            super::fanout_metrics::enter();
             let home=assignment.and_then(|plan|plan.homes.get(ctx.index())).copied().unwrap_or(0);
             loop{
                 let job=if assignment.is_some(){
@@ -719,7 +726,10 @@ impl PortPhase{
                 let started=use_elapsed.then(Instant::now);
                 let mut cost=(0,0);
                 let mut work=0u64;
-                for &slot in &ports[port]{
+                let claimed=&ports[port];
+                for (i,&slot) in claimed.iter().enumerate(){
+                    // SAFETY: same exclusive claim as visit below, including both lookahead slots.
+                    unsafe{tiles.warm(claimed,i,|&s|s);}
                     // SAFETY: join/close enforce unique membership and
                     // each job is claimed exactly once. The immutable
                     // directory and exclusive views borrow live until join.
@@ -898,7 +908,7 @@ mod tests{
             assert_eq!(&plan.order[..4],&[12,13,14,15]);
             assert_eq!(cuts.cuts,[22;4]);
             assert_eq!(cuts.ranks[12..],[0,1,2,3]);
-            let totals=plan.run_six(&mut world.views,1,cuts,&|i,v|{
+            let totals=plan.run_six(AffineTiles::scheduled(&mut world.views,Some(&world.cold)),1,cuts,&|i,v|{
                 hits[i].fetch_add(1,Ordering::Relaxed);
                 v.record_port_work(1,100);(1,1)
             },&|p|{flushed[p].fetch_add(1,Ordering::Relaxed);},&||{});
@@ -960,7 +970,7 @@ mod tests{
         let flushed=AtomicUsize::new(0);
         let pool=rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
         pool.install(||{
-            let total=plan.run_ranges(&mut world.views,9,&|i,v|{
+            let total=plan.run_ranges(AffineTiles::scheduled(&mut world.views,Some(&world.cold)),9,&|i,v|{
                 hits[i].fetch_add(1,Ordering::Relaxed);v.record_port_work(9,128);(1,1)
             },&|_|{flushed.fetch_add(1,Ordering::Relaxed);},&||{});
             assert_eq!(total,(1600,1600));
@@ -977,7 +987,7 @@ mod tests{
         assert!(plan.prepare_ranges_for(&world.players,&world.views,41,sorted,6,80));
         assert_eq!(plan.ranges.len(),32);
         pool.install(||{
-            let total=plan.run_ranges(&mut world.views,41,&|i,v|{
+            let total=plan.run_ranges(AffineTiles::scheduled(&mut world.views,Some(&world.cold)),41,&|i,v|{
                 assert!(rayon::current_thread_index().unwrap()<6);
                 hits[i].fetch_add(1,Ordering::Relaxed);
                 v.record_port_work(41,222);(1,1)
@@ -1016,7 +1026,7 @@ mod tests{
             // All views and each nonempty port must be processed exactly once.
             let hits:[AtomicUsize;12]=Default::default();
             let flushed:[AtomicUsize;6]=Default::default();
-            let totals=plan.run(&mut world.views,1,&|slot,view|{
+            let totals=plan.run(AffineTiles::scheduled(&mut world.views,Some(&world.cold)),1,&|slot,view|{
                 view.record_port_work(1,65);
                 hits[slot].fetch_add(1,Ordering::Relaxed);
                 (1,1)
@@ -1065,7 +1075,7 @@ mod tests{
         let mut views:Vec<View>=(0..4).map(|_|View::default()).collect();
         let hits:[AtomicUsize;4]=Default::default();
         let flushed:[AtomicUsize;3]=Default::default();
-        let total=plan.run(&mut views,1,&|slot,view|{
+        let total=plan.run(AffineTiles::new(&mut views),1,&|slot,view|{
             hits[slot].fetch_add(1,Ordering::Relaxed);
             // Production records the phase contribution in the viewer
             // callback. Two 66-unit views should replace each port estimate.
