@@ -40,6 +40,18 @@ ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError,
 JOIN_AND_SHUTDOWN = 50
 MERGE_RESERVE = 10
 MIN_HOLD = 15
+DENSE_MIN_HOLD = 90  # includes a relocation and the next 30 s approach
+DENSE_MERGE_RESERVE = 8
+
+
+def moving_scene(count, seconds, minimum, available):
+    """An optional whole scene, never charged against final compilation."""
+    hold = min(seconds, int(available) - JOIN_AND_SHUTDOWN - MERGE_RESERVE - DENSE_MERGE_RESERVE)
+    if count <= 5000 or hold < DENSE_MIN_HOLD:
+        return None
+    return dict(name="moving-crowd", count=count, seconds=hold,
+                warmup="instant", weight=1, min_periods=1,
+                min_records_per_viewer=max(64, minimum), moving=True)
 
 
 def default_bot_threads():
@@ -127,6 +139,9 @@ def main():
     p.add_argument("--setting", type=runtime_setting, action="append", default=[])
     p.add_argument("--count", type=int, default=int_env("TIDE_PGO_TRAIN_COUNT", 1200))
     p.add_argument("--secs", type=int, default=int_env("TIDE_PGO_TRAIN_SECS", 65))
+    p.add_argument("--dense-count", type=int, default=int_env("TIDE_PGO_DENSE_COUNT", 5600),
+                   help="optional second population above 5000, or 0 to disable")
+    p.add_argument("--dense-secs", type=int, default=int_env("TIDE_PGO_DENSE_SECS", 95))
     p.add_argument("--min-records", type=int, default=int_env("TIDE_PGO_MIN_RECORDS", 16))
     p.add_argument("--seed", type=int, default=int_env("TIDE_PGO_TRAIN_SEED", 617))
     p.add_argument("--bot-threads", type=int,
@@ -142,6 +157,8 @@ def main():
     if (not 60 <= a.target_secs <= a.budget_secs or a.final_reserve_secs < 30
             or a.final_reserve_secs + 10 >= a.target_secs
             or not 1 <= a.codegen_units <= 256 or not 1 <= a.count <= 10000
+            or (a.dense_count != 0 and not 5000 < a.dense_count <= 10000)
+            or a.dense_secs < DENSE_MIN_HOLD
             or a.secs < MIN_HOLD or a.min_records < 0 or not 0 < a.seed < 2**64
             or a.bot_threads < 1 or not 1 <= a.attempts <= 5):
         p.error("invalid build deadline, reserve, compiler or training settings")
@@ -293,7 +310,8 @@ def main():
         context = {"workers": workers, "senders": senders, "bot_threads": a.bot_threads,
                    "count": a.count, "requested_secs": a.secs, "seed": a.seed,
                    "min_records": a.min_records, "attempts": a.attempts,
-                   "policy": "adaptive-training-v2",
+                   "dense_count": a.dense_count, "dense_secs": a.dense_secs,
+                   "policy": "moving-crowd-v3",
                    "terrain_sha256": digest(ENTRY / "terrain.txt"),
                    "allowed_cpus": sorted(os.sched_getaffinity(0))}
         report.update(profile_build_identity=identity, runtime_settings=runtime,
@@ -358,21 +376,30 @@ def main():
             atomic_json(config, {"settings": runtime, "workers": workers, "senders": senders})
             report.update(training_client_sha256=digest(client), training_attempts=[])
             count, threads = a.count, a.bot_threads
-            chosen = None
+            chosen = extra = None
+            moving = False
             for attempt in range(1, a.attempts + 1):
                 seconds = min(a.secs, int(train_end - time.monotonic())
                               - JOIN_AND_SHUTDOWN - MERGE_RESERVE)
                 if seconds < MIN_HOLD:
                     break
+                if moving:
+                    scene = moving_scene(a.dense_count, a.dense_secs, a.min_records,
+                                         train_end - time.monotonic())
+                    if scene is None:
+                        report["moving_scene"] = "disabled or insufficient budget"
+                        break
+                    count, seconds = scene["count"], scene["seconds"]
+                else:
+                    scene = dict(name=f"auto-pgo-{attempt}", count=count, seconds=seconds,
+                                 warmup="instant", weight=1, min_periods=0,
+                                 min_records_per_viewer=a.min_records)
                 attempt_raw = raw / f"attempt-{attempt}"
                 attempt_raw.mkdir()
                 trial = run / f"training-{attempt}"
                 # Separate seeds from one another and from the evaluation
                 # seeds supplied to the owner-run A/B commands.
                 seed = (a.seed + (attempt - 1) * 1009) % (2**64) or 1
-                scene = dict(name=f"auto-pgo-{attempt}", count=count, seconds=seconds,
-                             warmup="instant", weight=1, min_periods=0,
-                             min_records_per_viewer=a.min_records)
                 print(f"Training attempt {attempt}: {count} clients, {threads} shards, "
                       f"{seconds}s hold, seed={seed}", flush=True)
                 try:
@@ -386,8 +413,9 @@ def main():
                         "--count", str(count), "--secs", str(seconds), "--seeds", str(seed),
                         "--setting", "TIDE_FANOUT_COUNTERS=1", "--profile-dir", str(attempt_raw),
                         "--shutdown-timeout", "12", "--out", str(trial)],
-                        env, train_end - MERGE_RESERVE, check=False)
-                    item = evidence(trial / f"{seed}-default", scene, code, permit_light=True)
+                        env, train_end - MERGE_RESERVE - (DENSE_MERGE_RESERVE if moving else 0),
+                        check=False)
+                    item = evidence(trial / f"{seed}-default", scene, code, permit_light=not moving)
                 except (TimeoutError, subprocess.TimeoutExpired) as exc:
                     item = dict(scene=scene, accepted=False, training_status="timeout",
                                 reason=str(exc))
@@ -401,6 +429,16 @@ def main():
                 save()
                 print(f"Training {attempt}: {item['training_status']}: {item['reason']}",
                       flush=True)
+                if moving:
+                    if item["accepted"]:
+                        extra = (item, profiles)
+                    elif item["training_status"] in ("semantic-failure", "non-timing-failure",
+                                                      "server-failure"):
+                        raise RuntimeError("training correctness rejected: " + item["reason"])
+                    # A void, incomplete or timed-out extra workload contributes
+                    # no counters. Keep the previously accepted baseline.
+                    report["moving_scene"] = item["training_status"]
+                    break
                 if item["accepted"]:
                     # Rank only actual evidence, never the requested population.
                     quality = item.get("workload_quality")
@@ -408,11 +446,11 @@ def main():
                     rank = (quality == "dense", peak, count, seconds)
                     if chosen is None or rank > chosen[0]:
                         chosen = (rank, item, profiles)
+                    if a.dense_count > count and attempt < a.attempts:
+                        moving = True
+                        continue
                     if quality == "dense" or a.min_records == 0:
                         break
-                    # Lower-density PGO is a usable candidate. Try a longer
-                    # independent scene only when it fits the remaining time.
-                    # Do not blindly escalate into the overload seen at 2000.
                 elif item["training_status"] == "generator-void":
                     # Reduce offered load as well as distributing the work
                     # across available shards. Never merge a void profile.
@@ -448,6 +486,28 @@ def main():
             stage("merge", [profdata, "merge", "-o", merged, *profiles], env, train_end)
             if not merged.is_file() or not merged.stat().st_size:
                 raise RuntimeError("merged LLVM profile empty")
+            if extra and train_end - time.monotonic() >= DENSE_MERGE_RESERVE:
+                # Keep the baseline file intact until LLVM has accepted the
+                # combined profile. An optional merge cannot consume the
+                # final validation or compiler reserve.
+                dense, more = extra
+                combined = run / "with-movement.profdata"
+                optional_end = train_end - 4
+                try:
+                    stage("merge-moving", [profdata, "merge", "--failure-mode=any", "-o",
+                                           combined, merged, *more], env, optional_end)
+                    _, summary = stage("show-moving", [profdata, "show", combined],
+                                       env, optional_end, capture=True)
+                    if not (re.search(r"Total functions:\s*[1-9]\d*", summary)
+                            and re.search(r"Maximum function count:\s*[1-9]\d*", summary)):
+                        raise ValueError("empty combined profile")
+                except ERRORS as exc:
+                    report["moving_merge_rejected"] = str(exc)
+                else:
+                    merged = combined
+                    report["training"].append(dense)
+                    report["training_quality"] = "mixed"
+                    print("Merged moving-crowd profile with accepted baseline", flush=True)
 
         _, show = stage("profile-show", [profdata, "show", merged], env, train_end,
                         capture=True)

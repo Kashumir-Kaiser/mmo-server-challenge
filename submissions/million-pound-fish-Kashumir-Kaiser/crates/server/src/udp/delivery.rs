@@ -224,14 +224,15 @@ impl SessState{
             }
         }
     }
-    fn accepted(&mut self,seq:u32,tick:u32){
-        let Some(base)=self.out.front_seq() else{return};
+    fn accepted(&mut self,seq:u32,tick:u32)->bool{
+        let Some(base)=self.out.front_seq() else{return false};
         let index=seq.wrapping_sub(base) as usize;
         #[cfg(feature="udp-queue-soa")]
         let row=self.out.meta.get_mut(index);
         #[cfg(not(feature="udp-queue-soa"))]
         let row=self.out.entries.get_mut(index);
         if let Some(m)=row.filter(|m|m.seq==seq){
+            let retry=m.sent_tick!=NEVER;
             m.sent_tick=tick;
             if seq==self.submitted_next{
                 if self.burst.since.is_some()&&base==seq{
@@ -240,7 +241,9 @@ impl SessState{
                 }
                 self.submitted_next+=1;
             }
+            return retry;
         }
+        false
     }
 }
 
@@ -324,7 +327,7 @@ impl Receipt{
                     let mut st=s.st.lock().unwrap();
                     for &(seg,seq) in &sequences[at..]{
                         if seg>=end{break}
-                        st.accepted(seq,f.tick);
+                        if st.accepted(seq,f.tick){s.mailbox.accepted_retry(seq);}
                     }
                     s.mailbox.publish_next(st.submitted_next,true);
                 }
@@ -375,6 +378,33 @@ fn funded_flight(s:&Arc<Session>,tick:u32,aux:usize,total:usize,sequences:Sequen
         accepted:std::sync::atomic::AtomicUsize::new(0)}),0)
 }
 
+// One continuation per session, never a second copy of its payload.
+// The flight holds the storage lease until the last descriptor retires.
+#[cfg(target_os="linux")]
+struct Train{addr:SendAddress,bytes:Arc<Vec<u8>>,receipt:Receipt,next:usize}
+#[cfg(target_os="linux")]
+impl Train{
+    fn take(&mut self,sock:usize,limit:usize)->Out{
+        let start=self.next;
+        let end=(start+limit*DGRAM_MAX).min(self.bytes.len());
+        self.next=end;
+        Out::new(sock,self.addr,PacketBuf::Shared{bytes:self.bytes.clone(),range:start..end},
+            (end-start).div_ceil(DGRAM_MAX)).tracked(self.receipt.offset(start/DGRAM_MAX))
+    }
+}
+#[cfg(target_os="linux")]
+#[derive(Default)]
+struct Continuations{trains:Vec<Train>,visits:usize,bytes:usize}
+#[cfg(target_os="linux")]
+impl Continuations{
+    fn round(&mut self,sock:usize,limit:usize,mut emit:impl FnMut(Out)){
+        self.trains.retain_mut(|t|{
+            emit(t.take(sock,limit));
+            t.next<t.bytes.len()
+        });
+    }
+}
+
 // A fresh contiguous snapshot can be sliced into GSO descriptors. Each
 // independent auxiliary DATA is a distinct descriptor with nseg=1.
 struct Prepared{
@@ -395,7 +425,7 @@ impl Prepared{
         let snapshot_buffer=||{
             if !snapshot_fits{return Vec::new()}
             let cfg=tuning();
-            if cfg.inline_local_pool&&cfg.size_classes&&(1..=MAX_SEGS).contains(&segments)&&async_senders()==0{
+            if cfg.inline_local_pool&&cfg.size_classes&&(1..=cfg.reliable_gso).contains(&segments)&&async_senders()==0{
                 if let Some(buf)=TX.with(|tx|tx.borrow_mut().sizes.take_wire(segments)){return buf}
             }
             Vec::with_capacity(segments*DGRAM_MAX)
@@ -452,9 +482,39 @@ impl Prepared{
         }
         let _=queued;
         // A single ordinary descriptor can still share the normal batch.
-        if prefix==0&&segments<=MAX_SEGS&&segments!=0{
+        #[cfg(target_os="linux")]
+        let limit=if async_senders()==0{tuning().reliable_gso}else{MAX_SEGS};
+        #[cfg(not(target_os="linux"))]
+        let limit=MAX_SEGS;
+        #[cfg(target_os="linux")]
+        if prefix==0&&segments>0&&async_senders()==0{
+            INLINE_METER.with(|m|{
+                let mut v=m.get();
+                v.sizes[usize::from(segments>MAX_SEGS)+usize::from(segments>WIRE_SEGS)]+=1;
+                v.deferred+=u64::from(segments>limit&&tuning().ready_group!=0);
+                m.set(v);
+            });
+        }
+        if prefix==0&&segments<=limit&&segments!=0{
             let out=Out::new(s.sock,addr,PacketBuf::Own(snapshot),segments).tracked(receipt);
             TX.with(|tx|tx.borrow_mut().push(s.sock,out,stats));
+            return total as u64
+        }
+        #[cfg(target_os="linux")]
+        if prefix==0&&segments>limit&&tuning().ready_group!=0&&async_senders()==0{
+            TX.with(|tx|{
+                let tx=&mut *tx.borrow_mut();
+                let sock=s.sock;
+                if tx.pending.len()<=sock{tx.pending.resize_with(sock+1,Default::default);}
+                // Limit live bytes per producer and socket independently
+                // of the global lease and the descriptor/byte send budget.
+                if tx.pending[sock].bytes+snapshot.capacity()>2<<20{tx.drain_port(sock,stats);}
+                let mut train=Train{addr,bytes:Arc::new(snapshot),receipt,next:0};
+                let first=train.take(sock,limit);
+                tx.pending[sock].bytes+=train.bytes.capacity();
+                tx.pending[sock].trains.push(train);
+                tx.push(sock,first,stats);
+            });
             return total as u64
         }
         // Keep the existing per-socket FIFO even with legacy senders.
@@ -470,8 +530,8 @@ impl Prepared{
             }
             tx.flush_one(s.sock,stats);
             let bytes=Arc::new(snapshot);
-            for start in (0..bytes.len()).step_by(MAX_SEGS*DGRAM_MAX){
-                let end=(start+MAX_SEGS*DGRAM_MAX).min(bytes.len());
+            for start in (0..bytes.len()).step_by(limit*DGRAM_MAX){
+                let end=(start+limit*DGRAM_MAX).min(bytes.len());
                 let buf=PacketBuf::Shared{bytes:bytes.clone(),range:start..end};
                 tx.push(s.sock,Out::new(s.sock,addr,buf,(end-start).div_ceil(DGRAM_MAX))
                     .tracked(receipt.offset(prefix+start/DGRAM_MAX)),stats);
@@ -505,7 +565,7 @@ impl RelQueue{
         {let m=&self.entries[i];(m.seq,m.sent_tick,&m.body)}
     }
 }
-fn stream_prefix(st:&mut SessState,tick:u32,hdr:(u32,u32,u32,u32),buf:&mut [u8;DGRAM_MAX],
+fn stream_prefix(st:&mut SessState,mailbox:&ReliableMailbox,tick:u32,hdr:(u32,u32,u32,u32),buf:&mut [u8;DGRAM_MAX],
                  mut send:impl FnMut(&[u8])->bool)->bool{
     st.resend.wait=0;
     let mut index=0;
@@ -532,7 +592,7 @@ fn stream_prefix(st:&mut SessState,tick:u32,hdr:(u32,u32,u32,u32),buf:&mut [u8;D
         if tick==hdr.2{return false}
         stream_header(buf,(hdr.0,hdr.1,hdr.2,next),0,1,count);
         if !send(&buf[..used]){return false}
-        for &seq in &seqs[..count]{st.accepted(seq,tick);}
+        for &seq in &seqs[..count]{if st.accepted(seq,tick){mailbox.accepted_retry(seq);}}
     }
     st.submitted_next==st.next_seq
 }
@@ -636,7 +696,7 @@ fn stream_pressure(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>
         let mut next=hdr.3;
         if let Some(mut state)=st{
             let stamp=s.snapshot.load(Ordering::Acquire);
-            let drained=stream_prefix(&mut state,tick,(hdr.0,hdr.1,stamp,next),&mut buf,&mut send);
+            let drained=stream_prefix(&mut state,&s.mailbox,tick,(hdr.0,hdr.1,stamp,next),&mut buf,&mut send);
             next=state.submitted_next;
             s.mailbox.publish_next(next,true);
             drop(state);
@@ -661,8 +721,9 @@ fn stream_pressure(s:&Arc<Session>,st:Option<std::sync::MutexGuard<'_,SessState>
 // Written by the exclusive View owner, reduced once after workers join.
 #[derive(Default,Clone,Copy)]
 pub(crate) struct WireCost{
+    pub(crate) cache_attempts:u16,pub(crate) cache_ready:u16,pub(crate) cache_bypass:u16,
     pub(crate) retain:bool,pub(crate) rebase:bool,
-    pub(crate) full:bool,pub(crate) near:usize,pub(crate) rows:usize,
+    pub(crate) full:bool,pub(crate) bands:u8,pub(crate) near:usize,pub(crate) rows:usize,
     pub(crate) bytes:usize,tail:usize,frames:usize,new:usize,retry:usize,
     streamed:bool,attempted:usize,accepted:usize,missed_snapshot:bool,
     datagrams:usize,skipped:usize,missing:usize,backlog:usize,metadata:usize,allocation:usize,
@@ -695,6 +756,7 @@ impl RelQueue{
 }
 #[derive(Default,Clone,Copy,Debug)]
 pub(crate) struct PortDemand{
+    pub(crate) pressure_bytes:u64,pub(crate) large:u64,pub(crate) changes:u64,
     viewers:u64,near:u64,far:u64,first:u64,retries:u64,headers:u64,frames:u64,
     planned:u64,stream_attempts:u64,stream_accepted:u64,missed_snapshots:u64,
     padding:u64,packets:u64,unrepresentable:u64,tail:u64,near_floor:u64,
@@ -705,6 +767,9 @@ impl PortDemand{
     // Expand the rest on sampled ticks, when the complete report is read.
     #[inline]
     pub(crate) fn add_pressure(&mut self,w:&WireCost){
+        self.pressure_bytes+=w.bytes as u64;
+        self.large+=u64::from(w.datagrams>MAX_SEGS);
+        self.changes+=w.new as u64;
         let near=w.near as u64;
         self.viewers+=1;
         self.unrepresentable+=w.missing as u64;

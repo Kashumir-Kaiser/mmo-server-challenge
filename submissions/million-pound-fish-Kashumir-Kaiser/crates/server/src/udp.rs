@@ -94,6 +94,8 @@ struct UdpTuning {
     shared_gso:bool,
     batch_classify:bool,
     batch_width:usize,
+    ready_group:usize,
+    reliable_gso:usize,
     batch_bytes:usize,
     inline_snapshot:bool,
     inline_owner_bank:bool,
@@ -177,6 +179,8 @@ impl UdpTuning {
             shared_gso:flag("TIDE_TX_SHARED_GSO"),
             batch_classify:flag("TIDE_TX_BATCH_CLASSIFY"),
             batch_width:integer("TIDE_TX_BATCH_WIDTH",32,1,BATCH),
+            ready_group:integer("TIDE_TX_READY_GROUP",0,0,BATCH),
+            reliable_gso:integer("TIDE_TX_RELIABLE_GSO",MAX_SEGS,MAX_SEGS,WIRE_SEGS),
             batch_bytes:integer("TIDE_TX_BATCH_BYTES",0,0,4<<20),
             inline_snapshot:flag("TIDE_TX_INLINE_SNAPSHOT"),
             inline_owner_bank:flag("TIDE_TX_INLINE_OWNER_BANK"),
@@ -942,15 +946,25 @@ impl QuietTx {
 // control retains three adjacent u32 atomics.
 #[repr(C)]
 #[cfg_attr(feature="udp-mailbox-isolated",repr(align(64)))]
-struct RxFrontier {peer_ack:AtomicU32,recv_next:AtomicU32}
+struct RxFrontier {
+    peer_ack:AtomicU32,recv_next:AtomicU32,
+    // Diagnostic only. This range cannot retire queued data.
+    last_clamp:AtomicU64,
+}
 #[repr(C)]
 #[cfg_attr(feature="udp-mailbox-isolated",repr(align(64)))]
 struct TxFrontier {published_next:AtomicU32}
 #[repr(C)]
 struct ReliableMailbox {rx:RxFrontier,tx:TxFrontier}
+static ACK_CLAMPS:AtomicU64=AtomicU64::new(0);
+static REL_RETRIES:AtomicU64=AtomicU64::new(0);
+static CLAMP_RETRIES:AtomicU64=AtomicU64::new(0);
+pub(crate) fn retry_window()->[u64;3]{
+    [&ACK_CLAMPS,&REL_RETRIES,&CLAMP_RETRIES].map(|v|v.swap(0,Ordering::Relaxed))
+}
 impl ReliableMailbox {
     fn new()->Self {Self{
-        rx:RxFrontier{peer_ack:AtomicU32::new(1),recv_next:AtomicU32::new(1)},
+        rx:RxFrontier{peer_ack:AtomicU32::new(1),recv_next:AtomicU32::new(1),last_clamp:AtomicU64::new(0)},
         tx:TxFrontier{published_next:AtomicU32::new(1)},
     }}
     #[inline]
@@ -970,7 +984,12 @@ impl ReliableMailbox {
         }else{None};
         // Never retain an ACK for messages not yet assigned/published.
         // A malformed high ACK cannot suppress future reliable messages.
-        let ack=ack.min(self.tx.published_next.load(Ordering::Acquire));
+        let published=self.tx.published_next.load(Ordering::Acquire);
+        if ack>published{
+            self.rx.last_clamp.store((published as u64)<<32|ack as u64,Ordering::Relaxed);
+            ACK_CLAMPS.fetch_add(1,Ordering::Relaxed);
+        }
+        let ack=ack.min(published);
         let old=observed.unwrap_or_else(||self.rx.peer_ack.load(Ordering::Relaxed));
         if ack>old {
             // The unique receiver is the only writer, so its observed
@@ -979,6 +998,16 @@ impl ReliableMailbox {
             if owner{self.rx.peer_ack.store(ack,Ordering::Release);}
             else{self.rx.peer_ack.fetch_max(ack,Ordering::Release);}
         }
+    }
+    fn clamped(&self,seq:u32)->bool{
+        let range=self.rx.last_clamp.load(Ordering::Relaxed);
+        (range>>32) as u32<=seq&&seq<(range as u32)
+    }
+    // Count only retries accepted by the kernel, including prefix sends.
+    // A matching range is correlation, not proof the original ACK was valid.
+    fn accepted_retry(&self,seq:u32){
+        REL_RETRIES.fetch_add(1,Ordering::Relaxed);
+        if self.clamped(seq){CLAMP_RETRIES.fetch_add(1,Ordering::Relaxed);}
     }
     #[inline]
     fn publish_next(&self,next:u32,fast:bool) {
@@ -3074,7 +3103,7 @@ fn expand_gso_stride(bytes:Vec<u8>,segs:usize,stride:usize)->Vec<u8>{
 }
 
 // Socket indices originate only from the UDP port Range<u16>;
-// production GSO grouping already admits at most MAX_SEGS (40).
+// production GSO grouping admits at most WIRE_SEGS.
 // Checked conversions guard future producers rather than truncating.
 #[cfg(feature="udp-compact-out")]
 type OutSocket=u16;
@@ -3166,21 +3195,41 @@ struct SizePool {
     occupied:u16,
 }
 impl SizePool {
+    const fn wire_limit(n:usize)->usize{
+        // Preserve the existing small-packet classes. Whole-buffer
+        // rounding leaves enough spare space for one of each larger size.
+        const SINGLES:usize=16*BATCH;
+        const OTHER_BYTES:usize=(LOCAL_CLASS_BUDGET/2-SINGLES*DGRAM_MAX)/(MAX_SEGS-1);
+        if n==1{return SINGLES}
+        if n>MAX_SEGS{return 1}
+        let slots=OTHER_BYTES/(n*DGRAM_MAX);
+        if slots>CLASS_LIMIT{CLASS_LIMIT}else{slots}
+    }
+    const WIRE_BUDGET:usize={
+        let mut n=1;
+        let mut total=0;
+        while n<=WIRE_SEGS{
+            let slots=Self::wire_limit(n);
+            assert!(slots>0);
+            total+=n*DGRAM_MAX*slots;
+            n+=1;
+        }
+        total
+    };
     // Keep at most half the existing per-worker budget in exact sizes.
     // A one-segment buffer (1400 bytes) is too small for every normal bin.
     fn give_wire(&mut self,buf:Vec<u8>) {
+        const {assert!(SizePool::WIRE_BUDGET<=LOCAL_CLASS_BUDGET/2);}
         let cap=buf.capacity();
         let n=cap/DGRAM_MAX;
-        debug_assert!((1..=MAX_SEGS).contains(&n)&&cap==n*DGRAM_MAX);
+        debug_assert!((1..=WIRE_SEGS).contains(&n)&&cap==n*DGRAM_MAX);
         if cap>LOCAL_CLASS_BUDGET.saturating_sub(self.bytes){return}
         if self.wire.len()<n{self.wire.resize_with(n,Vec::new);}
         let bin=&mut self.wire[n-1];
         // A worker can finish a partial batch on all sixteen ports.
         // The single-datagram class also serves quiet snapshots, so keep
         // enough of those buffers to survive a complete worker flush.
-        const SINGLES:usize=16*BATCH;
-        const OTHER_BYTES:usize=(LOCAL_CLASS_BUDGET/2-SINGLES*DGRAM_MAX)/(MAX_SEGS-1);
-        let limit=if n==1{SINGLES}else{CLASS_LIMIT.min(OTHER_BYTES/cap)};
+        let limit=Self::wire_limit(n);
         if bin.len()<limit{
             self.bytes+=cap;
             bin.push(buf);
@@ -3289,6 +3338,8 @@ impl Iterator for DirtySockets {
 #[derive(Default)]
 struct Tx {
     queues: Vec<Vec<Out>>,
+    #[cfg(target_os="linux")]
+    pending:Vec<Continuations>,
     // Only tracked when byte-limited batching is enabled. Reset on flush.
     queued_bytes:Vec<usize>,
     dirty:DirtySockets,
@@ -3301,6 +3352,8 @@ struct Tx {
     reliable:Vec<Box<scatter::ReliablePlan>>,
     #[cfg(target_os="linux")]
     shared_state:scatter::SharedStateCache,
+    #[cfg(target_os="linux")]
+    packing:[PackingHistory;8],
     #[cfg(target_os="linux")]
     grouped_scratch:scatter::ScatterGroups,
     #[cfg(target_os="linux")]
@@ -3321,6 +3374,10 @@ fn local_compact_limit(ports:usize,width:usize,inline:bool)->usize{
 }
 /// UDP GSO allows at most 64 segments (and 64 KB) per message.
 const MAX_SEGS: usize = 40;
+// Only contiguous inline reliable snapshots can opt into 46. Keep the
+// scatter plan's stack arrays, async senders and queued ABI unchanged.
+const WIRE_SEGS:usize=46;
+const _:()=assert!(WIRE_SEGS*DGRAM_MAX<=65507);
 
 #[inline]
 fn batch_would_exceed(count:usize,queued:usize,next:usize,budget:usize)->bool{
@@ -3483,7 +3540,7 @@ impl Tx {
         if options.size_classes{
             let cap=buf.capacity();
             if options.inline_local_pool&&cap%DGRAM_MAX==0&&
-                (DGRAM_MAX..=MAX_SEGS*DGRAM_MAX).contains(&cap)&&async_senders()==0{
+                (DGRAM_MAX..=WIRE_SEGS*DGRAM_MAX).contains(&cap)&&async_senders()==0{
                 self.sizes.give_wire(buf);
             }else{self.sizes.give(buf);}
         }else if self.pool.len()<256{self.pool.push(buf);}
@@ -3569,6 +3626,16 @@ impl Tx {
         self.empty_batches.pop().unwrap_or_else(||Vec::with_capacity(BATCH))
     }
     fn push(&mut self, sock: usize, out: Out, stats: &NetStats) {
+        self.push_one(sock,out,stats);
+        #[cfg(target_os="linux")]
+        if let Some(p)=self.pending.get_mut(sock){
+            if !p.trains.is_empty(){
+                p.visits+=1;
+                if p.visits>=tuning().ready_group {self.drain_port(sock,stats);}
+            }
+        }
+    }
+    fn push_one(&mut self, sock: usize, out: Out, stats: &NetStats) {
         debug_assert_eq!(sock,out.socket_index());
         let cfg=tuning();
         if self.queues.len() <= sock {
@@ -3736,7 +3803,29 @@ impl Tx {
         }
         self.queues[sock] = q;
     }
+    fn drain_port(&mut self,sock:usize,stats:&NetStats){
+        self.flush_one(sock,stats);
+        #[cfg(target_os="linux")]
+        if self.pending.get(sock).is_some_and(|p|!p.trains.is_empty()){
+            let mut pending=std::mem::take(&mut self.pending[sock]);
+            // Every preceding group has now completed synchronously.
+            // The receipt guard in walk_inline rejects an incomplete
+            // prefix, including partial fallback to plain datagrams.
+            while !pending.trains.is_empty(){
+                pending.round(sock,tuning().reliable_gso,|out|self.push_one(sock,out,stats));
+                self.flush_one(sock,stats);
+            }
+            pending.visits=0;
+            pending.bytes=0;
+            self.pending[sock]=pending;
+        }
+    }
     fn flush_all(&mut self, stats: &NetStats) {
+        // Auto-flush can clear dirty even when a later group is owed.
+        #[cfg(target_os="linux")]
+        for sock in 0..self.pending.len(){
+            if !self.pending[sock].trains.is_empty(){self.drain_port(sock,stats);}
+        }
         if tuning().dirty_flush&&self.queues.len()<=64{
             debug_assert_eq!(self.dirty.0,self.queues.iter().enumerate()
                 .filter(|(_,q)|!q.is_empty()).fold(0u64,|mask,(i,_)|mask|(1u64<<i)));
@@ -3774,12 +3863,12 @@ impl Tx {
 /// Flush only the current producer. Affine broadcast calls this on each
 /// actual Rayon worker before the joined fan-out completes.
 pub(crate) fn flush_current_port(port:usize,stats:&NetStats) {
-    // The port-phase fanout assigns one exclusive producer to each socket.
-    // Flush before taking another port; no asynchronous owner transfer.
+    // The queued pipeline has one producer per socket. Synchronous range
+    // jobs own disjoint viewers and flush only their thread-local batch.
     debug_assert_eq!(async_senders(),0);
     #[cfg(target_os="linux")]
     if port_queue::active(){port_queue::flush(port);return}
-    TX.with(|tx|tx.borrow_mut().flush_one(port,stats));
+    TX.with(|tx|tx.borrow_mut().drain_port(port,stats));
 }
 pub(crate) fn flush_current_worker(stats:&NetStats) {
     TX.with(|tx|tx.borrow_mut().flush_all(stats));
@@ -3812,9 +3901,9 @@ pub(crate) fn finish_affine_tick(stats:&NetStats) {
 /// Send what's batched on every fan-out worker (call after the fan-out).
 /// The calling thread too: a small fan-out (a few players) runs on it, not on
 /// the pool, and its batch would otherwise wait until BATCH clients piled up.
-pub fn flush_workers(stats: &NetStats) {
-    TX.with(|tx| tx.borrow_mut().flush_all(stats));
-    rayon::broadcast(|_| TX.with(|tx| tx.borrow_mut().flush_all(stats)));
+pub fn flush_workers(finish:impl Fn()+Sync) {
+    finish();
+    rayon::broadcast(|_| finish());
     end_fanout_barrier();
 }
 
@@ -3848,7 +3937,7 @@ fn walk_inline(q:&[Out],mut submit:impl FnMut(&[Out])->(usize,usize))->(usize,us
             if *k<f.aux{
                 while end<limit&&matches!(&q[end].receipt,Some(Receipt::Group(b,j))
                     if Arc::ptr_eq(f,b)&&*j==*k+end-i&&*j<f.aux){end+=1;}
-            }else if *k==0&&f.total==q[i].segment_count(){
+            }else if f.aux==0{
                 end=independent_end(q,end,limit);
             }
         }else{
@@ -3863,8 +3952,10 @@ fn walk_inline(q:&[Out],mut submit:impl FnMut(&[Out])->(usize,usize))->(usize,us
 fn independent_end(q:&[Out],mut end:usize,limit:usize)->usize{
     while end<limit{
         if let Some(Receipt::Group(f,k))=&q[end].receipt{
-            if *k!=0||f.aux!=0||f.total!=q[end].segment_count()||
-                f.accepted.load(Ordering::Acquire)!=0{break}
+            // Two nonempty ranges of the same flight cannot both start
+            // at its current accepted offset. Other flights can share
+            // a syscall, even when their own offsets are nonzero.
+            if f.aux!=0||f.accepted.load(Ordering::Acquire)!=*k{break}
         }
         end+=1;
     }
@@ -3877,6 +3968,23 @@ thread_local!{
     // already uses the standard stride and accounts plain sends directly.
     static WIDENED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
 }
+
+// Read once per worker at the tick barrier. Includes automatic byte and
+// width flushes which are invisible to the final port-drain timer.
+#[derive(Default,Clone,Copy)]
+pub(crate) struct InlineMeter{
+    pub(crate) sizes:[u64;3],pub(crate) deferred:u64,pub(crate) calls:u64,
+    pub(crate) requested:u64,pub(crate) accepted:u64,pub(crate) ns:u64,
+}
+impl InlineMeter{
+    pub(crate) fn merge(&mut self,b:Self){
+        for (n,v) in self.sizes.iter_mut().zip(b.sizes){*n+=v;}
+        self.deferred+=b.deferred;self.calls+=b.calls;self.requested+=b.requested;
+        self.accepted+=b.accepted;self.ns+=b.ns;
+    }
+}
+thread_local!{static INLINE_METER:std::cell::Cell<InlineMeter>=Default::default();}
+pub(crate) fn take_inline_meter()->InlineMeter{INLINE_METER.with(std::cell::Cell::take)}
 #[cfg(target_os="linux")]
 fn unsupported_gso(errno:i32,segments:usize)->bool{
     segments>1&&matches!(errno,libc::EINVAL|libc::EMSGSIZE|libc::EOPNOTSUPP|libc::ENOPROTOOPT)
@@ -4338,6 +4446,7 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
     let mut retries=0;
     while done < q.len() {
         let requested=q.len()-done;
+        let began=Instant::now();
         // SAFETY: every descriptor in this slice is initialized and points
         // to live address, iovec, optional ancillary data and packet storage.
         // sendmmsg is synchronous; it cannot retain these pointers.
@@ -4345,9 +4454,14 @@ fn submit_descriptors<const MIXED:bool,T:AsRef<Out>,const REARM:bool>(
             libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr().add(done).cast(),
                 requested as u32, 0)
         };
+        let error=(r<0).then(std::io::Error::last_os_error);
+        let ns=began.elapsed().as_nanos() as u64;
+        INLINE_METER.with(|m|{
+            let mut v=m.get();v.calls+=1;v.ns+=ns;
+            v.requested+=requested as u64;v.accepted+=r.max(0) as u64;m.set(v);
+        });
         if r <= 0 {
-            if r<0 {
-                let err=std::io::Error::last_os_error();
+            if let Some(err)=error {
                 port_queue::attempt(q[done].as_ref().socket_index(),requested,
                     Err(err.raw_os_error().unwrap_or(libc::EIO)));
                 if err.kind()==ErrorKind::Interrupted&&retries<4{retries+=1;continue;}
@@ -4452,6 +4566,109 @@ mod send_batch_tests {
     }
 
     #[test]
+    #[ignore = "uses the process-wide socket table, run in a separate test invocation"]
+    fn oversized_inline_loopback(){
+        SOCKETS.set(vec![UdpSocket::bind("127.0.0.1:0").unwrap()]).unwrap();
+        let stats=NetStats::default();
+        let mut clients=Vec::new();
+        let mut total=0;
+        // Cross the per-socket byte ceiling. Some snapshots fit in a
+        // single 46-segment descriptor while the others require two.
+        for i in 0..40u8{
+            let socket=UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut s=delivery_tests::session();
+            let session=Arc::get_mut(&mut s).unwrap();
+            session.addr=socket.local_addr().unwrap();
+            #[cfg(feature="udp-native-address")]
+            {session.native_addr=NativeAddress::new(session.addr);}
+            let segments=41+i as usize%16;
+            let mut snapshot=vec![i;segments*DGRAM_MAX-19];
+            for (j,packet) in snapshot.chunks_mut(DGRAM_MAX).enumerate(){packet[0]=j as u8;}
+            let mut storage=Lease::default();
+            assert!(storage.grow(snapshot.capacity()+512));
+            total+=Prepared{snapshot,segments,aux:Vec::new(),sequences:SequenceIndex::default()}
+                .send(&s,33,false,&stats,storage);
+            clients.push((s,socket,segments,i));
+        }
+        flush_current_worker(&stats);
+        let meter=take_inline_meter();
+        let mut received=0;
+        let mut packet=[0;DGRAM_MAX];
+        for (s,socket,segments,id) in clients{
+            assert_eq!(s.snapshot.load(Ordering::Acquire),33);
+            for j in 0..segments{
+                let n=socket.recv(&mut packet).unwrap();
+                assert_eq!(n,if j+1==segments{DGRAM_MAX-19}else{DGRAM_MAX});
+                assert_eq!(packet[0],j as u8);
+                assert!(packet[1..n].iter().all(|&x|x==id));
+                received+=n as u64;
+            }
+            socket.set_nonblocking(true).unwrap();
+            assert_eq!(socket.recv(&mut packet).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        }
+        assert_eq!(total,received);
+        assert_eq!(meter.sizes,[0,18,22]);
+        assert_eq!(meter.deferred,if tuning().ready_group==0{0}else{
+            (0..40).filter(|i|41+i%16>tuning().reliable_gso).count() as u64
+        });
+        eprintln!("loopback bytes={received} sendmmsg={} descriptors={} deferred={}",
+            meter.calls,meter.accepted,meter.deferred);
+    }
+
+    #[test]
+    fn ready_groups_mix_clients_only_after_their_own_accepted_prefix(){
+        let addr=test_send_address("127.0.0.1:7000".parse().unwrap());
+        for limit in [40,46]{
+            for failure in [None,Some(0),Some(1),Some(2)]{
+                let sessions:Vec<_>=(0..4).map(|_|delivery_tests::session()).collect();
+                let mut pending=Continuations::default();
+                let mut queue=Vec::new();
+                for (i,s) in sessions.iter().enumerate(){
+                    let total=2*limit+1+i;
+                    let mut t=Train{addr,bytes:Arc::new(vec![i as u8;total*DGRAM_MAX-17]),
+                        receipt:flight(s,12,0,total,SequenceIndex::default()),next:0};
+                    queue.push(t.take(0,limit));
+                    pending.trains.push(t);
+                }
+                let mut lost=0;
+                for pass in 0..3{
+                    let mut calls=0;
+                    let (drops,_)=walk_inline(&queue,|q|{
+                        calls+=1;
+                        let mut rejected=0;
+                        for out in q{
+                            let i=out.buf.bytes()[0] as usize;
+                            let Some(Receipt::Group(f,start))=&out.receipt else{panic!()};
+                            assert_eq!(*start,pass*limit);
+                            assert!(Arc::ptr_eq(&f.session,&sessions[i]));
+                            assert_eq!(out.segment_count(),if pass<2{limit}else{i+1});
+                            if i==1&&failure==Some(pass){
+                                // A partial plain fallback must block all later groups.
+                                out.receipt.as_ref().unwrap().accept(0,1);
+                                rejected+=out.segment_count()-1;
+                            }else{
+                                assert!(i!=1||failure.is_none_or(|fail|pass<fail));
+                                out.accepted();
+                            }
+                        }
+                        (rejected,0)
+                    });
+                    lost+=drops;
+                    assert_eq!(calls,if failure.is_some_and(|i|i<pass){2}else{1});
+                    queue.clear();
+                    pending.round(0,limit,|out|queue.push(out));
+                }
+                assert!(pending.trains.is_empty()&&queue.is_empty());
+                assert_eq!(lost,failure.map_or(0,|f|(2-f)*limit+1));
+                for (i,s) in sessions.iter().enumerate(){
+                    assert_eq!(s.snapshot.load(Ordering::Acquire),if i==1&&failure.is_some(){0}else{12});
+                }
+            }
+        }
+    }
+
+    #[test]
     fn flight_failure_is_local_at_every_descriptor_boundary(){
         let addr=test_send_address("127.0.0.1:7000".parse().unwrap());
         for rows in [4201usize,20000]{
@@ -4470,7 +4687,7 @@ mod send_batch_tests {
                         let mut dropped=0;
                         for row in batch{
                             if let Some(Receipt::Group(_,pos))=&row.receipt{
-                                assert_eq!(batch.len(),1);
+                                assert_eq!(batch.iter().filter(|r|matches!(r.receipt,Some(Receipt::Group(..)))).count(),1);
                                 if *pos==fail*MAX_SEGS{dropped+=row.segment_count();continue}
                                 accepted.push(*pos);
                                 row.accepted();
@@ -5510,6 +5727,49 @@ pub(crate) fn prepare_queued_snapshot(records:&mut crate::view::WireRows)->Optio
     None
 }
 
+// Learn separately for ordinary scatter and fragmented selections on
+// each worker. Probe in bursts: two-hit admission needs adjacent samples.
+// The cache decision never disqualifies an otherwise usable scatter plan.
+#[cfg(target_os="linux")]
+#[derive(Default)]
+struct PackingHistory{ attempts:u8, hits:u8, skip:u8 }
+#[cfg(target_os="linux")]
+impl PackingHistory{
+    fn admit(&mut self)->bool{
+        if self.skip==0{return true;}
+        self.skip-=1;
+        false
+    }
+    fn observe(&mut self,ready:bool){
+        self.attempts+=1;
+        self.hits+=u8::from(ready);
+        if self.attempts==32{
+            if self.hits<4{self.skip=96;}
+            self.attempts=0;
+            self.hits=0;
+        }
+    }
+}
+#[cfg(target_os="linux")]
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct PackingChoice{direct:bool,shared:bool,feedback:Option<usize>}
+#[cfg(target_os="linux")]
+fn packing_choice(runs:usize,peak:usize,can_share:bool,
+                  admit:impl FnOnce(usize)->bool)->PackingChoice{
+    let direct=PackingChoice{direct:true,shared:false,feedback:None};
+    if peak>scatter::shared_state::MAX_SPANS{return direct;}
+    let scatter=runs<=scatter::MAX_RUNS;
+    let long=runs>scatter::shared_state::MAX_REPEAT_RUNS;
+    let shape=if runs<=8{0}else if scatter{1}else if !long{2}else{3};
+    let bucket=shape+4*usize::from(peak>24);
+    if !can_share||!admit(bucket){
+        return PackingChoice{direct:!scatter,shared:false,feedback:None};
+    }
+    // Expansion has value only when the exact repeat/memo lookup can use
+    // it. Larger shapes build keys straight from spans and masks.
+    PackingChoice{direct:long,shared:true,feedback:Some(bucket)}
+}
+
 /// The survey leaves the reusable range list empty. Preserve an existing
 /// list from the other visibility modes, which can also provide a selection.
 #[inline]
@@ -5523,6 +5783,36 @@ fn prepare_state_runs<'a>(
     if direct { return Some(items); }
     crate::view::StateSelection::expand(items, runs);
     None
+}
+
+#[cfg(all(test,target_os="linux"))]
+#[test]
+fn fragmented_packing_respects_exact_limits_and_recovers(){
+    let mut history=PackingHistory::default();
+    let ordinary=packing_choice(32,32,true,|_|false);
+    assert!(!ordinary.direct&&!ordinary.shared);
+    assert!(packing_choice(32,32,true,|_|true).shared);
+    let narrow=packing_choice(4,4,true,|_|true).feedback;
+    let wide=packing_choice(26,4,true,|_|true).feedback;
+    assert_ne!(narrow,wide);
+    assert_ne!(wide,packing_choice(33,4,true,|_|true).feedback);
+    assert!(!packing_choice(33,12,true,|_|true).direct);
+    assert!(packing_choice(129,53,true,|_|true).shared);
+    for peak in [54,105]{
+        let over=packing_choice(200,peak,true,|_|panic!());
+        assert!(over.direct&&!over.shared);
+    }
+    for _ in 0..32{assert!(history.admit());history.observe(false);}
+    for _ in 0..96{
+        let cold=packing_choice(40,10,true,|_|history.admit());
+        assert!(cold.direct&&!cold.shared);
+    }
+    for _ in 0..32{assert!(history.admit());history.observe(true);}
+    assert!(history.admit());
+    let mut stats=crate::view::SelectionStats::default();
+    for i in 0..105{stats.push_span(i*2,i*2+1,STATE_RECORDS_PER_DGRAM);}
+    assert_eq!(stats.max_runs_per_frame(),105);
+    assert!(!packing_choice(stats.run_count(),stats.max_runs_per_frame(),true,|_|panic!()).shared);
 }
 
 #[test]
@@ -5568,7 +5858,7 @@ pub(crate) fn send_tick(
     records: &[[u8; 13]],
     runs: &mut Vec<std::ops::Range<usize>>,
     selection:Option<&[crate::view::StateSelection]>,
-    selection_direct:bool,
+    selection_stats:&crate::view::SelectionStats,
     state_count_hint:Option<usize>,
     queued_snapshot:Option<&Arc<Vec<[u8;13]>>>,
     common_prefix:Option<crate::view::CommonPrefix<'_>>,
@@ -5782,7 +6072,30 @@ pub(crate) fn send_tick(
     // Smaller snapshots cannot enter any scatter plan. Keep their
     // original masks all the way to the contiguous packer too.
     #[cfg(target_os="linux")]
-    let selection_direct=selection_direct||state_count<scatter::MIN_RECORDS;
+    let share_enabled=options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL;
+    #[cfg(target_os="linux")]
+    let choice=if selection.is_some()&&runs.is_empty()&&common_prefix.is_none(){
+        if state_count<scatter::MIN_RECORDS{
+            PackingChoice{direct:true,shared:false,feedback:None}
+        }else if selection_stats.max_runs_per_frame()>scatter::shared_state::MAX_SPANS{
+            // Also reject over-capacity keys before a multi-group attempt.
+            traffic.cache_bypass=u16::from(share_enabled);
+            PackingChoice{direct:true,shared:false,feedback:None}
+        }else if state_count>(MAX_SEGS-1)*STATE_RECORDS_PER_DGRAM&&
+            scatter::Layout::for_count(state_count,unrel).is_none(){
+            // Oversized snapshots retain the multi-group scatter path.
+            PackingChoice{direct:!options.grouped_scatter||queued_snapshot.is_none(),shared:false,feedback:None}
+        }else{
+            let choice=packing_choice(selection_stats.run_count(),selection_stats.max_runs_per_frame(),
+                share_enabled,|bucket|TX.with(|tx|tx.borrow_mut().packing[bucket].admit()));
+            traffic.cache_bypass=u16::from(share_enabled&&!choice.shared);
+            choice
+        }
+    }else{PackingChoice{direct:false,shared:share_enabled,feedback:None}};
+    #[cfg(target_os="linux")]
+    let selection_direct=choice.direct;
+    #[cfg(not(target_os="linux"))]
+    let selection_direct={let _=selection_stats;true};
     let direct_selection=prepare_state_runs(runs,selection,selection_direct);
     let runs=runs.as_slice();
     #[cfg(target_os="linux")]
@@ -5810,8 +6123,10 @@ pub(crate) fn send_tick(
                         for group in groups.groups(){
                             let runs=group.runs();
                             let count=group.suffix_rows();
-                            let body=if count!=0&&options.shared_state==scatter::SharedStateMode::Scatter&&
-                                tx.shared_state.prepare(records,runs,tick,count){
+                            let probe=count!=0&&options.shared_state==scatter::SharedStateMode::Scatter;
+                            traffic.cache_attempts+=u16::from(probe);
+                            let body=if probe&&tx.shared_state.prepare(records,runs,tick,count){
+                                traffic.cache_ready+=1;
                                 tx.shared_state.plan_source(runs,count,
                                     inline_bodies.then_some(&mut tx.inline_sources.bodies))
                             }else{None};
@@ -5851,15 +6166,19 @@ pub(crate) fn send_tick(
         }
     }}
     #[cfg(target_os="linux")]
-    if options.shared_state!=scatter::SharedStateMode::Off&&unrel.len()<=scatter::QUEUED_TAIL{
+    if choice.shared{
         if let Some(layout)=scatter::Layout::optimized_for_count(state_count,unrel){
             let prepare_start = sampled.then(Instant::now);
             let ready = TX.with(|tx|{
                 let mut tx=tx.borrow_mut();
-                if let Some(selection)=direct_selection{
+                let ready=if let Some(selection)=direct_selection{
                     tx.shared_state.prepare_selection(records,selection,tick,state_count)
-                }else{tx.shared_state.prepare(records,runs,tick,state_count)}
+                }else{tx.shared_state.prepare(records,runs,tick,state_count)};
+                if let Some(bucket)=choice.feedback{tx.packing[bucket].observe(ready);}
+                ready
             });
+            traffic.cache_attempts+=1;
+            traffic.cache_ready+=u16::from(ready);
             if sampled {
                 let prepare_ns = prepare_start.unwrap().elapsed().as_nanos();
                 let (hits,blocks,private_so_far,memo_hit,frame_reused,frame_allocated,frame_free) = TX.with(|tx| {
@@ -6339,6 +6658,21 @@ mod packing_tests {
     }
 
     #[test]
+    fn early_ack_is_diagnostic_only_and_does_not_credit_future_sends(){
+        let m=ReliableMailbox::new();
+        m.publish_next(4,true);
+        m.acknowledge_mode(7,true,true);
+        assert_eq!(m.rx.peer_ack.load(Ordering::Acquire),4);
+        assert!(!m.clamped(3)&&m.clamped(4)&&m.clamped(6)&&!m.clamped(7));
+        m.publish_next(7,true);
+        assert_eq!(m.rx.peer_ack.load(Ordering::Acquire),4);
+        m.acknowledge_mode(6,true,true);
+        assert_eq!(m.rx.peer_ack.load(Ordering::Acquire),6);
+        m.acknowledge_mode(11,true,true);
+        assert!(!m.clamped(6)&&m.clamped(7)&&!m.clamped(11));
+    }
+
+    #[test]
     fn reliable_layout_keeps_writer_frontiers_separate_when_enabled(){
         let m=ReliableMailbox::new();
         let rx=&m.rx as *const RxFrontier as usize;
@@ -6348,7 +6682,8 @@ mod packing_tests {
             assert!(tx-rx>=64);
             assert!(std::mem::align_of::<Session>()>=64);
         }else{
-            assert_eq!(std::mem::size_of::<ReliableMailbox>(),3*std::mem::size_of::<AtomicU32>());
+            assert_eq!(tx-rx,std::mem::size_of::<RxFrontier>());
+            assert!(std::mem::size_of::<ReliableMailbox>()<=24);
         }
         #[cfg(feature="udp-queue-soa")]
         assert_eq!(std::mem::size_of::<RelMeta>(),8);
@@ -7097,8 +7432,8 @@ mod packing_tests {
     #[test]
     fn exact_packet_reuse_is_bounded_and_shares_the_worker_budget(){
         let mut pool=SizePool::default();
-        assert!(pool.take_wire(0).is_none()&&pool.take_wire(MAX_SEGS+1).is_none());
-        for n in 1..=MAX_SEGS{
+        assert!(pool.take_wire(0).is_none()&&pool.take_wire(WIRE_SEGS+1).is_none());
+        for n in 1..=WIRE_SEGS{
             let mut packet=vec![123;n*DGRAM_MAX];
             packet.truncate(17);
             let ptr=packet.as_ptr();
@@ -7110,7 +7445,7 @@ mod packing_tests {
             assert_eq!(borrowed.capacity(),n*DGRAM_MAX);
             assert_eq!(pool.bytes,0);
         }
-        for n in 1..=MAX_SEGS{
+        for n in 1..=WIRE_SEGS{
             let slots=if n==1{16*BATCH}else{CLASS_LIMIT};
             for _ in 0..=slots{pool.give_wire(Vec::with_capacity(n*DGRAM_MAX));}
             assert!(pool.wire[n-1].len()<=slots);
@@ -7119,7 +7454,7 @@ mod packing_tests {
         assert!(pool.bytes<=LOCAL_CLASS_BUDGET/2);
         for _ in 0..CLASS_LIMIT{pool.give(Vec::with_capacity(1<<CLASS_MAX_LOG));}
         assert!(pool.bytes<=LOCAL_CLASS_BUDGET);
-        for n in 1..=MAX_SEGS{
+        for n in 1..=WIRE_SEGS{
             while let Some(buf)=pool.take_wire(n){assert_eq!(buf.capacity(),n*DGRAM_MAX);}
         }
         assert_eq!(pool.bytes,pool.bins.iter().flatten().map(Vec::capacity).sum::<usize>());

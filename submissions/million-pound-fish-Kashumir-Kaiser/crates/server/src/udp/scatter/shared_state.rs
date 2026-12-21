@@ -19,10 +19,11 @@ impl Default for PartialScatter {
     }
 }
 
-// A 105-row STATE frame can contain at most 53 disjoint selected spans.
-const MAX_SPANS:usize=53;
+// Storage budget, not a geometric bound: 105 selected rows can come
+// from 105 disjoint source spans. Over-budget frames use direct packing.
+pub(in crate::udp) const MAX_SPANS:usize=53;
 const BODY_CAP:usize=DGRAM_MAX-DATA_HDR;
-const MAX_REPEAT_RUNS:usize=128;
+pub(in crate::udp) const MAX_REPEAT_RUNS:usize=128;
 const MEMO_SLOTS:usize=256;
 const MAX_RECYCLED_FRAMES:usize=BLOCK_SLOTS;
 const MAX_RECYCLED_BODIES:usize=MAX_NEW_PLANS;

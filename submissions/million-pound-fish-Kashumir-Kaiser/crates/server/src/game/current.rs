@@ -25,8 +25,17 @@ const OFFSHORE_SAMPLES: usize = 16;
 struct Offshore {
     sites: [Vec<(u16,u16)>;3],
     rng: tide::rng::SplitMix64,
+    clear_route:bool,
 }
 impl Offshore {
+    // A 50-unit pad half-width, 300-unit arrival spread, 150-unit view
+    // and the launch jitter. This rectangle only breaks density ties.
+    fn approach(x:u16,y:u16)->bool{
+        (1625-502..=7625+502).contains(&x)&&y.abs_diff(4775)<=502
+    }
+    fn score(&self,near:u64,far:u64,x:u16,y:u16)->(u64,u64,bool){
+        (4*near+far,near,self.clear_route&&Self::approach(x,y))
+    }
     fn new(seed: u64, map: &TerrainMap) -> Self {
         let mut sites: [Vec<(u16,u16)>;3] = Default::default();
         // Cell centers keep the entire launch jitter within open water.
@@ -45,7 +54,10 @@ impl Offshore {
                 }
             }
         }
-        Self {sites, rng:tide::rng::SplitMix64(seed^0x4f46_4653_484f_5245)}
+        let clear_route=match std::env::var("TIDE_SPAWN_CLEAR_ROUTE").as_deref().unwrap_or("off"){
+            "on"=>true,"off"=>false,v=>panic!("unknown TIDE_SPAWN_CLEAR_ROUTE={v}"),
+        };
+        Self {sites,clear_route,rng:tide::rng::SplitMix64(seed^0x4f46_4653_484f_5245)}
     }
 }
 // Each row has 13 words for 400 cells plus a zero sentinel. A spawn
@@ -155,6 +167,8 @@ pub(super) struct Current {
     pub(super) input_events:usize,
     pub(super) input_us:u64,
     late_peak:[u64;4],
+    // Require one on-time rotation before probing another route.
+    recovery_ticks:u8,
     pub(super) preview:Option<(f64,f64)>,
     diagnostics:bool,
     fan_us:u64,
@@ -193,7 +207,7 @@ impl Current {
             prior_hot:Vec::with_capacity(256),heavy:Vec::with_capacity(3000),
             boxes:Vec::with_capacity(24000),durations:[0;4],inline_baseline:[0;4],
             trial_load:Default::default(),last_load:Default::default(),inline:Default::default(),
-            input_events:0,input_us:0,late_peak:[0;4],preview:None,
+            input_events:0,input_us:0,late_peak:[0;4],recovery_ticks:0,preview:None,
             diagnostics:std::env::var("TIDE_FANOUT_COUNTERS").as_deref()==Ok("1"),fan_us:0,
             demand:[0;4],sent:[[0;4];16],service_debt:[0;2],cumulative:[0;3],
             port_debt:[[0;2];16],port_peak:[[0;2];16],port_blocked:false,pressure_ticks:0,
@@ -247,17 +261,17 @@ impl Current {
             // Sample with replacement. A crowded point can lose every
             // draw instead of being compulsory at the end of a deck.
             let size=self.offshore.sites[k].len() as u32;
-            let mut best=(u64::MAX,u64::MAX,0u16,0u16);
+            let mut best=((u64::MAX,u64::MAX,true),0u16,0u16);
             for _ in 0..OFFSHORE_SAMPLES {
                 let i=self.offshore.rng.below(size) as usize;
                 let (x,y)=self.offshore.sites[k][i];
                 let (near,far)=self.neighbors(x as f32,y as f32);
-                let score=(4*near+far,near);
-                if score<(best.0,best.1){best=(score.0,score.1,x,y);}
-                if score.0==0{break;}
+                let score=self.offshore.score(near,far,x,y);
+                if score<best.0{best=(score,x,y);}
+                if score==(0,0,false){break;}
             }
             let mut jitter=||self.offshore.rng.below(65536) as f32*(3./65535.)-1.5;
-            return (best.2 as f32+jitter(),best.3 as f32+jitter());
+            return (best.1 as f32+jitter(),best.2 as f32+jitter());
         }
         let size=self.choices[k].len();
         if size==0{return crate::harbor::spawn(0)}
@@ -310,13 +324,18 @@ impl Current {
         if !self.enabled{return n}
         if self.profile==Profile::Normal{return n.min(6)}
         if n!=8||self.port_blocked||self.input_us>5000{return n}
-        // Hold eight on an abrupt surge. A sustained CPU overrun alone
-        // must not permanently suppress the other worker count.
-        if (self.surge||self.overrun)&&self.pressure_ticks<=4{return n}
         let phase=tick as usize%4;
         let six=self.inline[0][phase];
         let eight=self.inline[1][phase];
         let fresh=|s:Observation|s.us!=0&&tick.wrapping_sub(s.tick)<=32;
+        if self.recovery_ticks!=0{
+            // Ignore the probe clock while paying down a start delay.
+            // Do not discard a known winner just because its alternative
+            // expires while no speculative measurements are allowed.
+            let comparable=|s:Observation|fresh(s)&&s.similar(self.last_load[phase]);
+            return if comparable(six)&&(!comparable(eight)||six.us<eight.us){6}else{8}
+        }
+        if (self.surge||self.overrun)&&self.pressure_ticks<=4{return n}
         let probe=(tick/4)%4==tick%4;
         let wins=six.similar(eight)&&six.similar(self.last_load[phase])
             &&(six.us as u128)*100<(eight.us as u128)*96;
@@ -344,6 +363,7 @@ impl Current {
         if !self.enabled||self.crowded||self.port_blocked||self.input_us>5000||
             !matches!(self.profile,Profile::Burst|Profile::Recovery){return Admission::Inline}
         let t=&self.trials;
+        if self.recovery_ticks!=0{return Admission::Inline}
         if t.active.is_some_and(|a|tick.wrapping_sub(a)<t.length){return Admission::Continue}
         let seen=t.sweep.is_some_and(|a|tick.wrapping_sub(a)<4)&&t.rejected&(1<<(tick%4))!=0;
         if !seen&&t.cooldown.is_none_or(|a|tick.wrapping_sub(a)>=TRIAL_INTERVAL)
@@ -575,6 +595,9 @@ impl Current {
         if phase==0{self.preview=None;}
         let idx=(tick%4) as usize;
         self.late_peak[idx]=delay;
+        // A short timer wakeup slip is normal even on an idle machine.
+        self.recovery_ticks=if self.overrun||delay>=1000{4}
+            else{self.recovery_ticks.saturating_sub(1)};
         self.pressure_ticks=if self.surge||self.overrun{self.pressure_ticks.saturating_add(1)}else{0};
         let scheduled=tick>=1200&&phase<700;
         // The first 700 ticks after relocation force Burst regardless of
@@ -744,6 +767,29 @@ mod tests{
         assert_eq!(s.neighbors(1000.,1000.),(2,2));
         assert_eq!(s.neighbors(998.5,1000.),(2,2));
         s.remove(0);assert_eq!(s.neighbors(1000.,1000.),(1,2));
+    }
+    #[test]
+    fn travel_route_only_breaks_equal_density_above_the_launch_threshold(){
+        let mut a=Current::new(42,&TerrainMap::open());
+        let mut b=Current::new(42,&TerrainMap::open());
+        a.offshore.clear_route=true;b.offshore.clear_route=false;
+        for x in [1123,1625,4625,7625,8127]{
+            for y in [4273,4775,5277]{
+                assert!(a.offshore.score(0,0,x,y)>a.offshore.score(0,0,x,5500));
+                assert!(a.offshore.score(0,0,x,y)<a.offshore.score(0,1,x,5500));
+                assert_eq!(b.offshore.score(0,0,x,y),b.offshore.score(0,0,x,5500));
+            }
+        }
+        for n in [0,4999]{assert_eq!(a.spawn(4625.,n),b.spawn(4625.,n));}
+        for x in [1625.,4625.,7625.]{
+            let inside=|s:&mut Current|(0..500).filter(|_|{
+                let (x,y)=s.spawn(x,5000);
+                Offshore::approach(x as u16,y as u16)
+            }).count();
+            assert_eq!(inside(&mut a),0);
+            assert!(inside(&mut b)>0);
+        }
+        assert_eq!(a.spawn(4625.,4999),b.spawn(4625.,4999));
     }
     #[test]
     fn launch_5001_is_offshore_and_drain_resumes_the_same_deck() {
@@ -992,6 +1038,24 @@ mod tests{
             assert_eq!((lo,hi,crossing),(79600,79600,80000));
             for i in 0..400{s.remove(i);}
         }
+    }
+    #[test]
+    fn backlog_uses_measured_workers_and_resumes_after_one_clear_cycle(){
+        let mut s=Current::new(42,&TerrainMap::open());
+        s.enabled=true;s.profile=Profile::Burst;s.crowded=true;
+        let now=std::time::Instant::now();
+        s.record_route(1212,8,40000,100000,9000,12000,false);
+        s.plan(std::iter::empty(),1216,now,1400,0.,0.);
+        assert_eq!(s.workers(8,1216),8); // scheduled cold six probe
+        assert_eq!(s.decision(1216),Admission::Inline);
+        s.record_route(1216,6,35000,100000,9000,12000,false);
+        assert_eq!(s.workers(8,1220),6);
+        s.record_route(1220,8,33000,100000,9000,12000,false);
+        assert_eq!(s.workers(8,1224),8);
+        for t in 1221..1225{s.plan(std::iter::empty(),t,now,60,0.,0.);}
+        assert_eq!(s.recovery_ticks,0);
+        s.record_route(1260,8,40000,100000,9000,12000,false);
+        assert_eq!(s.workers(8,1264),6);
     }
     #[test]
     fn burst_resamples_both_plans_and_adapts_when_the_winner_changes(){

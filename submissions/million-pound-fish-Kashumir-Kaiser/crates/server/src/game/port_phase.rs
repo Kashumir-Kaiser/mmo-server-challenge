@@ -1,6 +1,8 @@
 //! Port-owned synchronous fanout. Default jobs are whole ports.
 //! One worker processes its viewers and flushes that port before taking
-//! another job. Explicit weighted cut points fence the six-worker variant.
+//! another job. Six-worker handoffs fence port ownership. With measured
+//! stragglers, six or eight synchronous workers can claim disjoint ranges
+//! on the same socket, using independent worker-local output batches.
 //! Cost-bounded planning and whole-port stealing preserve
 //! exactly-once viewer ownership, independent of visibility membership.
 use super::{add_totals,AffineTiles,Player};
@@ -214,8 +216,58 @@ pub(super) struct SplitPlan {
     cuts:[usize;4],
     finish:u128,
 }
+struct RangeJob{
+    port:usize,
+    slots:std::ops::Range<usize>,
+    cost:u128,
+    split:bool,
+}
+fn range_target()->usize{
+    static TARGET:OnceLock<usize>=OnceLock::new();
+    *TARGET.get_or_init(||match std::env::var("TIDE_FAN_EARLY_RANGES").as_deref().unwrap_or("0").parse(){
+        Ok(n @ (0|64|80|96|128))=>n,
+        _=>panic!("TIDE_FAN_EARLY_RANGES must be 0, 64, 80, 96 or 128"),
+    })
+}
+
+// Each phase predicts its next visit, four ticks away. The totals are
+// collected by the existing demand reduction, without a second view scan.
+#[derive(Default)]
+struct Forecast{
+    tick:Option<u32>,bytes:[u64;16],ports:u16,hold:[u8;16],
+}
+impl Forecast{
+    fn observe(&mut self,tick:u32,median:u64,last:u64,ports:&[crate::udp::PortDemand;16]){
+        let fresh=self.tick==Some(tick.wrapping_sub(4));
+        self.tick=Some(tick);
+        self.ports=0;
+        let total=ports.iter().map(|p|p.pressure_bytes).sum::<u64>();
+        for (port,p) in ports.iter().enumerate(){
+            let old=std::mem::replace(&mut self.bytes[port],p.pressure_bytes);
+            let growing=fresh&&old!=0&&p.pressure_bytes>old+old/16;
+            // A busy tick alone is insufficient. Look for a climbing
+            // load, large trains, or a concentrated reliable turnover.
+            let busy=p.pressure_bytes>=4<<20&&p.pressure_bytes*20>=total;
+            let churn=p.changes>=64<<10||p.large>=4;
+            let skew=last.saturating_sub(median)>=1000;
+            let hold=&mut self.hold[port];
+            if !fresh||!busy||last<28000{*hold=0;}
+            if busy&&last>=32000&&(growing||churn&&(skew||last>=40000)){
+                *hold=4;
+            }
+            if *hold>0{self.ports|=1<<port;*hold-=1;}
+        }
+    }
+    fn mask(&self,tick:u32)->u16{
+        if self.tick==Some(tick.wrapping_sub(4)){self.ports}else{0}
+    }
+}
 #[derive(Default)]
 pub(super) struct PortPhase{
+    forecast:[Forecast;4],
+    ranges:Vec<RangeJob>,
+    lag:[u8;4],
+    range_visits:[u8;4],
     active_limit:usize,
     ports:Vec<Vec<usize>>,
     locations:Vec<Option<(usize,usize)>>,
@@ -519,6 +571,116 @@ impl PortPhase{
         }
         total
     }
+    // Compare joined worker completion times within a survey phase.
+    // A uniformly slow tick gets no extra flushes. Two observations
+    // enable eight visits, then reassess using whole ports or spatial jobs.
+    pub(super) fn finish_skew(&mut self,tick:u32,median:u64,last:u64,ranged:bool){
+        let phase=tick as usize%4;
+        if ranged{
+            self.range_visits[phase]=self.range_visits[phase].saturating_sub(1);
+            return
+        }
+        let lag=&mut self.lag[phase];
+        if median>0&&last>=30000&&last-median>=2000.max(median/8){
+            *lag+=1;
+            if *lag>=2{self.range_visits[phase]=8;*lag=0;}
+        }else{*lag=lag.saturating_sub(1);}
+    }
+    pub(super) fn forecast(&mut self,tick:u32,median:u64,last:u64,ports:&[crate::udp::PortDemand;16]){
+        if range_target()!=0{self.forecast[tick as usize%4].observe(tick,median,last,ports);}
+    }
+    // Called after choose() has ranked the live ports. The single-owner
+    // queued pipeline may never use this inline-only range scheduler.
+    pub(super) fn prepare_ranges(&mut self,players:&[Option<Player>],views:&[View],tick:u32,
+                                 already_sorted:bool,workers:usize)->bool{
+        self.prepare_ranges_for(players,views,tick,already_sorted,workers,range_target())
+    }
+    fn prepare_ranges_for(&mut self,players:&[Option<Player>],views:&[View],tick:u32,
+                            already_sorted:bool,workers:usize,target:usize)->bool{
+        let phase=tick as usize%4;
+        let predicted=if target==0{0}else{self.forecast[phase].mask(tick)};
+        let reactive=workers==8&&self.range_visits[phase]>0;
+        if (!reactive&&predicted==0)||self.registered<1024||self.ranked.len()!=16{return false;}
+        self.active_limit=workers;
+        if !already_sorted{self.resort(players,tick,true);}
+        self.ranges.clear();
+        let total=self.ranked.iter().map(|r|r.1 as u128).sum::<u128>().max(1);
+        let mut divided=false;
+        for (rank,&(port,cost)) in self.ranked.iter().enumerate(){
+            let slots=&self.ports[port];
+            let parts=if port<16&&predicted&(1u16<<port)!=0{
+                slots.len().div_ceil(target).clamp(2,32)
+            }else if reactive&&rank<4{
+                (32*cost as u128).div_ceil(total).clamp(2,8) as usize
+            }else{1}.min((slots.len()/32).max(1));
+            let work=self.weights[port][phase] as u128;
+            let mut start=0;
+            let mut assigned=0;
+            if parts>1&&work>0{
+                let mut prefix=0;
+                let mut cut=1;
+                for (i,&slot) in slots.iter().enumerate(){
+                    prefix+=views[slot].port_work_contributions()[phase] as u128;
+                    if i+1-start<32||slots.len()-i-1<32{continue;}
+                    if prefix*parts as u128>=work*cut{
+                        let end_cost=cost as u128*prefix.min(work)/work;
+                        self.ranges.push(RangeJob{port,slots:start..i+1,
+                            cost:end_cost-assigned,split:true});
+                        start=i+1;assigned=end_cost;divided=true;
+                        cut+=1;
+                        if cut==parts as u128{break}
+                    }
+                }
+            }
+            self.ranges.push(RangeJob{port,slots:start..slots.len(),
+                cost:cost as u128-assigned,split:start>0});
+            self.observed[port].store(0,Ordering::Relaxed);
+            self.elapsed_observed[port].store(0,Ordering::Relaxed);
+        }
+        self.ranges.sort_unstable_by_key(|j|(Reverse(j.cost),j.port,j.slots.start));
+        divided
+    }
+    pub(super) fn run_ranges<F,H,G>(&mut self,views:&mut[View],tick:u32,
+        process:&F,flush:&H,finish:&G)->(u64,usize)
+    where F:Fn(usize,&mut View)->(u64,usize)+Sync,H:Fn(usize)+Sync,G:Fn()+Sync{
+        assert_eq!(rayon::current_num_threads(),8);
+        #[cfg(target_os="linux")]
+        assert!(!crate::udp::port_queue::active());
+        let phase=tick as usize%4;
+        let tiles=AffineTiles::new(views);
+        let next=AtomicUsize::new(0);
+        let totals=rayon::broadcast(|ctx|{
+            let mut total=(0,0);
+            if ctx.index()>=self.active_limit{return total}
+            while let Some(job)=self.ranges.get(next.fetch_add(1,Ordering::Relaxed)){
+                let port=job.port;
+                let started=Instant::now();
+                let mut work=0u64;
+                for &slot in &self.ports[port][job.slots.clone()]{
+                    // SAFETY: join/close keep ports disjoint. prepare_ranges
+                    // partitions each port by adjacent half-open cuts. An
+                    // atomic claim owns that complete range until flush.
+                    total=add_totals(total,unsafe{tiles.visit(slot,1,process)});
+                    work=work.saturating_add(unsafe{tiles.port_cost(slot,phase)});
+                    let _=unsafe{tiles.take_port_work_delta(slot)};
+                }
+                flush(port);
+                self.observed[port].fetch_add(work,Ordering::Relaxed);
+                self.elapsed_observed[port].fetch_add(started.elapsed().as_nanos() as u64,Ordering::Relaxed);
+                self.actual_owner[port].store(if job.split{usize::MAX}else{ctx.index()},Ordering::Relaxed);
+            }
+            finish();
+            total
+        }).into_iter().fold((0,0),add_totals);
+        for &port in &self.order{
+            self.weights[port][phase]=self.observed[port].load(Ordering::Relaxed);
+            self.sampled_work[port][phase]=self.weights[port][phase];
+            self.elapsed[port][phase]=self.elapsed_observed[port].load(Ordering::Relaxed);
+            self.elapsed_tick[port][phase]=Some(tick);
+        }
+        totals
+    }
+
     pub(super) fn cap(&mut self,limit:usize){self.active_limit=limit;}
     pub(super) fn run<F,H,G>(&mut self,views:&mut[View],tick:u32,process:&F,flush_port:&H,finish:&G)->(u64,usize)
     where F:Fn(usize,&mut View)->(u64,usize)+Sync,H:Fn(usize)+Sync,G:Fn()+Sync{
@@ -746,6 +908,84 @@ mod tests{
         for (r,&p) in plan.order.iter().enumerate(){
             assert_eq!(flushed[p].load(Ordering::Relaxed),if r<4{2}else{1});
         }
+    }
+    #[test]
+    fn forecast_only_splits_the_next_matching_phase_and_recovers(){
+        let mut ports=[crate::udp::PortDemand::default();16];
+        for p in &mut ports{p.pressure_bytes=5<<20;}
+        let mut forecast=Forecast::default();
+        forecast.observe(u32::MAX-3,32000,33000,&ports);
+        assert_eq!(forecast.mask(0),0);
+        ports[13].pressure_bytes=6<<20;
+        ports[9].large=6;
+        ports[1].changes=100000;
+        forecast.observe(0,34000,36000,&ports);
+        assert_eq!(forecast.mask(4),(1<<13)|(1<<9)|(1<<1));
+        assert_eq!(forecast.mask(5),0);
+        assert_eq!(forecast.mask(8),0);
+        ports[1].changes=0;ports[9].large=0;
+        for t in [4,8,12,16]{forecast.observe(t,32000,32000,&ports);}
+        assert_eq!(forecast.mask(20),0);
+        ports[9].large=12;
+        forecast.observe(20,48000,49000,&ports);
+        assert_eq!(forecast.mask(24),1<<9);
+        forecast.observe(24,24000,25000,&ports);
+        assert_eq!(forecast.mask(28),0);
+    }
+    #[test]
+    fn skew_triggers_only_in_measured_phase_and_ranges_visit_once(){
+        use crate::game::World;
+        use crate::net::{ConnShared,Peer};
+        use std::sync::Arc;
+        use tide::map::TerrainMap;
+        let mut world=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut plan=PortPhase::default();
+        let hits:Vec<_>=(0..1600).map(|_|AtomicUsize::new(0)).collect();
+        for i in 0..hits.len(){
+            world.join((i+1) as u32,peer.clone(),format!("J{i}"));
+            plan.join(i,i%16);
+            world.views[i].record_port_work(1,if i%16==3{600}else{100});
+            plan.apply_work_deltas(1,&[(i%16,world.views[i].take_port_work_delta())]);
+        }
+        plan.finish_skew(0,51000,53000,false);
+        plan.finish_skew(1,30000,50000,false);
+        assert_eq!(plan.range_visits,[0;4]);
+        plan.finish_skew(5,31000,51000,false);
+        assert_eq!(plan.range_visits,[0,8,0,0]);
+        let sorted=plan.choose(&world.players,9,8,None).is_some();
+        assert!(plan.prepare_ranges(&world.players,&world.views,9,sorted,8));
+        assert!(plan.ranges.len()>16);
+        assert!(plan.ranges.windows(2).all(|w|w[0].cost>=w[1].cost));
+        let flushed=AtomicUsize::new(0);
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        pool.install(||{
+            let total=plan.run_ranges(&mut world.views,9,&|i,v|{
+                hits[i].fetch_add(1,Ordering::Relaxed);v.record_port_work(9,128);(1,1)
+            },&|_|{flushed.fetch_add(1,Ordering::Relaxed);},&||{});
+            assert_eq!(total,(1600,1600));
+        });
+        assert_eq!(flushed.load(Ordering::Relaxed),plan.ranges.len());
+        assert!(hits.iter().all(|n|n.load(Ordering::Relaxed)==1));
+        assert!(plan.weights.iter().all(|w|w[1]==12800));
+        for i in 0..8{plan.finish_skew(9+4*i,30000,50000,true);}
+        assert_eq!(plan.range_visits,[0;4]);
+        // All ports, including the lowest-ranked, must be eligible.
+        plan.forecast[1].tick=Some(37);plan.forecast[1].ports=u16::MAX;
+        for n in &hits{n.store(0,Ordering::Relaxed);}
+        let sorted=plan.choose(&world.players,41,6,None).is_some();
+        assert!(plan.prepare_ranges_for(&world.players,&world.views,41,sorted,6,80));
+        assert_eq!(plan.ranges.len(),32);
+        pool.install(||{
+            let total=plan.run_ranges(&mut world.views,41,&|i,v|{
+                assert!(rayon::current_thread_index().unwrap()<6);
+                hits[i].fetch_add(1,Ordering::Relaxed);
+                v.record_port_work(41,222);(1,1)
+            },&|_|{},&||{});
+            assert_eq!(total,(1600,1600));
+        });
+        assert!(hits.iter().all(|h|h.load(Ordering::Relaxed)==1));
+        assert!(plan.weights.iter().all(|w|w[1]==22200));
     }
     #[test]
     fn opposite_pairs_certify_eight_workers_without_search(){
