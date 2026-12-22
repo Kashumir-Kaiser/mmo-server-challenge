@@ -8,6 +8,11 @@ pub const ENTRY_SQ: f32 = 150.0 * 150.0;
 // preserve the original two rounded products followed by addition.
 #[inline]
 pub fn candidate_masks(xs: &[f32], ys: &[f32], px: f32, py: f32, radius_sq: f32) -> (u16, u16) {
+    nested_masks(xs,ys,px,py,radius_sq,ENTRY_SQ)
+}
+
+#[inline]
+fn nested_masks(xs:&[f32],ys:&[f32],px:f32,py:f32,radius_sq:f32,inner_sq:f32)->(u16,u16) {
     debug_assert_eq!(xs.len(), ys.len());
     debug_assert!(xs.len() <= LANES);
     let mut outer = 0u16;
@@ -19,7 +24,7 @@ pub fn candidate_masks(xs: &[f32], ys: &[f32], px: f32, py: f32, radius_sq: f32)
         if d <= radius_sq {
             let bit = 1u16 << i;
             outer |= bit;
-            if d <= ENTRY_SQ { entry |= bit; }
+            if d <= inner_sq { entry |= bit; }
         }
     }
     (outer, entry)
@@ -111,6 +116,13 @@ impl Dispatch {
     // The mask ABI is independent of the membership block boundaries.
     #[inline]
     pub fn masks_wide(self,xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32)->(u64,u64) {
+        self.nested_wide(xs,ys,px,py,r2,ENTRY_SQ)
+    }
+
+    // A full survey needs both the exact selection and its near subset.
+    // Reuse the two rounded squares for both masks, including SIMD tails.
+    #[inline]
+    pub(crate) fn nested_wide(self,xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32,inner:f32)->(u64,u64) {
         assert_eq!(xs.len(),ys.len());
         assert!(xs.len()<=WIDE_LANES);
         let n=xs.len();
@@ -119,16 +131,16 @@ impl Dispatch {
             if self.0==Kernel::Avx512&&n>=8 {
                 // SAFETY: Dispatch checked AVX512F and AVX2. The native
                 // loop loads only complete or explicitly masked vectors.
-                return unsafe{x86::wide512(xs,ys,px,py,r2)};
+                return unsafe{x86::wide512(xs,ys,px,py,r2,inner)};
             }
             if self.0!=Kernel::Scalar&&n>=8 {
                 // SAFETY: runtime AVX2 feature check and slice bounds.
-                return unsafe{x86::wide256(xs,ys,px,py,r2,self.0==Kernel::Avx2Asm)};
+                return unsafe{x86::wide256(xs,ys,px,py,r2,inner,self.0==Kernel::Avx2Asm)};
             }
         }
         let mut masks=(0u64,0u64);
         for (i,(x,y)) in xs.chunks(LANES).zip(ys.chunks(LANES)).enumerate(){
-            let (a,b)=candidate_masks(x,y,px,py,r2);
+            let (a,b)=nested_masks(x,y,px,py,r2,inner);
             masks.0|=(a as u64)<<(i*LANES);
             masks.1|=(b as u64)<<(i*LANES);
         }
@@ -149,7 +161,7 @@ impl Default for Dispatch {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{ENTRY_SQ,candidate_masks};
+    use super::{ENTRY_SQ,nested_masks};
     use std::arch::x86_64::*;
 
     // The near radius is a subset of the entry radius. In this case the
@@ -330,20 +342,20 @@ mod x86 {
     // Same arithmetic as mask8/mask256, but coordinate and radius
     // broadcasts are loop invariants rather than per-membership-block.
     #[target_feature(enable="avx2")]
-    pub unsafe fn wide256(xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32,assembly:bool)->(u64,u64) {
-        if r2<=ENTRY_SQ {
-            if assembly{wide256_inner::<true,true>(xs,ys,px,py,r2)}
-            else{wide256_inner::<true,false>(xs,ys,px,py,r2)}
-        }else if assembly{wide256_inner::<false,true>(xs,ys,px,py,r2)}
-        else{wide256_inner::<false,false>(xs,ys,px,py,r2)}
+    pub unsafe fn wide256(xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32,inner:f32,assembly:bool)->(u64,u64) {
+        if r2<=inner {
+            if assembly{wide256_inner::<true,true>(xs,ys,px,py,r2,inner)}
+            else{wide256_inner::<true,false>(xs,ys,px,py,r2,inner)}
+        }else if assembly{wide256_inner::<false,true>(xs,ys,px,py,r2,inner)}
+        else{wide256_inner::<false,false>(xs,ys,px,py,r2,inner)}
     }
     #[inline]
     #[target_feature(enable="avx2")]
     unsafe fn wide256_inner<const ONE:bool,const ASM:bool>(
-        xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32
+        xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32,inner:f32
     )->(u64,u64) {
         let vx=_mm256_set1_ps(px);let vy=_mm256_set1_ps(py);
-        let r=_mm256_set1_ps(r2);let e=_mm256_set1_ps(ENTRY_SQ);
+        let r=_mm256_set1_ps(r2);let e=_mm256_set1_ps(inner);
         let mut outer=0u64;let mut entry=0u64;let mut i=0;
         while xs.len()-i>=16 {
             let (a,b)=if ASM {
@@ -362,22 +374,22 @@ mod x86 {
         }
         // No shift by 64 and no load beyond the actual readable slice.
         if i<xs.len(){
-            let (a,b)=candidate_masks(&xs[i..],&ys[i..],px,py,r2);
+            let (a,b)=nested_masks(&xs[i..],&ys[i..],px,py,r2,inner);
             outer|=(a as u64)<<i;entry|=(b as u64)<<i;
         }
         (outer,entry)
     }
 
     #[target_feature(enable="avx512f")]
-    pub unsafe fn wide512(xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32)->(u64,u64) {
-        if r2<=ENTRY_SQ{wide512_inner::<true>(xs,ys,px,py,r2)}
-        else{wide512_inner::<false>(xs,ys,px,py,r2)}
+    pub unsafe fn wide512(xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32,inner:f32)->(u64,u64) {
+        if r2<=inner{wide512_inner::<true>(xs,ys,px,py,r2,inner)}
+        else{wide512_inner::<false>(xs,ys,px,py,r2,inner)}
     }
     #[inline]
     #[target_feature(enable="avx512f")]
-    unsafe fn wide512_inner<const ONE:bool>(xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32)->(u64,u64) {
+    unsafe fn wide512_inner<const ONE:bool>(xs:&[f32],ys:&[f32],px:f32,py:f32,r2:f32,inner:f32)->(u64,u64) {
         let vx=_mm512_set1_ps(px);let vy=_mm512_set1_ps(py);
-        let r=_mm512_set1_ps(r2);let e=_mm512_set1_ps(ENTRY_SQ);
+        let r=_mm512_set1_ps(r2);let e=_mm512_set1_ps(inner);
         let mut masks=(0u64,0u64);
         let mut i=0;
         while xs.len()-i>=16 {
@@ -398,7 +410,7 @@ mod x86 {
             let b=if ONE{a}else{_mm512_cmp_ps_mask::<_CMP_LE_OQ>(d,e)&a};
             masks.0|=(a as u64)<<i;masks.1|=(b as u64)<<i;
         }else if tail!=0{
-            let (a,b)=candidate_masks(&xs[i..],&ys[i..],px,py,r2);
+            let (a,b)=nested_masks(&xs[i..],&ys[i..],px,py,r2,inner);
             masks.0|=(a as u64)<<i;masks.1|=(b as u64)<<i;
         }
         masks
@@ -445,6 +457,10 @@ mod tests {
                         (px+d+(rng.below(9) as f32-4.)/1024.).clamp(0.,10000.)
                     }).collect::<Vec<_>>().into_boxed_slice();
                     let ys:Box<[f32]>=(0..n).map(|i|if i%8<4{py}else{(py+rng.below(401) as f32-200.).clamp(0.,10000.)}).collect::<Vec<_>>().into_boxed_slice();
+                    let full=k.masks_wide(&xs,&ys,px,py,ENTRY_SQ).0;
+                    let near=k.masks_wide(&xs,&ys,px,py,2500.).0;
+                    assert_eq!(k.nested_wide(&xs,&ys,px,py,ENTRY_SQ,2500.),(full,near),
+                        "two distances {name} n={n} case={case}");
                     for r2 in [0.,2500.,ENTRY_SQ,f32::from_bits(ENTRY_SQ.to_bits()+1),24025.]{
                         let mut expected=(0u64,0u64);
                         for (i,(x,y)) in xs.chunks(LANES).zip(ys.chunks(LANES)).enumerate(){

@@ -87,6 +87,11 @@ RESEARCH_DEFAULTS = {
     "TIDE_CURRENT": "off",
     "TIDE_SPAWN_CLEAR_ROUTE": "off",
     "TIDE_PORT_PIPELINE":"off",
+    "TIDE_FAN_PREFETCH":"off",
+    "TIDE_TX_PREDICTIVE":"off",
+    "TIDE_SURVEY_CONVERGENCE":"off",
+    "TIDE_TX_TAIL_OVERLAP":"off",
+    "TIDE_WORKER_DIAGNOSTICS":"off",
     "TIDE_FAN_PORT_ADAPTIVE": "off",
     "TIDE_FAN_EARLY_RANGES": "0",
     "TIDE_FAN_SPATIAL_PARTITION": "nearest",
@@ -143,6 +148,11 @@ MODE_VALUES = {
     "TIDE_CURRENT": {"off","on"},
     "TIDE_SPAWN_CLEAR_ROUTE": {"off","on"},
     "TIDE_PORT_PIPELINE":{"off","on"},
+    "TIDE_FAN_PREFETCH":{"off","on"},
+    "TIDE_TX_PREDICTIVE":{"off","on"},
+    "TIDE_SURVEY_CONVERGENCE":{"off","on"},
+    "TIDE_TX_TAIL_OVERLAP":{"off","on"},
+    "TIDE_WORKER_DIAGNOSTICS":{"off","on"},
     "TIDE_FAN_PORT_ADAPTIVE": {"off", "on"},
     "TIDE_FAN_EARLY_RANGES": {"0","64","80","96","128"},
     "TIDE_FAN_SPATIAL_PARTITION": {"nearest", "minimax"},
@@ -217,7 +227,11 @@ _LEGACY, LEGACY_WORKERS, LEGACY_SENDERS = load_threshold("threshold-legacy.env")
 # one-factor experiments through a saved tuning config.
 LEGACY_THRESHOLD = {**DEFAULT, **_LEGACY}
 # Keep the same worker layout, tuning and terrain for each comparison.
-BEFORE_CONVERGENCE = {**THRESHOLD, "TIDE_SURVEY_SPLIT": "off", "TIDE_TX_READY_GROUP": "0",
+BEFORE_PEAK = {**THRESHOLD, "TIDE_TX_PREDICTIVE":"off", "TIDE_SURVEY_CONVERGENCE":"off"}
+BEFORE_TAIL = {**BEFORE_PEAK, "TIDE_TX_TAIL_OVERLAP":"off", "TIDE_FAN_PREFETCH":"off",
+               "TIDE_WORKER_DIAGNOSTICS":"off"}
+TAIL_CONTROL = {**BEFORE_TAIL, "TIDE_WORKER_DIAGNOSTICS":"on"}
+BEFORE_CONVERGENCE = {**BEFORE_TAIL, "TIDE_SURVEY_SPLIT": "off", "TIDE_TX_READY_GROUP": "0",
                       "TIDE_TX_RELIABLE_GSO": "40", "TIDE_FAN_EARLY_RANGES": "0",
                       "TIDE_SPAWN_CLEAR_ROUTE": "off"}
 # The active default is adaptive inline: exclusive port ownership when
@@ -250,6 +264,15 @@ PROFILES = {
     "default": {},
     "threshold": THRESHOLD,
     "threshold-active": THRESHOLD,
+    "threshold-active-before-peak": BEFORE_PEAK,
+    "threshold-active-predictive": {**BEFORE_PEAK, "TIDE_TX_PREDICTIVE":"on"},
+    "threshold-active-dense": {**BEFORE_PEAK, "TIDE_SURVEY_CONVERGENCE":"on"},
+    "threshold-active-before-tail": BEFORE_TAIL,
+    "threshold-active-tail-control": TAIL_CONTROL,
+    "threshold-active-tail-only": {**TAIL_CONTROL, "TIDE_TX_TAIL_OVERLAP":"on"},
+    "threshold-active-prefetch-only": {**TAIL_CONTROL, "TIDE_FAN_PREFETCH":"on"},
+    "threshold-active-tail-combined": {**TAIL_CONTROL, "TIDE_TX_TAIL_OVERLAP":"on",
+                                       "TIDE_FAN_PREFETCH":"on"},
     "threshold-active-control": BEFORE_CONVERGENCE,
     "threshold-active-ready40": {**BEFORE_CONVERGENCE, "TIDE_TX_READY_GROUP": "64"},
     "threshold-active-ready46": {**BEFORE_CONVERGENCE, "TIDE_TX_READY_GROUP": "64",
@@ -742,6 +765,53 @@ STAGE_KEYS = ("tick", "online", "fanout_p99_us", "candidates_per_tick",
               "input_p99_us", "sim_p99_us", "grid_p99_us", "wake_p99_us",
               "late_p99_us", "overruns")
 
+def delivery_summary(log, ticks):
+    """Only aggregate windows retained by the population and duration filter."""
+    out = {}
+    workers = []
+    tails = []
+    shared = []
+    for line in log.splitlines():
+        if not line.startswith(("worker_window ", "udp_tail_window ", "fanout_window ")):
+            continue
+        fields = {key: int(n) for key, n in re.findall(r"\b(\w+)=(\d+)", line)}
+        if fields.get("tick") not in ticks:
+            continue
+        if line.startswith("fanout_window "):
+            if "shared_surveys" in fields:
+                shared.append(fields["shared_surveys"])
+        elif line.startswith("udp_tail_window "):
+            tails.append(fields)
+        else:
+            workers.append((fields, line))
+    if shared:
+        out["shared_surveys"] = sum(shared)
+    if tails:
+        if "predicted_ticks" in tails[0]:
+            for k in ("predicted_ticks", "early_batches"):
+                out["tail_" + k] = sum(r.get(k, 0) for r in tails)
+            out["tail_max_lead_us"] = max(r.get("max_lead_us", 0) for r in tails)
+        for k in ("batches", "descriptors", "bytes", "drops", "assists", "fence_us_sum"):
+            out["tail_" + k] = sum(r.get(k, 0) for r in tails)
+        for k in ("max_age_us", "max_fence_us"):
+            out["tail_" + k] = max(r.get(k, 0) for r in tails)
+    if workers:
+        # Preserve the CPU and wall time from the same worker on the same tick.
+        worst, line = max(workers, key=lambda r: r[0].get("finish_us", 0))
+        for k in ("slow_tick", "worker", "finish_us", "worker_wall_us"):
+            out["last_" + k] = worst.get(k)
+        match = re.search(r"worker_user_us_system_us_voluntary_involuntary=\[(\d+), (\d+), (\d+), (\d+)\]", line)
+        if match:
+            for k, n in zip(("user_us", "system_us", "voluntary", "involuntary"), match.groups()):
+                out["last_worker_" + k] = int(n)
+        host = [m.groups() for _, line in workers if
+                (m := re.search(r"host_softnet_processed_dropped_squeezed=Some\(\[(\d+), (\d+), (\d+)\]\)", line))]
+        out["host_softnet_windows"] = len(host)
+        if host:
+            for k, counts in zip(("processed", "dropped", "squeezed"), zip(*host)):
+                out["host_softnet_" + k] = sum(map(int, counts))
+    return out
+
 def stage_summary(log, count, secs):
     rows = [dict(zip(STAGE_KEYS, map(int, match.groups())))
             for match in STAGE.finditer(log)]
@@ -759,6 +829,7 @@ def stage_summary(log, count, secs):
     out["max_window_work_p99_us"] = max(r["work_p99_us"] for r in rows)
     out["work_overruns_in_windows"] = sum(r["overruns"] for r in rows)
     out["last_tx_drops_cumulative"] = rows[-1]["tx_drops"]
+    out.update(delivery_summary(log, {r["tick"] for r in rows}))
     return out
 
 def classify(report, code, count):
@@ -1080,6 +1151,20 @@ def positive(s):
 
 def self_test():
     import tempfile
+    windows = delivery_summary(
+        "udp_tail_window tick=100 batches=8 drops=3\n"
+        "udp_tail_window tick=200 batches=1 drops=0 max_age_us=87 predicted_ticks=9 early_batches=1 max_lead_us=870\n"
+        "fanout_window tick=100 shared_surveys=99\nfanout_window tick=200 shared_surveys=8\n"
+        "worker_window tick=200 slow_tick=188 worker=2 finish_us=62000 worker_wall_us=53000 "
+        "worker_user_us_system_us_voluntary_involuntary=[30000, 20000, 3, 8] "
+        "host_softnet_processed_dropped_squeezed=Some([994, 7, 12])\n"
+        "worker_window tick=300 slow_tick=233 worker=0 finish_us=42000 worker_wall_us=20000 "
+        "host_softnet_processed_dropped_squeezed=None", {200, 300})
+    assert windows["tail_batches"] == 1 and windows["tail_drops"] == 0
+    assert windows["tail_predicted_ticks"] == 9 and windows["tail_early_batches"] == 1
+    assert windows["tail_max_lead_us"] == 870 and windows["shared_surveys"] == 8
+    assert windows["last_slow_tick"] == 188 and windows["last_worker_involuntary"] == 8
+    assert windows["host_softnet_windows"] == 1 and windows["host_softnet_dropped"] == 7
     with tempfile.TemporaryDirectory() as scratch:
         stat = Path(scratch) / "stat"
         assert host_cpu_sample(stat) is None
@@ -1095,6 +1180,19 @@ def self_test():
     assert PROFILES["threshold"] == THRESHOLD
     assert THRESHOLD_WORKERS == 8 and THRESHOLD_SENDERS == 0
     assert profile_threads("threshold", THRESHOLD) == (8, 0)
+    for name, flags in [("before-tail", ("off","off","off")), ("tail-control", ("off","off","on")),
+                        ("tail-only", ("on","off","on")), ("prefetch-only", ("off","on","on")),
+                        ("tail-combined", ("on","on","on")), ("before-peak", ("on","on","off"))]:
+        key = "threshold-active-" + name if name else "threshold"
+        chosen = PROFILES[key]
+        assert profile_threads(key, chosen) == (8, 0)
+        assert chosen == {**BEFORE_PEAK, "TIDE_TX_TAIL_OVERLAP": flags[0],
+                          "TIDE_FAN_PREFETCH": flags[1], "TIDE_WORKER_DIAGNOSTICS": flags[2]}
+    for key, tx, dense in [("threshold-active-before-peak","off","off"),
+                           ("threshold-active-predictive","on","off"),
+                           ("threshold-active-dense","off","on"), ("threshold","on","on")]:
+        assert PROFILES[key] == {**THRESHOLD,"TIDE_TX_PREDICTIVE":tx,"TIDE_SURVEY_CONVERGENCE":dense}
+        assert profile_threads(key, PROFILES[key]) == (8, 0)
     for suffix, changed in (("control", 0), ("ready40", 1), ("ready46", 2),
                             ("split", 1), ("adaptive-split", 1), ("ranges", 1), ("route", 1)):
         key = "threshold-active-" + suffix

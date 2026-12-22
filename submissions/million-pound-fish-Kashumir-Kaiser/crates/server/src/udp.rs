@@ -31,6 +31,10 @@ use tide::udp::*;
 mod scatter;
 #[cfg(target_os="linux")]
 pub(crate) mod port_queue;
+#[cfg(target_os="linux")]
+pub(crate) use port_queue::tail::Window as TailWindow;
+#[cfg(not(target_os="linux"))]
+pub(crate) type TailWindow = ();
 include!("udp/storage.rs");
 include!("udp/delivery.rs");
 
@@ -3804,6 +3808,11 @@ impl Tx {
         self.queues[sock] = q;
     }
     fn drain_port(&mut self,sock:usize,stats:&NetStats){
+        self.drain_port_with_tail(sock,stats,None);
+    }
+    fn drain_port_with_tail(&mut self,sock:usize,stats:&NetStats,window:Option<TailWindow>){
+        #[cfg(not(target_os="linux"))]
+        let _=window;
         self.flush_one(sock,stats);
         #[cfg(target_os="linux")]
         if self.pending.get(sock).is_some_and(|p|!p.trains.is_empty()){
@@ -3813,6 +3822,13 @@ impl Tx {
             // prefix, including partial fallback to plain datagrams.
             while !pending.trains.is_empty(){
                 pending.round(sock,tuning().reliable_gso,|out|self.push_one(sock,out,stats));
+                // Prefixes stay synchronous. Only the last independent
+                // round can transfer, and offer rechecks every receipt.
+                if pending.trains.is_empty(){
+                    if let Some(w)=window.filter(|w|w.predictive()){
+                        port_queue::tail::offer(w,self,sock);
+                    }
+                }
                 self.flush_one(sock,stats);
             }
             pending.visits=0;
@@ -3862,16 +3878,42 @@ impl Tx {
 
 /// Flush only the current producer. Affine broadcast calls this on each
 /// actual Rayon worker before the joined fan-out completes.
-pub(crate) fn flush_current_port(port:usize,stats:&NetStats) {
+pub(crate) fn flush_current_port(port:usize,stats:&NetStats,late:Option<TailWindow>) {
     // The queued pipeline has one producer per socket. Synchronous range
     // jobs own disjoint viewers and flush only their thread-local batch.
     debug_assert_eq!(async_senders(),0);
     #[cfg(target_os="linux")]
     if port_queue::active(){port_queue::flush(port);return}
-    TX.with(|tx|tx.borrow_mut().drain_port(port,stats));
+    #[cfg(not(target_os="linux"))]
+    let _=late;
+    TX.with(|cell|{
+        let mut tx=cell.borrow_mut();
+        #[cfg(target_os="linux")]
+        if let Some(window)=late{port_queue::tail::offer(window,&mut tx,port);}
+        tx.drain_port_with_tail(port,stats,late);
+    });
+}
+pub(crate) fn finish_worker(stats:&NetStats,late:Option<TailWindow>) {
+    #[cfg(not(target_os="linux"))]
+    let _=late;
+    TX.with(|cell|{
+        let mut tx=cell.borrow_mut();
+        #[cfg(target_os="linux")]
+        if let Some(window)=late{
+            // Spatial workers may still own final batches on multiple ports.
+            for port in 0..tx.queues.len(){
+                if window.predictive() && tx.pending.get(port).is_some_and(|p|!p.trains.is_empty()){
+                    tx.drain_port_with_tail(port,stats,Some(window));
+                }else if !tx.queues[port].is_empty(){
+                    port_queue::tail::offer(window,&mut tx,port);
+                }
+            }
+        }
+        tx.flush_all(stats);
+    });
 }
 pub(crate) fn flush_current_worker(stats:&NetStats) {
-    TX.with(|tx|tx.borrow_mut().flush_all(stats));
+    finish_worker(stats,None);
 }
 // Only bounded SPSC rings use deferred completion. Channels and
 // synchronous sends keep their existing semantics. In the candidate,

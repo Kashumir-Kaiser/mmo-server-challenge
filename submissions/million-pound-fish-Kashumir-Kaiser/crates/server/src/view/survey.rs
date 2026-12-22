@@ -241,8 +241,49 @@ struct CellRun {
     now:Bounds,old:Bounds,tenure:u8,
 }
 
+// One compact traversal per dense source cell, never a recipient list.
+// Only adjacent intervals with the same certificates can be joined.
+// A missing column has no rows. A skipped occupied cell leaves a gap.
+const REACH:usize=8;
+#[derive(Clone,Copy)]
+struct Span { first:u32,end:u32,now:Class,old:Class,near:Class }
+#[derive(Default)]
+struct Traversal { full:Vec<Span>,near:Vec<Span> }
+impl Traversal {
+    fn append(list:&mut Vec<Span>,index:usize,now:Class,old:Class,near:Class){
+        // One run per occupied cell at most, including a fully occupied map.
+        debug_assert!(index<SIDE*SIDE);
+        let first=index as u32;
+        if let Some(s)=list.last_mut(){
+            if s.end==first && (s.now,s.old,s.near)==(now,old,near){
+                s.end+=1;
+                return;
+            }
+        }
+        list.push(Span{first,end:first+1,now,old,near});
+    }
+    fn add(&mut self,c:&CellRun,index:usize,bits:u16){
+        let class=|code:u16|match code&3 {1=>Class::Outside,2=>Class::Full,_=>Class::Mixed};
+        let (near,now,old)=(class(bits),class(bits>>2),class(bits>>4));
+        // A previously visible subject still needs a LEAVE on its due
+        // phase. Only discard a range outside both publications.
+        if now!=Class::Outside || old!=Class::Outside {
+            Self::append(&mut self.full,index,now,old,near);
+        }
+        if near!=Class::Outside {
+            // Use only with a measured displacement certificate. Missing
+            // identities must still pass through the age-specific mask.
+            let prev=if usize::from(c.tenure)>=AGES{Class::Full}else{Class::Mixed};
+            Self::append(&mut self.near,index,near,prev,near);
+        }
+    }
+}
+
 pub(super) struct SurveyGrid {
     enabled:bool,
+    pub(super) combine:bool,
+    pub(super) converging:bool,
+    traversals:Vec<Traversal>,
     pub(super) split:bool,
     pub(super) adaptive:bool,
     youngest:u8,
@@ -276,6 +317,7 @@ impl Default for SurveyGrid {
                 v=>panic!("unknown TIDE_AOI_HISTORY={v}; use off or survey"),
             }));
             if g.enabled{
+                g.combine=std::env::var("TIDE_SURVEY_CONVERGENCE").as_deref()==Ok("on");
                 match std::env::var("TIDE_SURVEY_SPLIT").as_deref().unwrap_or("off"){
                     "adaptive"=>{g.split=true;g.adaptive=true;},
                     "on"=>g.split=true,"off"=>{},v=>panic!("unknown TIDE_SURVEY_SPLIT={v}"),
@@ -287,7 +329,8 @@ impl Default for SurveyGrid {
 }
 impl SurveyGrid {
     pub(super) fn new(enabled:bool)->Self{
-        Self{enabled,split:false,adaptive:false,youngest:0,tick:None,layout_epoch:None,cursor:0,frames:Default::default(),aligned:Default::default(),
+        Self{enabled,combine:false,converging:false,traversals:Vec::new(),
+            split:false,adaptive:false,youngest:0,tick:None,layout_epoch:None,cursor:0,frames:Default::default(),aligned:Default::default(),
             plans:Vec::new(),owners:Vec::new(),cells:Vec::new(),row_starts:Vec::new(),slot_rows:Vec::new(),recent_ids:HashMap::new(),
             retirement_ticks:[None;8],retirements:std::array::from_fn(|_|Vec::new())}
     }
@@ -443,15 +486,27 @@ impl SurveyGrid {
                 let start=self.plans.len();
                 self.plans.resize(start+225,0);
                 self.owners[a.start..a.end].fill(start+112);
-                for r in y.saturating_sub(7)..=(y+7).min(SIDE-1){
+                let reach=if self.converging{REACH}else{7};
+                let index=start/225;
+                if self.converging{
+                    if index==self.traversals.len(){self.traversals.push(Traversal::default());}
+                    self.traversals[index].full.clear();
+                    self.traversals[index].near.clear();
+                }
+                for r in y.saturating_sub(reach)..=(y+reach).min(SIDE-1){
                     let row=&self.cells[self.row_starts[r]..self.row_starts[r+1]];
-                    let lo=row.partition_point(|b|b.col+7<a.col);
-                    for b in &row[lo..]{
-                        if b.col>a.col+7{break}
+                    let lo=row.partition_point(|b|b.col+reach<a.col);
+                    for (offset,b) in row[lo..].iter().enumerate(){
+                        if b.col>a.col+reach{break}
                         let len=b.end-b.start;
                         let mut bits=group_class(a.now,b.now,len,NEAR2)|(group_class(a.now,b.now,len,FULL2)<<2);
                         bits|=group_class(a.old,b.old,len,FULL2)<<4;
-                        self.plans[start+(r+7-y)*15+b.col+7-a.col]=bits;
+                        if r.abs_diff(y)<=7 && b.col.abs_diff(a.col)<=7{
+                            self.plans[start+(r+7-y)*15+b.col+7-a.col]=bits;
+                        }
+                        if self.converging{
+                            self.traversals[index].add(b,self.row_starts[r]+lo+offset,bits);
+                        }
                     }
                 }
             }
@@ -825,7 +880,177 @@ fn scan<const COUNT:bool,const SPLIT:bool>(view:&mut View,p:&Player,grid:&Grid,
     // have exact prior data in current spatial order. Other ages, cold
     // joins and uncertified near views retain their original lookup.
     let wide=!SPLIT&&(age==Some(AGES)||near_known&&grid.ids.len()>=WIDTH);
+    // Dense traversals cover a bounded square. Check the actual current
+    // and expanded historical windows, including both axes. Large jumps
+    // and irregular histories keep the ordinary scan.
+    let shared=if g.converging && plan!=usize::MAX &&
+        (survey && age==Some(AGES) || !survey && near_known && grid.ids.len()>=WIDTH) {
+        let fits=|w:Window| (w.ly as usize).abs_diff(key/SIDE)<=REACH &&
+            (w.hy as usize).abs_diff(key/SIDE)<=REACH &&
+            w.lo.abs_diff(key%SIDE)<=REACH && w.hi.abs_diff(key%SIDE)<=REACH;
+        if fits(now) && before.is_none_or(fits){
+            let spans=&g.traversals[plan/225];
+            Some(if survey{spans.full.as_slice()}else{spans.near.as_slice()})
+        }else{None}
+    }else{None};
+    wire_cost.shared_survey|=shared.is_some();
+    // With no exceptional announcements or older pinned baseline, the
+    // difference mask is already the exact ordered list of new subjects.
+    // Only near-only scans can add to fresh during this scan.
+    let direct_info=g.converging && survey && pinned.is_none() && state.fresh.is_empty();
     let mut candidates=0usize;
+    let mut emit=|first:usize,stop:usize,curr:Class,prev:Class,near:Class|{
+        candidates+=stop-first;
+        // Steady interiors: no per-lane distance evaluation,
+        // membership access, or INFO/LEAVE bookkeeping at all.
+        if curr==Class::Full&&prev==Class::Full{
+            let count=select_except(runs,selection,selection_stats,selected_count,first,stop,own);
+            if near==Class::Full{wire_cost.near+=count;}
+            else if near==Class::Mixed{
+                // Never rebuild membership or fragment a full span
+                // just to measure the 50-unit boundary.
+                for start in (first..stop).step_by(WIDTH){
+                    let end=(start+WIDTH).min(stop);
+                    let bits=mask(near,start,end,&grid.xs,&grid.ys,p.x,p.y,NEAR2,grid);
+                    wire_cost.near+=bits.count_ones() as usize-usize::from((start..end).contains(&own));
+                }
+            }
+            if COUNT{*state_count+=count;}
+            return;
+        }
+        for start in (first..stop).step_by(WIDTH){
+            let end=(start+WIDTH).min(stop);
+            let own_bit=if (start..end).contains(&own){1u64<<(own-start)}else{0};
+            let (current,near_bits)=if g.converging && survey &&
+                curr==Class::Mixed && near==Class::Mixed {
+                let stop=(start+(end-start).next_multiple_of(8)).min(grid.xs.len());
+                let (outer,inner)=grid.kernel.nested_wide(&grid.xs[start..stop],
+                    &grid.ys[start..stop],p.x,p.y,FULL2,NEAR2);
+                let valid=all_bits(end-start)&!own_bit;
+                (outer&valid,Some(inner&valid))
+            }else{
+                (mask(curr,start,end,&grid.xs,&grid.ys,p.x,p.y,r2,grid)&!own_bit,None)
+            };
+            if current==0&&!survey{continue;}
+            let previous=prior.map_or(0,|(age,center,a)|{
+                match prev{
+                    Class::Full=>all_bits(end-start),
+                    Class::Outside=>0,
+                    Class::Mixed if near_known&&!a.present.is_empty()=>a.present_mask(start,end-start),
+                    Class::Mixed if age==AGES-1=>{
+                        mask(prev,start,end,&a.xs,&a.ys,center.x,center.y,FULL2,grid)
+                    }
+                    Class::Mixed=>{
+                        let old=&g.frames[a.frame];
+                        // Only a full survey can issue LEAVE. Otherwise
+                        // old membership matters solely on current bits.
+                        let mut pending=if survey{all_bits(end-start)}else{current};
+                        let mut bits=0;
+                        while pending!=0{
+                            let offset=pending.trailing_zeros() as usize;
+                            pending&=pending-1;
+                            let row=start+offset;
+                            if let Some(&q)=old.points.get(grid.slots[row]){
+                                if q.id==grid.ids[row]&&(near_known||within(q,center.x,center.y,FULL2)){
+                                    bits|=1u64<<offset;
+                                }
+                            }
+                        }
+                        bits
+                    }
+                }
+            })&!own_bit;
+            let mut enter=current&!previous;
+            if direct_info{
+                while enter!=0{
+                    info_rows.push(start+enter.trailing_zeros() as usize);
+                    enter&=enter-1;
+                }
+            }
+            while enter!=0{
+                let i=start+enter.trailing_zeros() as usize;
+                enter&=enter-1;
+                let id=grid.ids[i];
+                let target=grid.slots[i];
+                let birth=g.frames[g.cursor].points[target].born;
+                if pinned.is_some_and(|old|old.contains(target,id,birth)){continue}
+                if !state.fresh.get(&id).is_some_and(|&(s,_,b)|s==target&&b==birth){
+                    info_rows.push(i);
+                    if !survey{
+                        if state.fresh.len()==state.fresh.capacity(){
+                            if let Some(out)=delivery.as_deref_mut(){
+                                // Include hash table control bytes and spare buckets.
+                                if !state.fresh_storage.grow(state.fresh.len().max(4)*64)||
+                                    state.fresh.try_reserve(1).is_err(){
+                                    out.failed=true;continue
+                                }
+                            }
+                        }
+                        state.fresh.insert(id,(target,tick,birth));
+                    }
+                }
+            }
+            if survey{
+                let mut leave=previous&!current;
+                while leave!=0{
+                    left.push(grid.ids[start+leave.trailing_zeros() as usize]);
+                    leave&=leave-1;
+                }
+            }
+            if current!=0{
+                let selected=current.count_ones() as usize;
+                // Morton order often leaves a single contiguous run even
+                // on a mixed edge. Coalesce it before packet dispatch.
+                let low=current.trailing_zeros() as usize;
+                if selected==end-start || (g.converging && low+selected+current.leading_zeros() as usize==64){
+                    let first=start+low;
+                    super::StateSelection::append_span(selection,first,first+selected);
+                    selection_stats.push_span(first,first+selected,crate::udp::STATE_RECORDS_PER_DGRAM);
+                }else{
+                    selection.push(super::StateSelection{base:start,end,bits:current});
+                    selection_stats.push_mask(start,end,current,crate::udp::STATE_RECORDS_PER_DGRAM);
+                }
+                #[cfg(test)]
+                append_bits(runs,start,current);
+                *selected_count+=selected;
+                wire_cost.near+=if !survey||near==Class::Full{selected}
+                    else if near==Class::Outside{0}
+                    else{near_bits.unwrap_or_else(||current&mask(near,start,end,
+                        &grid.xs,&grid.ys,p.x,p.y,NEAR2,grid)).count_ones() as usize};
+                if COUNT{*state_count+=selected;}
+            }
+        }
+    };
+    if let Some(spans)=shared{
+        for s in spans{
+            let cells=&g.cells[s.first as usize..s.end as usize];
+            // Unsplit interiors are one contiguous interval. Split views
+            // keep their stable per-cell ID bands and original row order.
+            if !SPLIT && s.now==Class::Full && s.old==Class::Full{
+                emit(cells[0].start,cells.last().unwrap().end,s.now,s.old,s.near);
+                continue;
+            }
+            for c in cells{
+                let first=if SPLIT&&band==1{c.mid}else{c.start};
+                let stop=if SPLIT&&band==0{c.mid}else{c.end};
+                if first==stop{continue}
+                let len=c.end-c.start;
+                let curr=if s.now==Class::Mixed{c.now.class(p.x,p.y,r2,len)}else{s.now};
+                if !survey && curr==Class::Outside{continue}
+                let prev=if survey && s.old==Class::Mixed{
+                    let (_,center,_)=prior.unwrap();
+                    c.old.class(center.x,center.y,FULL2,len)
+                }else{s.old};
+                if curr==Class::Outside && prev==Class::Outside{continue}
+                let near=if !survey || curr==Class::Outside{curr}
+                    else if s.near==Class::Mixed && curr==Class::Full{
+                        c.now.class(p.x,p.y,NEAR2,len)
+                    }else{s.near};
+                emit(first,stop,curr,prev,near);
+            }
+        }
+        return candidates
+    }
     for y in grid.scan_rows(0,y0,y1){
             let Some((lo,hi))=union_columns(now,before,y)else{continue;};
             let cells=window_cells(grid,y,lo,hi);
@@ -865,106 +1090,7 @@ fn scan<const COUNT:bool,const SPLIT:bool>(view:&mut View,p:&Player,grid:&Grid,
                     }else{curr};
                     (last,curr,prev,near)
                 };
-                candidates+=stop-first;
-                // Steady interiors: no per-lane distance evaluation,
-                // membership access, or INFO/LEAVE bookkeeping at all.
-                if curr==Class::Full&&prev==Class::Full{
-                    let count=select_except(runs,selection,selection_stats,selected_count,first,stop,own);
-                    if near==Class::Full{wire_cost.near+=count;}
-                    else if near==Class::Mixed{
-                        // Never rebuild membership or fragment a full span
-                        // just to measure the 50-unit boundary.
-                        for start in (first..stop).step_by(WIDTH){
-                            let end=(start+WIDTH).min(stop);
-                            let bits=mask(near,start,end,&grid.xs,&grid.ys,p.x,p.y,NEAR2,grid);
-                            wire_cost.near+=bits.count_ones() as usize-usize::from((start..end).contains(&own));
-                        }
-                    }
-                    if COUNT{*state_count+=count;}
-                    continue;
-                }
-                for start in (first..stop).step_by(WIDTH){
-                    let end=(start+WIDTH).min(stop);
-                    let own_bit=if (start..end).contains(&own){1u64<<(own-start)}else{0};
-                    let current=mask(curr,start,end,&grid.xs,&grid.ys,p.x,p.y,r2,grid)&!own_bit;
-                    if current==0&&!survey{continue;}
-                    let previous=prior.map_or(0,|(age,center,a)|{
-                        match prev{
-                            Class::Full=>all_bits(end-start),
-                            Class::Outside=>0,
-                            Class::Mixed if near_known&&!a.present.is_empty()=>a.present_mask(start,end-start),
-                            Class::Mixed if age==AGES-1=>{
-                                mask(prev,start,end,&a.xs,&a.ys,center.x,center.y,FULL2,grid)
-                            }
-                            Class::Mixed=>{
-                                let old=&g.frames[a.frame];
-                                // Only a full survey can issue LEAVE. Otherwise
-                                // old membership matters solely on current bits.
-                                let mut pending=if survey{all_bits(end-start)}else{current};
-                                let mut bits=0;
-                                while pending!=0{
-                                    let offset=pending.trailing_zeros() as usize;
-                                    pending&=pending-1;
-                                    let row=start+offset;
-                                    if let Some(&q)=old.points.get(grid.slots[row]){
-                                        if q.id==grid.ids[row]&&(near_known||within(q,center.x,center.y,FULL2)){
-                                            bits|=1u64<<offset;
-                                        }
-                                    }
-                                }
-                                bits
-                            }
-                        }
-                    })&!own_bit;
-                    let mut enter=current&!previous;
-                    while enter!=0{
-                        let i=start+enter.trailing_zeros() as usize;
-                        enter&=enter-1;
-                        let id=grid.ids[i];
-                        let target=grid.slots[i];
-                        let birth=g.frames[g.cursor].points[target].born;
-                        if pinned.is_some_and(|old|old.contains(target,id,birth)){continue}
-                        if !state.fresh.get(&id).is_some_and(|&(s,_,b)|s==target&&b==birth){
-                            info_rows.push(i);
-                            if !survey{
-                                if state.fresh.len()==state.fresh.capacity(){
-                                    if let Some(out)=delivery.as_deref_mut(){
-                                        // Include hash table control bytes and spare buckets.
-                                        if !state.fresh_storage.grow(state.fresh.len().max(4)*64)||
-                                            state.fresh.try_reserve(1).is_err(){
-                                            out.failed=true;continue
-                                        }
-                                    }
-                                }
-                                state.fresh.insert(id,(target,tick,birth));
-                            }
-                        }
-                    }
-                    if survey{
-                        let mut leave=previous&!current;
-                        while leave!=0{
-                            left.push(grid.ids[start+leave.trailing_zeros() as usize]);
-                            leave&=leave-1;
-                        }
-                    }
-                    if current!=0{
-                        if current==all_bits(end-start){
-                            super::StateSelection::append_span(selection,start,end);
-                            selection_stats.push_span(start,end,crate::udp::STATE_RECORDS_PER_DGRAM);
-                        }else{
-                            selection.push(super::StateSelection{base:start,end,bits:current});
-                            selection_stats.push_mask(start,end,current,crate::udp::STATE_RECORDS_PER_DGRAM);
-                        }
-                        #[cfg(test)]
-                        append_bits(runs,start,current);
-                        let selected=current.count_ones() as usize;
-                        *selected_count+=selected;
-                        wire_cost.near+=if !survey||near==Class::Full{selected}
-                            else if near==Class::Outside{0}
-                            else{(current&mask(near,start,end,&grid.xs,&grid.ys,p.x,p.y,NEAR2,grid)).count_ones() as usize};
-                        if COUNT{*state_count+=selected;}
-                    }
-                }
+                emit(first,stop,curr,prev,near);
             }
     }
     candidates

@@ -359,6 +359,30 @@ impl Current {
             eprintln!("route tick={tick} workers={workers} queued={queued} us={elapsed} bytes={bytes} candidates={candidates} live={live} input_events={} input_us={}",self.input_events,self.input_us);
         }
     }
+    // A busy clock alone is a poor predictor on a shared host. Require two
+    // dense, recent inline publications, including this cohort's last turn.
+    // Do not carry a hot observation across a route or population change.
+    pub(super) fn convergence(&self,tick:u32,live:usize)->Option<u64>{
+        if !self.enabled || !self.crowded || live<=FLEET_LIMIT || self.profile!=Profile::Burst {
+            return None
+        }
+        let matched=|age:u32|{
+            let t=tick.wrapping_sub(age);
+            let s=self.last_load[t as usize%4];
+            (s.tick==t && s.us!=0 && s.live.abs_diff(live)<=live/8 &&
+                s.candidates>=s.live.saturating_mul(128)).then_some(s.us.min(100_000))
+        };
+        let phase=matched(4)?;
+        let recent=matched(1)?;
+        // The same cohort is the anchor. Follow a rising adjacent phase
+        // halfway, without assuming a spike will repeat in full.
+        Some(phase+recent.saturating_sub(phase)/2)
+    }
+    #[cfg(target_os="linux")]
+    pub(super) fn predict_sends(&self,fan:Option<u64>,elapsed:u64)->u64{
+        if self.port_blocked || self.input_us>5000 {return 0}
+        fan.map_or(0,|us|us.saturating_add(elapsed))
+    }
     pub(super) fn decision(&self,tick:u32)->Admission{
         if !self.enabled||self.crowded||self.port_blocked||self.input_us>5000||
             !matches!(self.profile,Profile::Burst|Profile::Recovery){return Admission::Inline}
@@ -668,6 +692,36 @@ struct Occupied{all:Extent,parts:[Extent;4],local:u64,possible:u64}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn convergence_requires_live_dense_inline_history_across_wrap() {
+        let mut c=Current::new(42,&TerrainMap::open());
+        c.enabled=true;
+        let n=20_000;
+        c.population(n,0);
+        c.profile=Profile::Burst;
+        let record=|c:&mut Current,t:u32,us,rows|c.record_route(t,8,us,0,rows,n,false);
+        record(&mut c,u32::MAX-3,44_000,n*300);
+        assert_eq!(c.convergence(0,n),None);
+        record(&mut c,u32::MAX,48_000,n*128-1);
+        assert_eq!(c.convergence(0,n),None);
+        record(&mut c,u32::MAX,48_000,n*128);
+        let forecast=c.convergence(0,n);
+        assert_eq!(forecast,Some(46_000));
+        assert_eq!(c.convergence(0,n/2),None);
+        assert_eq!(c.convergence(4,n),None);
+        #[cfg(target_os="linux")]
+        {
+            assert_eq!(c.predict_sends(forecast,3_000),49_000);
+            c.port_blocked=true;
+            assert_eq!(c.predict_sends(forecast,3_000),0);
+            c.port_blocked=false;
+            c.input_us=5001;
+            assert_eq!(c.predict_sends(forecast,3_000),0);
+        }
+        c.population(FLEET_LIMIT,0);
+        assert_eq!(c.convergence(0,FLEET_LIMIT),None);
+    }
+
     #[test]
     fn occupancy_windows_match_live_counts_through_edges_and_reuse() {
         let mut s = Current::new(42, &TerrainMap::open());

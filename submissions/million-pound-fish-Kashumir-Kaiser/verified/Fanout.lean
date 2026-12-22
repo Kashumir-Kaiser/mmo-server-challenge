@@ -1537,3 +1537,151 @@ theorem largest_inline_train (n : Nat) (bound : n ≤ 46) :
     n * 1400 ≤ 65507 ∧ 47 * 1400 > 65507 := by omega
 
 end MpfFanout
+
+namespace MpfFanout.Tail
+
+/- A lane admits one owned final batch in an epoch. After the producer
+   join there are no more offers. send is one mutex-protected completion
+   attempt by a writer or by the simulation at the fence. The model counts
+   whole submission attempts, not kernel acceptance or physical delivery. -/
+inductive State where
+  | empty | ready | done
+  deriving DecidableEq
+
+def offer : State → State
+  | .empty => .ready
+  | s => s
+
+def send : State → State
+  | .ready => .done
+  | s => s
+
+def count : State → Nat
+  | .ready => 1
+  | _ => 0
+
+abbrev safe (s : State) : Prop := s ≠ .ready
+
+theorem one_slot (s : State) : offer (offer s) = offer s ∧ offer s ≠ .empty := by
+  cases s <;> decide
+
+theorem fence (s : State) :
+    safe (send s) ∧ send (send s) = send s ∧ count s + count (send s) = count s := by
+  cases s <;> decide
+
+theorem late_race (writerFirst : Bool) :
+    let s := offer .empty
+    let prior := if writerFirst then send s else s
+    (if writerFirst then count s else 0) + count prior = 1 ∧ send prior = .done := by
+  cases writerFirst <;> decide
+
+theorem both_retired (a b : State) :
+    safe (send a) ∧ safe (send b) ∧ count a + count b ≤ 2 := by
+  cases a <;> cases b <;> decide
+
+theorem tail_limit (budget cost : Nat) :
+    262144 * budget / max cost budget ≤ 262144 := by
+  apply Nat.div_le_of_le_mul
+  rw [Nat.mul_comm (max cost budget)]
+  exact Nat.mul_le_mul_left _ (Nat.le_max_right _ _)
+
+theorem at_most_two (a b x y : Nat) (ha : a ≤ 262144) (hb : b ≤ 262144)
+    (hx : x ≤ 64) (hy : y ≤ 64) :
+    a + b ≤ 524288 ∧ x + y ≤ 128 := by omega
+
+theorem final_ready (cursor first size total : Nat) (ready : cursor = first)
+    (last : first + size = total) (positive : 0 < size) :
+    cursor < total ∧ cursor + size = total := by omega
+
+/- Slice indices only. The native schedule must supply a disjoint list of
+   live viewer slots, as in the other fanout ownership theorems. -/
+theorem lookahead (lo hi i ahead : Nat) (distance : ahead = 2 ∨ ahead = 4)
+    (present : i + ahead < hi - lo) :
+    lo ≤ lo + i ∧ lo + i < lo + i + ahead ∧ lo + i + ahead < hi := by omega
+
+end MpfFanout.Tail
+
+namespace MpfFanout.Convergence
+
+/-- Microseconds from the scheduled start. Admission only changes the
+    earliest handoff. The two-lane ownership and retirement model above
+    still governs completion. -/
+def lead (finish budget : Nat) : Nat :=
+  min (finish - 47000) (2 * min budget 1500)
+
+def opens (finish budget : Nat) : Nat := 50000 - lead finish budget
+
+theorem bounded (finish budget : Nat) :
+    47000 ≤ opens finish budget ∧ opens finish budget ≤ 50000 ∧
+    lead finish budget ≤ 2 * budget := by
+  unfold opens lead
+  omega
+
+theorem low_pressure (finish budget : Nat) (h : finish ≤ 47000) :
+    opens finish budget = 50000 := by
+  unfold opens lead
+  omega
+
+theorem monotone_pressure (a b budget : Nat) (h : a ≤ b) :
+    opens b budget ≤ opens a budget := by
+  unfold opens lead
+  omega
+
+theorem one_phase_back (t : BitVec 32) :
+    (t - 4) &&& 3 = t &&& 3 := by bv_decide
+
+/-- Both masks use the same already-rounded squared distance. The
+    thresholds are the binary32 bit patterns of 2500 and 22500.
+    On finite nonnegative distances the encoding is monotone. -/
+theorem nested_masks (d : Nat) (live other : Bool) :
+    (live && other && decide (d ≤ 0x46afc800) && decide (d ≤ 0x451c4000)) =
+    (live && other && decide (d ≤ 0x451c4000)) := by
+  by_cases h : d ≤ 0x451c4000
+  · have g : d ≤ 0x46afc800 := by omega
+    simp [h, g]
+  · simp [h]
+
+/-- Certificates apply only to the steady, due phase with aligned
+    history. Retirements and exceptional arrivals run independently. -/
+def steady (inside old self : Bool) : Effect :=
+  transition ⟨true,self,true,false,inside,inside⟩ (old && !self)
+
+theorem skip_outside (self : Bool) :
+    steady false false self = ⟨false,false,false,false⟩ := by
+  cases self <;> rfl
+
+theorem interior (self : Bool) :
+    steady true true self = ⟨!self,!self,false,false⟩ := by
+  cases self <;> rfl
+
+theorem retain_exit :
+    (steady false true false).leave = true := by rfl
+
+/-- A near-only selection may use the identity mask when every current
+    near survivor was already inside the full radius. -/
+theorem certified_arrival (near present prior : Bool)
+    (cert : near = true → prior = present) :
+    (near && !prior) = (near && !present) := by
+  cases near with
+  | false => rfl
+  | true => simp [cert rfl]
+
+theorem adjacent_span (start mid stop row : Nat) (a : start ≤ mid) (b : mid ≤ stop) :
+    (start ≤ row ∧ row < stop) ↔
+    ((start ≤ row ∧ row < mid) ∨ (mid ≤ row ∧ row < stop)) := by omega
+
+theorem plan_extent (lo hi center row : Nat)
+    (a : center ≤ lo + 8) (b : hi ≤ center + 8)
+    (l : lo ≤ row) (r : row ≤ hi) :
+    center ≤ row + 8 ∧ row ≤ center + 8 := by omega
+
+theorem split_unique (start mid stop row : Nat)
+    (l : start ≤ row) (r : row < stop) :
+    ((start ≤ row ∧ row < mid) ↔ ¬ (mid ≤ row ∧ row < stop)) := by omega
+
+theorem gated_load (current old rows : Nat)
+    (sameSize : current ≤ old + current / 8)
+    (dense : 128 * old ≤ rows) :
+    112 * current ≤ rows := by omega
+
+end MpfFanout.Convergence

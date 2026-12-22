@@ -588,4 +588,58 @@ The threshold profile enables three additional changes during travel.
 - `TIDE_TX_RELIABLE_GSO=46` lets one Linux inline descriptor carry up to 64,400 bytes of a contiguous snapshot with reliable traffic. `TIDE_TX_READY_GROUP=64` batches independent clients and drains long snapshots in rounds. Each client must finish its own prefix before the next part becomes eligible. The existing 64-descriptor and 256 KiB batch limits still apply. The `inline_window` log counts kernel calls, descriptors, segment groups and cumulative worker time spent in those calls.
 - `TIDE_FAN_EARLY_RANGES=80` targets roughly 80 viewers per job on busy ports when demand grows or reliable traffic surges. The forecast applies to the next matching phase, four ticks later. Six or eight inline workers claim disjoint ranges. Queued delivery keeps one owner per port. Set the target to zero to keep only the original reactive scheduler.
 
-Use `tools/bench.py --profiles threshold-active-control threshold` for a paired comparison. Isolate individual changes with the `threshold-active-` suffixes `ready40`, `ready46`, `split`, `adaptive-split`, `ranges` and `route`. Run conformance first and keep the same seeds, terrain, counts and processor allocation across 300-second holds. Compare tick jitter, overrun streaks and visible records during hotspot moves. A reduction in rows per update or kernel calls alone cannot predict referee p99.
+Use `tools/bench.py --profiles threshold-active-control threshold-active-before-tail` to compare those changes together. Isolate individual changes with the `threshold-active-` suffixes `ready40`, `ready46`, `split`, `adaptive-split`, `ranges` and `route`. Run conformance first and keep the same seeds, terrain, counts and processor allocation across 300-second holds. Compare tick jitter, overrun streaks and visible records during hotspot moves. A reduction in rows per update or kernel calls alone cannot predict referee p99.
+
+### Late UDP delivery and fanout prefetching
+
+The threshold profile enables late UDP handoff and prefetching. Worker diagnostics are opt-in. Use `TIDE_WORKER_DIAGNOSTICS=on ./run.sh` to profile the same workloads with per-thread accounting.
+
+- `TIDE_TX_TAIL_OVERLAP=on` lets a Linux inline worker hand its last ready batch to an existing port writer. The normal cutoff is 50 ms. The predictive option below can advance it during convergence. The two writers each accept at most one batch per tick, up to 64 descriptors and 256 KiB of payload each. A full slot, an unfinished continuation, a scatter plan, or a dependent auxiliary packet keeps the batch on the producer. The whole-port queue and sender rings keep their original scheduling. This option requires `TIDE_PORT_PIPELINE=on`, 16 ports and zero dedicated async senders.
+- `TIDE_FAN_PREFETCH=on` warms viewer metadata and peer entries four positions ahead, then session and output buffers two positions ahead. It applies on x86-64 within a worker's claimed port or spatial range. It never looks into a range that another worker might own.
+- `TIDE_WORKER_DIAGNOSTICS=on` records Linux per-thread CPU usage and context switches at pass boundaries. Every 100 ticks, `worker_window` pairs the latest worker finish with that worker's active wall time, CPU and switches. A large finish time can include time before the worker started. Softnet deltas include other processes on the host. Missing counters are reported as unavailable.
+
+The handoff budget uses 80% of smoothed input, simulation and grid rebuild time, capped at 1,500 µs. Slow service, more than 100 µs waiting at the next fence, or transport loss pauses new handoffs for four ticks. These estimates only control admission. Every transferred batch retains its bytes and receipt until submission finishes. A writer and the simulation can both attempt to claim the work, but only one sends. The simulation retires all work before the next routing decision and packet publication, including when the previous writer never woke. Tick numbers, visibility, retransmission and acknowledgment rules are unchanged.
+
+Check `udp_tail_window` for admitted batches, assisted sends, transport drops, maximum service age and fence waits. A zero count means the workload did not exercise overlap. Fence time is part of the following tick's grid interval. Compare end-to-end jitter and missed ticks alongside worker times. The Lean model in `verified/Fanout.lean` checks the two-lane admission bound, serialized completion, final-group eligibility and lookahead indices. Native tests exercise the mutex, receipt handling and loopback delivery.
+
+| Profile | Late handoff | Prefetch | Worker diagnostics |
+|---|---|---|---|
+| `threshold-active-before-tail` | off | off | off |
+| `threshold-active-tail-control` | off | off | on |
+| `threshold-active-tail-only` | on | off | on |
+| `threshold-active-prefetch-only` | off | on | on |
+| `threshold-active-tail-combined` | on | on | on |
+| `threshold-active-before-peak` | on | on | off |
+
+Compare `threshold-active-before-tail` with `threshold-active-before-peak` for end-to-end timing. For attribution, compare the four profiles with worker diagnostics enabled, keeping CPU allocation and seeds the same. The instrumented combination missed the p95 delivery limit in three local 200-player checks. The control passed both paired checks. This comparison cannot isolate the cost of any one setting or establish performance on the organizer's host.
+
+### Predictive sends and dense surveys
+
+The threshold profile enables both options below. Above 5,000 players, the burst scheduler checks the previous inline tick and the matching survey phase four ticks ago. Each must have inspected at least 128 candidates per player on average and its population must be within one eighth of the current count. Missing samples fall back to the ordinary path. The decision uses measured work for all players, independent of their actions or location.
+
+- `TIDE_TX_PREDICTIVE=on` estimates fanout from the matching phase plus half any increase in the most recent tick. It adds elapsed time since the scheduled tick start, including any delay starting the tick. For estimates above 47 ms the handoff advances by the excess, capped at twice the service budget and 3 ms. A blocked port or over 5 ms of input processing disables the advance. The ordinary cooldown still applies. For multi-round sends, the producer completes every prefix synchronously. Only an eligible final round with accepted prefixes may transfer.
+- `TIDE_SURVEY_CONVERGENCE=on` builds shared scan ranges for up to 128 cells with at least 32 viewers each. The current and four-tick historical bounds must both exclude a range to skip it during a full survey. Certified interiors can append entire ranges. Uncertain edges retain per-viewer checks. Mixed full and near masks can share one squared-distance calculation. Split surveys retain both ID bands in their original order. Irregular histories and windows outside the 17×17 plan retain their ordinary traversal.
+
+During convergence, the packet builder merges adjacent selections when every row between the endpoints is visible. Full surveys with no exceptional arrivals or older pinned history take new INFO rows directly from the difference between the current and previous visibility masks. Each viewer still owns its reliable events, exact state rows and delivery history.
+
+Use the following profiles with `tools/bench.py` and the same seeds, CPU allocation and hold durations.
+
+| Profile | Predictive handoff | Dense surveys |
+|---|---|---|
+| `threshold-active-before-peak` | off | off |
+| `threshold-active-predictive` | on | off |
+| `threshold-active-dense` | off | on |
+| `threshold` | on | on |
+
+The summary records `tail_predicted_ticks`, `tail_early_batches`, `tail_max_lead_us` and `shared_surveys`. A forecast can arm without a transferable batch. Check the actual early count, send age, fence waits, overruns, and referee jitter together. A 200-player check exercises the fallback. The ignored release test `compare_moving_surveys` compares row selection and reliable staging for 512 viewers in a moving 8,000-player crowd. It excludes socket delivery.
+
+Run the isolated 16-port transition test in a fresh process from this directory.
+
+```sh
+(
+    set -a
+    . ./config/threshold.env
+    set +a
+    cargo test --locked -p tide-server late_inline_to_queued_to_inline_loopback -- --ignored --nocapture
+)
+```

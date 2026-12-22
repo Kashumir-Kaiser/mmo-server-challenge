@@ -74,6 +74,11 @@
 //!   TIDE_TX_RING_RETRY_NOTIFY 1..1024 (default 1), notify every N full-ring retries
 //!   TIDE_TX_RING_DRAIN_ONCE off (default) or on (fixed published targets after joined fan-out)
 //!   TIDE_TX_TICK_BARRIER end (default) or pre-fanout (bounded previous-tick ring overlap)
+//!   TIDE_TX_TAIL_OVERLAP off (default) or on (Linux inline tails, requires TIDE_PORT_PIPELINE)
+//!   TIDE_TX_PREDICTIVE off (default) or on (advance eligible tail handoff during dense fanout)
+//!   TIDE_SURVEY_CONVERGENCE off (default) or on (share dense scans and fuse visibility radii)
+//!   TIDE_FAN_PREFETCH off (default) or on (x86-64, claimed viewer ranges)
+//!   TIDE_WORKER_DIAGNOSTICS off (default) or on (Linux per-pass CPU and host softnet counters)
 //!   TIDE_TX_DRAIN_WAIT reference (default) or round (retire completed lanes, coalesce notifications)
 //!   TIDE_TX_DIRTY_FLUSH off (default) or on (exact nonempty socket mask up to 64 ports)
 //!   TIDE_TX_RECYCLE_TRY off (default) or on (discard processed cache allocations on pool contention)
