@@ -1,39 +1,43 @@
 // Static terrain art and animated palm silhouettes for Ternhaven.
 import { ridgeHeight, ABYSS_CELL, beachBand, shoreDistance, mainland, mountainCell } from './world-layout.js';
 import {paintFormation,paintSlope} from './landform-art.js';
+import {PRACTICE_REEF,practiceReefCell} from './depth-ecology.js';
 function islandHash(x,y){return (Math.imul(x+31,73856093)^Math.imul(y+97,19349663))>>>0;}
 function islandMix(a,b,t){const u=[1,3,5].map(i=>parseInt(a.slice(i,i+2),16)),v=[1,3,5].map(i=>parseInt(b.slice(i,i+2),16));return '#'+u.map((x,i)=>Math.round(x+(v[i]-x)*t).toString(16).padStart(2,'0')).join('');}
 export function trenchDepth(x,y){return Math.max(0,Math.min(11,Math.floor((1-Math.hypot(x-ABYSS_CELL.x,y-ABYSS_CELL.y)/ABYSS_CELL.radius)*12)));}
-export const trenchSurfaceColors=['#326c7a','#306674','#2b606f','#285969','#245263','#214c5d','#1c4658','#1a4052','#17394c','#153345','#122e40','#10283b'];
-// Continuous depth contours on both sides of the waterline. The visual
-// offset has no effect on trenchDepth or on which cells can be dived.
-export function paintDepthBands(r,x,y,palette){
-  const slope=12/ABYSS_CELL.radius;
-  for(let v=0;v<32;v+=4){
-    const b=y-ABYSS_CELL.y+(v-14)/32;
-    let start=0,last=-1;
-    for(let u=0;u<32;u+=4){
-      const a=x-ABYSS_CELL.x+(u-14)/32;
+export const trenchSurfaceColors=['#104e83','#11467d','#133f76','#14396f','#153567','#14315f','#112c58','#112851','#102449','#101e44','#101b40','#0e1838'];
+// Use the same continuous contours above and below the waterline. The
+// optional rim fades into the open sea before reaching the stepped mask.
+export function paintDepthBands(r,x,y,palette,rim){
+  const practice=practiceReefCell(x,y);
+  const dx=x-(practice?PRACTICE_REEF.center[0]:ABYSS_CELL.x);
+  const dy=y-(practice?PRACTICE_REEF.center[1]:ABYSS_CELL.y);
+  const radius=practice?PRACTICE_REEF.radius:ABYSS_CELL.radius;
+  const step=rim&&Math.hypot(dx,dy)>radius-2?2:4;
+  for(let v=0;v<32;v+=step){
+    const b=dy+(v+step/2-16)/32;
+    let start=0,last=null;
+    for(let u=0;u<32;u+=step){
+      const a=dx+(u+step/2-16)/32,d=radius-Math.sqrt(a*a+b*b);
       const ripple=.56*Math.sin(.9*a+1.7*b)+.31*Math.sin(2.1*a-3.2*b)+.18*Math.cos(3*a+5*b);
-      const tone=Math.max(0,Math.min(11,Math.floor(12-Math.sqrt(a*a+b*b)*slope+ripple)));
-      if(last===tone)continue;
-      if(last>=0)r(start,v,u-start,4,palette[last]);
-      last=tone;start=u;
+      const tone=practice?0:Math.max(0,Math.min(11,Math.floor(12*d/radius+ripple)));
+      const edge=rim?Math.floor((d-.50+ripple*.14)*rim.length):0;
+      const color=rim&&edge<rim.length?rim[Math.max(0,edge)]:palette[tone];
+      if(last===color)continue;
+      if(last)r(start,v,u-start,step,last);
+      last=color;start=u;
     }
-    r(start,v,32-start,4,palette[last]);
+    r(start,v,32-start,step,last);
   }
 }
-// Avoid parsing and mixing the same colors every time a chunk is built.
-const trenchRipples=trenchSurfaceColors.map(c=>[
-  islandMix(c,'#80b5ba',.24),islandMix(c,'#0b293b',.18),islandMix(c,'#87bbc1',.18),islandMix(c,'#87bbc1',.11)
-]);
+const trenchOverlay=trenchSurfaceColors.map((color,i)=>color+(176+6*i).toString(16));
+const trenchRim=['#24ead600','#39efc92e','#54f2c446','#36d7ca52','#13afbe59','#1084ad68','#11619b88','#125489a2'];
 export function paintTrenchSurface(g,sx,sy,x,y,h){
-  const depth=trenchDepth(x,y),inks=trenchRipples[depth],r=(u,v,w,z,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);};
-  paintDepthBands(r,x,y,trenchSurfaceColors);
-  for(let i=0;i<6;i++){const k=islandHash(h%997+i,x+y);r(2+k%24,2+(k>>>9)%26,2+k%5,1,inks[i%3===0?0:1]);}
-  if(trenchDepth(x+1,y)!==depth||trenchDepth(x,y+1)!==depth){
-    r(4+h%9,7+(h>>>8)%16,10,1,inks[2]);
-    r(12+h%7,9+(h>>>8)%16,6,1,inks[3]);
+  const r=(u,v,w,z,c)=>{g.fillStyle=c;g.fillRect(sx+u,sy+v,w,z);};
+  paintDepthBands(r,x,y,trenchOverlay,trenchRim);
+  for(let i=0;i<3;i++){
+    const k=islandHash(h%997+i,x+y);
+    r(2+k%22,2+(k>>>9)%26,2+k%7,1,i===0?'#95ecd72b':'#00173930');
   }
 }
 // The sand/grass boundary follows a continuous interpolated material field,
@@ -105,21 +109,43 @@ export function paintHighland(g,sx,sy,x,y,h,level,height=ridgeHeight,theme=0,sol
  if(level>0||highlandTransition(x,y,height))paintSlope(g,sx,sy,x,y,level,height,theme,grass,true);
  if(solid(x,y))paintFormation(g,sx,sy,x,y,solid,'cliff');
 }
+// The moving heart of the crown stays above a stationary root. The three
+// poses can also be used as different growth habits on the school coast.
+export function paintPalm(r,p,frame){
+ const c=15+frame,ink='#224a40',dark='#246345',green='#349453',leaf='#80bf48',sun='#c0de62';
+ r(10,40,13,2,'#74553a');r(12,41,7,2,'#644431');
+ for(let y=17;y<41;y++){
+  const x=11+Math.round((y-31)**2/48),w=y>36?7:6;
+  r(x,y,w,1,'#693c30');r(x+1,y,w-2,1,y%5===4?'#904e34':'#c47e42');
+  r(x+1,y,2,1,y%5===0?'#ffce76':y%5===4?'#ac6138':'#e89848');
+ }
+ // Fronds behind the central spear.
+ p([[c,15],[c-7,6],[c-5,1],[c,4],[c+1,8],[c+4,1],[c+8,0],[c+7,8],[c+4,16]],ink);
+ p([[c-2,12],[c-6,6],[c-5,2],[c-1,5],[c+1,10],[c+4,4],[c+7,1],[c+5,9],[c+2,15]],green);
+ p([[c,12],[c+1,6],[c+7,1],[c+3,7],[c+1,14]],leaf);
+ for(const side of [-1,1]){
+  const x=d=>Math.max(0,Math.min(32,c+side*d));
+  const frond=(q,color)=>p(q.map(([d,y])=>[x(d),y]),color);
+  frond([[0,16],[3,8],[9,4],[14,5],[16,10],[12,9],[11,11],[8,9],[7,12],[4,12],[1,16]],ink);
+  frond([[0,14],[4,8],[9,5],[14,6],[15,9],[11,7],[11,9],[8,8],[7,10],[4,10]],green);
+  frond([[1,13],[4,7],[9,4],[13,5],[8,6]],leaf);
+  r(x(9)-1,4,3,1,sun);
+  // Long hanging pinnae, with little gaps at the ends.
+  frond([[0,16],[4,12],[10,12],[15,15],[16,23],[13,21],[13,24],[10,20],[9,22],[6,19],[4,20],[1,18]],ink);
+  frond([[0,15],[5,12],[10,13],[14,16],[15,21],[12,18],[12,21],[9,18],[8,20],[5,17],[3,19]],dark);
+  frond([[0,15],[4,11],[10,11],[15,15],[16,20],[12,16],[12,18],[9,15],[8,18],[5,15],[1,17]],green);
+  frond([[0,15],[4,11],[9,10],[14,13],[16,18],[12,14],[8,13],[8,15],[5,13]],leaf);
+  r(x(6)-1,11,3,1,sun);
+  const end=side<0?27:30;
+  frond([[0,15],[4,15],[8,19],[9,end],[6,end-3],[5,end-2],[3,23],[2,24],[0,20]],ink);
+  frond([[0,15],[4,16],[7,20],[8,end-2],[6,end-5],[5,end-4],[3,21],[2,22]],green);
+  frond([[0,15],[4,15],[7,19],[8,24],[5,20],[5,22],[3,18]],leaf);
+  r(x(3),16,2,1,sun);
+ }
+ for(const [u,y] of [[c-3,16],[c,17]]){
+  r(u,y,4,4,'#613d2e');r(u,y,3,3,'#ab5c29');r(u,y,2,2,'#ea952b');r(u,y,1,1,'#ffe068');
+ }
+}
 export function createPalmArt(sprite){
-  return Array.from({length:3},(_,frame)=>sprite(32,44,(r,p)=>{
-    const c=17+[-1,0,1][frame];
-    p([[13,42],[11,35],[12,27],[14,20],[16,13],[20,12],[18,21],[16,29],[16,36],[19,42]],'#77553d');
-    p([[15,40],[13,34],[14,27],[17,18],[19,14],[18,23],[16,30],[17,37],[18,40]],'#b88e60');
-    for(let j=0;j<4;j++)r(14+(j>1?2:0),21+j*5,3,1,'#d8b17a');
-    const fronds=[
-      [[c,14],[c-7,6],[3,5],[0,9],[6,8],[11,10],[c-3,16]],
-      [[c,13],[c-8,13],[3,17],[1,24],[6,21],[11,18],[c,17]],
-      [[c,13],[c-2,4],[c+2,0],[c+5,3],[c+4,9],[c+2,14]],
-      [[c,13],[c+6,5],[29,5],[32,10],[26,8],[22,11],[c+2,17]],
-      [[c,14],[c+8,14],[30,19],[31,27],[27,24],[23,19],[c+2,18]],
-      [[c,15],[c+4,21],[c+5,29],[c+2,24],[c-1,19],[c-2,16]]
-    ];
-    fronds.forEach((q,i)=>{p(q,'#315e48');p(q.map(([x,y],j)=>j===0?[x,y]:[x+(x<c?1:x>c?-1:0),y+1]),i%2?'#52835b':'#81a75f');});
-    r(c-2,12,5,3,'#b4c67b');r(c-2,15,3,3,'#987045');r(c+1,16,2,3,'#b38b53');r(c,14,2,1,'#e0bf76');
-  }));
+ return Array.from({length:3},(_,frame)=>sprite(32,44,(r,p)=>paintPalm(r,p,frame)));
 }

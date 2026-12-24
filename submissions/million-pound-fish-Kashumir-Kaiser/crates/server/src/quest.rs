@@ -27,6 +27,7 @@ struct Objective{
     #[serde(default)] fitting:Option<u8>,
     #[serde(default)] max_misses:Option<u8>,
     #[serde(default)] min_score:u32,
+    #[serde(default)] clean_alternative:Option<u32>,
     #[serde(default)] min_blank:u8,
     #[serde(default)] min_line:u8,
 }
@@ -277,6 +278,10 @@ impl Book{
             for (slot,o) in q.objectives.iter().enumerate(){
                 if p.counts[slot]>=o.goal{continue;}
                 let amount=match (o.kind,event){
+                    (Kind::Catch,Event::Catch{island:here,catch:c}) if here==island&&c.won&&o.clean_alternative.is_some()=>{
+                        if o.species==Some(crate::species::family(c.species)){o.goal}
+                        else{u8::from(c.breaks==0 && c.weight>=o.clean_alternative.unwrap())}
+                    },
                     (Kind::Catch,Event::Catch{island:here,catch:c}) if here==island&&c.won
                         &&c.weight>=o.min_weight&&c.score>=o.min_score&&o.species.map_or(true,|id|id==c.species||id==crate::species::family(c.species))
                         &&o.max_misses.map_or(true,|n|c.breaks<=n)=>1,
@@ -426,6 +431,25 @@ mod tests{
         claim(&mut b,13,1,1241,g);assert_eq!(b.snapshot(g)[12][3],2);
     }
     #[test]
+    fn flawless_local_catches_earn_one_guardian_mark_each(){
+        let mut b=Book::default();
+        b.test_complete(17);
+        let g=GearView{blank:2,..gear()};
+        accept(&mut b,21,0,1,g);
+        catch(&mut b,2,caught());
+        catch(&mut b,1,CatchEvent{weight:249,..caught()});
+        catch(&mut b,1,CatchEvent{breaks:1,..caught()});
+        catch(&mut b,1,CatchEvent{won:false,..caught()});
+        assert_eq!(&b.snapshot(g)[20][..3],&[2,1,0]);
+        for mark in 1..=4{
+            catch(&mut b,1,CatchEvent{weight:250,..caught()});
+            assert_eq!(&b.snapshot(g)[20][..3],&[if mark==4{3}else{2},1,mark]);
+        }
+        assert_eq!(b.permits(),0);
+        assert_eq!(claim(&mut b,21,0,2,g),Reward{coins:180,materials:8,parts:3});
+        assert_eq!(b.permits(),1);
+    }
+    #[test]
     fn advanced_school_chapters_and_optional_badges(){
         let mut b=Book::default();let g=gear();
         // Directly seed prior completed chapters for this focused test.
@@ -440,15 +464,19 @@ mod tests{
         catch(&mut b,1,caught());
         assert_eq!(b.snapshot(g)[16][0],2);
         b.credit(Event::Technique{island:1,skills:1<<8});
-        assert_eq!(claim(&mut b,17,0,2,g),Reward{coins:85,materials:5,parts:2});
+        assert_eq!(&b.snapshot(g)[16][..3],&[2,2,1]);
+        assert!(b.interact(quest(17).unwrap(),0,true,2,g).is_err());
+        b.credit(Event::Technique{island:1,skills:1<<8});
+        assert_eq!(&b.snapshot(g)[16][..3],&[3,3,1]);
+        assert_eq!(claim(&mut b,17,0,2,g),Reward{coins:130,materials:7,parts:2});
         accept(&mut b,21,0,3,g);
         catch(&mut b,1,CatchEvent{species:7,weight:1600,..caught()});
-        assert_eq!(b.snapshot(g)[20][0],2);
+        assert_eq!(&b.snapshot(g)[20][..3],&[2,0,4]);
         let upgraded=GearView{blank:2,..g};
         b.credit(Event::Equipment(upgraded));
         assert_eq!(b.snapshot(upgraded)[20][0],3);
         assert_eq!(b.permits(),0);
-        assert_eq!(claim(&mut b,21,0,4,upgraded),Reward{coins:110,materials:6,parts:3});
+        assert_eq!(claim(&mut b,21,0,4,upgraded),Reward{coins:180,materials:8,parts:3});
         assert_eq!(b.permits(),1);
         assert!(b.interact(quest(21).unwrap(),0,true,5,upgraded).is_err());
         let known=GearView{species_seen:(1<<4)|(1<<5),..upgraded};

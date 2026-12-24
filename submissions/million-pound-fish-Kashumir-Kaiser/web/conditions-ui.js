@@ -27,7 +27,7 @@ export function conditionHint(tick,x,y,region=null,depth=null){
     if(depth===null&&!(region>=1&&region<=4))return '';
     const c=conditionView(tick,x,y,region,depth);
     if(!c)return '';
-    return (depth!==null?c.period+' · '+c.label+' above · ':'')+'Conditions: +'+c.bonus+' pp rare chance';
+    return (depth!==null?c.period+' · '+c.label+' above · ':'')+'Rare chance +'+c.bonus+' percentage points';
 }
 export function shoalConditionLine(tick,island,position){
     const c=conditionView(tick,position.x,position.y,island.id);

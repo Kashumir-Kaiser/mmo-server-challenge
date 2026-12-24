@@ -1,7 +1,7 @@
 //! One contiguous starter island. Matches tools/map.py and web/world-layout.js.
 #[derive(serde::Deserialize)]
 #[serde(rename_all="camelCase")]
-struct Town { captain:[i32;2],spawns:Vec<[i32;2]>,settlements:Vec<Settlement>,docks:Vec<Dock>,extra_markets:Vec<[i32;2]>,shore_fishing:Vec<[i32;4]>, coast_access:Vec<[i32;5]> }
+struct Town { roads:Vec<[i32;2]>,captain:[i32;2],spawns:Vec<[i32;2]>,settlements:Vec<Settlement>,docks:Vec<Dock>,extra_markets:Vec<[i32;2]>,shore_fishing:Vec<[i32;4]>, coast_access:Vec<[i32;5]> }
 #[derive(serde::Deserialize)]
 struct Settlement { head:[i32;2],market:[i32;2],captain:[i32;2] }
 #[derive(serde::Deserialize)]
@@ -11,6 +11,7 @@ fn town()->&'static Town {
     static DATA:std::sync::OnceLock<Town>=std::sync::OnceLock::new();
     DATA.get_or_init(||serde_json::from_str(include_str!("../../../web/starter-town.json")).expect("starter town"))
 }
+pub fn roads()->&'static [[i32;2]]{&town().roads}
 pub fn spawn_count()->usize{town().spawns.len()}
 pub fn head(x:f32,y:f32)->bool{crate::interaction_map::may(x,y,0,crate::interaction_map::HEAD)&&town().settlements.iter().any(|s|near(x,y,s.head,44.))}
 pub fn market(x:f32,y:f32)->bool{starter_market(x,y).is_some()}

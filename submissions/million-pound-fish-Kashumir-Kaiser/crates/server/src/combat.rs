@@ -67,7 +67,7 @@ impl Profile {
     // remain unchanged. A counter is always followed by a steady round.
     pub fn attack(self,phase:u8,turn:u32)->Attack{self.attack_variant(phase,turn,false)}
     pub fn attack_variant(self,phase:u8,turn:u32,ascended:bool)->Attack{
-        let interval=if ascended||self.species==crate::species::LEVIATHAN&&phase>=3{2}else{3};
+        let interval=if ascended||self.species==crate::species::LEVIATHAN&&phase>=2{2}else{3};
         let offset=if interval==2{1}else if self.intensity>=3{2}else{1};
         if turn%interval!=offset{return Attack::Steady;}
         let def=catalog()[self.species as usize].as_ref().expect("validated combat profile");
@@ -226,7 +226,7 @@ mod tests{
                 for phase in [0,1,2,3,4,5,u8::MAX] {
                     for ascended in [false,true] {
                         for turn in (0..=96u32).chain([u32::MAX-2,u32::MAX-1,u32::MAX]) {
-                            let interval=if ascended||family==crate::species::LEVIATHAN&&phase>=3{2}else{3};
+                            let interval=if ascended||family==crate::species::LEVIATHAN&&phase>=2{2}else{3};
                             let offset=if interval==2{1}else if intensity>=3{2}else{1};
                             let expected=if turn%interval!=offset {Attack::Steady}else{
                                 let pattern=&def.phases[(phase as usize).min(def.phases.len()-1)];
@@ -355,7 +355,9 @@ mod tests{
         assert_eq!(Profile::for_species(13).unwrap().attack(0,1),Attack::Armor);
         assert_eq!(Profile::for_species(15).unwrap().attack(0,1),Attack::Lightning);
         let p=Profile::for_species(17).unwrap();
-        assert_eq!(p.attack(0,2),Attack::Dive);assert_eq!(p.attack(1,2),Attack::AbyssalDrag);assert_eq!(p.attack(2,2),Attack::Lightning);
+        assert_eq!(p.attack(0,2),Attack::Dive);assert_eq!(p.attack(1,2),Attack::AbyssalDrag);
+        assert_eq!(p.attack(2,1),Attack::Lightning);assert_eq!(p.attack(2,2),Attack::Steady);
+        assert_eq!(p.attack(2,3),Attack::Surge);
         assert_eq!(p.attack(3,0),Attack::Steady);assert_eq!(p.attack(3,1),Attack::Rend);assert_eq!(p.attack(3,3),Attack::Siphon);
         assert_eq!(p.attack(4,1),Attack::FinalCast);assert_eq!(p.attack(4,3),Attack::FinalCast);
         for species in 1..=crate::species::COUNT as u8{

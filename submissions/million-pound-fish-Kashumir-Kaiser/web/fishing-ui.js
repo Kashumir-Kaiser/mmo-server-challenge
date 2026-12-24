@@ -41,15 +41,15 @@ export function checkPresentation(fight,t,log,sent,sequence,needle,quality){
   const showPattern=!sent&&memorize;
   let cue,state;
   if(![0,2,3,4].includes(kind)){state="closed";cue="Unsupported check · rebuild the server.";}
-  else if(sent){const hit=quality(kind,fight.seed,log,t)>0;state=hit?"hit":"miss";cue=hit?"Input sent · predicted hit":"Input sent · predicted miss";}
+  else if(sent){const hit=quality(kind,fight.seed,log,t)>0;state=hit?"hit":"miss";cue=hit?"On target!":"Off target";}
   else if(preparing){state="ready";cue="Get ready…";}
-  else if(t>limit){state="closed";cue="Input window closed · awaiting crew";}
-  else if(kind===0){state="active";cue="Strike when the marker reaches the gold band.";}
+  else if(t>limit){state="closed";cue="Time’s up! Waiting for the crew.";}
+  else if(kind===0){state="active";cue="Strike when the needle hits gold.";}
   else if(kind===3){state="active";cue="Connect matching marks without crossing. Fill all 16 cells.";}
-  else if(kind===4){state="active";cue="Tap each circle as its outer ring meets the edge.";}
-  else if(memorize){state="memorize";cue="Memorize the three marks · input locked.";}
-  else if(blackout){state="blackout";cue="Pattern hidden · get ready to recall.";} 
-  else{state="active";cue="Repeat the pattern from memory.";}
+  else if(kind===4){state="active";cue="Tap each circle when its ring turns green.";}
+  else if(memorize){state="memorize";cue="Remember these three numbers.";}
+  else if(blackout){state="blackout";cue="Get ready to repeat them.";}
+  else{state="active";cue="Enter the three numbers in order.";}
   return {state,cue,pattern:showPattern?pattern.map(i=>i+1):[],next:-1,progress:Math.min(3,log.length),needle:needle(fight.seed,Math.max(0,t))/64*100,time:Math.max(0,Math.min(1,(limit-t)/(limit-3)))};
 }
 export function crewRows(members,me,nameFor){
@@ -58,7 +58,12 @@ export function crewRows(members,me,nameFor){
 }
 export function resultPresentation(m,me,nameFor){
   if(m.type==='duel_result')return duelPresentation(m,nameFor);
-  if(m.type==="ended")return {tone:m.text.includes("snapped")?"loss":"neutral",title:m.text.includes("snapped")?"Line snapped":"Line ended",detail:m.text,weight:null,score:null};
+  if(m.type==="ended"){
+    const snapped=m.text.includes("snapped");
+    return {tone:snapped?"loss":"neutral",title:snapped?"Line snapped":"Line ended",
+      detail:snapped?(m.text.includes("owner")?"The lead angler lost the fish.":"The fish got away. Match each cue before time runs out."):m.text,
+      weight:null,score:null};
+  }
   const win=m.winner===me;
   return {tone:win?"win":"share",title:win?(m.weight===1000000?"LEGEND LANDED":roamerBySpecies(m.species)?"GIANT LANDED":"Catch secured"):"Catch landed",detail:win?"Added to your creel":nameFor(m.winner)+" landed it · "+m.cash.toLocaleString()+" coins for you",weight:m.weight,score:m.score};
 }
@@ -96,6 +101,9 @@ export function createFishingUI($,drawPortrait){
     mastery.hidden=!Array.isArray(run)||run.length!==2;
     mastery.textContent=mastery.hidden?'':!run[1]?'Solo mastery disqualified for this cast (miss or other angler).': 'Solo mastery · signature counters '+[0,1,2].map(i=>run[0]&(1<<i)?'✓':'○').join(' ')+' · no missed checks';
     const species=speciesById(m.species);
+    const portrait=$("fish-target");
+    portrait.hidden=!!m.duel;
+    if(fresh&&!m.duel)drawPortrait(portrait,m.weight,m.species);
     $("fight-title").textContent=presentation.title;
     hud.dataset.rarity=species?.rarity??"";
     $("fight-weight").textContent=m.duel?"Equal tackle":m.weight.toLocaleString()+" lb";
@@ -124,7 +132,7 @@ export function createFishingUI($,drawPortrait){
     }
     const memoryReady=fight.kind===2&&gate.frame(fight.round,t,!v.pattern.length&&patternBox.hidden&&marks.every(p=>p.textContent===""));
     if(fight.kind===2&&v.state==="active"&&!memoryReady){
-      v.state="blackout";v.cue="Pattern hidden · get ready to recall.";
+      v.state="blackout";v.cue="Get ready to repeat them.";
     }
     const padsEnabled=fight.kind===2&&v.state==="active"&&memoryReady;
     const key=JSON.stringify([v.state,v.cue,v.pattern,v.next,v.progress,fight.kind,padsEnabled]);

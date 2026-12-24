@@ -16,10 +16,12 @@ assert.deepEqual(actions,[{op:'tactic',round:6,tactic:'release'}]);assert($('tac
 assert(!ui.receive({round:5,combat:{...snapshot,line:{...snapshot.line,tactic:'release',chosen:true}}}));
 assert(ui.receive({round:6,combat:{...snapshot,line:{...snapshot.line,tactic:'release',chosen:true}}}));
 assert.equal($('combat-choice').textContent,'Locked: release');
+assert.equal($('combat-cue').textContent,'Complete the check to release.');
 ui.begin({round:6,combat:snapshot});assert.equal($('combat-choice').textContent,'Locked: release');assert(!ui.choose('reel'));
 ui.begin({round:7,combat:{...snapshot,stamina:20,line:{...snapshot.line,tension:72,endurance:80}}});
 assert.equal($('combat-tension').dataset.danger,'high');assert(!$('tactic-brace').disabled);
-ui.update(true);assert(!ui.choose('brace'));assert($('tactic-brace').disabled);
+assert.match($('combat-cue').textContent,/High tension/);
+ui.update(true);assert.match($('combat-cue').textContent,/Check closed/);assert(!ui.choose('brace'));assert($('tactic-brace').disabled);
 ui.begin({round:8,combat:snapshot});assert(ui.choose('brace'));ui.notice('Combat: That fishing check has ended.');
 ui.reset();assert($('combat-hud').hidden);assert(!ui.choose('release'));
 ui.begin({round:9,combat:snapshot});assert(ui.receive({round:9,source:'supply',combat:{...snapshot,line:{...snapshot.line,tension:0}}}));assert.equal($('combat-tension').value,0);assert(!$('tactic-brace').disabled);

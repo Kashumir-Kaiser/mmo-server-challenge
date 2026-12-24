@@ -166,6 +166,7 @@
 mod dev;
 mod fish;
 mod balance;
+mod market_tides;
 mod progression;
 mod combat;
 mod quest;

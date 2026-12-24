@@ -183,19 +183,20 @@ export function createOcclusion(){
   return {draw,reset(){previous.clear();next.clear();last=0;}};
 }
 export function drawLocalMarker(ctx,x,y,layer){
-  x=Math.round(x);y=Math.round(y);const w=layer===1?18:9;
-  ctx.fillStyle='#19383e';ctx.fillRect(x-w-1,y+4,w*2+3,3);
-  ctx.fillStyle='#fff0b6';ctx.fillRect(x-w,y+4,4,1);ctx.fillRect(x+w-3,y+4,4,1);
-  ctx.fillRect(x-w,y+5,1,2);ctx.fillRect(x+w,y+5,1,2);
-  ctx.fillStyle='#83d9c7';ctx.fillRect(x-3,y+5,7,1);
+  // Keep the deck and paint visible. Two flecks flank the waterline
+  // (or the boots) even when a crowded nameplate has to move.
+  x=Math.round(x);y=Math.round(y)+(layer===1?9:4);
+  const w=layer===1?16:8;
+  ctx.fillStyle='#fff6bb';ctx.fillRect(x-w-2,y,4,1);ctx.fillRect(x+w-2,y,4,1);
+  ctx.fillStyle='#85e6cf';ctx.fillRect(x-w,y+1,3,1);ctx.fillRect(x+w-3,y+1,3,1);
 }
 export function drawPlayerLabel(ctx,name,x,y,self=false){
   const title=self?'You':String(name||'Angler').slice(0,16);
   const w=title.length*5+8;x=Math.round(x);y=Math.round(y);
-  ctx.font='8px monospace';ctx.textAlign='center';
-  ctx.fillStyle=self?'#21494b':'#19383dd9';ctx.fillRect(x-Math.floor(w/2),y-8,w,11);
-  ctx.fillStyle=self?'#ffe2a3':'#b4d1be';ctx.fillRect(x-Math.floor(w/2),y+2,w,1);
-  ctx.fillStyle=self?'#fff2cc':'#f0e7d1';ctx.fillText(title,x,y);
+  const start=x-Math.floor(w/2);
+  ctx.font='bold 8px monospace';ctx.textAlign='center';
+  ctx.fillStyle=self?'#ffdc81':'#112b3ce0';ctx.fillRect(start,y-8,w,11);
+  ctx.fillStyle=self?'#172e40':'#fff4d8';ctx.fillText(title,x,y);
 }
 export function drawCrowdCounts(ctx,groups){
   ctx.font='bold 8px monospace';ctx.textAlign='center';
@@ -238,13 +239,14 @@ function selectedAnchor(x,y,half,a,self,halfSelf,hud,w,h){
 // Display-only. Filter against cached HUD rectangles once, then choose
 // at most eight names without sorting the crowd or changing portrait order.
 export function nameplates(){
-  let kept=new Set(),next=new Set(),portrait=null;
+  let kept=new Set(),next=new Set(),portrait=null,solo=false;
   const coversPortrait=(l,r,t,b)=>portrait&&l<portrait.right&&r>portrait.left&&
     t<portrait.bottom&&b>portrait.top;
   const candidates=[];
   const paint=(ctx,crowd,self,party,focus,compact,hud=[])=>{
     const {width:w,height:h}=ctx.canvas,cap=compact?3:8;
     next.clear();
+    solo=!crowd.display.length&&!crowd.overflow.length;
     let length=0;
     const halfSelf=self.flags&16?58:40;
     // The normal arrangement puts focus first. Reserve the actual placed
@@ -304,6 +306,7 @@ export function nameplates(){
   // The local marker remains visible even when a selected boat sits
   // directly over the usual "You" label. Stay inside the local reservation.
   paint.drawLocal=(ctx,self)=>{
+    if(solo)return;
     const x=Math.round(self.x),y=Math.round(self.y-(self.flags&16?52:self.layer===1?25:30));
     if(!coversPortrait(x-12,x+12,y-8,y+3)){
       drawPlayerLabel(ctx,'You',x,y,true);

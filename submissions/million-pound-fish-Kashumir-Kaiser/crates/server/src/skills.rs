@@ -252,7 +252,9 @@ impl Encounter{
             if !hit{o.guard=true;}
             self.ward-=1;
         }
-        if hit{self.focus=self.focus.saturating_add(HIT_FOCUS).min(MAX_FOCUS);self.streak=self.streak.saturating_add(1).min(3);}
+        // Weak hits still build a streak, but clean inputs refill focus faster.
+        let restored=if quality>=120{HIT_FOCUS}else if quality>=100{10}else{6};
+        if hit{self.focus=self.focus.saturating_add(restored).min(MAX_FOCUS);self.streak=self.streak.saturating_add(1).min(3);}
         else{self.streak=0;}
         o
     }
@@ -395,10 +397,16 @@ mod tests{
         assert!(e.activate(&l,1,2,1,0).is_err());
         e.activate(&l,1,1,1,100).unwrap();assert_eq!(e.focus,40);
         assert!(e.activate(&l,1,1,1,101).is_err());
-        let o=e.resolve(110);assert_eq!(o.score_pct,25);assert!(o.applied);assert_eq!(e.focus,55);
+        let o=e.resolve(110);assert_eq!(o.score_pct,25);assert!(o.applied);assert_eq!(e.focus,50);
         assert!(e.activate(&l,1,1,1,199).is_err());
-        e.activate(&l,1,1,1,200).unwrap();assert!(!e.resolve(0).applied);assert_eq!(e.focus,35);assert_eq!(e.streak,0);
+        e.activate(&l,1,1,1,200).unwrap();assert!(!e.resolve(0).applied);assert_eq!(e.focus,30);assert_eq!(e.streak,0);
         for _ in 0..10{e.resolve(100);}assert_eq!(e.focus,100);assert_eq!(e.streak,3);
+        for (quality,gain) in [(0,0),(1,6),(99,6),(100,10),(119,10),(120,15),(150,15)]{
+            let mut round=Encounter::default();
+            round.resolve(quality);
+            assert_eq!(round.focus,60+gain);
+            assert_eq!(round.streak,u8::from(quality>0));
+        }
     }
     #[test]
     fn guards_wards_role_limits_and_risky_check(){

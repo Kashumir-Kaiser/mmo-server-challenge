@@ -14,16 +14,34 @@ assert.equal(rankView({...base,xp:40}).progress,.5);
 assert.equal(rankView({...base,rank:8,xp:16000}).next,null);
 const dom=new Map(),$=id=>{if(!dom.has(id))dom.set(id,{style:{}});return dom.get(id);};
 const actions=[],ui=createProgressionUI($,(op,args)=>actions.push({op,...args}));
-ui.reset();assert($('rank-breakthrough').disabled);
+ui.reset();assert($('rank-breakthrough').disabled);assert($('rank-toggle').hidden);
+// The field meter and the ledger must agree, including excess XP held for a missing catch.
+for(const rank of RANKS){
+  ui.receive({...base,xp:rank.xp,best:rank.weight,rank:rank.id});
+  assert(!$('rank-toggle').hidden);
+  assert.equal($('rank-hud-name').textContent,'Rank '+(rank.id+1)+' · '+rank.name);
+  assert.equal($('rank-hud-icon').className,'crest crest-'+rank.id);
+  assert.equal($('rank-hud-xp').textContent,$('rank-xp').textContent);
+  assert.equal($('rank-hud-bar').style.transform,$('rank-bar').style.transform);
+  assert.equal($('rank-hud-action').textContent,'');
+}
+ui.receive({...base,xp:100,best:99});
+assert.equal($('rank-hud-bar').style.transform,'scaleX(1)');
+assert.match($('rank-conditions').textContent,/99 \/ 100 lb/);
+assert.equal($('rank-hud-action').textContent,'');
+ui.receive({...base,xp:79,crew_best:100});
+assert.match($('rank-conditions').textContent,/1 XP to go/);
+ui.receive({...base,xp:80,crew_best:100});
+assert.equal($('rank-hud-action').textContent,'Rank up');
 ui.receive({...base,xp:100,best:200,catches:3});assert(!$('rank-breakthrough').disabled);
 $('rank-breakthrough').onclick();$('rank-breakthrough').onclick();
 assert.deepEqual(actions,[{op:'breakthrough',rank:1}]);assert($('rank-breakthrough').disabled);
 ui.notice('Rank: Stand still outside a fishing encounter.');assert(!$('rank-breakthrough').disabled);
 $('rank-breakthrough').onclick();
 ui.receive({...base,xp:100,rank:1,best:200,catches:3});assert($('rank-breakthrough').disabled);
-assert.equal($('rank-name').textContent,'Apprentice · Điếu Đồ');
+assert.equal($('rank-name').textContent,'Apprentice');
 ui.receive({...base,rank:8,xp:16000,best:1000000});assert($('rank-breakthrough').hidden);
-ui.reset();assert.equal($('rank-name').textContent,'Novice · Tân Thủ');
+ui.reset();assert.equal($('rank-name').textContent,'Novice');
 const build={...base,rank:8,xp:16000,attributes:[4,4,4,4,4],build_revision:3};
 assert.equal(buildView(build).free,4);
 assert.deepEqual(buildView({...build,attributes:[8,8,8,0,0]}).effects.slice(0,3),['+2 pulls at quality 110+','+24% contribution','+2 line damage capacity']);

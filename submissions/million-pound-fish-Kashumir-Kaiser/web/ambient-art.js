@@ -1,3 +1,5 @@
+import {civicFrame} from './civic-art.js';
+import {houseFrame} from './settlement-art.js';
 // World-anchored, stateless environmental motion. No particle objects,
 // timers, new canvases, per-frame terrain scans, or gameplay state.
 const mod=(a,b)=>((a%b)+b)%b,TAU=Math.PI*2;
@@ -13,7 +15,7 @@ export function windFrame(now,x,y,seed,weatherWind=0){
 }
 // Add anchors once, then store references in every chunk intersecting their
 // conservative visual envelope. Only existing visible terrain chunks query it.
-export function createAmbientPlan(town,islands,mask,cottageLook,isNamedHome){
+export function createAmbientPlan(town,islands,mask,cottageLook,isNamedHome,vegetation,wildlife,domestic){
  const all=[],bins=new Map(),add=(kind,cx,cy,u,v,theme=0)=>{
   const seed=hash(cx,cy),x=cx*32+u,y=cy*32+v,id=all.length;
   const a={kind,x,y,cx,cy,theme,seed,id};all.push(a);
@@ -23,8 +25,11 @@ export function createAmbientPlan(town,islands,mask,cottageLook,isNamedHome){
    }
  };
  for(const [x,y,k,v] of town.props){
-  if(k==='home'&&v===1)add('smoke',x,y,26,-15);
-  if(k==='cottage'&&cottageLook(x,y,hash(x,y),v).variant===0)add('smoke',x,y,24,3);
+  if(k==='home'&&v===1)add('smoke',x,y,37,-46);
+  if(k==='cottage'&&cottageLook(x,y,hash(x,y),v).variant===0){
+   const {w,h,foot}=houseFrame(x,y,false,vegetation?.buildings);
+   add('smoke',x,y,16+Math.round(8*w/28),29-foot+Math.round(h/10));
+  }
   if(k==='bed')add('insect',x,y,16,8);
  }
  function buoy(x,y,theme){if(x>=0&&y>=0&&x<400&&y<400&&mask(x,y)===2)add('buoy',x,y,16,16,theme);}
@@ -33,7 +38,10 @@ export function createAmbientPlan(town,islands,mask,cottageLook,isNamedHome){
  for(const i of islands){
   for(const [dx,dy,job] of i.plots){
    const x=i.cx+dx,y=i.cy+dy;
-   if(job===1&&!isNamedHome(x,y))add('smoke',x,y,25,-11,i.theme);
+   if(job===1&&!isNamedHome(x,y)){
+    const {w,h,foot}=civicFrame(x,y)??houseFrame(x,y,true,vegetation?.buildings);
+    add('smoke',x,y,16+Math.round(9*w/32),27-foot+Math.round(5*h/48),i.theme);
+   }
   }
   for(const [dx,dy,k] of i.features){
    const x=i.cx+dx,y=i.cy+dy;
@@ -42,6 +50,23 @@ export function createAmbientPlan(town,islands,mask,cottageLook,isNamedHome){
    if(k==='pond'&&hash(x,y)%3===0)add('pond',x,y,16,16,i.theme);
   }
   for(const dx of [3,7]){buoy(i.cx+i.edge+dx,i.cy-2,0);buoy(i.cx+i.edge+dx,i.cy+2,1);}
+ }
+ // Share already-validated clearings. Each cluster is anchored away from
+ // the centre of the path so that the butterfly can cross it on a breeze.
+ for(const a of wildlife?.all||[]){
+  if(a.seed%5>=3)continue;
+  const [x,y]=a.route.at(-1);
+  add('insect',x,y,16,13,(a.seed>>>17)%3);
+ }
+ for(const a of domestic?.all||[]){
+  if(!a.points||a.seed%3!==0||a.variant===3)continue;
+  const [x,y]=a.points.at(-1);
+  add('insect',x,y,16,15,(a.seed>>>19)%3);
+ }
+ // Night roosts sit in the actual canopies. The foot remains the sort key.
+ for(const tree of vegetation?.all||[]){
+  if(tree.kind==='palm'||tree.seed%39!==1)continue;
+  add('owl',tree.cellX,tree.cellY,tree.rootX,tree.rootY+1,tree.variant);
  }
  return {all,bins};
 }
@@ -65,26 +90,60 @@ export function paintAmbient(g,a,ox,oy,now,light){
    }
   }else if(kind==='buoy'){
    const bob=Math.round(2*Math.sin(now*.002+seed%17)),sway=Math.round(wind*2*Math.sin(now*.0017+seed%9)),u=sway;
-   g.globalAlpha=prev*.5;r(u-7,4,14,1,'#9dc7ba');r(u-4,6,8,1,'#a4c9bf');
+   g.globalAlpha=prev*.65;
+   r(u-7,4,15,1,'#88d3cc');r(u-4,6,9,1,'#bcead6');
    g.globalAlpha=prev;
-   const col=a.theme?'#58937e':'#bc6653',hi=a.theme?'#c4d9a6':'#ecc18a';
-   r(u-3,bob,7,4,'#314f51');r(u-2,bob-4,5,6,col);r(u-1,bob-5,3,1,hi);r(u-1,bob-3,1,4,hi);
-   r(u,bob-10,1,5,'#694f42');r(u-1,bob-11,3,2,hi);
-   if(light.night>.4&&mod(now+seed%2000,2000)<430){g.globalAlpha=prev*light.night;r(u-2,bob-12,5,3,'#f9e1a4');}
+   const col=a.theme?'#139e7d':'#e64c2f',hi=a.theme?'#8bf7bd':'#ffa15d',ink='#204152';
+   const flash=light.night>.4&&mod(now+seed%2000,2000)<430;
+   r(u-4,bob,9,4,ink);r(u-3,bob-5,7,8,ink);r(u-2,bob-4,5,6,col);
+   r(u-3,bob,7,2,col);r(u-2,bob-2,5,2,'#fff2bd');r(u-2,bob-4,1,2,hi);
+   r(u-1,bob-10,3,5,ink);r(u,bob-8,1,3,'#edb261');
+   r(u-2,bob-13,5,5,ink);r(u-1,bob-12,3,3,flash?'#fffacc':hi);
+   if(flash){
+    g.globalAlpha=prev*light.night*.28;
+    r(u-4,bob-15,9,9,'#ffcf64');r(u-7,bob-11,15,1,'#fff79c');
+   }
   }else if(kind==='pond'){
    const t=mod(now+seed%3700,3700)/3700;
    if(t>.65)return;
    const radius=2+Math.floor(t*13),fade=(1-t/.65)*.64;
    g.globalAlpha=prev*fade;
    r(-radius,-2,radius*2+1,1,'#b0c9aa');r(-radius,0,2,2,'#b0c9aa');r(radius-1,0,2,2,'#b0c9aa');r(-radius+2,3,Math.max(1,radius*2-3),1,'#b0c9aa');
+  }else if(kind==='owl'){
+   if(light.night<.25)return;
+   const u=seed%2?6:-6,v=-22+Math.round(Math.sin(now*.002+seed%31)*.75);
+   const blink=mod(now+seed%4800,4800)<220,look=Math.round(Math.sin(now*.001+seed%19));
+   g.globalAlpha=prev*Math.min(1,(light.night-.25)*3);
+   r(u-6,-21,13,2,'#422e32');
+   r(u-4,v-6,9,7,'#392941');r(u-3,v-5,7,6,'#9f5f3e');r(u-2,v-5,5,5,'#edb97a');
+   r(u-5,v-10,11,8,'#472c34');r(u-4,v-9,9,6,'#b46b43');
+   for(const side of [-1,1]){
+    const a=u+side*3;
+    r(a-1,v-12,3,4,'#472c34');r(a-1,v-8,3,4,'#ffe499');
+    r(a+look,v-7,1,blink?1:2,'#362536');
+    r(a-1,v,2,1,'#f4a444');
+   }
+   r(u,v-5,1,2,'#ffbd50');
   }else if(kind==='insect'){
-   const t=now*.001+seed%77,u=Math.sin(t*.83)*9+Math.sin(t*1.8)*3,v=-5+Math.cos(t*1.3)*5;
-   if(light.night>.5){
-    const glow=.25+.75*Math.max(0,Math.sin(t*2.2));
-    g.globalAlpha=prev*glow*.25;r(u-2,v-2,5,5,'#cfe29a');g.globalAlpha=prev*glow;r(u,v,2,2,'#f6eaa1');
+   const t=now*.001+seed%77;
+   if(light.night>.45){
+    for(let i=0;i<3;i++){
+     const phase=t+i*2.08,glow=.10+.9*Math.max(0,Math.sin(phase*2.2));
+     const u=Math.sin(phase*.83+i)*16+Math.sin(phase*1.8)*4,v=-5+Math.cos(phase*1.3)*13;
+     g.globalAlpha=prev*glow*.17;r(u-3,v-3,7,7,'#ccfa7f');
+     g.globalAlpha=prev*glow*.41;r(u-1,v-1,4,4,'#fff171');
+     g.globalAlpha=prev*glow;r(u,v,2,2,'#fffda2');
+    }
    }else{
-    const wings=Math.floor(now/110+seed%7)%2;
-    r(u,v,1,3,'#70594a');r(u-2,v+wings,2,2,'#e9b479');r(u+1,v+wings,2,2,'#f2d2a0');
+    const flap=Math.floor(now/100+seed%7)%4,wing=[3,2,1,2][flap];
+    const u=Math.round(Math.sin(t*.83)*13+Math.sin(t*1.8)*4),v=Math.round(-7+Math.cos(t*1.3)*7);
+    const color=['#ff9638','#76d5ef','#ffa2b6'][a.theme%3];
+    r(u,v,1,4,'#553642');
+    for(const d of [-1,1]){
+     const xx=d<0?u-wing:u+1;
+     r(xx,v-1,wing,4,'#563644');r(xx,v,wing,2,color);
+     r(xx,v+3,wing,1,color);r(u+d*wing,v,1,1,'#fff5ae');
+    }
    }
   }
  }finally{g.globalAlpha=prev;}

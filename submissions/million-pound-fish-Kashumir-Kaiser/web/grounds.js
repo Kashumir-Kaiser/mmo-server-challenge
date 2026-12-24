@@ -25,6 +25,17 @@ function paintLandmark(r,id,accent){
   const ink='#203e44',brass='#edb964',wood='#924e39',light='#ffedbc';
   if(id===0){
     // Lantern Shoal. Curved tiled eaves, a copper ridge and paper lamps.
+    r(38,0,52,20,ink);r(40,1,48,16,'#643d35');
+    for(let x=41;x<88;x+=4){r(x,2,2,14,'#9f4a39');r(x,4,1,11,'#ce7040');}
+    r(36,1,56,2,brass);r(37,15,54,2,wood);r(37,15,54,1,'#ce7945');
+    // Upper roof, ridge finial and gold coping.
+    for(let i=-21;i<=21;i++){
+      const t=Math.abs(i)/21,y=Math.round(-24+12*t-5*t**5);
+      r(63+i,y,1,-8-y,ink);r(63+i,y+1,1,4,i%4?'#2b6372':'#478b8b');
+      r(63+i,y,1,1,light);r(63+i,y+5,1,2,wood);
+    }
+    r(62,-31,3,9,brass);r(61,-29,5,3,light);
+    for(const x of [43,82]){r(x,-8,3,9,ink);r(x+1,-7,1,8,brass);}
     for(const x of [36,89]){
       r(x-1,-1,5,22,ink);r(x,0,3,19,wood);r(x,0,1,19,brass);
       r(x-2,15,7,4,ink);r(x-1,15,5,2,brass);
@@ -46,6 +57,12 @@ function paintLandmark(r,id,accent){
     }
   }else if(id===1){
     // Glasswater. A brass-framed observation dome with a tide gauge.
+    for(const x of [26,90]){
+      r(x,2,12,18,ink);r(x+2,3,8,11,'#21828c');r(x+3,3,3,11,accent);
+      r(x,8,12,2,ink);r(x+1,9,10,1,brass);
+      r(x-1,-2,14,5,ink);r(x,-1,12,2,brass);r(x+2,-4,8,2,ink);
+      r(x+5,-13,2,10,brass);r(x+4,-14,4,3,light);
+    }
     for(let j=0;j<21;j++){
       const w=Math.round(Math.sqrt(1-((20-j)/21)**2)*24);
       const y=-13+j;
@@ -61,6 +78,12 @@ function paintLandmark(r,id,accent){
     r(53,18,22,2,brass);r(58,30,13,1,'#92dfc5a0');r(52,33,22,1,'#92dfc553');
   }else{
     // Marlin Exchange. A striped canopy under a long-billed fish vane.
+    r(34,0,60,20,ink);r(36,1,55,15,'#774439');
+    for(let x=37;x<89;x+=4)r(x,1,2,15,'#9f5e3e');
+    for(const x of [24,101]){
+      r(x,-19,2,40,ink);r(x,-18,1,38,brass);r(x-1,-22,4,4,brass);
+      r(x+2,-17,10,3,'#df5b36');r(x+2,-14,7,2,light);r(x+2,-12,5,2,'#df5b36');
+    }
     for(const x of [37,87]){r(x,0,4,21,ink);r(x+1,0,2,20,brass);}
     r(63,-14,2,17,ink);
     for(let i=0;i<34;i++){
@@ -99,22 +122,44 @@ export function paintGrounds(g,cx,cy){
       for(let u=2;u<w;u+=6){r(x+u,y+2,1,h-2,'#67493d');r(x+u+1,y+2,1,h-2,'#c78a58');}
       for(let u of [x+1,x+w-5]){r(u,y-2,4,h+3,ink);r(u,y-3,4,4,rope);r(u+1,y-2,2,2,'#805438');}
     }
+    // Broken waterline shadows under each beam, with glints in the
+    // gaps. Both are clipped in world space by the terrain chunk.
+    function contact(x,y,w){
+      r(x+1,y,w-2,3,'#0b344598');r(x+4,y+3,w-8,1,'#0b34454d');
+      for(let i=1;i<w-7;i+=13){
+        r(x+i,y+2,5+i%3,1,'#8ee0d594');r(x+i+2,y+5,4,1,'#175b6d88');
+      }
+    }
+    function beacon(x,y){
+      r(x-4,y+3,10,2,'#143e50a6');r(x-6,y+4,4,1,'#a9ebe1aa');
+      r(x-2,y-13,5,18,ink);r(x-1,y-12,3,13,'#ac643e');
+      r(x-3,y-2,7,2,rope);r(x-3,y,7,1,ink);
+      r(x-4,y-15,9,8,ink);r(x-3,y-14,7,6,c);r(x-1,y-13,3,4,ivory);
+      r(x-5,y-16,11,2,ink);r(x-3,y-18,7,2,'#3a7376');r(x-1,y-20,3,3,rope);
+      r(x-2,y+7,5,1,c+'8a');r(x+1,y+10,3,1,c+'69');
+    }
     function float(x,y){
       r(x-3,y+3,7,2,'#29515a');r(x-2,y-3,5,6,ink);r(x-1,y-2,3,4,c);r(x-1,y,3,1,ivory);
     }
-    for(let x of [2,125])for(let y of [2,125]){
-      r(x===2?x:x-9,y,10,1,c);r(x,y===2?y:y-9,1,10,c);
-      float(x===2?6:121,y===2?7:119);
+    // Mooring posts frame the berth from the bank, leaving the
+    // entrances on either side open to passing boats.
+    for(const x of [9,118]){
+      const side=x<64?1:-1;
+      for(const y of [21,112]){
+        for(let n=0;n<26;n++)r(x+n*side,y-4+Math.round(4*Math.sin(n*Math.PI/25)),1,1,rope);
+        beacon(x,y);
+      }
     }
     if(id===0){
-      beam(32,19,64,10);
+      beam(29,19,70,10);contact(29,30,70);
+      for(let j=16;j<=112;j++)r(j,96+Math.round(Math.sin(Math.PI*(j-16)/96)*20),1,1,rope);
       for(let i=0;i<13;i++){
         const x=16+i*8,y=96+Math.round(Math.sin(Math.PI*i/12)*20);
         float(x,y);if(i%2){r(x,y-12,7,2,'#97c6b2');r(x-2,y-13,2,4,'#6aada8');}
       }
     }else if(id===1){
       for(let y of [20,103]){
-        beam(23,y,82,8);r(32,y+2,64,3,'#208878');r(36,y+2,56,1,c);
+        beam(23,y,82,8);contact(23,y+9,82);r(32,y+2,64,3,'#208878');r(36,y+2,56,1,c);
         for(const x of [37,87]){
           r(x,y-16,4,20,ink);r(x+1,y-15,2,17,ivory);
           for(let i=0;i<4;i++)r(x+1,y-i*4,3,2,'#ce7049');
@@ -122,7 +167,7 @@ export function paintGrounds(g,cx,cy){
         }
       }
     }else{
-      beam(23,20,83,9);beam(42,105,44,9);
+      beam(23,20,83,9);contact(23,30,83);beam(32,105,64,9);contact(32,115,64);
       for(let i=0;i<39;i++){
         const h=Math.round(Math.sin(Math.PI*i/39)*4);
         r(45+i,100-h,1,h+1,ink);r(45+i,101,1,h,ivory);

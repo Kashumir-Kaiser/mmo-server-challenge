@@ -58,6 +58,7 @@ pub(crate) struct PlayerCold {
     fish_epoch:u64,
     use_total:u64,
     last_use:Option<u32>,
+    trap_grade:Option<u8>,
     chat_attempt:Option<u32>,
 }
 impl Player {
@@ -930,7 +931,7 @@ impl PendingWork{
         debug_assert!(self.heap+self.rows.capacity()*std::mem::size_of::<PendingRow>()<=DELAY_LIMIT);
     }
 }
-fn use_response(c:&mut PlayerCold,rng:&mut SplitMix64,tick:u32,seq:u32)->([u8;17],usize){
+fn use_response(p:&Player,c:&mut PlayerCold,rng:&mut SplitMix64,tick:u32,seq:u32)->([u8;17],usize){
     let mut bytes=[0;17];
     if c.last_use.is_some_and(|last|tick.wrapping_sub(last)<core().use_.cooldown_ticks){
         bytes[..5].copy_from_slice(&[3,0,S_REJECT,C_USE,15]);
@@ -938,6 +939,9 @@ fn use_response(c:&mut PlayerCold,rng:&mut SplitMix64,tick:u32,seq:u32)->([u8;17
     }
     c.last_use=Some(tick);
     let idx=core().roll(rng.f64());
+    // The core roll and reward are location independent. Only an idle
+    // angler at fishing water can also bring that haul to the bait box.
+    c.trap_grade=(p.role==0 && !p.ferry && p.place().trap_spot()).then_some(idx as u8);
     c.use_total+=core().use_.outcomes[idx].reward;
     bytes[0]=15;bytes[2]=S_RESULT;
     bytes[3..7].copy_from_slice(&seq.to_le_bytes());
@@ -1155,7 +1159,7 @@ impl World {
         }else if self.adaptive_port{
             if let Peer::Udp(session)=&peer{self.port_phase.join(slot,session.sock);}
         }
-        self.cold[slot]=Some(PlayerCold{name,shared:peer,conn,joined:self.tick,fish_epoch:self.fish.epoch(),use_total:0,last_use:None,chat_attempt:None});
+        self.cold[slot]=Some(PlayerCold{name,shared:peer,conn,joined:self.tick,fish_epoch:self.fish.epoch(),use_total:0,last_use:None,trap_grade:None,chat_attempt:None});
         self.players[slot] = Some(Player {
             id,
             x,
@@ -1279,7 +1283,7 @@ impl World {
                 return
             }
             if let Delayed::Input(CMsg::Use{seq})=&item{
-                let (bytes,n)=use_response(c,&mut self.rng,received,*seq);
+                let (bytes,n)=use_response(p,c,&mut self.rng,received,*seq);
                 item=Delayed::Core(bytes,n);
             }
             self.delayed.push(v,PendingRow{slot,id:p.id,conn:c.conn,tick:received,item});
@@ -1330,7 +1334,7 @@ impl World {
                 }
             }
             CMsg::Use { seq } => {
-                let (bytes,n)=use_response(self.cold[slot].as_mut().unwrap(),&mut self.rng,received,seq);
+                let (bytes,n)=use_response(p,self.cold[slot].as_mut().unwrap(),&mut self.rng,received,seq);
                 out.extend_from_slice(&bytes[..n]);
             }
             CMsg::Layer { layer, .. } => {
@@ -1356,6 +1360,12 @@ impl World {
                 let Some(mut action) = crate::fish::command(&bytes) else {
                     return;
                 };
+                // Only this connection's latest accepted trap result may be
+                // packed. The client cannot supply a grade or timestamp.
+                if let crate::fish::Action::PackShrimp{haul,..}=&mut action {
+                    let c=self.cold[slot].as_ref().unwrap();
+                    *haul=c.last_use.zip(c.trap_grade);
+                }
                 if let crate::fish::Action::RankingEnroll{name,..}=&mut action{*name=self.cold[slot].as_ref().unwrap().name.clone();}
                 if let crate::fish::Action::Chat{channel,party,request,text}=action{
                     // Per-connection and per-tick admission before any
@@ -3692,6 +3702,25 @@ mod tests {
             assert_eq!(par_inc.wire.as_slice(),incremental.wire.as_slice());
             assert_eq!(persistent_inc.wire.as_slice(),incremental.wire.as_slice());
             assert_eq!(par_full.wire.as_slice(),baseline.wire.as_slice());
+        }
+    }
+
+    #[test]
+    fn only_stationary_hauls_by_water_can_be_packed() {
+        let mut w=World::new(42,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        w.join(1,peer,"Angler".into());
+        for (seq,(dir,role,ferry,eligible)) in [
+            ((0.,0.),0,false,true),((0.,1.),0,false,false),
+            ((0.,0.),1,false,false),((0.,0.),0,true,false),
+        ].into_iter().enumerate(){
+            let p=w.players[0].as_mut().unwrap();
+            p.x=9712.5;p.y=7637.5;p.layer=0;p.dir=dir;p.role=role;p.ferry=ferry;
+            w.tick+=core().use_.cooldown_ticks+1;
+            w.handle(0,CMsg::Use{seq:seq as u32});
+            let c=w.cold[0].as_ref().unwrap();
+            assert_eq!(c.last_use,Some(w.tick));
+            assert_eq!(c.trap_grade.is_some(),eligible);
         }
     }
 

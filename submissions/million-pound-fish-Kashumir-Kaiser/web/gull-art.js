@@ -12,10 +12,11 @@ export function flightStyle(now,seed,turn=0){
  const glide=phase>2050+seed%950;
  return {mode:glide?'glide':'flap',wing:glide?(Math.abs(turn)>.6?6:4):[0,1,2,3,2,1,0,1][flap],bank:turn<-.6?-1:turn>.6?1:0};
 }
-export function createGullPlan(mask,rural){
+export function createGullPlan(mask,rural,vegetation){
  const all=[],bins=new Map(),used=[],groups=new Map();
  const water=(x,y)=>x>=0&&y>=0&&x<400&&y<400&&mask(x,y)===2;
  const addCandidate=(group,x,y,u,v)=>{
+  if(vegetation?.at(x,y).length||vegetation?.buildingAt?.(x,y)||rural.marketAt(x,y))return;
   // Three clear cells lead from a quiet landing point to the dive site.
   if(!water(x+u,y+v)||!water(x+2*u,y+2*v)||!water(x+3*u,y+3*v))return;
   const X=x+3*u,Y=y+3*v;
@@ -35,7 +36,7 @@ export function createGullPlan(mask,rural){
  }
  function add(c){
   const {x,y,u,v,seed,group}=c;
-  if(used.some(p=>Math.hypot(p.x-x,p.y-y)<7))return false;
+  if(used.some(p=>Math.hypot(p.x-x,p.y-y)<5))return false;
   used.push(c);
   const p=center(x,y),q=center(x+3*u,y+3*v),rest=6500+seed%5500,out=9200+(seed>>>8)%3500,water=1300+seed%900,back=10000+(seed>>>15)%3500;
   const bird={id:all.length,group,seed,p,q,u,v,rest,out,water,back,period:rest+out+water+back,side:(seed&1?1:-1)*(30+seed%13),height:44+(seed>>>12)%12};
@@ -56,7 +57,7 @@ export function createGullPlan(mask,rural){
   for(const c of near){if(Math.hypot(c.x-d.end,c.y-d.row)>15)break;if(add(c))break;}
  }
  for(const [group,list] of groups){
-  let n=all.filter(b=>b.group===group).length,limit=group===0?13:4;
+  let n=all.filter(b=>b.group===group).length,limit=group===0?45:12;
   list.sort((a,b)=>a.seed-b.seed||a.y-b.y||a.x-b.x);
   for(const c of list){if(n>=limit)break;if(add(c))n++;}
  }

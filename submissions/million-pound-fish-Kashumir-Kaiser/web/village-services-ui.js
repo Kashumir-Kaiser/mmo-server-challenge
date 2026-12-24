@@ -3,6 +3,8 @@ import {progressionReady} from './progression-gate.js';
 // revision-bound creel selector. No periodic server broadcasts.
 import data from './village-services.json' with {type:'json'};
 import starter from './starter-economy.json' with {type:'json'};
+import town from './starter-town.json' with {type:'json'};
+import {farmStall} from './service-dialogue.js';
 import {speciesById} from './fish-visuals.js';
 export const VILLAGES=data.villages,WINDOW_TICKS=data.window_ticks;
 const U32=0xffffffff,integer=(v,max)=>Number.isInteger(v)&&v>=0&&v<=max;
@@ -19,14 +21,15 @@ export function offerState(board,offer,fish,licensed){
  return {ready:!claimed&&licensed&&points>=offer.required&&fish?.[2]===id,reason,id,claimed};
 }
 export function createVillageUI($,send,deliver,clock=()=>performance.now()){
- let region=0,localVillage=null,active=false,board=null,request=0,pendingRead=null,pendingDelivery=null,fish=null,tradePending=false,inventory=null,tick=0,lastWindow=-1,stamp='';
+ let region=0,merchant=null,thanked=false,active=false,board=null,request=0,pendingRead=null,pendingDelivery=null,fish=null,tradePending=false,inventory=null,tick=0,lastWindow=-1,stamp='';
  function render(){
   if(!active)return;
-  const v=VILLAGES[region],local=region===0?starter.villages[localVillage]:null,points=board?.standing[region],key=JSON.stringify([region,localVillage,board,!!progressionReady(inventory),fish,tradePending,!!pendingRead,!!pendingDelivery]);
+  const v=VILLAGES[region],points=board?.standing[region],key=JSON.stringify([region,thanked,board,!!progressionReady(inventory),fish,tradePending,!!pendingRead,!!pendingDelivery]);
   if(key===stamp)return;stamp=key;
-  $('market-identity').textContent=(local??v).merchant+' · '+(local??v).role;
-  $('market-heading').textContent=(local??v).market;
-  $('market-description').textContent=local?.description??v.specialty;
+  $('market-identity').textContent=merchant.merchant+' · '+merchant.role;
+  $('market-heading').textContent=merchant.market;
+  $('market-description').textContent=merchant.description??merchant.specialty;
+  $('market-greeting').textContent=fish?merchant.inspect:thanked?merchant.thanks:merchant.greeting;
   $('village-standing').textContent=points===undefined?'Reading local standing…':standingTitle(points)+' · '+points+' / '+data.standing_cap+' standing';
   $('village-standing-bar').style.transform='scaleX('+((points??0)/data.standing_cap)+')';
   $('village-region-stats').textContent=board?VILLAGES.map(w=>w.name+' '+board.standing[w.region]).join(' · '):'';
@@ -34,8 +37,8 @@ export function createVillageUI($,send,deliver,clock=()=>performance.now()){
    const state=offerState(board,offer,fish,!!progressionReady(inventory)),card=document.createElement('article'),title=document.createElement('strong'),detail=document.createElement('p'),reward=document.createElement('small'),button=document.createElement('button');
    card.className='fitting-card village-order';card.dataset.state=state.claimed?'claimed':state.ready?'ready':'locked';
    title.textContent=offer.name+' · '+offer.client;
-   detail.textContent=(state.id?speciesById(state.id).name:'Current fish loading')+' ×1 · '+state.reason;
-   reward.textContent='Normal sale value + '+offer.bonus+' coins'+(offer.materials?' + '+offer.materials+' materials':'')+' · +'+offer.standing+' standing';
+   detail.textContent=offer.note+' '+(state.id?speciesById(state.id).name:'Current fish loading')+' ×1 · '+state.reason;
+   reward.textContent='Base sale value + '+offer.bonus+' coins'+(offer.materials?' + '+offer.materials+' materials':'')+' · +'+offer.standing+' standing';
    button.type='button';button.textContent=state.claimed?'Delivered':'Deliver selected fish';button.disabled=!state.ready||tradePending||!!pendingRead||!!pendingDelivery;
    button.onclick=()=>submit(offer.id);
    card.append(title,detail,reward,button);return card;
@@ -62,7 +65,7 @@ export function createVillageUI($,send,deliver,clock=()=>performance.now()){
  function notice(message){
   if(!active||!message.startsWith('Village:'))return;
   $('village-feedback').textContent=message.slice(8).trim();
-  if(pendingDelivery){pendingDelivery=null;load();}
+  if(pendingDelivery){thanked=message.startsWith('Village: Order delivered.');pendingDelivery=null;load();}
   else if(pendingRead){pendingRead=null;board=null;render();}
  }
  function update(nowTick){
@@ -74,10 +77,21 @@ export function createVillageUI($,send,deliver,clock=()=>performance.now()){
   if(pendingDelivery&&clock()-pendingDelivery.at>8000){pendingDelivery=null;$('village-feedback').textContent='No delivery confirmation. Review the board and creel.';load();}
   if(w>lastWindow&&!pendingDelivery&&!pendingRead)load();
  }
- function close(){active=false;board=null;pendingRead=null;pendingDelivery=null;fish=null;tradePending=false;stamp='';}
- function open(r,m,t,local=null){close();if(!VILLAGES[r])return;active=true;region=r;localVillage=local;inventory=m;tick=t;lastWindow=-1;$('village-feedback').textContent='';load();update(t);}
+ function close(){active=false;thanked=false;merchant=null;board=null;pendingRead=null;pendingDelivery=null;fish=null;tradePending=false;stamp='';}
+ function open(r,m,t,local=null,x,y){
+  close();if(!VILLAGES[r])return;
+  const atStall=r===0&&town.extraMarkets.some(([u,v])=>Math.hypot(x-(u+.5)*25,y-(v+.5)*25)<=39);
+  merchant=atStall?farmStall:(r===0&&starter.villages[local])||VILLAGES[r];
+  active=true;region=r;inventory=m;tick=t;lastWindow=-1;$('village-feedback').textContent='';load();update(t);
+ }
  $('village-refresh').onclick=()=>{if(!pendingRead&&!pendingDelivery)load();};
  return {open,close,reset:close,receive,notice,tick:update,submit,
-  inventory(m){inventory=m;render();},selection(f,p){fish=f;tradePending=p;render();}
+  inventory(m){
+    // Wait for the actual sale. Merely changing selection or checking the
+    // price again must not prompt a thank-you.
+    if(active&&tradePending&&m.count<inventory?.count&&m.cash>inventory.cash)thanked=true;
+    inventory=m;render();
+  },
+  selection(f,p){if(f&&!p)thanked=false;fish=f;tradePending=p;render();}
  };
 }

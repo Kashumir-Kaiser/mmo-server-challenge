@@ -13,12 +13,12 @@ export function validStarterBoard(b){
 }
 export function starterState(v,b,fish,inventory,stock,intro){
  const d=intro?v.intro:starterOrder(v,b?.window??0),item=intro?0:d.item;
- const reason=!b?'Reading local trade records…':intro&&b.row[0]?'Introduction completed':!intro&&!b.row[0]?'Complete the village introduction first':!intro&&b.row[1]?'Order filled for this window':!progressionReady(inventory)?'Earn the first-catch tutorial first':item&&(inventory.kit?.[3]??0)<d.rank?'Requires cultivation rank '+(d.rank+1):item&&!validStock(stock)?'Synchronizing supplies':item&&stock.stock[item-1]+d.quantity>STOCK_MAX?'Supply stack is full':!fish?'Select a catch above':fish[2]!==d.species||fish[0]<d.min_weight?'Select the requested species and weight':'Ready to deliver';
+ const reason=!b?'Reading local trade records…':intro&&b.row[0]?'Introduction completed':!intro&&!b.row[0]?'Complete the village introduction first':!intro&&b.row[1]?'Order filled for this window':!progressionReady(inventory)?'Complete the first catch for the village head':item&&(inventory.kit?.[3]??0)<d.rank?'Requires cultivation rank '+(d.rank+1):item&&!validStock(stock)?'Synchronizing supplies':item&&stock.stock[item-1]+d.quantity>STOCK_MAX?'Supply stack is full':!fish?'Select a catch above':fish[2]!==d.species||fish[0]<d.min_weight?'Select the requested species and weight':'Ready to deliver';
  return {ready:reason==='Ready to deliver',reason,definition:d,item};
 }
 export function starterReward(d){
  if(d.item)return supplyById(d.item).name+' ×'+d.quantity+' (instead of coin payment)';
- return 'Normal sale value'+(d.bonus?' + '+d.bonus+' coins':'')+(d.materials?' + '+d.materials+' materials':'');
+ return 'Base sale value'+(d.bonus?' + '+d.bonus+' coins':'')+(d.materials?' + '+d.materials+' materials':'');
 }
 export function createStarterUI($,send,deliver,reloadCreel=()=>{},clock=()=>performance.now()){
  let v=null,board=null,inventory=null,fish=null,stock=null,tradePending=false,request=0,pending=null,delivery=null,tick=0,lastWindow=-1,stamp='';
@@ -30,18 +30,18 @@ export function createStarterUI($,send,deliver,reloadCreel=()=>{},clock=()=>perf
   const d=b?order.definition:starterOrder(v,current);
   const key=JSON.stringify([v.id,b,intro.reason,order.reason,d.name,tradePending,!!pending,!!delivery]);
   if(key===stamp)return;stamp=key;
-  $('starter-name').textContent=v.name+' · '+v.role;$('starter-description').textContent=v.description;
-  $('starter-intro-title').textContent=v.intro.name;$('starter-intro-story').textContent=v.intro.story;
+  $('starter-name').textContent=v.name+' · '+v.merchant;$('starter-description').textContent=v.description;
+  $('starter-intro-title').textContent=v.intro.name;$('starter-intro-story').textContent=b?.row[0]?v.intro.complete:v.intro.story;
   $('starter-intro-objective').textContent=speciesById(v.intro.species).name+' · '+v.intro.min_weight+'+ lb';
   $('starter-intro-reward').textContent=starterReward(v.intro)+' · '+intro.reason;
   $('starter-intro-action').textContent=b?.row[0]?'Introduction complete':'Deliver introductory catch';
   $('starter-intro-action').disabled=tradePending||!!pending||!!delivery||!intro.ready;
   $('starter-order-title').textContent=d.name;
-  $('starter-order-objective').textContent=speciesById(d.species).name+' · '+d.min_weight+'+ lb';
+  $('starter-order-objective').textContent=d.note+' '+speciesById(d.species).name+' · '+d.min_weight+'+ lb';
   $('starter-order-reward').textContent=starterReward(d)+' · '+order.reason;
   $('starter-order-action').disabled=tradePending||!!pending||!!delivery||!order.ready;
   $('starter-order-action').textContent=b?.row[1]?'Order fulfilled':'Deliver selected catch';
-  $('starter-lifetime').textContent=b?b.row[2].toLocaleString()+' lifetime local trades':'Reading local records…';
+  $('starter-lifetime').textContent=b?b.row[2].toLocaleString()+' orders filled':'Reading local records…';
   $('starter-refresh').disabled=!!pending||!!delivery;
  }
  function load(){

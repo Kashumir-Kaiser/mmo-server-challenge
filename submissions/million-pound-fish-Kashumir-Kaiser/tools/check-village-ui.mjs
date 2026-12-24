@@ -61,3 +61,17 @@ assert(pack.navigate('d'));assert.equal(active.dataset.slot,4);assert.equal(find
 pack.bag({page:1,items:[[820,100]]});assert.equal(active.dataset.slot,3);assert.equal(find('item-name').textContent,'820 lb catch');
 assert.equal(slots().length,11);pack.reset();assert.equal(find('item-name').textContent,'Fishing rod');
 console.log('Village integration checks passed: fog isolation, token persistence, chart controls, pack slots and keyboard navigation.');
+
+// Landscape and portrait should only survey what the player can actually see.
+chart.reset('landscape',mask);
+const visible=new Set();
+const observe=(x,y)=>{visible.add(x+','+y);return mask(x,y);};
+chart.discover(5012,5012,observe,408,230);
+assert(visible.has('207,200')&&!visible.has('208,200'));
+assert(visible.has('200,204')&&!visible.has('200,205'));
+const size=visible.size;
+chart.pan(55,22);chart.zoom(.8);chart.render(5012,5012,new Map(),null,true);
+assert.equal(visible.size,size);
+chart.discover(5012,5012,observe,230,408);
+assert(visible.has('200,207')&&!visible.has('200,208'));
+chart.save();

@@ -16,10 +16,11 @@ function silhouette(t,job,master=null){
  function poly(points){const lo=Math.min(...points.map(p=>p[1])),hi=Math.max(...points.map(p=>p[1]));for(let y=lo;y<hi;y++){const xs=[];for(let i=0,j=points.length-1;i<points.length;j=i++){const [a,b]=points[j],[d,e]=points[i];if((b>y+.5)!==(e>y+.5))xs.push(a+(y+.5-b)*(d-a)/(e-b));}xs.sort((a,b)=>a-b);for(let i=0;i+1<xs.length;i+=2){const a=Math.ceil(xs[i]-.5),b=Math.ceil(xs[i+1]-.5);if(b>a)r(a,y,b-a,1);}}}
  paintSchoolHouse(r,poly,t,job,master);
  assert(cells[42*32+16]&&cells[43*32+16],'Common entrance contact point');
+ if(!master&&(job===0||job>=4))assert(cells.slice(0,8*32).some(Boolean),'Main roof should reach the upper tier');
  return [...cells].join('');
 }
 for(const i of CENTRAL_ISLANDS){
- const variants=Array.from({length:7},(_,job)=>silhouette(i.theme,job));
+ const variants=Array.from({length:9},(_,job)=>silhouette(i.theme,job));
  for(const m of NPCS.filter(m=>m.island===i.id))variants.push(silhouette(i.theme,0,m));
  assert.equal(new Set(variants).size,variants.length,'Each role and named residence must have its own silhouette');
 }
@@ -40,7 +41,7 @@ const ctx={globalAlpha:1,fillRect(...args){assert(args.every(Number.isFinite));w
 const kinds=new Set();
 for(const i of CENTRAL_ISLANDS){
  assert(i.features.length>=20);assert(i.plots.length>=16);assert(i.trees.length>=20);kinds.add(i.plaza);
- for(let j=0;j<7;j++)art.house(ctx,i.theme,j,100,100);
+ for(let j=0;j<9;j++)art.house(ctx,i.theme,j,100,100);
  for(const m of NPCS.filter(m=>m.island===i.id))art.house(ctx,i.theme,0,100,100,m);
  for(let v=0;v<3;v++)art.tree(ctx,i.theme,100,100,v,38,54);
  for(const [x,y,k] of i.features){const wx=i.cx+x,wy=i.cy+y;assert.equal(rows[wy][wx],'1');assert.equal(centralCell(wx,wy).feature,k);if(k!=='pond')art.feature(ctx,i.theme,k,100,100);paintSchoolGround(ctx,0,0,wx,wy,centralCell(wx,wy),123);}

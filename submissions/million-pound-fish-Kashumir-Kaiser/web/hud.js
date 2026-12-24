@@ -1,11 +1,18 @@
 import { mapProjection, mapMarker } from "./harbor-ui.js";
 import { checkPlacement } from "./skill-ui.js";
-const iconColors = { o:"#382e29", g:"#b67c4d", l:"#e1b576", b:"#537d85", w:"#f3ddaf" };
+const iconColors = { o:"#0c2239", g:"#d48239", l:"#ffca5f", b:"#4cbec5", w:"#fff5cb", a:"#ba8ffc", r:"#f16a54" };
 const icons = {
-  pack:["............","....oooo....","...og..go...","..oooooooo..","..ogllllgo..",".oggggggggo.",".ollllllllo.",".ogggwwgggo.",".ogggwwgggo.",".oggggggggo.","..oooooooo..","............"],
-  crew:["............","............","..ooo..ooo..",".owwwoowwwo.",".owwwoowwwo.","..ooo..ooo..","..obboobbo..",".obbboobbbo.",".obbboobbbo.",".oooooooooo.","............","............"],
-  "skill-tree":["............",".....oo.....","....owwo....","....owwo....",".....oo.....","..oooooooo..","..o..oo..o..",".ooo.oo.ooo.",".oboo..oobo.",".ooo....ooo.","............","............"]
+  pack:["....oooo....","...ollllo...","..oog..goo..",".ollllllllo.",".olwwwwllgo.","oogggllgggoo","ogloooooolgo","oglolwwgolgo","ogloggggolgo","oogllllllgoo",".oggggggggo.","..oooooooo.."],
+  crew:["............","..ooo..ooo..",".ollloorrro.",".owwwoowwwo.",".ogwgoogggo.","..ooo..ooo..",".obbbooaaao.","obwwbooaawao","obbbbooaaoao","obbbbooaaoao",".oooo..oooo.","............"],
+  "skill-tree":[".....ll.....","....lwwl....","....lwwl....","..oolllo....",".obbooooggo.","obwbo..ogwgo",".obbo..oggo.","..o.o..o.o..","...ooaaoo...","....awwa....","....awwa....",".....aa....."]
 };
+export function paintFloat(canvas){
+  const c=canvas.getContext("2d");
+  const rows=["...........oo...","..........orro..",".........orro...","......oooobo....",".....orrrroo....","....orwwrrrro...","...orwrrrrrro...","...orrrrwwwwo...","...orrrwwwwwo...","...oowwwwwwo....","....oowwwwo.....","..bbbooooobbb...","bb...oo......bb.","...wwwbbwwww....","......bb........"];
+  rows.forEach((line,y)=>[...line].forEach((v,x)=>{
+    if(iconColors[v]){c.fillStyle=iconColors[v];c.fillRect(x,y,1,1);}
+  }));
+}
 
 export function paintIcons(find){
   for(const [id,rows] of Object.entries(icons)){
@@ -19,9 +26,11 @@ export function paintIcons(find){
 export function sizeScene(canvas){
   const box=canvas.getBoundingClientRect();
   if(!box.width||!box.height)return;
-  const zoom=Math.max(1,Math.min(box.width,box.height)/400);
-  canvas.width=Math.round(box.width/zoom);
-  canvas.height=Math.round(box.height/zoom);
+  const viewport=canvas.parentElement;
+  const zoom=Math.max(1,Math.min(viewport.clientWidth,viewport.clientHeight)/295);
+  const w=Math.round(box.width/zoom),h=Math.round(box.height/zoom);
+  if(canvas.width!==w)canvas.width=w;
+  if(canvas.height!==h)canvas.height=h;
 }
 
 // Separate coincident portraits visually, leaving movement and interaction
@@ -94,9 +103,65 @@ export function localMap(canvas,mask){
   };
 }
 
+// The world renderer centers the player. Extending the canvas behind the HUD
+// moves that center into free space without stretching sprites or changing
+// the coordinates sent to the server.
+export function frameSea(canvas,x=0,y=0){
+  const left=x ? -2*Math.round(x)+"px" : "",top=y ? -2*Math.round(y)+"px" : "";
+  if(canvas.style.left===left&&canvas.style.top===top)return;
+  canvas.style.left=left;canvas.style.top=top;
+  canvas.style.width=x ? "calc(100% + "+2*Math.round(x)+"px)" : "";
+  canvas.style.height=y ? "calc(100% + "+2*Math.round(y)+"px)" : "";
+  sizeScene(canvas);
+}
+
+// Try the seeded position first, then the edges of each occupied rectangle.
+// In a cramped viewport preserve interactive controls ahead of scene artwork.
 export function positionCheck(box,scene,spot){
-  const hud=scene.querySelector("#fight-hud"),wheel=scene.querySelector("#skill-wheel");
-  const obstacle=wheel&&!wheel.hidden?{left:wheel.offsetLeft,top:wheel.offsetTop,right:wheel.offsetLeft+wheel.offsetWidth,bottom:wheel.offsetTop+wheel.offsetHeight}:null;
-  const {x,y}=checkPlacement(scene.clientWidth,scene.clientHeight,box.offsetWidth,box.offsetHeight,spot,hud&&!hud.hidden?hud.offsetTop+hud.offsetHeight:0,obstacle);
-  box.style.left=x+"px";box.style.top=y+"px";
+  const w=scene.clientWidth,h=scene.clientHeight,bw=box.offsetWidth,bh=box.offsetHeight;
+  if(!bw||!bh)return;
+  function bounds(id){
+    const el=scene.querySelector(id);
+    if(!el||el.hidden)return null;
+    return {left:el.offsetLeft,top:el.offsetTop,right:el.offsetLeft+el.offsetWidth,bottom:el.offsetTop+el.offsetHeight};
+  }
+  const hud=bounds("#fight-hud"),wheel=bounds("#skill-wheel");
+  const seed=checkPlacement(w,h,bw,bh,spot,hud?.bottom??0,wheel);
+  const zoom=Math.max(1,Math.min(w,h)/295);
+  const angler={left:w/2-zoom*28,right:w/2+zoom*20,top:h/2-zoom*23,bottom:h/2+zoom*23};
+  const large=scene.querySelector("#fight-hud")?.classList.contains("legend");
+  // A charging Leviathan can move 132 pixels from the angler. Include
+  // the outer 76 pixels of its tail and the vertical rise of the lunge.
+  const reach=(large?208:98)*zoom;
+  const fish={left:angler.right,right:w/2+reach,top:h/2-zoom*(large?66:25),bottom:h/2+zoom*(large?84:58)};
+  const blocks=[hud,wheel,angler,fish].filter(Boolean);
+  const gap=9;
+  function candidates(initial,limit,size,near,far){
+    const edges=blocks.flatMap(r=>[r[near]-size-gap,r[far]+gap]);
+    return new Set([initial,gap,limit-size-gap,...edges].map(v=>Math.max(6,Math.min(limit-size-6,Math.round(v)))));
+  }
+  const xs=candidates(seed.x,w,bw,"left","right"),ys=candidates(seed.y,h,bh,"top","bottom");
+  let best=Infinity,result=seed;
+  for(const x of xs)for(const y of ys){
+    const overlap=r=>!r?0:Math.max(0,Math.min(x+bw,r.right+gap)-Math.max(x,r.left-gap))*
+      Math.max(0,Math.min(y+bh,r.bottom+gap)-Math.max(y,r.top-gap));
+    const score=1e6*(overlap(hud)+overlap(wheel))+100*overlap(angler)+overlap(fish)+
+      Math.hypot(seed.x-x,seed.y-y)/Math.max(w,h);
+    if(score<best){best=score;result={x,y};}
+  }
+  box.style.left=result.x+"px";box.style.top=result.y+"px";
+  const sea=scene.querySelector("#sea");
+  if(!sea)return;
+  let dx=0,dy=0;
+  if(h>w&&result.y>hud?.bottom){
+    // Reserve a strip between the stamina meters and the input controls.
+    const middle=(hud.bottom+result.y)/2-12*zoom;
+    dy=Math.max(0,h/2-middle);
+    dx=Math.max(0,reach-w/2+6);
+  }else if(result.x>=w/2&&result.y<fish.bottom&&result.y+bh>fish.top){
+    const needed=w/2+reach+6-result.x;
+    const available=w/2-(hud?.right??0)-26*zoom;
+    dx=Math.max(0,Math.min(needed,available));
+  }
+  frameSea(sea,dx,dy);
 }

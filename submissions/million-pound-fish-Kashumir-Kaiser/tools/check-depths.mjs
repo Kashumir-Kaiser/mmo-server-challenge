@@ -15,6 +15,7 @@ assert(practiceReefAt(6762.5,7937.5));assert.equal(depthZone(6762.5,7937.5),null
 assert.equal(counts[4],29);assert(counts.every(n=>n>0));
 assert.equal(depthZone(1050,1050),LAIR_ZONE);assert.equal(depthFishingName(1050,1050),'Leviathan lair');
 assert(depthFishingHint(1050,1050).includes('Bait not consumed'));
+assert.match(depthFishingHint(1050,1050),/5 phases/);
 assert.equal(depthZone(NaN,0),null);assert.equal(depthZone(-1,1050),null);assert.equal(depthZone(10000,1050),null);
 for(const b of DEPTH_BANDS){
  const x=(b.sample[0]+.5)*25,y=(b.sample[1]+.5)*25;

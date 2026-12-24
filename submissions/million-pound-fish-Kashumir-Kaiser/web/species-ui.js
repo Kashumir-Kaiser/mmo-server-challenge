@@ -1,3 +1,4 @@
+import {sectionTabs} from './section-tabs.js';
 import {SPECIES,isDiscovered,HABITATS,PART_NAMES,fishWeightRange,fishShoalWeightRange,EXTRA_SPECIES_MASK,FIELD_SPECIES_MASK} from './fish-visuals.js';
 import {bossBySpecies,bossPermitted,bossCleared} from './boss-catalog.js';
 import {TIDE_NAMES,tideView,tideTime} from './ecology-ui.js';
@@ -31,7 +32,12 @@ export function createSpeciesUI($,art){
         el.className='species-card';el.dataset.rarity=s.rarity;el.dataset.known=String(row.known);
         portrait.width=76;portrait.height=40;portrait.setAttribute('aria-hidden','true');
         if(row.known)art.fishPortrait(portrait,s.min,s.id);
-        else{const g=portrait.getContext('2d');g.fillStyle='#45666a';g.fillRect(20,15,36,10);g.fillRect(24,10,28,20);g.fillStyle='#d5c49b';g.font='bold 14px monospace';g.textAlign='center';g.fillText('?',38,25);}
+        else{const g=portrait.getContext('2d');g.fillStyle='#44718b';
+          for(let x=0;x<48;x++){
+            const dy=x<11?11-x*.73:Math.sqrt(Math.max(0,1-((x-28)/20)**2))*9;
+            g.fillRect(x+13,20-Math.round(dy),1,2*Math.round(dy));
+          }
+          g.fillRect(32,9,10,3);g.fillRect(28,28,7,3);g.fillStyle='#fff4c7';g.font='bold 14px monospace';g.textAlign='center';g.fillText('?',38,25);}
         const boss=bossBySpecies(s.id);
         title.textContent=row.known||boss||s.roamer?s.name:'Undiscovered fish';
         detail.textContent=s.rarity+' · '+row.weight+(s.region===0?' · Shoal '+fishShoalWeightRange(s):'')+(s.tide!==undefined?' · '+TIDE_NAMES[s.tide]:s.mutation_of?' · Rare shoal mutation':'');
@@ -48,6 +54,7 @@ export function createSpeciesUI($,art){
       }
       return section;
     }));
+    sectionTabs($('habitats'),$('species-list'),HABITATS);
   }
   function receive(seen,nextField=0,nextGrounds=0){if(!Number.isInteger(seen)||seen<0||seen>EXTRA_SPECIES_MASK||!Number.isInteger(nextField)||nextField<0||nextField>FIELD_SPECIES_MASK||!Number.isInteger(nextGrounds)||nextGrounds<0||nextGrounds>15)return false;if(extra!==seen||field!==nextField||grounds!==nextGrounds){extra=seen;field=nextField;grounds=nextGrounds;stamp=null;}return true;}
   function updateTides(tick){const key=HABITATS.slice(1,5).map((name,i)=>{const t=tideView(tick,i+1);return name+' · '+(t?t.name+' '+tideTime(t.seconds):'—');}).join(' | ');if(key!==tideStamp){tideStamp=key;$('species-tides').textContent=key;}
@@ -57,5 +64,5 @@ export function createSpeciesUI($,art){
     if(hunts!==huntStamp){huntStamp=hunts;$('roamer-sightings').textContent=hunts;}
     const schools=migrationViews(tick).map(migrationLabel).join(' | ');if(schools!==fieldStamp){fieldStamp=schools;$('migration-sightings').textContent=schools;}
   }
-  return {render,receive,updateTides,grounds:()=>grounds,reset(){stamp=null;extra=0;field=0;grounds=0;tideStamp='';conditionStamp='';huntStamp='';fieldStamp='';}};
+  return {render,receive,updateTides,discoveries:()=>extra,grounds:()=>grounds,reset(){stamp=null;extra=0;field=0;grounds=0;tideStamp='';conditionStamp='';huntStamp='';fieldStamp='';}};
 }

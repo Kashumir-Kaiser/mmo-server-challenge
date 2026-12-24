@@ -1,17 +1,20 @@
 import {visualTerrainMask as appearance} from '../web/world-layout.js';
 import assert from 'node:assert/strict';
+import {createVegetationPlan} from '../web/vegetation-art.js';
 import {readFileSync} from 'node:fs';
 import {createGullPlan,coastalGullPose,visibleCoastalGulls,flightStyle,paintFlightGull,paintRestGull,createGullArt,paintGullSplash,GULL_W,GULL_H,GULL_REST_W,GULL_REST_H} from '../web/gull-art.js';
 import {createVillageGroundPlan} from '../web/village-ground.js';
 import {STARTER_TOWN,beachBand,ridgeHeight,pierPart} from '../web/world-layout.js';
 const rows=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2).map((row,y)=>Array.from(row,(v,x)=>appearance(parseInt(v,16),x,y).toString(16).toUpperCase()).join(''));
 let reads=0;const mask=(x,y)=>{assert(x>=0&&y>=0&&x<400&&y<400);reads++;return parseInt(rows[y][x],16);};
-const rural=createVillageGroundPlan(STARTER_TOWN,mask,beachBand,ridgeHeight,pierPart),plan=createGullPlan(mask,rural);
-assert.deepEqual(plan.all,createGullPlan(mask,rural).all);
+const rural=createVillageGroundPlan(STARTER_TOWN,mask,beachBand,ridgeHeight,pierPart),veg=createVegetationPlan(mask,rural),plan=createGullPlan(mask,rural,veg);
+assert.deepEqual(plan.all,createGullPlan(mask,rural,veg).all);
 const count={};for(const b of plan.all)count[b.group]=(count[b.group]||0)+1;
-assert.equal(count[0],13);for(let i=1;i<=4;i++)assert.equal(count[i],4);
+assert.equal(count[0],45);for(let i=1;i<=4;i++)assert.equal(count[i],12);
 const cached=reads,modes=new Set(),wings=new Set();
 for(const b of plan.all){
+ const x=Math.floor(b.p.x/25),y=Math.floor(b.p.y/25);
+ assert(!veg.at(x,y).length&&!veg.buildingAt(x,y)&&!rural.marketAt(x,y));
  const start=-b.seed*17,first=coastalGullPose(b,start),last=coastalGullPose(b,start+b.period);
  assert.deepEqual(first,last);
  let prev=first;

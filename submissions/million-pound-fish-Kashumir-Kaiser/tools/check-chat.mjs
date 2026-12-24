@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {MAX_BYTES,HISTORY_LIMIT,bytes,chatText,validChatMessage,createChatUI} from '../web/chat-ui.js';
 assert.equal(MAX_BYTES,160);assert.equal(bytes('🎣'),4);assert.equal(bytes('é'.repeat(80)),160);
-assert.equal(chatText(' Xin chào 🎣 ').text,'Xin chào 🎣');assert(chatText('é'.repeat(80)).text);
+assert.equal(chatText(' Gone fishing 🎣 ').text,'Gone fishing 🎣');assert(chatText('é'.repeat(80)).text);
 for(const s of ['', '   ', 'a\nb','a\tb','a\u202eb','a\u200bb','a\u2066b','é'.repeat(81)])assert(chatText(s).error);
 const msg=(serial,extra={})=>({type:'chat_message',serial,sender:20,name:'Fisher 20',channel:'local',party:null,tick:100,text:'Hello',request:null,delivered:null,...extra});
 assert(validChatMessage(msg(1)));
@@ -12,9 +12,9 @@ const nodes=new Map(),$=id=>{if(!nodes.has(id))nodes.set(id,node());return nodes
 let now=0;const sent=[],ui=createChatUI($,(op,args)=>sent.push({op,...args}),()=>10,()=>now);
 ui.reset();assert(ui.receive(msg(1)));assert.equal($('chat-unread').textContent,'1');assert(!ui.receive(msg(1)));
 ui.open();assert($('chat-unread').hidden);assert.equal($('chat-history').children[0].children[1].textContent,'Hello');
-$('chat-input').value='Xin chào 🎣';assert(ui.submit());assert(!ui.submit());
-assert.deepEqual(sent.at(-1),{op:'chat',channel:'local',party:null,request:1,text:'Xin chào 🎣'});
-assert(ui.receive(msg(2,{sender:10,name:'Angler10',request:1,delivered:1,text:'Xin chào 🎣'})));
+$('chat-input').value='Gone fishing 🎣';assert(ui.submit());assert(!ui.submit());
+assert.deepEqual(sent.at(-1),{op:'chat',channel:'local',party:null,request:1,text:'Gone fishing 🎣'});
+assert(ui.receive(msg(2,{sender:10,name:'Angler10',request:1,delivered:1,text:'Gone fishing 🎣'})));
 assert.equal($('chat-input').value,'');assert($('chat-feedback').textContent.includes('Sent to 1 other angler'));
 $('chat-input').value='Again';assert(!ui.submit());now=2000;assert(ui.submit());
 assert(!ui.result({type:'chat_result',request:1,reason:'old'}));assert(ui.result({type:'chat_result',request:2,reason:'Wait two seconds.'}));

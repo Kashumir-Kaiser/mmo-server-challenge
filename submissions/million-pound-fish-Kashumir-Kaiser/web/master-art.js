@@ -1,6 +1,6 @@
 // Original, small pixel-art interpretations. No animation frames or external
 // game sprites are bundled. Eight characters, three idle poses, two portraits
-// and eight distinctive residences are rasterized once into a 256x960 atlas.
+// and eight distinctive residences are rasterized once into a 256x1120 atlas.
 import {NPCS} from './masters.js';
 import {paintDialogueBust,paintTownBust} from './dialogue-art.js';
 export function createMasterArt(){
@@ -8,10 +8,10 @@ export function createMasterArt(){
   const g=atlas.getContext('2d');g.imageSmoothingEnabled=false;
   const rect=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h);};
   function art(m,ox,oy,scale,frame,portrait=false){
-    const p=m.palette,ink='#2b3537',id=m.id,bob=frame===1?-1:0;
+    const p=m.palette,ink='#19293b',id=m.id,bob=frame===1?-1:0;
     const r=(x,y,w,h,c)=>rect(ox+x*scale,oy+y*scale,w*scale,h*scale,c);
     const y=bob;
-    // Boots and layered clothing; two broad-shouldered, one slender, one elder.
+    // Cuffed boots, wrap jackets and a rod with the school's colours.
     if(!portrait){
       r(6,22,12,4,ink);r(7,21,4,4,p.pants);r(13,21,4,4,p.pants);
       r(5,25,7,2,ink);r(13,25,6,2,ink);
@@ -32,9 +32,20 @@ export function createMasterArt(){
       if(id===6){r(6,16+y,12,5,p.light);r(7,17+y,10,4,p.body);r(10,15+y,3,7,p.trim);r(5,22,14,2,p.body);}
       if(id===7){r(7,15+y,2,7,p.trim);r(13,17+y,5,5,p.pants);r(14,18+y,3,1,p.trim);}
       if(id===8){r(7,15+y,9,1,p.trim);r(7,16+y,3,5,p.light);r(14,15+y,2,7,p.trim);}
+      r(8,23,2,1,p.light);r(14,23,2,1,p.light);
+      r(6,25,4,1,'#643e3d');r(14,25,4,1,'#643e3d');
+      if(id!==2&&id!==6){
+        r(8,15+y,2,1,p.trim);r(9,16+y,2,1,p.trim);r(10,17+y,2,1,p.trim);
+        r(14,15+y,2,1,p.trim);r(13,16+y,2,1,p.trim);r(12,17+y,2,1,p.trim);
+        r(8,20,8,1,p.pants);r(11,19,3,2,p.symbol);r(12,19,1,1,'#fff5be');
+      }
+      for(const x of [4,18]){r(x,18+y,2,2,p.pants);r(x,18+y,2,1,p.trim);}
       // A personal rod, no extra simulated entity.
       const rx=id===2||id===6?3:21;
-      r(rx,5+(frame===1?1:0),1,20,'#423d35');r(rx,7,1,4,p.trim);r(rx+1,17,2,2,ink);
+      const sign=rx===3?-1:1;
+      r(rx,6+y,1,20,'#49343d');r(rx,7+y,1,5,p.trim);
+      r(rx+sign,3+y,1,4,p.roof);r(rx+2*sign,2+y,1,2,p.trim);
+      r(rx-1,17,3,3,ink);r(rx,18,1,1,p.symbol);r(rx,21,1,2,p.trim);
     }else{
       r(4,17,16,10,p.body);r(5,18,14,2,p.light);r(10,21,4,5,p.trim);
       r(2,24,20,2,ink);
@@ -65,12 +76,22 @@ export function createMasterArt(){
       r(5,3+y,14,4,p.hair);r(6,1+y,8,3,p.hair);r(15,2+y,3,4,p.hairLight);r(4,5+y,15,2,p.trim);r(3,6+y,2,5,p.trim);r(9,12+y,6,1,p.shade);
     }else if(id===8){
       // Angular crest, swept hair and dark brow.
-      r(5,3+y,14,5,p.hair);r(8,1+y,12,3,p.hair);r(15,y,5,4,p.hairLight);r(5,6+y,3,3,p.hair);r(7,8+y,4,1,ink);r(13,8+y,4,1,ink);r(10,12+y,4,1,p.shade);
+      r(5,3+y,14,5,p.hair);r(8,1+y,12,3,p.hair);r(15,1+y,5,3,p.hairLight);r(5,6+y,3,3,p.hair);r(7,8+y,4,1,ink);r(13,8+y,4,1,ink);r(10,12+y,4,1,p.shade);
     }else{
-      r(5,3+y,14,5,p.hair);r(7,1+y,8,3,p.hair);r(11,y,4,3,p.hair);r(15,2+y,3,4,p.hairLight);
+      r(5,3+y,14,5,p.hair);r(7,1+y,8,3,p.hair);r(11,1+y,4,2,p.hair);r(15,2+y,3,4,p.hairLight);
       r(5,5+y,3,4,p.hair);r(16,6+y,3,4,p.hair);r(7,8+y,4,1,ink);r(13,7+y,4,1,ink);
       r(10,12+y,4,1,p.shade);
     }
+    if(id===1||id===3||id===4||id===8){
+      r(4,5+y,1,3,p.hair);r(18,7+y,1,3,p.hair);
+      r(10,4+y,4,1,p.hairLight);r(12,3+y,4,1,p.hairLight);
+      r(6,8+y,1,2,p.hair);r(17,8+y,1,2,p.hair);
+    }
+    if(id===2||id===6){r(9,12+y,6,1,p.hairLight);r(11,13+y,2,1,p.shade);}
+    if(id===4)r(15,10+y,1,3,p.shade);
+    if(id===5)r(11,3+y,3,2,p.trim);
+    if(id===7)r(5,7+y,2,2,p.symbol);
+    r(7,11+y,2,1,'#d4795c');r(15,11+y,2,1,'#d4795c');
     if(frame===2){r(8,9+y,3,1,ink);r(13,9+y,3,1,ink);}
     else {r(9,9+y,2,2,ink);r(13,9+y,2,2,ink);r(9,9+y,1,1,'#f3e7cc');r(13,9+y,1,1,'#f3e7cc');}
     if(portrait&&frame===1){r(9,12+y,6,2,ink);r(10,12+y,4,1,'#f4ddc1');}

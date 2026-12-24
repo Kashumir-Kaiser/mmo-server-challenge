@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {SKILLS,SKILL_KEYS,skillById,learnedSkill,skillsForSchool,techniqueVisible,manualRecovered} from '../web/skill-catalog.js';
 import {questById} from '../web/master-quest-ui.js';
@@ -5,7 +6,10 @@ import {techniqueForm} from '../web/progression-ui.js';
 import {validSkillState,skillAvailability,createSkillUI,checkPlacement} from '../web/skill-ui.js';
 assert.equal(SKILLS.length,32);
 assert.equal(new Set(SKILLS.map(s=>s.id)).size,32);
-assert(SKILLS.every(s=>/^\p{Script=Han}$/u.test(s.glyph)),'Every technique glyph must be a single Han character');
+const marks=readFileSync(new URL('../web/technique-marks.svg',import.meta.url),'utf8');
+assert(SKILLS.every(s=>!('glyph' in s)&&s.name&&s.short));
+assert.equal((marks.match(/<g id=/g)??[]).length,SKILLS.length);
+for(const s of SKILLS.slice(1))assert(marks.includes('transform="translate('+(s.id-1)*16+')"'));
 assert.deepEqual(SKILL_KEYS,['q','r','f','t']);
 for(let i=1;i<=4;i++){assert.equal(skillsForSchool(i).length,6);for(const s of skillsForSchool(i)){assert.equal(questById(s.quest).master,i);assert.equal(skillById(s.id),s);assert(learnedSkill({learned_skills:1<<(s.id-1)},s.id));}}
 const inv={learned_skills:4095,skill_slots:[1,5,7,10]},fight={round:42,start:100,kind:2,members:[[1,1,0],[2,2,0]]};
@@ -28,6 +32,11 @@ const node=()=>({children:[],dataset:{},style:{setProperty(){}},setAttribute(){}
 const dom=new Map(),$=id=>{if(!dom.has(id))dom.set(id,node());return dom.get(id)};
 globalThis.document={createElement:node};
 let now=0;const packets=[],ui=createSkillUI($,(op,args)=>packets.push([op,args]),()=>now);
+ui.reset();ui.receiveInventory({...inv,learned_skills:0,skill_slots:[0,0,0,0]});ui.renderTree();
+ui.receiveInventory({...inv,learned_skills:4,skill_slots:[3,0,0,0]});ui.renderTree();
+assert.equal($('skill-tabs').dataset.selected,'2');
+$('skill-tabs').children[1].onclick();ui.receiveInventory(inv);ui.renderTree();
+assert.equal($('skill-tabs').dataset.selected,'1');
 ui.reset();ui.receiveInventory(inv);ui.renderTree();assert.equal($('skill-schools').children.length,4);assert.equal($('skill-learned').textContent,'12 / 32 learned');
 ui.begin(fight,1);ui.update(100,false);assert(!ui.activate(0));assert(!ui.stateMessage({...state,round:41}));
 assert(ui.stateMessage(state));ui.update(100,false);assert(ui.activate(0));assert(!ui.activate(0));assert.deepEqual(packets,[['use_skill',{round:42,skill:1}]]);
@@ -92,4 +101,6 @@ ui.begin(advancedFight,1);assert(ui.stateMessage({...full,armed:32,evolved:true}
 ui.update(100,false);assert.equal($('skill-slot-3').dataset.evolved,'true');
 assert($('skill-feedback').textContent.includes('Forbidden Severing of the Firmament'));
 assert(ui.resultMessage({round:42,skill:32,applied:true,evolved:true}));
+ui.setFishing(false);ui.renderTree();
+assert.equal($('skill-tree-feedback').textContent,'');
 console.log('32 techniques, hidden manuals, unsigned high bit, perfected forms, extended wards, role/focus gates and forbidden loadouts passed.');

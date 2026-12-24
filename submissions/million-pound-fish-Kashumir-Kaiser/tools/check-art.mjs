@@ -1,42 +1,46 @@
+import {coastSample} from '../web/shoreline-art.js';
 import {visualTerrainMask} from '../web/world-layout.js';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createWorldArt, CAST_MS} from '../web/art.js';
 import {fishFamily,SPECIES} from '../web/fish-visuals.js';
-import {lakeDepth,lakeDepthName} from '../web/deep-art.js';
+import {createDeepArt,lakeDepth,lakeDepthName} from '../web/deep-art.js';
+import {PRACTICE_REEF} from '../web/depth-ecology.js';
 import {landingDuration} from '../web/boss-art.js';
 import {DAY_MS,islandIdentity,coastalLight,depthOrder,createCoastalArt,gullPose,GULL_COUNT,waveMotion,ellipseRuns} from '../web/coastal-art.js';
 import {createSceneryIndex,visibleScenery} from '../web/scenery-index.js';
-import {paintSeaTexture,offshoreBird,visibleOffshoreBirds} from '../web/ocean-art.js';
+import {paintSeaTexture,OFFSHORE_FLOCK,offshoreBird,visibleOffshoreBirds} from '../web/ocean-art.js';
 import {hatStyles,equipmentLook,visualIndex,idleFrame,recordLayer,transitionPose,transitionDuration,createFootprints,paintGear} from '../web/character-art.js';
 import {paintIcons} from '../web/hud.js';
 import {paintConnectedPond,paintGroundPatch,paintPlazaApproach} from '../web/school-art.js';
 import {cottageLook,paintCottage} from '../web/village-fill.js';
+import {civicFrame,paintHall,paintBanner,createSigns,paintCourt,paintSchoolCourt,courtAt} from '../web/civic-art.js';
 import {LANDMARK_WIDTH,LANDMARK_HEIGHT,LANDMARK_FOOT,LANDMARK_X,LANDMARK_Y,paintLandmark,paintLandmarkLights} from '../web/landmark-art.js';
-import {FOREST_W,FOREST_H,paintForestTree} from '../web/forest-art.js';
+import {FOREST_W,FOREST_H,paintForestTree,paintGardenTree} from '../web/forest-art.js';
 import {createVillageGroundPlan,paintVerge,paintVillageRoad,paintVillageGrass,paintVillagePlot,paintVillageDoorstep,pathDistance,villageGreen,villagePlace,paintMarketGround} from '../web/village-ground.js';
 import {coastalThemes} from '../web/coastal-art.js';
 import {createDomesticPlan,domesticPose,domesticItems,paintDomesticAnimal,paintDomesticFixture} from '../web/domestic-art.js';
 import {createWildlifePlan,wildPose,visibleWildlife,paintWildlife} from '../web/wildlife-art.js';
-import {paintQuayDetail} from '../web/quay-art.js';
+import {paintDeck,paintPierRamp,paintQuayDetail} from '../web/quay-art.js';
+import {paintResidentialLot,houseFrame,schoolHouseRole} from '../web/settlement-art.js';
 import {createVegetationPlan,vegetationDensity,paintUnderstory,createForestCover,paintWildGround} from '../web/vegetation-art.js';
 import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame,paintFlag,drawWindTree} from '../web/ambient-art.js';
-import {CENTRAL_ISLANDS,centralCell,centralBounds} from '../web/central-islands.js';
+import {CENTRAL_ISLANDS,centralCell,centralBounds,centralBeach,centralPort,centralCenter} from '../web/central-islands.js';
 import {masterHomeAt} from '../web/masters.js';
 import {sunProjection,projectedPolygons,createShadowPlan,rasterizeShadowChunk,paintShadowChunk,paintActorShadow} from '../web/shadow-art.js';
 import {WEATHER_MODES,weatherAt,lightningAt,paintWeather,paintRainImpact} from '../web/weather-art.js';
-import {reflectionWater,waterRectangles,withWaterClip,reflectionMotion,reflectionStrength,reflectSprite,createReflectionPlan,paintStaticReflection,paintWaterGlint} from '../web/reflection-art.js';
+import {reflectionWater,waterRectangles,withWaterClip,reflectionMotion,reflectionStrength,reflectSprite,createReflectionPlan,paintStaticReflection,paintWaterGlint,paintMinnows} from '../web/reflection-art.js';
 import {seaReflectionBands} from '../web/landform-art.js';
 import {paintProjectedFormation,paintSubmergedShelf,paintSlope,formationRelief} from '../web/landform-art.js';
-import {paintBeach,beachTransition,paintDepthBands,trenchSurfaceColors} from '../web/island-art.js';
+import {paintPalm,paintBeach,beachTransition,paintDepthBands,paintTrenchSurface,trenchSurfaceColors} from '../web/island-art.js';
 import {STARTER_SECTORS,HARBOR_SECTORS,districtCenter,DISTRICT_COLS,DISTRICT_ROWS,mainland,isSlipCell,arterialRoad,ABYSS_CELL,ABYSS_CENTER,palmCell,beachBand,ridgeHeight,STARTER_TOWN,cellCenter,ISLAND_BOUNDS,oceanRock,pierPart} from '../web/world-layout.js';
 let canvases=0, draws=0, maskReads=0, shoreCanvases=0, shoreWrites=0, shoreBlits=0;
 const coastPixels=new Array(512*1024).fill(null);
 const atlasRects=[],boardBlits=[],gullPaints=[];let atlasOrigin=[0,0],boardSource=null;
 const noop=()=>{};
 const finite=(...args)=>assert(args.every(Number.isFinite));
-const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,closePath:noop,fill:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(1024,y+h);v++)for(let u=Math.max(0,x);u<Math.min(512,x+w);u++)coastPixels[v*512+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===512&&a[0]?.height===1280&&a[3]===28&&a[4]===24)gullPaints.push(a.slice(5));if(a[0]?.width===512&&a[0]?.height===1024)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
+const fake=(isShore=false,isAtlas=false)=>({clearRect:finite,save:noop,restore:noop,rotate:finite,scale:finite,translate(...args){finite(...args);if(isAtlas)atlasOrigin=args;},beginPath:noop,closePath:noop,fill:noop,rect:finite,clip:noop,fillRect(...a){finite(...a);if(isAtlas)atlasRects.push([atlasOrigin[0],atlasOrigin[1],...a]);if(isShore){shoreWrites++;const [x,y,w,h]=a;for(let v=Math.max(0,y);v<Math.min(1024,y+h);v++)for(let u=Math.max(0,x);u<Math.min(512,x+w);u++)coastPixels[v*512+u]=this.fillStyle;}},moveTo:finite,lineTo:finite,quadraticCurveTo:finite,stroke:noop,fillText(s,x,y){finite(x,y);},drawImage(...a){finite(...a.slice(1));draws++;if(a[0]?.width===512&&a[0]?.height===1280&&a[3]===28&&a[4]===24)gullPaints.push(a.slice(5));if(a[0]?.width===512&&a[0]?.height===1024)shoreBlits++;if(boardSource&&a[0]?.width===512&&a[1]===boardSource.x&&a[2]===boardSource.y&&a[3]===32&&a[4]===32)boardBlits.push(a.slice(5));}});
 globalThis.document={createElement(type){assert.equal(type,'canvas');canvases++;const c={getContext(){if(c.width===512&&c.height===1024){shoreCanvases++;return fake(true);}return fake(false,c.width===512&&c.height===1280);}};return c}};
 const terrain=readFileSync(new URL('../terrain.txt',import.meta.url),'utf8').trim().split(/\r?\n/).slice(2);
 const mask=(x,y)=>{maskReads++;assert(x>=0&&x<400&&y>=0&&y<400);return visualTerrainMask(parseInt(terrain[y][x],16),x,y);};
@@ -152,6 +156,16 @@ console.log('Connected pond banks, bounded ground decals and school road entranc
    }
   };draw(rect,poly);return pixels;
  }
+ const halls=new Set();
+ for(let t=0;t<3;t++){
+  const a=rasterSprite(108,96,(r,p)=>paintHall(r,p,t));
+  assert(a[90*108+54]&&a[1*108+54],'The entry and tower must share a centerline');
+  halls.add(a.join(''));
+ }
+ assert.equal(halls.size,3);
+ for(let t=0;t<4;t++)rasterSprite(14,30,r=>paintBanner(r,t));
+ const plaques=createSigns(rasterSprite);
+ for(const label of ['TOWN HALL','RODS','FERRY','MARKET','INN','SCHOOL','FORGE','WORKSHOP','SHIPYARD','HERBS'])assert(plaques[label].some(Boolean));
  const landmarkShapes=new Set(),forestShapes=new Set();
  for(let j=0;j<7;j++)for(let t=0;t<3;t++){
   const a=rasterSprite(LANDMARK_WIDTH,LANDMARK_HEIGHT,(r,p)=>paintLandmark(r,p,j,t));
@@ -163,6 +177,24 @@ console.log('Connected pond banks, bounded ground decals and school road entranc
   assert(a[50*FOREST_W+20]);forestShapes.add(a.join(''));
  }
  assert(forestShapes.size>=8);
+ // The wind moves the crown, but the ground and shadow anchors stay fixed.
+ const palmShapes=new Set();
+ for(let f=0;f<3;f++){
+  const palm=rasterSprite(32,44,(r,p)=>paintPalm(r,p,f));
+  assert(palm[42*32+16]);palmShapes.add(palm.join(''));
+  for(let v=0;v<3;v++){
+   const tree=rasterSprite(19,23,(r,p)=>paintGardenTree(r,p,v,f,0));
+   assert(tree[21*19+9]);
+  }
+ }
+ assert.equal(palmShapes.size,3);
+ // No water pixels between planks or at the path-to-pier join.
+ const ramp=rasterSprite(32,32,paintPierRamp);
+ assert(ramp.slice(16*32+8,17*32).every(Boolean));
+ for(let i=0;i<3;i++)for(const cap of [false,true]){
+  const deck=rasterSprite(32,32,r=>paintDeck(r,i,cap));
+  assert(deck.every(Boolean));
+ }
  const roofIndex=createSceneryIndex([{kind:'home',x:240+LANDMARK_X,y:256+LANDMARK_Y,w:LANDMARK_WIDTH,h:LANDMARK_HEIGHT,foot:LANDMARK_FOOT}]);
  assert(visibleScenery(roofIndex,0,0,new Set(),0,-230,280,26).some(s=>s.body&&s.foot===55),'Tall roof must remain visible above its root chunk');
 }
@@ -179,13 +211,79 @@ for(const [x,y,kind,v] of STARTER_TOWN.props)if(kind==='cottage'){
  const look=cottageLook(x,y,123,v);assert(look.variant>=0&&look.variant<4);assert(look.theme>=0&&look.theme<4);cottageDistricts.add(look.district);
 }
 assert.equal(cottageDistricts.size,4,'All four neighborhoods must have actual cottages');
-// Real map parity and overhang indexing. All solid trunks stay on blockers.
-const veg=createVegetationPlan(mask),vegAgain=createVegetationPlan(mask);
+// Authored trees and decorative groves are indexed in every chunk they touch.
+const rural=createVillageGroundPlan(STARTER_TOWN,mask,beachBand,ridgeHeight,pierPart);
+const veg=createVegetationPlan(mask,rural),vegAgain=createVegetationPlan(mask,rural);
 assert.deepEqual(veg.all,vegAgain.all,'Stable vegetation plan');
+for(const [X,Y] of [[377,308],[356,278],[363,369]]){
+ const frame=civicFrame(X,Y-1);
+ assert(frame.label==='TOWN HALL'&&frame.w>96&&frame.foot===90);
+ for(let x=X-3;x<=X+3;x++)for(let y=Y;y<Y+3;y++){
+  assert(courtAt(x,y)&&!veg.buildingAt(x,y)&&!veg.at(x,y).length);
+  groundRaster(r=>paintCourt({fillRect:r},0,0,x,y));
+ }
+}
+for(const i of CENTRAL_ISLANDS){
+ const x=i.cx-3,y=i.cy-7,f=civicFrame(x,y-1);
+ assert(f.label==='SCHOOL'&&f.w>90&&f.h>96);
+ for(let u=-1;u<=1;u++){
+  assert(!veg.buildingAt(x+u,y),'Teacher frontage must remain open');
+  for(let v=0;v<2;v++)groundRaster(r=>paintSchoolCourt({fillRect:r},0,0,x+u,y+v,i));
+ }
+}
 assert(veg.all.length>100);
 assert(veg.all.some(p=>p.kind==='palm'&&p.variant===1),'Palm clumps present');
-assert.equal(veg.all.filter(p=>p.forest).length,STARTER_TOWN.forest.length);
+assert(veg.all.filter(p=>p.forest).length>=STARTER_TOWN.forest.length*3);
+for(const [x,y,v] of STARTER_TOWN.forest){
+ assert(veg.at(x,y).some(t=>t.forest&&t.variant===v),'Authored forest tree missing');
+}
 assert(new Set(veg.all.filter(p=>p.forest).map(p=>p.variant)).size===3);
+// Every additional home joins an actual lane, with an unoccupied
+// stepping-stone approach for the farther lots. Keep fishing access,
+// actor schedules, service entrances and the playable road network clear.
+assert.deepEqual(veg.buildings,vegAgain.buildings,'Stable residential lots');
+const publicCells=new Set([...STARTER_TOWN.spawns,...STARTER_TOWN.actors.flatMap(a=>a.path),
+ ...STARTER_TOWN.coastAccess,...STARTER_TOWN.shoreFishing].map(([x,y])=>y*400+x));
+const lots=[...veg.buildings.values()];
+assert(lots.filter(l=>!l.island).length>=150);
+for(const i of CENTRAL_ISLANDS){
+ assert(lots.filter(l=>l.island===i).length>=24);
+ const counters=i.plots.filter(([dx,dy])=>{
+  const x=i.cx+dx,y=i.cy+dy;
+  return schoolHouseRole(x,y,centralCell(x,y))===0;
+ });
+ assert.equal(counters.length,1,'Only the usable shop should have a trading sign');
+ assert(veg.all.filter(p=>centralCell(p.cellX,p.cellY)?.island===i).length>=i.trees.length*3);
+}
+for(const p of veg.all){
+ const x=p.cellX,y=p.cellY;
+ assert(!rural.marketAt(x,y)&&!rural.plotAt(x,y)&&!rural.pathAt(x,y));
+ assert(!veg.buildingAt(x,y)&&!veg.walkAt(x,y)&&!publicCells.has(y*400+x));
+ if(p.kind==='schooltree')assert(['land','tree'].includes(centralCell(x,y)?.kind));
+}
+for(const lot of lots){
+ const {x,y,island,dx,dy}=lot;
+ const frame=houseFrame(x,y,!!island,veg.buildings);
+ assert(frame.w>=32&&frame.h>=(island?46:36)&&frame.foot<frame.h);
+ assert(frame.foot>=(island?41:35),'Roofs and doors should sit at full scale');
+ if(veg.buildingAt(x-1,y)||veg.buildingAt(x+1,y))assert.equal(frame.w,32,'Shared eaves must not overlap');
+ assert.equal(mask(x,y),island?8:1);
+ assert(!veg.walkAt(x,y)&&!publicCells.has(y*400+x));
+ assert(!rural.marketAt(x,y)&&!rural.plotAt(x,y)&&!rural.pathAt(x,y)&&!pierPart(x,y));
+ if(island){
+  assert.equal(centralCell(x,y)?.kind,'land');
+  assert.equal(centralCell(x+dx,y+dy)?.kind,'road');
+ }else{
+  assert(rural.marketAt(x+dx,y+dy)||rural.pathAt(x+dx,y+dy));
+  assert(!STARTER_TOWN.props.some(([u,v])=>u===x&&v===y));
+ }
+ groundRaster(r=>paintResidentialLot({fillRect:r},0,0,lot,null,0));
+ if(Math.abs(dx)+Math.abs(dy)===2){
+  const u=x+dx/2,v=y+dy/2,walk=veg.walkAt(u,v);
+  assert(walk&&!veg.buildingAt(u,v)&&!publicCells.has(v*400+u));
+  groundRaster(r=>paintResidentialLot({fillRect:r},0,0,null,walk,35266));
+ }
+}
 const sizes=new Set(veg.all.map(p=>p.w+':'+p.h));assert(sizes.size>12);
 const crossed=new Map();
 for(const [k,items] of veg.bins)for(const p of items){
@@ -206,7 +304,6 @@ for(let y=270;y<350;y++)for(let x=275;x<325;x++){
 }
 assert(plants>100&&clearings>0,'Natural clearing and undergrowth variation');
 // Rural ground artwork stays on its intended plots and connects doors.
-const rural=createVillageGroundPlan(STARTER_TOWN,mask,beachBand,ridgeHeight,pierPart);
 assert.equal(rural.paths.size,STARTER_TOWN.roads.length+rural.tracks.size);
 assert(rural.fields.length>=6,'Village needs contiguous cultivated fields');
 assert(rural.yards.length>=36,'Most homes need an adjoining yard');
@@ -264,25 +361,37 @@ assert.equal(villagePlace(386,330,'Other'),'Ferry Landing');
 assert.equal(villagePlace(345,329,'Other'),'Orchard Hamlet');
 assert.equal(villagePlace(345,346,'Other'),'Garden Hamlet');
 assert.equal(villagePlace(20,20,'Other'),'Other');
+const domestic=createDomesticPlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart,veg);
 // Wildlife must use validated habitat paths and remain absent at night.
+const wild=createWildlifePlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart,veg,domestic);
 {
- const wild=createWildlifePlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart);
- assert.deepEqual(wild.all,createWildlifePlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart).all);
+ assert.deepEqual(wild.all,createWildlifePlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart,veg,domestic).all);
  const counts={};
  for(const a of wild.all){
   counts[a.kind]=(counts[a.kind]||0)+1;
   assert.equal(wildPose(a,0).state,'sleep');
   for(const s of a.segments)for(let i=0;i<=10;i++){
    const t=a.dawn+(s.start+(s.end-s.start)*i/10)/(a.duration*a.cycles)*(a.dusk-a.dawn),p=wildPose(a,t),x=Math.floor(p.x/32),y=Math.floor(p.y/32);
-   assert.equal(mask(x,y),1);assert(!rural.groundAt(x,y)&&!rural.plotAt(x,y)&&!pierPart(x,y)&&!ridgeHeight(x,y));
-   if(a.kind==='rabbit')assert(!beachBand(x,y));else assert(beachBand(x,y)>0);
+   assert.equal(mask(x,y),a.island?8:1);
+   assert(!rural.marketAt(x,y)&&!rural.groundAt(x,y)&&!rural.plotAt(x,y)&&!pierPart(x,y)&&!ridgeHeight(x,y));
+   assert(!veg.at(x,y).length&&!veg.buildingAt(x,y)&&!domestic.occupied.has(y*400+x));
+   if(a.island)assert.equal(centralCell(x,y).kind,'land');
+   const shore=(a.island?centralBeach:beachBand)(x,y)>0;
+   assert.equal(shore,a.kind==='sandpiper'||a.kind==='crab');
   }
-  for(const state of ['walk','peck','graze','burrow'])for(let f=0;f<4;f++)for(const dir of [-1,1]){
+  for(const state of ['walk','peck','graze','nibble','burrow'])for(let f=0;f<4;f++)for(const dir of [-1,1]){
    let n=0;
    paintWildlife({fillRect(x,y,w,h){assert([x,y,w,h].every(Number.isInteger)&&w>0&&h>0&&x>=-16&&x+w<=16&&y>=-19&&y+h<=4);n++;}},a,{state,frame:f,dir},0,0);assert(n>5&&n<30);
   }
  }
- assert.equal(counts.crab,14);assert.equal(counts.sandpiper,12);assert.equal(counts.rabbit,12);
+ for(const kind of ['crab','sandpiper','rabbit','finch','squirrel']){
+  assert(counts[kind]>=70&&counts[kind]<220);
+  for(let i=0;i<5;i++)assert(wild.all.filter(a=>a.island===i&&a.kind===kind).length>=(i?2:40));
+ }
+ assert(wild.all.length>=500&&wild.all.length<=850);
+ for(const {row,start} of STARTER_TOWN.docks){
+  assert(wild.all.some(a=>Math.abs(a.route[0][0]-start)<8&&Math.abs(a.route[0][1]-row)<6),'Quay has shore wildlife');
+ }
  const seenWild=new Set(),visible=[];
  for(const k of wild.bins.keys())visible.push(...visibleWildlife(wild,k%64,Math.floor(k/64),seenWild,0,0,12800,12800,DAY_MS*.5));
  assert.equal(visible.length,wild.all.length);assert.equal(seenWild.size,wild.all.length);
@@ -293,8 +402,8 @@ assert.equal(villagePlace(20,20,'Other'),'Other');
  },d,x);
 }
 // Household animals stay on real routes and return to their home at night.
-const domestic=createDomesticPlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart);
-assert.deepEqual(domestic.all,createDomesticPlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart).all);
+
+assert.deepEqual(domestic.all,createDomesticPlan(STARTER_TOWN,rural,mask,beachBand,ridgeHeight,pierPart,veg).all);
 const domesticCounts={};
 for(const a of domestic.all){
  domesticCounts[a.kind]=(domesticCounts[a.kind]||0)+1;
@@ -306,7 +415,9 @@ for(const a of domestic.all){
   const steps=a.segments.flatMap(s=>Array.from({length:11},(_,i)=>s.start+(s.end-s.start)*i/10));
   for(const t of steps){
    const p=domesticPose(a,start+t/(a.cycles*a.length)*(end-start)),cx=Math.floor(p.x/32),cy=Math.floor(p.y/32);
-   assert.equal(mask(cx,cy),1);assert(!rural.plotAt(cx,cy)&&!villageProps.has(cy*400+cx)&&!pierPart(cx,cy));
+   assert.equal(mask(cx,cy),a.island?8:1);assert(!rural.plotAt(cx,cy)&&!villageProps.has(cy*400+cx)&&!pierPart(cx,cy));
+   assert(!veg.at(cx,cy).length&&!veg.buildingAt(cx,cy));
+   if(a.island)assert.equal(centralCell(cx,cy).kind,'land');
    if(a.kind!=='dog')assert(!arterialRoad(cx,cy));
   }
   for(const state of ['walk','peck','sit','sniff','sleep'])for(const dir of [-1,1])for(let frame=0;frame<4;frame++){
@@ -324,7 +435,11 @@ for(const a of domestic.all){
   assert(frames.size>3,'Cloth must actually move');
  }
 }
-assert.equal(domesticCounts.chicken,9);assert.equal(domesticCounts.cat,5);assert.equal(domesticCounts.dog,3);assert(domesticCounts.laundry>=4&&domesticCounts.netrack>=5);
+for(const kind of ['chicken','cat','dog']){
+ assert(domesticCounts[kind]>=50&&domesticCounts[kind]<=140);
+ for(let i=0;i<5;i++)assert(domestic.all.filter(a=>a.island===i&&a.kind===kind).length>=(i?2:25));
+}
+assert(domesticCounts.laundry>=4&&domesticCounts.netrack>=5);
 const seenPets=new Set(),allPets=[];
 for(const k of domestic.bins.keys())allPets.push(...domesticItems(domestic,k%64,Math.floor(k/64),seenPets,0,0,12800,12800,DAY_MS*.5));
 assert.equal(allPets.length,domestic.all.length);assert.equal(seenPets.size,domestic.all.length);
@@ -349,9 +464,10 @@ for(const [rx,ry] of [[22,12],[16,9],[9,5],[9,9],[5,5]]){
  for(const [x,y,w,h] of runs)for(let v=y;v<y+h;v++)for(let u=x;u<x+w;u++){const k=u+','+v;assert(!actual.has(k));actual.add(k);}
  assert.deepEqual(actual,expected);assert(runs.length<=ry*2+1);
 }
+assert.equal(OFFSHORE_FLOCK,5);
 for(let t=0;t<20000;t+=431)for(const [left,top,right,bottom] of [[0,0,300,200],[690,695,1200,1200],[3000,4000,4700,5100],[9200,9100,10000,10000]]){
  const expected=[];
- for(let y=0;y<14;y++)for(let x=0;x<14;x++)for(let b=0;b<3;b++){
+ for(let y=0;y<14;y++)for(let x=0;x<14;x++)for(let b=0;b<OFFSHORE_FLOCK;b++){
   const q=offshoreBird(t,x*720,y*720,b);
   if(q.wx>=left-20&&q.wx<=right+20&&q.wy>=top-20&&q.wy<=bottom+38)expected.push(q);
  }
@@ -369,6 +485,35 @@ const petReads=maskReads,petCanvases=canvases;
 for(let t=1100;t<1800;t+=100)a.world(t,petPose.x/1.28,petPose.y/1.28,0,true,DAY_MS*.5+t);
 assert.equal(maskReads,petReads,'Warm domestic animation cannot query terrain');assert.equal(canvases,petCanvases);
 assert(!a.world(1000,petPose.x/1.28,petPose.y/1.28,2,true,DAY_MS*.5).some(i=>i.key.startsWith('domestic:')));
+// Both named companions remain available for repeat visits day and night.
+// Cover the actual projection, pointer target, key target and response.
+{
+ let frame=5000;
+ for(const [tx,ty,name,kind] of [[375,309,'Pippin','cat'],[379,309,'Biscuit','dog']]){
+  const {x,y}=cellCenter([tx,ty]);
+  for(const clock of [0,DAY_MS*.27,DAY_MS*.50,DAY_MS*.72,DAY_MS*.95]){
+   frame+=3000;a.world(frame,x,y,0,true,clock);a.town(frame,x,y,0,true);
+   const pet=a.petNear(a.npcNear(x,y));
+   assert.equal(pet?.name,name);assert.equal(pet.a.kind,kind);
+   assert.equal(a.petNear(null,pet.x,pet.y-7),pet);
+   a.drawPets(pet);assert(pet.plate,'The near pet gets a name');
+   assert.equal(a.petNear(null,pet.x,pet.plate.y),pet);
+   assert(a.pet(pet).includes(name));
+   frame+=780;a.world(frame,x,y,0,true,clock+780);a.town(frame,x,y,0,true);
+   const happy=a.petNear(a.npcNear(x,y));assert.equal(happy.p.state,'happy');
+   a.drawPets(happy);
+   assert(a.pet(happy).includes(name));
+   a.world(frame+1,x,y,1,true,clock);assert.equal(a.petNear(),null);
+  }
+ }
+ const {x,y}=cellCenter([377,308]);
+ a.world(frame+4000,x,y,0,true,DAY_MS*.5);
+ const people=a.town(frame+4000,x,y,0,true),head=a.npcNear(x,y);
+ assert.equal(head?.service,'head');assert.equal(a.petNear(head),null);
+ for(const n of people)a.townLabel(n,n===head?'!':'');
+ assert(head.plateY!=null);
+ assert.equal(a.npcNear(x,y,-1,-1,head.px-head.plateHalf+9,head.plateY),head);
+}
 const overhang=veg.all.find(p=>crossed.get(p.vegetationId)>1&&p.kind==='palm');
 const canopyItems=a.world(0,(overhang.x+overhang.w/2)/1.28,(overhang.y+overhang.h/2)/1.28,0,true,DAY_MS*.5);
 const plantKeys=canopyItems.filter(p=>p.key.startsWith('plant:')).map(p=>p.key);
@@ -422,15 +567,22 @@ for(const kind of [0,1])for(const seed of [0,1,5,17]){
 }
 console.log('Harbor gull circuits, wing silhouettes and moving wave routes verified.');
 // Pixel-level classification checks the actual raster, including decals.
-const dry=new Set(['#a7aa8c','#bdad87','#d1b58d','#e1c392','#eed6a3','#edd3a0','#ebd09c','#ead1a0','#fff0c4','#bba77f','#e9d7a6','#b69d7e']);
-const wet=new Set(['#a0c3af','#96bdaa','#83b2a3','#70a69a','#5e9c92','#4d908b','#43868a','#a4cbb2','#6ba89b']);
-// Wet sand/shallows are the sole shared material across the collision seam.
-const intertidal=new Set(['#b7b092','#a6b29b','#91ad9e']);
+const dry=new Set(['#f6da9f','#f3d59b','#edcf99','#ead1a0','#fff0c4','#bba77f']);
+const wet=new Set(['#39bdb5','#24a5af','#188ca2','#d2f6da','#48bdaf']);
+// The shared wash is restricted to the half-cell nearest the contour.
+const intertidal=new Set(['#58d2c0','#86e3cb','#cbf8dc','#fffce0','#f3d9a5','#e8bd86','#eac28c']);
 let parityPixels=0;
 for(let v=0;v<1024;v++)for(let u=0;u<512;u++){
   const pattern=(u>>5)+(v>>5)*16,color=coastPixels[v*512+u];
   if(color===null)continue;
-  assert(intertidal.has(color)||(pattern&16?dry.has(color):wet.has(color)),'Coast atlas material mismatch at '+u+','+v+': '+color);
+  const sample=coastSample(pattern,u%32,v%32);
+  if(intertidal.has(color)){
+   assert.equal(color,sample.color);
+   assert(Math.abs(sample.d)<=16);
+  }else{
+   assert(Math.abs(sample.d)>=16);
+   assert((pattern&16?dry:wet).has(color),'Coast atlas material mismatch at '+u+','+v+': '+color);
+  }
   parityPixels++;
 }
 assert(parityPixels>10000,'Insufficient shoreline coverage');
@@ -482,8 +634,8 @@ assert.equal(landingDuration(350),780);assert.equal(landingDuration(1000000),180
 for(let t=0;t<=1800;t+=43)a.landed(t,192,128,1000000,t);
 // Environmental effects must be anchored to real scenery, remain local,
  // restore alpha, and leave the tree foot and atlas allocation untouched.
-const ambience=createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,mask,cottageLook,masterHomeAt);
-assert.deepEqual(ambience.all,createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,mask,cottageLook,masterHomeAt).all);
+const ambience=createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,mask,cottageLook,masterHomeAt,veg,wild,domestic);
+assert.deepEqual(ambience.all,createAmbientPlan(STARTER_TOWN,CENTRAL_ISLANDS,mask,cottageLook,masterHomeAt,veg,wild,domestic).all);
 const ambientKinds=new Set(),ambientCounts=new Map();
 for(const [k,list] of ambience.bins)for(const a of list){
  assert(ambientVisible(a,-(k%64)*256,-Math.floor(k/64)*256,256,256));
@@ -505,7 +657,11 @@ for(const a of ambience.all){
  }
  assert(frames.size>3,'Ambient effect must animate');
 }
-assert.equal(ambientKinds.size,5);
+assert.equal(ambientKinds.size,6);
+assert(ambience.all.filter(a=>a.kind==='insect').length>300);
+const owls=ambience.all.filter(a=>a.kind==='owl');
+assert(owls.length>50);
+for(const a of owls)assert(veg.at(a.cx,a.cy).some(t=>t.kind!=='palm'));
 for(let t=0;t<20000;t+=123){
  const wind=windAt(t,1000,2000);assert(wind>=0&&wind<=1);assert(Math.abs(wind-windAt(t,1032,2000))<.2);
  assert([0,1,2].includes(windFrame(t,1000,2000,7)));
@@ -537,8 +693,10 @@ assert.deepEqual(actual,rasterizeShadowChunk(duplicate,1,0,sun),'No stacked opac
 const boundaryPlan={...isolated,bins:new Map([[0,[{...tall,x:230}]],[1,[{...tall,x:230}]]])};
 const west=rasterizeShadowChunk(boundaryPlan,0,0,sun),east=rasterizeShadowChunk(boundaryPlan,1,0,sun);
 assert(west.some((n,i)=>i%4===0&&n+west[i+2]===256));assert(east.some((n,i)=>i%4===0&&n===0));
-const shadowPlan=createShadowPlan({vegetation:veg.all,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock:()=>false,cottageLook,masterHomeAt});
+const shadowPlan=createShadowPlan({vegetation:veg.all,buildings:veg.buildings,town:STARTER_TOWN,islands:CENTRAL_ISLANDS,bounds:ISLAND_BOUNDS,centralBounds,ridgeHeight,centralCell,oceanRock:()=>false,cottageLook,masterHomeAt});
 const shadowKinds=new Set(shadowPlan.all.map(c=>c.kind));
+const homesWithShadows=new Set(shadowPlan.all.filter(c=>c.kind==='house').map(c=>Math.floor(c.x/32)+Math.floor(c.y/32)*400));
+for(const lot of lots)assert(homesWithShadows.has(lot.y*400+lot.x),'Missing residential shadow');
 for(const k of ['tree','palm','schooltree','house','pole'])assert(shadowKinds.has(k),'Missing shadow caster '+k);
 assert(!shadowKinds.has('cliff')&&!shadowKinds.has('sea'),'No phantom obstacle shadows');
 const shadowChunk={shadowPhase:-1},shadowCalls=[];
@@ -612,6 +770,55 @@ for(let seed=0;seed<100;seed++){
 const reflectionLight={...coastalLight(DAY_MS*.52),weather:weatherAt(0,0,0,'clear')};
 const stormLight={...reflectionLight,weather:weatherAt(0,0,0,'storm')};
 assert(reflectionStrength(reflectionLight)>reflectionStrength(stormLight));
+// A school must swim within one continuous water run, even at the
+// smallest viable width. Preserve the caller's alpha in every frame.
+for(const width of [128,256]){
+ const painted=new Set();
+ for(let cy=0;cy<5;cy++)for(let t=0;t<32000;t+=233){
+  const c={cx:1,cy,x:0,y:0,runs:[0,0,32,64,0,96,width,64]};
+  const g={globalAlpha:.62,fillRect(x,y,w,h){
+   assert([x,y,w,h].every(Number.isInteger));
+   assert(x>=0&&x+w<=width&&y>=96&&y+h<=160&&w>0&&h>0);
+   assert(this.globalAlpha>=0&&this.globalAlpha<=.62);
+   painted.add(x);
+  }};
+  paintMinnows(g,c,t,reflectionLight,256,256);
+  assert.equal(g.globalAlpha,.62);
+ }
+ assert(painted.size>width/2);
+}
+// Sea turtles and leaping dolphins use the same cached water envelope.
+{
+ const colors=new Set(),shapes=new Set();
+ for(const [width,height] of [[160,96],[192,128],[256,256]]){
+  const c={cx:0,cy:0,x:-13,y:21,runs:[0,0,width,height]};
+  const g={globalAlpha:.67,fillRect(x,y,w,h){
+   assert([x,y,w,h].every(Number.isInteger)&&w>0&&h>0);
+   assert(x>=c.x&&y>=c.y&&x+w<=c.x+width&&y+h<=c.y+height,'Marine animal crossed a water edge');
+   assert(this.globalAlpha>=0&&this.globalAlpha<=.67);
+   colors.add(this.fillStyle);
+   if(this.fillStyle==='#dcf8ed')shapes.add(y);
+  }};
+  for(let cy=0;cy<12;cy++)for(let t=0;t<48000;t+=359){
+   c.cy=cy;paintMinnows(g,c,t,reflectionLight,256,256);assert.equal(g.globalAlpha,.67);
+  }
+ }
+ for(const c of ['#ddc46c','#c7e890','#69b3d1','#dcf8ed','#74f1ee'])assert(colors.has(c));
+ assert(shapes.size>30,'Dolphins must move through the arc');
+}
+for(const L of [reflectionLight,stormLight,coastalLight(0)]){
+ const g={globalAlpha:.8,fillRect(x,y,w,h){
+   assert([x,y,w,h].every(Number.isInteger));
+   assert(w>0&&h>0&&this.globalAlpha>=0&&this.globalAlpha<=.8);
+ }};
+ let visible=0;
+ for(let t=0;t<8000;t+=53){
+  if(paintWaterGlint(g,20,30,38,t,L))visible++;
+  assert.equal(g.globalAlpha,.8);
+ }
+ assert(visible<80);
+ if(L!==stormLight)assert(visible>0);
+}
 const sprite={x:7,y:11,w:34,h:26};
 for(const L of [reflectionLight,stormLight])for(let t=0;t<4500;t+=97){
  const calls=[],g={globalAlpha:.8,drawImage(c,sx,sy,sw,sh,dx,dy,dw,dh){
@@ -730,8 +937,62 @@ for(let time=0;time<16000;time+=100){
  prior=[kid.wx,kid.wy];assert.equal(mask(Math.floor(kid.wx/25),Math.floor(kid.wy/25)),1);
 }
 assert(moved,'Child must walk');
+// Residents face the speaker and resume precisely at their paused position.
+{
+ const {x,y}=cellCenter([375,306]);
+ const walk=a.town(17000,x,y,0,true).find(n=>n.character.name==='Holly');
+ assert(walk);
+ const {wx,wy}=walk;
+ a.converse(walk);a.town(67000,x,y,0,true);
+ assert.equal(walk.wx,wx);assert.equal(walk.wy,wy);
+ assert.equal(walk.activity,'idle');
+ a.converse(null);a.town(67000,x,y,0,true);
+ assert.equal(walk.wx,wx);assert.equal(walk.wy,wy);
+ let resumed=false;
+ for(let t=67100;t<79000;t+=225){
+  a.town(t,x,y,0,true);
+  if(walk.wy!==wy)resumed=true;
+ }
+ assert(resumed,'Resident never resumed the walk after a conversation');
+}
+for(const [tx,ty,layer] of [[373,369,0],[366,278,0],[385,301,0],[377,308,0],[170,238,3]]){
+ const {x,y}=cellCenter([tx,ty]);
+ for(let t=1000;t<25000;t+=743){
+  const people=a.town(t,x,y,layer,true),plates=[];
+  for(const n of people){
+   a.townLabel(n,n.master||n.job===4?'?':'');
+   if(n.plateY==null)continue;
+   for(const p of plates)assert(Math.abs(n.plateX-p.plateX)>n.plateHalf+p.plateHalf||
+    Math.abs(n.plateY-p.plateY)>n.plateHeight+p.plateHeight,'Overlapping labels');
+   plates.push(n);
+  }
+  assert(plates.some(n=>n.service),'Missing local service badge');
+ }
+}
+console.log('Verified repeat petting, paused conversations, service badges and label spacing.');
 a.town(0,cx,cy,2);assert.equal(a.npcNear(cx,cy),null);
 a.town(0,cx,cy,0);assert.equal(a.npcNear(cx+1000,cy+1000),null);
+// Each landing has an active pier, but the captain keeps a clear berth.
+// Verify label priority and both kinds of hit target throughout a cast.
+for(const island of CENTRAL_ISLANDS){
+ const {x,y}=centralPort(island),center=centralCenter(island);
+ assert(a.town(0,center.x,center.y,3,true).filter(n=>n.resident).length>=6);
+ for(let t=0;t<30000;t+=397){
+  const pier=a.town(t,x,y,3,true),captain=pier.find(n=>n.job===3),angler=pier.find(n=>n.resident==='fish');
+  assert(captain&&angler);
+  assert(captain.px-angler.px>=40,'Fishing walk crossed the ferry landing');
+  for(const n of pier)a.townLabel(n,'');
+  assert(captain.plateY!=null&&angler.plateY==null,'Passerby name obscured the ferry captain');
+  assert.equal(a.npcNear(x,y),captain);
+  assert.equal(a.npcNear(x,y,-1,-1,captain.px,captain.plateY),captain);
+  const residents=a.town(t,angler.wx,angler.wy,3,true);
+  assert(residents.includes(angler));
+  assert.equal(a.npcNear(angler.wx,angler.wy,-1,-1,angler.px,angler.py-9),angler);
+ }
+ const shore=a.town(31000,x,y+25,1,true);
+ assert(shore.some(n=>n.resident==='fish'),'Shore activity vanished when viewed from the sea');
+ assert.equal(a.npcNear(x,y),null,'Boat has access to land dialogue');
+}
 for(let layer=0;layer<4;layer++){
   const frames=new Set();
   for(let t=0;t<=CAST_MS;t+=17){
@@ -828,5 +1089,37 @@ for(let x=8;x<=76;x++){
     for(let j=v;j<v+h;j++)for(let i=u;i<u+w;i++)floor[j*32+i]++;
   },x,42,trenchSurfaceColors);
   assert(floor.every(n=>n===1));
+}
+// Both dive areas should fade continuously into open water before the
+// last tile's edge. Inspect the generated contour pixels under the ripples.
+for(const [cx,cy,radius] of [[ABYSS_CELL.x,ABYSS_CELL.y,ABYSS_CELL.radius],[...PRACTICE_REEF.center,PRACTICE_REEF.radius]]){
+ const tones=new Set();
+ for(let dx=0;dx<=radius;dx++){
+  const contour=groundRaster(r=>paintTrenchSurface({
+   fillRect(x,y,w,h){if(h>1)r(x,y,w,h,this.fillStyle);}
+  },0,0,cx+dx,cy,917));
+  assert(contour.every(c=>/^#[0-9a-f]{8}$/.test(c)));
+  if(dx===radius)assert(contour.every(c=>c.endsWith('00')));
+  if(dx===0)assert(parseInt(contour[16*32+16].slice(-2),16)>160);
+  for(const c of contour)tones.add(c);
+ }
+ assert(tones.size>=8);
+}
+// Schools and kelp must stay in their chunk throughout the swim cycle.
+{
+ const positions=new Set(),water={globalAlpha:.9,fillRect:finite};
+ const deep=createDeepArt((w,h)=>({w,h}),(g,s,x,y,k=1)=>{
+  assert(x>=0&&y>=0&&x+s.w*k<=256&&y+s.h*k<=256);
+  if(s.w===12)positions.add(Math.round(x));
+ });
+ for(let i=0;i<512;i++){
+  const anchors=[];
+  deep.paintTile(water,i%8*32,(i>>3)%8*32,62,42,i,anchors,noop);
+  for(const a of anchors)for(let t=0;t<20000;t+=257){
+   deep.animate(water,a,0,0,t,256,256);
+   assert.equal(water.globalAlpha,.9);
+  }
+ }
+ assert(positions.size>135);
 }
 console.log('Ocean atlas and depth contour coverage and coastal detail bounds verified.');

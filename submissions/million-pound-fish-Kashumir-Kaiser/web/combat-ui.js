@@ -8,6 +8,16 @@ export const TACTIC_TEXT={
   brace:'Half pulls (rounded up) and score. Lower tension; recover 4 endurance.',
   release:'No pulls or score. Recover 30 endurance and reduce tension by 35.'
 };
+function combatCue(line,pending,closed){
+  if(line.last_overload)return 'Tension overload! +1 line damage.';
+  if(line.last_exhausted)return 'Exhausted. Reel power reduced.';
+  if(closed)return 'Check closed. Waiting for the result…';
+  if(line.chosen)return 'Complete the check to '+line.tactic+'.';
+  if(pending)return 'Confirming tactic…';
+  if(line.tension>=70)return 'High tension. Brace or release.';
+  if(line.endurance<20)return 'Low endurance. Release to recover.';
+  return '';
+}
 export function validCombat(c){
   return !!c&&Number.isInteger(c.stamina)&&Number.isInteger(c.stamina_max)&&c.stamina>=0&&c.stamina_max>=c.stamina&&c.stamina_max>0&&
     Number.isInteger(c.intensity)&&c.intensity>=1&&c.intensity<=4&&Object.hasOwn(ATTACKS,c.attack)&&Number.isInteger(c.damage)&&Number.isInteger(c.damage_limit)&&
@@ -26,13 +36,20 @@ export function createCombatUI($,send){
     }
     $('combat-tension').dataset.danger=l.tension>=70?'high':l.tension>=45?'medium':'low';
     $('combat-damage').textContent='Line '+state.damage+' / '+state.damage_limit+' damage';
-    $('combat-cue').textContent=l.last_overload?'Tension overload! +1 line damage.':l.last_exhausted?'Exhausted. Reel power reduced.':l.tension>=70?'High tension — brace or release.':l.endurance<20?'Low endurance — release to recover.':'Choose a tactic before completing the check.';
+    $('combat-cue').textContent=combatCue(l,pending,closed);
     const attack=ATTACKS[state.attack];
     $('combat-attack').textContent=attack.name;
     $('combat-attack').dataset.attack=state.attack;
-    $('combat-counter').textContent=state.attack==='steady'?attack.description:attack.counter+' · '+attack.description;
+    const steady=state.attack==='steady';
+    $('combat-counter').textContent=steady?'':attack.counter;
+    $('attack-info').hidden=steady;
+    $('attack-effect').textContent=attack.description;
+    for(const name of TACTICS){
+      const matches=!steady&&attack.counter.toLowerCase().includes(name);
+      $('tactic-'+name).dataset.counter=String(matches);
+    }
     $('combat-opening').hidden=!l.opening;
-    $('combat-opening').textContent=l.opening?'OPENING · Next productive verified hit: +1 stamina damage':'';
+    $('combat-opening').textContent=l.opening?'Opening! Your next pull deals 1 extra damage.':'';
     $('combat-reaction').textContent=l.reaction==='countered'?'Counter successful!':l.reaction==='pressured'?'Fish attack not countered.':l.reaction==='exposed'?'Opening exploited: +1 damage.':'';
     $('combat-choice').textContent=pending?'Requesting tactic…':l.chosen?'Locked: '+l.tactic:'Default: reel';
     for(const name of TACTICS){const b=$('tactic-'+name);b.disabled=closed||pending||l.chosen;b.dataset.active=l.tactic===name?'true':'false';b.title=TACTIC_TEXT[name];b.setAttribute('aria-pressed',String(l.tactic===name));}

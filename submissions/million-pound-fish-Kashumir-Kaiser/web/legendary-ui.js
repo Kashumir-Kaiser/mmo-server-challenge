@@ -18,26 +18,33 @@ export function validTrialBoard(b){
  return !!b&&!!trialFor(b.guest)&&integer(b.request,U32)&&integer(b.state,9);
 }
 export function trialView(t,board){
- if(!t||!board)return {ready:false,title:'Reading the guest’s records…',status:'Synchronizing',visible:false};
+ if(!t||!board)return {ready:false,title:'Reading the guest’s records…',status:'Checking progress',visible:false};
  const state=board.state;
  if(state===0)return {ready:false,title:'An untold story',status:'Undiscovered',visible:false,story:t.clue};
  const fish=species.find(s=>s.id===t.secret),boss=species.find(s=>s.id===t.boss),skill=skills.find(s=>s.id===t.skill);
  if(state>=5){
   const giant=roamerBySpecies(t.giant),attack=ATTACKS[['dragon_crush','mirror','bulwark','storm_rend'][t.region-1]];
+  // Mastery requires a quality of 110 even for a normal Release counter.
+  // The Guardian and a Brace against Thunder still require 120.
+  const counter=t.region===2?attack.counter+' at quality 110+':
+    t.region===4?'Release (C) at quality 110+ or Brace (X) at quality 120+':attack.counter;
   return {visible:true,ready:state===5||state===8,claim:state===8,expedition:true,title:t.expedition_name,
    status:['Inheritance claimed · expedition available','Giant hunt','Solo mastery trial','Ready to report','Mastery claimed'][state-5],
-   story:state===9?'Your second seal is recorded. The sea remembers your mastery.':t.expedition_brief,
-   objective1:'Personally land '+giant.name+' after accepting. Follow its migration in the atlas. Crew assistance is allowed. '+roamerRequirement(giant)+'. '+(state>=7?'Complete.':state===6?'In progress.':'Not started.'),
-   objective2:'Defeat '+boss.name+' entirely alone with zero missed checks, successfully apply '+skill.name+', and counter '+attack.name+' ('+attack.counter+', quality at least 110) in all three phases. Pace your pulls so each signature appears. '+(state>=8?'Complete.':state===7?'In progress.':'Locked until giant is landed.'),
+   story:[t.expedition_brief,t.expedition_hunt,t.expedition_solo,t.expedition_return,t.expedition_complete][state-5],
+   objective1:'After accepting, land the '+giant.name+' on your line. Track it in the atlas. Your crew can help. '+roamerRequirement(giant)+'. '+(state>=7?'Complete.':state===6?'In progress.':'Not started.'),
+   objective2:'Defeat the '+boss.name+' solo in a standard challenge with zero missed checks. Successfully use '+skill.name+'. In each of the three phases, wait for '+attack.name+' and counter with '+counter+'. '+(state>=8?'Complete.':state===7?'In progress.':'Land the giant first.'),
    reward:t.expedition_title+' · '+t.expedition_coins+' coins · '+t.expedition_materials+' materials · '+t.expedition_parts+' regional parts'};
  }
  return {visible:true,ready:state===1||state===4,claim:state===4,title:t.name,status:['','Available','Hidden-ground trial','Guardian trial','Ready to report','Inheritance claimed'][state],
-  story:state===5?t.complete:t.brief,
-  objective1:'Land a '+fish.name+' of at least '+t.weight.toLocaleString()+' lb. '+(state>=3?'Complete.':state===2?'In progress.':'Not started.'),
-  objective2:'Personally defeat '+boss.name+' with '+skill.name+' successfully applied during that encounter. '+(state>=4?'Complete.':state===3?'In progress.':'Locked until first feat.'),
+  story:[t.brief,t.hunt,t.guardian,t.complete][state-1],
+  objective1:'On your own line, land a '+fish.name+' weighing at least '+t.weight.toLocaleString()+' lb. '+(state>=3?'Complete.':state===2?'In progress.':'Not started.'),
+  objective2:'Defeat the '+boss.name+' on your own line and successfully use '+skill.name+' during that fight. '+(state>=4?'Complete.':state===3?'In progress.':'Catch the first fish to unlock this step.'),
   reward:t.title+' · '+t.coins+' coins · '+t.materials+' materials · '+t.parts+' regional parts'};
 }
 export function createLegendaryUI($,send,clock=()=>performance.now()){
+ // A session-only copy of the most recent in-person reply per guest.
+ // Never feed it into interact(), which needs a fresh, request-bound board.
+ const lastBoards=Array(TRIALS.length).fill(0);
  let active=null,board=null,request=0,pending=null,mask=0,ascendedMask=0,crownMask=0,crownPending=null,stamp='';
  function render(){
   $('legendary-card').hidden=!active;
@@ -64,7 +71,7 @@ export function createLegendaryUI($,send,clock=()=>performance.now()){
  function ask(op,args={}){
   if(!active||pending)return false;
   request=(request+1)>>>0;pending={request,at:clock()};
-  $('legendary-feedback').textContent='Requesting guest records…';render();
+  $('legendary-feedback').textContent='Checking your progress…';render();
   send(op,{guest:active.guest,request,...args});return true;
  }
  function refresh(){return ask('legendary_board');}
@@ -73,7 +80,8 @@ export function createLegendaryUI($,send,clock=()=>performance.now()){
  }
  function receive(m){
   if(!active||!pending||!validTrialBoard(m)||m.guest!==active.guest||m.request!==pending.request)return false;
-  board=m;pending=null;$('legendary-feedback').textContent='Guest records updated.';render();return true;
+  lastBoards[active.region-1]=m.state;
+  board=m;pending=null;$('legendary-feedback').textContent='';render();return true;
  }
  function titles(m,ascended=0,crown=0){
   if(!validTitles(m)||!integer(ascended,15)||!crownView(crown))return false;mask=m;ascendedMask=ascended;crownMask=crown;crownPending=null;render();return true;
@@ -95,5 +103,5 @@ export function createLegendaryUI($,send,clock=()=>performance.now()){
   }
  }
  $('legendary-action').onclick=interact;$('legendary-refresh').onclick=refresh;$('crown-claim').onclick=claimCrown;
- return {open,close,refresh,interact,receive,titles,titleMask:()=>mask,claimCrown,notice,tick,reset(){mask=0;ascendedMask=0;crownMask=0;crownPending=null;$('crown-feedback').textContent='';close();}};
+ return {open,close,refresh,interact,receive,titles,titleMask:()=>mask,boards:()=>lastBoards.slice(),claimCrown,notice,tick,reset(){lastBoards.fill(0);mask=0;ascendedMask=0;crownMask=0;crownPending=null;$('crown-feedback').textContent='';close();}};
 }

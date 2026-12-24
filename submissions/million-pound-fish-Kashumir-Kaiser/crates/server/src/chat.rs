@@ -68,7 +68,7 @@ mod tests{
     use super::*;
     #[test]
     fn text_is_byte_bounded_and_rejects_multiline_and_spoof_controls(){
-        assert_eq!(text("  Xin chào 🎣  "),Ok("Xin chào 🎣"));
+        assert_eq!(text("  Gone fishing 🎣  "),Ok("Gone fishing 🎣"));
         assert!(text(&"é".repeat(80)).is_ok());assert!(text(&"é".repeat(81)).is_err());
         for s in ["","   ","a\nb","a\rb","a\tb","a\u{0000}b","a\u{202e}b","a\u{200b}b","a\u{2066}b","a\u{2028}b"]{assert!(text(s).is_err());}
         assert_eq!(text("<b>literal</b>"),Ok("<b>literal</b>"));

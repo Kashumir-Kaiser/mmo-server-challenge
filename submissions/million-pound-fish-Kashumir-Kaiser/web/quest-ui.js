@@ -1,37 +1,61 @@
 // Mirror Place::village_head in fish.rs. Keep quest requests and rewards
 // server-authoritative; the UI never advances the quest on its own.
+import {headVoice,firstCatchLine} from './harbor-voices.js';
 import { starterHeadAt } from './world-layout.js';
 export function atVillageHead(x,y,layer){
   return starterHeadAt(x,y,layer);
 }
+// A catch still counts after a sale, even if the quest was never opened.
+export const hasFirstCatch=(inventory,record)=>inventory?.count>0||record?.catches>0;
 const states={
-  available:['Available','Accept quest','Ready for your first catch? Cast from a skiff, a beach or a fishing pier.'],
-  active:['In progress','Quest in progress','Stop moving and cast. Land a fish, then call the fleet guide or visit a village head.'],
-  ready:['Ready to report','Report catch & claim reward','You landed one! Tell me about it and take a crafting material. The fish stays in your pack.'],
-  complete:['Completed','Quest completed','The village has another angler! Your first-catch tutorial is complete. Your skiff launches automatically.']
+  available:['Available','I’ll catch one.'],
+  active:['In progress','I’ll get to it.'],
+  ready:['Ready to report','Here’s my catch.'],
+  complete:['Completed','Thanks for the help.']
 };
 const keys=Object.keys(states);
 export function createQuestUI(find,send,near,now){
-  let state=null,pending=null,message='';
+  let voice=headVoice(0,false),catchRow=null,returning=false;
+  const visits=new Map();
+  let state=null,pending=null,message='',radio=false,landed=false;
   function render(){
-    const valid=Object.hasOwn(states,state),entry=valid?states[state]:['Waiting for quest data','Quest unavailable','Waiting for your character data. If this persists, reconnect to the updated server.'];
+    const valid=Object.hasOwn(states,state),entry=valid?states[state]:['Checking the logbook…','One moment…'];
     const button=find('quest-choice');
     button.disabled=!!pending||!valid;
-    find('quest-status').textContent=pending?'Waiting for server…':entry[0];
+    // Once completed the main action already returns to the world.
+    find('bye-choice').hidden=state==='complete';
+    find('quest-status').textContent=pending?'Recording…':entry[0];
     find('quest-status').dataset.state=valid?state:'loading';
-    find('quest-action').textContent=pending?'Sending request…':entry[1];
-    find('head-speech').textContent=entry[2];
+    find('quest-action').textContent=pending?'One moment…':state==='ready'&&!catchRow?'Here’s what happened.':radio&&state==='ready'?'I’ve landed one!':landed&&state==='available'?'Count me in.':entry[1];
+    find('head-speech').textContent=firstCatchLine(voice,state,landed,catchRow,returning);
+    find('head-local-guide').textContent=voice.local;
+    find('head-help').textContent=voice.help;
+    find('head-question').textContent=voice.question;
+    find('head-story').textContent=voice.story;
+    find('head-follow').textContent=voice.follow;
+    find('head-answer').textContent=voice.answer;
     find('quest-feedback').textContent=message;
+    find('head-prize').hidden=state==='complete';
+    find('local-choice').textContent=radio?'How do I land?':'What’s nearby?';
     const step=keys.indexOf(state);
     for(let i=0;i<find('quest-steps').children.length;i++){
       find('quest-steps').children[i].dataset.state=step===3||i<step?'done':i===step?'current':'next';
     }
   }
-  function open(){message='';render();}
-  function receive(value){
+  function open(atSea=false,village=0){
+    radio=atSea;voice=headVoice(village,radio);
+    returning=state==='complete'||(state==='active'&&visits.get(voice)==='active');
+    visits.set(voice,state);
+    message='';render();
+  }
+  function receive(value,hasFish=false,latest=null){
+    catchRow=latest;
+    landed=hasFish;
     const previous=state;state=Object.hasOwn(states,value)?value:null;
+    if(state!==previous)returning=false;
     if(pending&&state!==pending.from){
-      message=state==='complete'?'Reward received: 1 crafting material. Advanced progression unlocked.':state==='active'||state==='ready'?'Quest accepted.':'Quest state updated.';
+      visits.set(voice,state);
+      message=state==='complete'?'+1 crafting material · All four schools unlocked':state==='active'?'Your first fish · Added to Quests':'';
       pending=null;
     }else if(!pending&&previous!==state){message='';}
     render();
@@ -50,6 +74,6 @@ export function createQuestUI(find,send,near,now){
   function frame(){
     if(pending&&now()-pending.at>=8000){pending=null;message='No confirmation received. Try again.';render();}
   }
-  function reset(){state=null;pending=null;message='';render();}
+  function reset(){visits.clear();voice=headVoice(0,false);catchRow=null;returning=false;state=null;pending=null;message='';radio=false;landed=false;render();}
   return {open,receive,click,notice,frame,reset};
 }

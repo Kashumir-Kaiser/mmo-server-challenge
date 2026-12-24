@@ -1,3 +1,5 @@
+import {civicFrame} from './civic-art.js';
+import {houseFrame} from './settlement-art.js';
 // Plan-oblique ground shadows. Static casters are indexed once. Only the
 // visible chunks are rasterized, and only when the quantized sun changes.
 // The union mask prevents overlapping forests from becoming black squares.
@@ -48,7 +50,7 @@ export function projectedPolygons(c,sun){
  }
  return [hull([...footprint(x,y,rx,ry),...footprint(x+dx,y+dy,rx,ry)])];
 }
-export function createShadowPlan({vegetation,town,islands,bounds,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt}){
+export function createShadowPlan({vegetation,buildings,town,islands,bounds,centralBounds,ridgeHeight,centralCell,oceanRock,cottageLook,masterHomeAt}){
  const all=[],bins=new Map(),relief=new Uint8Array(GRID*GRID),level=new Uint8Array(GRID*GRID);
  function add(kind,x,y,h,rx,ry){
   const c={kind,x,y,h,rx,ry,id:all.length};all.push(c);
@@ -62,10 +64,14 @@ export function createShadowPlan({vegetation,town,islands,bounds,centralBounds,r
   const x=p.cellX*TILE+p.rootX,y=p.cellY*TILE+p.rootY;
   add(p.kind,x,y,p.foot,p.w*.37,p.w*.22);
  }
+ if(buildings)for(const {x,y,island} of buildings.values()){
+  const {w,foot}=houseFrame(x,y,!!island,buildings);
+  add('house',x*TILE+16,y*TILE+23,foot-4,w*.38,7);
+ }
  for(const [x,y,k,v] of town.props){
   const X=x*TILE,Y=y*TILE;
-  if(k==='home')add('house',X+16,Y+22,[38,46,46,46,39,34,39][v]||40,15,8);
-  else if(k==='cottage'){const look=cottageLook(x,y,hash(x,y),v);add('house',X+16,Y+23,[26,29,19,25][look.variant],11,7);}
+  if(k==='home'){const {w,foot}=civicFrame(x,y);add('house',X+16,Y+22,foot-4,w*.4,10);}
+  else if(k==='cottage'){const {w,foot}=houseFrame(x,y,false,buildings);add('house',X+16,Y+23,foot-2,w*.38,7);}
   else if(k==='stall')add('house',X+16,Y+24,25,13,6);
   else if(k==='lamp')add('pole',X+16,Y+24,16,2,2);
   else if(k==='well')add('house',X+16,Y+21,15,9,6);
@@ -74,7 +80,8 @@ export function createShadowPlan({vegetation,town,islands,bounds,centralBounds,r
  for(const i of islands){
   for(const [dx,dy,job] of i.plots){
    const x=i.cx+dx,y=i.cy+dy,named=masterHomeAt(x,y);
-   add('house',x*TILE+16,y*TILE+21,named?44:[27,37,38,43,31,25,31][job]||32,13,8);
+   const {w,foot}=civicFrame(x,y)??houseFrame(x,y,true,buildings);
+   add('house',x*TILE+16,y*TILE+21,named?foot:foot-4,w*.4,8);
   }
   for(const [dx,dy,k] of i.features){
    if(k==='pond')continue;
