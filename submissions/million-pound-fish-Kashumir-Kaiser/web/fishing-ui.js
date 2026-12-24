@@ -43,8 +43,8 @@ export function checkPresentation(fight,t,log,sent,sequence,needle,quality){
   if(![0,2,3,4].includes(kind)){state="closed";cue="Unsupported check · rebuild the server.";}
   else if(sent){const hit=quality(kind,fight.seed,log,t)>0;state=hit?"hit":"miss";cue=hit?"On target!":"Off target";}
   else if(preparing){state="ready";cue="Get ready…";}
-  else if(t>limit){state="closed";cue="Input window closed · awaiting crew";}
-  else if(kind===0){state="active";cue="Press Space or tap Strike in the gold band.";}
+  else if(t>limit){state="closed";cue="Time’s up! Waiting for the crew.";}
+  else if(kind===0){state="active";cue="Strike when the needle hits gold.";}
   else if(kind===3){state="active";cue="Connect matching marks without crossing. Fill all 16 cells.";}
   else if(kind===4){state="active";cue="Tap each circle when its ring turns green.";}
   else if(memorize){state="memorize";cue="Remember these three numbers.";}

@@ -30,13 +30,44 @@ export function starterChartGround(x,y){
  if(p==='stall')return STARTER_CHART_COLORS.market;
  return null;
 }
+// Etched wind rose and a short compass arrow. Only the bearing (already
+// visible on the HUD) crosses fog, never a hidden person or destination.
+function compassRose(g,x,y){
+  const block=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h);};
+  for(let i=0;i<48;i++){
+    const a=i*Math.PI/24;
+    block(x+Math.round(Math.cos(a)*20),y+Math.round(Math.sin(a)*20),1,1,"#8acebe");
+  }
+  for(let i=0;i<4;i++){
+    const u=[0,1,0,-1][i],v=[-1,0,1,0][i];
+    for(let r=1;r<24;r++){
+      const w=Math.ceil((24-r)/6);
+      for(let j=-w;j<w;j++)block(x+r*u+j*v,y+r*v-j*u,1,1,j<0?"#477687":i?"#a1c7bb":"#f9d18b");
+    }
+  }
+  block(x-2,y-2,5,5,"#edbe73");
+  if(g.fillText){g.textAlign="center";g.font="bold 11px monospace";g.fillText("N",x,y-26);}
+}
+
+function headingArrow(g,x,y,bearing){
+  if(!bearing?.distance||bearing.distance<20)return;
+  const a=bearing.degrees*Math.PI/180,dx=Math.sin(a),dy=-Math.cos(a);
+  function mark(d,s,size){
+    const u=Math.round(x+dx*d-dy*s),v=Math.round(y+dy*d+dx*s);
+    g.fillStyle="#162e3b";g.fillRect(u-1,v-1,size+2,size+2);
+    g.fillStyle="#ffcf71";g.fillRect(u,v,size,size);
+  }
+  for(const r of [12,20,28,36])mark(r,0,3);
+  for(let i=0;i<=7;i++){mark(51-i,i,3);mark(51-i,-i,3);}
+}
+
 export function harborChart(mini,chart,storage){
   const atlas=document.createElement("canvas");
   atlas.width=atlas.height=GRID;
   const ink=atlas.getContext("2d");
   let seen=new Uint8Array(GRID*GRID/8),key="",last=-1,dirty=false,timer;
   let active=null,previous=null;
-  let centerX=200,centerY=200,span=72,drag=null;
+  let centerX=200,centerY=200,span=18,drag=null;
   function save(){
     clearTimeout(timer);timer=undefined;
     if(!dirty||!key)return;
@@ -44,7 +75,7 @@ export function harborChart(mini,chart,storage){
   }
   function paint(x,y,mask){const m=visualTerrainMask(mask(x,y),x,y),height=ridgeHeight(x,y),c=centralCell(x,y);ink.fillStyle=oceanRock(x,y)?'#519794':c?(c.kind==='slip'?'#427c86':c.kind==='pier'?'#b18f62':c.kind==='home'?(masterHomeAt(x,y)?'#e5bb70':'#98765a'):c.kind==='tree'?'#466e53':c.kind==='rock'?'#92928a':c.kind==='feature'?(c.feature==='pond'?'#589789':'#c9b18a'):c.kind==='road'?c.island.colors[2]:centralBeach(x,y)?'#e6cc98':c.island.colors[0]):pierPart(x,y)==='pier'?'#bd9867':arterialRoad(x,y)?'#c9b489':starterChartGround(x,y)|| (m===6?trenchSurfaceColors[trenchDepth(x,y)]:height>=10?'#aaa89b':height>=5?'#898a78':height>0?'#819161':palmCell(x,y)?'#557e53':m===1&&beachBand(x,y)?'#e6cc98':colors[m]);ink.fillRect(x,y,1,1);}
   function reset(token,mask){
-    save();active=null;previous=null;span=72;key=token?"mpf-chart-v6-"+token:"";last=-1;dirty=false;
+    save();active=null;previous=null;span=18;key=token?"mpf-chart-v6-"+token:"";last=-1;dirty=false;
     seen=new Uint8Array(GRID*GRID/8);ink.fillStyle=FOG;ink.fillRect(0,0,GRID,GRID);
     if(!key)return;
     try{
@@ -54,15 +85,21 @@ export function harborChart(mini,chart,storage){
       for(let i=0;i<GRID*GRID;i++)if(seen[i>>3]&(1<<(i&7)))paint(i%GRID,Math.floor(i/GRID),mask);
     }catch{}
   }
-  function discover(wx,wy,mask){
+  // The full client can see a landscape or portrait strip around the
+  // angler. Survey only the inner, visible ellipse. Other callers retain
+  // the compact two-cell footprint; zooming and panning never survey.
+  function discover(wx,wy,mask,visibleWidth=0,visibleHeight=0){
     if(!key)return;
     const cx=clamp(Math.floor(wx/CELL),0,399),cy=clamp(Math.floor(wy/CELL),0,399),here=cy*GRID+cx;
-    if(here===last)return;
-    last=here;
-    for(let y=Math.max(0,cy-2);y<=Math.min(399,cy+2);y++)
-      for(let x=Math.max(0,cx-2);x<=Math.min(399,cx+2);x++){
+    const rx=clamp(Math.floor(visibleWidth/(CELL*2)-.5),2,7);
+    const ry=clamp(Math.floor(visibleHeight/(CELL*2)-.5),2,7);
+    const area=here*64+ry*8+rx;
+    if(area===last)return;
+    last=area;
+    for(let y=Math.max(0,cy-ry);y<=Math.min(399,cy+ry);y++)
+      for(let x=Math.max(0,cx-rx);x<=Math.min(399,cx+rx);x++){
         const i=y*GRID+x,bit=1<<(i&7);
-        if((cx-x)**2+(cy-y)**2>4||(seen[i>>3]&bit))continue;
+        if(((cx-x)/rx)**2+((cy-y)/ry)**2>1||(seen[i>>3]&bit))continue;
         seen[i>>3]|=bit;paint(x,y,mask);dirty=true;
       }
     if(dirty&&timer===undefined)timer=setTimeout(save,900);
@@ -71,7 +108,7 @@ export function harborChart(mini,chart,storage){
     const h=w*canvas.height/canvas.width;
     return {left:clamp(x-w/2,0,GRID-w),top:clamp(y-h/2,0,GRID-h),w,h};
   }
-  function draw(canvas,v,wx,wy,peers,goal,layer=0,sightings=[],fields=[]){
+  function draw(canvas,v,wx,wy,peers,goal,layer=0,sightings=[],fields=[],heading){
     // The atlas is still the sole terrain source. Grid markings are purely
     // decorative; undiscovered cells and peer visibility are never inferred.
     const pen=canvas.getContext("2d"),scale=canvas.width/v.w;
@@ -101,6 +138,37 @@ export function harborChart(mini,chart,storage){
       if(px<0||px>=canvas.width||py<0||py>=canvas.height)return;
       if(outline){pen.fillStyle=outline;pen.fillRect(Math.round(px-size/2-1),Math.round(py-size/2-1),size+2,size+2);}
       pen.fillStyle=color;pen.fillRect(Math.round(px-size/2),Math.round(py-size/2),size,size);
+    }
+    if(canvas===chart){
+      // Hatch the unexplored part without reading the terrain underneath.
+      pen.fillStyle='#6ba9bd32';
+      for(let y=17;y<canvas.height;y+=33)for(let x=12+y%4*12;x<canvas.width;x+=61){
+        if(known((x/scale+v.left)*CELL,(y/scale+v.top)*CELL))continue;
+        for(let n=0;n<2;n++){
+          pen.fillRect(x+n*7,y,4,1);pen.fillRect(x+n*7+4,y+1,3,1);
+        }
+      }
+      // Local landmarks at street scale. Never look up what a cell
+      // contains until it has been walked past or seen from the water.
+      if(scale>=14){
+        for(let y=Math.floor(v.top);y<v.top+v.h;y++)for(let x=Math.floor(v.left);x<v.left+v.w;x++){
+          const wx=(x+.5)*CELL,wy=(y+.5)*CELL;
+          if(!known(wx,wy))continue;
+          const ink=starterChartGround(x,y);
+          const u=Math.round((x+.5-v.left)*scale),t=Math.round((y+.5-v.top)*scale);
+          if(ink===STARTER_CHART_COLORS.forest){
+            pen.fillStyle='#294e45';pen.fillRect(u-1,t,3,6);pen.fillRect(u-5,t-4,11,7);
+            pen.fillStyle='#91be73';pen.fillRect(u-3,t-7,7,4);pen.fillRect(u-4,t-3,9,3);
+          }else if(ink===STARTER_CHART_COLORS.building||ink===STARTER_CHART_COLORS.market){
+            pen.fillStyle='#562f32';pen.fillRect(u-6,t-2,13,8);pen.fillRect(u-7,t-4,15,4);
+            pen.fillStyle='#e4b46d';pen.fillRect(u-5,t-1,11,6);pen.fillRect(u-5,t-6,11,2);
+            pen.fillStyle='#345160';pen.fillRect(u-1,t+1,3,5);
+          }else if(pierPart(x,y)==='pier'){
+            pen.fillStyle='#745142';pen.fillRect(u-4,t-scale*.43,1,scale*.86);pen.fillRect(u+4,t-scale*.43,1,scale*.86);
+          }
+        }
+      }
+      compassRose(pen,36,45);
     }
     // Service glyphs only appear on actually explored cells. Village names
     // are reserved for the expanded, sufficiently zoomed-in chart.
@@ -152,6 +220,9 @@ export function harborChart(mini,chart,storage){
       }
     }
     const [u,t]=pos(wx,wy);
+    if(canvas===chart&&u>0&&u<canvas.width&&t>0&&t<canvas.height){
+      headingArrow(pen,u,t,heading);
+    }
     if(pen.arc&&known(wx,wy)){
       pen.beginPath();pen.arc(u,t,6,0,Math.PI*2);pen.strokeStyle='#ffeec8';pen.stroke();
     }
@@ -162,7 +233,7 @@ export function harborChart(mini,chart,storage){
     centerX=clamp(v.left+v.w/2+dx,v.w/2,GRID-v.w/2);
     centerY=clamp(v.top+v.h/2+dy,v.h/2,GRID-v.h/2);
   }
-  function zoom(factor){span=clamp(span*factor,18,400);pan(0,0);}
+  function zoom(factor){span=clamp(span*factor,10,400);pan(0,0);}
   chart.onpointerdown=e=>{drag=[e.clientX,e.clientY];chart.setPointerCapture(e.pointerId);};
   chart.onpointermove=e=>{
     if(!drag)return;
@@ -180,9 +251,9 @@ export function harborChart(mini,chart,storage){
       previous=[centerX,centerY,span];centerX=185;centerY=191;span=280;return true;
     },
     recenter(x,y){if(previous)span=previous[2];previous=null;centerX=x/CELL;centerY=y/CELL;},
-    render(x,y,peers,goal,expanded,layer=0,sightings=[],fields=[]){
+    render(x,y,peers,goal,expanded,layer=0,sightings=[],fields=[],heading){
       draw(mini,view(mini,x/CELL,y/CELL,16),x,y,peers,goal,layer,sightings,fields);
-      if(expanded){draw(chart,view(chart,centerX,centerY,span),x,y,peers,goal,layer,sightings,fields);const label=document.getElementById('chart-scale');if(label)label.textContent=Math.round(span*CELL).toLocaleString()+' units across';}
+      if(expanded){draw(chart,view(chart,centerX,centerY,span),x,y,peers,goal,layer,sightings,fields,heading);const label=document.getElementById('chart-scale');if(label)label.textContent=Math.round(span*CELL).toLocaleString()+' units across';}
     }
   };
 }

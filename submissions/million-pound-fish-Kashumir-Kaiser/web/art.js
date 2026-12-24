@@ -8,7 +8,8 @@ import taverns from './taverns.json' with {type:'json'};
 import specialistData from './specialists.json' with {type:'json'};
 import {createSpeciesArt} from './species-art.js';
 import { createDeepArt } from './deep-art.js';
-import { createBossArt, bossPose, regionalBossPose, drawRegionalWake, landingDuration } from './boss-art.js';
+import {fishRun,haulPose,swimSprite,paintDisplacement} from './line-motion.js';
+import { createBossArt, drawRegionalWake, landingDuration } from './boss-art.js';
 import {bossBySpecies,bossNear} from './boss-catalog.js';
 import {roamerBySpecies} from './roamer-ui.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
@@ -29,7 +30,8 @@ import {createVegetationPlan,vegetationDensity,paintUnderstory,paintWildGround} 
 import {createAmbientPlan,ambientVisible,paintAmbient,windAt,windFrame} from './ambient-art.js';
 import {createShadowPlan,paintShadowChunk} from './shadow-art.js';
 import {WEATHER_MODES,weatherAt,paintWeather,paintRainImpact} from './weather-art.js';
-import {reflectionWater,waterRectangles,withWaterClip,createReflectionPlan,paintStaticReflection,paintWaterGlint,paintMinnows,reflectSprite} from './reflection-art.js';
+import {reflectionWater,waterRectangles,withWaterClip,createReflectionPlan,paintStaticReflection,paintWaterGlint,paintMinnows,reflectSkiff} from './reflection-art.js';
+import {anglerRig,rigTransform,ferryTransform,paintWake,paintWaterContact,paintScarf,paintRainGear,paintDiveLoad} from './angler-motion.js';
 import {seaReflectionBands} from './landform-art.js';
 import { STARTER_SECTORS, HARBOR_SECTORS, districtCenter, districtCell, mainland, pierPart, arterialRoad, ISLAND_BOUNDS, beachBand, ridgeHeight, palmCell, oceanRock, STARTER_TOWN, starterProp, cellCenter, STARTER_DOCKS, starterDockAtRow, aimShorePose } from './world-layout.js';
 import { paintIslandSurface, paintTrenchSurface, createPalmArt, starterShoreBand } from './island-art.js';
@@ -594,6 +596,35 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
     c.reflectionRuns=waterRectangles(c.reflectionBits);
     chunks.set(key,c);return c;
   }
+  // The camera can see beyond the travel limit. Continue the water texture
+  // there, without ever reading a terrain cell outside the shared map.
+  function horizon(ox,oy,now){
+    const extent=400*TILE;
+    if(ox<0&&oy<0&&ox+extent>=W&&oy+extent>=H)return;
+    for(let b=Math.floor(-oy/TILE);b*TILE+oy<H;b++){
+      for(let a=Math.floor(-ox/TILE);a*TILE+ox<W;a++){
+        if(a>=0&&b>=0&&a<400&&b<400)continue;
+        const px=a*TILE+ox,py=b*TILE+oy;
+        ctx.drawImage(atlas,sea.x+((a%16+16)%16)*TILE,sea.y+((b%6+6)%6)*TILE,TILE,TILE,px,py,TILE,TILE);
+        paintSeaDepth(ctx,px,py,a,b);
+        const crest=Math.sin(a*13+b*7+now*.002);
+        ctx.fillStyle='#c1f3ec44';
+        ctx.fillRect(px+8+Math.round(crest*6),py+12,7,1);
+        ctx.fillRect(px+19,py+11,3,1);
+      }
+    }
+    const buoy=(x,y,k)=>{
+      y+=Math.round(Math.sin(now/450+k)*1.6);
+      ctx.fillStyle='#c0e9e3';ctx.fillRect(x-6,y,12,1);
+      ctx.fillStyle='#15405a';ctx.fillRect(x-4,y-3,8,4);ctx.fillRect(x-1,y-8,2,6);
+      ctx.fillStyle='#f38649';ctx.fillRect(x-3,y-4,6,4);ctx.fillRect(x-1,y-9,2,2);
+      ctx.fillStyle='#fff6c0';ctx.fillRect(x-3,y-3,6,1);
+    };
+    for(const x of [ox-5,ox+extent+5])if(x>=-6&&x<W+6)
+      for(let b=Math.max(0,Math.floor(-oy/96));b<134&&oy+b*96<H+9;b++)buoy(x,oy+b*96,b);
+    for(const y of [oy-5,oy+extent+5])if(y>=-1&&y<H+9)
+      for(let a=Math.max(0,Math.floor(-ox/96));a<134&&ox+a*96<W+6;a++)buoy(ox+a*96,y,a);
+  }
   function world(now,x,y,layer,defer=false,clock=now){
     W=ctx.canvas?.width||384; H=ctx.canvas?.height||256;
     pets.begin(now,layer,W,H);
@@ -605,6 +636,7 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
     const deep=layer===2;if(deep!==submerged){for(const c of chunks.values())pool.push(c);chunks.clear();submerged=deep;chunkWindow?.reset();sceneryQuery?.reset();reflectionCache=null;}
     const ox=Math.round(W/2-x*SCALE),oy=Math.round(H/2-y*SCALE),size=CHUNK*TILE;
     ctx.imageSmoothingEnabled=false;ctx.fillStyle='#102d37';ctx.fillRect(0,0,W,H);
+    if(!deep)horizon(ox,oy,now);
     // Keep every visible chunk resident until its animated pass completes.
     const x0=Math.max(0,Math.floor(-ox/size)),x1=Math.min(49,Math.floor((W-1-ox)/size));
     const y0=Math.max(0,Math.floor(-oy/size)),y1=Math.min(49,Math.floor((H-1-oy)/size));
@@ -783,12 +815,24 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
       for(const b of boats){
         if(count>=24)break;
         if((b.flags&3)!==1||b.movement?.transition||b.x<-64||b.x>W+64||b.y<-64||b.y>H+64)continue;
-        const role=(b.flags>>2)&3,fishing=role!==0||!!b.pose,dir=fishing?2:(b.movement?.dir??0);
-        if((b.flags&16)&&!fishing)schoolArt.ocean.ferryReflection(ctx,b.x,b.y,dir,now,light);
-        else {
-          const by=Math.round(b.y)+Math.round(Math.sin(now*.003)*1.2+(fishing?(b.pose?.tension??.5)-.5:0)),line=dir===1||dir===2?21:23;
-          reflectSprite(ctx,atlas,skiffs[dir],Math.round(b.x)-17,by-13+line,line,now,light,0,7);
+        const role=(b.flags>>2)&3,px=Math.round(b.x),py=Math.round(b.y);
+        const pose=b.pose??(role?fishingPose(now,350,CAST_MS+now%60000,1):null);
+        const dir=pose?(pose.facing===-1?1:2):(b.movement?.dir??0);
+        const rig=anglerRig(now,1,light.weather,pose,b.movement,dir,px,py);
+        ctx.save();
+        if((b.flags&16)&&!pose){
+          ferryTransform(ctx,rig);
+          schoolArt.ocean.ferryReflection(ctx,0,0,dir,now,light);
+        }else{
+          if(rig.stride){
+            const wx=rig.hx-14-rig.foreX*22,wy=rig.hy-10-rig.foreY*14;
+            blit(ctx,wake[dir][Math.floor(now/80)%3],wx,wy);
+          }
+          paintWake(ctx,rig,now,b.x===W/2&&b.y===H/2);
+          rigTransform(ctx,rig);
+          reflectSkiff(ctx,atlas,skiffs[dir],skiffRail[dir],dir,rig,now,light);
         }
+        ctx.restore();
         count++;
       }
     });
@@ -977,14 +1021,15 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
     return {cast:true,frame,f:0,load:0,tension:0,scale:1,extension:flight,phase:t,waitAge,
       angle:angle*Math.PI/180,dx:12+29*flight,dy:(layer===2?13:walkLayer(layer)?36:26)*flight-24*Math.sin(Math.PI*flight)+Math.sin(waitAge/350)*1.1,tail:0};
   }
-  function castRod(px,py,layer,pose,look=equipmentLook()){
+  function castRod(px,py,layer,pose,look=equipmentLook(),rig){
     const {blank:gear,line}=look;
     // Seated upper-body crop is five pixels lower than the standing pose.
     const b=layer===1?-5:0,[hx,hy]=castHands[pose.frame];
-    const gx=px+hx,gy=py+hy-b,tipX=gx+Math.cos(pose.angle)*23,tipY=gy+Math.sin(pose.angle)*23;
-    ctx.strokeStyle=gear.grip;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(gx-2,gy+2);ctx.lineTo(gx,gy);ctx.stroke();
+    const [gx,gy]=rig?rig.grip(px+hx,py+hy-b):[px+hx,py+hy-b];
+    const angle=pose.angle+(rig?.angle??0),tipX=gx+Math.cos(angle)*23,tipY=gy+Math.sin(angle)*23;
+    ctx.strokeStyle=gear.grip;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(gx-2*(pose.facing??1),gy+2);ctx.lineTo(gx,gy);ctx.stroke();
     ctx.lineWidth=1;ctx.strokeStyle=gear.shaft;ctx.beginPath();ctx.moveTo(gx,gy);
-    ctx.quadraticCurveTo(gx+Math.cos(pose.angle+.16)*12,gy+Math.sin(pose.angle+.16)*12,tipX,tipY);ctx.stroke();
+    ctx.quadraticCurveTo(gx+Math.cos(angle+.16*(pose.facing??1))*12,gy+Math.sin(angle+.16*(pose.facing??1))*12,tipX,tipY);ctx.stroke();
     const endX=pose.phase<355?tipX+4:px+pose.dx,endY=pose.phase<355?tipY+5:py+pose.dy;
     ctx.strokeStyle=line.color;ctx.beginPath();ctx.moveTo(tipX,tipY);
     ctx.quadraticCurveTo((tipX+endX)/2,Math.min(tipY,endY)-4,endX,endY);ctx.stroke();
@@ -997,45 +1042,37 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
       ctx.fillRect(Math.round(endX),Math.round(endY)-4,1,2);
     }
   }
-  // Purely visual rhythm: no hit timing, RNG, check or physical force changes.
   function fishingPose(now,weight,age,layer,pulseAt=-Infinity,bossStage=0,stageAge=age,species){
-    const load=clamp(Math.log10(Math.max(1,weight))/6,0,1);
     if(age<CAST_MS)return castPose(now,age,layer);
-    if(weight===1000000)return bossPose(now,age,layer,pulseAt,bossStage,stageAge);
-    if(bossBySpecies(species)||roamerBySpecies(species))return regionalBossPose(now,age,layer,pulseAt,bossStage,stageAge,species);
-    const phase=Math.max(0,age-CAST_MS),cast=false;
-    const rhythm=wave(phase/(1850+load*1150));
-    const surge=wave(phase/(640+load*430));
-    const feedback=clamp(1-(now-pulseAt)/450,0,1);
-    const tension=clamp(.12+(.25+.55*load)*rhythm+.16*surge+.18*feedback,0,1);
-    const f=cast?(phase<230?0:phase<430?1:2):tension>.72?3:tension>.43?2:4;
-    const scale=load>.65?2:1;
-    // Casting extends the line; a heavy fish drags outward while a reel pulse
-    // briefly shortens it. The catch still comes solely from a server payout.
-    const extension=cast?clamp((phase-220)/400,0,1):1;
-    return {tension,load,f,scale,extension,feedback,phase,
-      dx:(26+(16+18*load)*rhythm-7*feedback)*extension+12,
-      dy:(layer===2?13:walkLayer(layer)?40:28)+(surge-.5)*(4+load*10),
-      tail:Math.floor(phase/(105+load*60))%5};
+    return fishRun(weight,age-CAST_MS,layer,now-pulseAt,bossStage,stageAge,W,H);
   }
-  function rod(px,py,pal,layer,pose,local,look=equipmentLook()){
-    const {blank:gear,line}=look;
-    const b=layer===1?-5:0;
-    const gripX=px+9,gripY=py-12-b+([10,11,10,8,10][pose.f]-10);
-    const tipX=gripX+(pose.f===0?-12:10+Math.round(pose.tension*8));
-    const tipY=gripY-(pose.f===0?14:17)+Math.round(pose.tension*11);
-    const midX=gripX+(tipX-gripX)*.47,midY=gripY-13;
-    ctx.lineWidth=2;ctx.strokeStyle=gear.grip;ctx.beginPath();ctx.moveTo(gripX-2,gripY+3);ctx.lineTo(gripX,gripY);ctx.stroke();
+  function rod(px,py,pal,layer,pose,local,look=equipmentLook(),rig){
+    const {blank:gear,line}=look,sign=pose.facing??1;
+    const hx=px+(layer===2?7:9),hy=py-12+(layer===1?5:0)+([0,1,0,-2,0][pose.f]);
+    const [gripX,gripY]=rig?rig.grip(hx,hy):[hx,hy];
+    const stress=pose.tension;
+    // The butt follows the hands. The flexible top section yields toward
+    // the hook independently, then springs up during the recovery stroke.
+    const tilt=(rig?.angle??0)*sign;
+    const bend=stress*stress;
+    const reach=10+stress*8-3*pose.feedback;
+    const tipX=gripX+sign*(reach+9*tilt);
+    const tipY=gripY-18+16*bend+6*tilt-2*pose.feedback;
+    const midX=gripX+sign*(4+3*stress),midY=gripY-12-4*stress;
+    ctx.lineWidth=2;ctx.strokeStyle=gear.grip;ctx.beginPath();ctx.moveTo(gripX-3*sign,gripY+3);ctx.lineTo(gripX,gripY);ctx.stroke();
     ctx.lineWidth=1;ctx.strokeStyle=gear.shaft;ctx.beginPath();ctx.moveTo(gripX,gripY);
     ctx.quadraticCurveTo(midX,midY,tipX,tipY);ctx.stroke();
     ctx.fillStyle=gear.reel;ctx.fillRect(Math.round(gripX)-1,Math.round(gripY)+1,3,3);
     if(pose.f===0)return;
-    const endX=px+pose.dx-(local?(pose.hookOffset??pose.scale*17):0),endY=py+pose.dy;
-    ctx.strokeStyle=pal===2?'#e6ab97':line.color;ctx.beginPath();ctx.moveTo(tipX,tipY);
-    if(pose.tension>.6)ctx.lineTo(endX,endY);
-    else ctx.quadraticCurveTo((tipX+endX)/2,Math.max(tipY,endY)+5*(1-pose.tension),endX,endY);
-    ctx.stroke();
-    if(layer!==2){ctx.fillStyle='#e89c69';ctx.fillRect(Math.round(endX)-1,Math.round(endY)-2,3,3);ctx.fillStyle='#efdbad';ctx.fillRect(Math.round(endX),Math.round(endY)-3,1,2);}
+    const endX=px+(local?pose.hookX:pose.dx),endY=py+(local?pose.hookY:pose.dy);
+    const sag=(1-stress)**2*Math.min(16,Math.hypot(endX-tipX,endY-tipY)*.2);
+    ctx.strokeStyle=pal===2?'#e6ab97':line.color;
+    ctx.lineWidth=1+pose.load*.35;
+    ctx.beginPath();ctx.moveTo(tipX,tipY);
+    ctx.quadraticCurveTo((tipX+endX)/2,(tipY+endY)/2+sag,endX,endY);
+    ctx.stroke();ctx.lineWidth=1;
+    ctx.fillStyle='#ffedbb';ctx.fillRect(Math.round(endX)-1,Math.round(endY)-1,2,2);
+    if(layer!==2){ctx.fillStyle='#ec6c48';ctx.fillRect(Math.round(endX)-1,Math.round(endY),2,2);}
   }
   function drawFigure(s,x,y,style,height=s.h){
     ctx.drawImage(atlas,s.x,s.y,s.w,height,x,y,s.w,height);
@@ -1045,19 +1082,27 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
       ctx.fillStyle=hatStyles[style].color;ctx.fillRect(x+8,y+2,4,1);
     }
   }
-  function rowOars(px,py,dir,step,near=false){
-    const side=dir===1||dir===2,sign=dir===1||dir===3?-1:1;
-    const swing=[-6,0,6][step];
-    // Oar pivots follow the three seated strokes; the blade trails the sweep.
+  function rowOars(rig,now,step,near=false){
+    const {dir,angle,pitch}=rig,side=dir===1||dir===2,sign=dir===1||dir===3?-1:1;
+    const phase=now*Math.PI/250,reach=Math.cos(phase),dip=Math.sin(phase);
+    // The grip follows the rower's lean relative to the bench. A blade
+    // enters the water on the power stroke and clears it on recovery.
+    const grip=Math.round((angle-pitch)*4);
     for(const flank of [-1,1]){
       if(side&&near!==(flank===1))continue;
-      const gx=px+(side?(step===1?2:5)*sign:flank*5),gy=py-3;
-      const ex=px+(side?(flank<0?14-swing/2:-swing)*sign:flank*21),ey=py+(side?flank*15:swing*sign);
+      const gx=grip+(side?(step===1?5:2)*sign:flank*5),gy=-3;
+      const ex=Math.round(side?(flank<0?14+5*reach:7*reach)*sign:flank*(19+2*dip));
+      const ey=Math.round((side?flank*13:6*reach*sign)-1+3*dip);
       ctx.strokeStyle='#362937';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(gx,gy);ctx.lineTo(ex,ey);ctx.stroke();
       ctx.strokeStyle='#f5c482';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(gx,gy-1);ctx.lineTo(ex,ey-1);ctx.stroke();
       ctx.fillStyle='#55333a';ctx.fillRect(ex-(side?2:3),ey-(side?3:2),side?4:6,side?6:4);
       ctx.fillStyle='#e69945';ctx.fillRect(ex-(side?1:2),ey-(side?2:1),side?2:4,side?4:2);
-      if(step===1){ctx.fillStyle='#ccfff1';ctx.fillRect(ex+2,ey+2,3,1);ctx.fillRect(ex-3,ey+3,4,1);}
+      if(dip>0){
+        ctx.fillStyle='#a8f7e5';ctx.fillRect(ex-3,ey+2,6,1);ctx.fillRect(ex+2,ey-1,3,1);
+        ctx.fillStyle='#e3fff3';ctx.fillRect(ex-4,ey+3,3,1);
+      }else if(reach<0){
+        ctx.fillStyle='#c4fff4';ctx.fillRect(ex+1,ey+3-Math.round(dip*3),1,2);
+      }
     }
   }
   function actor(px,py,flags,self,name,now,dx=0,dy=0,motion=null,pose=null,labels=null,appearance=null){
@@ -1065,13 +1110,17 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
     const layer=flags&3,role=(flags>>2)&3,pal=role===3?2:self?1:role===2?3:0;
     const moving=motion?motion.moving:Math.abs(dx)+Math.abs(dy)>.01;
     const dir=motion?motion.dir:!moving?0:Math.abs(dx)>Math.abs(dy)?(dx<0?1:2):dy<0?3:0;
-    if(layer===1&&(flags&16)&&role===0&&!pose){schoolArt.ocean.ferry(ctx,px,py,dir,now,moving,self);return;}
+    if(layer===1&&(flags&16)&&role===0&&!pose){
+      const rig=anglerRig(now,1,light.weather,null,motion??{moving},dir,Math.round(px),Math.round(py));
+      ctx.save();ferryTransform(ctx,rig);
+      schoolArt.ocean.ferry(ctx,0,0,dir,now,moving,self);
+      ctx.restore();return;
+    }
     const idle=idleFrame(now,self?0:Math.round(px+py)%97);
     const f=moving?1+(motion?Math.floor(motion.distance/3.25)%8:Math.floor(now/90)%8):[0,9,10][idle];
     px=Math.round(px);py=Math.round(py);
     const fishing=role!==0||pose!==null,local=pose!==null;
     if(fishing&&!pose){pose=fishingPose(now,350,CAST_MS+now%60000,layer);if((layer===0||layer===3)&&motion?.x!==undefined)pose=aimShorePose(pose,motion.x,motion.y,layer);}
-    const rock=layer===1?Math.round(Math.sin(now*.003)*1.2+(fishing?pose.tension-.5:0)):0;
     const transition=!fishing?transitionPose(motion?.transition,now):null;
     const style=self?visualIndex(appearance?.hat,4):0,look=self?equipmentLook(appearance?.blank,appearance?.line):equipmentLook();
     if(motion?.mooring&&walkLayer(layer)&&!transition){
@@ -1100,68 +1149,95 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
       }
       paintSplash(ctx,px,py,t,now);
     }else {
-    if(walkLayer(layer))coastArt.shadow(ctx,px,py,12,light,22);
-    if(layer===2){drawFigure(diver[pal][fishing?2:dir][Math.floor(now/220)%2],px-10,py-18,style);}
-    else if(layer===1){
-      const boatDir=fishing?2:dir,by=py+rock,step=[0,1,2,1][Math.floor(now/125)%4];
-      if(moving&&!fishing){
-        const wx=px-14+(dir===1?22:dir===2?-22:0),wy=by-10+(dir===3?15:dir===0?-13:0);
-        blit(ctx,wake[dir][Math.floor(now/80)%3],wx,wy);
+      const heading=fishing?(pose.facing===-1?1:2):dir;
+      const rig=anglerRig(now,layer,light.weather,pose,motion??{moving},heading,px,py);
+      const boat=layer===1,land=walkLayer(layer),step=[0,1,2,1][Math.floor(now/125)%4];
+      if(land)coastArt.shadow(ctx,px,py,12,light,22);
+      if(boat){
+        ctx.save();rigTransform(ctx,rig);
+        blit(ctx,skiffs[heading],-17,-13);
+        if(moving&&!fishing)rowOars(rig,now,step);
+        blit(ctx,seatLegs[heading],-10,-2);
+        ctx.restore();
       }
-      blit(ctx,skiffs[boatDir],px-17,by-13);
-      if(moving&&!fishing)rowOars(px,by,boatDir,step);
-      blit(ctx,seatLegs[boatDir],px-10,by-2);
-      if(pose?.cast)drawFigure(casts[pal][pose.frame],px-15,by-19,style,17);
-      else if(fishing)drawFigure(anglers[pal][pose.f],px-13,by-17,style,17);
-      else {
-        const seatedFrame=moving?1+(step%2):[0,3,4][idle];
-        drawFigure(seated[pal][boatDir][seatedFrame],px-10,by-17,style);
+      if(layer===2){
+        ctx.save();rigTransform(ctx,rig,true);
+        drawFigure(diver[pal][fishing?2:dir][Math.floor(now/220)%2],-10,-18,style);
+        const hand=!pose?null:pose.cast?castHands[pose.frame]:[7,[-12,-11,-12,-14,-12][pose.f]];
+        paintDiveLoad(ctx,rig,now,hand);
+        ctx.restore();
+      }else{
+        const seatedFrame=moving?1+step%2:[0,3,4][idle];
+        const body=pose?.cast?casts[pal][pose.frame]:fishing?anglers[pal][pose.f]:
+          boat?seated[pal][heading][seatedFrame]:people[pal][dir][f];
+        const u=-body.w/2,v=pose?.cast?-24:fishing?-22:-21;
+        const top=boat?(pose?.cast?-19:-17):v;
+        // Keep both soles planted through a lean or a sudden reel. The
+        // jacket overlaps the waist seam as the upper body crouches.
+        if(land){
+          const cut=-v-7;
+          ctx.save();ctx.translate(px,py);
+          if(rig.facing<0)ctx.scale?.(-1,1);
+          ctx.drawImage(atlas,body.x,body.y+cut,body.w,body.h-cut,u,-7,body.w,body.h-cut);
+          ctx.restore();
+        }
+        ctx.save();rigTransform(ctx,rig,true);
+        const hatX=u+body.hatX+8,hatY=top+body.hatY;
+        if(self)paintScarf(ctx,rig,now,hatX,hatY+11);
+        drawFigure(body,u,top,style,boat?17:-v-4);
+        if(self)paintRainGear(ctx,rig,now,hatX,hatY,land&&moving);
+        ctx.restore();
       }
-      blit(ctx,skiffRail[boatDir],px-17,by-13);
-      // Paint only the local hull rail, never collision or network flags.
-      if(self&&appearance?.skiffTrim){ctx.fillStyle=appearance.skiffTrim;
-        if(boatDir===1||boatDir===2)ctx.fillRect(px-6,by+3,12,1);
-        else ctx.fillRect(px-5,by+6,10,1);
+      if(boat){
+        ctx.save();rigTransform(ctx,rig);
+        blit(ctx,skiffRail[heading],-17,-13);
+        if(self&&appearance?.skiffTrim){
+          ctx.fillStyle=appearance.skiffTrim;
+          if(heading===1||heading===2)ctx.fillRect(-6,3,12,1);
+          else ctx.fillRect(-5,6,10,1);
+        }
+        if(moving&&!fishing&&(heading===1||heading===2))rowOars(rig,now,step,true);
+        ctx.restore();
+        paintWaterContact(ctx,rig,now,self);
       }
-      if(moving&&!fishing&&(dir===1||dir===2))rowOars(px,by,boatDir,step,true);
-    }else{
-      if(pose?.cast)drawFigure(casts[pal][pose.frame],px-15,py-24,style);
-      else if(fishing)drawFigure(anglers[pal][pose.f],px-13,py-22,style);
-      else drawFigure(people[pal][dir][f],px-10,py-21,style);
-    }
-    if(pose?.cast)castRod(px,py+rock,layer,pose,look);
-    else if(fishing)rod(px,py+rock,pal,layer,pose,local,look);
+      if(pose?.cast)castRod(px,py,layer,pose,look,rig);
+      else if(fishing)rod(px,py,pal,layer,pose,local,look,rig);
     }
     if(name){const label=()=>{const labelY=py-(layer===1?25:30);ctx.font='8px monospace';ctx.textAlign='center';ctx.fillStyle='#18363b';ctx.fillText(name,px+1,labelY+1);ctx.fillStyle='#f8e8c2';ctx.fillText(name,px,labelY);};if(labels)labels.push(label);else label();}
   }
   function catchFish(now,x,y,weight,pose=fishingPose(now,weight,now%60000,1),species){
     if(pose.cast||pose.extension<.6)return;
-    if(weight===1000000){bossArt.drawEncounter(ctx,x,y,pose);return;}
-    const s=fish[fishFamily(weight)][pose.tail],scale=pose.scale;
     const px=x+pose.dx,py=y+pose.dy;
     const giant=bossBySpecies(species)||roamerBySpecies(species);
-    if(giant)drawRegionalWake(ctx,px,py,pose,species);
-    else if(submerged)deepArt.catchCurrent(ctx,px,py,pose,now);
-    else speciesArt.wake(ctx,px,py,pose,now);
-    if(!speciesArt.centered(ctx,species,pose.tail,px,py,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
-    if(!submerged&&!giant)speciesArt.spray(ctx,px,py,pose,now);
-    else if(pose.tension>.4){
-      const count=pose.load>.85?8:4;
-      ctx.fillStyle='#b0d7c7';
-      for(let i=0;i<count;i++){
-        const spread=3+Math.floor(pose.tension*(4+i*2));
-        const yy=py+((i&1)?1:-1)*spread,xx=px+scale*16+(i%3)*3;
-        ctx.fillRect(Math.round(xx),Math.round(yy),i%3===0?2:1,1);
-      }
+    const before=ctx.globalAlpha??1;
+    if(pose.landing)ctx.globalAlpha=before*pose.alpha;
+    paintDisplacement(ctx,px,py,pose,now,submerged);
+    if(weight===1000000){
+      bossArt.drawEncounter(ctx,x,y,pose);
+    }else{
+      if(giant)drawRegionalWake(ctx,px,py,pose,species);
+      else if(submerged)deepArt.catchCurrent(ctx,px,py,pose,now);
+      else if(!pose.landing)speciesArt.wake(ctx,px,py,pose,now);
+      swimSprite(ctx,px,py,pose,()=>{
+        const scale=pose.scale;
+        if(!speciesArt.centered(ctx,species,pose.tail,0,0,scale)){
+          const s=fish[fishFamily(weight)][pose.tail];
+          blit(ctx,s,-s.w*scale/2,-s.h*scale/2,scale);
+        }
+        if(!submerged&&!giant&&!pose.landing)speciesArt.spray(ctx,0,0,pose,now);
+      });
     }
+    ctx.globalAlpha=before;
   }
-  function landed(now,x,y,weight,age,species){
-    if(age<0||age>landingDuration(weight,species))return;
-    if(weight===1000000){bossArt.landed(ctx,x,y,age);return;}
-    const t=age/landingDuration(weight,species),scale=roamerBySpecies(species)?3:bossBySpecies(species)?2:1,s=fish[fishFamily(weight)][Math.floor(age/95)%5];
-    const px=x+55*(1-t),py=y+18*(1-t)-Math.sin(Math.PI*t)*28;
-    if(!speciesArt.centered(ctx,species,Math.floor(age/95)%5,px,py,scale))blit(ctx,s,px-s.w*scale/2,py-s.h*scale/2,scale);
-    if(t<.45){ctx.fillStyle='#e6d7a2';for(let i=0;i<5;i++)ctx.fillRect(Math.round(px+(i-2)*5),Math.round(py-8-(i%2)*5),2,1);}
+  function landingPose(weight,age,species,last,layer){
+    const duration=landingDuration(weight,species);
+    if(age<0||age>=duration)return null;
+    const origin=last&&!last.cast?last:fishRun(weight,0,layer,Infinity,weight===1000000?4:0,0,W,H);
+    return haulPose(origin,age,duration,layer);
   }
-  return {masterPortrait:masterArt.portrait,world,town,npcNear,converse,petNear:pets.nearest,pet:pets.greet,drawPets,actor,catchFish,fishingPose,castPose,landed,fishPortrait,drawDepth,finishWorld,lightState,setWeatherOverride,drawBoatReflections,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
+  function landed(now,x,y,weight,age,species,last,layer=1){
+    const pose=landingPose(weight,age,species,last,layer);
+    if(pose)catchFish(now,x,y,weight,pose,species);
+  }
+  return {masterPortrait:masterArt.portrait,world,town,npcNear,converse,petNear:pets.nearest,pet:pets.greet,drawPets,actor,catchFish,fishingPose,castPose,landingPose,landed,fishPortrait,drawDepth,finishWorld,lightState,setWeatherOverride,drawBoatReflections,npcPortrait,anglerPortrait,drawTownActor,townLabel,boardingSprite:()=>({...boarding})};
 }

@@ -1,3 +1,4 @@
+import {shoreRun} from './line-motion.js';
 import {surface} from './grounds.js';
 // Ternhaven: one mainland, twelve internal sectors, two eastern quays.
 // Coordinates agree with tools/map.py and server harbor.rs.
@@ -29,7 +30,8 @@ export function aimShorePose(pose,x,y,layer=0){
  const old=layer===0?shoreFishingAt(x,y):null;
  const s=pose&&(old||coastalFishingAt(x,y,layer));if(!s)return pose;
  const [a,b,u,v]=s,n=old?2:1,dx=((a+n*u+.5)*25-x)*1.28,dy=((b+n*v+.5)*25-y)*1.28;
- if(pose.cast){const t=pose.extension;return {...pose,dx:12*u*(1-t)+dx*t,dy:12*v*(1-t)+dy*t-24*Math.sin(Math.PI*t),angle:u<0?Math.PI-pose.angle:pose.angle};}
+ if(pose.cast){const t=pose.extension;return {...pose,facing:u<0?-1:1,dx:12*u*(1-t)+dx*t,dy:12*v*(1-t)+dy*t-24*Math.sin(Math.PI*t),angle:u<0?Math.PI-pose.angle:pose.angle};}
+ if(pose.length)return shoreRun(pose,dx,dy,u,v);
  const wiggle=Math.sin((pose.phase??0)/320)*3;
  return {...pose,dx:dx-v*wiggle,dy:dy+u*wiggle,hookOffset:0};
 }

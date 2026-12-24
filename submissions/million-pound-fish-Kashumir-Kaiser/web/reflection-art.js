@@ -79,6 +79,25 @@ export function reflectSprite(g,atlas,s,x,y,waterline,now,light,seed=0,bands=8){
  }finally{g.globalAlpha=prev;}
  return drawn;
 }
+// Sample the painted waterline of the foreground gunwale, then the rear
+// benches and far rail as the reflection extends down into the trough.
+// Called in the boat's local coordinates under its exact hull transform.
+export function reflectSkiff(g,atlas,hull,rail,dir,rig,now,light){
+ const line=dir===1||dir===2?21:23;
+ const prev=g.globalAlpha??1,strength=reflectionStrength(light);
+ let drawn=0;
+ try{
+  for(let i=0;i<7;i++){
+   if(i>=3&&Math.sin(now*.004+i*2.4)>.76-.32*rig.sea)continue;
+   const source=i<3?rail:hull,src=line-1-i*3;
+   const dx=reflectionMotion(now,i,rig.hx,light);
+   g.globalAlpha=prev*strength*(1-i/8)*(i%2?.7:1);
+   g.drawImage(atlas,source.x,source.y+src,source.w,1,-17+dx,line-13+i*3,source.w,2);
+   drawn++;
+  }
+ }finally{g.globalAlpha=prev;}
+ return drawn;
+}
 // Static objects use a sparse world-space index. Rock strips are derived
 // lazily from the actual landform raster and retained only on the anchor.
 export function createReflectionPlan({sea,town,islands,buoys,isWater,rockBands}){

@@ -32,10 +32,11 @@ export function skillAvailability(inventory,state,fight,me,tick,sent,slot,pendin
 }
 export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   const wheel=find('skill-wheel');
+  const techniquePages=new Map();
   let inventory=null,progression=null,fight=null,me=0,state=null,pending=null,equipPending=null,stamp='',treeStamp='',pulse=null,feedback='',dirty=true;
   let lastTick=0,lastSent=false,openedSchool=false;
   function setFishing(active){wheel.hidden=!active;if(!active){if(fight)feedback='';fight=null;state=null;pending=null;stamp='';dirty=true;}}
-  function reset(){setFishing(false);openedSchool=false;inventory=null;progression=null;equipPending=null;pulse=null;feedback='';treeStamp='';}
+  function reset(){techniquePages.clear();setFishing(false);openedSchool=false;inventory=null;progression=null;equipPending=null;pulse=null;feedback='';treeStamp='';}
   function begin(m,id){
     if(!fight)feedback='';
     if(fight?.round!==m.round){state=null;pending=null;stamp='';}
@@ -44,9 +45,9 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   function receiveInventory(m){
     inventory=m;
     if(equipPending&&m?.skill_slots?.[equipPending.slot]===equipPending.id){equipPending=null;feedback='Loadout confirmed.';}
-    dirty=true;treeStamp='';
+    dirty=true;
   }
-  function receiveProgression(p){progression=p;dirty=true;treeStamp='';}
+  function receiveProgression(p){progression=p;dirty=true;}
   function stateMessage(m,now=clock()){
     if(!fight||m.round!==fight.round||!validSkillState(m))return false;
     // A same-round broadcast sent before activation may arrive late. The
@@ -98,14 +99,19 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   }
   function renderTree(now=clock()){
     if(equipPending&&now-equipPending.at>5000){equipPending=null;feedback='No loadout confirmation. Reopen the skill tree.';treeStamp='';}
-    const key=JSON.stringify([inventory?.learned_skills,inventory?.skill_slots,progression?.school_xp,progression?.technique_xp,progression?.stance,progression?.rank,inventory?.school_quests,Boolean(fight),equipPending?.slot,equipPending?.id,feedback]);
+    const key=JSON.stringify([Boolean(inventory),inventory?.learned_skills,inventory?.skill_slots,progression?.school_xp,progression?.technique_xp,progression?.stance,progression?.rank,inventory?.school_quests,Boolean(fight),equipPending?.slot,equipPending?.id,feedback]);
     if(key===treeStamp)return;treeStamp=key;
     const learned=SKILLS.filter(s=>learnedSkill(inventory,s.id));
     find('skill-learned').textContent=learned.length+' / '+SKILLS.length+' learned';
     find('skill-tree-feedback').textContent=feedback;
+    const focusId=document.activeElement?.dataset?.technique;
+    const focusSlot=document.activeElement?.dataset?.techniqueSlot;
+    const tab=find('skill-tabs').children;
+    const focusTab=Array.from(tab).indexOf(document.activeElement);
     find('skill-loadout').replaceChildren(...SKILL_KEYS.map((key,slot)=>{
       const label=document.createElement('label'),title=document.createElement('small'),select=document.createElement('select');
-      title.textContent='Slot '+(slot+1)+' · '+key.toUpperCase();select.setAttribute('aria-label',title.textContent);
+      select.dataset.techniqueSlot=String(slot);
+      title.textContent=key.toUpperCase();select.setAttribute('aria-label','Technique for '+title.textContent);
       const empty=document.createElement('option');empty.value='0';empty.textContent='Empty';select.append(empty);
       for(const s of learned){const option=document.createElement('option');option.value=String(s.id);option.textContent=techniqueForm(progression,s).name;select.append(option);}
       select.value=String(inventory?.skill_slots?.[slot]??0);select.disabled=Boolean(fight||equipPending||!inventory);
@@ -127,8 +133,10 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
         mastery.textContent='Recovered manuals: '+(manuals.join(' · ')||'—')+' · '+known.length+' / '+skillsForSchool(school).length+' teachings revealed. Hidden techniques train their listed school affinity, not another stance.';
       }
       section.append(mastery);
-      for(const s of skillsForSchool(school).filter(s=>techniqueVisible(inventory,s))){
-        const card=document.createElement('article'),glyph=document.createElement('span'),body=document.createElement('div'),name=document.createElement('strong'),desc=document.createElement('p'),details=document.createElement('small'),req=document.createElement('small');
+      const techniques=skillsForSchool(school).filter(s=>techniqueVisible(inventory,s));
+      const initial=techniques.find(s=>inventory?.skill_slots?.includes(s.id))??techniques[0];
+      for(const s of techniques){
+        const card=document.createElement('article'),glyph=document.createElement('span'),body=document.createElement('details'),name=document.createElement('summary'),desc=document.createElement('p'),details=document.createElement('small'),req=document.createElement('small');
         const owned=learnedSkill(inventory,s.id),equipped=inventory?.skill_slots?.includes(s.id);
         card.className='technique-card';if(s.forbidden)card.dataset.forbidden='true';card.dataset.state=equipped?'equipped':owned?'learned':'locked';
         glyph.className='technique-glyph';glyph.textContent=s.glyph;name.textContent=s.name;desc.textContent=s.description;
@@ -147,6 +155,15 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
         if(s.chain)details.textContent+=' · Chain after '+skillById(s.chain).name;
         if(s.opening)details.textContent+=' · Counter opening';
         else if(s.advanced)details.textContent+=' · Advanced encounter';
+        // Read native disclosure state before replacing the old school.
+        // A rank or loadout refresh must not close the technique being read.
+        body.name='school-'+school;
+        body.open=techniquePages.get(s.id)?.open??s===initial;
+        techniquePages.set(s.id,body);
+        name.dataset.technique=String(s.id);
+        name.dataset.status=equipped?SKILL_KEYS[inventory.skill_slots.indexOf(s.id)].toUpperCase()+' · '+cost+' focus':owned?'Learned':'Locked';
+        name.setAttribute('aria-label',name.textContent+' · '+name.dataset.status);
+        glyph.setAttribute('aria-hidden','true');
         body.append(name,desc,details,proficiency,evolution,req);card.append(glyph,body);section.append(card);
       }
       return section;
@@ -159,6 +176,9 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
       openedSchool=true;
     }
     sectionTabs(find('skill-tabs'),find('skill-schools'),groups.map(i=>SCHOOL_NAMES[i].split(' · ')[0]));
+    if(focusId)techniquePages.get(Number(focusId))?.firstElementChild?.focus({preventScroll:true});
+    else if(focusSlot)find('skill-loadout').children[Number(focusSlot)]?.querySelector('select')?.focus({preventScroll:true});
+    else if(focusTab>=0)find('skill-tabs').children[focusTab]?.focus({preventScroll:true});
   }
   function drawPulse(ctx,x,y,now){
     if(!pulse)return;

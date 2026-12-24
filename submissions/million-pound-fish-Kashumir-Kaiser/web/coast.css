@@ -541,3 +541,18 @@ kbd{font:700 11px/1.25 monospace;color:inherit;display:inline-block;padding:2px 
   #catch-result>div{min-width:0;overflow-wrap:anywhere}
   #catch-result span{line-height:1.35;text-wrap:pretty}
 }
+
+#panel #chart .chart-banner{gap:8px;margin-bottom:8px;padding:6px 10px;border:1px solid #ae9164;background:#244852}
+#chart-heading{color:#ffda89;white-space:nowrap}
+#panel #chart .record-section{margin:5px 0}
+#panel #quest-chart{margin:8px 0;width:100%;color:#ffe2a7}
+#panel #quest-chart:hover,#panel #quest-chart:focus{color:#fff5d8;background:#375e6c}
+#panel #chart .chart-paper{margin-top:5px;background:#18394f}
+@media(max-width:450px){#panel #chart .chart-banner{flex-wrap:wrap;gap:0 12px}}
+#panel #chart .chart-actions{display:flex;flex-wrap:wrap;gap:5px}
+#chart .chart-actions>div{flex:1 0 172px;gap:3px;margin:0}
+#chart .chart-actions button{padding:4px;min-width:33px}
+#panel #chart #big-map{width:min(100%,56dvh)}
+#scene #accepted-quests article[data-state="ready"]{border-color:#e1b065}
+#scene #accepted-quests small:last-of-type{display:block;margin-top:6px;color:#f9d585}
+#panel #accepted-quests button{margin-top:8px;min-height:34px;color:#ffdf91}

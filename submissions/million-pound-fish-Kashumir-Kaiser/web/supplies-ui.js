@@ -18,13 +18,16 @@ export function createSuppliesUI($,send,clock=()=>performance.now()){
   function buy(id,quantity){const d=supplyById(id);if(round!==null||!d||!canBuy(inventory,stock,d,quantity))return false;return request('buy_supply',{item:id,quantity});}
   function recover(id){if(round===null||closed||!recovery||recovery[0]>=limit||recovery[1]||!stock?.stock[id-1]||supplyById(id)?.kind==='bait'||!supplyById(id))return false;return request('recover',{item:id,round});}
   function renderFight(){
-    $('recovery-hud').hidden=!recovery;
+    // Empty potion slots should not crowd out the timing check. Keep the
+    // last-use acknowledgement visible for the remainder of this round.
+    const stocked=ITEMS.some(d=>d.kind!=='bait'&&stock?.stock[d.id-1]);
+    $('recovery-hud').hidden=!recovery||(!stocked&&!recovery[1]&&!pending);
     if(!recovery)return;
     const k=JSON.stringify([round,recovery,limit,stock?.stock,closed,!!pending]);if(k===fightStamp)return;fightStamp=k;
     $('recovery-remaining').textContent=Math.max(0,limit-recovery[0])+' / '+limit+' uses left';
     for(const d of ITEMS.filter(x=>x.kind!=='bait')){
       const b=$('recover-'+d.id),n=stock?.stock[d.id-1]??0;
-      b.textContent=d.short+' ×'+n;b.title=d.description;b.disabled=closed||!!pending||recovery[0]>=limit||!!recovery[1]||!n;
+      b.hidden=!n; b.textContent=d.short+' ×'+n;b.title=d.description;b.disabled=closed||!!pending||recovery[0]>=limit||!!recovery[1]||!n;
     }
   }
   function render(){

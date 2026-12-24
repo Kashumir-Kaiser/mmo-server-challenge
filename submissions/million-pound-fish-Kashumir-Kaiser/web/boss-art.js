@@ -1,3 +1,4 @@
+import {swimSprite,fishRun} from './line-motion.js';
 // Visual-only boss choreography. The server's reported phase drives the
 // performance, never the reverse. No collision, timing or scoring changes.
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
@@ -8,12 +9,9 @@ const giantBySpecies=species=>bossBySpecies(species)??(roamerBySpecies(species)?
 export const landingDuration=(weight,species)=>weight===1000000?1800:roamerBySpecies(species)?1700:bossBySpecies(species)?1400:780;
 // Regional bosses use large sprites and phase-specific, school-colored wakes.
 export function regionalBossPose(now,age,layer,pulseAt,stage,stageAge,species){
-  const b=giantBySpecies(species);stage=clamp(Math.trunc(stage),0,2);
-  const scale=species>=52?4:3;
-  const t=Math.max(0,stageAge),speed=[1,0.72,0.9,1.36][b.id-1];
-  const surge=wave(t*speed/[1700,1100,800][stage]),roll=Math.sin(t*speed/[400,280,190][stage]);
-  const feedback=clamp(1-(now-pulseAt)/450,0,1),tension=clamp(.52+stage*.12+.2*surge+.12*feedback,0,1);
-  return {cast:false,load:1,tension,f:tension>.72?3:2,scale,extension:1,feedback,phase:age,dx:80+18*surge-6*feedback,dy:23+roll*(8+stage*5),tail:Math.floor(t*speed/[155,110,80][stage])%5,bossStage:stage,stageAge:t,hookOffset:scale*16};
+  const weight=giantBySpecies(species)?.weight??roamerBySpecies(species)?.weight??12000;
+  const p=fishRun(weight,age,layer,now-pulseAt,stage,stageAge);
+  return {...p,scale:species>=52?4:3};
 }
 const regionalColors=['#e3ae66','#b7cee3','#9dd4a0','#b2a8ef'];
 export function drawRegionalWake(ctx,x,y,pose,species){
@@ -30,14 +28,7 @@ export function drawRegionalWake(ctx,x,y,pose,species){
 }
 
 export function bossPose(now,age,layer,pulseAt,stage=0,stageAge=age){
-  stage=clamp(Math.trunc(stage),0,4);
-  const t=Math.max(0,stageAge),feedback=clamp(1-(now-pulseAt)/500,0,1);
-  const surge=wave(t/[2600,1250,1800,720,2300][stage]),roll=Math.sin(t/[720,280,450,130,560][stage]);
-  const tension=clamp([.64,.75,.86,.95,.73][stage]+.15*roll+.12*feedback,0,1);
-  const dx=[103+17*surge,109+23*surge,88+16*surge,108+24*surge,96+12*surge][stage]-4*feedback;
-  const dy=(layer===2?6:17)+[14+22*surge,29*roll,-9-25*surge,35*roll,-16-10*surge][stage];
-  return {cast:false,load:1,tension,f:tension>.72?3:2,scale:2,extension:1,feedback,
-    phase:age,dx,dy,tail:Math.floor(t/[180,95,125,65,165][stage])%5,bossStage:stage,stageAge:t,hookOffset:70};
+  return fishRun(1000000,age,layer,now-pulseAt,stage,stageAge);
 }
 export function createBossArt(sprite,blit){
   const leviathan=Array.from({length:5},(_,stage)=>Array.from({length:5},(_,frame)=>sprite(76,38,(rawR,rawP)=>{
@@ -142,29 +133,16 @@ export function createBossArt(sprite,blit){
         g.fillStyle=i%3===0?'#e0bf80':'#a3c8bd';g.fillRect(u,v,2,1);if(i%3===0)g.fillRect(u+1,v-1,1,3);
       }
     }
-    blit(g,s,px-s.w*pose.scale/2,py-s.h*pose.scale/2,pose.scale);
+    swimSprite(g,px,py,pose,()=>blit(g,s,-s.w*pose.scale/2,-s.h*pose.scale/2,pose.scale));
     // Small bright streaks outside the silhouette at high tension.
     if(pose.tension>.8){g.fillStyle='#c1d8ca';for(let i=0;i<7;i++){
       const side=i%2?1:-1;
-      g.fillRect(Math.round(px+28+i*6),Math.round(py+side*(28+(pulse+i*3)%8)),3,1);
+      g.fillRect(Math.round(px-pose.side*(28+i*6)),Math.round(py+side*(28+(pulse+i*3)%8)),3,1);
     }}
   }
   function portrait(g,w,h){
     const s=leviathan[4][0],scale=Math.max(1,Math.floor(Math.min(w/s.w,h/s.h)));
     blit(g,s,(w-s.w*scale)/2,(h-s.h*scale)/2,scale);
   }
-  function landed(g,x,y,age){
-    const t=clamp(age/1800,0,1),lift=Math.sin(Math.PI*t),s=leviathan[4][Math.floor(age/120)%5];
-    const px=x+88-48*t,py=y+22-66*lift,scale=2;
-    ring(g,x+62,y+25,30+Math.floor(t*52),9+Math.floor(t*19),'#b5d6c3',Math.floor(age/100));
-    if(t<.8){
-      for(let i=0;i<16;i++){
-        const u=Math.round(px+(i%8-3.5)*12),v=Math.round(py-10-((age*.025+i*8)%32));
-        g.fillStyle=i%3===0?'#ffe2a0':'#accfc0';g.fillRect(u,v,2,1);
-        if(i%3===0)g.fillRect(u+1,v-1,1,3);
-      }
-    }
-    blit(g,s,px-s.w*scale/2,py-s.h*scale/2,scale);
-  }
-  return {drawEncounter,portrait,landed};
+  return {drawEncounter,portrait};
 }
