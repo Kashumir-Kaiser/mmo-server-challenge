@@ -21,41 +21,34 @@ const EMPTY:usize=usize::MAX;
 // Changing launch location never moves existing players or switches the scheduler.
 const TOWN_LIMIT: usize = 2_152;
 const FLEET_LIMIT: usize = 5_000;
-const OFFSHORE_SAMPLES: usize = 16;
+const WORLD_SAMPLES: usize = 16;
 
-// A separate draw stream means an offshore launch never consumes a
+// A separate draw stream means a world launch never consumes a
 // normal deck entry, nor perturbs the event path or the USE economy.
-struct Offshore {
-    sites: Vec<(u16,u16)>,
+struct WorldLaunch {
     rng: tide::rng::SplitMix64,
     clear_route:bool,
 }
-impl Offshore {
+impl WorldLaunch {
     // A 50-unit pad half-width, 300-unit arrival spread, 150-unit view
-    // and the launch jitter. This rectangle only breaks density ties.
+    // and two units of padding. This rectangle only breaks density ties.
     fn approach(x:u16,y:u16)->bool{
         (1625-502..=7625+502).contains(&x)&&y.abs_diff(4775)<=502
     }
     fn score(&self,near:u64,far:u64,x:u16,y:u16)->(u64,u64,bool){
         (4*near+far,near,self.clear_route&&Self::approach(x,y))
     }
-    fn new(seed: u64, map: &TerrainMap) -> Self {
-        let mut sites = Vec::new();
-        // Cell centers keep the entire launch jitter within open water.
-        // Stagger adjacent rows. Neighborhood checks include players on
-        // the old lattice and all moving players.
-        for (j,row) in (2usize..398).step_by(3).enumerate() {
-            for col in (2+j%2..398).step_by(3) {
-                let cell=row*400+col;
-                if WATER[cell]!=b'W'||!map.allowed(cell,0){continue;}
-                let (x,y)=(25*col+12,25*row+12);
-                sites.push((x as u16,y as u16));
-            }
-        }
+    // Both endpoints round inside the map in f32. Every world pixel
+    // has 1,000 draws per axis, including the first and last pixels.
+    fn point(&mut self)->(f32,f32){
+        let mut axis=||self.rng.below(10_000_000) as f32/1000.;
+        (axis(),axis())
+    }
+    fn new(seed: u64) -> Self {
         let clear_route=match std::env::var("TIDE_SPAWN_CLEAR_ROUTE").as_deref().unwrap_or("off"){
             "on"=>true,"off"=>false,v=>panic!("unknown TIDE_SPAWN_CLEAR_ROUTE={v}"),
         };
-        Self {sites,clear_route,rng:tide::rng::SplitMix64(seed^0x4f46_4653_484f_5245)}
+        Self {clear_route,rng:tide::rng::SplitMix64(seed^0x4f46_4653_484f_5245)}
     }
 }
 // Each row has 13 words for 400 cells plus a zero sentinel. A spawn
@@ -137,7 +130,7 @@ impl Trials{
 }
 pub(super) struct Current {
     choices:Vec<(usize,u16,u16)>,
-    offshore:Offshore,
+    world:WorldLaunch,
     crowded:bool,
     cursor:usize,
     last:Vec<u64>,
@@ -195,7 +188,7 @@ impl Current {
     }
     pub(super) fn new(seed:u64,map:&TerrainMap)->Self {
         let mut s=Self{choices:Default::default(),cursor:0,last:vec![],serial:0,
-            offshore:Offshore::new(seed,map),crowded:false,
+            world:WorldLaunch::new(seed),crowded:false,
             seed:seed^0x464c454554,cell:vec![],counts:vec![0;160000],
             occupied:Vec::with_capacity(160000),index:vec![EMPTY;160000],
             rows:(0..400).map(|_| OccupiedRow::default()).collect(),
@@ -249,7 +242,7 @@ impl Current {
         }
         (near,outer-near)
     }
-    // Road and offshore sites are at (25*col+12,25*row+12), before jitter.
+    // Road sites are at (25*col+12,25*row+12), before jitter.
     // At these coordinates a cell offset d has twice the conservative gap
     // max(0, |50*d+1|-28). Testing both signs gives the inclusive outer
     // half-widths below and near half-widths 2,2,1. Keep neighbors() for
@@ -280,24 +273,25 @@ impl Current {
         Some((near,total-near))
     }
 
-    pub(super) fn spawn(&mut self,online:usize)->(f32,f32){
-        if online>=TOWN_LIMIT && !self.offshore.sites.is_empty() {
-            // Sample with replacement. A crowded point can lose every
-            // draw instead of being compulsory at the end of a deck.
-            let size=self.offshore.sites.len() as u32;
-            let mut best=((u64::MAX,u64::MAX,true),0u16,0u16);
-            for _ in 0..OFFSHORE_SAMPLES {
-                let i=self.offshore.rng.below(size) as usize;
-                let (x,y)=self.offshore.sites[i];
-                let wins_tie=best.0.2 && !(self.offshore.clear_route && Offshore::approach(x,y));
-                let Some((near,far))=self.launch_neighbors(x,y,(best.0.0,best.0.1),wins_tie)
-                    else {continue};
-                let score=self.offshore.score(near,far,x,y);
-                if score<best.0{best=(score,x,y);}
-                if score==(0,0,false){break;}
+    pub(super) fn spawn(&mut self,map:&TerrainMap,online:usize)->(f32,f32){
+        if online>=TOWN_LIMIT {
+            // Check the actual coordinate. Layer zero includes islands,
+            // docks and water. A winning candidate needs no extra jitter.
+            let mut best=(u64::MAX,u64::MAX,true);
+            let mut chosen=None;
+            for _ in 0..WORLD_SAMPLES {
+                let (x,y)=self.world.point();
+                if !map.allowed_at(x,y,0){continue}
+                let (near,far)=self.neighbors(x,y);
+                let score=self.world.score(near,far,x as u16,y as u16);
+                if score<best {
+                    best=score;
+                    chosen=Some((x,y));
+                    if score==(0,0,false){break}
+                }
             }
-            let mut jitter=||self.offshore.rng.below(65536) as f32*(3./65535.)-1.5;
-            return (best.1 as f32+jitter(),best.2 as f32+jitter());
+            if let Some(point)=chosen{return point}
+            // A custom map can reject every draw. Fall back to the town.
         }
         if online<crate::harbor::spawn_count(){
             // Pick the quietest of the starting points. First entrant always
@@ -859,29 +853,30 @@ mod tests{
     }
     #[test]
     fn travel_route_only_breaks_equal_density_above_the_launch_threshold(){
-        let mut a=Current::new(42,&TerrainMap::open());
-        let mut b=Current::new(42,&TerrainMap::open());
-        a.offshore.clear_route=true;b.offshore.clear_route=false;
+        let map=TerrainMap::open();
+        let mut a=Current::new(42,&map);
+        let mut b=Current::new(42,&map);
+        a.world.clear_route=true;b.world.clear_route=false;
         for x in [1123,1625,4625,7625,8127]{
             for y in [4273,4775,5277]{
-                assert!(a.offshore.score(0,0,x,y)>a.offshore.score(0,0,x,5500));
-                assert!(a.offshore.score(0,0,x,y)<a.offshore.score(0,1,x,5500));
-                assert_eq!(b.offshore.score(0,0,x,y),b.offshore.score(0,0,x,5500));
+                assert!(a.world.score(0,0,x,y)>a.world.score(0,0,x,5500));
+                assert!(a.world.score(0,0,x,y)<a.world.score(0,1,x,5500));
+                assert_eq!(b.world.score(0,0,x,y),b.world.score(0,0,x,5500));
             }
         }
-        for n in [0,TOWN_LIMIT-1]{assert_eq!(a.spawn(n),b.spawn(n));}
+        for n in [0,TOWN_LIMIT-1]{assert_eq!(a.spawn(&map,n),b.spawn(&map,n));}
         for _ in 0..3{
             let inside=|s:&mut Current|(0..500).filter(|_|{
-                let (x,y)=s.spawn(TOWN_LIMIT);
-                Offshore::approach(x as u16,y as u16)
+                let (x,y)=s.spawn(&map,TOWN_LIMIT);
+                WorldLaunch::approach(x as u16,y as u16)
             }).count();
             assert_eq!(inside(&mut a),0);
             assert!(inside(&mut b)>0);
         }
-        assert_eq!(a.spawn(TOWN_LIMIT-1),b.spawn(TOWN_LIMIT-1));
+        assert_eq!(a.spawn(&map,TOWN_LIMIT-1),b.spawn(&map,TOWN_LIMIT-1));
     }
     #[test]
-    fn four_road_rotations_then_skiffs_until_the_town_has_room() {
+    fn four_road_rotations_then_world_starts_until_the_town_has_room() {
         let map = TerrainMap::parse(include_str!("../../../../terrain.txt")).unwrap();
         let mut current = Current::new(42, &map);
         let mut occupied = std::collections::HashSet::new();
@@ -895,62 +890,79 @@ mod tests{
         }
         assert_eq!(TOWN_LIMIT,crate::harbor::spawn_count()+4*current.choices.len());
         for slot in 0..TOWN_LIMIT {
-            let (x, y) = current.spawn(slot);
+            let (x, y) = current.spawn(&map,slot);
             assert_eq!(mode(x, y, 0), 0);
             assert!(town.contains(&((x / 25.) as usize, (y / 25.) as usize)));
             occupied.insert(TerrainMap::cell_of(x, y));
             current.update(slot, x, y);
         }
         assert!(occupied.len() >= current.choices.len());
-        let (x, y) = current.spawn(TOWN_LIMIT);
-        assert_eq!(mode(x, y, 0), 1);
+        let (x, y) = current.spawn(&map,TOWN_LIMIT);
+        assert!(map.allowed_at(x,y,0));
+        assert_eq!(current.serial,(TOWN_LIMIT-crate::harbor::spawn_count()) as u64);
         current.update(TOWN_LIMIT, x, y);
         current.remove(23);
         current.remove(244);
-        let (x, y) = current.spawn(TOWN_LIMIT-1);
+        let (x, y) = current.spawn(&map,TOWN_LIMIT-1);
         assert_eq!(mode(x, y, 0), 0);
     }
 
     #[test]
-    fn world_launches_cover_open_water_and_drain_resumes_the_same_deck() {
+    fn world_launches_cover_land_and_water_then_resume_the_same_deck() {
         let map = TerrainMap::parse(include_str!("../../../../terrain.txt")).unwrap();
         let mut game = Current::new(42, &map);
         let mut control = Current::new(42, &map);
-        assert_eq!(game.offshore.sites.len(), 14_570);
-        let mut regions = [false;16];
-        for &(x,y) in &game.offshore.sites {
-            regions[(y/2500*4+x/2500) as usize]=true;
-            for a in [x as f32-1.5, x as f32+1.5] {
-                for b in [y as f32-1.5, y as f32+1.5] {
-                    assert!(map.allowed_at(a,b,0));
-                    assert_eq!(WATER[TerrainMap::cell_of(a,b)],b'W');
-                }
-            }
-        }
-        assert!(regions.into_iter().all(|present|present));
         for _ in 0..3 {
             for online in [TOWN_LIMIT-2,TOWN_LIMIT-1] {
-                assert_eq!(game.spawn(online),control.spawn(online));
+                assert_eq!(game.spawn(&map,online),control.spawn(&map,online));
             }
             let before = game.serial;
             let mut launched = [false;16];
-            // The island fills most of the southeast sector (69 sites).
-            // Check a complete high-population wave, including sparse water.
+            let mut modes = [0;4];
+            let mut residues = [false;625];
             for slot in TOWN_LIMIT..19_000 {
-                let (x,y) = game.spawn(slot);
-                assert_eq!(WATER[TerrainMap::cell_of(x,y)],b'W');
+                let (x,y) = game.spawn(&map,slot);
+                assert!((0.0..10000.).contains(&x) && (0.0..10000.).contains(&y));
+                assert!(map.allowed_at(x,y,0));
+                modes[mode(x,y,0) as usize]+=1;
+                residues[(y as usize%25)*25+x as usize%25]=true;
                 launched[y as usize/2500*4+x as usize/2500]=true;
                 game.update(slot,x,y);
                 assert!(game.neighbors(x,y).0>0);
             }
             assert!(launched.into_iter().all(|present|present));
+            assert!(modes[0]>0 && modes[1]>0 && modes[3]>0);
+            assert_eq!(modes[2],0);
+            assert!(residues.into_iter().all(|hit|hit));
             assert_eq!(game.serial,before);
             for slot in TOWN_LIMIT..19_000 { game.remove(slot); }
             assert!(game.occupied.is_empty());
-            assert_eq!(game.spawn(TOWN_LIMIT-1),control.spawn(TOWN_LIMIT-1));
+            assert_eq!(game.spawn(&map,TOWN_LIMIT-1),control.spawn(&map,TOWN_LIMIT-1));
             assert_eq!(game.cursor,control.cursor);
             assert_eq!(game.last,control.last);
         }
+    }
+
+    #[test]
+    fn world_sampling_checks_layer_zero_and_rejects_busy_positions() {
+        let mut map = TerrainMap::open();
+        let mut game = Current::new(42, &map);
+        game.world.clear_route=false;
+        let mut draws = WorldLaunch::new(42);
+        let first = draws.point();
+        let second = draws.point();
+        let third = draws.point();
+        map.cells[TerrainMap::cell_of(first.0,first.1)]=2;
+        game.update(0,second.0,second.1);
+        assert_eq!(game.spawn(&map,TOWN_LIMIT),third);
+        // Reject the next whole sample, leaving the legal town deck intact.
+        for _ in 0..WORLD_SAMPLES {
+            let (x,y)=draws.point();
+            map.cells[TerrainMap::cell_of(x,y)]=2;
+        }
+        let (x,y)=game.spawn(&map,TOWN_LIMIT);
+        assert!(map.allowed_at(x,y,0));
+        assert_eq!(game.serial,1);
     }
 
     #[test]
@@ -1013,20 +1025,40 @@ mod tests{
         // Four near updates plus one far-only update give a four-tick proxy.
         // This measures initial geometry only, not live network or CPU time.
         const POP: [usize; 6] = [2_000, 2_152, 2_500, 5_000, 5_600, 19_000];
-        fn launch(map: &TerrainMap, seed: u64, cx: usize, previous: bool, town: usize) -> [u64; 6] {
+        #[derive(Clone,Copy,Debug,PartialEq)]
+        enum Policy { Regional, WaterGrid, Random, World }
+        // The two old launch grids exist only in this comparison.
+        fn water_point(s:&mut Current, sites:&[(u16,u16)])->(f32,f32){
+            let mut best=((u64::MAX,u64::MAX,true),0u16,0u16);
+            for _ in 0..16 {
+                let (x,y)=sites[s.world.rng.below(sites.len() as u32) as usize];
+                let (near,far)=s.neighbors(x as f32,y as f32);
+                let score=s.world.score(near,far,x,y);
+                if score<best.0{best=(score,x,y);}
+                if score==(0,0,false){break}
+            }
+            let mut jitter=||s.world.rng.below(65536) as f32*(3./65535.)-1.5;
+            (best.1 as f32+jitter(),best.2 as f32+jitter())
+        }
+        fn launch(map: &TerrainMap, seed: u64, cx: usize, policy: Policy, town: usize) -> [u64; 6] {
             let mut s = Current::new(seed, map);
-            s.offshore.clear_route = true;
-            assert_eq!(s.offshore.sites.len(), 14_570);
-            if previous {
-                // Preserve row-major order, draw stream, jitter and tie policy.
-                s.offshore.sites.retain(|&(x, y)| {
-                    let d = (x as usize).abs_diff(cx).pow(2)
-                        + (y as usize).abs_diff(4775).pow(2);
-                    (1800 * 1800..=4900 * 4900).contains(&d)
-                });
-                assert_eq!(s.offshore.sites.len(), match cx {
-                    1625 => 6_711, 4625 => 10_187, 7625 => 6_627, _ => unreachable!(),
-                });
+            s.world.clear_route = true;
+            let mut sites=Vec::new();
+            if matches!(policy,Policy::Regional|Policy::WaterGrid){
+                for (j,row) in (2usize..398).step_by(3).enumerate() {
+                    for col in (2+j%2..398).step_by(3) {
+                        let cell=row*400+col;
+                        if WATER[cell]!=b'W'||!map.allowed(cell,0){continue;}
+                        let (x,y)=(25*col+12,25*row+12);
+                        let d=x.abs_diff(cx).pow(2)+y.abs_diff(4775).pow(2);
+                        if policy==Policy::WaterGrid || (1800*1800..=4900*4900).contains(&d){
+                            sites.push((x as u16,y as u16));
+                        }
+                    }
+                }
+                assert_eq!(sites.len(),if policy==Policy::WaterGrid {14_570}else{match cx{
+                    1625=>6_711,4625=>10_187,7625=>6_627,_=>unreachable!(),
+                }});
             }
             // A 150-unit square and its eight neighbors cover both radii.
             let mut cells = vec![Vec::<(f32, f32, usize)>::new(); 67 * 67];
@@ -1034,10 +1066,14 @@ mod tests{
             let mut totals = [0u64; 6];
             let (mut near, mut far, mut distant) = (0u64, 0u64, 0usize);
             for slot in 0..POP[5] {
-                // Vary the switch alone. Each launch still updates the real density grid.
-                let online = if slot < town { slot.min(TOWN_LIMIT - 1) } else { slot.max(TOWN_LIMIT) };
-                let (x, y) = s.spawn(online);
-                assert_eq!(mode(x, y, 0), u8::from(slot >= town));
+                let (x,y) = match policy {
+                    Policy::World => s.spawn(map,slot),
+                    _ if slot<town => s.spawn(map,slot.min(TOWN_LIMIT-1)),
+                    Policy::Random => s.world.point(),
+                    _ => water_point(&mut s,&sites),
+                };
+                assert!(map.allowed_at(x,y,0));
+                if slot<town {assert_eq!(mode(x,y,0),0);}
                 // At 100 units/s, a launch over 6,200 units from the center
                 // cannot get within 300 units in 59 s even with an instant start.
                 if slot >= town && (x as f64 - cx as f64).hypot(y as f64 - 4775.) > 6200. {
@@ -1065,7 +1101,7 @@ mod tests{
                     sorted.sort_unstable();
                     assert_eq!(sorted.iter().sum::<u64>(), 2 * totals[i]);
                     let p99 = sorted[(n * 99).div_ceil(100) - 1];
-                    eprintln!("seed={seed} venue={cx} previous={previous} n={n} limit={town} town={} near={near} far_only={far} weighted={} p99={p99} peak={} offshore_over6200={distant}",
+                    eprintln!("seed={seed} venue={cx} policy={policy:?} n={n} limit={town} town={} near={near} far_only={far} weighted={} p99={p99} peak={} world_over6200={distant}",
                         n.min(town), totals[i], sorted[n - 1]);
                 }
             }
@@ -1074,10 +1110,14 @@ mod tests{
         let map = TerrainMap::parse(include_str!("../../../../terrain.txt")).unwrap();
         for seed in [608041063, 693680490, 314229476] {
             for cx in [1625, 4625, 7625] {
-                let baseline = launch(&map, seed, cx, true, 5_000);
-                let candidate = launch(&map, seed, cx, false, TOWN_LIMIT);
-                let earlier = launch(&map, seed, cx, false, 2_000);
-                let later = launch(&map, seed, cx, false, 2_500);
+                let baseline = launch(&map, seed, cx, Policy::Regional, 5_000);
+                let candidate = launch(&map, seed, cx, Policy::WaterGrid, TOWN_LIMIT);
+                let earlier = launch(&map, seed, cx, Policy::WaterGrid, 2_000);
+                let later = launch(&map, seed, cx, Policy::WaterGrid, 2_500);
+                let world = launch(&map, seed, cx, Policy::World, TOWN_LIMIT);
+                let random = launch(&map, seed, cx, Policy::Random, TOWN_LIMIT);
+                assert_eq!(&world[..2], &baseline[..2]);
+                assert!(world[5] < candidate[5] && world[5] < random[5]);
                 assert_eq!(earlier[0], baseline[0]);
                 assert_eq!(later[2], baseline[2]);
                 assert!(earlier[5] < candidate[5] && candidate[5] < later[5]);
@@ -1131,17 +1171,17 @@ mod tests{
         let map=TerrainMap::parse(include_str!("../../../../terrain.txt")).unwrap();
         let mut s=Current::new(42,&map);
         assert!(s.choices.len()>400);
-        assert_eq!(s.spawn(0),crate::harbor::spawn(0));
+        assert_eq!(s.spawn(&map,0),crate::harbor::spawn(0));
         for n in [0,1,11,12,TOWN_LIMIT-1,TOWN_LIMIT,TOWN_LIMIT+1,4999,5000,5001]{
-            let (x,y)=s.spawn(n);
-            assert_eq!(mode(x,y,0),u8::from(n>=TOWN_LIMIT));
+            let (x,y)=s.spawn(&map,n);
+            if n<TOWN_LIMIT{assert_eq!(mode(x,y,0),0);}
             assert!(map.allowed_at(x,y,0));
         }
         for _ in 0..3{
             let mut seen=std::collections::HashSet::new();
             s.shuffle();
             for slot in 12..12+s.choices.len(){
-                let (x,y)=s.spawn(slot);
+                let (x,y)=s.spawn(&map,slot);
                 assert_eq!(mode(x,y,0),0);
                 assert!(map.allowed_at(x,y,0));
                 assert!(seen.insert(TerrainMap::cell_of(x,y)));

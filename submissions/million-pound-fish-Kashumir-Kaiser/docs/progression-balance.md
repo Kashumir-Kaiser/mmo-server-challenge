@@ -1,6 +1,6 @@
 # The Leviathan expedition
 
-With fewer than 2,152 players online, start in Ternhaven and meet the village head before casting from the pier. With 2,152 or more already online, contact Old Tern by radio and fish from your skiff. After the first report, visit the market for a level 2 blank. This also unlocks practice diving. Use the chart to select a school. The compass leads to its landing, then to the teacher.
+With fewer than 2,152 players online, start in Ternhaven and meet the village head before casting from the pier. With 2,152 or more already online, you can start anywhere on land or water. Walking into water launches a skiff. If you start far from town, stop your skiff, contact Old Tern by radio and fish from the boat. After the first report, visit the market for a level 2 blank. This also unlocks practice diving. Use the chart to select a school. The compass leads to its landing, then to the teacher.
 
 ## What qualifies
 

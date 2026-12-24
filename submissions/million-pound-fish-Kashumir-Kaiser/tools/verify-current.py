@@ -82,7 +82,7 @@ assert hypot(3087.5,87.5)+1e-6<3088.74
 assert hypot(2350.01,100.01)<2999.99 and 3650>3000.01
 assert 4725-3000.01>500 and 4825+3000.01<9500
 # Town arrivals start on a village square or a walkable road. Eleven
-# dock cells are valid roads for navigation but ineligible for spawning.
+# dock cells are valid for navigation but excluded from the town deck.
 town=json.loads(read('web/starter-town.json'))
 starts=[tuple(p) for p in town['spawns']]
 roads=[tuple(p) for p in town['roads']]
@@ -116,40 +116,30 @@ assert town_limit==2152
 source=''.join(rust.split())
 assert f'constTOWN_LIMIT:usize={town_limit:_};' in source and 'online>=TOWN_LIMIT' in source
 assert 'constFLEET_LIMIT:usize=5_000;' in source and 'online>FLEET_LIMIT' in source
-assert 'constOFFSHORE_SAMPLES:usize=16;' in source
-assert "WATER[cell]!=b'W'||!map.allowed(cell,0)" in source
-assert 'fnspawn(&mutself,online:usize)' in source and 'sites:Vec<(u16,u16)>' in source
-# Enumerate the published water map directly. Select the staggered lattice
-# by residue, independently of the server's construction loop and event.
-water=set()
-sectors=Counter()
-for i,kind in enumerate(kinds):
-    r,c=divmod(i,400)
-    if kind!='W' or not (2<=r<398 and 2<=c<398):
-        continue
-    if r%3!=2 or (c-2)%3!=((r-2)//3)%2:
-        continue
-    x,y=25*c+12,25*r+12
-    assert int(masks[i])&1 and (x,y) not in water
-    water.add((x,y))
-    sectors[r//100,c//100]+=1
-    # Division and the cell conversion are monotone over the jitter box.
-    for u,v in product((x-1.5,x+1.5),(y-1.5,y+1.5)):
-        assert 0<=u<10000 and 0<=v<10000
-        assert (int(single(u/25)),int(single(v/25)))==(c,r)
-assert len(water)==14570
-assert set(sectors)==set(product(range(4),repeat=2))
-# Include the whole 100 x 100 event footprint and launch jitter in the
-# maximum distance. The nearest water positions now include the event ring.
-offshore_max=[]
+assert 'constWORLD_SAMPLES:usize=16;' in source
+assert 'fnspawn(&mutself,map:&TerrainMap,online:usize)' in source
+assert 'self.rng.below(10_000_000)asf32/1000.' in source
+assert 'if!map.allowed_at(x,y,0){continue}' in source
+# All candidate draws fit exactly in f32 before division. By monotonicity
+# the two endpoints of every pixel bound all draws for that pixel.
+for pixel in range(10_000):
+    low=single((1000*pixel)/1000)
+    high=single((1000*pixel+999)/1000)
+    assert pixel==low<=high<pixel+1
+    assert int(single(low/25))==int(single(high/25))==pixel//25
+# Every layer-zero cell is legal including all terrain types. Verify that
+# the Cartesian product admits every pixel on both axes.
+assert all(int(mask)&1 for mask in masks)
+assert len(masks)*25**2==100_000_000
+world_max=[]
 for cx in (1625,4625,7625):
     assert sum(abs(25*(a+0.5)-cx)<=50 and abs(25*(b+0.5)-4775)<=50 for a,b in anchors)==16
-    distances=[hypot(abs(x-cx)+51.5,abs(y-4775)+51.5) for x,y in water]
-    assert min(distances)<cfg['hotspot']['radius']
-    offshore_max.append(ceil(max(distances)))
-assert offshore_max==[9808,7428,9180]
-print('Town limit',town_limit,'offshore sites',len(water),'sectors',len(sectors),
-      'maximum distance bounds',offshore_max)
+    # Include the whole event footprint. The farthest point is a corner.
+    world_max.append(ceil(max(hypot(abs(x-cx)+50,abs(y-4775)+50)
+                              for x,y in product((0,10000),repeat=2))))
+assert world_max==[9941,7567,9313]
+print('Town limit',town_limit,'world pixels',len(masks)*25**2,
+      'maximum distance bounds',world_max)
 print('Map',states,'states, anchors',len(anchors),'SHA256',hashlib.sha256(masks.encode()).hexdigest())
 # Exact pooled samples. Each representative stands for 5500 connections.
 def replay(swap):

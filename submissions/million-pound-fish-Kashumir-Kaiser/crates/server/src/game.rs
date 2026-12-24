@@ -1226,7 +1226,7 @@ impl World {
         }
     }
     fn spawn_location(&mut self)->(f32,f32){
-        self.current.spawn(self.players.len()-self.free.len())
+        self.current.spawn(&self.map,self.players.len()-self.free.len())
     }
     fn update_spawn_position(&mut self,slot:usize,x:f32,y:f32){self.current.update(slot,x,y);}
     fn remove_spawn_position(&mut self,slot:usize){self.current.remove(slot);}
