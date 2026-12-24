@@ -39,7 +39,7 @@ const find=id=>{if(!els.has(id))els.set(id,fake());return els.get(id);};
 find('quest-steps').children=Array.from({length:4},fake);
 let near=true,clock=0,calls=[];
 const ui=createQuestUI(find,(op,args)=>calls.push({op,...args}),()=>near,()=>clock);
-ui.reset();assert(find('quest-choice').disabled);assert(!ui.click());
+ui.reset();assert(!find('bye-choice').hidden);assert(find('quest-choice').disabled);assert(!ui.click());
 ui.receive('available');ui.open();assert(!find('quest-choice').disabled);
 assert.equal(find('quest-action').textContent,'Accept quest');
 near=false;assert(!ui.click());assert.equal(calls.length,0);near=true;
@@ -50,7 +50,7 @@ ui.receive('active');assert.equal(find('quest-feedback').textContent,'Quest acce
 assert.equal(find('quest-status').dataset.state,'active');assert(!ui.click());assert.equal(calls.length,1);
 ui.receive('ready');assert.equal(find('quest-action').textContent,'Report catch & claim reward');
 assert(ui.click());assert.deepEqual(calls[1],{op:'first_fish',turn_in:true});
-ui.receive('complete');assert.equal(find('quest-feedback').textContent,'Reward received: 1 crafting material. Advanced progression unlocked.');
+ui.receive('complete');assert(find('bye-choice').hidden);assert.equal(find('quest-feedback').textContent,'Reward received: 1 crafting material. Advanced progression unlocked.');
 assert(find('quest-steps').children.every(c=>c.dataset.state==='done'));
 assert(!ui.click());assert.equal(calls.length,2);
 ui.reset();ui.receive('available');ui.click();assert(ui.notice('Speak to a village head on the village green.'));assert(!find('quest-choice').disabled);

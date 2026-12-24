@@ -1,6 +1,7 @@
 // Harbor presentation. This journal is local to the current connection,
 // not an authoritative lifetime record or replacement for the creel.
 import { fishArtKey,fishName,speciesById } from './fish-visuals.js';
+import {workshopLock} from './expedition.js';
 import {upgradeCost,canUpgrade,rodDescription} from './balance.js';
 import {ingredientFor} from './spirit-ui.js';
 export function makeJournal(limit=40){
@@ -147,7 +148,7 @@ export function createHarborUI($,art){
     $('shop-catch-card').classList.toggle('empty',!fish);
     $('latest').textContent=fish?fishName(fish[0],fish[2])+' · '+fish[0].toLocaleString()+' lb · '+fish[1].toLocaleString()+' coins':'Choose a catch from your creel.';
     const ingredient=fish&&ingredientFor(fish[2]);
-    $('market-yield').textContent=fish?'Harvest: '+fish[3]+' materials'+(fish[4]?' + '+fish[4]+' regional parts':'')+(ingredient?' + 1 '+ingredient.name+' (if stock has room)':''):'';
+    $('market-yield').textContent=fish?'Harvest: '+fish[3]+' material'+(fish[3]===1?'':'s')+(fish[4]?' + '+fish[4]+' regional part'+(fish[4]===1?'':'s'):'')+(ingredient?' + 1 '+ingredient.name+' (if stock has room)':''):'';
   }
   function inventory(m){
     $('shop-cash').textContent=m.cash.toLocaleString();
@@ -158,7 +159,8 @@ export function createHarborUI($,art){
       for(let i=0;i<steps.length;i++)steps[i].dataset.tier=i<=level?'owned':'next';
       const recipe=upgradeCost(level);
       const cost=recipe?recipe.materials+' material'+(recipe.materials===1?'':'s')+(recipe.coins?' · '+recipe.coins+' coins':''):'Fully upgraded';
-      $('cost-'+name).textContent=cost;
+      const requirement=workshopLock(m,level);
+      $('cost-'+name).textContent=cost+(requirement?' · '+requirement:'');
       $('cost-'+name).classList.toggle('affordable',canUpgrade(m,name));
       $('cost-'+name).title=name==='blank'?rodDescription(level):'Snaps at '+(3+level)+' line damage';
       $(name).disabled=!canUpgrade(m,name);
@@ -168,9 +170,11 @@ export function createHarborUI($,art){
   function commission(m,tick){
     const c=commissionInfo(m,tick);
     $('commission').hidden=!c.active;
+    $('claim').disabled=!c.ready;
     if(c.active){
       $('commission-bar').style.transform='scaleX('+c.progress+')';
       const label=c.ready?'Ready to claim':c.seconds+'s remaining';
+      if(c.ready)$('goal').textContent='Claim your finished upgrade before ordering the next one.';
       if(label!==lastCommission){$('commission-label').textContent=label;lastCommission=label;}
     }
   }

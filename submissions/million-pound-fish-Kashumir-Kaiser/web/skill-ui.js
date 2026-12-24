@@ -1,3 +1,4 @@
+import {sectionTabs} from './section-tabs.js';
 // Authoritative skill snapshots drive the wheel. Never predict spent focus.
 import {SKILLS,SKILL_KEYS,SCHOOL_NAMES,SCHOOL_COLORS,skillById,learnedSkill,roleText,skillsForSchool,skillGroup,techniqueVisible,manualRecovered} from './skill-catalog.js';
 import {checkLimit} from './check.js';
@@ -32,9 +33,9 @@ export function skillAvailability(inventory,state,fight,me,tick,sent,slot,pendin
 export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   const wheel=find('skill-wheel');
   let inventory=null,progression=null,fight=null,me=0,state=null,pending=null,equipPending=null,stamp='',treeStamp='',pulse=null,feedback='',dirty=true;
-  let lastTick=0,lastSent=false;
-  function setFishing(active){wheel.hidden=!active;if(!active){fight=null;state=null;pending=null;stamp='';dirty=true;}}
-  function reset(){setFishing(false);inventory=null;progression=null;equipPending=null;pulse=null;feedback='';treeStamp='';}
+  let lastTick=0,lastSent=false,openedSchool=false;
+  function setFishing(active){wheel.hidden=!active;if(!active){if(fight)feedback='';fight=null;state=null;pending=null;stamp='';dirty=true;}}
+  function reset(){setFishing(false);openedSchool=false;inventory=null;progression=null;equipPending=null;pulse=null;feedback='';treeStamp='';}
   function begin(m,id){
     if(!fight)feedback='';
     if(fight?.round!==m.round){state=null;pending=null;stamp='';}
@@ -77,6 +78,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
     if(!dirty&&lastTick===tick&&lastSent===sent)return;
     dirty=false;lastTick=tick;lastSent=sent;
     const slots=Array.from({length:4},(_,i)=>skillAvailability(inventory,state,fight,me,tick,sent,i,!!pending,progression));
+    wheel.hidden=!slots.some(a=>a.skill)&&!state;
     const key=JSON.stringify([state?.focus,state?.streak,state?.ward,state?.damage,state?.damage_limit,state?.armed,state?.last_applied,state?.evolved,slots.map(a=>[a.skill?.id,a.form?.evolved,a.cost,a.ready,a.reason,a.seconds]),feedback]);
     if(key===stamp)return;stamp=key;
     find('skill-focus').textContent=state?String(state.focus):'—';
@@ -149,6 +151,14 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
       }
       return section;
     }));
+    // Open the first learned school once. Subsequent live refreshes respect
+    // the tab chosen by the angler, including while switching loadouts.
+    if(!openedSchool&&learned.length){
+      const equipped=inventory.skill_slots?.map(skillById).find(s=>s&&learnedSkill(inventory,s.id));
+      find('skill-tabs').dataset.selected=String(groups.indexOf(skillGroup(equipped??learned[0])));
+      openedSchool=true;
+    }
+    sectionTabs(find('skill-tabs'),find('skill-schools'),groups.map(i=>SCHOOL_NAMES[i].split(' · ')[0]));
   }
   function drawPulse(ctx,x,y,now){
     if(!pulse)return;

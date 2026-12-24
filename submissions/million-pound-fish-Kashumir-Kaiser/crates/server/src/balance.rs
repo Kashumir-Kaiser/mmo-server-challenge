@@ -78,21 +78,23 @@ mod tests {
     #[test]
     fn pricing_quality_and_weight_progression() {
         assert_eq!((upgrade(0).unwrap().materials, upgrade(0).unwrap().coins), (1, 0));
-        assert_eq!((upgrade(3).unwrap().materials, upgrade(3).unwrap().coins), (14, 350));
+        assert_eq!((upgrade(1).unwrap().materials, upgrade(1).unwrap().coins), (6, 120));
+        assert_eq!((upgrade(2).unwrap().materials, upgrade(2).unwrap().coins), (16, 500));
+        assert_eq!((upgrade(3).unwrap().materials, upgrade(3).unwrap().coins), (32, 1300));
         assert!(upgrade(4).is_none());
         for level in 0..5 {
             assert_eq!(rod_pulls(level, 0), 0);
             assert_eq!(rod_pulls(level, 150), u32::from(level) + 1);
         }
-        assert_eq!(rod_pulls(4, 99), 3);
-        assert_eq!(rod_pulls(4, 100), 4);
-        assert_eq!(rod_pulls(4, 114), 4);
-        assert_eq!(rod_pulls(4, 115), 5);
+        for (quality, pulls) in [(1,2), (84,2), (85,3), (109,3), (110,4), (124,4), (125,5)] {
+            assert_eq!(rod_pulls(4, quality), pulls);
+        }
         assert_eq!(open_pulls(10), 3);
         assert_eq!(open_pulls(409), 3);
         assert_eq!(open_pulls(4009), 12);
         assert_eq!(regional_pulls(12, 1450, 3900, 1450), 12);
         assert_eq!(regional_pulls(12, 1450, 3900, 3900), 14);
-        assert_eq!((0..LEVIATHAN_PHASES).map(leviathan_pulls).sum::<u32>(), 180);
+        assert_eq!((0..LEVIATHAN_PHASES).map(leviathan_pulls).collect::<Vec<_>>(), [32, 40, 52, 64, 48]);
+        assert_eq!((0..LEVIATHAN_PHASES).map(leviathan_pulls).sum::<u32>(), 236);
     }
 }

@@ -23,10 +23,10 @@ export function coastalMix(a,b,amount){
 // Twelve real minutes per 24-hour day. The live client supplies server tick
 // time, so nearby clients share the same light without new game packets.
 const sunKeys=[
-  [0,[26,43,81],.37,1],[.17,[26,43,81],.37,1],
+  [0,[18,34,82],.25,1],[.17,[18,34,82],.25,1],
   [.23,[231,147,103],.19,.22],[.32,[245,220,160],0,0],
   [.68,[245,220,160],0,0],[.76,[225,131,92],.22,.35],
-  [.85,[38,53,85],.34,.95],[1,[26,43,81],.37,1]
+  [.85,[31,43,83],.24,.95],[1,[18,34,82],.25,1]
 ];
 export function coastalLight(clock){
   const f=((clock%DAY_MS)+DAY_MS)%DAY_MS/DAY_MS;
@@ -123,13 +123,17 @@ export function createCoastalArt(){
   function lantern(g,x,y,light,now,seed){
     const power=lampPower(light,now,seed);
     shadow(g,x+4,y+16,9,light);
-    r(g,x+3,y+4,2,12,'#534a3e');r(g,x+3,y+6,1,10,'#b18d64');
-    r(g,x+1,y+14,6,2,'#7d664b');r(g,x,y+1,8,5,'#493d39');
-    r(g,x+1,y,6,1,'#ba986b');
-    // Cold unlit glass, not a permanently yellow lamp.
-    r(g,x+1,y+2,6,3,'#40585e');r(g,x+2,y+2,1,2,'#82968e');
+    const ink='#34404b',brass='#e5ad61';
+    // Brass cap, painted ironwork, and cool sea glass.
+    r(g,x+3,y+7,2,9,ink);r(g,x+3,y+9,1,5,'#987152');
+    r(g,x+1,y+14,6,2,ink);r(g,x+2,y+14,4,1,brass);
+    r(g,x+3,y,2,2,brass);r(g,x+2,y+1,4,7,ink);
+    r(g,x,y+2,8,1,ink);r(g,x+1,y+2,4,1,'#c98a49');
+    r(g,x+1,y+3,6,5,ink);r(g,x+2,y+3,4,4,'#40585e');
+    r(g,x+2,y+3,3,3,'#699ca6');r(g,x+2,y+3,1,2,'#aed8c6');
+    r(g,x+2,y+8,4,1,'#925b40');
     if(power>.002){
-      alpha(g,power,()=>{r(g,x+1,y+2,6,3,'#e9bb71');r(g,x+3,y+2,2,3,'#fff0b6');});
+      alpha(g,power,()=>{r(g,x+2,y+3,4,4,'#e9ad59');r(g,x+3,y+3,2,4,'#fff0b6');});
     }
   }
   function lampLight(g,x,y,light,now,seed){

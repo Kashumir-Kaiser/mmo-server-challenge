@@ -1,5 +1,6 @@
 // Client-only schedules. Positions are continuous on the authored roads;
- // occupations, tools and play do not participate in server simulation.
+// occupations, tools and play do not participate in server simulation.
+import {townColours} from './civilian-art.js';
 const hash=(n)=>Math.imul(n+71,2654435761)>>>0;
 const mod=(x,n)=>((x%n)+n)%n;
 const fixed=['market','forge','serve','signal','story'];
@@ -30,7 +31,7 @@ export const serviceActivity=job=>fixed[job]||'idle';
 export function compileTownSchedules(actors){
  const schedules=new Map();
  for(const actor of actors){
-  const path=actor.path.map(center),cfg=activities[actor.id]||{},speed=actor.job===9||actor.job===10?28:actor.job===13?11:18;
+  const path=actor.path.map(center),cfg=actor.routine??activities[actor.id]??{},speed=actor.job===9||actor.job===10?28:actor.job===13?11:18;
   const segments=[];let duration=0,playStart=-1;
   const add=(a,b,ms,activity,dir)=>{
    if(ms<=0)return;
@@ -86,7 +87,7 @@ export function townActivityPose(s,now){
 // hand/arm overlays. Anchors are the same feet used by NPC hit testing.
 export function paintTownActivity(g,npc,blit){
  const {px:x,py:y,dir=0,activity='idle',activityAge:age=0,job}=npc;
- const sign=dir?-1:1,phase=Math.floor(age/300)%4,skin=job===5?'#b88868':'#e4b58d';
+ const sign=dir?-1:1,phase=Math.floor(age/300)%4,skin=townColours[job]?.skin??'#e4b58d';
  const r=(u,v,w,h,c)=>{g.fillStyle=c;g.fillRect(Math.round(x+u),Math.round(y+v),w,h);};
  const R=(u,v,w,h,c)=>r(dir?-u-w:u,v,w,h,c);
  const line=(x0,y0,x1,y1,c)=>{
@@ -105,6 +106,35 @@ export function paintTownActivity(g,npc,blit){
  if(activity==='hop')lift=[0,2,4,2][phase];
  if(activity==='ballCatch'&&mod(age,1600)>600&&mod(age,1600)<1050)lift=2;
  blit(x-12,y-23-lift);
+ // A few stitches and accessories distinguish people sharing a body sprite.
+ // All follow the same head and shoulder bob as paintTownsperson.
+ if(npc.resident){
+  const top=-23+(job===9||job===10?4:0)-(npc.step===2?1:0)-lift;
+  const trim=npc.accent,ink='#20283a',linen='#fff2cc';
+  if(npc.resident==='garden'||npc.resident==='fish'){
+   R(-6,top+1,12,4,ink);R(-5,top+1,10,3,'#d99b43');R(-4,top+1,7,1,'#ffe191');
+   R(-5,top+3,10,1,trim);R(-9,top+4,19,2,ink);R(-8,top+4,17,1,'#f4bf57');
+   if(npc.resident==='garden'){R(-6,top,2,3,'#285e4d');R(-5,top+1,3,1,'#82cf68');}
+   else{R(5,top+2,2,2,'#ed5458');R(6,top+3,1,2,linen);}
+  }else if(npc.resident==='sweep'){
+   R(-5,top+2,10,2,linen);R(-3,top+1,6,1,linen);R(-7,top+3,3,2,trim);
+   R(-6,top+4,11,1,trim);R(-3,top+14,7,5,'#347591');
+   R(-3,top+14,7,1,'#79c8cc');R(-1,top+16,3,2,'#60a4ba');
+  }else if(npc.resident==='paint'){
+   R(-7,top+2,14,3,ink);R(-5,top+1,11,3,'#ac3558');R(-5,top+2,6,1,'#f87676');
+   R(-6,top+2,1,2,'#c55570');R(-4,top+4,9,1,trim);
+   R(-5,top,1,3,linen);R(-7,top-1,2,2,linen);
+  }else if(npc.resident==='skip'){
+   R(-5,top+3,11,2,trim);R(-6,top+3,3,1,linen);R(-8,top+4,3,2,trim);
+  }else if(npc.resident==='chase'||npc.resident==='fruit'||npc.resident==='shell'){
+   R(-6,top+3,3,3,trim);R(-5,top+4,1,1,linen);
+   R(-4,top+12,8,1,trim);R(-2,top+13,3,1,trim);
+  }else if(npc.resident==='crate'){
+   R(-6,top+4,12,2,trim);R(-8,top+5,3,2,trim);R(-5,top+4,5,1,linen);
+  }else{
+   R(-3,top+12,7,1,trim);R(0,top+13,2,2,trim);
+  }
+ }
  if(activity==='idle'||activity==='walk'||activity==='crate')return;
  if(activity==='market'){
   R(10,-6,8,5,'#705b42');R(11,-7,6,2,'#a8b4a3');R(14,-11,1,4,'#82664a');
@@ -135,6 +165,30 @@ export function paintTownActivity(g,npc,blit){
   R(9,tilt?-9:-12,3,3,'#6f9e9e');
   line(sign*16,tilt?-5:-9,sign*(tilt?10:21),tilt?9:-12,'#56838a');
   if(tilt){for(let i=0;i<4;i++){const v=11+i*4+phase%2;R(9-i,v,1,2,'#9ac5bf');}R(5,24,6,1,'#6a9c85');}
+ }else if(activity==='flowers'){
+  const v=phase<2?-9:-10;
+  R(9,v-5,3,9,'#315542');R(10,v-6,1,9,'#9ccb61');
+  R(6,v-3,9,2,'#57864b');R(8,v-1,5,3,'#f5d599');R(7,v,2,3,skin);
+  for(const [u,z,c] of [[6,-7,'#f66961'],[12,-7,'#f8a7c1'],[9,-10,'#ffd045']]){
+   R(u,v+z,4,2,c);R(u+1,v+z-1,2,4,c);R(u+1,v+z,2,1,'#fff8bb');
+  }
+ }else if(activity==='seedling'){
+  const v=phase<2?-7:-9;
+  R(6,v,9,2,'#773936');R(7,v+2,7,4,'#b8503b');R(8,v+2,2,4,'#e48456');
+  R(7,v,7,1,'#f7ac6c');R(10,v-6,1,6,'#265248');
+  R(7,v-5,3,2,'#277348');R(11,v-6,3,3,'#4d9948');R(12,v-6,2,1,'#c3e466');
+  R(5,v+1,3,2,skin);R(9,v-8,3,2,'#f87576');R(10,v-8,1,1,'#ffff97');
+ }else if(activity==='sweep'){
+  const dx=phase===1?14:phase===3?6:10;
+  line(sign*4,-17,sign*dx,1,'#633d38');line(sign*5,-17,sign*(dx+1),1,'#d9a35a');
+  R(6,-10,3,3,skin);R(dx-2,-1,6,3,'#764a33');R(dx-2,0,6,2,'#e6ae42');
+  R(dx-3,2,8,1,'#ae6f32');
+  if(phase===1){R(17,1,3,1,'#edce8f');R(19,-2,1,1,'#f5d599');}
+ }else if(activity==='sketch'){
+  R(3,-12,11,10,'#633a35');R(4,-11,9,8,'#fff0b9');
+  R(5,-10,4,2,'#66afb2');R(8,-8,2,3,'#66afb2');R(10,-6,2,1,'#66afb2');
+  R(3,-7,2,2,skin);line(sign*(9+phase),-7,sign*(12+phase),-12,'#56363b');
+  R(10+phase,-8,2,2,skin);
  }else if(activity==='tools'||activity==='saw'){
   if(activity==='tools'){R(9,-8,6,6,'#8b674b');R(10,-10,4,2,'#a9865a');R(12,-13,2,5,'#8e9f99');}
   else {const u=phase%2?10:8;R(7,-4,14,3,'#a77a4d');R(u,-11,3,5,'#8b613e');R(u+2,-8,8,2,'#a4b4ac');for(let i=0;i<4;i++)R(u+3+i*2,-6,1,1,'#778780');}

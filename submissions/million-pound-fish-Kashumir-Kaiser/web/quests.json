@@ -221,8 +221,8 @@
         "species": 6
       }
     ],
-    "coins": 65,
-    "materials": 4,
+    "coins": 95,
+    "materials": 6,
     "prerequisites": [
       5
     ],
@@ -255,8 +255,8 @@
         "label": "Land one Silver Taiji Koi without a failed check in Yin-Yang waters. Equivalent tide specimens count."
       }
     ],
-    "coins": 65,
-    "materials": 4,
+    "coins": 95,
+    "materials": 6,
     "prerequisites": [
       6
     ],
@@ -284,8 +284,8 @@
         "species": 11
       }
     ],
-    "coins": 65,
-    "materials": 4,
+    "coins": 95,
+    "materials": 6,
     "prerequisites": [
       7
     ],
@@ -317,8 +317,8 @@
         "species": 15
       }
     ],
-    "coins": 65,
-    "materials": 4,
+    "coins": 95,
+    "materials": 6,
     "prerequisites": [
       8
     ],
@@ -436,9 +436,9 @@
     "objectives": [
       {
         "kind": "technique",
-        "goal": 2,
+        "goal": 3,
         "skill": 9,
-        "label": "Successfully apply One Cast Opens Heaven's Gate in 2 completed local catches (as winner or qualifying invited helper)."
+        "label": "Successfully apply One Cast Opens Heaven's Gate in 3 completed local catches (as winner or qualifying invited helper)."
       },
       {
         "kind": "catch",
@@ -447,8 +447,8 @@
         "label": "Land 1 Emberfin Carp in local waters. Equivalent tide specimens count."
       }
     ],
-    "coins": 85,
-    "materials": 5,
+    "coins": 130,
+    "materials": 7,
     "parts": 2,
     "brief": "The gate is not opened by shouting its name. Put the final form into a real catch, then return with an Emberfin.",
     "complete": "Now the sea knows your stance. The Horned Dragon has begun to stir."
@@ -465,9 +465,9 @@
     "objectives": [
       {
         "kind": "technique",
-        "goal": 2,
+        "goal": 3,
         "skill": 10,
-        "label": "Successfully apply Twofold Taiji Ward in 2 completed local catches (as winner or qualifying invited helper)."
+        "label": "Successfully apply Twofold Taiji Ward in 3 completed local catches (as winner or qualifying invited helper)."
       },
       {
         "kind": "catch",
@@ -476,8 +476,8 @@
         "label": "Land 1 Silver Taiji Koi in local waters. Equivalent tide specimens count."
       }
     ],
-    "coins": 85,
-    "materials": 5,
+    "coins": 130,
+    "materials": 7,
     "parts": 2,
     "brief": "The ward is not a shortcut. Keep your breath steady while holding the two currents through real catches.",
     "complete": "The two currents move as one. You can now prepare for the Twin-Soul Koi."
@@ -494,9 +494,9 @@
     "objectives": [
       {
         "kind": "technique",
-        "goal": 2,
+        "goal": 3,
         "skill": 11,
-        "label": "Successfully apply Jade Fleet Harmony in 2 completed local catches (as winner or qualifying invited helper)."
+        "label": "Successfully apply Jade Fleet Harmony in 3 completed local catches (as winner or qualifying invited helper)."
       },
       {
         "kind": "harvest",
@@ -505,8 +505,8 @@
         "label": "Harvest 2 Lantern Ray at this island's market. Equivalent tide specimens count."
       }
     ],
-    "coins": 85,
-    "materials": 5,
+    "coins": 130,
+    "materials": 7,
     "parts": 2,
     "brief": "Our fleet succeeds when every angler pulls together. Test the formation on real catches, then stock the harbor with Lantern Rays.",
     "complete": "The harbor knows your rhythm. Even a lone angler can carry the spirit of a crew."
@@ -523,9 +523,9 @@
     "objectives": [
       {
         "kind": "technique",
-        "goal": 2,
+        "goal": 3,
         "skill": 12,
-        "label": "Successfully apply Heaven-Splitting Thunder in 2 completed local catches (as winner or qualifying invited helper)."
+        "label": "Successfully apply Heaven-Splitting Thunder in 3 completed local catches (as winner or qualifying invited helper)."
       },
       {
         "kind": "catch",
@@ -534,10 +534,10 @@
         "label": "Land 1 Thunderjaw Pike in local waters. Equivalent tide specimens count."
       }
     ],
-    "coins": 85,
-    "materials": 5,
+    "coins": 130,
+    "materials": 7,
     "parts": 2,
-    "brief": "The final technique rewards precision and punishes a mistake. Show me two successful uses, and bring in a Thunderjaw Pike.",
+    "brief": "The final technique rewards precision and punishes a mistake. Show me three successful uses, and bring in a Thunderjaw Pike.",
     "complete": "That was no lucky strike. Your final challenge is within reach."
   },
   {
@@ -559,15 +559,16 @@
       },
       {
         "kind": "catch",
-        "goal": 1,
+        "goal": 4,
         "species": 7,
-        "label": "Land 1 Crimson Hornfish in local waters. Equivalent tide specimens count."
+        "label": "Land a Crimson Hornfish for all 4 marks, or earn 1 mark per flawless local catch of 250 lb or more.",
+        "clean_alternative": 250
       }
     ],
-    "coins": 110,
-    "materials": 6,
+    "coins": 180,
+    "materials": 8,
     "parts": 3,
-    "brief": "Beyond the shoal lives a carp that breaks ordinary rods. Prepare a stronger rod and bring me a Crimson Hornfish as proof.",
+    "brief": "The Horned Dragon tests patience. Bring your tackle and four marks. A rare specimen earns all four at once.",
     "complete": "Take the Dragonhook challenge permit. When the great carp surfaces, your name may stand beside mine.",
     "permit": true
   },
@@ -590,16 +591,16 @@
       },
       {
         "kind": "catch",
-        "goal": 1,
+        "goal": 4,
         "species": 10,
-        "max_misses": 0,
-        "label": "Land 1 Moon Mirrorfish without a failed check in local waters. Equivalent tide specimens count."
+        "label": "Land a Moon Mirrorfish for all 4 marks, or earn 1 mark per flawless local catch of 250 lb or more.",
+        "clean_alternative": 250
       }
     ],
-    "coins": 110,
-    "materials": 6,
+    "coins": 180,
+    "materials": 8,
     "parts": 3,
-    "brief": "The Twin-Soul Koi is said to split its wake in two. Strengthen your line and demonstrate your control with a clean Moon Mirrorfish.",
+    "brief": "A still surface hides the Twin-Soul Koi. Bring your tackle and four marks. A rare specimen earns all four at once.",
     "complete": "Take the Yin-Yang challenge permit. Let the great koi discover that patience can outlast its strength.",
     "permit": true
   },
@@ -622,15 +623,16 @@
       },
       {
         "kind": "catch",
-        "goal": 1,
+        "goal": 4,
         "species": 13,
-        "label": "Land 1 Emerald Shellback in local waters. Equivalent tide specimens count."
+        "label": "Land an Emerald Shellback for all 4 marks, or earn 1 mark per flawless local catch of 250 lb or more.",
+        "clean_alternative": 250
       }
     ],
-    "coins": 110,
-    "materials": 6,
+    "coins": 180,
+    "materials": 8,
     "parts": 3,
-    "brief": "The Jadeback Guardian is stirring beneath the harbor. Prepare sound gear and bring proof that you can handle an Emerald Shellback.",
+    "brief": "The Guardian stirs beneath our hulls. Bring your tackle and four marks. A rare specimen earns all four at once.",
     "complete": "Take the Jade Current challenge permit. The Guardian will find that we do not stand alone.",
     "permit": true
   },
@@ -653,16 +655,16 @@
       },
       {
         "kind": "catch",
-        "goal": 1,
+        "goal": 4,
         "species": 16,
-        "min_score": 150,
-        "label": "Land 1 Stormcrest Shark with at least 150 contribution points in local waters. Equivalent tide specimens count."
+        "label": "Land a Stormcrest Shark for all 4 marks, or earn 1 mark per flawless local catch of 250 lb or more.",
+        "clean_alternative": 250
       }
     ],
-    "coins": 110,
-    "materials": 6,
+    "coins": 180,
+    "materials": 8,
     "parts": 3,
-    "brief": "A predator stronger than the Stormcrest Shark waits offshore. Bring me a worthy shark and gear capable of enduring the contest.",
+    "brief": "Thunderjaw is hunting again. Bring your tackle and four marks. A rare specimen earns all four at once.",
     "complete": "Take the Stormfang challenge permit. Let the Thunderjaw Shark judge the challenger.",
     "permit": true
   },
@@ -1202,8 +1204,7 @@
     "brief": "A final entry: two worthy catches, both clean, both with a strong score. No excuses.",
     "complete": "Your record stands. I will not pretend I can dismiss it. I entrust you with the Rival's Forbidden Record. Study it when your cultivation is ready.",
     "manual_reward": "Rival's Forbidden Record"
-  }
-,
+  },
   {
     "id": 45,
     "master": 1,

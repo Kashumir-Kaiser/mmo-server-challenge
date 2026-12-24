@@ -1,12 +1,13 @@
-// Small, household-scale life in Ternhaven. Every route and fixture is
+// Household animals across all five islands. Every route and fixture is
 // validated once against the actual map, then indexed in existing chunks.
-// Animals are visual-only: no simulation, interaction, loot or net traffic.
+// Pet responses are local. They never change collision, loot or network state.
 import {windAt} from './ambient-art.js';
+import {CENTRAL_ISLANDS,centralCell,centralBeach} from './central-islands.js';
 const TILE=32,SPAN=256,DAY=720000,TAU=Math.PI*2;
 const key=(x,y)=>y*400+x;
 const mod=(a,b)=>((a%b)+b)%b;
 const hash=(x,y)=>(Math.imul(x+17,374761393)^Math.imul(y+31,668265263))>>>0;
-const sizes={chicken:[7,10],cat:[12,9],dog:[17,12]};
+const sizes={chicken:[9,13],cat:[13,13],dog:[17,13]};
 const center=([x,y,u=16,v=16])=>({x:x*TILE+u,y:y*TILE+v});
 // The flocks stay in grassy backyards and avoid the planted fields. Cats
 // patrol behind cottages and beside sheds; dogs use quiet grassy lanes.
@@ -16,6 +17,9 @@ const flocks=[
  [[340,344],[341,344],[342,344]]
 ];
 const pets=[
+ // Old Tern’s companions keep short walks around the sign and the well.
+ ['cat',[[375,309,15,21],[376,309,10,18]],0,'Pippin'],
+ ['dog',[[379,308,18,20],[379,309,16,20]],1,'Biscuit'],
  ['cat',[[342,303,10,21],[343,303,20,18],[344,303,16,18]],0],
  ['cat',[[372,311,16,22],[373,311,14,15],[374,311,19,20]],1],
  ['cat',[[378,293,12,20],[379,293,19,20]],2],
@@ -47,9 +51,17 @@ function compile(points,kind,seed){
  const dawn=DAY*(.22+(seed%29)/1000),dusk=DAY*(.78+(seed%23)/1000);
  return {segments,length,dawn,dusk,cycles:Math.max(1,Math.floor((dusk-dawn)/length)),home:route[0]};
 }
-export function createDomesticPlan(town,rural,mask,beach,ridge,pier){
+export function createDomesticPlan(town,rural,mask,beach,ridge,pier,vegetation){
  const all=[],bins=new Map(),props=new Set(town.props.map(([x,y])=>key(x,y))),roads=new Set(town.roads.map(([x,y])=>key(x,y)));
- const safe=(x,y,kind)=>x>=0&&x<400&&y>=0&&y<400&&mask(x,y)===1&&!props.has(key(x,y))&&!rural.plotAt(x,y)&&!pier(x,y)&&!beach(x,y)&&!ridge(x,y)&&(kind==='dog'||!roads.has(key(x,y)));
+ const occupied=new Set(),spaced=new Set();
+ const reserved=new Set(town.actors.flatMap(a=>a.path.map(([x,y])=>key(x,y))));
+ for(const [x,y] of town.spawns)reserved.add(key(x,y));
+ const safe=(x,y,kind)=>{
+  if(x<0||x>=400||y<0||y>=400||reserved.has(key(x,y))||vegetation?.at(x,y).length||vegetation?.buildingAt?.(x,y))return false;
+  const c=centralCell(x,y);
+  if(c)return c.kind==='land'&&mask(x,y)===8&&!centralBeach(x,y)&&!c.plaza;
+  return mask(x,y)===1&&!props.has(key(x,y))&&!rural.plotAt(x,y)&&!pier(x,y)&&!beach(x,y)&&!ridge(x,y)&&(kind==='dog'||!roads.has(key(x,y)));
+ };
  function index(a,l,t,r,b){
   a.id=all.length;all.push(a);
   for(let cy=Math.max(0,Math.floor(t/SPAN));cy<=Math.min(49,Math.floor(b/SPAN));cy++)
@@ -57,10 +69,14 @@ export function createDomesticPlan(town,rural,mask,beach,ridge,pier){
     const k=cy*64+cx,list=bins.get(k)||[];list.push(a);bins.set(k,list);
    }
  }
- function animal(kind,points,variant,seed){
+ function animal(kind,points,variant,seed,name){
   if(points.length<2||points.some(([x,y,u=16,v=16])=>!safe(x,y,kind)||u<8||u>24||v<8||v>24))return;
   if(points.some(([x,y],i)=>i&&Math.abs(x-points[i-1][0])+Math.abs(y-points[i-1][1])>1))return;
-  const a={kind,points,variant,seed,...compile(points,kind,seed)},p=points.map(center),[w,h]=sizes[kind];
+  const [x,y]=points[0];
+  for(const [u,v] of points)occupied.add(key(u,v));
+  for(let i=-5;i<=5;i++)for(let j=-5;j<=5;j++)if(i*i+j*j<24)spaced.add(key(x+i,y+j));
+  const island=centralCell(x,y)?.island.id??0;
+  const a={kind,points,island,variant,seed,name,...compile(points,kind,seed)},p=points.map(center),[w,h]=sizes[kind];
   index(a,Math.min(...p.map(p=>p.x))-w,Math.min(...p.map(p=>p.y))-h,Math.max(...p.map(p=>p.x))+w,Math.max(...p.map(p=>p.y))+3);
  }
  for(let i=0;i<flocks.length;i++){
@@ -70,7 +86,49 @@ export function createDomesticPlan(town,rural,mask,beach,ridge,pier){
    animal('chicken',[[...c,u,v],[...c,24-u+8,Math.min(24,v+3)],[...d,u,24-v+8]],(i+j)%3,hash(c[0]+j,c[1]));
   }
  }
- for(const [kind,points,variant] of pets)animal(kind,points,variant,hash(points[0][0],points[0][1]));
+ for(const [kind,points,variant,name] of pets)animal(kind,points,variant,hash(points[0][0],points[0][1]),name);
+ // Populate the green spaces around existing cottages and market lanes,
+ // including the residential blocks on the four school islands.
+ const homes=new Set();
+ for(const [x,y,kind] of town.props)if(kind==='home'||kind==='cottage'||kind==='stall')homes.add(key(x,y));
+ for(const [x,y] of town.spawns)homes.add(key(x,y));
+ for(const dock of town.docks)homes.add(key(dock.start,dock.row));
+ for(const k of vegetation?.buildings?.keys()||[])homes.add(k);
+ for(const island of CENTRAL_ISLANDS){
+  for(const [u,v] of island.plots)homes.add(key(island.cx+u,island.cy+v));
+  homes.add(key(island.cx+island.edge-1,island.cy));
+ }
+ const lots=new Map();
+ for(const k of homes){
+  const cx=k%400,cy=Math.floor(k/400);
+  for(let j=-4;j<=4;j++)for(let i=-4;i<=4;i++){
+   if(i*i+j*j>17)continue;
+   const x=cx+i,y=cy+j;
+   if(!lots.has(key(x,y)))lots.set(key(x,y),{x,y,seed:hash(x+92,y+17)});
+  }
+ }
+ const directions=[[1,0],[0,1],[-1,0],[0,-1]];
+ for(const {x,y,seed} of [...lots.values()].sort((a,b)=>a.seed-b.seed)){
+  if(roads.has(key(x,y))||rural.marketAt(x,y)||vegetation?.walkAt?.(x,y)||spaced.has(key(x,y))||occupied.has(key(x,y)))continue;
+  if(vegetation?.at(x,y+1).length||vegetation?.buildingAt?.(x,y+1))continue;
+  const pick=(seed>>>12)%10,kind=pick<4?'cat':pick<8?'dog':'chicken';
+  if(!safe(x,y,kind))continue;
+  const route=[[x,y,11+seed%10,15+(seed>>>20)%7]];
+  for(let i=0;i<(kind==='chicken'?1:2);i++){
+   const [u,v]=route.at(-1);
+   const next=directions.map(([a,b])=>[u+a,v+b]).filter(([a,b])=>
+    safe(a,b,kind)&&!occupied.has(key(a,b))&&!route.some(([X,Y])=>X===a&&Y===b));
+   if(!next.length)break;
+   route.push([...next[(seed>>>(i*5))%next.length],12+(seed>>>10)%8,15+(seed>>>7)%7]);
+  }
+  if(route.length<2)continue;
+  animal(kind,route,(seed>>>22)%3,seed);
+  if(kind==='chicken'){
+   // A smaller chick pecks close to the hen in the same safe patch.
+   const [cx,cy]=route[1];
+   animal(kind,[[x,y,22,23],[x,y,11,21],[cx,cy,9,10]],3,seed+4271);
+  }
+ }
  for(const y of rural.yards){
   if(y.style!=='wash'&&y.style!=='fish')continue;
   // The posts are at the back of the actual work yard, not in a lane.
@@ -78,7 +136,7 @@ export function createDomesticPlan(town,rural,mask,beach,ridge,pier){
   const a={kind:y.style==='wash'?'laundry':'netrack',x:y.x*TILE+16,y:y.y*TILE+8,cx:y.x,cy:y.y,owner:y.owner,seed:y.seed,variant:y.seed%3};
   index(a,a.x-15,a.y-22,a.x+16,a.y+3);
  }
- return {all,bins};
+ return {all,bins,occupied};
 }
 // A daily schedule completes whole out-and-back loops; every animal is at
 // its own home before sunset. No teleport on a day/night boundary.
@@ -99,38 +157,82 @@ export function domesticItems(plan,cx,cy,seen,ox,oy,w,h,clock){
  }
  return out;
 }
-const chickenColors=[['#e5d9b9','#ad9271','#f6e9cc'],['#a7794e','#73553f','#d2a16d'],['#687575','#465758','#aab6aa']];
-const catColors=[['#c8945e','#8d634b','#e6bd87'],['#6e7776','#46575b','#b7c2b7'],['#e1d4b5','#958879','#f3e8d0']];
-const dogColors=[['#b18a5d','#785840','#d9bd8f'],['#ddd0b0','#80674e','#f2e7cb'],['#6e6255','#514940','#a79b87']];
+const chickenColors=[['#ffe9b4','#784339','#fffce6'],['#eb8e43','#6a3831','#ffd774'],['#6b7198','#34304e','#b5c4e0']];
+const catColors=[['#ed8b38','#673936','#fff0bf'],['#596683','#2a304d','#dfebef'],['#ffe5bd','#874d3c','#fffbe2']];
+const dogColors=[['#d68234','#61382b','#ffe7a7'],['#efc579','#754637','#fff9df'],['#6e5361','#3a2a41','#f4c083']];
 export function paintDomesticAnimal(g,a,p,x,y){
- const f=p.frame,dir=p.dir,walk=p.state==='walk',sleep=p.state==='sleep';
+ const f=p.frame,dir=p.dir,walk=p.state==='walk',sleep=p.state==='sleep',step=walk?f%2:0;
  const r=(u,v,w,h,c)=>{g.fillStyle=c;g.fillRect(x+(dir<0?-u-w:u),y+v,w,h);};
- const leg=(u,v,c)=>r(u,v,1,-v,c);
- if(a.kind==='chicken'){
-  const [base,dark,hi]=chickenColors[a.variant],peck=p.state==='peck'&&(f===1||f===2),neck=sleep?-5:peck?-4:-8;
-  if(!sleep){leg(-2,walk&&f%2?-1:-3,'#aa8050');leg(2,walk&&f%2?-3:-2,'#aa8050');}
-  r(-6,-6,3,3,dark);r(-7,-7,2,3,base);r(-4,-7,7,5,dark);r(-3,-7,6,4,base);r(-2,-6,4,2,hi);
-  r(2,neck,3,4,base);r(3,neck,2,1,hi);r(4,neck+1,1,1,'#574539');
-  if(!sleep){r(3,neck-1,2,1,'#b7654b');r(5,neck+2,2,1,'#d5ae60');}
-  else{r(2,-6,2,1,dark);r(1,-3,4,2,base);}
- }else if(a.kind==='cat'){
-  const [base,dark,hi]=catColors[a.variant];
-  if(sleep||p.state==='sit'){
-   r(-5,-4,9,4,dark);r(-4,-5,7,4,base);r(1,sleep?-6:-8,5,5,base);r(1,sleep?-6:-9,1,2,dark);r(5,sleep?-6:-9,1,2,dark);
-   r(-7,-2,4,1,hi);r(-8,-4+(f%2),1,3,dark);r(4,sleep?-4:-6,1,1,'#52604b');
-   if(!sleep)r(6,-5,1,1,hi);
-  }else{
-   r(-6,-6,11,4,dark);r(-5,-6,9,3,base);r(-3,-6,5,1,hi);r(4,-8,5,5,base);
-   r(4,-9,1,2,dark);r(8,-9,1,2,dark);r(7,-6,1,1,'#60794e');
-   leg(-5+(walk?f%2:0),-3,dark);leg(-2+(walk?(f+1)%2:0),-2,base);leg(3+(walk?(f+1)%2:0),-3,dark);leg(5,-2,base);
-   r(-9,-7+(f%2),4,1,dark);r(-10,-9+(f%2),2,3,base);
+ const eye=(u,v)=>{
+  if(p.state==='happy'){
+   r(u-1,v+2,1,1,'#292538');r(u,v+1,2,1,'#292538');r(u+2,v+2,1,1,'#292538');
+   r(u-1,v+3,2,1,'#ff8d79');return;
   }
+  r(u,v,2,sleep?1:3,'#2a2436');
+  if(!sleep)r(u+1,v,1,1,'#fffae7');
+ };
+ if(a.kind==='chicken'){
+  const peck=p.state==='peck'&&(f===1||f===2),head=sleep||peck?-7:-11+step;
+  if(a.variant===3){
+   // Newly hatched chick stays close to its hen.
+   r(-4,-6,8,5,'#a35a26');r(-3,-7,6,6,'#a35a26');r(-3,-6,6,4,'#ffcc41');
+   r(-5,-5,3,2,'#ffc43a');r(-2,-5,4,1,'#fff5b1');
+   r(1,-5,1,sleep?1:2,'#433038');r(3,-4,2,1,'#eb6526');
+   if(!sleep){r(-2-step,-2,1,2,'#ba5126');r(step,-2,1,2,'#ba5126');}
+   return;
+  }
+  const [base,dark,hi]=chickenColors[a.variant];
+  if(!sleep){r(-3+step,-3,2,3,'#b05427');r(1-step,-3,2,3,'#db762d');}
+  r(-8,-9,3,5,dark);r(-7,-8,4,4,base);r(-6,-8,10,6,dark);
+  r(-4,-9,6,8,dark);r(-5,-7,9,4,base);r(-4,-8,6,5,base);
+  r(-4,-7,5,3,hi);r(-3,-4,3,1,dark);
+  r(1,head,6,6,dark);r(2,head+1,4,5,hi);
+  if(!sleep){
+   r(2,head-1,4,2,'#dd4231');r(3,head-2,2,2,'#ef6241');
+   r(6,head+3,3,1,'#eb802c');r(6,head+4,2,1,'#ad4829');
+   r(5,head+5,1,2,'#dd4231');
+  }
+  r(4,head+2,1,sleep?1:2,'#352f39');
+ }else if(a.kind==='cat'){
+  const [fur,ink,cream]=catColors[a.variant];
+  const sit=!walk,head=sleep?-7:sit?-11:-10+step;
+  // Raised tail curls back toward the shoulder when the cat sits.
+  if(p.state==='happy'){
+   r(-8,-6,4,3,ink);r(-10,-10,3,7,ink);r(-9,-9,1,5,fur);
+   r(-10+f%2,-12,5,3,ink);r(-8+f%2,-11,3,2,cream);
+  }else if(sit){
+   r(-8,-3,9,3,ink);r(-10,-5+f%2,3,4,ink);r(-9,-3,8,2,fur);r(-10,-5+f%2,2,2,cream);
+  }else{
+   r(-10,-6,6,3,ink);r(-11,-10+f%2,3,6,ink);r(-10,-8+f%2,1,4,fur);r(-11,-11+f%2,3,2,cream);
+  }
+  r(-6,-7,12,6,ink);r(-5,-8,9,7,ink);r(-5,-7,9,5,fur);
+  r(-4,-7,1,3,ink);r(-1,-7,1,2,ink);r(-2,-4,8,2,cream);
+  r(-5+step,-3,3,3,ink);r(2-step,-3,3,3,ink);
+  r(-4+step,-2,2,2,cream);r(3-step,-2,2,2,cream);
+  r(1,head,9,7,ink);r(2,head+1,7,5,fur);
+  for(const u of [1,7]){
+   r(u,head-2,3,4,ink);r(u+1,head-1,1,2,'#f79075');
+  }
+  r(4,head+4,6,2,cream);r(8,head+4,2,1,'#bf5a56');
+  eye(6,head+1);r(2,head+5,1,1,cream);
  }else{
-  const [base,dark,hi]=dogColors[a.variant],sniff=p.state==='sniff'&&f%2,head=sleep?-5:sniff?-5:-10;
-  if(!sleep){leg(-7+(walk?f%2:0),-4,dark);leg(-3,-3,base);leg(3+(walk?(f+1)%2:0),-4,dark);leg(6,-3,base);}
-  r(-9,-8+(sleep?3:0),14,sleep?5:6,dark);r(-8,-8+(sleep?3:0),12,sleep?4:5,base);
-  r(-7,-7+(sleep?3:0),5,3,hi);r(4,head,7,6,base);r(4,head-1,2,5,dark);r(8,head+2,5,3,hi);r(12,head+2,2,2,'#4d4942');r(8,head+1,1,1,'#55473a');
-  if(!sleep){r(3,head+4,2,3,'#6a9188');r(-12,-9+f%3,4,2,dark);r(-13,-11+f%3,2,3,base);}
+  const [fur,ink,cream]=dogColors[a.variant];
+  const sniff=p.state==='sniff'&&f>=2,head=sleep?-7:sniff?-8:-11+step;
+  const body=sleep?-6:-8,tail=sleep?-4:-10+[0,1,3,1][f];
+  r(-12,tail+2,6,3,ink);r(-14,tail,4,4,ink);r(-13,tail+1,3,2,cream);
+  r(-9,body+1,15,6,ink);r(-7,body,12,6,ink);
+  r(-8,body+2,12,4,fur);r(-6,body+1,9,3,fur);r(-4,body+4,9,2,cream);
+  r(-7,body+2,4,1,cream);
+  if(!sleep){
+   for(const u of [-7+step,3-step]){
+    r(u,-4,3,4,ink);r(u+1,-3,2,3,cream);
+   }
+  }
+  r(2,body,3,6,'#008e94');r(3,body+4,2,2,'#ffeb68');
+  r(4,head,8,7,ink);r(5,head+1,6,5,fur);r(6,head+4,8,4,ink);r(7,head+4,6,3,cream);
+  r(10,head+1,1,4,cream);r(3,head-1,4,6,ink);r(4,head,2,4,'#a65b35');
+  r(12,head+4,3,2,'#302c39');eye(8,head+1);
+  if(!sleep&&!sniff)r(10,head+7,2,2,'#fb7666');
  }
 }
 // Laundry and netting have fixed poles and a deforming free lower edge.
@@ -139,10 +241,10 @@ export function paintDomesticFixture(g,a,x,y,now,light){
  const wind=windAt(now,a.x,a.y,light.weather?.wind??0),t=now*.005+a.seed%17;
  const r=(u,v,w,h,c)=>{g.fillStyle=c;g.fillRect(x+u,y+v,w,h);};
  const sag=u=>Math.round(2*Math.sin(Math.PI*(u+12)/24));
- for(const u of [-13,12]){r(u,-17,2,18,'#72563e');r(u,-16,1,16,'#bd9b69');r(u-1,0,4,1,'#88744f');}
- for(let u=-12;u<=12;u++)r(u,-16+sag(u),1,1,'#b5a07b');
+ for(const u of [-13,12]){r(u,-17,2,18,'#563a30');r(u,-16,1,16,'#c58c4b');r(u-1,0,4,1,'#875937');r(u-1,-16,4,1,'#ffcd77');}
+ for(let u=-12;u<=12;u++)r(u,-16+sag(u),1,1,'#6f503e');
  if(a.kind==='laundry'){
-  const colors=[['#e6dac0','#bcb59e'],['#96b5ab','#728d8b'],['#c38d78','#9d6c5d']]; 
+  const colors=[['#fff0cb','#cba98a'],['#74c7cc','#4f8599'],['#f48260','#b45243']];
   for(let i=0;i<3;i++){
    const u=-10+i*8,[base,shade]=colors[(a.variant+i)%3],top=-15+sag(u),h=i===1?7:10;
    r(u,top-1,1,2,'#8f6d4b');r(u+5,top-1,1,2,'#8f6d4b');
@@ -155,10 +257,13 @@ export function paintDomesticFixture(g,a,x,y,now,light){
  }else{
   // Loose diamond mesh and cork weights, clearly distinguishable from
   // cloth. The top rope is attached to both posts and cannot drift.
+  for(let u=-10;u<=10;u+=5){
+   r(u,-16+sag(u),3,3,'#a24930');r(u,-16+sag(u),2,1,'#fff2bb');
+  }
   for(let v=0;v<11;v++){
    const bend=Math.round(v/10*Math.sin(t-v*.35)*wind*2);
-   for(let u=-10;u<=10;u++)if(mod(u+v,4)===0||mod(u-v,4)===0)r(u+bend,-15+sag(u)+v,1,1,(u+v)%2?'#c1ac82':'#947b54');
-   if(v===10)for(let u=-10;u<=10;u+=5)r(u+bend,-15+sag(u)+v,2,2,'#af7652');
+   for(let u=-10;u<=10;u++)if(mod(u+v,4)===0||mod(u-v,4)===0)r(u+bend,-15+sag(u)+v,1,1,v%2?'#547971':'#657265');
+   if(v===10)for(let u=-10;u<=10;u+=5)r(u+bend,-15+sag(u)+v,2,2,'#b45831');
   }
  }
 }

@@ -3,7 +3,8 @@ import {nameplates} from './visibility.js';
 import {progressionReady} from './progression-gate.js';
 import { createWorldArt, CAST_MS } from "./art.js";
 import {createFrameDecoder,createTerrainMask} from "./wire.js";
-import { depthFishingName,depthFishingHint,depthZone,practiceReefAt } from './depth-ecology.js';
+import {expedition,expeditionLedger} from './expedition.js';
+import { LAIR_ZONE,depthFishingName,depthFishingHint,depthZone,practiceReefAt } from './depth-ecology.js';
 import { serverClock,conditionHint,conditionView } from './conditions-ui.js';
 import { ROAMERS,roamerBySpecies,roamerViews,roamerView,roamerNear,roamerGate,roamerTrackLabel,paintRoamerSighting } from './roamer-ui.js';
 import {FIELD_GROUNDS,migrationView,migrationLabel,fieldHint,fieldMarkers,paintField} from './field-ui.js';
@@ -14,7 +15,9 @@ import {BOSSES,bossById,bossNear,bossPosition,bossAvailability,bossPermitted,bos
 import { islandIdentity } from "./coastal-art.js";
 import { villagePlace } from "./village-ground.js";
 import { hatStyles, visualIndex, equipmentLook, paintGear, recordLayer, createFootprints } from "./character-art.js";
-import { paintIcons, positionCheck, sizeScene } from "./hud.js";
+import {titleHat} from "./title.js";
+import {sectionTabs} from "./section-tabs.js";
+import { paintIcons, paintFloat, positionCheck, sizeScene, frameSea } from "./hud.js";
 import { harborChart } from "./chart.js";
 import {createStarterGuide} from "./starter-guide.js";
 import { fieldPack } from "./pack.js";
@@ -64,7 +67,7 @@ import {createSkiffUI} from './skiff-ui.js';
 import {createSuppliesUI} from './supplies-ui.js';
 import {createSpiritUI} from './spirit-ui.js';
 import {createLegendaryUI} from './legendary-ui.js';
-import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,QUEST_CATEGORIES,categoryName,questStory,schoolSummary,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability,validTideContractRows,mergeQuestSnapshots} from './master-quest-ui.js';
+import {questsForMaster,questById,schoolProgress,schoolStatus,schoolMarker,schoolAction,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolHint,schoolReturn,journalInstructor,QUEST_CATEGORIES,categoryName,questStory,schoolSummary,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability,validTideContractRows,mergeQuestSnapshots} from './master-quest-ui.js';
 const $ = (id) => document.getElementById(id),
   ctx = $("sea").getContext("2d");
 const enc = new TextEncoder(),
@@ -99,11 +102,13 @@ const skillUI=createSkillUI($,(op,args)=>act(op,args));skillUI.reset();
 const advancedChecks=createAdvancedChecks($,()=>fight,()=>elapsed(),()=>log,()=>sent,submitCheck);advancedChecks.reset();
 const chart=harborChart($("minimap"),$("big-map"),localStorage),starterGuide=createStarterGuide(mask);
 paintIcons($);
+paintFloat($("cast").querySelector("canvas"));
 $("map-toggle").onclick=()=>{if(me&&!fight)showPanel(panel==="chart"?null:"chart");};
 $("zoom-in").onclick=()=>chart.zoom(.8);
 $("zoom-out").onclick=()=>chart.zoom(1.25);
 $("map-center").onclick=()=>{chart.recenter(x,y);setText("all-grounds","All grounds");mapAt=-Infinity;};
 function selectLedger(tab){ledgerTab=tab;
+  if(panel==="inventory")$("panel").scrollTop=0;
   if(panel==='inventory')$("inventory").querySelector('[data-ledger="'+tab+'"]')?.scrollIntoView({block:'nearest',inline:'nearest'});
   for(const name of ["creel","journal","appearance","quests","species","voyages","career"])$("ledger-"+name).hidden=name!==tab;for(const button of $("inventory").querySelectorAll("[data-ledger]"))button.setAttribute("aria-pressed",String(button.dataset.ledger===tab));if(tab==="quests")renderSchoolLedger();if(tab==="species"){speciesUI.render(inventory);speciesUI.updateTides(tick);recordsUI.open();}else recordsUI.close();if(tab==='voyages')voyageUI.open(tick);else voyageUI.close();if(tab==='career'){careerUI.open();prestigeUI.open();}else{careerUI.close();prestigeUI.close();}}
 for(const button of $("inventory").querySelectorAll("[data-ledger]"))button.onclick=()=>selectLedger(button.dataset.ledger);
@@ -151,6 +156,14 @@ function track(on){
   $('track-current').setAttribute('aria-pressed',String(on));
   setText('track-current',on?'Restore route':'Track frenzy');
 }
+for(const island of CENTRAL_ISLANDS)$("course").add(new Option(island.name+" · Ferry",String(island.id)));
+const trenchRoute=new Option("Leviathan Trench · Dive","trench");
+trenchRoute.disabled=true;
+$("course").add(trenchRoute);
+$("course").onchange=()=>{
+  if($("course").value!=="")huntTrack.value=fieldTrack.value=surveyTrack.value="0";
+  track(false);
+};
 $('track-current').onclick=()=>track(!tracking);
 $('all-grounds').onclick=()=>{setText('all-grounds',chart.overview()?'Previous view':'All grounds');mapAt=-Infinity;};
 $('more-actions').onclick=()=>{
@@ -168,6 +181,25 @@ function ferryOrigin(){
 }
 function atCaptain(){return ferryOrigin()!==null;}
 let ferryPending=null,ferryRide=null,ferryFinish=null,lastFerryOrigin=null,activeMaster=null,activeQuestId=null,masterPending=null,questRefreshAt=-Infinity,schoolLedgerStamp="",supplyPending=null;
+// Jump within the single crew panel so incoming invitations, live trade
+// details and chat keep their current state while the player browses.
+function crewJump(id){
+  const target=$(id),panel=$("panel");
+  if(!target)return;
+  if(target.tagName==="DETAILS")target.open=true;
+  const top=target.getBoundingClientRect().top-$("crew-nav").getBoundingClientRect().bottom;
+  panel.scrollTop+=top-8;
+}
+new ResizeObserver(([entry])=>{
+  if(!$("social").hidden)$("crew-nav").style.setProperty("--crew-header",entry.target.offsetHeight+"px");
+}).observe($("panel").querySelector("header"));
+$("crew-nav").addEventListener("click",event=>{
+  if(event.target.dataset.target)crewJump(event.target.dataset.target);
+});
+$("crew-more").onchange=event=>{
+  if(event.target.value)crewJump(event.target.value);
+  event.target.value="";
+};
 function showPanel(id){
   if(id==="dev-panel"&&!devMode)return;
   if(panel==='shop'&&id!=='shop'){associationUI.close();villageUI.close();festivalUI.close();tournamentUI.close();starterUI.close();marketUI.close();}
@@ -177,10 +209,12 @@ function showPanel(id){
   if(panel==='master-chat'&&id!=='master-chat')legendaryUI.close();
   if(panel==='skills'&&id!=='skills')masteryCollectionsUI.close();
   if(panel==='social'&&id!=='social'){partyUI.close();guildUI.close();encounterUI.close();chatUI.close();duelUI.close();rankingUI.close();contractUI.close();tradeUI.close();safetyUI.close();}
+  if(id!==panel)$("panel").scrollTop=0;
   panel=id;
   $("panel").hidden=!id;
   for(const name of ["inventory","shop","social","chart","head-chat","skills","ferry","master-chat","dev-panel","inn-chat","specialist-chat"])$(name).hidden=name!==id;
   if(!id){document.activeElement?.blur();return;}
+  $("catch-result").hidden=true;
   closeTalk();keys.clear();move();
   $("panel").dataset.panel=id;
   if(id==="skills"){$("skill-timer-note").hidden=!fight;skillUI.renderTree();crewUI.guide();masteryCollectionsUI.open(inventory,progressionUI.record(),Boolean(me)&&progressionReady(inventory)&&!fight); }
@@ -191,24 +225,42 @@ function showPanel(id){
   if(id==="inn-chat"){const inn=innNear(x,y,layer);if(!inn){showPanel(null);return;}art.npcPortrait($("inn-portrait"),2,0);tavernUI.open(inn,inventory,tick);}
   if(id==="specialist-chat"){const d=specialistNear(x,y,layer);if(!d){showPanel(null);return;}art.npcPortrait($("specialist-portrait"),d.job,0);specialistUI.open(d,inventory,tick);}
   if(id==="dev-panel")renderDev();
-  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Chat, parties & nearby anglers",chart:"Harbor chart","head-chat":layer===1?"Fleet guide":"Village head",skills:"Skill tree",ferry:"Inter-island ferry","inn-chat":"Inn & travelers’ board","specialist-chat":"Specialist workshop","master-chat":activeMaster?.name??"Fishing master","dev-panel":"Local testing tools"}[id];
+  $("panel-title").textContent={inventory:"Angler’s ledger",shop:"Market & workshop",social:"Crew & chat",chart:"Harbor chart","head-chat":layer===1?"Fleet guide":"Village head",skills:"Skill tree",ferry:"Inter-island ferry","inn-chat":"Inn & travelers’ board","specialist-chat":"Specialist workshop","master-chat":activeMaster?.name??"Fishing master","dev-panel":"Local testing tools"}[id];
   if(id==="inventory"){selectLedger("creel");act("bag",{page:0});const slot=$("inventory").querySelector('[data-slot="0"]');if(slot){slot.focus({preventScroll:true});return;}}
   if(id==="chart"){setText("all-grounds","All grounds");chart.recenter(x,y);mapAt=-Infinity;}
   if(id==="head-chat"){headMenu();($("quest-choice").disabled?$("help-choice"):$("quest-choice")).focus({preventScroll:true});return;}
+  if(id==="social"){
+    if($("invite").childElementCount)crewJump("nearby-title");
+    else if(!$("party-invitation").hidden)crewJump("crew-party");
+    else if(!$("guild-invitation").hidden)crewJump("crew-guild");
+    else if(!$("duel-offer").hidden)crewJump("crew-duels");
+    else if(!$("trade-invite-actions").hidden||!$("trade-active").hidden)crewJump("trade-details");
+  }
   $("close").focus({preventScroll:true});
 }
 function headMenu(){
   if(layer===1){
-    setText("head-identity","Ternhaven · Fleet guide");
-    setText("head-local-guide","Radio open · Stop to accept or report a catch. Skiffs launch and land automatically.");
+    setText("head-identity","Ternhaven · Fleet radio");
+    setText("guide-name","Old Tern");
+    setText("head-local-guide","Sail straight onto a beach to go ashore. Your skiff launches when you walk back into the water.");
     questUI.open();return;
   }
   const local=STARTER_ECONOMIES[starterVillageAt(x,y,layer,'head')];
-  $("head-identity").textContent=(local?.head??'Village head')+' · Village head';
+  setText("head-identity","Village head");
+  setText("guide-name",local?.head??"Old Tern");
   $("head-local-guide").textContent=local?local.name+' · '+local.guide:'Your skiff is ready. Visit the village head for the first-catch tutorial.';
   questUI.open();
 }
-$("quest-choice").onclick=()=>questUI.click();
+function guideAction(){
+  const cast=inventory?.quest==="active"&&castStatus()==="ready";
+  if(inventory?.quest==="active"||inventory?.quest==="complete"){
+    showPanel(null);
+    if(cast)startCast();
+  }else questUI.click();
+}
+$("quest-choice").onclick=()=>guideAction();
+$("call-guide").onclick=()=>{if(questReachable())showPanel("head-chat");};
+$("scrim").onclick=()=>showPanel(null);
 $("help-choice").onclick=()=>{
   $("head-speech").textContent="Walk with WASD or arrows. E talks or reads a sign. Space casts or strikes. Use 1–9 to recall memory patterns, drag matching knotwork dots and tap rhythm circles as their rings close. I opens your pack, M for your chart, K for the skill tree. During fishing, Q/R/F/T prepare equipped techniques before submitting a check. Esc closes a panel or leaves the line. On touch, use the on-screen controls.";
 };
@@ -294,7 +346,9 @@ function moveVector(dx,dy){
     v.setFloat32(8, dy, true);
   });
 }
+let noticeUntil=0;
 const note = (t) => {
+  noticeUntil=performance.now()+5200;
   $("notice").textContent = t;
 };
 function connect() {
@@ -332,11 +386,13 @@ function connect() {
     $("login").hidden = false;
     $("enter-harbor").disabled = false;
     $("enter-harbor").textContent = "Set sail ↵";
-    note("Reconnect to recover your creel.");
+    $("connect-error").hidden=false;
+    setText("connect-error","Connection lost. Set sail again to reconnect.");
   };
 }
 $("login").onsubmit = (e) => {
   e.preventDefault();
+  $("connect-error").hidden=true;
   $("enter-harbor").disabled = true;
   $("enter-harbor").textContent = "Setting sail…";
   connect();
@@ -354,6 +410,7 @@ function read(op, v) {
       x = f(8);
       y = f(12);layer=travelAt(x,y);
       $("login").hidden = true;
+      noticeUntil=0;
       document.activeElement?.blur();
       $("connection").textContent = "● Online";
       act("resume", { token: localStorage.getItem("mpf-token") });
@@ -430,10 +487,11 @@ function finish() {
   crewUI.reset();contractUI.finish();fishingUI.finish();combatUI.reset();suppliesUI.begin(null);skillUI.setFishing(false);advancedChecks.reset();
   if(panel==="skills"||panel==="social")showPanel(null);
   $("scene").classList.remove("fighting");
+  frameSea($("sea"));
   $("check").hidden = true;
   $("standings").hidden = true;
   $("activity").textContent = "Ready to cast";
-  $("cast").textContent = "Cast a line";
+  $("cast-label").textContent = "Cast a line";
 }
 function game(m) {
   if(m.type==="dev_mode"){
@@ -512,6 +570,8 @@ function game(m) {
   if(m.type==='tide_contracts')tideContractRows=validTideContractRows(m.rows)?m.rows:null;
   if (m.type === "inventory") {
     m.school_quests=mergeQuestSnapshots(m.school_quests,tideContractRows);tideContractRows=null;
+    trenchRoute.disabled=!m.deep;
+    if(!m.deep&&$("course").value==="trench")$("course").value="";
     inventory=m;tackleUI.summary(m);suppliesUI.receiveInventory(m);skiffUI.receiveInventory(m);
     if(devMode)renderDev();
     if(ferryFinish&&m.ferry_ticket==null){ferryFinish=null;}
@@ -523,6 +583,8 @@ function game(m) {
     if(supplyPending&&m.supply_orders>supplyPending.order){supplyPending=null;$("guest-supply-feedback").textContent='Supply pack received.';}
     skillUI.receiveInventory(m);if(panel==='skills')skillUI.renderTree();
     questUI.receive(m.quest);
+    setText("purse",m.cash.toLocaleString()+(m.cash===1?" coin":" coins"));
+
     if(panel==='inventory'&&ledgerTab==='quests')renderSchoolLedger();
     if(panel==='inventory'&&ledgerTab==='species')speciesUI.render(m);
     if(panel==='master-chat'){
@@ -531,6 +593,8 @@ function game(m) {
         const claimed=p.cycle!==masterPending.cycle;
         masterPending=null;
         $("master-quest-feedback").textContent=claimed?'Reward received. Your training is recorded.':'Quest accepted. Check each objective below.';
+        // Reopen Quests on the instructor the player just spoke to.
+        if(activeMaster)$("quest-masters").dataset.selected=String(NPCS.findIndex(m=>m.id===activeMaster.id));
         if(claimed&&activeMaster){activeQuestId=schoolFocus(inventory,activeMaster,tick)?.id??activeQuestId;refreshMasterOptions();}
       }
       renderMasterProgress();
@@ -552,16 +616,22 @@ function game(m) {
     }
     $("cash").textContent = m.cash.toLocaleString();
     $("mat").textContent = m.material.toLocaleString();
+    for(const prefix of ["","shop-"]){
+      $(prefix+"mat").nextElementSibling.textContent=m.material===1?"material":"materials";
+      $(prefix+"cash").nextElementSibling.textContent=m.cash===1?"coin":"coins";
+    }
     $("catchCount").textContent = m.count.toLocaleString();
     $("gear").textContent =
       "Blank " + (m.blank + 1) + " · Line " + (m.line + 1);
     updateGearArt();
     $("claim").hidden = !m.finish;
+    setText("blank-level","Level "+(m.blank+1));
+    setText("line-level","Level "+(m.line+1));
     $("goal").textContent = m.finish
       ? "Commission underway. Claim it after five seconds."
       : !progressionReady(m)
-        ? "Cast here for your first catch. E calls the fleet guide. Your skiff handles the shore."
-        : m.deep?"Diving unlocked. Explore four depth zones; the million-pound Leviathan inhabits the central lair.":"Improve your first blank to unlock diving in the Leviathan Trench.";
+        ? "Talk to the village head with E. Fish at a pier and report your catch."
+        : m.deep?"Train at island schools. Check I → Quests for your next depth.":"Improve the blank for your first dive. Train at a school to fish the trench.";
   }
   if (m.type === "notice") {
     if(devMode&&m.text.startsWith("Dev:")){
@@ -627,7 +697,7 @@ function game(m) {
     $("standings").hidden = false;
     $("invite").replaceChildren();
     $("activity").textContent=encounterPresentation(m).activity+(m.duel?"":" · "+MODES[fightMode(m)].name);
-    $("cast").textContent = "Leave line";
+    $("cast-label").textContent = "Leave line";
     $("scores").replaceChildren(
       ...[...m.members]
         .sort((a, b) => b[2] - a[2])
@@ -716,6 +786,24 @@ for (let i = 0; i < 9; i++) {
   };
   $("pads").append(b);
 }
+// Recompute only on a changed inventory, cultivation or catch snapshot.
+const journey=document.createElement('details');
+journey.className='record-section';journey.id='journey';
+$('first-quest').after(journey);
+let lastGear,lastRecord,lastDiscovery,run;
+function voyageProgress(){
+  const p=progressionUI.record(),extra=speciesUI.discoveries();
+  if(!run||lastGear!==inventory||lastRecord!==p||lastDiscovery!==extra){
+    lastGear=inventory;lastRecord=p;lastDiscovery=extra;
+    run=expedition(inventory,p,extra);
+    expeditionLedger(journey,run);
+  }
+  return run;
+}
+function stageHere(){
+  if(layer!==2||practiceReefAt(x,y))return null;
+  return voyageProgress().stages[depthZone(x,y)]??null;
+}
 function castStatus(){
   const moving=!!ferryRide||Number(keys.has("d"))!==Number(keys.has("a"))||Number(keys.has("s"))!==Number(keys.has("w"));
   return castAvailability(x,y,layer,moving);
@@ -726,6 +814,8 @@ function startCast(bossId=0,hunt=null,ascended=false){
   if(castRequest.pending())return;
   const status=castStatus();
   if(status!=="ready"){note(castNotice[status]);return;}
+  const locked=stageHere()?.needs[0];
+  if(locked){note(locked+' · I → Quests');return;}
   if(bossId){const b=bossNear(x,y,layer);if(b?.id!==bossId||!(ascended?ascendedAvailability(inventory,b,tick,progressionUI.record(),legendaryUI.titleMask()):bossAvailability(inventory,b,tick)).ready)return;}
   if(hunt){const s=roamerNear(x,y,layer,tick);if(s?.hunt.species!==hunt.hunt.species||s.window!==hunt.window||!roamerGate(s.hunt,inventory,progressionUI.record()).ready)return;}
   const command=ascended?{op:'cast_ascended',args:{boss:bossId,mode:encounterUI.mode()}}:castCommand(encounterUI.mode(),bossId,hunt);if(!command)return;
@@ -737,11 +827,12 @@ function startCast(bossId=0,hunt=null,ascended=false){
 }
 function updateCastControls(){
   const button=$("cast"),status=castStatus(),pending=castRequest.pending();
-  const disabled=!me||(!fight&&(pending||status!=="ready"));
-  const label=fight?"Leave line":pending?"Casting…":status==="location"?"Find shore or pier":status==="moving"?"Stop to cast":"Cast a line";
+  const gateHint=stageHere()?.needs[0];
+  const disabled=!me||(!fight&&(pending||status!=="ready"||!!gateHint));
+  const label=fight?"Leave line":gateHint?"Depth locked":pending?"Casting…":status==="location"?"Find shore or pier":status==="moving"?"Stop to cast":"Cast a line";
   if(button.disabled!==disabled)button.disabled=disabled;
-  if(button.textContent!==label)button.textContent=label;
-  button.title=fight?"Leave the current line":pending?"Awaiting server confirmation":castNotice[status]||"Cast a line (Space)";
+  setText("cast-label",label);
+  button.title=fight?"Leave the current line":gateHint?gateHint:pending?"Awaiting server confirmation":castNotice[status]||"Cast a line (Space)";
   const challenge=$("boss-challenge"),b=bossNear(x,y,layer),gate=bossAvailability(inventory,b,tick,status!=="ready");
   challenge.hidden=!b||!!fight;challenge.disabled=!me||pending||!!fight||!gate.ready;
   if(b){const name=gate.seconds?"Challenge · "+gate.seconds+"s":bossPermitted(inventory,b)?"Challenge boss":"Boss permit required";if(challenge.textContent!==name)challenge.textContent=name;challenge.title=b.name+" · "+gate.reason;}
@@ -752,8 +843,48 @@ function updateCastControls(){
   huntButton.hidden=!s||!!fight;huntButton.disabled=!me||pending||!!fight||status!=="ready"||!huntGate.ready;
   if(s){const name=huntGate.ready?"Hunt giant fish":huntGate.reason;if(huntButton.textContent!==name)huntButton.textContent=name;huntButton.title=s.hunt.name+" · "+huntGate.reason;}
   if(!fight){
-    const activity=ferryRide?"Ferry to "+ferryName(ferryRide.destination):pending?"Line sent · waiting for confirmation":status==="ready"?"Ready to cast · "+MODES[encounterUI.mode()].name+" (P to change)":status==="moving"?"Stop moving to cast":"Explore the island · fish from shore, piers or boats";
-    if($("activity").textContent!==activity)$("activity").textContent=activity;
+    const ready=status==="ready",quest=inventory?.quest,guide=guideAvailable()||atVillageHead(x,y,layer);
+    const hasCatch=quest==="ready"||quest==="available"&&inventory?.count>0;
+    const first=hasCatch?"Report your catch":quest==="active"?"Land your first fish":"Your first fish";
+    const offer=hasCatch?"Talk to the guide to claim your reward.":quest==="active"?"Complete each fishing check, then report back." :layer===0?(guide?"Press E to meet the village head.":"Follow the compass to the village head."):"Cast here or talk to the guide for a quest.";
+    const title=ferryRide?"Ferry to "+ferryName(ferryRide.destination):pending?"Casting…":status==="moving"?"Stop to cast":ready?"Ready to cast · "+MODES[encounterUI.mode()].name:"Explore the island";
+    let tip=ready?"Open Crew to choose who can join your line.":status==="moving"?"Steer with WASD or the arrow keys.":"Fish from the shore, a pier or a skiff.";
+    if(quest==="complete"&&!ferryRide&&!pending){
+      const island=layer===3?centralAt(x,y):layer===1?centralWaterRegion(x,y):null;
+      const training=island&&inventory.deep?schoolHint(inventory,island.id):'';
+      if(layer===2&&!practiceReefAt(x,y)){
+        const stage=stageHere();
+        tip=gateHint?gateHint+" · I → Quests":depthZone(x,y)===LAIR_ZONE?"Keep 20 endurance after the final Reel.":stage?.done?"Charted. Swim deeper or cast again.":stage?.task??tip;
+      }else if(layer===1&&inventory.deep&&depthZone(x,y)!==null){
+        tip=voyageProgress().stages[0].needs[0]??"Dive here to fish below the surface.";
+      }else if(!inventory.deep){
+        tip="Use your material at Market → Rod to improve your blank.";
+      }else if(layer===3&&atShop()){
+        tip="Sell fish for coins or harvest them for upgrade materials.";
+      }else if(b){
+        tip=gate.ready?'Choose Challenge boss to face '+b.name+'.':gate.seconds?'Guardian returns in '+gate.seconds+'s.':gate.reason;
+      }else if(island&&bossPermitted(inventory,bossById(island.id))&&!bossCleared(inventory,bossById(island.id))){
+        tip='Follow the compass to challenge '+bossById(island.id).name+'.';
+      }else if(training){
+        tip=training;
+      }else if(layer===0||layer===1){
+        const next=voyageProgress().next;
+        tip=next?.needs[0]?next.needs[0]+" · I → Quests":next?.task??tip;
+      }
+    }
+    const tutorial=(guide||layer===0)&&quest&&quest!=="complete"&&!pending;
+    $("guide-icon").hidden=!tutorial;
+    setText("activity",tutorial?first:gateHint?"Locked · "+stageHere().name:title);
+    if(performance.now()>=noticeUntil)setText("notice",tutorial?offer:tip);
+    if(panel==="head-chat"&&!$("quest-choice").disabled){
+      if(quest==="active")setText("quest-action",ready?"Cast a line  ·  Space":"Back to the island");
+      if(quest==="complete")setText("quest-action",layer===1?"Back to the water":"Goodbye");
+    }
+    if(panel==="inventory"&&ledgerTab==="quests"){
+      $("first-quest").hidden=quest==="complete";
+      $("call-guide").hidden=!guide;
+      setText("first-objective",guide?offer:"Visit a village head or call Old Tern from your skiff.");
+    }
   }
 }
 $("cast").onclick = ()=>startCast();
@@ -764,9 +895,16 @@ const huntTrack=$("roamer-track");
 for(const h of ROAMERS){const option=document.createElement("option");option.value=String(h.species);option.textContent=h.name;huntTrack.append(option);}
 const fieldTrack=$("field-track"),surveyTrack=$("survey-track");
 for(const g of FIELD_GROUNDS){const option=document.createElement('option');option.value=String(g.region);option.textContent=CENTRAL_ISLANDS[g.region-1].short+' migrating shoal';fieldTrack.append(option);}
-huntTrack.onchange=()=>{if(huntTrack.value!=='0'){fieldTrack.value='0';surveyTrack.value='0';}mapAt=-Infinity;};
-fieldTrack.onchange=()=>{if(fieldTrack.value!=='0'){huntTrack.value='0';surveyTrack.value='0';}mapAt=-Infinity;};
-surveyTrack.onchange=()=>{if(surveyTrack.value!=='0'){huntTrack.value='0';fieldTrack.value='0';}mapAt=-Infinity;};
+for(const control of [huntTrack,fieldTrack,surveyTrack]){
+  control.onchange=()=>{
+    if(control.value!=="0"){
+      for(const other of [huntTrack,fieldTrack,surveyTrack])if(other!==control)other.value="0";
+      $("course").value="";
+      track(false);
+    }
+    mapAt=-Infinity;
+  };
+}
 $("boat").onclick = () => {
   if(ferryRide)return;
   if(!me||fight)return;
@@ -782,13 +920,14 @@ const direction = (k) =>
 for (const event of ["keydown", "keyup"])
   window.addEventListener(event, (e) => {
     if(!me)return;
-    if(['chat-input','trade-coins','trade-materials'].includes(e.target.id)){
+    if(e.target.tagName==="INPUT"){
       // Text entry must never trigger movement, casting, skills or panel hotkeys.
       if(e.key==='Escape'&&event==='keydown'&&!e.repeat){e.preventDefault();showPanel(null);return;}
       if(e.key!=='Tab'||event!=='keydown')return;
-    }else if(e.target.tagName==='INPUT')return;
+    }
     const k = direction(e.key.toLowerCase());
     const press=event==="keydown"&&!e.repeat;
+    if(e.target.tagName==="SELECT"&&k!=="escape"&&k!=="tab"&&k!=="f2")return;
     if(press&&k==="f2"&&devMode&&!fight){e.preventDefault();showPanel(panel==="dev-panel"?null:"dev-panel");return;}
     if(k==="escape"&&press){e.preventDefault();if(panel)showPanel(null);else if(fight)act("leave");else if(ferryRide)pauseFerry("Crossing paused.");else closeTalk();return;}
     if(press&&(k==="p"||k==="k"||(!fight&&(k==="i"||k==="m")))){
@@ -798,7 +937,7 @@ for (const event of ["keydown", "keyup"])
     }
     if(panel){
       if(e.key==="Tab"&&event==="keydown"){
-        const options=[...$("panel").querySelectorAll("button:not(:disabled),select:not(:disabled),#chat-input:not(:disabled),#trade-coins:not(:disabled),#trade-materials:not(:disabled)")].filter(b=>b.offsetWidth);
+        const options=[...$("panel").querySelectorAll("button:not(:disabled),select:not(:disabled),input:not(:disabled),summary")].filter(b=>b.offsetWidth);
         const idx=options.indexOf(document.activeElement);
         e.preventDefault();options[(idx+(e.shiftKey?-1:1)+options.length)%options.length]?.focus();
       }
@@ -810,7 +949,10 @@ for (const event of ["keydown", "keyup"])
         if(k==="-")chart.zoom(1.25);
       }
       if(press&&panel==="head-chat"){
-        const choices=[$("quest-choice"),$("help-choice"),$("bye-choice")].filter(b=>!b.disabled);
+        if(k===" "&&inventory?.quest==="active"&&castStatus()==="ready"){
+          e.preventDefault();guideAction();return;
+        }
+        const choices=[$("quest-choice"),$("help-choice"),$("bye-choice")].filter(b=>!b.disabled&&!b.hidden);
         if(k==="w"||k==="s"){e.preventDefault();const i=choices.indexOf(document.activeElement);choices[(i+(k==="w"?choices.length-1:1)+choices.length)%choices.length]?.focus();}
         if(k==="e"&&choices.includes(document.activeElement)){e.preventDefault();document.activeElement.click();}
       }
@@ -956,7 +1098,9 @@ const progressionUI=createProgressionUI($,act);progressionUI.reset();
 const questUI=createQuestUI($,act,questReachable,()=>performance.now());
 questUI.reset();
 const journalPlace=()=>layer===2?(practiceReefAt(x,y)?depthFishingName(x,y):ABYSS_NAME+" · "+depthFishingName(x,y)):layer===1?abyssCell(Math.floor(x/25),Math.floor(y/25))?ABYSS_NAME:centralWaterRegion(x,y)?.name??"Open water":layer===3?(centralAt(x,y)?.name??"Central islands"):ISLAND_NAME+" · "+villagePlace(Math.floor(x/25),Math.floor(y/25),islandIdentity(district().ix,district().iy).name);
-harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);art.npcPortrait($("ferry-portrait"),3,0);
+harborUI.renderJournal();art.npcPortrait($("merchant-portrait"),0,1);art.npcPortrait($("smith-portrait"),1,0);art.npcPortrait($("head-portrait"),4,0);
+for(const id of ["guide-icon","guide-portrait"])art.npcPortrait($(id),4,0);
+art.npcPortrait($("ferry-portrait"),3,0);
 let visualLanding = null, visualFight = null;
 const castRequest=createCastRequest();
 const footprints=createFootprints();
@@ -970,19 +1114,46 @@ function updateGearArt(){
   $('shop-gear-material').textContent=$('gear-material').textContent;
 }
 function updateHat(){
+  titleHat(hatStyles[hat]);
   for(const id of ['login-hats','inventory-hats']){
     for(const button of $(id).querySelectorAll('button'))button.setAttribute('aria-pressed',String(Number(button.dataset.hat)===hat));
   }
-  art.anglerPortrait($('login-portrait'),hat);art.anglerPortrait($('inventory-portrait'),hat);
+  art.anglerPortrait($('helm-portrait'),hat);art.anglerPortrait($('login-portrait'),hat);art.anglerPortrait($('inventory-portrait'),hat);
 }
 for(const id of ['login-hats','inventory-hats']){
-  hatStyles.forEach((style,i)=>{const b=document.createElement('button');b.type='button';b.dataset.hat=i;b.title=style.name;b.setAttribute('aria-label',style.name);b.style.setProperty('--hat-color',style.color);b.onclick=()=>{hat=i;try{localStorage.setItem('mpf-hat',String(i));}catch{}updateHat();};$(id).append(b);});
+  hatStyles.forEach((style,i)=>{const b=document.createElement('button');b.type='button';b.dataset.hat=i;b.title=style.name;b.setAttribute('aria-label',style.name);b.style.setProperty('--hat-color',style.color);b.onclick=()=>{hat=i;try{localStorage.setItem('mpf-hat',String(i));}catch{}updateHat();if(id==='login-hats')$('enter-harbor').focus({preventScroll:true});};$(id).append(b);});
 }
 updateHat();updateGearArt();
 const dialogue=$("npc-dialogue"), talkButton=$("talk");
 let talking=null,lastBubblePosition="";
 function closeTalk(){
+  if(talking)art.converse(null);
   talking=null;lastBubblePosition="";dialogue.hidden=true;
+}
+// Local voices can point an angler to the next landmark without opening
+// a quest, moving the player or sending any service request.
+function conversation(npc){
+  const lines=[...npc.character.lines],quest=inventory?.quest;
+  const neighbor={
+    Holly:"Pippin likes the grass just below the sign near Old Tern. Give her a scratch for me!",
+    Otto:"Biscuit guards the well beside Old Tern’s house. He’ll wag for a scratch behind the ears.",
+    Iris:"If you’re looking for the village head, follow the short path south from the green.",
+    Sage:"Ready to cast? Follow the lane east past Maris and step onto the boards.",
+    Rue:"Maris buys fish at the pier. Save any you’ve promised to the village cooks.",
+    Nell:"Orin can take you to any of the four schools once you have a skiff.",
+    Kai:"For your first cast, stand still on the fishing pier and press Space.",
+    Poppy:"Old Tern is just below the green. Look for the little gold badge.",
+    Finn:"I’ve been teaching Biscuit to fetch. He’s very good at keeping the ball."
+  }[npc.character.name];
+  if(neighbor)lines.splice(1,0,neighbor);
+  else if(npc.resident==='fish'&&quest==='ready')lines.push("Your first catch! Show it to a village head to collect your reward.");
+  else if(npc.resident==='retired'&&quest==='complete')lines.push("Ready for a longer voyage? Find the captain at the end of the pier.");
+  else if(npc.resident==='joiner'&&!inventory?.boat&&npc.layer===0)lines.push("Check the market for a skiff. Then you can sail from a marked slip.");
+  return lines;
+}
+function greetPet(pet){
+  const greeting=art.pet(pet);
+  if(greeting){closeTalk();note(greeting);}
 }
 function talkTo(npc){
   if(!me||fight||layer===2||!npc){closeTalk();return;}
@@ -992,10 +1163,13 @@ function talkTo(npc){
   if(npc.job===4){if(atVillageHead(x,y,layer))showPanel("head-chat");else note("Move closer to a village head.");return;}
   const same=talking?.job===npc.job&&talking?.village===npc.village;
   const line=same?talking.line+1:0;
-  if(line>=npc.character.lines.length){closeTalk();return;}
-  talking={job:npc.job,village:npc.village,line};
+  const lines=same?talking.lines:conversation(npc);
+  if(line>=lines.length){closeTalk();return;}
+  art.converse(npc);
+  talking={job:npc.job,village:npc.village,line,lines};
   $("npc-name").textContent=npc.character.name+" · "+npc.character.role;
-  $("npc-line").textContent=npc.character.lines[line];
+  $("npc-line").textContent=lines[line];
+  dialogue.querySelector("small").textContent=line+1<lines.length?"E · Continue   ·   Esc · Leave":"E · Say goodbye";
   art.npcPortrait($("npc-portrait"),npc.job,line);
   lastBubblePosition="";dialogue.hidden=false;
   updateTalk();
@@ -1090,17 +1264,25 @@ $("master-quest-action").onclick=()=>{
   renderMasterProgress();act("master_quest",{quest:q.id,cycle:action.cycle,turn_in:action.turn_in});
 };
 function renderSchoolLedger(){
+  voyageProgress();
   // No repeated DOM rebuilds for unchanged snapshots or idle accounts.
   // Include only the displayed seconds of active commission cooldowns.
   const cooldowns=(inventory?.school_quests??[]).map(p=>p[4]>tick?Math.ceil((p[4]-tick)/20):0);
   const stamp=JSON.stringify([inventory?.school_quests??null,inventory?.training_unlocks??0,inventory?.boss_permits??0,inventory?.boss_cleared??0,cooldowns]);
   if(stamp===schoolLedgerStamp)return;
+  if(!schoolLedgerStamp){
+    const masterIndex=journalInstructor(inventory,NPCS,tick);
+    $("quest-masters").dataset.selected=String(masterIndex);
+  }
   schoolLedgerStamp=stamp;
   const list=$("school-quest-list");
   const openGroups=new Map(Array.from(list.querySelectorAll("details[data-group]"),el=>[el.dataset.group,el.open]));
   list.replaceChildren(...NPCS.map(m=>{
     const section=document.createElement("section"),heading=document.createElement("h3");
-    heading.textContent=m.name+" · "+m.school;section.append(heading);
+    const portrait=document.createElement("canvas");
+    portrait.width=128;portrait.height=144;portrait.setAttribute("aria-hidden","true");
+    art.masterPortrait(portrait,m);
+    heading.textContent=m.name+" · "+m.school;section.append(portrait,heading);
     const summary=m.id<=4?schoolSummary(inventory,m,tick):guestSummary(inventory,m,tick),meter=document.createElement("progress"),caption=document.createElement("small");
     meter.max=summary.total;meter.value=summary.done;meter.setAttribute("aria-label",m.name+" story completion");
     const b=bossById(m.id);
@@ -1125,6 +1307,7 @@ function renderSchoolLedger(){
     }
     return section;
   }));
+  sectionTabs($("quest-masters"),list,NPCS.map(m=>m.name));
   $("school-seals").textContent=MASTERS.filter(m=>((inventory?.training_unlocks??0)&(1<<(m.id-1)))!==0).map(m=>m.school).join(" · ")||"None yet";
   $("school-permits").textContent=MASTERS.filter(m=>schoolSummary(inventory,m,tick).permit).map(m=>m.school).join(" · ")||"None yet";
   $("school-bosses").textContent=BOSSES.filter(b=>bossCleared(inventory,b)).map(b=>b.name).join(" · ")||"None yet";
@@ -1221,8 +1404,10 @@ $("ferry-go").onclick=()=>{
 };
 function interact(){
   if(!me||fight||panel||ferryRide)return;
+  if(talking){talkNearby();return;}
+  const pet=(layer===0||layer===3)&&art.petNear(art.npcNear(x,y));
+  if(pet){greetPet(pet);return;}
   // Keep NPC services accessible when their pier is also a launch cell.
-
   if(atCaptain())meetCaptain();
   else if(specialistNear(x,y,layer))showPanel("specialist-chat");
   else if(atShop())showPanel("shop");
@@ -1239,7 +1424,10 @@ $("sea").addEventListener("click",e=>{
   if(!me||fight||layer===2||panel||ferryRide)return;
   const b=$("sea").getBoundingClientRect();
   if(!b.width||!b.height)return;
-  const npc=art.npcNear(x,y,-1,-1,(e.clientX-b.left)*ctx.canvas.width/b.width,(e.clientY-b.top)*ctx.canvas.height/b.height);
+  const px=(e.clientX-b.left)*ctx.canvas.width/b.width,py=(e.clientY-b.top)*ctx.canvas.height/b.height;
+  const pet=art.petNear(null,px,py);
+  if(pet){greetPet(pet);return;}
+  const npc=art.npcNear(x,y,-1,-1,px,py);
   if(npc?.specialist)talkTo(npc);else if(npc?.job===3&&atCaptain())meetCaptain();else if(npc?.job===0&&atShop())showPanel("shop");else if(npc)talkTo(npc);else if(talking)closeTalk();
 });
 function updateTalk(){
@@ -1249,8 +1437,9 @@ function updateTalk(){
   if(talkButton.hasAttribute('data-radio')!==radio)talkButton.toggleAttribute('data-radio',radio);
   const sign=layer===0&&nearbySign();
   const head=atVillageHead(x,y,layer),master=masterNear(x,y,layer),inn=innNear(x,y,layer),specialist=specialistNear(x,y,layer);
-  const action=atCaptain()?"Ferry · E":specialist?specialist.role+" · E":atShop()?"Shop · E":inn?"Inn · E":head?"Village quest · E":master?master.name+" · E":edge?(inventory?.quest==="ready"?"Report catch · E":"Fleet guide · E"):sign?"Read sign · E":near?"Talk · E":"Interact · E";
-  talkButton.disabled=!me||(!near&&!sign&&!atCaptain()&&!atShop()&&!edge&&!head&&!master&&!inn&&!specialist);
+  const pet=me&&!fight&&(layer===0||layer===3)&&art.petNear(near);
+  const action=talking?(talking.line+1<talking.lines.length?"Continue · E":"Goodbye · E"):pet?"Pet "+pet.a.kind+" · E":atCaptain()?"Ferry · E":specialist?specialist.role+" · E":atShop()?"Shop · E":inn?"Inn · E":head?"Village quest · E":master?master.name+" · E":edge?(inventory?.quest==="ready"?"Report catch · E":"Fleet guide · E"):sign?"Read sign · E":near?"Talk to "+near.character.name+" · E":"Interact · E";
+  talkButton.disabled=!me||fight||(!pet&&!near&&!sign&&!atCaptain()&&!atShop()&&!edge&&!head&&!master&&!inn&&!specialist);
   if(talkButton.textContent!==action)talkButton.textContent=action;
   if(panel==="shop"&&!atShop())showPanel(null);
   if(panel==="inn-chat"&&inn?.id!==tavernUI.current()?.id)showPanel(null);
@@ -1291,6 +1480,7 @@ function motionAt(state,px,py,now,currentLayer,trail=null) {
   return state;
 }
 function scene(now) {
+  if(!me){requestAnimationFrame(scene);return;}
   const W = ctx.canvas.width, H = ctx.canvas.height, scale = 1.28,
     ox = Math.round(W / 2 - x * scale),
     oy = Math.round(H / 2 - y * scale);
@@ -1375,7 +1565,7 @@ function scene(now) {
   }
   for(const npc of villagers){
     const state=inventory?.quest,marker=npc.job===4?(state==="ready"?"?":state==="available"?"!":""):npc.master?schoolMarker((()=>{const q=schoolFocus(inventory,npc.master,tick);return q&&schoolProgress(inventory,q,tick);})()):"";
-    if(marker||Math.hypot(x-npc.wx,y-npc.wy)<95)labels.push(()=>art.townLabel(npc,marker));
+    if(marker||npc.service||Math.hypot(x-npc.wx,y-npc.wy)<95)labels.push(()=>art.townLabel(npc,marker));
   }
   skillUI.drawPulse(ctx,W/2,H/2,now);
   if(visualLanding){
@@ -1384,6 +1574,7 @@ function scene(now) {
   }
   art.finishWorld();
   for(const label of labels)label();
+  if(!fight&&!panel&&!ferryRide&&!talking&&walkLayer(layer))art.drawPets(art.petNear(art.npcNear(x,y)));
   const stacked=plates(ctx,crowd,self,crewIds,selected,compactHUD.matches,hudBoxes);
   const readout=plates.readout(stacked,selected,nameFor);
   setText('stacked',fight?'':readout);
@@ -1414,7 +1605,7 @@ function scene(now) {
   if(now-mapAt>=140){
     let walkingGuide=null,target={...ABYSS_CENTER,label:layer===2?"Leviathan lair":"Leviathan Trench · NW"};
     if(layer===0){
-      const kind=seekHead?'head':inventory?.quest==="active"?'fishing':inventory?.boat?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?'captain':'boarding'):'head';
+      const kind=seekHead?'head':inventory?.quest==="active"?'fishing':inventory?.quest==='complete'&&!inventory.deep?'market':inventory?.boat?(inventory.cash>=(inventory.ferry_fare??FERRY_FARE)?'captain':'boarding'):'head';
       walkingGuide=starterGuide.route(x,y,kind);
       const goal=walkingGuide?.goal??nearestStarterService(x,y,kind);
       target={...goal,label:walkingGuide?goal.name:kind==='head'?goal.name+" · Village head":kind==='captain'?goal.name+" · Ferry":goal.name};
@@ -1426,6 +1617,17 @@ function scene(now) {
     }
     const localRegion=layer===1?centralWaterRegion(x,y):central;
     const localBoss=localRegion&&bossById(localRegion.id);
+    if(layer===1&&localRegion){
+      const master=masterForIsland(localRegion.id);
+      const home=master&&schoolReturn(inventory,master,tick);
+      if(home)target={...(home.kind==='master'?masterPosition(master):centralShop(localRegion)),label:home.label};
+      else if(master){
+        const q=schoolFocus(inventory,master,tick);
+        if(q?.category==='main'&&schoolProgress(inventory,q,tick)?.state==='active'){
+          target={...centralPort(localRegion),label:localRegion.short+' · Fishing trial'};
+        }
+      }
+    }
     // Once mandatory school guidance is exhausted, show the local guest's
     // available/ready story without diverting an active boss objective.
     if(layer===3&&localMaster&&schoolGuide(inventory,localMaster,tick).kind==='ferry'){
@@ -1443,15 +1645,37 @@ function scene(now) {
     if(active){
       const inside=(x-active.x)**2+(y-active.y)**2<=active.radius**2;
       const sec=Math.ceil((1200-tick%1200)/20);
-      setText('frenzy',(inside?'◆ In frenzy':groundAt(active.x).icon+' '+groundAt(active.x).name)+' · '+sec+' s');
+      setText('frenzy',(inside?'◆ In frenzy':'Frenzy · '+groundAt(active.x).name)+' · '+sec+' s');
       if(tracking||layer===1&&target.label==='Leviathan Trench · NW'&&inventory?.quest!=='complete'){
         target=active;walkingGuide=null;
       }
     }else setText('frenzy',me?'Awaiting current':'');
+    const course=$("course").value;
+    if(course==="trench"&&inventory?.deep&&!ferryRide&&!(tracking&&active)){
+      walkingGuide=null;
+      target={...ABYSS_CENTER,waypoint:true,label:layer===2?"Leviathan lair":"Leviathan Trench"};
+      if(layer===2&&depthZone(x,y)===LAIR_ZONE&&!stageHere()?.needs.length){
+        $("course").value="";
+        note("Leviathan lair reached. Cast here when ready.");
+      }
+    }else if(course!==""&&!ferryRide&&!(tracking&&active)){
+      const id=Number(course),goal=ferryGoal(id);
+      if(goal&&Math.hypot(goal.x-x,goal.y-y)<26&&layer===goal.layer){
+        $("course").value="";note("Arrived at "+ferryName(id)+".");
+      }else if(goal){
+        target={...goal,waypoint:true,label:ferryName(id)+" · Ferry"};walkingGuide=null;
+      }
+    }else if(layer===1&&(!inventory?.deep||voyageProgress().stages[0].needs.length)&&target.label==="Leviathan Trench · NW"&&inventory?.quest==="complete"){
+      const nearest=CENTRAL_ISLANDS.reduce((a,b)=>{
+        const distance=i=>Math.hypot(centralPort(i).x-x,centralPort(i).y-y);
+        return distance(a)<distance(b)?a:b;
+      });
+      target={...centralPort(nearest),waypoint:true,label:nearest.short+" · Ferry"};
+    }
     if(ferryRide){const goal=ferryGoal(ferryRide.destination);if(goal)target={...goal,label:"Ferry · "+ferryName(ferryRide.destination)};}
     const walking=walkingGuide&&!ferryRide&&layer===0;
     const bearing=bearingInfo(x,y,walking?walkingGuide.waypoint:target);
-    setText("objective",target.label);setText("bearing-direction",bearing.compass);
+    setText("objective",target.label);setText("bearing-direction",bearing.distance?bearing.compass+" · "+Math.round(bearing.degrees)%360+"°":bearing.compass);
     setText("bearing-distance",(walking?walkingGuide.distance:bearing.distance).toLocaleString()+(walking?" units on foot":" units"));
     $("arrow").style.transform="rotate("+bearing.degrees+"deg)";
     if(me)chart.discover(x,y,mask);
@@ -1467,7 +1691,7 @@ function scene(now) {
   const cx=Math.floor(x/25),cy=Math.floor(y/25),slip=isSlipCell(cx,cy);
   setText("place",layer===2?(practiceReefAt(x,y)?depthFishingName(x,y):ABYSS_NAME+" · "+depthFishingName(x,y)):inBerth(x,y)?groundAt(x).name:slip?"Skiff slip":layer===3&&central?central.name+(atShop()?" · Market":atCaptain()?" · Ferry landing":centralPier(x,y)?" · Fishing pier":" · "+central.school+" school"):atShop()?villagePlace(cx,cy,"Ternhaven")+" · Market":atCaptain()?nearestStarterService(x,y,"captain").name+" · Ferry landing":
     layer===1?(cell&4)?(practiceReefAt(x,y)?"Ternhaven practice reef":ABYSS_NAME):bossNear(x,y,layer)?bossNear(x,y,layer).name+" · Challenge waters":centralShoalAt(x,y,layer)?centralShoalAt(x,y,layer).short+" · Rare shoal":centralWaterRegion(x,y)?.name??"Open water":fishingPier(x,y)?"Fishing pier":coastalFishingAt(x,y,0)?"Shore fishing":ridgeHeight(cx,cy)>0?ISLAND_NAME+" · Windward Highlands":beachBand(cx,cy)>1?ISLAND_NAME+" · Golden Strand":ISLAND_NAME+" · "+villagePlace(cx,cy,island.name));
-  setText("island-time",layer===2?"Underwater":(layer===3&&central?central.name+" · ":starterAt(x,y)&&(layer===0||slip)?ISLAND_NAME+" · ":"")+light.period+" · "+light.time+" · "+(devMode&&$("dev-weather").value!=="auto"?(conditionView(tick,x,y)?.label??light.weather.label)+" (visual preview: "+light.weather.label+")":light.weather.label));
+  setText("island-time",layer===2?"Underwater":light.period+" · "+light.time+" · "+(devMode&&$("dev-weather").value!=="auto"?(conditionView(tick,x,y)?.label??light.weather.label)+" (visual preview: "+light.weather.label+")":light.weather.label));
   setText('travel-mode',physical===1?'⚓ Anchored · Cast off to leave':layer===2?'Diving':layer===1?'Skiff':'On foot');
   $("boat").hidden=physical!==1&&!(physical===0&&inBerth(x,y));
   $("boat").disabled=!me||!!fight||!!ferryRide;

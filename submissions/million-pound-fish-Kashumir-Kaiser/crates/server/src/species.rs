@@ -270,6 +270,9 @@ fn depths()->&'static Depths{
         d
     })
 }
+pub fn charted(seen:u32,band:u8)->bool{
+    depths().bands.get(band as usize).is_some_and(|b|b.species.iter().any(|&id|discovered(0,seen,id)))
+}
 pub fn depth_zone(x:f32,y:f32)->Option<u8>{
     if !x.is_finite()||!y.is_finite()||x<0.||y<0.||x>=10000.||y>=10000.{return None;}
     classify_depth(depths(),(x/25.).floor() as i32,(y/25.).floor() as i32)
@@ -440,7 +443,7 @@ mod tests{
         }
         let mut rng=SplitMix64(1);let before=rng.0;
         assert!(select_depth(5,8,chum,&mut rng).is_none());
-        assert_eq!(select_depth(LEVIATHAN_LAIR,8,chum,&mut rng).unwrap(),Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:24});
+        assert_eq!(select_depth(LEVIATHAN_LAIR,8,chum,&mut rng).unwrap(),Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:32});
         assert_eq!(rng.0,before);
     }
     #[test]
@@ -646,7 +649,7 @@ mod tests{
             }
         }
         let boss=select(None,false,true,&mut SplitMix64(1));
-        assert_eq!(boss,Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:24});
+        assert_eq!(boss,Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:32});
         assert_eq!(regional_drop(LEVIATHAN),None);assert_eq!(blueprint(LEVIATHAN),0);
     }
 }

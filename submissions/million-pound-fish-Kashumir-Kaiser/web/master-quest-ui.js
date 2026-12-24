@@ -53,6 +53,16 @@ export function schoolFocus(inventory,master,tick=0){
   }
   return best;
 }
+export function journalInstructor(inventory,instructors,tick=0){
+  // Restore the most useful school on reconnect, even when later chapters
+  // are available. An unaccepted first chapter is a poor progress summary.
+  const states=instructors.map(m=>visibleQuests(inventory,m.id,tick).map(q=>schoolProgress(inventory,q,tick)?.state));
+  for(const state of ['ready','active','complete','cooldown']){
+    const index=states.findIndex(list=>list.includes(state));
+    if(index!==-1)return index;
+  }
+  return 0;
+}
 export function schoolRequirements(q){
   const parts=q.prerequisites.map(id=>questById(id)?.title).filter(Boolean);
   if(q.min_blank)parts.push('Rod blank level '+(q.min_blank+1));
@@ -97,6 +107,14 @@ export function tideContractTarget(q,p,tick){
   });
   return choices.sort((a,b)=>a.wait-b.wait)[0]??null;
 }
+// Keep the way home visible after a catch in school waters. Sailing past
+// an island with unaccepted work should leave the voyage compass alone.
+export function schoolReturn(inventory,master,tick=0){
+  const q=schoolFocus(inventory,master,tick),p=q&&schoolProgress(inventory,q,tick);
+  if(p?.state!=='ready'&&p?.state!=='active')return null;
+  const guide=schoolGuide(inventory,master,tick);
+  return guide.kind==='master'||guide.kind==='market'?guide:null;
+}
 export function schoolGuide(inventory,master,tick=0){
   const q=schoolFocus(inventory,master,tick),p=q&&schoolProgress(inventory,q,tick);
   if(!p||p.state==='ready'||p.state==='available')return {kind:'master',label:master.name+(p?.state==='ready'?' · Report success':' · Training')};
@@ -117,4 +135,27 @@ export function schoolGuide(inventory,master,tick=0){
     return {kind:'pier',label:tide?.label??master.name+' · Fishing trial'};
   }
   return {kind:'ferry',label:'Ferry landing'};
+}
+
+// Keep school objectives visible out on the fishing grounds as well as on land.
+export function schoolHint(inventory,id){
+  const q=questsForMaster(id).find(q=>q.category==='main'&&[1,2,3].includes(inventory?.school_quests?.[q.id-1]?.[0]));
+  const p=q&&schoolProgress(inventory,q);
+  if(!p)return '';
+  if(p.state==='available')return 'Meet the school master for chapter '+q.chapter+' of 5.';
+  if(p.state==='ready')return 'Chapter '+q.chapter+' complete. Report to the school master.';
+  const i=q.objectives.findIndex((o,i)=>p.counts[i]<o.goal);
+  if(i<0)return '';
+  const o=q.objectives[i],name=speciesById(o.species)?.name;
+  const count=' · '+p.counts[i]+'/'+o.goal;
+  if(o.kind==='equipment')return o.label;
+  if(o.kind==='crew_or_solo')return 'Help a crew once or win local catches'+count;
+  if(o.kind==='harvest')return 'Harvest '+(name??'fish')+' at this market'+count;
+  if(o.kind==='technique'){
+    const skill=skillById(o.skill).short;
+    return inventory.skill_slots?.includes(o.skill)?'Land catches with '+skill+count:'Equip '+skill+' in Skills (K)';
+  }
+  if(o.clean_alternative)return name+' or flawless '+o.clean_alternative+' lb catches'+count;
+  const conditions=[o.min_weight&&o.min_weight+' lb+',o.min_score&&o.min_score+' pts+',o.max_misses===0&&'no misses'].filter(Boolean);
+  return [name??'Local fish',...conditions].join(' · ')+count;
 }

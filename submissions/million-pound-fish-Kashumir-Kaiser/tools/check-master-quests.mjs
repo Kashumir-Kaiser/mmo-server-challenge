@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {MASTERS,GUESTS} from '../web/masters.js';
 import {SKILLS} from '../web/skill-catalog.js';
-import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolSummary,questStory,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability,validTideContractRows,mergeQuestSnapshots,tideContractTarget,BASE_QUEST_COUNT,TIDE_CONTRACT_COUNT} from '../web/master-quest-ui.js';
+import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolHint,schoolReturn,journalInstructor,schoolSummary,questStory,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability,validTideContractRows,mergeQuestSnapshots,tideContractTarget,BASE_QUEST_COUNT,TIDE_CONTRACT_COUNT} from '../web/master-quest-ui.js';
 assert.equal(QUESTS.length,48);assert.equal(BASE_QUEST_COUNT,44);assert.equal(TIDE_CONTRACT_COUNT,4);
 for(const skill of SKILLS){
   assert.equal(schoolReward(questById(skill.id)).includes(' + '+skill.name),!skill.rank);
@@ -38,6 +38,18 @@ state.school_quests[4]=[2,1,0,0,0];assert.equal(schoolGuide(state,MASTERS[0]).ki
 state.school_quests[6]=[2,0,0,0,0];assert.equal(schoolGuide(state,MASTERS[2]).kind,'pier');state.count=1;assert.equal(schoolGuide(state,MASTERS[2]).kind,'market');
 state.school_quests[6]=[2,2,0,0,0];assert.equal(schoolGuide(state,MASTERS[2]).kind,'pier');
 state.school_quests[6]=[4,2,2,1,0];assert.equal(schoolGuide(state,MASTERS[2]).kind,'ferry');
+const sailing={school_quests:QUESTS.map(()=>[0,0,0,0,0]),count:0};
+for(const [step,kind] of [[1,null],[2,null],[3,'master'],[4,null]]){
+ sailing.school_quests[2]=[step,step===3?3:0,0,0,0];
+ assert.equal(schoolReturn(sailing,MASTERS[2])?.kind??null,kind);
+}
+sailing.school_quests[6]=[2,0,0,0,0];
+assert.equal(schoolReturn(sailing,MASTERS[2]),null);
+sailing.count=1;
+assert.equal(schoolReturn(sailing,MASTERS[2]).kind,'market');
+assert.equal(journalInstructor(sailing,MASTERS),2);
+sailing.school_quests[0]=[3,2,0,0,0];
+assert.equal(journalInstructor(sailing,MASTERS),0);
 console.log('Compass selects master, equipment shop, harvest shop, fishing pier and ferry as appropriate.');
 
 for(const m of MASTERS){
@@ -113,3 +125,23 @@ assert.equal(tideContractTarget(questById(45),schoolProgress(contracts,questById
 assert.equal(tideContractTarget(questById(45),schoolProgress(contracts,questById(45),3600),3600).label,'Solar Flare Carp · High tide now');
 assert.equal(schoolGuide(contracts,GUESTS[0],3600).label,'Solar Flare Carp · High tide now');
 console.log('Four exact-specimen tide commissions, split snapshot validation, repeat cooldowns, story totals and live tide guidance passed.');
+
+{
+ const p={school_quests:[]};
+ assert.equal(schoolHint(p,1),'');
+ p.school_quests[0]=[2,1,0,0,0];
+ assert.match(schoolHint(p,1),/200 lb.*1\/2/);
+ p.school_quests[0][0]=3;
+ assert.match(schoolHint(p,1),/Report/);
+ p.school_quests[0][0]=4;
+ p.school_quests[8]=[2,3,0,0,0];
+ assert.match(schoolHint(p,1),/Emberfin Carp.*300 lb.*no misses.*0\/1/);
+ p.school_quests[8][0]=4;
+ p.school_quests[16]=[2,1,0,0,0];
+ assert.match(schoolHint(p,1),/Equip/);
+ p.skill_slots=[9,0,0,0];
+ assert.match(schoolHint(p,1),/1\/3/);
+ p.school_quests[16][0]=4;
+ p.school_quests[20]=[2,1,2,0,0];
+ assert.match(schoolHint(p,1),/Crimson Hornfish.*flawless 250 lb.*2\/4/);
+}

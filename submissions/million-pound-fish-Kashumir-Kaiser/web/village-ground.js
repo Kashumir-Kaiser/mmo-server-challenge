@@ -1,5 +1,8 @@
 // Ternhaven: a modest fishing village. All new landscape details are
 // walkable ground artwork, baked into the existing terrain chunks.
+import {paintWildGround} from './vegetation-art.js';
+import {crown} from './forest-art.js';
+import {starterProp} from './world-layout.js';
 const key=(x,y)=>y*400+x;
 const inside=(x,y)=>x>=0&&x<400&&y>=0&&y<400;
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
@@ -27,8 +30,7 @@ export function villagePlace(x,y,fallback){
 const dirs=[[-1,0],[1,0],[0,-1],[0,1]];
 const cart=(x,y)=>(y===305&&x>=335&&x<=392)||(y===321&&x>=335&&x<=382)||(x===382&&y>=305&&y<=330)||(y===330&&x>=382&&x<=392)||(x===335&&y>=278&&y<=305)||(y===278&&x>=335&&x<=381)||(x===353&&y>=346&&y<=369)||(y===369&&x>=353&&x<=386);
 const homes=new Set(['home','cottage']);
-export const ruralPathColors=['#929361','#ad9e70','#bda97e','#c7b588','#d4c095'];
-const grass=['#879b63','#8b9f65','#90a369','#94a66c','#99a970'];
+export const ruralPathColors=['#859e55','#b2a268','#d19f62','#e6ba78','#f0cf8d'];
 function greenLink(x,y,X,Y){
  if(!ternGreen(x,y)||!ternGreen(X,Y))return true;
  return y===305&&Y===305||x===376&&X===376&&Math.min(y,Y)>=305;
@@ -145,14 +147,21 @@ export function paintVillageRoad(r,path){
    if(last!==tone){if(last>=0){r(start,v,u-start,2,ruralPathColors[last]);painted+=(u-start)*2;}start=u;last=tone;}
   }
  }
+ // Stones are worn into the path. Match coordinates across boundaries
+ // by using the same signed-distance field as the road itself.
+ for(let j=0;j<4;j++){
+  const h=hash(path.x*11+j,path.y*3),u=3+h%26,v=4+(h>>>9)%24;
+  if(pathDistance(path,u,v)>-2)continue;
+  r(u-1,v,3,1,'#c28b55');r(u,v-1,2,1,'#ffe1a0');
+ }
  return painted;
 }
 // Shared field at cell centers gives contiguous market floors and rounded
 // outer corners. Only public-space tiles are painted, never private yards.
 const marketColors=[
- ['#a19672','#b5a47c','#c4b48d','#d0c29e','#cbb997'],
- ['#988c60','#ad9a6d','#bbab80','#c7b78e','#c5b184'],
- ['#a39878','#b9ac8b','#cabd9e','#d7c9ab','#c8ba99']
+ ['#938359','#b09568','#cfb080','#e2c496','#f4d49e'],
+ ['#8c814b','#b79a65','#d9ad72','#e4c588','#f8dfa1'],
+ ['#938161','#ac9370','#d6b691','#eacca0','#ffe2ae']
 ];
 export function paintMarketGround(r,x,y,area,marketAt){
  if(!area)return 0;
@@ -166,7 +175,10 @@ export function paintMarketGround(r,x,y,area,marketAt){
     const X=x+(u+1)/32-.5,Y=y+(v+1)/32-.5,a=Math.floor(X),b=Math.floor(Y),s=X-a,t=Y-b;
     const d=(has(a,b)*(1-s)+has(a+1,b)*s)*(1-t)+(has(a,b+1)*(1-s)+has(a+1,b+1)*s)*t;
     const n=noise(x*32+u+1,y*32+v+1,19);
-    if(d>.52+(n-.5)*.08)tone=d<.69?0:d<.82?1:n<.28?1:n>.75?3:2;
+    if(d>.52+(n-.5)*.08){
+     const seam=v%8===0||(u+(v%16<8?0:6))%16===0;
+     tone=d<.60?0:d<.66?3:seam?1:n>.56?3:2;
+    }
    }
    if(tone!==last){if(last>=0){r(start,v,u-start,2,p[last]);count+=(u-start)*2;}last=tone;start=u;}
   }
@@ -176,20 +188,37 @@ export function paintMarketGround(r,x,y,area,marketAt){
   const h=hash(x*17+i,y*23),u=4+h%24,v=4+(h>>>9)%24;
   if((h%3)===0&&marketAt(x+(u<8?-1:u>24?1:0),y+(v<8?-1:v>24?1:0))===area)r(u,v,2,1,p[4]);
  }
+ // Compass tiles underfoot and waist-low flower boxes at the open
+ // corners give the markets a border while leaving the center walkable.
+ if(starterProp(x,y))return count;
+ const west=!has(x-1,y),east=!has(x+1,y),north=!has(x,y-1),south=!has(x,y+1);
+ const accent=['#bb5437','#387454','#296b84'][area.theme];
+ if((west||east)&&(north||south)){
+  const u=west?9:5,v=north?12:17;
+  r(u+1,v+4,17,4,'#73452d77');r(u,v,18,6,'#724130');
+  r(u+1,v,16,4,'#b5683f');r(u,v,18,1,'#f3bb77');r(u+4,v,2,5,'#5a4b3b');r(u+12,v,2,5,'#5a4b3b');
+  for(const a of [1,6,11]){
+   r(u+a,v-4,6,4,'#366645');r(u+a,v-5,4,3,'#71963f');
+   r(u+a+2,v-6,2,2,a===6?'#ff8162':'#fff2a6');r(u+a+3,v-5,2,2,'#ffa645');
+  }
+ }else if(south&&!east&&!west){
+  for(let i=0;i<4;i++){
+   r(i*8,23,8,2,accent);r(i*8,25,8,1,'#fcde91');
+   r(i*8+2,22,4,4,accent);r(i*8+3,23,2,2,'#fadc93');
+  }
+ }else if(!north&&!south&&!west&&!east&&has(x-2,y)&&has(x+2,y)&&!has(x,y+2)){
+  for(let i=-8;i<=8;i++){
+   const z=10-Math.abs(i);
+   r(16-z,16+i,2*z,1,accent);r(17-z,16+i,2*z-2,1,'#f0cd89');
+   if(Math.abs(i)<6)r(15-Math.floor((5-Math.abs(i))/2),16+i,2+2*Math.floor((5-Math.abs(i))/2),1,accent);
+  }
+  r(11,15,10,3,accent);r(15,15,2,3,'#f8d485');
+ }
  return count;
 }
-export function paintVillageGrass(r,x,y,green=false){
- for(let v=0;v<32;v+=4){
-  let old=-1,start=0;
-  for(let u=0;u<=32;u+=4){
-   const n=u===32?-1:clamp(Math.floor((noise(x*32+u+2,y*32+v+2,112)*.78+noise(x*32+u+2,y*32+v+2,27)*.22)*5),0,4);
-   if(n!==old){if(old>=0)r(start,v,u-start,4,grass[old]);old=n;start=u;}
-  }
- }
- for(let j=0;j<(green?6:10);j++){
-  const s=hash(x*13+j,y*17),u=2+s%28,v=2+(s>>>9)%28;
-  r(u,v,2,1,j%3?'#a6b477':'#738d54');if(!green&&j%3===0)r(u,v-1,1,2,'#789056');
- }
+export function paintVillageGrass(r,x,y,green=false,cover){
+ // A single meadow field continues across the edge of every settlement.
+ paintWildGround(r,x,y,cover,green);
 }
 // Low ground cover in empty yards and along the tideline. Keep the stems
 // and their contact shade inside the cell, away from paths and entrances.
@@ -210,12 +239,20 @@ export function paintVerge(r,x,y,beach){
   }
   return;
  }
- if(noise(x*32,y*32,78)<.34||seed%4!==0)return;
+ const n=noise(x*32,y*32,78);
+ if(n>.46&&seed%4===0){
+  const c=['#38754a','#398449','#559b48','#72b243','#aed44f','#edf685'];
+  const offset=seed%7;
+  r(3+offset,20,19,3,'#28533c4d');
+  crown(r,3+offset,11,12,11,c);crown(r,10+offset,13,12,10,c,false);
+  r(15+offset,17,2,2,'#fde695');r(10+offset,19,2,2,'#ffac6a');return;
+ }
+ if(n<.25||seed%3!==0)return;
  const cx=10+(seed>>>10)%12,cy=10+(seed>>>20)%14;
- const petals=y<290?'#ffe6a0':y>350?'#c4c0ee':'#f2ad89';
+ const petals=y<290?'#ffe15c':y>350?'#be91f2':'#ff7b65';
  for(let i=0;i<4;i++){
   const h=hash(x+i*79,y-31*i),u=cx-7+h%15,v=cy-3+(h>>>9)%8;
-  r(u-2,v,6,2,'#748d54');r(u-1,v-2,3,3,'#5e804c');
+  r(u-2,v,6,2,'#4c9555');r(u-1,v-2,3,3,'#366b4a');
   r(u-2,v-1,2,1,'#bbca77');r(u+1,v-2,2,1,'#a4bd6c');
   if(i<3){
    r(u,v-4,1,4,'#537349');r(u-1,v-4,3,2,i===0?'#fff3c4':petals);
@@ -223,11 +260,9 @@ export function paintVerge(r,x,y,beach){
   }
  }
 }
+// Local contact shading under the workbenches blends with the meadow.
 function soilPatch(r){
- for(let v=-11;v<=11;v++){
-  const h=Math.floor(13*Math.sqrt(Math.max(0,1-(v/11.5)**2))),a=16-h,b=16+h+1;
-  r(a,17+v,b-a,1,'#9c9867');if(b-a>4&&Math.abs(v)<11)r(a+2,17+v,b-a-4,1,'#b4a278');
- }
+ r(4,15,25,8,'#63382442');r(7,23,19,2,'#684d3044');
 }
 export function paintVillagePlot(r,plot,x,y){
  if(plot.kind==='field'){
@@ -247,34 +282,56 @@ export function paintVillagePlot(r,plot,x,y){
   const tileRect=r;
   r=(a,b,w,h,c)=>{const l=Math.max(0,a),t=Math.max(0,b),R=Math.min(32,a+w),B=Math.min(32,b+h);if(R>l&&B>t)tileRect(l,t,R-l,B-t,c);};
   const mod=(n,d)=>((n%d)+d)%d;
-  for(let u=mod(6-X0+L+2,12)-2;u<34;u+=12)for(let v=mod(3-Y0+T+3,11)-3;v<35;v+=11){
+  for(let u=mod(6-X0+L+4,12)-4;u<36;u+=12)for(let v=mod(3-Y0+T+4,11)-4;v<36;v+=11){
    const X=X0+u,Y=Y0+v;
    if(Math.min(X-L,R-X,Y-T,B-Y)<8)continue;
    if(f.kind==='cabbage'){
-    r(u-2,v+1,5,2,'#5f7049');r(u-1,v-1,3,3,'#548153');r(u-2,v,5,2,'#76975e');r(u,v-1,2,2,'#b2bf7a');
+    r(u-4,v,9,4,'#744d38');r(u-3,v-2,7,5,'#28694b');r(u-4,v,8,2,'#50904a');
+    r(u-2,v-3,4,4,'#97c24d');r(u-3,v-1,4,2,'#76ad47');r(u-1,v-3,3,1,'#d9ea79');r(u,v-1,2,2,'#b2bf7a');
    }else if(f.kind==='root'){
-    r(u-1,v,3,2,'#6b7747');r(u,v-2,1,4,'#6e9c54');r(u-1,v-1,3,1,'#9ab16b');r(u,v+2,1,1,'#d19b61');
+    r(u-2,v+1,6,3,'#774938');r(u-2,v,5,3,'#eb7a38');r(u-2,v+1,2,1,'#ffcc6d');
+    r(u-3,v-2,6,2,'#397046');r(u-1,v-4,2,5,'#579e4a');r(u-3,v-3,2,1,'#bdd855');r(u+1,v-2,3,1,'#9ac547');
    }else{
-    r(u-2,v,5,2,'#55784d');r(u-1,v-2,1,3,'#8fac6c');r(u+1,v-1,1,3,'#a4b978');if(hash(X,Y)%5===0)r(u,v-2,1,1,'#dfc58b');
+    r(u-3,v+1,7,2,'#694437');r(u-2,v-1,5,3,'#447747');r(u-1,v-3,2,4,'#91bf4f');r(u+1,v-1,2,3,'#80bc58');
+    r(u-3,v-2,2,2,'#bbde69');if(hash(X,Y)%3===0)r(u,v-3,2,2,'#efe49b');
    }
   }
   return;
  }
- soilPatch(r);const s=plot.seed;
+ soilPatch(r);
+ const s=plot.seed,ink='#573c34',wood='#a46038',rim='#edaf68';
  if(plot.style==='herb'){
-  for(let j=0;j<2;j++){const v=10+j*9;r(5,v,22,5,'#8c704d');r(6,v,20,1,'#bd9c6c');for(let u=7;u<25;u+=5){r(u,v+1,3,3,'#628351');r(u+1,v,1,3,'#9bb474');if((u+j+s)%4===0)r(u+1,v,1,1,'#e2c98b');}}
+  for(let j=0;j<2;j++){
+   const v=10+j*9;
+   r(5,v,22,6,ink);r(6,v,20,4,'#875238');r(6,v+3,20,1,rim);
+   for(let u=7;u<25;u+=5){
+    r(u,v-1,4,4,'#286549');r(u-1,v-1,4,2,'#579546');r(u,v-2,3,2,'#9bc945');
+    r(u+2,v-2,2,1,(u+j+s)%4===0?'#f78149':'#ebe481');
+   }
+  }
  }else if(plot.style==='fish'){
-  r(5,10,22,15,'#a78e66');r(6,11,20,13,'#c3ae87');
-  for(let j=0;j<12;j+=3)for(let i=0;i<18;i+=3){r(7+i,12+j,1,1,'#8a7b5b');r(8+i,13+j,1,1,'#8a7b5b');}
-  for(let u=6;u<27;u+=5){r(u,10,3,2,'#b46f51');r(u,24,3,1,'#d1b37b');}
+  // A low ice box and a small banded barrel under the drying rack.
+  const draw=r;
+  if(s&1)r=(x,y,w,h,c)=>draw(32-x-w,y,w,h,c);
+  r(5,12,14,10,ink);r(6,13,12,8,wood);r(6,13,12,5,'#8bcad3');r(6,18,12,1,rim);
+  r(7,15,4,2,'#e5f3e1');r(8,14,5,2,'#386a88');r(10,15,5,1,'#edf9ea');r(15,14,2,3,'#346e86');
+  r(20,11,8,12,ink);r(21,11,6,11,wood);r(21,12,2,10,'#cc8645');
+  for(const y of [14,19])r(20,y,8,1,'#3b4045');
+  r(21,11,6,2,rim);r(22,11,4,1,ink);
  }else if(plot.style==='wood'){
-  for(let j=0;j<3;j++){const v=11+j*5,u=5+(s>>>j)%5;r(u,v,17,3,'#806344');r(u+1,v,15,1,'#c4a072');r(u+2,v+1,12,1,'#a98156');}
+  for(let j=0;j<3;j++){
+   const v=9+j*5,u=4+(s>>>j)%4;
+   r(u,v,20,5,ink);r(u+1,v,18,4,wood);r(u+1,v,17,1,rim);
+   r(u+1,v+2,12,1,'#914725');r(u+16,v,3,4,rim);r(u+17,v+1,1,2,wood);
+  }
  }else if(plot.style==='wash'){
-  r(6,10,9,7,'#8a8570');r(7,10,7,5,'#b8b6a0');r(8,11,5,3,'#8aa5a1');
-  r(18,14,7,8,'#c9b68c');r(19,15,5,6,'#e1d7bb');r(20,17,3,1,'#b68d78');r(9,23,12,2,'#b9a984');
+  r(5,12,10,9,ink);r(6,13,8,7,wood);r(5,18,10,1,'#344654');r(6,13,8,4,'#499cb3');
+  r(8,13,4,2,'#e2f6e3');r(17,14,10,8,wood);r(17,14,10,6,'#fff1ce');
+  r(18,16,8,1,'#d37458');r(17,19,10,1,'#be977a');
  }else{
-  r(5,12,22,10,'#9b8967');for(let u=6;u<26;u+=5)r(u,13,4,7,'#c7ae7d');
-  r(7,15,3,3,'#d2a777');r(20,17,3,2,'#d7c6a0');
+  r(5,12,22,10,ink);for(let u=6;u<26;u+=5)r(u,13,4,7,rim);
+  r(7,15,5,3,wood);r(8,14,3,2,'#f0cc78');
+  r(18,14,6,5,'#dda26e');r(19,15,4,3,'#fbecd2');r(20,16,2,1,'#f88534');
  }
 }
 export function paintVillageDoorstep(r){

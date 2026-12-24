@@ -18,7 +18,7 @@
         75,
         42
       ],
-      "recommendation": "Blank level 2+"
+      "recommendation": "Blank 3 · Line 2 · Apprentice"
     },
     {
       "id": 1,
@@ -32,7 +32,7 @@
         63,
         42
       ],
-      "recommendation": "Blank level 3+"
+      "recommendation": "Blank 4 · Line 3 · Adept"
     },
     {
       "id": 2,
@@ -46,7 +46,7 @@
         55,
         42
       ],
-      "recommendation": "Blank level 4+"
+      "recommendation": "Blank 4 · Line 4 · Master"
     },
     {
       "id": 3,
@@ -60,7 +60,7 @@
         48,
         42
       ],
-      "recommendation": "Blank level 5+; mastered techniques"
+      "recommendation": "Blank 5 · Line 4 · Guardian defeated"
     }
   ],
   "practice": {

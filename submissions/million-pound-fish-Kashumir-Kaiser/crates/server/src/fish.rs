@@ -1357,8 +1357,10 @@ fn harvest_materials(weight: u32, species: u8) -> u32 {
     if species == crate::species::LEVIATHAN { 40 }
     else if let Some(h)=crate::roamers::by_species(species) { h.materials }
     else if crate::bosses::by_species(species).is_some() { 25 }
-    else { (1 + weight / 200).min(20) }
+    else { (1 + weight / 200).min(12) }
 }
+
+mod expedition;
 
 impl Gear {
     fn start_commission(&mut self,part:&str,tick:u32)->Result<(),&'static str>{
@@ -1366,6 +1368,7 @@ impl Gear {
         let level=if blank{self.blank}else{self.line};
         let cost=crate::balance::upgrade(level).ok_or("This component is fully upgraded.")?;
         if (!blank&&part!="line")||self.craft.is_some(){return Err("Choose a component and claim any finished commission first.");}
+        self.workshop_access(level)?;
         if self.cash<cost.coins||self.material<cost.materials{return Err("Not enough coins or materials for this upgrade.");}
         self.cash-=cost.coins;self.material-=cost.materials;self.craft=Some((blank,tick.saturating_add(100)));Ok(())
     }
@@ -2204,6 +2207,10 @@ impl Fishery {
     // party ID are fixed at cast. Party membership is checked again at joining.
     fn admission(&self,f:&Fight,id:u32,place:Place,tick:u32)->Result<u8,&'static str>{
         if f.duel{return Err("A consensual duel is closed to other anglers.");}
+        if f.place.layer==2{
+            let zone=crate::species::depth_zone(f.place.x,f.place.y).ok_or("Outside the trench.")?;
+            self.accounts.rows[self.tokens.slot(&id)].depth_access(zone)?;
+        }
         if self.roles.contains_key(&id){return Err("Leave your current line first.");}
         if !place.near(f.place){return Err("Move within 40 units on the same layer.");}
         let key=&self.tokens[&id];
@@ -3199,6 +3206,12 @@ impl Fishery {
                 let dive_zone=if place.layer==2{
                     let Some(zone)=crate::species::depth_zone(place.x,place.y)else{return self.notice(id,"Dive: Fish inside the Leviathan Trench.");};Some(zone)
                 }else{None};
+                // Reject before bait, tournament entries, encounter allocation or RNG.
+                if let Some(zone)=dive_zone{
+                    if let Err(reason)=self.accounts.rows[self.tokens.slot(&id)].depth_access(zone){
+                        return self.notice(id,reason);
+                    }
+                }
                 let mut bait_spent=0;
                 let mut new_ground=false;
                 let fish=if let Some((species,window))=hunt{
@@ -3686,7 +3699,19 @@ impl Fishery {
             // No unlocked/equipped techniques: preserve the old calculation.
             let mut effect=crate::skills::Outcome::default();
             if g.skill_loadout.any()||g.progression.attributes!=[0;5]||g.progression.stance!=0{
+                let streak=m.skills.streak;
                 effect=m.skills.resolve(q);
+                // Give each introductory technique a distinct use in solo fights.
+                match armed {
+                    1 if q>=125 && streak>=2 => effect.pulls+=1,
+                    2 if q>=110 && f.combat.is_some()=>effect.renew=12,
+                    3 if q>=115 && f.combat.is_some() && m.combat.productive()=>
+                        m.combat.tension=m.combat.tension.saturating_sub(10),
+                    4 if q>=130 && f.combat.is_some() && m.combat.productive() && m.combat.endurance>=5=>{
+                        effect.fatigue=5;effect.pulls+=1;
+                    }
+                    _=>{}
+                }
                 if q>0 { m.skills.focus=m.skills.focus.saturating_add(g.progression.extra_focus()).min(crate::skills::MAX_FOCUS); }
             }
             if q>0 {
@@ -5319,19 +5344,23 @@ mod tests {
         // Fund the level-three rod and line through genuine starter catches.
         // No inventory, quest, XP, equipment or reward fields are seeded.
         assert!(starter.shop());
+        let base=crate::balance::upgrade(0).unwrap();
+        let second=crate::balance::upgrade(1).unwrap();
+        let coins=2*(base.coins+second.coins)+crate::harbor::fare(1);
+        let materials=2*(base.materials+second.materials);
         for _ in 0..100{
             let g=&game.accounts[&key];
-            if g.cash>=100&&g.material>=10{break;}
+            if g.cash>=coins&&g.material>=materials{break;}
             if g.bag.is_empty(){
                 acceptance_solo_catch(&mut game,1,starter,Action::Cast,0,&mut tick,&mut rng);
             }
             let g=&game.accounts[&key];
             let revision=g.bag_revision;
-            let action=if g.cash<100{Action::Sell{revision,index:0}}else{Action::Harvest{revision,index:0}};
+            let action=if g.cash<coins{Action::Sell{revision,index:0}}else{Action::Harvest{revision,index:0}};
             game.act(1,starter,None,action,tick,false,&mut rng);
             tick+=1;
         }
-        assert!(game.accounts[&key].cash>=100&&game.accounts[&key].material>=10);
+        assert!(game.accounts[&key].cash>=coins&&game.accounts[&key].material>=materials);
         for part in ["blank","blank","line","line"]{
             game.act(1,starter,None,Action::Craft{part:part.into()},tick,false,&mut rng);
             assert!(game.accounts[&key].craft.is_some());
@@ -5347,6 +5376,19 @@ mod tests {
             let master=Place{x,y,layer:3,still:true};
             let(x,y,layer)=crate::harbor::arrival(region).unwrap();
             let pier=Place{x,y,layer,still:true};
+            // The opening trip is paid for at the starter pier. The schools'
+            // catches and commissions fund every subsequent crossing.
+            let (x,y,layer)=crate::harbor::arrival(region-1).unwrap();
+            let departure=Place{x,y,layer,still:true};
+            let order=game.accounts[&key].ferry_order;
+            let before=game.accounts[&key].cash;
+            game.act(1,departure,None,Action::Travel{destination:region,order},tick,false,&mut rng);
+            assert_eq!(game.accounts[&key].ferry_ticket,Some(region));
+            assert_eq!(game.accounts[&key].cash,before-crate::harbor::fare(region));
+            tick+=100;
+            game.act(1,pier,None,Action::FinishTravel{order:order+1,cancel:false},tick,false,&mut rng);
+            assert_eq!(game.accounts[&key].ferry_ticket,None);
+            tick+=1;
             let island=&crate::harbor::islands()[(region-1) as usize];
             let shop=Place{x:(island.cx as f32+6.5)*25.,y:(island.cy as f32-1.5)*25.,layer:3,still:true};
             let chapters=[region,region+4,region+8,region+16,region+20];
@@ -5496,12 +5538,46 @@ mod tests {
         assert_eq!((f.species,f.weight,f.value,f.remaining),(expected.species,expected.weight,expected.value,expected.pulls));
     }
     #[test]
+    fn uncharted_band_blocks_cast_and_both_join_roles_without_spending_bait() {
+        let mut game = Fishery::default();
+        let mut rng = SplitMix64(11);
+        let (x,y) = crate::species::depth_sample(1).unwrap();
+        let place = Place { x, y, layer: 2, still: true };
+        for id in 1..=2 {
+            game.act(id, place, None, Action::Resume { token: None }, 0, false, &mut rng);
+            game.accounts.get_mut(&game.tokens[&id]).unwrap().qualify_for_depths();
+        }
+        let key = game.tokens[&2].clone();
+        let visitor = game.accounts.get_mut(&key).unwrap();
+        visitor.ecology_seen = 0;
+        visitor.cash = 1000;
+        visitor.supplies.buy(2, 5, 0, true, 4, &mut visitor.cash).unwrap();
+        visitor.supplies.select(2, 1).unwrap();
+        let before = rng.0;
+        game.act(2, place, None, Action::Cast, 1, false, &mut rng);
+        assert_eq!(rng.0, before);
+        assert_eq!(game.accounts[&key].supplies.snapshot().stock[1], 5);
+        assert!(game.fights.is_empty());
+        game.act(1, place, None, Action::Cast, 2, false, &mut rng);
+        assert!(game.fights.contains_key(&1));
+        game.act(2, place, None, Action::Join { target: 1 }, 3, false, &mut rng);
+        assert_eq!(game.role(2), 0);
+        game.act(1, place, Some(place), Action::Invite { target: 2 }, 4, false, &mut rng);
+        game.act(2, place, None, Action::Join { target: 1 }, 5, false, &mut rng);
+        assert_eq!(game.role(2), 0);
+        let visitor = game.accounts.get_mut(&key).unwrap();
+        crate::species::discover(&mut visitor.species_seen,&mut visitor.ecology_seen,42);
+        game.act(2, place, None, Action::Join { target: 1 }, 6, false, &mut rng);
+        assert_eq!(game.role(2), 2);
+    }
+
+    #[test]
     fn diving_uses_authoritative_depth_bait_and_separate_discovery(){
         let mut game=Fishery::default();let mut rng=SplitMix64(176);
         let at=Place{x:1050.,y:1050.,layer:2,still:true};
         game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
-        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;g.progression.rank=4;g.cash=1000;
+        {let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;g.ecology_seen=0;g.cash=1000;
             g.supplies.buy(2,5,0,true,4,&mut g.cash).unwrap();g.supplies.select(2,1).unwrap();}
         let outside=Place{x:10.,y:10.,..at};
         game.act(1,outside,None,Action::Cast,1,false,&mut rng);
@@ -5522,7 +5598,7 @@ mod tests {
         let g=&game.accounts[&key];assert_eq!(g.ecology_seen.count_ones(),4);assert_eq!(g.species_seen,0);assert_eq!(g.quest_gear().species_seen,0);
         assert_eq!(g.blueprints,0);assert_eq!(g.regional_parts,[0;4]);let seen=g.ecology_seen;
         game.act(1,at,None,Action::Cast,125,false,&mut rng);
-        assert_eq!(game.fights[&1].species,17);assert_eq!(game.fights[&1].remaining,24);
+        assert_eq!(game.fights[&1].species,17);assert_eq!(game.fights[&1].remaining,crate::balance::leviathan_pulls(0));
         assert_eq!(game.accounts[&key].supplies.snapshot().stock[1],1);
         game.act(1,at,None,Action::Leave,126,false,&mut rng);
         game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(key.clone())},127,false,&mut rng);
@@ -5669,7 +5745,7 @@ mod tests {
         let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
         game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
-        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=4;g.blank=4;g.line=4;g.cash=1000;}
+        {let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;g.cash=1000;}
         game.act(1,shop,None,Action::BuySupply{item:2,quantity:5,revision:0},1,false,&mut rng);
         game.act(1,shop,None,Action::BuySupply{item:2,quantity:5,revision:0},2,false,&mut rng);
         game.act(1,shop,None,Action::BuySupply{item:5,quantity:5,revision:1},3,false,&mut rng);
@@ -5833,10 +5909,10 @@ mod tests {
         let f=game.fights.get_mut(&1).unwrap();f.remaining=3;f.members[0].answer=Some((10,100));
         game.act(1,pier,None,Action::UseSkill{round,skill:1},8,false,&mut rng);
         game.resolve(1,20,&mut rng);
-        let f=&game.fights[&1];assert_eq!(f.members[0].score,135);assert_eq!(f.members[0].skills.focus,55);assert_eq!(f.remaining,2);
+        let f=&game.fights[&1];assert_eq!(f.members[0].score,135);assert_eq!(f.members[0].skills.focus,50);assert_eq!(f.remaining,2);
         let next=f.round;
         game.act(1,pier,None,Action::UseSkill{round:next,skill:1},21,false,&mut rng);
-        assert_eq!(game.fights[&1].members[0].skills.focus,55);
+        assert_eq!(game.fights[&1].members[0].skills.focus,50);
         game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},22,false,&mut rng);
         assert_eq!(game.accounts[&token].skill_loadout.slots()[0],1);
     }
@@ -5919,7 +5995,7 @@ mod tests {
         assert_eq!(game.fights[&1].members[0].applied_skills,1<<8);
         assert_eq!(progress(&game)[1],0);
         game.leave(1);assert_eq!(progress(&game)[1],0);
-        for (i,tick) in [30,60].into_iter().enumerate(){
+        for (i,tick) in [30,60,90].into_iter().enumerate(){
             game.act(1,pier,None,Action::Cast,tick,false,&mut rng);
             let round=game.fights[&1].round;
             game.act(1,pier,None,Action::UseSkill{round,skill:9},tick+1,false,&mut rng);
@@ -5930,9 +6006,9 @@ mod tests {
             assert_eq!(progress(&game)[1],i as u32+1);
         }
         assert_eq!(progress(&game)[0],3);assert_eq!(progress(&game)[2],1);
-        game.act(1,place,None,Action::MasterQuest{quest:17,cycle:0,turn_in:true},90,false,&mut rng);
+        game.act(1,place,None,Action::MasterQuest{quest:17,cycle:0,turn_in:true},120,false,&mut rng);
         assert_eq!(progress(&game)[0],4);
-        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},91,false,&mut rng);
+        game.disconnect(1);game.act(2,dock(),None,Action::Resume{token:Some(token.clone())},121,false,&mut rng);
         assert_eq!(progress(&game)[0],4);
         let frame=game.out.iter().rev().find(|(id,v)|*id==2&&v["type"]=="inventory").unwrap();
         assert!(serde_json::to_vec(&frame.1).unwrap().len()+3<=tide::udp::REL_MAX);
@@ -6841,7 +6917,7 @@ mod tests {
         for id in 1..=2{
             game.act(id,dock,None,Action::Resume{token:None},0,false,&mut rng);
             let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
-            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            g.qualify_for_depths();g.line=4;
             g.progression.rank=7;g.progression.school_xp=[150;4];
             for boss in 1..=4{g.master_quests.test_grant_permit(boss);}
             let skill=if id==1{1}else{3};
@@ -7435,7 +7511,7 @@ mod tests {
         let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
         game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
-        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=6;g.blank=4;g.line=4;
+        {let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;g.progression.rank=6;
             g.cash=10000;g.material=200;g.regional_parts=[100;4];g.blueprints=4;g.bosses.clear(crate::bosses::definition(3).unwrap());
             for _ in 0..3{assert!(g.tackle.award_core(3));}assert!(g.tackle.award_abyssal());
             g.master_quests.test_complete(1);g.skill_loadout.equip(0,1,1).unwrap();
@@ -7460,7 +7536,7 @@ mod tests {
         for id in 1..=4{
             game.act(id,deep,None,Action::Resume{token:None},0,false,&mut rng);
             let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
-            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            g.qualify_for_depths();g.line=4;
         }
         let key=game.tokens[&1].clone();
         for (round,tick) in [1u32,100].into_iter().enumerate(){
@@ -7491,7 +7567,7 @@ mod tests {
         let shop=Place{x:(i.cx as f32+6.5)*25.,y:(i.cy as f32-1.5)*25.,layer:3,still:true};
         game.act(1,shop,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
-        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.progression.rank=4;g.blank=4;g.line=4;g.cash=2000;g.material=50;}
+        {let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;g.cash=2000;g.material=50;}
         let pier=Place{x:9812.5,..dock()};assert!(pier.dock());assert!(!pier.shop());
         game.act(1,pier,None,Action::BuySkiffItem{item:2,revision:0},1,false,&mut rng);
         assert_eq!(game.accounts[&key].cash,2000);
@@ -7607,9 +7683,9 @@ mod tests {
         game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
         {
-            let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;
             for id in [1,5,9,17]{g.master_quests.test_complete(id);}
-            g.progression.rank=3;g.progression.school_xp[0]=30;g.progression.technique_xp[4]=15;
+            g.progression.school_xp[0]=30;g.progression.technique_xp[4]=15;
             let mask=g.learned_skills();g.skill_loadout.equip(0,5,mask).unwrap();g.skill_loadout.equip(1,13,mask).unwrap();g.skill_loadout.equip(2,17,mask).unwrap();
         }
         game.act(1,at,None,Action::Cast,1,false,&mut rng);
@@ -7700,7 +7776,7 @@ mod tests {
         game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
         {
-            let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;
             for id in [4,8,12,20,24,42]{g.master_quests.test_complete(id);}
             g.progression.rank=7;g.progression.school_xp=[75,0,0,150];g.progression.technique_xp[11]=35;
             // Technique 24 must itself be learned, including its prerequisite.
@@ -7739,7 +7815,7 @@ mod tests {
         game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
         {
-            let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;
             for id in [4,8,12,20,24]{g.master_quests.test_complete(id);}
             g.progression.rank=4;g.progression.school_xp[3]=75;
             g.progression.technique_xp[11]=14;
@@ -7772,7 +7848,7 @@ mod tests {
         for id in 1..=2{
             game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
             let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
-            g.first_fish=FirstFish::Complete;g.blank=1;g.line=4;
+            g.qualify_for_depths();g.line=4;
         }
         game.act(1,at,None,Action::Cast,1,false,&mut rng);
         game.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
@@ -7797,7 +7873,7 @@ mod tests {
             f.remaining=20;for m in &mut f.members{m.answer=Some((10,150));}
         }
         game.resolve(1,80,&mut rng);
-        let f=&game.fights[&1];assert_eq!(f.remaining,15);
+        let f=&game.fights[&1];assert_eq!(f.remaining,20-2*crate::balance::rod_pulls(4,150)-1);
         assert_eq!(f.members[0].combat.reaction,Reaction::Exposed);assert!(!f.members[0].combat.opening);
     }
     #[test]
@@ -7807,7 +7883,7 @@ mod tests {
         let at=Place{x:1050.,y:1050.,layer:2,still:true};
         game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
-        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+        {let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;
             g.master_quests.test_complete(1);g.master_quests.test_complete(6);
             g.skill_loadout.equip(0,1,33).unwrap();g.skill_loadout.equip(1,6,33).unwrap();}
         game.act(1,at,None,Action::Cast,1,false,&mut rng);
@@ -7816,7 +7892,7 @@ mod tests {
         game.act(1,at,None,Action::UseSkill{round,skill:1},3,false,&mut rng);
         game.fights.get_mut(&1).unwrap().members[0].answer=Some((10,150));
         game.resolve(1,20,&mut rng);
-        {let f=&game.fights[&1];assert_eq!(f.remaining,24);assert_eq!(f.members[0].score,10);assert_eq!(f.members[0].applied_skills,0);}
+        {let f=&game.fights[&1];assert_eq!(f.remaining,crate::balance::leviathan_pulls(0));assert_eq!(f.members[0].score,10);assert_eq!(f.members[0].applied_skills,0);}
         let round=game.fights[&1].round;
         game.act(1,at,None,Action::UseSkill{round,skill:6},21,false,&mut rng);
         {let m=&mut game.fights.get_mut(&1).unwrap().members[0];m.combat.tension=95;m.answer=Some((10,150));}
@@ -7831,7 +7907,7 @@ mod tests {
         let at=Place{x:1050.,y:1050.,layer:2,still:true};
         game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
-        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
+        {let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;}
         game.act(1,at,None,Action::Cast,1,false,&mut rng);
         let round=game.fights[&1].round;
         game.act(1,at,None,Action::Tactic{round:round+1,tactic:Tactic::Release},2,false,&mut rng);
@@ -7843,14 +7919,14 @@ mod tests {
             assert_eq!(m.combat.tactic,Tactic::Release);m.combat.tension=80;m.combat.endurance=10;m.answer=Some((10,150));
         }
         game.resolve(1,20,&mut rng);
-        {let f=&game.fights[&1];assert_eq!(f.remaining,24);assert_eq!(f.members[0].score,10);
+        {let f=&game.fights[&1];assert_eq!(f.remaining,crate::balance::leviathan_pulls(0));assert_eq!(f.members[0].score,10);
             assert_eq!(f.members[0].combat.tension,45);assert_eq!(f.members[0].combat.endurance,40);
             assert!(!f.members[0].combat.chosen);}
         {
             let f=game.fights.get_mut(&1).unwrap();f.remaining=1;f.members[0].answer=Some((10,150));
         }
         game.resolve(1,40,&mut rng);
-        {let f=&game.fights[&1];assert_eq!((f.phase,f.remaining,f.phase_max),(1,32,32));
+        {let f=&game.fights[&1];assert_eq!((f.phase,f.remaining,f.phase_max),(1,crate::balance::leviathan_pulls(1),crate::balance::leviathan_pulls(1)));
             assert_eq!((f.members[0].combat.tension,f.members[0].combat.endurance),(53,30));}
         {
             let f=game.fights.get_mut(&1).unwrap();f.phase=2;f.remaining=1;
@@ -7994,11 +8070,12 @@ mod tests {
         let craft=||Action::Craft{part:"blank".into()};
         {
             let g=game.accounts.get_mut(&token).unwrap();
-            g.blank=1;g.cash=49;g.material=4;
+            let cost=crate::balance::upgrade(1).unwrap();
+            g.blank=1;g.cash=cost.coins-1;g.material=cost.materials;
         }
         game.act(1,shop,None,craft(),1,false,&mut rng);
         assert!(game.accounts[&token].craft.is_none());
-        game.accounts.get_mut(&token).unwrap().cash=50;
+        game.accounts.get_mut(&token).unwrap().cash+=1;
         game.act(1,shop,None,craft(),2,false,&mut rng);
         game.act(1,shop,None,craft(),3,false,&mut rng);
         assert_eq!((game.accounts[&token].cash,game.accounts[&token].material),(0,0));
@@ -8015,11 +8092,12 @@ mod tests {
         let place=Place{x:1050.,y:1050.,layer:2,still:true};
         game.act(1,place,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
-        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;}
+        {let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;}
         game.act(1,place,None,Action::Cast,1,false,&mut rng);
         assert_eq!(game.fights[&1].species,crate::species::LEVIATHAN);
-        assert_eq!(game.fights[&1].remaining,24);
-        for (phase,pulls) in [(0,32),(1,40),(2,48),(3,36)] {
+        assert_eq!(game.fights[&1].remaining,crate::balance::leviathan_pulls(0));
+        for phase in 0..crate::balance::LEVIATHAN_PHASES-1 {
+            let pulls=crate::balance::leviathan_pulls(phase+1);
             let fight=game.fights.get_mut(&1).unwrap();
             assert_eq!(fight.phase,phase);fight.remaining=1;fight.members[0].answer=Some((10,150));
             game.resolve(1,20+u32::from(phase)*20,&mut rng);
@@ -8041,7 +8119,7 @@ mod tests {
         for id in 1..=2{
             game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
             let key=game.tokens[&id].clone();let g=game.accounts.get_mut(&key).unwrap();
-            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            g.qualify_for_depths();g.line=4;
         }
         game.act(1,at,None,Action::Cast,1,false,&mut rng);
         game.act(1,at,Some(at),Action::Invite{target:2},2,false,&mut rng);
@@ -8080,7 +8158,7 @@ mod tests {
         for id in 1..=2{
             game.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);
             let k=game.tokens[&id].clone();let g=game.accounts.get_mut(&k).unwrap();
-            g.first_fish=FirstFish::Complete;g.blank=4;g.line=4;
+            g.qualify_for_depths();g.line=4;
         }
         let key=game.tokens[&1].clone();
         {
@@ -8111,8 +8189,8 @@ mod tests {
     fn giant_harvests_have_bounded_material_yields() {
         assert_eq!(harvest_materials(100, 1), 1);
         assert_eq!(harvest_materials(1800, 7), 10);
-        assert_eq!(harvest_materials(4000, 4), 20);
-        assert_eq!(harvest_materials(u32::MAX, 4), 20);
+        assert_eq!(harvest_materials(4000, 4), 12);
+        assert_eq!(harvest_materials(u32::MAX, 4), 12);
         for species in 18..=21 { assert_eq!(harvest_materials(18_000, species), 25); }
         assert_eq!(harvest_materials(1_000_000, crate::species::LEVIATHAN), 40);
     }
@@ -8233,10 +8311,10 @@ mod tests {
         let at=Place{x:1050.,y:1050.,layer:2,still:true};
         game.act(1,at,None,Action::Resume{token:None},0,false,&mut rng);
         let key=game.tokens[&1].clone();
-        {let g=game.accounts.get_mut(&key).unwrap();g.first_fish=FirstFish::Complete;g.blank=4;}
+        {let g=game.accounts.get_mut(&key).unwrap();g.qualify_for_depths();g.line=4;}
         game.act(1,at,None,Action::Cast,1,false,&mut rng);
         let mut frame=game.out.iter().rev().find(|(id,v)|*id==1&&v["type"]=="fight").unwrap().1.clone();
-        assert_eq!(frame["combat"]["stamina"],24);assert_eq!(frame["combat"]["line"]["endurance"],100);
+        assert_eq!(frame["combat"]["stamina"],crate::balance::leviathan_pulls(0));assert_eq!(frame["combat"]["line"]["endurance"],100);
         frame["round"]=json!(u64::MAX);frame["start"]=json!(u32::MAX);frame["end"]=json!(u32::MAX);
         frame["members"]=json!([[u32::MAX,1,u32::MAX],[u32::MAX-1,2,u32::MAX],[u32::MAX-2,2,u32::MAX],[u32::MAX-3,3,u32::MAX],[u32::MAX-4,3,u32::MAX]]);
         assert!(serde_json::to_vec(&frame).unwrap().len()+3<=tide::udp::REL_MAX);

@@ -9,8 +9,8 @@ import {BOSSES,bossPosition} from './boss-catalog.js';
 import { trenchDepth, trenchSurfaceColors } from './island-art.js';
 import specialistData from './specialists.json' with {type:'json'};
 import taverns from './taverns.json' with {type:'json'};
-const GRID=400,CELL=25,FOG="#1d343f";
-const colors=["#98765a","#b4c28c","#427c86","#e2ca98","","","#2e5369"];
+const GRID=400,CELL=25,FOG="#18394f";
+const colors=["#98765a","#b4c28c","#298a9a","#e2ca98","","","#2e5369"];
 const clamp=(n,lo,hi)=>Math.max(lo,Math.min(hi,n));
 export const STARTER_CHART_COLORS={forest:'#456d4e',building:'#98765a',market:'#d2aa70',head:'#edcd83',ferry:'#a4cfde',fish:'#90d4ad',boarding:'#e1c48e'};
 const services=[];
@@ -76,6 +76,14 @@ export function harborChart(mini,chart,storage){
     // decorative; undiscovered cells and peer visibility are never inferred.
     const pen=canvas.getContext("2d"),scale=canvas.width/v.w;
     pen.imageSmoothingEnabled=false;pen.drawImage(atlas,v.left,v.top,v.w,v.h,0,0,canvas.width,canvas.height);
+    // World-aligned graticule, even in the unrevealed part of the chart.
+    const interval=v.w>100?25:v.w>35?10:5;
+    pen.fillStyle='#a1dcdc18';
+    for(let i=0;i<GRID;i+=interval){
+      const u=Math.round((i-v.left)*scale),t=Math.round((i-v.top)*scale);
+      if(u>=0&&u<canvas.width)pen.fillRect(u,0,1,canvas.height);
+      if(t>=0&&t<canvas.height)pen.fillRect(0,t,canvas.width,1);
+    }
     if(canvas===chart){
       pen.fillStyle='#b2c9bb26';
       for(let n=Math.ceil(v.left/50)*50;n<v.left+v.w;n+=50)pen.fillRect(Math.round((n-v.left)*scale),0,1,canvas.height);
@@ -133,17 +141,21 @@ export function harborChart(mini,chart,storage){
       if(pen.arc){pen.beginPath();pen.arc(u,z,r,0,Math.PI*2);pen.strokeStyle='#ffe6ab';pen.stroke();}
       dot(active.x,active.y,'#ffe6ab',3,'#18363b',true);
     }
-    if(goal&&(goal===active||known(goal.x,goal.y))){
+    if(goal&&(goal.waypoint||goal===active||known(goal.x,goal.y))){
       const [px,py]=pos(goal.x,goal.y);
       if(px>=5&&px<canvas.width-5&&py>=5&&py<canvas.height-5){
-        dot(goal.x,goal.y,'#f1c67e',5,'#654f3c');
+        dot(goal.x,goal.y,'#f1c67e',5,'#654f3c',goal.waypoint||goal===active);
       }else{
         const cx=canvas.width/2,cy=canvas.height/2,dx=px-cx,dy=py-cy,k=Math.min((cx-5)/Math.max(Math.abs(dx),.01),(cy-5)/Math.max(Math.abs(dy),.01));
         const ex=cx+dx*k,ey=cy+dy*k,a=Math.atan2(dy,dx),ux=Math.cos(a),uy=Math.sin(a);
         pen.fillStyle='#f1c67e';for(let j=0;j<5;j++){pen.fillRect(Math.round(ex-ux*j-uy*j*.5),Math.round(ey-uy*j+ux*j*.5),1,1);pen.fillRect(Math.round(ex-ux*j+uy*j*.5),Math.round(ey-uy*j-ux*j*.5),1,1);}
       }
     }
-    dot(wx,wy,'#fff2c8',3,'#152b31');
+    const [u,t]=pos(wx,wy);
+    if(pen.arc&&known(wx,wy)){
+      pen.beginPath();pen.arc(u,t,6,0,Math.PI*2);pen.strokeStyle='#ffeec8';pen.stroke();
+    }
+    dot(wx,wy,'#fff2c8',5,'#152b31');
   }
   function pan(dx,dy){
     const v=view(chart,centerX,centerY,span);
@@ -169,7 +181,7 @@ export function harborChart(mini,chart,storage){
     },
     recenter(x,y){if(previous)span=previous[2];previous=null;centerX=x/CELL;centerY=y/CELL;},
     render(x,y,peers,goal,expanded,layer=0,sightings=[],fields=[]){
-      draw(mini,view(mini,x/CELL,y/CELL,30),x,y,peers,goal,layer,sightings,fields);
+      draw(mini,view(mini,x/CELL,y/CELL,16),x,y,peers,goal,layer,sightings,fields);
       if(expanded){draw(chart,view(chart,centerX,centerY,span),x,y,peers,goal,layer,sightings,fields);const label=document.getElementById('chart-scale');if(label)label.textContent=Math.round(span*CELL).toLocaleString()+' units across';}
     }
   };

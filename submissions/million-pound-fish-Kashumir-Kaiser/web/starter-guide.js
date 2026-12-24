@@ -9,6 +9,7 @@ const dirs=[[-1,0],[1,0],[0,-1],[0,1]];
 export function starterTargets(town=STARTER_TOWN){
  return {
   head:town.settlements.map(s=>({...cellCenter(s.head),name:s.name+' · Village head'})),
+  market:town.settlements.map(s=>({...cellCenter(s.market),name:s.name+' · Market'})),
   captain:town.settlements.map(s=>({...cellCenter(s.captain),name:s.name+' · Ferry'})),
   boarding:town.coastAccess.filter(s=>s[4]===0).map(s=>({...cellCenter(s),name:'Launch your skiff'})),
   fishing:[...town.docks.filter(d=>d.fish).flatMap(d=>Array.from({length:d.end-d.start+1},(_,i)=>({...cellCenter([d.start+i,d.row]),name:'Fishing pier'}))),

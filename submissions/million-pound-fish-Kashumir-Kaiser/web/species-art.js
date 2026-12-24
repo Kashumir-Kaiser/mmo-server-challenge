@@ -3,12 +3,16 @@
 // The legacy Leviathan keeps its dedicated phase atlas.
 import {SPECIES,speciesById} from './fish-visuals.js';
 const W=38,H=20,FRAMES=5;
+function mix(a,b,f){
+  return '#'+[1,3,5].map(i=>Math.round(parseInt(a.slice(i,i+2),16)*(1-f)+parseInt(b.slice(i,i+2),16)*f).toString(16).padStart(2,'0')).join('');
+}
 export function createSpeciesArt(){
   const atlas=Object.assign(document.createElement('canvas'),{width:W*FRAMES,height:H*SPECIES.length});
   const g=atlas.getContext('2d');g.imageSmoothingEnabled=false;
   for(const s of SPECIES){
     if(s.id===17)continue;
-    const [ink,body,belly,accent]=s.colors;
+    const [edge,body,belly,accent]=s.colors;
+    const ink=mix(edge,'#102036',.37),shade=mix(edge,body,.46),rim=mix(belly,'#fffbe4',.64);
     for(let f=0;f<FRAMES;f++){
       const ox=f*W,oy=(s.id-1)*H,t=[0,2,3,1,-1][f];
       const r=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(ox+W-x-w,oy+y,w,h);};
@@ -55,6 +59,72 @@ export function createSpeciesArt(){
         p([[15,11],[24,12],[33,11],[31,14],[23,15],[17,13]],belly);
         p([[17,7],[21,2],[25,3],[25,6]],ink);p([[19,13],[24,18],[26,14]],ink);eye=[31,7];center=[17,7,12,5];
       }
+      // Model a caudal peduncle and two curved fin lobes. The tail flexes
+      // around the joint so even a small fish reads against the water.
+      if(s.shape!==4&&s.shape!==5){
+        const fin=s.id===1?'#e7a04f':s.shape===6?shade:body;
+        const crease=s.id===1?'#ffce71':accent;
+        const tip=s.shape===6?1:s.shape===0||s.shape===3?4:3;
+        const top=Math.max(1,tip+Math.round(t*.65)),bottom=20-top;
+        p([[2,top+2],[10,9],[13,9],[13,11],[10,11],[2,bottom-2],[5,10]],shade);
+        p([[3,top+2],[9,9],[6,9],[4,8]],fin);
+        p([[3,bottom-2],[9,11],[6,11],[4,12]],fin);
+        r(7,9,5,1,rim);r(10,10,5,1,body);
+        r(4,top+3,2,1,crease);r(4,bottom-4,2,1,fin);
+      }
+      if(s.shape===1||s.shape===6){
+        // A contrasting back, translucent dorsal and a pale lower jaw.
+        p([[11,8],[18,6],[24,5],[32,6],[36,9],[32,10],[10,10]],shade);
+        p([[12,9],[18,7],[28,6],[34,8],[36,10],[30,13],[19,13],[11,11]],body);
+        p([[13,10],[25,11],[36,10],[31,13],[21,14],[15,12]],belly);
+        p([[14,12],[18,14],[16,16],[21,15],[23,13]],ink);
+        p([[17,13],[18,15],[21,14]],body);
+        r(21,12,8,1,rim);
+        if(s.shape===1){
+          p([[16,7],[20,2],[24,4],[26,6]],ink);
+          p([[18,6],[20,3],[23,4],[24,6]],s.id===1?'#f3aa54':body);
+          r(18,6,7,1,shade);
+          r(23,6,5,1,rim);
+        }else{
+          p([[18,6],[19,2],[22,6]],body);
+          r(19,5,3,1,shade);
+        }
+        if(s.id===1){
+          r(17,7,10,1,'#9bdce4');r(11,10,16,1,'#fff2bb');
+          r(11,11,11,1,'#ace3ed');r(17,14,3,1,'#ffba5a');
+        }
+      }else if(s.shape===2){
+        // A wide sail, rounded lower fins and a raised scale line.
+        p([[13,6],[15,1],[21,1],[27,3],[16,8]],ink);
+        p([[15,5],[16,2],[20,2],[23,3],[19,5]],shade);
+        r(16,3,3,1,accent);r(17,4,3,1,body);
+        p([[11,8],[18,5],[23,4],[29,5],[27,7],[16,8],[12,10]],shade);
+        r(20,4,6,1,rim);r(27,5,3,1,rim);
+        p([[14,11],[18,14],[23,16],[27,17],[30,16],[25,18],[19,17]],belly);
+        p([[14,13],[21,16],[15,18]],ink);
+        r(16,15,2,1,accent);r(22,16,5,1,rim);
+      }else if(s.shape===3){
+        for(const [a,b] of [[16,4],[22,3],[27,4]])r(a,b,1,3,body);
+        r(15,7,6,1,shade);r(21,6,7,1,rim);r(18,14,7,1,rim);
+      }else if(s.shape===0){
+        p([[18,6],[21,3],[24,4],[24,5]],body);r(22,3,2,1,accent);
+        r(14,8,3,1,shade);r(20,5,8,1,rim);r(18,13,5,1,rim);
+        r(21,15,2,1,body);r(22,16,1,1,accent);
+      }else if(s.shape===4){
+        p([[1,12+t],[13,9],[15,10],[3,13+t]],body);
+        p([[15,8],[20,4],[23,2],[25,4],[22,4],[17,8]],rim);
+        p([[17,12],[21,15],[27,14],[21,17]],shade);
+        r(14,9,3,1,accent);r(27,6,2,1,accent);
+      }else if(s.shape===5){
+        p([[4,10],[8,9],[12,11],[7,13]],body);
+        p([[13,15],[16,16],[18,18],[15,18]],body);
+        p([[26,14],[29,14],[31,17],[28,16]],body);
+        r(17,3,6,1,rim);r(14,5,2,1,rim);r(25,5,2,1,rim);
+        r(16,12,10,1,shade);r(14,11,11,1,rim);
+        r(31,7,6,5,ink);r(32,7,4,4,body);r(30,8,3,3,body);
+        r(32,7,4,1,accent);r(33,10,4,1,belly);
+        r(32,8,1,2,shade);eye=[34,8];
+      }
       const [x,y,w,h]=center;
       if(s.pattern==='stripe')r(x,y+1,w,1,accent);
       else if(s.pattern==='bars')for(let j=0;j<3;j++)r(x+j*Math.floor(w/3),y,1,h,accent);
@@ -91,7 +161,22 @@ export function createSpeciesArt(){
       if(s.boss===2){r(16,6,4,3,ink);r(24,10,5,3,ink);r(18,7,1,1,belly);r(26,11,1,1,belly);p([[7,8],[3,1],[1,0],[3,8]],accent);}
       if(s.boss===3){for(const [a,b] of [[14,6],[20,4],[25,7],[18,10]]){r(a,b,3,3,ink);r(a+1,b+1,1,1,accent);}p([[15,4],[17,0],[19,4]],accent);}
       if(s.boss===4){p([[18,7],[20,0],[24,0],[26,7]],accent);r(30,12,5,1,ink);r(31,13,1,1,belly);r(33,13,1,1,belly);}
-      r(eye[0],eye[1],2,2,'#1e3137');r(eye[0],eye[1],1,1,'#fff0ce');
+      // Near fin, sloped gill cover and a crisp forward-looking eye.
+      if(s.shape!==4&&s.shape!==5){
+        const gill=s.shape===1||s.shape===6?28:27;
+        r(gill,8,1,3,shade);r(gill+1,11,1,1,shade);
+        p([[gill,10],[gill-6,12],[gill-4,14],[gill-1,13]],ink);
+        r(gill-4,12,3,1,s.id===1?'#f6a64b':accent);
+        r(gill-2,11,2,1,rim);
+        r(34,10,3,1,ink);r(33,11,2,1,belly);
+      }
+      const [ex,ey]=eye;
+      if(s.shape!==5){
+        r(ex-1,ey-1,4,4,ink);
+        r(ex,ey-1,2,4,'#ffd577');
+        r(ex-1,ey,4,2,'#ffd577');
+      }
+      r(ex,ey,2,2,'#0e2334');r(ex,ey,1,1,'#fffeea');
     }
   }
   function blit(ctx,id,frame,x,y,scale=1){
@@ -101,5 +186,43 @@ export function createSpeciesArt(){
   }
   function centered(ctx,id,frame,x,y,scale=1){return blit(ctx,id,frame,x-W*scale/2,y-H*scale/2,scale);}
   function portrait(ctx,id,w,h){return centered(ctx,id,0,w/2,h/2,Math.max(1,Math.min(3,Math.floor(Math.min(w/W,h/H)))));}
-  return {blit,centered,portrait};
+  // Concentric broken rings stay below an ordinary catch. The larger ring
+  // expands and fades with each tail beat, then falls back into the sea.
+  function wake(ctx,x,y,pose,now){
+    const before=ctx.globalAlpha??1,scale=pose.scale;
+    const left=Math.round(x),line=Math.round(y+4*scale);
+    const t=now%830/830,w=Math.round((18+7*t)*scale),h=Math.round((4+4*t)*scale);
+    ctx.fillStyle='#0b3652';ctx.globalAlpha=before*.47;
+    ctx.fillRect(left-16*scale,line-2*scale,32*scale,4*scale);
+    ctx.fillRect(left-12*scale,line+2*scale,24*scale,2*scale);
+    ctx.fillStyle='#99ebdf';ctx.globalAlpha=before*.72*(1-t);
+    ctx.fillRect(left-10*scale,line-h,20*scale,1);
+    ctx.fillRect(left-11*scale,line+h,22*scale,1);
+    for(const side of [-1,1]){
+      ctx.fillRect(left+side*(w-2)-2,line-1,5,2);
+      ctx.fillRect(left+side*(w-5)-3,line+Math.round(h*.67),6,1);
+      ctx.fillRect(left+side*(w-4)-3,line-Math.round(h*.7),6,1);
+    }
+    ctx.globalAlpha=before;
+  }
+  function spray(ctx,x,y,pose,now){
+    const before=ctx.globalAlpha??1,scale=pose.scale;
+    const u=Math.round(x),v=Math.round(y+5*scale);
+    const flick=Math.round(2*Math.sin(now*.012));
+    ctx.fillStyle='#ceffed';
+    ctx.fillRect(u-16*scale+flick,v,7*scale,1);
+    ctx.fillRect(u-9*scale,v+scale,6*scale,1);
+    ctx.fillRect(u+8*scale,v,7*scale,1);
+    ctx.fillRect(u+13*scale-flick,v-scale,4*scale,1);
+    ctx.fillStyle='#fffbd9';
+    for(let i=0;i<7;i++){
+      const t=((now+i*129)%580)/580;
+      const foot=i<5?15:-14,dx=(i<5?1:-1)*t*(5+i%3*3);
+      const dy=4*t*(1-t)*(4+(i*7)%5+pose.tension*10);
+      ctx.globalAlpha=before*(1-t*t);
+      ctx.fillRect(u+Math.round((foot+dx)*scale),v-Math.round(dy*scale),i%3===0?2:1,2);
+    }
+    ctx.globalAlpha=before;
+  }
+  return {blit,centered,portrait,wake,spray};
 }

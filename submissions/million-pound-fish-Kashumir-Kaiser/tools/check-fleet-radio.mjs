@@ -14,7 +14,7 @@ const part=(a,b)=>{
 const make=new Function('atVillageHead','createQuestUI',`
   let me=1,fight=false,ferryRide=false,panel=null,layer=1,x,y,inventory;
   let ferryFinish=null,ferryPending=null,supplyPending=null,masterPending=null,talking=false;
-  const nil=()=>null,STARTER_ECONOMIES=[],starterVillageAt=nil,art={npcNear:nil},atShop=nil,talkNearby=nil,atCaptain=nil,nearbySign=nil,
+  const nil=()=>null,STARTER_ECONOMIES=[],starterVillageAt=nil,art={npcNear:nil,petNear:nil},atShop=nil,talkNearby=nil,atCaptain=nil,nearbySign=nil,
     masterNear=nil,innNear=nil,specialistNear=nil,talkButton={radio:false,hasAttribute(){return this.radio},toggleAttribute(_,value){this.radio=value}},calls=[],nodes={};
   const $=k=>nodes[k]??={dataset:{},children:[]};
   const setText=(k,t)=>$(k).textContent=t;

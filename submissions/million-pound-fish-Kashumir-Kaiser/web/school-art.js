@@ -1,14 +1,17 @@
 // Fixed-size shared environment atlas. Landscape tiles are baked into
 // existing terrain chunks. Props and houses are single cached blits.
+import {crown,paintPine} from './forest-art.js';
+import {paintPalm} from './island-art.js';
+import {paintTiledRoof} from './landmark-art.js';
 import {CENTRAL_ISLANDS,centralCell} from './central-islands.js';
 import {createOceanArt} from './ocean-art.js';
 import {NPCS} from './masters.js';
 import {drawWindTree,paintFlag} from './ambient-art.js';
 const styles=[
- {wall:'#e0b483',shade:'#a87957',roof:'#a73f36',hi:'#dc8351',edge:'#693d32',trim:'#f1c16c',stone:'#b5a08b',path:'#a96042'},
- {wall:'#e0e5cf',shade:'#adbaa6',roof:'#36786c',hi:'#8cb69b',edge:'#375d55',trim:'#d7d8ab',stone:'#97b0a7',path:'#a5bab0'},
- {wall:'#d9b886',shade:'#9e794f',roof:'#3a8174',hi:'#9bc7a0',edge:'#4b6554',trim:'#ebcc89',stone:'#899d82',path:'#c4a174'},
- {wall:'#a4afb1',shade:'#717e87',roof:'#414e65',hi:'#7e8f9e',edge:'#303b4a',trim:'#d8b875',stone:'#8c989e',path:'#6e828c'}
+ {wall:'#ffda94',shade:'#ad6546',roof:'#b33027',hi:'#ec6d3e',edge:'#542736',trim:'#ffcf6f',stone:'#dbab7d',path:'#bf623b'},
+ {wall:'#f4eac7',shade:'#74a38f',roof:'#18596a',hi:'#35a69b',edge:'#1d4551',trim:'#e6d699',stone:'#ccd5ae',path:'#8fb9a2'},
+ {wall:'#ffce8a',shade:'#ad6d45',roof:'#18675d',hi:'#52bb8a',edge:'#214b48',trim:'#ffd481',stone:'#e2bd79',path:'#be8a4f'},
+ {wall:'#c7d3d1',shade:'#64788b',roof:'#313e5d',hi:'#7182a1',edge:'#212e46',trim:'#ffcb66',stone:'#a0abb3',path:'#6b8198'}
 ];
 const ink='#344345',wood='#785b42';
 function rasterPoly(r,points,c){
@@ -34,6 +37,7 @@ export function paintSchoolHouse(r,p,t,job,master=null){
  const door=(x=12,y=29,w=8,h=12)=>{
   r(x,y,w,h,s.edge);r(x+2,y+1,w-4,h-2,wood);
   r(x+2,y+2,1,h-3,s.shade);r(x+w-3,y+6,1,1,warm);
+  r(x,y,w,1,s.trim);r(x+2,y+2,w-4,3,ink);r(x+3,y+2,2,1,warm);
  };
  const steps=(x=11,w=10)=>{
   r(x,40,w,2,s.edge);r(x-1,42,w+2,1,s.stone);r(x,43,w,1,s.shade);
@@ -41,10 +45,17 @@ export function paintSchoolHouse(r,p,t,job,master=null){
  // Eave end, roof ridge, front pitch, and one side pitch.
  const roof=(x,y,w,h,mode=t)=>{
   const R=x+w,L=x+Math.floor(w*.26),E=R-Math.floor(w*.23),mid=x+Math.floor(w*.55),b=y+h;
+  if(master&&mode!==3){
+   paintTiledRoof(r,x,y,w,h-2,[s.roof,s.hi,s.edge,s.trim]);
+   // Raised corners and glazed ridge tiles on the academy galleries.
+   for(const a of [x,R-3]){r(a,b-4,3,4,s.edge);r(a,b-4,3,1,s.trim);}
+   return;
+  }
   if(mode===3){
    p([[x,y+3],[R-4,y],[R,b-4],[R,b],[x,b]],s.edge);
    p([[x+2,y+4],[R-5,y+2],[R-3,b-4],[x+2,b-2]],s.roof);
    r(x+2,y+4,w-8,1,s.hi);r(x,b-2,w,2,s.shade);
+   for(let u=x+2;u<R-2;u+=5)r(u,b-3,2,2,s.trim);
    return;
   }
   if(mode===2){
@@ -58,9 +69,12 @@ export function paintSchoolHouse(r,p,t,job,master=null){
   p([[x,b-curve],[x+4,b-4],[L,y+2],[E,y],[R-4,b-4],[R,b-curve],[R,b+1],[x,b+1]],s.edge);
   p([[x+2,b-2],[L,y+3],[E,y+2],[R-2,b-2]],s.roof);
   p([[E,y+2],[R-2,b-2],[mid,b-2],[mid,y+3]],s.shade);
-  r(L,y+1,Math.max(1,E-L),1,s.hi);
+  r(L,y+1,Math.max(1,E-L),1,s.trim);
+  r(x,b-4,2,4,s.edge);r(R-2,b-4,2,4,s.edge);
+  r(x,b-4,2,1,s.trim);r(R-2,b-4,2,1,s.trim);
   for(let j=y+5;j<b-2;j+=3){const q=Math.max(3,Math.floor((b-j)*w/(h*4)));r(x+q,j,Math.max(1,mid-x-q),1,s.hi);}
   r(x+1,b-1,w-2,1,s.hi);
+  for(let u=x+2;u<R-2;u+=4)r(u,b-1,2,1,s.trim);
  };
  const post=(x,y,h)=>{r(x,y,3,h,s.edge);r(x+1,y,1,h,s.trim);};
  const sign=(x,y,w=12)=>{r(x,y,w,5,s.edge);r(x+1,y+1,w-2,3,s.trim);r(x+3,y+2,w-6,1,s.roof);};
@@ -88,6 +102,12 @@ export function paintSchoolHouse(r,p,t,job,master=null){
     roof(1,15,30,8,3);post(3,22,18);post(26,22,18);door(11,28,10,13);
     window(7,26,3,7,true);window(22,26,3,7,true);r(24,4,1,10,s.trim);r(25,4,6,5,s.roof);
    }
+   // The deliberate double door is kept at the same interaction point.
+   r(11,29,10,12,s.edge);r(12,30,8,10,wood);r(12,30,8,1,s.trim);
+   for(const x of [12,17]){
+    r(x,31,3,4,s.edge);r(x+1,31,2,2,glass);r(x,36,3,3,s.shade);
+   }
+   r(15,31,1,9,s.edge);r(14,36,1,1,s.trim);r(17,36,1,1,s.trim);
    steps();return;
   }
   if(master.id===5){ // He: open tackle emporium, roofed stall and stock loft.
@@ -111,11 +131,22 @@ export function paintSchoolHouse(r,p,t,job,master=null){
   steps();return;
  }
  // Ordinary plots use the same role catalog as the starter village.
- if(job===0){ // market
-  box(2,23,28,17);roof(0,14,32,12);r(2,28,28,4,s.edge);
-  for(let i=0;i<7;i++)r(2+i*4,28,4,3,i%2?s.trim:s.roof);
-  post(3,32,8);post(26,32,8);r(7,32,18,5,s.edge);r(6,36,20,4,wood);
-  r(9,35,6,1,glass);r(18,35,5,1,s.stone);sign(10,24);
+ const tile=(x,y,w,h,roof=s.roof,glaze=s.hi)=>paintTiledRoof(r,x,y,w,h,[roof,glaze,s.edge,s.trim]);
+ const windowBox=(x,y)=>{
+  r(x,y,7,5,s.edge);r(x+1,y+1,5,3,wood);r(x,y+1,7,2,'#39634a');
+  r(x+1,y,2,2,'#ffcd5b');r(x+4,y,2,2,'#ff8c50');
+ };
+ if(job===0){ // Local exchange with a striped canvas shade.
+  box(2,14,28,27);tile(0,2,32,14);
+  r(9,11,14,9,s.edge);r(10,12,12,7,s.trim);
+  p([[11,15],[14,13],[17,13],[19,15],[21,13],[21,18],[19,16],[15,18],[11,16]],s.roof);
+  r(1,21,30,7,s.edge);
+  for(let i=0;i<7;i++){
+   const x=2+i*4;
+   r(x,22,4,4,i%2?'#ffebbf':s.hi);r(x,26,4,2,i%2?s.trim:s.roof);
+  }
+  post(2,28,12);post(27,28,12);r(6,29,20,10,s.edge);r(5,35,22,5,wood);
+  r(5,34,22,2,s.trim);r(8,32,5,2,'#b8e8e4');r(18,32,6,2,'#ed8e57');
  }else if(job===1){ // forge and rod workshop
   box(3,24,26,17,s.shade);r(22,6,6,20,s.edge);r(23,7,4,17,s.stone);
   for(let y=9;y<23;y+=4)r(23,y,4,1,s.shade);
@@ -128,65 +159,76 @@ export function paintSchoolHouse(r,p,t,job,master=null){
  }else if(job===3){ // watch and harbor office
   box(2,24,28,17);box(19,8,10,19,s.shade);roof(17,1,15,10);roof(0,17,24,10);
   window(22,12,4,6);window(5,30,5,6);door(12,29);r(27,1,1,10,wood);r(28,1,4,4,s.trim);
- }else if(job===4){ // study / residence with lattice screens
-  box(6,24,20,17);roof(1,12,30,15);
-  for(const x of [6,21]){r(x,29,5,10,s.edge);r(x+1,30,3,8,s.wall);r(x+2,30,1,8,s.shade);r(x+1,34,3,1,s.shade);}
-  door(12,30);post(3,27,14);post(26,27,14);
- }else if(job===5){ // low service shed, visible equipment
-  box(2,28,28,13,s.shade);roof(0,19,32,12,2);
-  r(9,31,14,10,s.edge);r(10,32,12,9,wood);r(15,32,1,9,s.trim);crate(2,35);crate(24,35);
- }else{ // smaller domestic cottage, narrow peaked roof and garden
-  box(8,24,16,17);roof(5,13,22,14);
-  window(9,30,4,6,true);door(14,31,7,10);r(3,38,4,3,wood);r(4,35,2,3,'#75905f');
-  r(25,38,4,3,wood);r(26,35,2,3,'#9ab277');
+ }else if(job===4){ // Deep eaves and tall lattice screens.
+  box(3,15,26,26);tile(0,3,32,15);
+  for(const x of [5,21]){
+   window(x,22,6,12);r(x+1,27,4,1,s.trim);windowBox(x,35);
+  }
+  door(11,24,10,17);post(2,20,21);post(27,20,21);
+ }else if(job===5){ // Timber work shed with chimney and broad double doors.
+  box(2,17,28,24,s.shade);
+  r(21,2,6,14,s.edge);r(22,3,4,12,wood);r(20,1,8,3,s.edge);r(21,1,6,1,s.trim);
+  tile(0,7,32,12,'#874638','#c46c40');
+  r(8,23,16,18,s.edge);r(9,24,14,16,wood);r(15,24,2,16,s.trim);
+  for(let n=0;n<13;n++){
+   r(10+n,25+n,1,2,s.trim);r(22-n,25+n,1,2,s.trim);
+  }
+  crate(1,35);crate(25,35);
+ }else if(job===7){ // Glazed courtyard house with a high lantern window.
+  box(3,14,26,27);tile(0,5,32,12);
+  box(10,7,12,11);tile(8,1,16,6);window(13,10,6,7,true);
+  door(11,24,10,17);window(5,22,6,10);window(21,22,6,10);
+  windowBox(4,35);windowBox(21,35);
+ }else if(job===8){ // Boathouse with projecting porch and rolled screens.
+  box(3,15,26,25);tile(0,5,32,13,'#425572','#8494a7');
+  for(const x of [5,21]){window(x,24,6,9);crate(x,35);}
+  door(11,23,10,18);
+  for(const x of [2,27])post(x,21,20);
+  r(1,19,30,6,s.edge);
+  for(let u=2;u<30;u+=4){r(u,20,4,4,u%8===2?s.hi:'#ffefd4');r(u,23,4,2,u%8===2?s.roof:s.trim);}
+ }else{ // Fisher's cottage with a stepped, front-facing gable.
+  box(4,13,24,28);tile(0,3,32,15);
+  p([[4,21],[16,6],[28,21]],s.edge);p([[7,20],[16,9],[25,20]],s.wall);
+  window(13,13,6,6,true);r(4,20,24,2,s.trim);
+  window(6,25,5,8);window(21,25,5,8);door(11,24,10,17);
+  windowBox(3,35);windowBox(22,35);
  }
  steps();
 }
 // Three deliberately different silhouettes for each school biome. The
 // common root datum (16,42) is used by the chunk vegetation index.
 export function paintSchoolTree(r,p,t,v=0){
- const trunk=t===1?'#72865a':'#725942',hi='#b59a65',lean=[-3,1,3][v],cx=16+lean;
+ const trunk=t===1?'#346954':'#754334',hi='#b59a65',lean=[-3,1,3][v],cx=16+lean;
  r(12,40,8,3,'#5a694d');
  if(t===1){ // bamboo: sparse young shoots, dense grove, or tall split clump
   const stems=[[[10,29],[19,37],[25,24]],[[5,28],[12,37],[19,33],[26,30]],[[8,39],[15,29],[23,38]]][v];
   for(const [x,h] of stems){
    const y=42-h;
-   r(x,y,2,h,trunk);r(x,y,1,h,'#b4ca80');
+   r(x,y,2,h,trunk);r(x,y,1,h,'#c4df6d');
    for(let k=y+3;k<39;k+=6)r(Math.max(0,x-1),k,3,1,'#4c7255');
    for(let k=y+3;k<31;k+=8){
-    p([[x,k],[Math.max(0,x-7),k-4],[Math.max(0,x-4),k+1],[x,k+3]],'#487b5c');
-    p([[x+1,k+2],[Math.min(32,x+7),k-2],[Math.min(32,x+5),k+4]],'#83a96c');
+    p([[x,k],[Math.max(0,x-7),k-4],[Math.max(0,x-4),k+1],[x,k+3]],'#225954');
+    p([[x+1,k+2],[Math.min(32,x+7),k-2],[Math.min(32,x+5),k+4]],'#8fc452');
    }
   }
   r(14,38,4,4,trunk);
- }else if(t===2){ // tropical palms, separate lean and crown shapes
-  p([[13,42],[11,33],[cx-2,15],[cx+2,14],[16,32],[19,42]],trunk);r(15,30,1,10,hi);
-  const fronds=[[[cx,15],[6,5],[1,8],[6,12],[cx-2,18]],[[cx,14],[cx-5,2],[cx,0],[cx+5,7],[cx+2,16]],[[cx,15],[27,4],[32,8],[27,12],[cx+2,19]],[[cx,16],[26,17],[31,28],[24,24],[cx+1,19]],[[cx,16],[7,16],[0,26],[7,23],[cx-1,20]]];
-  if(v===2)fronds.push([[cx,17],[cx+7,25],[cx+5,33],[cx+1,27]]);
-  if(v===0)fronds.splice(3,1);
-  for(let j=0;j<fronds.length;j++){const q=fronds[j];p(q,'#315f47');p(q.map(([x,y],k)=>[k===0?x:Math.max(0,Math.min(32,x+(x<cx?1:-1))),y+1]),j%2?'#578858':'#8eb36d');}
-  r(cx-2,14,4,4,'#b5bc75');r(cx-1,18,2,3,'#9c7749');
+  for(const [x,h] of stems){
+   const y=42-h;
+   p([[x,y+1],[x+4,y-2],[x+2,y+3],[x,y+4]],'#9bd967');
+   r(x,y,2,1,'#367652');r(x-2,y+4,3,1,'#77bf66');
+  }
+ }else if(t===2){
+  paintPalm(r,p,v);
  }else if(t===0&&v!==1){ // autumn deciduous trees with layered leaf masses
-  const leaves=['#544f3d','#856642','#b37c4e','#d29b62'];
-  p([[13,42],[13,25],[cx-5,17],[cx-2,16],[17,27],[20,42]],trunk);
+  const leaves=['#653630','#994237','#bd4b24','#e56e29','#ffad42','#ffe16b'];
+  p([[12,42],[13,25],[cx-5,17],[cx-2,16],[17,27],[20,42]],'#61373a');
   r(14,30,2,10,hi);
-  const masses=v===0?[[7,18,7,10],[17,11,10,13],[25,20,7,9],[14,26,12,8]]:[[8,12,8,10],[19,17,11,14],[25,28,6,7],[9,27,8,8]];
-  for(const [x,y,w,h] of masses){
-   const L=Math.max(0,x-w),R=Math.min(32,x+w),T=Math.max(0,y-h),B=Math.min(36,y+h);
-   p([[L,y],[L+3,T+3],[x,T],[R-3,T+3],[R,y],[R-4,B-2],[x,B],[L+3,B-3]],leaves[0]);
-   p([[L+2,y-2],[x,T+2],[R-4,T+5],[R-3,y+3],[x,B-3],[L+4,B-5]],leaves[1]);
-   r(Math.max(0,x-4),T+4,5,2,leaves[3]);r(Math.max(0,x-5),y-1,5,2,leaves[2]);
-  }
- }else{ // rugged conifers: narrow sapling, broad pine, wind-swept crown
-  const leaves=t===0?['#465e43','#6d8050','#a8ad68']:['#354e49','#55786c','#9bb5a0'];
+  const masses=v===0?[[3,18],[15,19],[0,11],[16,8],[8,2],[7,15]]:[[0,8],[13,4],[16,17],[4,19],[2,13],[11,10]];
+  for(const [x,y] of masses)crown(r,x,y,16,15,leaves,y<=15);
+ }else{
+  const leaves=t===0?['#374b36','#466344','#557d43','#7d9c46','#bdbd5a','#f3d777']:['#1e3942','#205351','#296c61','#398274','#7ab39b','#cae2b3'];
   r(14,20,4,22,trunk);r(15,30,1,10,hi);
-  const layers=v===0?4:3,top=v===0?1:v===1?5:3;
-  for(let j=0;j<layers;j++){
-   const y=top+j*8,b=(v===0?6:9)+j*2,c=16+(v===2?j-2:0);
-   p([[c,y],[Math.min(32,c+b),y+12],[Math.min(32,c+b-3),y+15],[Math.max(0,c-b+2),y+15],[Math.max(0,c-b),y+12]],leaves[0]);
-   p([[c,y+2],[c,y+13],[Math.max(0,c-b+2),y+12]],leaves[1]);
-   r(Math.max(0,c-3),y+6,4,1,leaves[2]);
-  }
+  paintPine(r,p,16+(v===2?1:0),v===1?5:0,[26,32,30][v],v===1?30:35,leaves);
  }
 }
 export const SCHOOL_FEATURES=['dragon','drum','dummy','forge','anvil','gate','weapon','lantern','pagoda','incense','zenstone','moonarch','nets','crates','barrels','workbench','crane','spire','trophy','ribs','scoreboard','stormgate','banner'];
@@ -253,15 +295,62 @@ export function paintGroundPatch(r,cx,cy,rx,ry,colors,seed){
  }
 }
 const gardenSoils=[['#9d8955','#b6a06a','#d1bb7e'],['#678f7a','#819b79','#b2c795'],['#548b5c','#72945c','#a1b877'],['#53665e','#708174','#a1a796']];
-// Road entrances share the exact palette and width of the adjoining path.
+// Two extra pixels of dark edging on either side meet the 20px road.
 export function paintPlazaApproach(r,side,style){
-  for(const [inset,c] of [[0,style.edge],[2,style.path],[4,style.stone]]){
+  for(const [inset,c] of [[-2,style.edge],[2,style.path],[4,style.stone]]){
     const lo=8+inset,wide=16-2*inset;
     if(side==='n'){r(lo,0,wide,10,c);r(lo-2,8,wide+4,4,c);}
     else if(side==='s'){r(lo,22,wide,10,c);r(lo-2,20,wide+4,4,c);}
     else if(side==='w'){r(0,lo,10,wide,c);r(8,lo-2,4,wide+4,c);}
     else if(side==='e'){r(22,lo,10,wide,c);r(20,lo-2,4,wide+4,c);}
   }
+}
+// One world-space field for each island: the palette and leaf litter
+// change with the biome, and the tonal bands run across tile boundaries.
+const turf=[
+ ['#bc8443','#cf9951','#dba954','#e4b461','#f5c778'],
+ ['#529374','#5caa7f','#69b589','#75bf8d','#92d18f'],
+ ['#459655','#52a95f','#64b966','#72c269','#89ce73'],
+ ['#406368','#4b7373','#527e7b','#5b837a','#6b9382']
+];
+export function paintSchoolTurf(g,sx,sy,x,y,t,seed){
+ const c=turf[t];
+ for(let v=0;v<32;v+=4){
+  const Y=y*32+v,b=.5*Math.sin(Y/47)+.4*Math.sin(Y/23);
+  let start=0,old=-1;
+  for(let u=0;u<=32;u+=4){
+   const X=x*32+u,n=b+.65*Math.sin(X/43+Y/91)+.38*Math.cos(X/17-Y/22);
+   const k=u===32?-1:Math.min(4,Math.max(0,Math.round(2+n)));
+   if(k!==old){if(old>=0){g.fillStyle=c[old];g.fillRect(sx+start,sy+v,u-start,4);}start=u;old=k;}
+  }
+ }
+ g.fillStyle='#223e492b';
+ for(let i=0;i<3;i++)g.fillRect(sx+3+(seed+i*13)%26,sy+3+((seed>>>9)+i*9)%25,2,1);
+}
+const paving=[
+ ['#c88750','#dc9b61','#ebad72','#f8c681'],
+ ['#719f86','#a3c0a0','#b8d2b0','#d7dcb8'],
+ ['#997640','#bb8e50','#cc9f56','#e9bb6b'],
+ ['#445f67','#637e87','#759095','#92a4a6']
+];
+function paintSchoolRoad(r,t,x,y,N,S,W,E){
+ const colors=paving[t];
+ // Distance to the active spokes rounds dead ends and bends. Block
+ // courses run through junctions without a new border at every turn.
+ for(let v=0;v<32;v+=2){
+  let old=-1,start=0;
+  for(let u=0;u<=32;u+=2){
+   let color=-1;
+   if(u<32){
+    const a=u-15,b=v-15,d=Math.min(Math.hypot(a,b),(W&&a<0)||(E&&a>0)?Math.abs(b):32,(N&&b<0)||(S&&b>0)?Math.abs(a):32),X=x*32+u,Y=y*32+v;
+    if(d<=9){
+     const seam=Y%10===0||(X+6*(Math.floor(Y/10)%2))%16===0;
+     color=d===9?0:d>6||seam?1:(X*3+Y)%26<12?2:3;
+    }
+   }
+   if(color!==old){if(old>=0)r(start,v,u-start,2,colors[old]);start=u;old=color;}
+  }
+ }
 }
 export function paintSchoolGround(g,sx,sy,x,y,region,seed){
  const i=region.island,t=i.theme,s=styles[t],dx=x-i.cx,dy=y-i.cy;
@@ -270,11 +359,21 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
   if(region.plaza){
    for(let v=0;v<32;v+=2)for(let u=0;u<32;u+=2){
     const a=dx*32+u-15,b=dy*32+v-15,d=Math.hypot(a,b);let c=s.path;
-    if(t===0){const border=Math.max(Math.abs(a),Math.abs(b));if(border>100||border>86&&border<91)c=s.trim;else if(d<61&&d>56)c=s.trim;else if(d<52){const wave=Math.sin((a+b*.4)/13)*19;if(Math.abs(b-wave)<11||a>24&&a<42&&Math.abs(b)<24)c=s.trim;else c='#85433c';}}
+    if(t===0){const border=Math.max(Math.abs(a),Math.abs(b));if(border>100||border>86&&border<91)c=s.trim;else if(d<61&&d>56)c=s.trim;else if(d<52){const body=(a+6)**2/1024+b**2/400;
+      if((a+24)**2+(b+4)**2<10)c=s.edge;
+      else if(body<1||a>=19&&a<40&&Math.abs(b)<(a-15)*.82||a>-12&&a<8&&b<-15&&b>-26-a*.6)c=s.trim;
+      else c='#7c3433';}}
     else if(t===1){if(d<87){let side=a<0;if(Math.hypot(a,b+43)<43)side=false;if(Math.hypot(a,b-43)<43)side=true;if(Math.hypot(a,b+43)<11)side=true;if(Math.hypot(a,b-43)<11)side=false;c=side?'#405b59':'#e5e2ca';}else if(d<92)c=s.edge;else if(d<100)c=s.trim;}
     else if(t===2){if(Math.abs(a)%36<3||Math.abs(b)%36<3)c=s.edge;else if(Math.abs(a)<8||Math.abs(b)<8||Math.abs(a-b)<4||Math.abs(a+b)<4)c=s.trim;else if(d<65&&d>59)c=s.roof;}
     else {const border=Math.max(Math.abs(a),Math.abs(b));if(border>100||d<81&&d>76)c=s.trim;else if(Math.abs(a-(b<0?b*.45+22:b*.45-22))<9&&Math.abs(b)<71||Math.abs(b)<7&&Math.abs(a)<26)c=s.trim;else if(d<76)c='#485969';}
+    // Course joints and gold corner inlays set the central crest
+    // into a paved square with a continuous, world-aligned border.
+    const border=Math.max(Math.abs(a),Math.abs(b)),corner=Math.min(Math.abs(a),Math.abs(b));
+    if(border>103)c=s.edge;
+    else if(border>99)c=s.trim;
+    else if(corner>=81&&Math.abs(Math.abs(a)-91)+Math.abs(Math.abs(b)-91)<=10)c=corner>=89&&border<=93?s.trim:s.edge;
     r(u,v,2,2,c);
+    if((b+111)%14===0||(a+111+12*(Math.floor((b+111)/14)%2))%24===0)r(u,v,2,2,'#25394521');
    }
    for(const [side,a,b] of [['n',0,-1],['s',0,1],['w',-1,0],['e',1,0]]){
     const neighbor=centralCell(x+a,y+b);
@@ -283,16 +382,12 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
   }else{
    const path=(a,b)=>{const c=centralCell(a,b);return c?.island===i&&['road','pier'].includes(c.kind);};
    const N=path(x,y-1)||centralCell(x,y-1)?.kind==='home',S=path(x,y+1),W=path(x-1,y),E=path(x+1,y);
-   for(const [inset,c] of [[0,s.edge],[2,s.path],[4,s.stone]]){
-     const lo=8+inset,hi=24-inset;
-     r(W?0:lo,lo,(E?32:hi)-(W?0:lo),hi-lo,c);
-     r(lo,N?0:lo,hi-lo,(S?32:hi)-(N?0:lo),c);
-   }
+   paintSchoolRoad(r,t,x,y,N,S,W,E);
   }
  }else if(region.kind==='home'){
   // Footings blend with soil and the doorstep matches the south road.
   paintGroundPatch(r,16,24,15,7,[s.shade,s.stone,s.path],seed);
-  for(const [inset,c] of [[0,s.edge],[2,s.path],[4,s.stone]])r(8+inset,23,16-2*inset,9,c);
+  paintSchoolRoad(r,t,x,y,false,true,false,false);
  }else if(region.kind==='tree'){
   paintGroundPatch(r,16,25,11,5,gardenSoils[t],seed);
   r(11,24,4,1,'#705e48');r(17,26,4,1,'#705e48');
@@ -307,18 +402,25 @@ export function paintSchoolGround(g,sx,sy,x,y,region,seed){
  }else if(region.kind==='land'&&!region.height){
   // Small irregular clusters instead of stamped full-cell rectangles.
   const col=t===0?'#c6ae72':t===1?'#aab99c':t===2?'#9fc17b':'#99a69d';
-  for(let j=0;j<6;j++){const a=3+(seed+j*13)%26,b=3+((seed>>>8)+j*17)%26;r(a,b,2+(seed+j)%3,1,col);}
+  if(seed%3===0){
+   const a=5+seed%22,b=4+(seed>>>8)%24;
+   r(a,b,4,1,col);r(a+2,b-2,2,1,s.trim);
+  }
  }
 }
 export function createSchoolArt(){
  const atlas=Object.assign(document.createElement('canvas'),{width:512,height:512}),g=atlas.getContext('2d');
  let slot=0;const bake=(paint)=>{const x=(slot%16)*32,y=Math.floor(slot++/16)*48;const r=(a,b,w,h,c)=>{const l=Math.max(0,a),t=Math.max(0,b),rr=Math.min(32,a+w),bb=Math.min(48,b+h);if(rr<=l||bb<=t)return;g.fillStyle=c;g.fillRect(x+l,y+t,rr-l,bb-t);};paint(r,(pts,c)=>rasterPoly(r,pts,c));return {x,y,w:32,h:48};};
- const houses=styles.map((s,t)=>Array.from({length:7},(_,j)=>bake((r,p)=>paintSchoolHouse(r,p,t,j))));
+ const houses=styles.map((s,t)=>Array.from({length:9},(_,j)=>bake((r,p)=>paintSchoolHouse(r,p,t,j))));
  const residences=new Map(NPCS.map(m=>[m.id,bake((r,p)=>paintSchoolHouse(r,p,CENTRAL_ISLANDS.find(i=>i.id===m.island).theme,0,m))]));
  const trees=styles.map((s,t)=>Array.from({length:3},(_,v)=>bake((r,p)=>paintSchoolTree(r,p,t,v))));
  const props=styles.map((s,t)=>Object.fromEntries([...new Set(CENTRAL_ISLANDS[t].features.map(a=>a[2]))].filter(k=>k!=='pond').map(k=>[k,bake((r,p)=>feature(r,p,k,t))])));
  if(slot>128)throw Error('School atlas overflow');
  const ocean=createOceanArt(atlas,g,Math.ceil(slot/16)*48);
  const draw=(ctx,s,x,y)=>ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y-16,s.w,s.h);
- return {ocean,house:(ctx,t,j,x,y,master=null)=>draw(ctx,residences.get(master?.id)??houses[t][j]??houses[t][0],x,y),tree:(ctx,t,x,y,v=0,w=32,h=48,wind=null)=>{const s=trees[t][v]??trees[t][0];if(wind===null)ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y,w,h);else drawWindTree(ctx,atlas,s,x,y,w,h,wind);},feature:(ctx,t,k,x,y,now=0,seed=0,wind=.5)=>{const s=props[t][k];if(s){draw(ctx,s,x,y);if(k==='banner')paintFlag(ctx,x+17,y-6,now,seed,wind,styles[t].roof,styles[t].trim,true);if(k==='forge'){const f=Math.floor(now/170+seed%7)%3;ctx.fillStyle='#f2bd65';ctx.fillRect(x+14,y+17-f,3,3+f);ctx.fillStyle='#ed8c49';ctx.fillRect(x+18,y+19-f,1,2);}}},slots:slot};
+ return {ocean,house:(ctx,t,j,x,y,master=null,w,h)=>{
+  const s=residences.get(master?.id)??houses[t][j]??houses[t][0];
+  if(w&&h)ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y,w,h);
+  else draw(ctx,s,x,y);
+ },tree:(ctx,t,x,y,v=0,w=32,h=48,wind=null)=>{const s=trees[t][v]??trees[t][0];if(wind===null)ctx.drawImage(atlas,s.x,s.y,s.w,s.h,x,y,w,h);else drawWindTree(ctx,atlas,s,x,y,w,h,wind);},feature:(ctx,t,k,x,y,now=0,seed=0,wind=.5)=>{const s=props[t][k];if(s){draw(ctx,s,x,y);if(k==='banner')paintFlag(ctx,x+17,y-6,now,seed,wind,styles[t].roof,styles[t].trim,true);if(k==='forge'){const f=Math.floor(now/170+seed%7)%3;ctx.fillStyle='#f2bd65';ctx.fillRect(x+14,y+17-f,3,3+f);ctx.fillStyle='#ed8c49';ctx.fillRect(x+18,y+19-f,1,2);}}},slots:slot};
 }

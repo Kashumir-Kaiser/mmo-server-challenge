@@ -6,9 +6,9 @@ export function atVillageHead(x,y,layer){
 }
 const states={
   available:['Available','Accept quest','Ready for your first catch? Cast from a skiff, a beach or a fishing pier.'],
-  active:['In progress','Quest in progress','Stop moving and cast. Land a fish, then call the fleet guide or visit a village head.'],
-  ready:['Ready to report','Report catch & claim reward','You landed one! Tell me about it and take a crafting material. The fish stays in your pack.'],
-  complete:['Completed','Quest completed','The village has another angler! Your first-catch tutorial is complete. Your skiff launches automatically.']
+  active:['In progress','Quest in progress','Hold still and cast. When you land one, call me on the radio or visit a village head.'],
+  ready:['Ready to report','Report catch & claim reward','You landed one! Show me your catch and I’ll give you a crafting material. You keep the fish.'],
+  complete:['Completed','Quest completed','Your first catch opened all four island schools. Choose an island on the chart and meet its fishing master.']
 };
 const keys=Object.keys(states);
 export function createQuestUI(find,send,near,now){
@@ -17,6 +17,8 @@ export function createQuestUI(find,send,near,now){
     const valid=Object.hasOwn(states,state),entry=valid?states[state]:['Waiting for quest data','Quest unavailable','Waiting for your character data. If this persists, reconnect to the updated server.'];
     const button=find('quest-choice');
     button.disabled=!!pending||!valid;
+    // Once completed the main action already returns to the world.
+    find('bye-choice').hidden=state==='complete';
     find('quest-status').textContent=pending?'Waiting for server…':entry[0];
     find('quest-status').dataset.state=valid?state:'loading';
     find('quest-action').textContent=pending?'Sending request…':entry[1];

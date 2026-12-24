@@ -22,7 +22,7 @@ export function buildView(record){
   const a=record?.attributes??[0,0,0,0,0],r=ATTRIBUTE_RULES;
   const points=(record?.rank??0)*r.points_per_rank;
   return {a,points,free:points-a.reduce((n,v)=>n+v,0),revision:record?.build_revision??0,
-    effects:[`+${Math.floor(a[0]/r.strength_step)} pulls at quality ${r.strength_quality}+`,`+${a[1]*r.control_pct}% contribution`,`+${Math.floor(a[2]/r.endurance_step)} line damage capacity`,`Start ${60+a[3]*r.focus_start} · recover ${15+Math.floor(a[3]/r.focus_regen_step)} per hit`,`+${a[4]*r.luck_pct} percentage points regional rare chance` ]};
+    effects:[`+${Math.floor(a[0]/r.strength_step)} pulls at quality ${r.strength_quality}+`,`+${a[1]*r.control_pct}% contribution`,`+${Math.floor(a[2]/r.endurance_step)} line damage capacity`,`Start ${60+a[3]*r.focus_start} · recover ${[6,10,15].map(n=>n+Math.floor(a[3]/r.focus_regen_step)).join("/")} per hit`,`+${a[4]*r.luck_pct} percentage points regional rare chance` ]};
 }
 export function rankView(record){
   const p=record??{xp:0,rank:0,catches:0,shares:0,best:0,crew_best:0};
