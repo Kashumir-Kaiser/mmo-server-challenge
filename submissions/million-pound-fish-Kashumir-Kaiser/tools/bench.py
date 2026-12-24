@@ -81,6 +81,7 @@ RESEARCH_DEFAULTS = {
     "TIDE_TX_RELIABLE_GSO": "40",
     "TIDE_TX_BATCH_WIDTH": "32",
     "TIDE_TX_BATCH_BYTES": "0",
+    "TIDE_TX_SELECTION_PLAN": "off",
     "TIDE_TX_INLINE_SNAPSHOT": "off",
     "TIDE_PORT_COST": "work",
     "TIDE_PORT_PARTITION": "dynamic",
@@ -142,6 +143,7 @@ MODE_VALUES = {
     "TIDE_FANOUT_COUNTERS": {"0", "1"},
     "TIDE_AOI_HISTORY": {"off", "survey"},
     "TIDE_SURVEY_SPLIT": {"on", "adaptive", "off"},
+    "TIDE_TX_SELECTION_PLAN": {"off", "on"},
     "TIDE_TX_INLINE_SNAPSHOT": {"off", "on"},
     "TIDE_PORT_COST": {"work", "elapsed"},
     "TIDE_PORT_PARTITION": {"dynamic", "bounded"},
@@ -1231,6 +1233,7 @@ def self_test():
     assert LEGACY_THRESHOLD["TIDE_TX_BATCH_WIDTH"] == "32"
     assert LEGACY_THRESHOLD["TIDE_TX_PLAN_MEMO"] == "off"
     assert THRESHOLD["TIDE_TX_BATCH_WIDTH"] == "64"
+    assert THRESHOLD["TIDE_TX_SELECTION_PLAN"] == "on"
     assert THRESHOLD["TIDE_TX_BATCH_BYTES"] == "262144"
     for key in ("TIDE_TX_PLAN_MEMO", "TIDE_TX_HEADER_REUSE", "TIDE_TX_FRAME_POOL",
                 "TIDE_TX_REL_META_POOL", "TIDE_TX_RESOLVE_ONCE", "TIDE_TX_CACHE_DIRTY",

@@ -84,6 +84,7 @@ struct UdpTuning {
     lazy_queue:bool,
     direct_pack:bool,
     planned_pack:bool,
+    selection_plan:bool,
     #[cfg(target_os="linux")]
     shared_state:scatter::SharedStateMode,
     queued_scatter:bool,
@@ -169,6 +170,7 @@ impl UdpTuning {
             size_classes:flag("TIDE_TX_SIZE_CLASSES"),
             direct_pack:flag("TIDE_TX_DIRECT_PACK"),
             planned_pack:flag("TIDE_TX_PLANNED_PACK"),
+            selection_plan:flag("TIDE_TX_SELECTION_PLAN"),
             #[cfg(target_os="linux")]
             shared_state:scatter::SharedStateMode::configured(),
             queued_scatter:flag("TIDE_TX_QUEUED_SCATTER"),
@@ -5513,6 +5515,36 @@ impl Packer {
     // never borrow the mutable next-tick spatial snapshot.
     fn planned_state_tail(&mut self,records:&[[u8;13]],runs:&[std::ops::Range<usize>],
                           tick:u32,count:usize,tail:&[u8])->Option<usize> {
+        let mut spans=runs.iter().cloned().filter(|r|!r.is_empty());
+        let mut next=spans.next();
+        let result=self.planned_layout(tick,count,tail,|buf,n|{
+            let mut left=n;
+            while left!=0 {
+                let run=next.as_mut().expect("visibility run count");
+                let k=left.min(run.len());
+                buf.extend_from_slice(records[run.start..run.start+k].as_flattened());
+                run.start+=k;left-=k;
+                if std::ops::Range::is_empty(run){next=spans.next();}
+            }
+        });
+        debug_assert!(result.is_none()||next.is_none());
+        result
+    }
+
+    fn planned_selection_tail(&mut self,records:&[[u8;13]],selection:&[crate::view::StateSelection],
+                              tick:u32,count:usize,tail:&[u8])->Option<usize> {
+        let mut cursor=SelectionCursor::new(selection);
+        let result=self.planned_layout(tick,count,tail,|buf,n|cursor.append(buf,records,n));
+        debug_assert!(result.is_none()||
+            (cursor.current.base==cursor.current.end&&cursor.items.all(|r|r.base==r.end)));
+        result
+    }
+
+    // The same final headers, segment padding and tail policy apply whether
+    // rows come from expanded runs or directly from the survey masks.
+    #[inline]
+    fn planned_layout(&mut self,tick:u32,count:usize,tail:&[u8],
+                      mut emit:impl FnMut(&mut Vec<u8>,usize))->Option<usize> {
         const HEAD:usize=DATA_HDR+9;
         const FIT:usize=(DGRAM_MAX-HEAD)/13;
         // Small snapshots and every reliable prefix retain the existing
@@ -5542,8 +5574,6 @@ impl Packer {
         h[DATA_HDR+7..HEAD].copy_from_slice(&(FIT as u16).to_le_bytes());
         self.buf.clear();
         self.buf.reserve(total);
-        let mut spans=runs.iter().cloned().filter(|r|!r.is_empty());
-        let mut next=spans.next();
         let mut remaining=count;
         for seg in 0..state_segs {
             let n=remaining.min(FIT);
@@ -5555,18 +5585,11 @@ impl Packer {
                 h[DATA_HDR+7..HEAD].copy_from_slice(&(n as u16).to_le_bytes());
             }
             self.buf.extend_from_slice(&h);
-            let mut left=n;
-            while left!=0 {
-                let run=next.as_mut().expect("visibility run count");
-                let k=left.min(run.len());
-                self.buf.extend_from_slice(records[run.start..run.start+k].as_flattened());
-                run.start+=k;left-=k;
-                if std::ops::Range::is_empty(run){next=spans.next();}
-            }
+            emit(&mut self.buf,n);
             remaining-=n;
             if seg+1<segs{self.buf.resize((seg+1)*DGRAM_MAX,0);}
         }
-        debug_assert!(remaining==0&&next.is_none());
+        debug_assert!(remaining==0);
         if separate {
             h[17]=state_segs as u8;
             self.buf.extend_from_slice(&h[..DATA_HDR]);
@@ -5716,10 +5739,22 @@ impl Packer {
         self.finish()
     }
 
-    fn finish_tick_selection(mut self,records:&[[u8;13]],selection:&[crate::view::StateSelection],
+    fn finish_tick_selection(self,records:&[[u8;13]],selection:&[crate::view::StateSelection],
                    tick:u32,count:usize,tail:&[u8])->(Vec<u8>,usize){
-        if tuning().single_pack&&self.single_state_selection(records,selection,tick,count,tail){
+        let options=tuning();
+        self.finish_tick_selection_mode(records,selection,tick,count,tail,options.single_pack,options.selection_plan)
+    }
+
+    #[inline]
+    fn finish_tick_selection_mode(mut self,records:&[[u8;13]],selection:&[crate::view::StateSelection],
+                   tick:u32,count:usize,tail:&[u8],single:bool,planned:bool)->(Vec<u8>,usize){
+        if single&&self.single_state_selection(records,selection,tick,count,tail){
             return (self.buf,1);
+        }
+        if planned&&count>STATE_RECORDS_PER_DGRAM {
+            if let Some(segs)=self.planned_selection_tail(records,selection,tick,count,tail){
+                return (self.buf,segs);
+            }
         }
         self.state_selected(records,selection,tick,count);
         self.unrel(tail);
@@ -6884,6 +6919,127 @@ mod packing_tests {
                         assert_eq!(expected,actual,"n={n} fragmented={fragmented} reliable={reliable} tail={tail_kind}");
                     }
                 }
+            }
+        }
+    }
+
+    fn selection_fixture(mut n:usize,fragmented:bool)->Vec<crate::view::StateSelection>{
+        use crate::view::StateSelection as Item;
+        let mut items=vec![Item::default()];
+        let mut base=0;
+        if fragmented{
+            for mask in [0xaaaa_aaaa_aaaa_aaaau64,0xff00_0000_001f_0000,0x8100_0000_00ff_0001,
+                         u64::MAX].into_iter().cycle(){
+                let used=mask.count_ones() as usize;
+                if n<used{break;}
+                items.push(Item{base,end:base+64,bits:mask});
+                n-=used;
+                base+=64;
+            }
+        }
+        items.push(Item{base,end:base+n,bits:0});
+        items
+    }
+
+    #[test]
+    fn planned_selection_parity(){
+        use crate::view::StateSelection as Item;
+        use tide::proto::{S_TICK_END,S_INFO};
+        const FIT:usize=STATE_RECORDS_PER_DGRAM;
+        let records:Vec<[u8;13]>=(0..(256*FIT*3)).map(|i|
+            std::array::from_fn(|j|((i*17+j*31)%251) as u8)).collect();
+        let hdr=(u32::MAX,231,8765,9000);
+        let mut tail=vec![0;21];
+        tail[0]=19;
+        tail[2]=S_TICK_END;
+        let duplicate=[&tail[..],&tail[..]].concat();
+        let mut max_tail=vec![0;DGRAM_MAX-DATA_HDR];
+        max_tail[..2].copy_from_slice(&((DGRAM_MAX-DATA_HDR-2) as u16).to_le_bytes());
+        max_tail[2]=S_TICK_END;
+        let tails:[&[u8];5]=[&tail,&max_tail,&[],&[1,0,S_INFO],&duplicate];
+        // Cover both sides of the GSO boundary, including a final
+        // state segment with just enough space for a TICK_END.
+        for n in (0..=3*FIT).chain([
+            MAX_SEGS*FIT-2,MAX_SEGS*FIT-1,MAX_SEGS*FIT,MAX_SEGS*FIT+1,
+            254*FIT,255*FIT-2,255*FIT-1,255*FIT,256*FIT,
+        ]){
+            for fragmented in [false,true]{
+                let items=selection_fixture(n,fragmented);
+                assert_eq!(Item::count(&items),n);
+                let mut runs=Vec::new();
+                Item::expand(&items,&mut runs);
+                for reliable in [false,true]{
+                    let setup=||{
+                        let mut pk=Packer::new(Vec::with_capacity(19),hdr);
+                        if reliable{pk.rel(1,&[1,0,S_INFO]);}
+                        pk
+                    };
+                    for (i,extra) in tails.iter().copied().enumerate(){
+                        let mut probe=setup();
+                        let before=probe.buf.clone();
+                        let got=probe.planned_selection_tail(&records,&items,hdr.2,n,extra);
+                        let mut size=Size::new();
+                        if reliable{size.reliable(3);}
+                        let segments=size.finish(n,extra.len());
+                        let eligible=!reliable&&n>FIT&&i<2&&segments<=255;
+                        assert_eq!(got,eligible.then_some(segments),"n={n} tail={i}");
+                        if got.is_none(){assert_eq!(probe.buf,before);}
+                        if segments>255{continue;}
+                        let mut reference=setup();
+                        old_state(&mut reference,&records,&runs,hdr.2);
+                        reference.unrel(extra);
+                        let expected=reference.finish();
+                        for single in [false,true]{
+                            let actual=setup().finish_tick_selection_mode(&records,&items,hdr.2,n,extra,single,true);
+                            assert_eq!(actual,expected,"n={n} fragmented={fragmented} reliable={reliable} tail={i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired selection packet benchmark, run in release with --nocapture"]
+    fn bench_selection_plan(){
+        use std::hint::black_box;
+        let records:Vec<[u8;13]>=(0..16384).map(|i|
+            std::array::from_fn(|j|((i*17+j*31)%251) as u8)).collect();
+        let hdr=(u32::MAX,231,8765,9000);
+        let mut tail=[0;21];
+        tail[0]=19;
+        tail[2]=tide::proto::S_TICK_END;
+        for n in [64,STATE_RECORDS_PER_DGRAM+1,256,1024,4096]{
+            for fragmented in [false,true]{
+                let items=selection_fixture(n,fragmented);
+                let rounds=3_000_000/n;
+                let measure=|planned:bool|{
+                    let mut buf=Vec::with_capacity(n*16+2048);
+                    let start=std::time::Instant::now();
+                    for _ in 0..rounds{
+                        buf.clear();
+                        let pk=Packer::new(buf,black_box(hdr));
+                        let (out,segs)=pk.finish_tick_selection_mode(black_box(&records),black_box(&items),
+                            hdr.2,n,black_box(&tail),true,black_box(planned));
+                        black_box((&out,segs));
+                        buf=out;
+                    }
+                    start.elapsed().as_nanos() as f64/rounds as f64
+                };
+                measure(false);
+                measure(true);
+                let mut samples=[[0.;11];2];
+                let mut ratios=[0.;11];
+                for i in 0..11{
+                    for variant in [i%2,1-i%2]{
+                        samples[variant][i]=measure(variant==1);
+                    }
+                    ratios[i]=samples[1][i]/samples[0][i];
+                }
+                for row in &mut samples{row.sort_by(f64::total_cmp);}
+                ratios.sort_by(f64::total_cmp);
+                eprintln!("selection_plan n={n} fragmented={fragmented} baseline_ns={:.1} planned_ns={:.1} paired_change={:+.2}%",
+                          samples[0][5],samples[1][5],(ratios[5]-1.)*100.);
             }
         }
     }
