@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {SKILLS,SKILL_KEYS,skillById,learnedSkill,skillsForSchool,techniqueVisible,manualRecovered} from '../web/skill-catalog.js';
 import {questById} from '../web/master-quest-ui.js';
@@ -5,7 +6,10 @@ import {techniqueForm} from '../web/progression-ui.js';
 import {validSkillState,skillAvailability,createSkillUI,checkPlacement} from '../web/skill-ui.js';
 assert.equal(SKILLS.length,32);
 assert.equal(new Set(SKILLS.map(s=>s.id)).size,32);
-assert(SKILLS.every(s=>/^\p{Script=Han}$/u.test(s.glyph)),'Every technique glyph must be a single Han character');
+const marks=readFileSync(new URL('../web/technique-marks.svg',import.meta.url),'utf8');
+assert(SKILLS.every(s=>!('glyph' in s)&&s.name&&s.short));
+assert.equal((marks.match(/<g id=/g)??[]).length,SKILLS.length);
+for(const s of SKILLS.slice(1))assert(marks.includes('transform="translate('+(s.id-1)*16+')"'));
 assert.deepEqual(SKILL_KEYS,['q','r','f','t']);
 for(let i=1;i<=4;i++){assert.equal(skillsForSchool(i).length,6);for(const s of skillsForSchool(i)){assert.equal(questById(s.quest).master,i);assert.equal(skillById(s.id),s);assert(learnedSkill({learned_skills:1<<(s.id-1)},s.id));}}
 const inv={learned_skills:4095,skill_slots:[1,5,7,10]},fight={round:42,start:100,kind:2,members:[[1,1,0],[2,2,0]]};

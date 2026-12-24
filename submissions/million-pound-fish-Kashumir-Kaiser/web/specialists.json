@@ -16,7 +16,12 @@
       "layer": 0,
       "actor": 1,
       "job": 1,
-      "description": "Commission stronger rod blanks and lines, then collect the finished work."
+      "description": "Let me see that rod. There’s a little twist in the grain. I can work with that.",
+      "tip": "A stronger blank brings fish in faster. Good line buys you room for a mistake.",
+      "reply": {
+        "commission": "Five seconds. Hold this end while I wind.",
+        "collect": "Give it a flex. Feel how it springs back?"
+      }
     },
     {
       "id": 1,
@@ -32,7 +37,11 @@
       "layer": 0,
       "actor": 34,
       "job": 5,
-      "description": "Turn harvested materials into ordinary fishing chum and lures."
+      "description": "Sniff this. Too much garlic? Good. I’m feeding fish.",
+      "tip": "Bring me materials from a harvested catch. I’ll mix three baits to a batch.",
+      "reply": {
+        "produce": "Lids on tight! Last time I could smell the ferry coming half a mile off."
+      }
     },
     {
       "id": 2,
@@ -48,7 +57,12 @@
       "layer": 3,
       "actor": 301,
       "job": 1,
-      "description": "Forge and refine local reels with a reduced labor fee."
+      "description": "Turn the handle. Hear that little tick? That’s a whole tooth out of line.",
+      "tip": "I cut the gears here, so you save a little on a reel or a refinement.",
+      "reply": {
+        "forge": "Try it at the market. Count the clicks if you like. Every tooth is mine.",
+        "refine": "There. Put your ear to it now. Smooth as a millstone."
+      }
     },
     {
       "id": 3,
@@ -64,7 +78,11 @@
       "layer": 3,
       "actor": 302,
       "job": 6,
-      "description": "Prepare tea, endurance elixirs and cooling salves from harvested materials."
+      "description": "Your hands are still curled around that rod. Open them for me. Both of them.",
+      "tip": "Tea to focus, elixir for stamina, salve for a tight line. I make three at a time.",
+      "reply": {
+        "produce": "Three doses. I’ve wrapped them in waxed cloth in case you take a swim."
+      }
     },
     {
       "id": 4,
@@ -80,7 +98,12 @@
       "layer": 3,
       "actor": 303,
       "job": 3,
-      "description": "Purchase skiff modules at a reduced labor fee and install owned fittings."
+      "description": "I’d know that hull anywhere. See the little scar under the bow? Good timber there.",
+      "tip": "I sell skiff fittings for less than the market. Bring them back and I’ll fit them free.",
+      "reply": {
+        "buy_skiff": "Yours. Say the word and I’ll fit it while the tide’s up.",
+        "install_skiff": "All snug. If anything rattles, it’ll be the coins in your pocket."
+      }
     },
     {
       "id": 5,
@@ -96,7 +119,12 @@
       "layer": 3,
       "actor": 304,
       "job": 1,
-      "description": "Forge and refine local hooks with a reduced labor fee."
+      "description": "I keep a jar of hooks that came back straight. Yours had better stay out of it.",
+      "tip": "I forge and refine hooks right here. Saves you a few coins on the work.",
+      "reply": {
+        "forge": "Fit that at the market. Careful with the point. You only get ten fingers.",
+        "refine": "It held through my test. Now let a shark have a go."
+      }
     }
   ],
   "recipes": [

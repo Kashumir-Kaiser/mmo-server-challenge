@@ -25,4 +25,13 @@ ui.begin({round:14,combat:{recovery:[2,0],recovery_limit:3}});assert.equal($('re
 ui.combatState({round:14,combat:{recovery:[3,1],recovery_limit:3}});ui.receive({...s,revision:6,stock:[5,5,5,4,9,4,0,0,0,0]});
 ui.begin({round:15,combat:{recovery:[3,0],recovery_limit:3}});assert(!ui.recover(4));assert.equal($('recovery-remaining').textContent,'0 / 3 uses left');
 ui.begin(null);ui.begin({round:16,combat:{recovery:[2,0]}});assert(!ui.recover(4));assert.equal($('recovery-remaining').textContent,'0 / 2 uses left');ui.begin(null);ui.reset();
+assert(ui.receive({...s,revision:7,shrimp:2,bait:11}));
+assert(ui.bundle(4));assert(!ui.bundle(4));
+assert.deepEqual(actions.at(-1),{op:'market_bundle',revision:7,window:4});
+ui.notice('Market: The stall changed. Check the new offer.');
+assert(!ui.busy());assert(ui.bundle(5));assert(ui.receive({...s,revision:8,shrimp:4,bait:11,deal:5}));
+assert(!ui.busy());assert(ui.pack());
+assert.deepEqual(actions.at(-1),{op:'pack_shrimp',revision:8});
+ui.notice('Market: Unrelated sale.');assert(ui.busy());
+ui.notice('Supplies: Let the trap refill.');assert(!ui.busy());
 console.log('Supply stock, purchase gates, bait selection, recovery limit, stale packets and timeout checks passed.');

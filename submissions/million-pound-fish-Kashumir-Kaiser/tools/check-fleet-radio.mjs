@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {atVillageHead,createQuestUI} from '../web/quest-ui.js';
+import {atVillageHead,createQuestUI,hasFirstCatch} from '../web/quest-ui.js';
 import {grounds,surface,travelAt} from '../web/grounds.js';
 
 // Execute the client's actual input, menu and frame handlers. Supply only
@@ -11,10 +11,10 @@ const part=(a,b)=>{
   assert(begin>=0&&end>begin,a);
   return source.slice(begin,end);
 };
-const make=new Function('atVillageHead','createQuestUI',`
+const make=new Function('atVillageHead','createQuestUI','hasFirstCatch',`
   let me=1,fight=false,ferryRide=false,panel=null,layer=1,x,y,inventory;
   let ferryFinish=null,ferryPending=null,supplyPending=null,masterPending=null,talking=false;
-  const nil=()=>null,STARTER_ECONOMIES=[],starterVillageAt=nil,art={npcNear:nil,petNear:nil},atShop=nil,talkNearby=nil,atCaptain=nil,nearbySign=nil,
+  const nil=()=>null,progressionUI={record:nil},STARTER_ECONOMIES=[],starterVillageAt=nil,art={npcNear:nil,petNear:nil},atShop=nil,talkNearby=nil,atCaptain=nil,nearbySign=nil,
     masterNear=nil,innNear=nil,specialistNear=nil,talkButton={radio:false,hasAttribute(){return this.radio},toggleAttribute(_,value){this.radio=value}},calls=[],nodes={};
   const $=k=>nodes[k]??={dataset:{},children:[]};
   const setText=(k,t)=>$(k).textContent=t;
@@ -33,7 +33,7 @@ const make=new Function('atVillageHead','createQuestUI',`
     inventory.quest=quest;questUI.receive(quest);updateTalk();return panel;
   },land(){layer=0;updateTalk();return panel;}};
 `);
-const radio=make(atVillageHead,createQuestUI);
+const radio=make(atVillageHead,createQuestUI,hasFirstCatch);
 let checked=0;
 for(const g of grounds)for(let j=0,y=52;y<10000;y+=140,j++){
   for(let x=52+80*(j%2);x<10000;x+=160){

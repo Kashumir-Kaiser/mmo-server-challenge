@@ -1,9 +1,6 @@
 // Petting stays local to the player. Keep each response keyed to the
 // animal so the click target, feet and hearts all follow the same pose.
-const names={
- cat:['Chai','Peach','Pebble','Kipper','Nettle','Soot','Taffy','Miso','Bramble','Pepper','Honey','Olive'],
- dog:['Mochi','Patch','Copper','Maple','Rope','Sunny','Scout','Toast','Waffle','Pip','Pickle','Tug']
-};
+import {petName,petGreeting} from './pet-stories.js';
 function heart(g,x,y){
  const stroke=(u,v,w,h,c)=>{g.fillStyle=c;g.fillRect(x+u,y+v,w,h);};
  const dark='#592342';
@@ -15,7 +12,7 @@ function heart(g,x,y){
  stroke(-2,-2,2,1,'#fff8df');stroke(-3,-1,1,1,'#fff8df');
 }
 export function createPetCare(){
- const pets=[],responses=new Map();
+ const pets=[],responses=new Map(),visits=new Map();
  let time=0,cx=0,cy=0,walking=false;
  function begin(now,layer,width,height){
   pets.length=0;time=now;cx=Math.round(width/2);cy=Math.round(height/2);
@@ -24,8 +21,8 @@ export function createPetCare(){
  }
  function observe(item){
   const {a,p}=item;
-  if(!names[a.kind])return;
-  item.name=a.name||names[a.kind][a.seed%names[a.kind].length];
+  if(a.kind!=='cat'&&a.kind!=='dog')return;
+  item.name=a.name||petName(a.kind,a.seed);
   const response=responses.get(a.id),age=response?time-response.start:Infinity;
   item.age=age;
   // Pause to be petted, then ease back to the moving schedule. A pet
@@ -69,8 +66,10 @@ export function createPetCare(){
   if(!pets.includes(pet)||pet.distance>44)return '';
   const {a,p,name}=pet,prior=responses.get(a.id);
   responses.set(a.id,{x:prior&&pet.age<1700?prior.x:p.x,y:prior&&pet.age<1700?prior.y:p.y,start:time});
-  if(a.kind==='dog')return name+(prior?' leans in for another ear scratch.':' wags at you and gives your hand a lick.');
-  return name+(prior?' gives you a slow blink.':' purrs and presses into your hand.');
+  const visit=visits.get(a.id)??0;
+  // A drowsy greeting shouldn't skip the start of an animal's story.
+  if(p.state!=='sleep')visits.set(a.id,visit+1);
+  return petGreeting(a,name,p.state,visit);
  }
  function draw(g,selected,place){
   for(const pet of pets){

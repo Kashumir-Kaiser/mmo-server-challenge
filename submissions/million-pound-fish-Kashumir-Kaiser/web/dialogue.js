@@ -41,7 +41,7 @@ export function createDialogue($,art,selectLesson){
       $('master-stock').hidden=$('guest-supply').hidden;
       $('master-trial').hidden=$('legendary-card').hidden;
       $('master-tip').textContent=master.advice;
-      $('master-lessons').textContent=master.id<=4?'Other lessons':'Other stories';
+      $('master-lessons').textContent=master.id<=4?'What else can you teach me?':'What other work is there?';
     }
     visit('greeting');
   }

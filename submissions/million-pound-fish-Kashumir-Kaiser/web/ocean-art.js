@@ -1,3 +1,4 @@
+import {createGuardianWaters} from './guardian-waters.js';
 // Ocean ornaments share the school atlas, and are entirely client-side.
 // Authored reefs come from ocean-rocks.json. Collision is handled separately.
 import {oceanRock,mainland,pierPart} from './world-layout.js';
@@ -216,15 +217,20 @@ export function createOceanArt(atlas,g,y0){
  }
  function sky(ctx,now,worldX,worldY,ox,oy,w,h,night,shadow=false,weather=null){
   if(night>.7)return;
-  const span=600,drift=now*.018,ax=Math.floor((worldX-drift)/span),ay=Math.floor(worldY/span);
+  const span=225,drift=now*.013,ax=Math.floor((worldX-drift)/span),ay=Math.floor(worldY/span);
   const cloud=weather?.cloud??.35,before=ctx.globalAlpha??1;
-  ctx.globalAlpha=before*(shadow?.10+.08*cloud:.05+.12*cloud)*(1-night);
-  for(let a=ax-2;a<=ax+2;a++)for(let b=ay-2;b<=ay+2;b++){
+  // One sparse layer of small wisps in blue sky. A second, broad
+  // layer of shadows travels across the islands under thicker fronts.
+  const cover=Math.min(1,Math.max(0,(cloud-.15)/.5));
+  for(let a=ax-3;a<=ax+3;a++)for(let b=ay-2;b<=ay+2;b++){
    const seed=hash(a,b);
    if(seed%3===0)continue;
-   const px=ox+(a*span+drift+seed%340)*1.28,py=oy+(b*span+120+(seed>>>9)%300)*1.28;
-   if(px<-200||py<-100||px>w+80||py>h+80)continue;
-   draw(ctx,clouds[(seed%2)+(shadow?2:0)],px+(shadow?20:0),py+(shadow?22:0),1.35);
+   const opacity=(seed%4===1?1:cover)*(1-night)*(1-(weather?.fog??0)*.7);
+   if(opacity<.01)continue;
+   ctx.globalAlpha=before*(shadow?.1+.16*cover:.055+.125*cover)*opacity;
+   const px=ox+(a*span+drift+seed%145)*1.28,py=oy+(b*span+13+(seed>>>9)%145)*1.28;
+   if(px<-268||py<-158||px>w+80||py>h+80)continue;
+   draw(ctx,clouds[(seed%2)+(shadow?2:0)],px+(shadow?20:0),py+(shadow?22:0),1.23+(seed%19)*.037+cover*.55);
   }
   ctx.globalAlpha=before;
  }
@@ -232,7 +238,7 @@ export function createOceanArt(atlas,g,y0){
   const s=ships[dir]??ships[2],by=py+Math.round(Math.sin(now*.004)*1.5),line=dir===0||dir===3?60:56;
   return reflectSprite(ctx,atlas,s,px-56,by-42+line,line,now,light,0,8);
  }
- return {ferry,sky,ferryReflection};
+ return {ferry,sky,ferryReflection,guardians:createGuardianWaters(atlas,bake)};
 }
 export const OFFSHORE_FLOCK=5;
 export function offshoreBird(now,x,y,bird=0){

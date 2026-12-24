@@ -1,3 +1,4 @@
+import {waterSign} from './guest-story-art.js';
 import {progressionReady} from './progression-gate.js';
 // Deterministic cast habitats; discovery and reward eligibility are server-owned.
 import rules from './field-ecology.json' with {type:'json'};
@@ -51,22 +52,32 @@ export function fieldMarkers(tick,bits,surveys=0){
   if(tick!==chartTick||bits!==chartBits||surveys!==chartSurveys){chartTick=tick;chartBits=bits;chartSurveys=surveys;chartMarkers=[...markers,...FIELD_GROUNDS.filter(g=>!groundKnown(g,bits)&&groundKnown(g,surveys)).map(g=>({...groundPosition(g),secret:true,frenzy:false,survey:true}))];}
   return chartMarkers;
 }
-export function paintField(ctx,x,y,layer,tick,bits,ox,oy,scale,w,h,now){
+export function paintField(ctx,x,y,layer,tick,bits,ox,oy,scale,w,h,now,reduced=false){
   if(layer!==1)return;
-  const prev=ctx.globalAlpha??1,beat=(now%1600)/1600;
+  const prev=ctx.globalAlpha??1,beat=reduced?0:(now%1600)/1600;
   // Bounded sprite-free ripple and schooling hints; no live fish entities.
   const marks=fieldMarkers(tick,bits);
   // Never append hidden locations to the shared chart-marker cache.
   const paint=s=>{
     const px=Math.round(ox+s.x*scale),py=Math.round(oy+s.y*scale);
     if(px< -90||px>w+90||py< -90||py>h+90)return;
-    const color=s.secret?'#d4bdf2':s.frenzy?'#f3d27b':'#99dbcd';
-    ctx.fillStyle=color;ctx.globalAlpha=prev*(s.secret?.5:.8);
-    for(let i=0;i<(s.secret?8:12);i++){
-      const a=i*Math.PI/(s.secret?4:6)+beat*.8,r=s.secret?23:36;
+    if(s.secret){
+      const g=groundNear(s.x,s.y,layer);
+      ctx.globalAlpha=prev;
+      if(g)waterSign(ctx,g.region,px,py,now,reduced);
+      return;
+    }
+    const color=s.frenzy?'#f3d27b':'#99dbcd';
+    ctx.fillStyle=color;ctx.globalAlpha=prev*.8;
+    for(let i=0;i<12;i++){
+      const a=i*Math.PI/6+beat*.8,r=36;
       ctx.fillRect(Math.round(px+Math.cos(a)*(r+beat*12)),Math.round(py+Math.sin(a)*(r*.42+beat*6)),s.frenzy?4:2,1);
     }
-    if(!s.secret){ctx.globalAlpha=prev*.55;for(let i=0;i<6;i++){const a=i*2.4+beat*6.28;ctx.fillRect(Math.round(px+Math.cos(a)*18),Math.round(py+Math.sin(a)*9),3,2);}}
+    ctx.globalAlpha=prev*.55;
+    for(let i=0;i<6;i++){
+      const a=i*2.4+beat*6.28;
+      ctx.fillRect(Math.round(px+Math.cos(a)*18),Math.round(py+Math.sin(a)*9),3,2);
+    }
   };
   for(const s of marks)paint(s);
   for(const g of FIELD_GROUNDS){const p=groundPosition(g);if(!groundKnown(g,bits)&&within(p,x,y,150))paint({x:p.x,y:p.y,secret:true,frenzy:false});}

@@ -58,7 +58,12 @@ export function crewRows(members,me,nameFor){
 }
 export function resultPresentation(m,me,nameFor){
   if(m.type==='duel_result')return duelPresentation(m,nameFor);
-  if(m.type==="ended")return {tone:m.text.includes("snapped")?"loss":"neutral",title:m.text.includes("snapped")?"Line snapped":"Line ended",detail:m.text,weight:null,score:null};
+  if(m.type==="ended"){
+    const snapped=m.text.includes("snapped");
+    return {tone:snapped?"loss":"neutral",title:snapped?"Line snapped":"Line ended",
+      detail:snapped?(m.text.includes("owner")?"The lead angler lost the fish.":"The fish got away. Match each cue before time runs out."):m.text,
+      weight:null,score:null};
+  }
   const win=m.winner===me;
   return {tone:win?"win":"share",title:win?(m.weight===1000000?"LEGEND LANDED":roamerBySpecies(m.species)?"GIANT LANDED":"Catch secured"):"Catch landed",detail:win?"Added to your creel":nameFor(m.winner)+" landed it · "+m.cash.toLocaleString()+" coins for you",weight:m.weight,score:m.score};
 }

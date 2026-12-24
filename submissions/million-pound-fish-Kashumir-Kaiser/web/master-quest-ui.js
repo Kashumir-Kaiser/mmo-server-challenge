@@ -1,3 +1,4 @@
+import {GUESTS} from './masters.js';
 import {progressionReady} from './progression-gate.js';
 // Compact authoritative quest snapshots. Data definitions are shared with Rust.
 import data from './quests.json' with {type:'json'};
@@ -75,7 +76,10 @@ export function schoolReward(q){
   return 'Reward · '+q.coins+' coins + '+q.materials+' materials'+(q.parts?' + '+q.parts+' '+PART_NAMES[q.master-1]:'')+(skill?' + '+skill.name:'')+(q.manual_reward?' + Manual: '+q.manual_reward:'')+(q.unlock?' + school training seal':'')+(q.permit?' + permanent regional boss permit':'')+(q.title_reward?' + title: '+q.title_reward:'');
 }
 
-export function questStory(q,p){return p?.state==='complete'||p?.state==='ready'?q.complete:q.brief;}
+export function questStory(q,p){
+  if(p?.state==='ready'||p?.state==='complete'||p?.state==='cooldown')return q.complete;
+  return p?.state==='active'?q.active:q.brief;
+}
 export function schoolSummary(inventory,master,tick=0){
   const main=questsForMaster(master.id).filter(q=>q.category==='main');
   const done=main.filter(q=>schoolProgress(inventory,q,tick)?.state==='complete').length;
@@ -125,7 +129,7 @@ export function schoolGuide(inventory,master,tick=0){
     if(incomplete.some(o=>o.kind==='equipment'))return {kind:'market',label:master.name+' · Upgrade equipment'};
     const fitting=incomplete.find(o=>o.kind==='fitting');
     if(fitting){
-      const def=fittingById(fitting.fitting),s=fittingState(inventory,def,master.id);
+      const def=fittingById(fitting.fitting),s=fittingState(inventory,def,master.island??master.id);
       return s.blueprint&&(s.canForge||(inventory?.count??0)>0)?{kind:'market',label:master.name+' · Forge '+def.name}:{kind:'pier',label:master.name+' · Collect '+(s.blueprint?def.part_name:'rare blueprint')};
     }
     const technique=incomplete.find(o=>o.kind==='technique');
@@ -137,8 +141,26 @@ export function schoolGuide(inventory,master,tick=0){
   return {kind:'ferry',label:'Ferry landing'};
 }
 
+// Keep accepted guest work ahead of a lesson the player has not taken.
+// A lesson already underway stays in focus until it has been handed in.
+export function guestAssignment(inventory,id,tick=0){
+  const rows=inventory?.school_quests;
+  if(!rows||questsForMaster(id).some(q=>q.category==='main'&&[2,3].includes(rows[q.id-1]?.[0])))return null;
+  const guest=GUESTS.find(g=>g.island===id);
+  if(!guest||!questsForMaster(guest.id).some(q=>[2,3].includes(rows[q.id-1]?.[0])))return null;
+  const q=schoolFocus(inventory,guest,tick),p=q&&schoolProgress(inventory,q,tick);
+  return p&&['active','ready'].includes(p.state)?{guest,q,p}:null;
+}
+
 // Keep school objectives visible out on the fishing grounds as well as on land.
 export function schoolHint(inventory,id){
+  const job=guestAssignment(inventory,id);
+  if(job){
+    const {guest,q,p}=job;
+    if(p.state==='ready')return 'Report to '+guest.name+' for your reward.';
+    const i=q.objectives.findIndex((o,i)=>p.counts[i]<o.goal);
+    if(i>=0)return q.objectives[i].label+' · '+p.counts[i]+'/'+q.objectives[i].goal;
+  }
   const q=questsForMaster(id).find(q=>q.category==='main'&&[1,2,3].includes(inventory?.school_quests?.[q.id-1]?.[0]));
   const p=q&&schoolProgress(inventory,q);
   if(!p)return '';

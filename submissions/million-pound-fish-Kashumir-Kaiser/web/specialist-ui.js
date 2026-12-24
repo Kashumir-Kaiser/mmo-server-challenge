@@ -14,7 +14,8 @@ export function specialistNear(x,y,layer){
  return best;
 }
 export function commissionRevision(m){return ((m?.blank??0)|((m?.line??0)<<8))>>>0;}
-const costText=(coins,materials=0,parts=0)=>[coins+' coins',materials?materials+' materials':'',parts?parts+' regional parts':''].filter(Boolean).join(' + ');
+const units=(n,noun)=>n.toLocaleString('en-US')+' '+noun+(n===1?'':'s');
+const costText=(coins,materials=0,parts=0)=>[coins&&units(coins,'coin'),materials&&units(materials,'material'),parts&&units(parts,'regional part')].filter(Boolean).join(' + ')||'Free';
 export function specialistOffers(d,m,stock,skiff,tick){
  if(!d)return [];
  const rev=commissionRevision(m),license=!!progressionReady(m),k=kitView(m),out=[];
@@ -23,13 +24,13 @@ export function specialistOffers(d,m,stock,skiff,tick){
   for(const [i,part] of ['blank','line'].entries()){
    const c=upgradeCost(m?.[part]),name=part==='blank'?'Rod blank':'Fishing line';
    const reason=!m?'Synchronizing equipment':!c?'Fully upgraded':m.finish?'Collect the active commission first':!canUpgrade(m,part)?'Insufficient supplies':'Ready to commission';
-   add('commission',i+1,rev,name+' · Level '+((m?.[part]??0)+1),c?'Next upgrade: '+costText(c.coins,c.materials)+' · five-second commission':'Maximum level',reason,!!c&&!!m&&canUpgrade(m,part));
+   add('commission',i+1,rev,name+' · Level '+((m?.[part]??0)+1),c?'Upgrade · '+costText(c.coins,c.materials)+' · Ready in 5s':'Maximum level',reason,!!c&&!!m&&canUpgrade(m,part));
   }
   if(m?.finish){const seconds=Math.ceil(Math.max(0,m.finish-tick)/20);add('collect',0,rev,'Collect finished work',seconds?'Ready in '+seconds+'s':'Commission complete',seconds?'Still working':'Ready to collect',seconds===0);}
  }else if(d.kind==='bait'||d.kind==='medicine'){
   for(const r of PRODUCTION_RECIPES.filter(r=>r.kind===d.kind)){
-   const item=supplyById(r.item),reason=!license?'First-catch tutorial required':k.rank<r.rank?'Cultivation rank '+(r.rank+1)+' required':!validStock(stock)?'Synchronizing supply stock':stock.stock[r.item-1]+r.quantity>STOCK_MAX?'Supply stack is full':m.cash<r.coins||m.material<r.materials?'Insufficient coins or materials':'Ready to prepare';
-   add('produce',r.id,stock?.revision??0,item.name+' ×'+r.quantity,costText(r.coins,r.materials)+' · ordinary purchase '+(item.coins*r.quantity)+' coins',reason,reason==='Ready to prepare');
+   const item=supplyById(r.item),reason=!license?'Finish your first catch for the village head':k.rank<r.rank?'Cultivation rank '+(r.rank+1)+' required':!validStock(stock)?'Synchronizing supply stock':stock.stock[r.item-1]+r.quantity>STOCK_MAX?'Supply stack is full':m.cash<r.coins||m.material<r.materials?'Insufficient coins or materials':'Ready to prepare';
+   add('produce',r.id,stock?.revision??0,item.name+' ×'+r.quantity,costText(r.coins,r.materials)+' · market price '+(item.coins*r.quantity)+' coins',reason,reason==='Ready to prepare');
   }
  }else if(d.kind==='forge'){
   for(const c of COMPONENTS.filter(c=>c.region===d.region&&!c.mythic)){
@@ -45,10 +46,10 @@ export function specialistOffers(d,m,stock,skiff,tick){
   }
  }else if(d.kind==='shipyard'){
   for(const c of SKIFF_ITEMS){
-   const local={...c,coins:laborPrice(c.coins)},s=skiffState(m,skiff,local),reason=!validSkiff(skiff)?'Synchronizing skiff':!s.access?'First-catch tutorial and no ferry ticket required':s.equipped?'Installed':s.owned?'Ready to install':!s.rank?'Cultivation rank '+(c.min_rank+1)+' required':!s.affordable?'Insufficient supplies':'Ready to purchase';
+   const local={...c,coins:laborPrice(c.coins)},s=skiffState(m,skiff,local),reason=!validSkiff(skiff)?'Synchronizing skiff':!s.access?'Finish the first catch and clear any ferry ticket':s.equipped?'Installed':s.owned?'Ready to install':!s.rank?'Cultivation rank '+(c.min_rank+1)+' required':!s.affordable?'Insufficient supplies':'Ready to purchase';
    add(s.owned?'install_skiff':'buy_skiff',c.id,skiff?.[3]??0,c.name,s.owned?c.description:costText(local.coins,c.materials)+' · standard '+c.coins+' coins · '+c.description,reason,s.owned?s.canEquip:s.canBuy);
   }
-  if(validSkiff(skiff)){for(const slot of [0,1])if(skiff[slot+1])add('install_skiff',slot===0?0:8,skiff[3],slot===0?'Remove utility':'Restore natural timber','Free installation change',license&&m.ferry_ticket==null?'Ready to install':'Finish ferry travel first',license&&m.ferry_ticket==null);}
+  if(validSkiff(skiff)){for(const slot of [0,1])if(skiff[slot+1])add('install_skiff',slot===0?0:8,skiff[3],slot===0?'Remove utility':'Restore natural timber','Free to change',license&&m.ferry_ticket==null?'Ready to install':'Finish ferry travel first',license&&m.ferry_ticket==null);}
  }
  return out;
 }
@@ -56,13 +57,13 @@ const U32=0xffffffff,integer=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
 export function validSpecialistResult(m){return !!m&&integer(m.site,SPECIALISTS.length-1)&&integer(m.request,U32)&&typeof m.ok==='boolean'&&typeof m.message==='string'&&m.message.length<=200;}
 const labels={commission:'Commission upgrade',collect:'Collect',forge:'Forge component',refine:'Refine component',produce:'Prepare batch',buy_skiff:'Purchase',install_skiff:'Install'};
 export function createSpecialistUI($,send,clock=()=>performance.now()){
- let active=null,inventory=null,stock=null,skiff=null,pending=null,request=0,tick=0,stamp='',lastSecond=-1;
+ let reply='',active=null,inventory=null,stock=null,skiff=null,pending=null,request=0,tick=0,stamp='',lastSecond=-1;
  function render(){
   if(!active)return;
   const offers=specialistOffers(active,inventory,stock,skiff,tick),key=JSON.stringify([active.id,offers,inventory?.cash,inventory?.material,!!pending]);
   if(key===stamp)return;stamp=key;
-  $('specialist-title').textContent=active.name;$('specialist-host').textContent=active.host+' · '+active.role;$('specialist-description').textContent=active.description;
-  $('specialist-resources').textContent=inventory?(inventory.cash??0).toLocaleString()+' coins · '+(inventory.material??0).toLocaleString()+' materials':'Synchronizing inventory…';
+  $('specialist-title').textContent=active.name;$('specialist-host').textContent=active.host+' · '+active.role;$('specialist-description').textContent=reply||active.description;
+  $('specialist-resources').textContent=inventory?units(inventory.cash??0,'coin')+' · '+units(inventory.material??0,'material')+' · '+active.tip:'Checking your supplies…';
   $('specialist-offers').replaceChildren(...offers.map(o=>{
    const card=document.createElement('article'),title=document.createElement('strong'),detail=document.createElement('p'),reason=document.createElement('small'),button=document.createElement('button');
    card.className='fitting-card specialist-card';card.dataset.ready=String(o.ready);
@@ -76,14 +77,15 @@ export function createSpecialistUI($,send,clock=()=>performance.now()){
   if(!active||pending)return false;
   const o=specialistOffers(active,inventory,stock,skiff,tick).find(o=>o.service===service&&o.target===target);
   if(!o?.ready)return false;
-  request=(request+1)>>>0;pending={request,at:clock()};$('specialist-feedback').textContent='Requesting service…';render();
+  request=(request+1)>>>0;pending={request,at:clock(),service};$('specialist-feedback').textContent='Checking the order…';render();
   send('specialist_work',{site:active.id,service,target,revision:o.revision,request});return true;
  }
  function receive(m){
   if(!active||!pending||!validSpecialistResult(m)||m.site!==active.id||m.request!==pending.request)return false;
+  reply=m.ok?active.reply[pending.service]:'';
   pending=null;$('specialist-feedback').textContent=m.message;render();return true;
  }
- function close(){active=null;pending=null;stamp='';lastSecond=-1;}
+ function close(){reply='';active=null;pending=null;stamp='';lastSecond=-1;}
  function open(d,m,t){close();if(!d)return;active=d;inventory=m;tick=t;$('specialist-feedback').textContent='';render();}
  function update(t){
   if(!active)return;tick=t;

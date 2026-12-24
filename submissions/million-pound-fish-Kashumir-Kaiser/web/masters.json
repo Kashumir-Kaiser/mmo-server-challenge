@@ -1,9 +1,8 @@
 [
   {
     "id": 1,
-    "key": "bieu_ca",
+    "key": "big_cousin",
     "name": "Big Cousin",
-    "native": "表哥",
     "title": "Master of the Eighteen Forms",
     "island": 1,
     "home": [
@@ -16,9 +15,9 @@
     ],
     "school": "Power",
     "technique": "Eighteen Fish-Taming Forms",
-    "description": "A fiercely confident angler who believes strength begins with an unshakable stance.",
-    "greeting": "Ha! So you crossed the sea to learn from me? Plant your feet first. The fish should be the one afraid of the rod.",
-    "advice": "Raw power without a firm grip is just a broken rod waiting to happen. Master the first pull before dreaming of opening the Heavenly Gate.",
+    "description": "Dragonhook’s loudest teacher can set a stance on a rolling deck. He still keeps his first broken rod above the door.",
+    "greeting": "Come on up, cousin! Mind that loose board. A carp pulled me clean through it the day I started teaching.",
+    "advice": "Bend your knees a little. Good. When you’ve landed two hits in a row, try Dragon Coil on the next one.",
     "palette": {
       "hair": "#252c30",
       "hairLight": "#4b5250",
@@ -36,9 +35,8 @@
   },
   {
     "id": 2,
-    "key": "khuong_lao",
+    "key": "elder_jiang",
     "name": "Elder Jiang",
-    "native": "姜佬 / 姜老",
     "title": "Elder of the Taiji School",
     "island": 2,
     "home": [
@@ -51,9 +49,9 @@
     ],
     "school": "Control",
     "technique": "Taiji Fishing Art",
-    "description": "A patient elder who values timing, balance and the ability to redirect a giant fish's force.",
-    "greeting": "Sit quietly, young angler. Listen to the water before you pull. Every force has a direction, and every direction has its opposite.",
-    "advice": "When the fish surges, yield; when it tires, guide it. The strongest line is not always the thickest one.",
+    "description": "Elder Jiang teaches at the water’s edge on Yin-Yang Isle. He can tell which pupil is fishing by the sound of the reel.",
+    "greeting": "There’s a dry seat here, if you’d like it. I’ve been watching a little koi steal every scrap of my breakfast.",
+    "advice": "Let the marker come to you. A ward can save your line, but a missed check still counts as a miss.",
     "palette": {
       "hair": "#e4e4db",
       "hairLight": "#ffffff",
@@ -71,9 +69,8 @@
   },
   {
     "id": 3,
-    "key": "bieu_de",
+    "key": "little_cousin",
     "name": "Little Cousin",
-    "native": "表弟",
     "title": "Master of the Jade Crew",
     "island": 3,
     "home": [
@@ -86,9 +83,9 @@
     ],
     "school": "Cooperation",
     "technique": "Crew fishing",
-    "description": "An inventive, energetic cousin whose island teaches anglers to fish together.",
-    "greeting": "Hey, cousin! You've got good timing. A giant fish is a lot easier to handle when someone has your back.",
-    "advice": "Don't fight your crew for the catch. A good helper earns their share by keeping the line alive. Bring a friend, or practice on your own.",
+    "description": "Little Cousin runs Jade Current’s fishing crews and keeps a spare place at the supper table for new arrivals.",
+    "greeting": "Cousin! Grab the other end of this rope, will you? There. Now I can shake your hand. Welcome to Jade Current!",
+    "advice": "If you get an invitation, lend a hand. You can practice on your own, too. I did most of my learning while the crew slept.",
     "palette": {
       "hair": "#353e40",
       "hairLight": "#6b7165",
@@ -106,9 +103,8 @@
   },
   {
     "id": 4,
-    "key": "long_dieu_hai",
+    "key": "stormfang_challenger",
     "name": "Long Diaohai",
-    "native": "龙钓海",
     "title": "The Stormfang Challenger",
     "island": 4,
     "home": [
@@ -121,9 +117,9 @@
     ],
     "school": "Competition",
     "technique": "Precision and power",
-    "description": "A demanding rival who measures an angler's worth by the quality of their catches.",
-    "greeting": "Another challenger? Names mean nothing at my pier. Show me a catch worthy of Stormfang, and perhaps I will remember yours.",
-    "advice": "A rival is not your enemy. A sloppy pull is. Prove that you can handle a heavy fish before asking for my advanced techniques.",
+    "description": "Long Diaohai coaches Stormfang’s challengers. He remembers the score of every student’s first catch, including his own.",
+    "greeting": "You’ve got the wind in your eyes. Take my spot on the pier. I want to see what you can do with a fair shot.",
+    "advice": "Watch your score as well as the weight. A good streak makes Rising Thunder hit harder. Save it for a check you like.",
     "palette": {
       "hair": "#3d333c",
       "hairLight": "#795b63",
@@ -141,9 +137,8 @@
   },
   {
     "id": 5,
-    "key": "ha_dieu_de",
+    "key": "mountain_merchant",
     "name": "Fishing Emperor He",
-    "native": "贺钓帝",
     "title": "Mountain-route tackle merchant",
     "island": 1,
     "home": [
@@ -156,9 +151,9 @@
     ],
     "school": "Tackle & trade",
     "technique": "Shu Dao Mountain Fishing Art",
-    "description": "A visiting master who carries mountain-forged tackle and tests anglers' strength.",
-    "greeting": "The mountains taught me to trust the rod, not my luck. Show me your strength and I can spare some supplies.",
-    "advice": "My scales and materials can help a workshop, but I cannot sell you a rare-fish blueprint. Earn that yourself.",
+    "description": "Fishing Emperor He carries tools down from the mountain forge. He knows the story behind every dent.",
+    "greeting": "Warm your hands by the coals. That dent in the kettle? Last bend on the mountain road. We both rolled all the way down.",
+    "advice": "I can spare scales and materials once you’ve passed my trial. For a blueprint, you’ll have to land a rare fish yourself.",
     "palette": {
       "hair": "#382e29",
       "hairLight": "#72554a",
@@ -177,9 +172,8 @@
   },
   {
     "id": 6,
-    "key": "bac_minh",
+    "key": "pavilion_hermit",
     "name": "Immortal Beiming",
-    "native": "北冥仙人",
     "title": "Hermit of the southern pavilion",
     "island": 2,
     "home": [
@@ -192,9 +186,9 @@
     ],
     "school": "Hidden tides",
     "technique": "Stillwater observation",
-    "description": "A secluded angler whose retreat hides a cross-island challenge.",
-    "greeting": "Few follow the path this far. The sea keeps its deepest secrets for those who listen.",
-    "advice": "Four guardians, four lessons. Keep their records; the currents converge when you understand them all.",
+    "description": "Immortal Beiming lives in the southern pavilion. There are two rods by his door and only one set of footprints.",
+    "greeting": "You found the little path. Good. I was beginning to think the bamboo had swallowed it. Do come in.",
+    "advice": "Keep your atlas close. One day I’ll ask you about four guardians and the great fish that lives beyond them.",
     "palette": {
       "hair": "#e2dbd0",
       "hairLight": "#faf1de",
@@ -212,9 +206,8 @@
   },
   {
     "id": 7,
-    "key": "co_ba_thuong",
+    "key": "traveling_angler",
     "name": "Ji Bochang",
-    "native": "姬伯常",
     "title": "Traveling angler",
     "island": 3,
     "home": [
@@ -227,9 +220,9 @@
     ],
     "school": "Voyage & fieldwork",
     "technique": "Apprentice's journey",
-    "description": "A visiting angler keeping a log of unusual catches and preparing for another voyage.",
-    "greeting": "I am taking a break here before sailing again. A good fishing log is worth more than boasting at the dock.",
-    "advice": "Different islands have different fish. Keep track of them, and harvest what the harbor needs before you leave.",
+    "description": "Ji Bochang sails from Jade Current with a battered logbook full of fish sketches and notes from other crews.",
+    "greeting": "Hold this page down a moment, would you? That breeze has already carried half my map into the harbor.",
+    "advice": "I write down the island with every catch. Saves a long trip when you need to harvest a particular fish at its home market.",
     "palette": {
       "hair": "#303740",
       "hairLight": "#56616d",
@@ -247,9 +240,8 @@
   },
   {
     "id": 8,
-    "key": "dieu_bat_quan",
+    "key": "record_keeper",
     "name": "Diao Buqun",
-    "native": "钓不群",
     "title": "Keeper of the rival's challenge board",
     "island": 4,
     "home": [
@@ -262,9 +254,9 @@
     ],
     "school": "Rival records",
     "technique": "Precision wagers",
-    "description": "A proud rival who records clean catches and challenges anglers to beat his standards.",
-    "greeting": "Another angler with grand ambitions? Leave your claims at the door. I only record actual results.",
-    "advice": "The board measures your performance against fixed records, not against a scripted opponent. Win cleanly and return.",
+    "description": "Diao Buqun keeps the Stormfang record board. He writes every name in ink, even the ones that beat him.",
+    "greeting": "You’d like a place on the board? Tell me how to spell your name. I once spent a whole morning scraping off an extra L.",
+    "advice": "You’re trying to beat the numbers on that page. Take as many tries as you need. I only write down the ones that count.",
     "palette": {
       "hair": "#302c3b",
       "hairLight": "#6b5367",

@@ -108,3 +108,10 @@
  #scene #skill-schools details p,#scene #skill-schools details small{margin-left:12px}
  #scene #skill-schools details small{font-size:12px}
 }
+#scene #skill-wheel .skill-slot span[data-mark=yes],
+#scene #skill-schools .technique-glyph[data-mark=yes]::before{
+  content:"";display:block;width:22px;height:22px;flex:none;
+  background:url(technique-marks.svg) var(--mark-x) center / 3200% 100% no-repeat;
+  image-rendering:pixelated;
+}
+#scene #skill-wheel .skill-slot span[data-mark=yes]{width:18px;height:18px}

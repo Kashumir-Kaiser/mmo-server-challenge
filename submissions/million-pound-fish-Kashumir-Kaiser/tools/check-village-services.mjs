@@ -33,3 +33,11 @@ ui.tick(5999);assert.equal(requests.length,2);ui.tick(6000);assert.equal(request
 assert(!ui.receive(snapshot(1,2)));assert(ui.receive(snapshot(1,3,1)));
 ui.close();ui.tick(12000);assert.equal(requests.length,3);assert(!ui.receive(snapshot(1,3,1)));
 console.log('Five village markets, fifteen exact rotating orders, standing gates, request isolation and delivery UI passed.');
+
+ui.open(1,{boat:true,count:1,cash:0},0);
+const fillet=[300,85,requestedFish(1,o,0)];
+ui.selection(fillet,false);assert.equal($('market-greeting').textContent,VILLAGES[1].inspect);
+ui.selection(null,false);assert.equal($('market-greeting').textContent,VILLAGES[1].greeting);
+ui.selection(fillet,true);ui.inventory({boat:true,count:0,cash:85});ui.selection(null,false);
+assert.equal($('market-greeting').textContent,VILLAGES[1].thanks);
+ui.close();

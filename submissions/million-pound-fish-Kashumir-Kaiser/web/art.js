@@ -1,3 +1,5 @@
+import {serviceCharacter,captainCharacter,merchantCharacter,innCharacter,specialistCharacter} from './service-dialogue.js';
+import {brokenLeader,escapeWake} from './escape-motion.js';
 import {paintGrounds,surface,berthArt} from './grounds.js';
 import {visualTerrainMask} from './world-layout.js';
 // Client-only pixel art. All artwork is rasterized once into a shared atlas.
@@ -10,7 +12,7 @@ import {createSpeciesArt} from './species-art.js';
 import { createDeepArt } from './deep-art.js';
 import {fishRun,haulPose,swimSprite,paintDisplacement} from './line-motion.js';
 import { createBossArt, drawRegionalWake, landingDuration } from './boss-art.js';
-import {bossBySpecies,bossNear} from './boss-catalog.js';
+import {bossBySpecies} from './boss-catalog.js';
 import {roamerBySpecies} from './roamer-ui.js';
 import { coastalThemes, coastalMix, coastalLight, islandIdentity, createCoastalArt, depthOrder, gullPose, GULL_COUNT, waveMotion } from './coastal-art.js';
 import { hatStyles, visualIndex, equipmentLook, idleFrame, transitionPose, paintSplash, createAnglerSprites, paintSkiff } from './character-art.js';
@@ -42,6 +44,9 @@ import {createMasterArt} from './master-art.js';
 import {createSchoolArt,paintSchoolTurf,paintSchoolGround,paintGroundPatch} from './school-art.js';
 import {paintTownsperson,townColours} from './civilian-art.js';
 import {createResidents} from './residents.js';
+import {mainlandLines} from './resident-talk.js';
+import {headVoice} from './harbor-voices.js';
+import {STARTER_ECONOMIES} from './starter-economy-ui.js';
 import {createTownLabels,serviceKind} from './town-labels.js';
 import {createPetCare} from './pet-care.js';
 import {compileTownSchedules,townActivityPose,serviceActivity,paintTownActivity} from './town-activity.js';
@@ -583,10 +588,7 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
         if(!submerged&&m===2&&!tile?.band&&surface(x,y)!=='P'&&reefCell(x,y))paintReef(g,sx,sy,x,y,h);
         if(berth)continue;
         waveCandidate(c,x,y,sx,sy,m,h,tile);
-        if(!submerged&&m===2&&bossNear((x+.5)*25,(y+.5)*25,1)){
-          g.fillStyle='#c69f62';g.fillRect(sx+7+h%12,sy+9,4,1);g.fillStyle='#edd29b';g.fillRect(sx+12,sy+20,2,2);
-          c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
-        }else if(!submerged&&m===2&&centralShoalAt((x+.5)*25,(y+.5)*25,1)){
+        if(!submerged&&m===2&&centralShoalAt((x+.5)*25,(y+.5)*25,1)){
           g.fillStyle='#6fbba0';g.fillRect(sx+4+h%9,sy+5+(h>>>8)%15,4,1);g.fillStyle='#bddcbd';g.fillRect(sx+20,sy+18,2,1);
           c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
         }else if(!submerged&&(m===2||m===6)&&!tile?.band&&h%5===0)c.ambient.push({kind:'moon',x:sx,y:sy,seed:h});
@@ -783,6 +785,7 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
         }
       }
     }
+    if(skyView)schoolArt.ocean.guardians(ctx,skyView,light,SCALE);
     if(!defer){drawDepth(sceneItems);finishWorld();}
     return sceneItems;
   }
@@ -852,15 +855,14 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
   const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
   const wave=(t)=>.5-.5*Math.cos(t*2*Math.PI);
   // One local population, with deterministic display-only road patrols.
-  const characters=[
-    {name:'Maris',role:'Fishmonger',lines:['Fresh from the tide, darling! The sea provides if you listen.','My blue awning keeps the catch cool. Bring your best fish to the pier.']},
-    {name:'Bram',role:'Rodsmith',lines:['A rod is only as strong as its weakest knot.','Hear that hammer? I make gear that can stand up to the deep.']},
-    {name:'Nessa',role:'Innkeeper',lines:['Salt on your boots? You must have had a fine morning.','The inn smells of seaweed bread and warm tea. Make yourself at home.']},
-    {name:'Orin',role:'Ferry captain',lines:['Welcome aboard, angler. Mind the shoal bearing before you sail.','Board a skiff at the pier. The open sea is no place for wet boots.']},
-    {name:'Old Tern',role:'Village head',lines:['The ocean speaks softly, until it has something important to say.','They say a fish larger than a ship sleeps beneath the far northwest trench.']},
-    {name:'Kai',role:'Dockhand',lines:['Another crate, another tide. Good to see a new face!','The gulls steal more bait than the fish around here.']},
-    {name:'Luma',role:'Villager',lines:['I collect shells with little spirals. Each one is a tiny sea story.','Look for the lavender roof. That is where I keep my treasures.']},
-  ];
+  function townCharacter(route){
+    if(route.job===4){
+      const local=STARTER_ECONOMIES.find(v=>v.head===route.name)??STARTER_ECONOMIES[0];
+      const voice=headVoice(local.id);
+      return {name:local.head,role:'Village head',lines:[voice.welcome,voice.local]};
+    }
+    return serviceCharacter(route)??{name:route.name,role:route.role,lines:route.lines??mainlandLines(route.name)};
+  }
   const routes=[...STARTER_TOWN.actors,...createResidents(CENTRAL_ISLANDS)];
   const schedules=compileTownSchedules(routes),townWalkable=new Map();
   const accents=['#eb5c55','#5bcfd0','#f3bb46','#c78adc','#8ace65'];
@@ -880,7 +882,7 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
     const xs=n.path.map(([x])=>x),ys=n.path.map(([,y])=>y);
     const west=Math.min(...xs),east=Math.max(...xs),north=Math.min(...ys),south=Math.max(...ys);
     return {
-      character:n.name?{name:n.name,role:n.role,lines:n.lines}:characters[n.job],
+      character:townCharacter(n),
       job:n.job,village:100+n.id,specialist:starterSpecialists.get(n.id),
       schedule:schedules.get(n.id),layer:n.layer??0,visible:false,
       resident:n.kind,accent:accents[n.id%accents.length],
@@ -892,11 +894,11 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
     };
   });
   townActors.push(...CENTRAL_ISLANDS.flatMap(i=>[
-    {character:{name:'Harbor captain',role:'Ferry captain',lines:['Choose your next island or return to Ternhaven.']},job:3,village:12+i.id,position:centralPort(i)},
-    {character:{name:villageServices.villages[i.id].merchant,role:villageServices.villages[i.id].role,lines:[villageServices.villages[i.id].specialty,'Bring the exact fish requested by our local artisans to earn their trust.']},job:0,village:12+i.id,position:centralShop(i)}
+    {character:captainCharacter(i.id),job:3,village:12+i.id,position:centralPort(i)},
+    {character:merchantCharacter(villageServices.villages[i.id]),job:0,village:12+i.id,position:centralShop(i)}
   ]));
-  townActors.push(...taverns.inns.filter(d=>d.layer===3).map(d=>({character:{name:d.host,role:'Innkeeper',lines:['Welcome to '+d.name+'. The travelers’ board has news and provisions.']},job:2,village:d.actor,position:{x:(d.cell[0]+.5)*25,y:(d.cell[1]+.5)*25}})));
-  townActors.push(...specialistData.sites.filter(d=>d.layer===3).map(d=>({character:{name:d.host,role:d.role,lines:[d.description]},job:d.job,village:d.actor,specialist:d,position:{x:(d.cell[0]+.5)*25,y:(d.cell[1]+.5)*25}})));
+  townActors.push(...taverns.inns.filter(d=>d.layer===3).map(d=>({character:innCharacter(d),job:2,village:d.actor,position:{x:(d.cell[0]+.5)*25,y:(d.cell[1]+.5)*25}})));
+  townActors.push(...specialistData.sites.filter(d=>d.layer===3).map(d=>({character:specialistCharacter(d),job:d.job,village:d.actor,specialist:d,position:{x:(d.cell[0]+.5)*25,y:(d.cell[1]+.5)*25}})));
   townActors.push(...NPCS.map(m=>({character:{name:m.name,role:m.title,lines:[m.greeting,m.advice]},job:m.id<=4?7:8,village:12+m.island,master:m,position:masterPosition(m)})));
   // Ferry arrivals and several service stops share the player's exact
   // position. Let the attendant step aside on the deck. Validate the room
@@ -1057,7 +1059,8 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
     const bend=stress*stress;
     const reach=10+stress*8-3*pose.feedback;
     const tipX=gripX+sign*(reach+9*tilt);
-    const tipY=gripY-18+16*bend+6*tilt-2*pose.feedback;
+    const tipY=gripY-18+16*bend+6*tilt-2*pose.feedback+
+      (pose.slip??0)*4-(pose.escape&&!pose.reduced?Math.sin(pose.age/47)*pose.release*6*(1-pose.fraction)**2:0);
     const midX=gripX+sign*(4+3*stress),midY=gripY-12-4*stress;
     ctx.lineWidth=2;ctx.strokeStyle=gear.grip;ctx.beginPath();ctx.moveTo(gripX-3*sign,gripY+3);ctx.lineTo(gripX,gripY);ctx.stroke();
     ctx.lineWidth=1;ctx.strokeStyle=gear.shaft;ctx.beginPath();ctx.moveTo(gripX,gripY);
@@ -1065,8 +1068,12 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
     ctx.fillStyle=gear.reel;ctx.fillRect(Math.round(gripX)-1,Math.round(gripY)+1,3,3);
     if(pose.f===0)return;
     const endX=px+(local?pose.hookX:pose.dx),endY=py+(local?pose.hookY:pose.dy);
+    if(local&&pose.escape){
+      if(!pose.reduced&&pose.age>=83) return brokenLeader(ctx,tipX,tipY,endX,endY,pose,line.color);
+      if(pose.reduced)return;
+    }
     const sag=(1-stress)**2*Math.min(16,Math.hypot(endX-tipX,endY-tipY)*.2);
-    ctx.strokeStyle=pal===2?'#e6ab97':line.color;
+    ctx.strokeStyle=pose.slip>.24?'#ff8b5e':pal===2?'#e6ab97':line.color;
     ctx.lineWidth=1+pose.load*.35;
     ctx.beginPath();ctx.moveTo(tipX,tipY);
     ctx.quadraticCurveTo((tipX+endX)/2,(tipY+endY)/2+sag,endX,endY);
@@ -1210,7 +1217,9 @@ export function createWorldArt(ctx, mask, village, renderMode='cached') {
     const px=x+pose.dx,py=y+pose.dy;
     const giant=bossBySpecies(species)||roamerBySpecies(species);
     const before=ctx.globalAlpha??1;
-    if(pose.landing)ctx.globalAlpha=before*pose.alpha;
+    if(pose.escape&&!pose.reduced)escapeWake(ctx,x,y,pose);
+    if(pose.landing||pose.escape)ctx.globalAlpha=before*pose.alpha;
+    if(!ctx.globalAlpha){ctx.globalAlpha=before;return;}
     paintDisplacement(ctx,px,py,pose,now,submerged);
     if(weight===1000000){
       bossArt.drawEncounter(ctx,x,y,pose);

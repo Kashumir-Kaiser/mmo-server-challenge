@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {createResidentTalk,mainlandLines} from '../web/resident-talk.js';
+import {createDomesticPlan} from '../web/domestic-art.js';
+import {createVillageGroundPlan} from '../web/village-ground.js';
+import {createVegetationPlan} from '../web/vegetation-art.js';
+import {createPetCare} from '../web/pet-care.js';
 import {createResidents} from '../web/residents.js';
 import {CENTRAL_ISLANDS,centralCell,centralPort,centralShop} from '../web/central-islands.js';
-import {STARTER_TOWN,arterialRoad,pierPart,starterProp,visualTerrainMask,coastalFishingAt} from '../web/world-layout.js';
+import {STARTER_TOWN,beachBand,ridgeHeight,arterialRoad,pierPart,starterProp,visualTerrainMask,coastalFishingAt} from '../web/world-layout.js';
 import {compileTownSchedules,townActivityPose,paintTownActivity} from '../web/town-activity.js';
 import {NPCS,masterPosition} from '../web/masters.js';
 import taverns from '../web/taverns.json' with {type:'json'};
@@ -66,3 +71,71 @@ for(const n of locals){
   }
 }
 console.log('Verified',locals.length,'residents across seven settlements and',positions,'poses.');
+
+// Exercise conversations across all original and added walking routes.
+// Check the actual words, independently of a character's nameplate.
+const talk=createResidentTalk(),spoken=new Set(),walkers=all.filter(n=>n.path.length>1);
+const shortLine=s=>assert(s&&s.length<=82&&!/undefined|null|[\r\n]/.test(s),'Bad dialogue line '+s);
+for(const walker of walkers){
+  const name=walker.name,lines=walker.kind?walker.lines:mainlandLines(name);
+  assert.equal(lines?.length,2,'Missing opener for '+name);
+  const speaker={character:{name,lines},resident:walker.kind,layer:walker.layer??0};
+  const inventory=Object.freeze({quest:walker.kind==='fish'?'ready':'complete'});
+  const first=talk(speaker,inventory);
+  assert.deepEqual(first.slice(0,2),lines);
+  assert.equal(first.length,['fish','retired'].includes(walker.kind)?3:2);
+  for(const line of [...first,...talk(speaker,inventory),...talk(speaker,inventory)]){
+    shortLine(line);
+    assert(!spoken.has(line),'Repeated story for '+name+' · '+line);
+    spoken.add(line);
+  }
+  // A completed cycle doesn't repeat one-time hints.
+  assert.deepEqual(talk(speaker,inventory),lines);
+}
+const guide={character:{name:'Guide',lines:['This is a service.']}};
+assert.deepEqual(talk(guide),guide.character.lines);
+const angler=locals.find(n=>n.kind==='fish'),speaker={character:angler,resident:angler.kind};
+const later=createResidentTalk();
+assert.equal(later(speaker,{quest:'available'}).length,2);
+assert.equal(later(speaker,{quest:'ready'}).length,2);
+assert.equal(later(speaker,{quest:'ready'}).length,1);
+
+const ground=createVillageGroundPlan(STARTER_TOWN,mask,beachBand,ridgeHeight,pierPart);
+const plan=createDomesticPlan(STARTER_TOWN,ground,mask,beachBand,ridgeHeight,pierPart,createVegetationPlan(mask,ground));
+const pets=plan.all.filter(a=>a.kind==='cat'||a.kind==='dog'),care=createPetCare();
+assert.equal(new Set(pets.map(a=>a.name)).size,pets.length,'Duplicate pet names');
+const introductions=new Set();
+let now=0;
+for(const a of pets){
+  assert(a.name&&!names.includes(a.name));
+  const messages=new Set();
+  for(const delay of [3000,300,3000,300]){
+    now+=delay;care.begin(now,a.island?3:0,320,200);
+    const item={a,x:184,y:100,p:{x:184,y:100,state:'walk'}};
+    care.observe(item);
+    assert.equal(care.nearest(),item);
+    const response=care.greet(item);
+    shortLine(response);
+    assert(response.startsWith(a.name+' '));
+    const tail=response.slice(a.name.length);
+    assert(!introductions.has(tail),'Reused pet greeting '+tail);
+    introductions.add(tail);
+    messages.add(response);
+  }
+  assert.equal(messages.size,4,'Pet forgot prior visits '+a.name);
+  now+=3000;care.begin(now,0,320,200);
+  const resting={a,x:184,y:100,p:{x:184,y:100,state:'sleep'}};
+  care.observe(resting);
+  const response=care.greet(resting);
+  shortLine(response);assert(!messages.has(response));
+  assert(!introductions.has(response.slice(a.name.length)));
+  introductions.add(response.slice(a.name.length));
+  // A sleeping greeting should leave the first awake greeting available.
+  const night=createPetCare();
+  night.begin(0,0,320,200);night.observe(resting);assert.equal(night.greet(resting),response);
+  const waking={a,x:184,y:100,p:{x:184,y:100,state:'sleep'}};
+  night.begin(200,0,320,200);night.observe(waking);
+  assert.equal(waking.p.state,'happy');
+  assert.equal(night.greet(waking),messages.values().next().value);
+}
+console.log('Verified',spoken.size,'distinct lines for',walkers.length,'walkers and repeat visits for',pets.length,'named pets.');

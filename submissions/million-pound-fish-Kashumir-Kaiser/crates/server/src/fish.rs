@@ -29,6 +29,9 @@ impl Place {
     pub fn port(self) -> Option<u8> {
         crate::harbor::port_at(self.x,self.y,self.layer)
     }
+    pub(crate) fn trap_spot(self) -> bool {
+        self.still && (self.layer == 1 || self.dock())
+    }
     fn dock(self) -> bool {
         if self.layer==3 {return crate::harbor::central_fishing_spot(self.x,self.y);}
         self.layer==0&&crate::harbor::fishing_spot(self.x,self.y)
@@ -136,6 +139,9 @@ pub enum Action {
     VoyageClaim { slot:u8, window:u32, request:u32 },
     ClaimCollection { collection:u8, request:u32, region:u8 },
     Sell { revision: u32, index: usize },
+    MarketSale { revision:u32, index:usize, window:u32 },
+    MarketBundle { revision:u32, window:u32 },
+    PackShrimp { revision:u32, #[serde(skip_deserializing)] haul:Option<(u32,u8)> },
     Harvest { revision: u32, index: usize },
     Craft { part: String },
     Forge { fitting:u8 },
@@ -3158,7 +3164,7 @@ impl Fishery {
                 g.ferry_ticket=Some(destination);
                 self.cancel_trade(id,"Trade cancelled by ferry departure.");
                 self.inventory(id);
-                self.notice(id, "Ferry: Passage accepted. Follow the physical crossing.");
+                self.notice(id, "Ferry: All aboard! We’re casting off.");
             }
             Action::FinishTravel { order,cancel } => {
                 let g=&mut self.accounts.rows[self.tokens.slot(&id)];
@@ -3171,7 +3177,7 @@ impl Fishery {
                 // a player. Cancellation does not refund a consumed fare.
                 g.ferry_ticket=None;
                 self.inventory(id);
-                self.notice(id,if cancel{"Ferry: Ticket discarded."}else{"Ferry: Arrived at your destination."});
+                self.notice(id,if cancel{"Ferry: Ticket discarded."}else{"Ferry: We’re here. Mind the step onto the pier."});
             }
             cast @ (Action::Cast | Action::CastBoss{..} | Action::CastAscended{..} | Action::CastRoamer{..} | Action::CastAccess{..}) => {
                 let ascended=matches!(&cast,Action::CastAscended{..});
@@ -3242,12 +3248,18 @@ impl Fishery {
                 }else{
                     let g=&mut self.accounts.rows[self.tokens.slot(&id)];
                     let eligible=if let Some(z)=dive_zone{z!=crate::species::LEVIATHAN_LAIR}else{region.is_some_and(|r|(1..=4).contains(&r))};
-                    let bias=if let Some((item,bias))=g.supplies.take_bait_at(eligible,if dive_zone.is_some(){None}else{region}){bait_spent=item;bias}else{Default::default()};
+                    let fresh=dive_zone.is_none() && g.supplies.take_shrimp();
+                    let bias=if fresh {
+                        bait_spent=crate::supplies::SHRIMP;
+                        crate::supplies::Bias{uncommon:12,rare:0}
+                    }else if let Some((item,bias))=g.supplies.take_bait_at(eligible,if dive_zone.is_some(){None}else{region}){bait_spent=item;bias}else{Default::default()};
                     let local_shoal=crate::species::regional_shoal(place.x,place.y,place.layer);
                     let mutations=crate::species::mutation_eligible(place.layer,local_shoal,g.progression.rank,g.blank);
                     let environment=crate::conditions::cast_bonus(tick,place.x,place.y,region,dive_zone);
                     if let Some(zone)=dive_zone{
                         crate::species::select_depth_conditioned(zone,g.progression.rare_bonus(),bias,environment,rng).expect("validated depth zone")
+                    }else if fresh && !matches!(region,Some(1..=4)){
+                        crate::species::shrimp_catch(shoal||local_shoal,rng)
                     }else{
                         let mut event=0;let mut secret=None;
                         if let Some(r)=region{
@@ -3531,6 +3543,30 @@ impl Fishery {
                 }
                 self.inventory(id);self.supplies(id);self.notice(id,"Supplies: Purchase confirmed.");
             }
+            Action::PackShrimp{revision,haul}=>{
+                if !place.trap_spot() || self.roles.contains_key(&id){
+                    return self.notice(id,"Supplies: Stop on a shore, pier or skiff to pull the trap.");
+                }
+                let stock=&mut self.accounts.rows[self.tokens.slot(&id)].supplies;
+                let result=stock.pack_shrimp(revision,haul,tick);
+                self.supplies(id);
+                match result{
+                    Ok(n)=>self.notice(id,&format!("Supplies: Hauled {n} live shrimp.")),
+                    Err(reason)=>self.notice(id,&format!("Supplies: {reason}")),
+                }
+            }
+            Action::MarketBundle{revision,window}=>{
+                if !place.shop()||!place.still||self.roles.contains_key(&id){
+                    return self.notice(id,"Market: Stand still at a market first.");
+                }
+                let g=&mut self.accounts.rows[self.tokens.slot(&id)];
+                let result=g.supplies.buy_shrimp(revision,window,tick,&mut g.cash);
+                self.supplies(id);
+                match result{
+                    Ok(())=>{self.inventory(id);self.notice(id,"Market: Live shrimp added to your bait box.");}
+                    Err(reason)=>self.notice(id,&format!("Market: {reason}")),
+                }
+            }
             Action::SelectBait { item,revision } => {
                 if !place.still||self.roles.contains_key(&id){return self.notice(id,"Supplies: Stop and leave your line before changing bait.");}
                 let g=&mut self.accounts.rows[self.tokens.slot(&id)];
@@ -3612,14 +3648,14 @@ impl Fishery {
                 if let Err(reason)=g.fittings.equip(fitting){return self.notice(id,&format!("Workshop: {reason}"));}
                 self.inventory(id);self.notice(id,if fitting==0{"Workshop: Fitting removed."}else{"Workshop: Fitting equipped."});
             }
-            Action::Sell { .. } | Action::Harvest { .. } | Action::Craft { .. } | Action::Claim => {
+            Action::Sell { .. } | Action::MarketSale{..} | Action::Harvest { .. } | Action::Craft { .. } | Action::Claim => {
                 if !place.shop() || !place.still || self.roles.contains_key(&id) {
                     return self.notice(id, "Market: Stand still at a market outside a fishing encounter.");
                 }
                 let g = &mut self.accounts.rows[self.tokens.slot(&id)];
                 let mut spirit_changed=false;
                 match action {
-                    Action::Sell { revision, index } | Action::Harvest { revision, index } => {
+                    Action::Sell { revision, index } | Action::MarketSale{revision,index,..} | Action::Harvest { revision, index } => {
                         if revision != g.bag_revision {
                             return self.notice(id, "Market: Creel changed. Select the catch again.");
                         }
@@ -3629,9 +3665,17 @@ impl Fishery {
                         let Some(slot) = g.bag.len().checked_sub(1).and_then(|last| last.checked_sub(index)) else {
                             return self.notice(id, "Market: That catch is no longer available.");
                         };
+                        let buyer=if let Action::MarketSale{window,..}=action {
+                            let Some(b)=crate::market_tides::buyer(tick,window) else{
+                                return self.notice(id,"Market: A new buyer arrived. Review the price and sell again.");
+                            };
+                            Some(b)
+                        }else{None};
                         let (weight, value, species) = g.bag.remove(slot);
                         g.bag_revision = next;
-                        if matches!(action, Action::Sell { .. }) {
+                        if let Some(b)=buyer {
+                            g.cash=g.cash.saturating_add(b.price(weight,value));
+                        }else if matches!(action, Action::Sell { .. }) {
                             g.cash = g.cash.saturating_add(value as u64)
                         } else {
                             g.material = g.material.saturating_add(harvest_materials(weight, species));
@@ -4354,7 +4398,7 @@ mod tests {
             game.act(id, dock(), None, Action::Resume{token:None}, 0, false, &mut rng);
         }
         game.out.take_frames();
-        let message = "Xin chào 🎣";
+        let message = "Gone fishing 🎣";
         game.chat(crate::chat::Submission{sender:1,name:"Sam".into(),channel:crate::chat::Channel::Local,
             party:None,request:130,text:format!("  {message}  "),nearby:vec![3,2,4,4,1]},11);
         let mut wire = json!({"type":"chat_message","serial":1,"sender":1,"name":"Sam",
@@ -5681,6 +5725,56 @@ mod tests {
         assert_eq!(game.accounts[&token].blueprints,1);
     }
     #[test]
+    fn packed_trap_uses_a_real_haul_and_spends_once_on_accepted_surface_casts(){
+        let mut game=Fishery::default();
+        let mut rng=SplitMix64(830);
+        let spot=dock();
+        game.act(1,spot,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        let fake=command(br#"{"op":"pack_shrimp","revision":0,"haul":[2,5]}"#).unwrap();
+        assert!(matches!(&fake,Action::PackShrimp{haul:None,..}));
+        game.act(1,spot,None,fake,2,false,&mut rng);
+        let haul=|revision|Action::PackShrimp{revision,haul:Some((3,1))};
+        game.act(1,Place{still:false,..spot},None,haul(0),3,false,&mut rng);
+        game.act(1,spot,None,haul(0),4,false,&mut rng);
+        game.act(1,spot,None,haul(1),5,false,&mut rng);
+        let stock=game.accounts[&key].supplies.snapshot();
+        assert_eq!((stock.shrimp,stock.bait,stock.revision),(2,11,1));
+        game.act(1,Place{still:false,..spot},None,Action::Cast,6,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().shrimp,2);
+        game.act(1,spot,None,Action::Cast,7,false,&mut rng);
+        game.act(1,spot,None,Action::Cast,8,false,&mut rng);
+        game.act(1,spot,None,Action::Leave,9,false,&mut rng);
+        assert_eq!(game.accounts[&key].supplies.snapshot().shrimp,1);
+        game.act(1,spot,None,Action::Cast,10,false,&mut rng);
+        let spent=game.accounts[&key].supplies.snapshot();
+        assert_eq!((spent.shrimp,spent.bait,spent.revision),(0,0,3));
+    }
+
+    #[test]
+    fn market_tides_reject_expired_prices_stale_sales_and_duplicate_bundles(){
+        let mut game=Fishery::default();
+        let mut rng=SplitMix64(401);
+        let spot=dock();
+        game.act(1,spot,None,Action::Resume{token:None},0,false,&mut rng);
+        let key=game.tokens[&1].clone();
+        game.accounts.get_mut(&key).unwrap().bag=vec![(300,100,2)];
+        let sale=|window|Action::MarketSale{revision:0,index:0,window};
+        game.act(1,spot,None,sale(0),1800,false,&mut rng);
+        game.act(1,Place{still:false,..spot},None,sale(1),1801,false,&mut rng);
+        assert_eq!(game.accounts[&key].bag.len(),1);
+        for t in 1802..1804{game.act(1,spot,None,sale(1),t,false,&mut rng);}
+        assert_eq!(game.accounts[&key].cash,125);
+        assert!(game.accounts[&key].bag.is_empty());
+        for (revision,window) in [(0,0),(1,1),(0,1),(0,1),(1,1)]{
+            game.act(1,spot,None,Action::MarketBundle{revision,window},1805,false,&mut rng);
+        }
+        let account=&game.accounts[&key];
+        assert_eq!(account.cash,117);
+        assert_eq!(account.supplies.snapshot().shrimp,3);
+    }
+
+    #[test]
     fn market_selection_is_revision_bound_and_reconnect_safe() {
         let mut game=Fishery::default();
         let mut rng=SplitMix64(90);
@@ -6656,7 +6750,7 @@ mod tests {
         use crate::chat::{Channel,Submission};
         let mut g=Fishery::default();let mut rng=SplitMix64(439);let at=dock();
         for id in 1..=4{g.act(id,at,None,Action::Resume{token:None},0,false,&mut rng);}
-        let submit=|sender,channel,party,request,nearby:Vec<u32>|Submission{sender,name:format!("Angler{sender}"),channel,party,request,text:"Xin chào 🎣".into(),nearby};
+        let submit=|sender,channel,party,request,nearby:Vec<u32>|Submission{sender,name:format!("Angler{sender}"),channel,party,request,text:"Gone fishing 🎣".into(),nearby};
         g.out.clear();
         g.chat(submit(1,Channel::Local,None,1,vec![2,2,3,99]),0);
         let delivered=g.out.iter().filter(|(_,v)|v["type"]=="chat_message").map(|(id,_)|*id).collect::<Vec<_>>();

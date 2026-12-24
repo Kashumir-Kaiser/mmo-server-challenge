@@ -1,8 +1,11 @@
-//! Optional RPG bait and consumables. Never touches the core USE/bait path.
+//! RPG supplies and the fresh bait box. The core USE roll and reward stay separate.
 //! All stock changes are checked and revision-bound; no periodic work.
 use serde::{Deserialize,Serialize};
 use std::sync::OnceLock;
 pub const COUNT:usize=10;
+// Fresh bait is separate from the ten tradable/craftable supplies.
+pub const SHRIMP:u8=11;
+const BOX_LIMIT:u8=6;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize)]
 #[serde(rename_all="snake_case")]
 enum Kind{Bait,Focus,Endurance,Tension}
@@ -33,14 +36,17 @@ fn catalog()->&'static Catalog{
     })
 }
 fn item(id:u8)->Option<&'static Item>{id.checked_sub(1).and_then(|i|catalog().items.get(i as usize))}
-pub fn name(id:u8)->Option<&'static str>{item(id).map(|d|d.name.as_str())}
+pub fn name(id:u8)->Option<&'static str>{if id==SHRIMP{return Some("Live shrimp");}item(id).map(|d|d.name.as_str())}
 pub fn spirit_region(id:u8)->Option<u8>{item(id).and_then(|d|(d.spirit_region!=0).then_some(d.spirit_region))}
 #[derive(Default,Debug)]
-pub struct Stock{counts:[u8;COUNT],selected:u8,pub revision:u32}
+pub struct Stock{
+    counts:[u8;COUNT],selected:u8,pub revision:u32,
+    shrimp:u8,trap_ready:u32,deal:Option<u32>
+}
 #[derive(Clone,Copy,Debug,Serialize)]
-pub struct Snapshot{pub stock:[u8;COUNT],pub bait:u8,pub revision:u32}
+pub struct Snapshot{pub stock:[u8;COUNT],pub bait:u8,pub revision:u32,pub shrimp:u8,pub trap_ready:u32,pub deal:Option<u32>}
 impl Stock{
-    pub fn snapshot(&self)->Snapshot{Snapshot{stock:self.counts,bait:self.selected,revision:self.revision}}
+    pub fn snapshot(&self)->Snapshot{Snapshot{stock:self.counts,bait:self.selected,revision:self.revision,shrimp:self.shrimp,trap_ready:self.trap_ready,deal:self.deal}}
     fn next(&self,revision:u32)->Result<u32,&'static str>{
         if revision!=self.revision{return Err("Supply stock changed. Review your inventory.");}
         self.revision.checked_add(1).ok_or("Transaction limit reached.")
@@ -77,12 +83,47 @@ impl Stock{
     }
     pub fn select(&mut self,id:u8,revision:u32)->Result<(),&'static str>{
         let next=self.next(revision)?;
-        if id!=0{
+        if id==SHRIMP{
+            if self.shrimp==0{return Err("Haul the trap for live shrimp.");}
+        }else if id!=0{
             let d=item(id).ok_or("Unknown bait.")?;
             if d.kind!=Kind::Bait||self.counts[(id-1) as usize]==0{return Err("Choose a bait you own.");}
         }
         if id==self.selected{return Err("Bait is unchanged.");}
         self.selected=id;self.revision=next;Ok(())
+    }
+    pub fn pack_shrimp(&mut self,revision:u32,haul:Option<(u32,u8)>,tick:u32)->Result<u8,&'static str>{
+        let next=self.next(revision)?;
+        let (at,grade)=haul.ok_or("Pull your trap first.")?;
+        if tick.wrapping_sub(at)>200{return Err("Pull your trap again.");}
+        if at<self.trap_ready{return Err("Let the trap refill.");}
+        let n=(1+grade.min(3)).min(BOX_LIMIT-self.shrimp);
+        if n==0{return Err("The shrimp box is full.");}
+        self.shrimp+=n;
+        self.trap_ready=tick.saturating_add(600);
+        if self.selected==0{self.selected=SHRIMP;}
+        self.revision=next;
+        Ok(n)
+    }
+    pub fn buy_shrimp(&mut self,revision:u32,window:u32,tick:u32,cash:&mut u64)->Result<(),&'static str>{
+        let next=self.next(revision)?;
+        let offer=crate::market_tides::buyer(tick,window).ok_or("The stall changed. Check the new offer.")?;
+        if self.deal==Some(window){return Err("Already bought this bundle.");}
+        if self.shrimp+offer.shrimp>BOX_LIMIT{return Err("Make room in the shrimp box first.");}
+        if *cash<offer.cost{return Err("Not enough coins.");}
+        *cash-=offer.cost;
+        self.shrimp+=offer.shrimp;
+        if self.selected==0{self.selected=SHRIMP;}
+        self.deal=Some(window);
+        self.revision=next;
+        Ok(())
+    }
+    pub fn take_shrimp(&mut self)->bool{
+        if self.selected!=SHRIMP||self.shrimp==0||self.revision==u32::MAX{return false;}
+        self.shrimp-=1;
+        if self.shrimp==0{self.selected=0;}
+        self.revision+=1;
+        true
     }
     // Called only after cast validation; ordinary regional and depth-zone casts spend
     // bait. Losing or abandoning that encounter does not refund the bait.
@@ -120,7 +161,7 @@ impl Stock{
         Ok(before.abs_diff(after))
     }
     #[cfg(feature="devtools")]
-    pub fn dev_everything()->Self{Self{counts:[99;COUNT],selected:0,revision:0}}
+    pub fn dev_everything()->Self{Self{counts:[99;COUNT],..Default::default()}}
 }
 #[derive(Default,Debug)]
 pub struct Uses{pub total:u8,pub this_round:bool,bonus:u8}

@@ -163,3 +163,9 @@
   .parley .speech>[data-page]:not([hidden]){animation:parley-rise .14s ease-out}
   @keyframes parley-rise{from{opacity:0;transform:translateY(6px)}}
 }
+/* Separate the player's spoken reply from the action it confirms. */
+#scene #panel #master-quest-action[data-action]:not([data-action=""])::after {
+  content:attr(data-action);font-size:11px;letter-spacing:.025em;margin-left:auto;
+  padding:2px 5px;border:1px solid currentColor;border-radius:3px;opacity:.9
+}
+#scene #shop #market-greeting{margin:4px 0 0;font:16px/1.2 Georgia,serif;color:#ffedc7}

@@ -1,3 +1,4 @@
+import {residentLines} from './resident-talk.js';
 // Additional town walks use ordinary civilian jobs. Shops, teachers and
 // quest givers are kept separate from these visual and dialogue roles.
 // Each leg follows an existing street, market square or pier, in terrain cells.
@@ -178,26 +179,26 @@ const schoolLocals=[
 ];
 
 const occupations={
-  bouquet:[6,'Florist','flowers','flowers','flowers','I wrap the stems in damp cloth for the walk home.'],
-  basket:[11,'Market shopper','basket','provisions','fruit','I always check the market orders before I sell my catch.'],
-  crate:[5,'Porter','crate','load','load','The ferry gets me home to Ternhaven for free.'],
-  garden:[11,'Gardener','basket','seedling','fruit','I save the smallest pots for seedlings and the biggest for rain.'],
-  fruit:[11,'Fruit seller','basket','provisions','fruit','We trade fruit for fish at the first bell.'],
-  shell:[6,'Beachcomber','basket','shells','shells','Keep your eyes on the wet sand. That’s where the little spirals shine.'],
-  chase:[10,'Butterfly watcher','walk','hop','butterfly','I’d follow a butterfly past the pier if I had a skiff.'],
-  skip:[9,'Runner','walk','hop','hop','I can hop the whole way. Watch!'],
-  retired:[13,'Retired sailor','walk','rest','story','Far to the northwest, something huge sleeps beneath the trench.'],
-  joiner:[12,'Boatbuilder','tools','saw','tools','A loose plank scares the fish long before you can see them.'],
-  paint:[6,'Mapmaker','walk','sketch','sketch','The piers are on the east coast. Keep an eye out for the ferry.'],
-  sweep:[11,'Street keeper','walk','sweep','sweep','Mind the broom! I’ve nearly reached the end of this stretch.'],
-  fish:[12,'Shore angler','walk','tackle','fish','Stop moving before you cast. You can fish right here on the pier.']
+  bouquet:[6,'Florist','flowers','flowers','flowers'],
+  basket:[11,'Market shopper','basket','provisions','fruit'],
+  crate:[5,'Porter','crate','load','load'],
+  garden:[11,'Gardener','basket','seedling','fruit'],
+  fruit:[11,'Fruit seller','basket','provisions','fruit'],
+  shell:[6,'Beachcomber','basket','shells','shells'],
+  chase:[10,'Butterfly watcher','walk','hop','butterfly'],
+  skip:[9,'Runner','walk','hop','hop'],
+  retired:[13,'Retired sailor','walk','rest','story'],
+  joiner:[12,'Boatbuilder','tools','saw','tools'],
+  paint:[6,'Mapmaker','walk','sketch','sketch'],
+  sweep:[11,'Street keeper','walk','sweep','sweep'],
+  fish:[12,'Shore angler','walk','tackle','fish']
 };
 export function createResidents(islands){
   const residents=[];
   function add(region,name,kind,x,y,X,Y,hello){
-    const [job,role,travel,first,last,advice]=occupations[kind];
+    const [job,role,travel,first,last]=occupations[kind];
     const id=500+residents.length;
-    const lines=[hello,advice];
+    const lines=residentLines(name,hello);
     const routine={travel,stops:{0:[first,2200+id%5*260],1:[last,last==='fish'?16800:3000+id%4*520]}};
     residents.push({id,name,role,lines,job,routine,kind,layer:region?3:0,path:[[x,y],[X,Y]]});
   }

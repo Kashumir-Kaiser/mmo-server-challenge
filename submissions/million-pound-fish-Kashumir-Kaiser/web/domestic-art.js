@@ -1,6 +1,7 @@
 // Household animals across all five islands. Every route and fixture is
 // validated once against the actual map, then indexed in existing chunks.
 // Pet responses are local. They never change collision, loot or network state.
+import {petName} from './pet-stories.js';
 import {windAt} from './ambient-art.js';
 import {CENTRAL_ISLANDS,centralCell,centralBeach} from './central-islands.js';
 const TILE=32,SPAN=256,DAY=720000,TAU=Math.PI*2;
@@ -69,6 +70,7 @@ export function createDomesticPlan(town,rural,mask,beach,ridge,pier,vegetation){
     const k=cy*64+cx,list=bins.get(k)||[];list.push(a);bins.set(k,list);
    }
  }
+ const named={cat:0,dog:0};
  function animal(kind,points,variant,seed,name){
   if(points.length<2||points.some(([x,y,u=16,v=16])=>!safe(x,y,kind)||u<8||u>24||v<8||v>24))return;
   if(points.some(([x,y],i)=>i&&Math.abs(x-points[i-1][0])+Math.abs(y-points[i-1][1])>1))return;
@@ -76,6 +78,7 @@ export function createDomesticPlan(town,rural,mask,beach,ridge,pier,vegetation){
   for(const [u,v] of points)occupied.add(key(u,v));
   for(let i=-5;i<=5;i++)for(let j=-5;j<=5;j++)if(i*i+j*j<24)spaced.add(key(x+i,y+j));
   const island=centralCell(x,y)?.island.id??0;
+  if(!name&&kind in named)name=petName(kind,named[kind]++);
   const a={kind,points,island,variant,seed,name,...compile(points,kind,seed)},p=points.map(center),[w,h]=sizes[kind];
   index(a,Math.min(...p.map(p=>p.x))-w,Math.min(...p.map(p=>p.y))-h,Math.max(...p.map(p=>p.x))+w,Math.max(...p.map(p=>p.y))+3);
  }

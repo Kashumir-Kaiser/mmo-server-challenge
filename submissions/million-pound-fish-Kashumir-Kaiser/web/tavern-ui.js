@@ -1,4 +1,5 @@
 import {progressionReady} from './progression-gate.js';
+import {speciesById} from './fish-visuals.js';
 // Static service sites, server-owned survey purchases and provision stock.
 import rules from './taverns.json' with {type:'json'};
 import {FIELD_GROUNDS,groundPosition,groundKnown,groundRequirement,migrationView,migrationLabel} from './field-ui.js';
@@ -20,32 +21,33 @@ export function validFavor(b){
  return v[1]===b.inn?v[0]<3&&v[2]<=d.favors[v[0]].goal:v[2]===0;
 }
 export function favorState(d,b,m){
- if(!d||!b)return {ready:false,abandon:false,reason:'Reading friendship records…'};
+ if(!d||!b)return {ready:false,abandon:false,reason:'Checking your favors…'};
  const [stage,active,count,revision]=b.favor,f=d.favors[stage],mine=active===d.id;
- const reason=!f?'All personal stories completed':!progressionReady(m)?'Earn the first-catch tutorial':mine?(count>=f.goal?'Ready to claim':'Complete the fishing favor'):active!==7?'Active favor at '+INNS[active].name:b.standing<f.standing?'Earn '+f.standing+' local standing':'Ready to accept';
+ const reason=!f?'All personal stories completed':!progressionReady(m)?'Finish your first catch for the village head':mine?(count>=f.goal?'Ready to claim':'Finish the catch'):active!==7?'Active favor at '+INNS[active].name:b.standing<f.standing?'Earn '+f.standing+' local standing':'Ready to accept';
  return {stage,active,count,revision,f,ready:reason==='Ready to claim'||reason==='Ready to accept',action:mine?'claim':'accept',abandon:!!progressionReady(m)&&!!f&&mine,reason};
 }
 export function chartState(d,b,m){
  if(!d?.region)return {ready:false,reason:'No survey for starter waters'};
- if(!b)return {ready:false,reason:'Reading inn records…'};
+ if(!b)return {ready:false,reason:'Checking the book…'};
  const c=INN_CHAPTERS[d.region],g=FIELD_GROUNDS[d.region-1],known=groundKnown(g,b.grounds),charted=groundKnown(g,b.charts);
- const reason=known?'Ground discovered':charted?'Survey already owned':!progressionReady(m)?'Earn the first-catch tutorial':b.standing<rules.chart_standing?'Earn 3 local standing':(m.cash??0)<c.chart_cost?'Not enough coins':'Purchase permanent survey';
+ const reason=known?'Ground discovered':charted?'Survey already owned':!progressionReady(m)?'Finish your first catch for the village head':b.standing<rules.chart_standing?'Earn 3 standing here':(m.cash??0)<c.chart_cost?'Not enough coins':'Purchase permanent survey';
  return {ready:!known&&!charted&&!!progressionReady(m)&&b.standing>=rules.chart_standing&&(m.cash??0)>=c.chart_cost,known,charted,reason};
 }
 export function mealState(d,b,m,stock){
- if(!b||!d)return {ready:false,reason:'Reading inn records…'};
+ if(!b||!d)return {ready:false,reason:'Checking the book…'};
  const p=INN_CHAPTERS[d.region].meal;
- const reason=b.served?'Already served this window':!progressionReady(m)?'Earn the first-catch tutorial':(m.kit?.[3]??0)<p.rank?'Requires cultivation rank '+(p.rank+1):(m.cash??0)<p.coins?'Not enough coins':!validStock(stock)?'Synchronizing supplies':stock.stock[p.item-1]+p.quantity>STOCK_MAX?'Supply stack is full':'Pack expedition provisions';
- return {ready:reason==='Pack expedition provisions',reason};
+ const reason=b.served?'Already served this round':!progressionReady(m)?'Finish your first catch for the village head':(m.kit?.[3]??0)<p.rank?'Requires cultivation rank '+(p.rank+1):(m.cash??0)<p.coins?'Not enough coins':!validStock(stock)?'Synchronizing supplies':stock.stock[p.item-1]+p.quantity>STOCK_MAX?'Supply stack is full':'Ready to pack';
+ return {ready:reason==='Ready to pack',reason};
 }
 export function innRumor(d,tick){
- const c=INN_CHAPTERS[d.region];return c.rumors[(innWindow(tick)+d.region)%c.rumors.length];
+ const rumors=d.rumors??INN_CHAPTERS[d.region].rumors;
+ return rumors[(innWindow(tick)+d.region)%rumors.length];
 }
 export function innReport(d,tick){
- if(!d.region)return 'Travelers carry news of four school islands and the far northwest Leviathan Trench.';
+ if(!d.region)return d.report;
  const g=FIELD_GROUNDS[d.region-1],h=ROAMERS.find(h=>h.region===d.region);
  const s=migrationView(g,tick),giant=roamerView(h,tick);
- return [s?migrationLabel(s):'',giant?roamerTrackLabel(giant)+' (scheduled; availability confirmed at sea)':''].filter(Boolean).join(' · ');
+ return [s?migrationLabel(s):'',giant?roamerTrackLabel(giant)+' (check at sea)':''].filter(Boolean).join(' · ');
 }
 export function surveyTarget(region,charts,grounds){
  const g=FIELD_GROUNDS[region-1];if(!g||!groundKnown(g,charts|grounds))return null;
@@ -77,22 +79,31 @@ export function createTavernUI($,send,clock=()=>performance.now()){
    $('inn-buy-chart').disabled=!!pending||!st.ready;
   }
   const fs=favorState(active,board,inventory),stage=fs.stage??0,f=fs.f;
-  $('inn-friendship').textContent=board?RELATIONSHIPS[stage]+' · '+stage+' / 3 stories':'Synchronizing friendship';
+  const working=fs.active===active.id;
+  $('inn-greeting').textContent=stage>0?active.welcome_back:active.greeting;
+  $('inn-friendship').textContent=board?RELATIONSHIPS[stage]+' · '+stage+' / 3 stories':'Checking your favors…';
   $('inn-favor-title').textContent=f?.title??(board?'Personal stories complete':'Personal favor');
-  $('inn-favor-story').textContent=f?.brief??'';
-  const names=['','Ternhaven Silverfin','Copper Bream','Reef Spineback','Moonstripe Bass','Bronze Dragon Carp','Emberfin Carp','Crimson Hornfish','Cloudveil Koi','Silver Taiji Koi','Moon Mirrorfish','Jade Shoalfish','Lantern Ray','Emerald Shellback','Slate Mackerel','Thunderjaw Pike','Stormcrest Shark'];
-  $('inn-favor-objective').textContent=f?'Personally win '+f.goal+' '+names[f.species]+' catch'+(f.goal===1?'':'es')+' of at least '+f.weight.toLocaleString()+' lb each, with at most '+f.max_misses+' failed check'+(f.max_misses===1?'':'s')+' per catch. '+(active.region?'Ordinary and tide specimens count. ':'')+(fs.active===active.id?'Progress '+fs.count+' / '+f.goal+'.':''):'';
-  $('inn-favor-reward').textContent=f?'Reward: '+f.coins+' coins + '+f.materials+' materials · '+fs.reason:fs.reason;
+  $('inn-favor-story').textContent=f?(working?f.active:f.brief):'';
+  let objective='';
+  if(f){
+   const misses=f.max_misses?'Up to '+f.max_misses+' miss'+(f.max_misses===1?'':'es')+' per catch.':'No missed checks.';
+   objective='Land '+f.goal+' '+speciesById(f.species).name+' on your own line, '+f.weight.toLocaleString()+' lb or more'+(f.goal===1?'':' each')+'. '+misses;
+   if(active.region)objective+=' Tide variants count.';
+   if(working)objective+=' '+fs.count+' / '+f.goal+' landed.';
+  }
+  $('inn-favor-objective').textContent=objective;
+  $('inn-favor-reward').textContent=f?f.coins+' coins + '+f.materials+' material'+(f.materials===1?'':'s')+' · '+fs.reason:'';
+  $('inn-favor-memory').hidden=stage===0;
   $('inn-favor-memory').textContent=stage>0?active.favors[stage-1].complete:'';
   $('inn-favor-action').hidden=!!board&&!f;
-  $('inn-favor-action').textContent=fs.action==='claim'?'Claim favor reward':'Accept personal favor';
+  $('inn-favor-action').textContent=working?(fs.ready?'Tell the story and collect':'Favor in progress'):'Accept favor';
   $('inn-favor-action').disabled=!!pending||!fs.ready;
   $('inn-favor-abandon').hidden=!fs.abandon;$('inn-favor-abandon').disabled=!!pending||!fs.abandon;
   $('inn-refresh').disabled=!!pending;
  }
  function ask(op,args={}){
   if(!active||pending)return false;
-  request=(request+1)>>>0;pending={request,at:clock()};$('inn-feedback').textContent='Requesting inn records…';render();send(op,{inn:active.id,request,...args});return true;
+  request=(request+1)>>>0;pending={request,at:clock()};$('inn-feedback').textContent=op==='tavern_board'?'Checking the book…':'One moment…';render();send(op,{inn:active.id,request,...args});return true;
  }
  function refresh(){if(!active||pending)return false;lastWindow=Math.max(lastWindow,innWindow(tick));return ask('tavern_board');}
  function buyChart(){return chartState(active,board,inventory).ready&&ask('buy_chart');}
@@ -104,7 +115,7 @@ export function createTavernUI($,send,clock=()=>performance.now()){
  }
  function receive(m){
   if(!active||!pending||!validInnBoard(m)||m.inn!==active.id||m.request!==pending.request)return false;
-  board=m;pending=null;lastWindow=Math.max(lastWindow,m.window);intel(m.charts);setGrounds(m.grounds);$('inn-feedback').textContent='Inn records updated.';render();return true;
+  board=m;pending=null;lastWindow=Math.max(lastWindow,m.window);intel(m.charts);setGrounds(m.grounds);$('inn-feedback').textContent='';render();return true;
  }
  function intel(bits){if(!integer(bits,15))return false;if(bits!==charts){charts=bits;renderSurveys();}return true;}
  function setGrounds(bits){if(integer(bits,15)&&bits!==grounds){grounds=bits;renderSurveys();}}

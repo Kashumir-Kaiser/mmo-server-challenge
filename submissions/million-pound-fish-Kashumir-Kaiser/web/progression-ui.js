@@ -34,16 +34,64 @@ export function rankView(record){
 export function createProgressionUI($,send){
   let record=null,pending=false;
   const number=n=>n.toLocaleString();
+  // The protocol uses zero-based ids. Every visible rank matches the
+  // one-based requirements at the workshop, inn and specialist stalls.
+  const label=r=>'Rank '+(r.id+1)+' · '+r.name;
+  const crest=r=>'crest crest-'+r.id;
+  function drawGuide(){
+    if(!$('rank-guide').open)return;
+    const current=record?.rank??0;
+    const cell=(tag,text)=>{
+      const el=document.createElement(tag);
+      el.textContent=text;
+      return el;
+    };
+    $('rank-list').replaceChildren(...RANKS.map(r=>{
+      const row=document.createElement('tr'),name=cell('th',(r.id+1)+' · '+r.name);
+      const icon=document.createElement('i');icon.className=crest(r);name.prepend(icon);
+      name.scope='row';
+      if(r.id===current)row.setAttribute('aria-current','true');
+      else if(r.id<current)row.className='earned';
+      row.append(name,cell('td',number(r.xp)),cell('td',r.weight?number(r.weight)+' lb':'—'));
+      return row;
+    }));
+    $('rank-guide-tip').textContent='First discoveries earn a '+data.first_discovery_pct+'% XP bonus. Breakthroughs keep your XP and grant '+ATTRIBUTE_RULES.points_per_rank+' attribute points each.';
+  }
+  $('rank-guide').ontoggle=drawGuide;
   function render(){
     const v=rankView(record),{p,current,next}=v;
-    $('rank-name').textContent=current.name+' · '+current.title;
-    $('rank-xp').textContent=number(p.xp)+' XP'+(next?' / '+number(next.xp):' · highest rank');
-    $('rank-bar').style.transform='scaleX('+v.progress+')';
+    const xp=number(p.xp)+(next?' / '+number(next.xp):'')+' XP';
+    // Use the same cumulative units as the label, including excess XP
+    // carried forward while a catch record or breakthrough is outstanding.
+    const ratio=next?Math.min(1,p.xp/next.xp):1;
+    const target=next?number(next.weight)+' lb':'';
+    const xpMet=next&&p.xp>=next.xp,weightMet=next&&v.best>=next.weight;
+    const remaining=[];
+    if(next&&!xpMet)remaining.push(number(next.xp-p.xp)+' more XP');
+    if(next&&!weightMet)remaining.push('a catch of '+target+' or more');
+    const hint=v.ready?'Break through to '+next.name:next?'You need '+remaining.join(' and ')+'.':'Highest rank achieved';
+    const hud=$('rank-toggle');
+    hud.hidden=!record;hud.className=v.ready?'can-advance':'';
+    hud.title=label(current)+' · '+xp+' · '+hint;
+    hud.ariaLabel='Open cultivation. '+hud.title;
+    $('rank-hud-icon').className=$('rank-crest').className=crest(current);
+    $('rank-hud-name').textContent=label(current);
+    $('rank-hud-xp').textContent=xp;
+    $('rank-hud-action').textContent=v.ready?'Rank up':'';
+    $('rank-tier').textContent='Cultivation rank '+(current.id+1);
+    $('rank-count').textContent=(current.id+1)+' of '+RANKS.length;
+    $('rank-name').textContent=current.name;
+    $('rank-xp').textContent=xp;
+    $('rank-hud-bar').style.transform=$('rank-bar').style.transform='scaleX('+ratio+')';
     $('rank-catches').textContent=number(p.catches);$('rank-shares').textContent=number(p.shares);
     $('rank-best').textContent=p.best?number(p.best)+' lb':'—';
     $('rank-crew-best').textContent=p.crew_best?number(p.crew_best)+' lb':'—';
-    $('rank-next').textContent=next?'Next: '+next.name+' · '+next.title:'Highest rank achieved';
-    $('rank-conditions').textContent=next?'Experience: '+number(p.xp)+' / '+number(next.xp)+' XP · qualifying catch: '+number(v.best)+' / '+number(next.weight)+' lb':'Continue fishing to improve your record.';
+    $('rank-trial').className='rank-trial'+(v.ready?' ready':'');
+    $('rank-next').textContent=next?'Next · '+label(next):'Highest rank achieved';
+    $('rank-conditions').textContent=!next?'All cultivation ranks earned.':v.ready?
+      'Ready! Break through for '+ATTRIBUTE_RULES.points_per_rank+' attribute points.':
+      (xpMet?'✓ XP earned':number(next.xp-p.xp)+' XP to go')+'   ·   '+(weightMet?'✓ Catch goal met':'Best catch '+number(v.best)+' / '+target);
+    drawGuide();
     $('rank-breakthrough').disabled=!record||!v.ready||pending;
     $('rank-breakthrough').hidden=!next;
     const build=buildView(record);

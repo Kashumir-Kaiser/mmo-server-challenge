@@ -30,6 +30,13 @@ export function skillAvailability(inventory,state,fight,me,tick,sent,slot,pendin
   if(state.focus<cost)return blocked('Not enough focus');
   return {skill,cost,form,ready:true,reason:'Ready',seconds:0};
 }
+// Skill IDs are stable and correspond to the 32 stamps in the atlas.
+function techniqueMark(el,skill){
+  el.textContent=skill?'':'·';
+  el.dataset.mark=skill?'yes':'no';
+  if(skill)el.style.setProperty('--mark-x',(skill.id-1)*100/31+'%');
+}
+
 export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
   const wheel=find('skill-wheel');
   const techniquePages=new Map();
@@ -90,7 +97,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
       const a=slots[i],b=find('skill-slot-'+i),s=a.skill;
       b.disabled=!a.ready;b.dataset.state=a.reason==='Prepared'?'armed':a.ready?'ready':a.seconds?'cooldown':'locked';
       b.style.setProperty('--school-color',SCHOOL_COLORS[skillGroup(s)]||'#81988c');
-      b.querySelector('span').textContent=s?.glyph??'·';
+      techniqueMark(b.querySelector('span'),s);
       b.querySelector('small').textContent=a.seconds?a.seconds+'s':SKILL_KEYS[i].toUpperCase();
       b.dataset.evolved=a.form?.evolved?'true':'false';
       b.title=(a.form?.name??'Empty slot')+' · '+a.reason+(s?' · '+a.cost+' focus':'');b.setAttribute('aria-label',b.title);
@@ -139,7 +146,7 @@ export function createSkillUI(find,send=()=>{},clock=()=>performance.now()){
         const card=document.createElement('article'),glyph=document.createElement('span'),body=document.createElement('details'),name=document.createElement('summary'),desc=document.createElement('p'),details=document.createElement('small'),req=document.createElement('small');
         const owned=learnedSkill(inventory,s.id),equipped=inventory?.skill_slots?.includes(s.id);
         card.className='technique-card';if(s.forbidden)card.dataset.forbidden='true';card.dataset.state=equipped?'equipped':owned?'learned':'locked';
-        glyph.className='technique-glyph';glyph.textContent=s.glyph;name.textContent=s.name;desc.textContent=s.description;
+        glyph.className='technique-glyph';techniqueMark(glyph,s);name.textContent=s.name;desc.textContent=s.description;
         const tm=techniqueMastery(progression,s.id),cost=techniqueCost(progression,s),form=techniqueForm(progression,s);
         const evolution=document.createElement('small');evolution.className='technique-evolution';
         if(owned&&form.evolved){card.dataset.evolved='true';name.textContent=form.name;desc.textContent=form.description;evolution.textContent='Perfected from '+s.name+(s.forbidden?' · Original conditions: '+s.description:'');}

@@ -236,10 +236,23 @@ pub fn select_field(region:Option<u8>,shoal:bool,boss:bool,rare_bonus:u32,bait:c
         let weight=chosen.min+rng.below(chosen.max-chosen.min+1);
         return regional_result(chosen,weight);
     }
-    // Preserve the old uniform starter/open-water weight, cash and RNG draw.
+    // Unbaited and premium-lure starter catches preserve their original draw.
     // Partition that single draw into four named species by percentile.
     let limit=if shoal{4000}else{400};
     let roll=rng.below(limit);
+    open_roll(roll,shoal)
+}
+
+// Redistribute exactly twelve percentage points into the Bream band.
+// Keep the same one draw, species weight bounds and payout calculation.
+pub fn shrimp_catch(shoal:bool,rng:&mut SplitMix64)->Catch{
+    let scale=if shoal{40}else{4};
+    let roll=rng.below(100*scale);
+    open_roll(if roll<12*scale{roll+55*scale}else{roll},shoal)
+}
+fn open_roll(roll:u32,shoal:bool)->Catch{
+    let limit=if shoal{4000}else{400};
+    let defs=catalog();
     if crate::balance::tables_enabled(){catch_tables().open[usize::from(shoal)][roll as usize]}
     else{open_result(defs,roll,limit)}
 }
@@ -651,5 +664,24 @@ mod tests{
         let boss=select(None,false,true,&mut SplitMix64(1));
         assert_eq!(boss,Catch{species:LEVIATHAN,weight:1_000_000,value:10_000,pulls:32});
         assert_eq!(regional_drop(LEVIATHAN),None);assert_eq!(blueprint(LEVIATHAN),0);
+    }
+}
+
+#[test]
+fn live_shrimp_changes_open_water_odds_without_extra_draws(){
+    for shoal in [false,true]{
+        let mut changed=0;
+        for seed in 0..10000{
+            let mut a=SplitMix64(seed);let mut b=SplitMix64(seed);
+            let basic=select(None,shoal,false,&mut a);
+            let fresh=shrimp_catch(shoal,&mut b);
+            assert_eq!(a.0,b.0);
+            if basic!=fresh{
+                changed+=1;
+                assert_eq!((basic.species,fresh.species),(1,2));
+                assert!(fresh.weight>basic.weight);
+            }
+        }
+        assert!((1060..=1340).contains(&changed));
     }
 }

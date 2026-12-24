@@ -1,3 +1,4 @@
+import {tideOffer,tidePrice} from './tackle-box.js';
 // Harbor presentation. This journal is local to the current connection,
 // not an authoritative lifetime record or replacement for the creel.
 import { fishArtKey,fishName,speciesById } from './fish-visuals.js';
@@ -52,7 +53,39 @@ export function commissionInfo(inventory,tick){
   return {active:true,ready:remaining===0,seconds:Math.ceil(remaining/20),progress:Math.max(0,Math.min(1,1-remaining/100))};
 }
 // Market pages are immutable snapshots; a server revision binds each transaction.
-export function createMarketUI($,preview,send,thumbnail){
+export function createMarketUI($,preview,send,thumbnail,supplies,cash){
+  let quote=null,lastSecond=-1,stockKey="";
+  const price=(weight,value)=>tidePrice(quote?.buyer,weight,value);
+  function tide(tick){
+    if(!active||!supplies)return;
+    const stock=supplies.current();
+    const second=Math.floor(tick/20),key=[stock?.revision,cash(),supplies.busy(),pending].join('/');
+    if(second===lastSecond&&stockKey===key)return;
+    lastSecond=second;stockKey=key;
+    const next=tideOffer(tick);
+    if(quote?.window!==next.window){
+      if(quote&&!pending){
+        $('market-feedback').textContent=selected===null?'':'A new buyer arrived. Pick a catch to see the new price.';
+        selected=null;
+      }
+      quote=next;trayPage=undefined;
+      $('buyer-name').textContent=next.buyer.name;
+      $('buyer-wants').textContent=next.buyer.want+' · +'+next.buyer.bonus+'%';
+      render();
+    }
+    const b=next.buyer,claimed=stock?.deal===next.window;
+    const needed=(stock?.shrimp??0)+b.shrimp-6,full=needed>0;
+    const cost=full?'Free '+needed+(needed===1?' slot':' slots'):b.cost+' coins';
+    $('buyer-time').textContent=Math.floor(next.seconds/60)+':'+String(next.seconds%60).padStart(2,'0');
+    $('buy-shrimp').disabled=!stock||claimed||full||pending||supplies.busy()||cash()<b.cost;
+    $('bundle-price').textContent=claimed?'Bundle bought':b.shrimp+' shrimp · '+cost;
+  }
+  if(supplies)$('buy-shrimp').onclick=()=>{
+    if(!pending&&quote&&supplies.bundle(quote.window)){
+      $('buy-shrimp').disabled=true;
+      $('market-feedback').textContent='Buying live shrimp…';
+    }
+  };
   let active=false,request=0,page=0,snapshot=null,selected=null,pending=false;
   const option=(value,label)=>{const el=document.createElement('option');el.value=String(value);el.textContent=label;return el;};
   let trayPage,order;
@@ -71,7 +104,7 @@ export function createMarketUI($,preview,send,thumbnail){
     if(snapshot===trayPage&&order===sort.value)return;
     trayPage=snapshot;order=sort.value;
     const source=snapshot,rows=(source?.items??[]).map(([weight,value,species],i)=>({
-      i,weight,value,species,name:fishName(weight,species),size:weight.toLocaleString()+' lb'
+      i,weight,value:price(weight,value),premium:price(weight,value)>value,species,name:fishName(weight,species),size:weight.toLocaleString()+' lb'
     }));
     if(order==='weight'||order==='value')rows.sort((a,b)=>b[order]-a[order]);
     select.replaceChildren(option('','Choose a catch'),...rows.map(f=>option(f.i,f.name+' · '+f.size)));
@@ -80,6 +113,7 @@ export function createMarketUI($,preview,send,thumbnail){
       button.type='button';button.dataset.slot=String(f.i);button.dataset.name=f.name;
       button.title=f.name+' · '+f.size+' · '+f.value.toLocaleString()+' coins';
       button.ariaLabel=button.title;
+      if(f.premium)button.dataset.premium='yes';
       if(f.weight===1000000)button.dataset.legend='true';
       if(thumbnail)button.append(thumbnail(f.weight,f.species));
       label.textContent=f.size;price.textContent=f.value.toLocaleString();
@@ -106,7 +140,7 @@ export function createMarketUI($,preview,send,thumbnail){
     $('market-next').disabled=!snapshot||page+1>=snapshot.pages||pending;
     $('market-page').textContent=snapshot?(page+1)+' / '+snapshot.pages:'…';
     $('sell').disabled=$('harvest').disabled=!fish||pending;
-    $('sell').textContent=fish?'Sell · '+fish[1].toLocaleString()+' coins':'Sell catch';
+    $('sell').textContent=fish?'Sell · '+price(fish[0],fish[1]).toLocaleString()+' coins':'Sell catch';
     preview(fish,pending);
   }
   function load(target=page){
@@ -123,11 +157,12 @@ export function createMarketUI($,preview,send,thumbnail){
   sort.onchange=()=>{if(active&&!pending)render();};
   $('market-prev').onclick=()=>{if(snapshot&&page>0&&!pending)load(page-1);};
   $('market-next').onclick=()=>{if(snapshot&&page+1<snapshot.pages&&!pending)load(page+1);};
-  $('sell').onclick=()=>trade('sell');$('harvest').onclick=()=>trade('harvest');
+  $('sell').onclick=()=>quote?trade('market_sale',{window:quote.window}):trade('sell');$('harvest').onclick=()=>trade('harvest');
   return {
-    open(){active=true;$('market-feedback').textContent='';load(0);},
+    tick:tide,
+    open(){quote=null;lastSecond=-1;active=true;$('market-feedback').textContent='';load(0);},
     close(){active=false;snapshot=null;selected=null;pending=false;render();},
-    refresh(){if(active){if(pending)$('market-feedback').textContent='Creel updated. Select your next catch.';load();}},
+    refresh(m){if(active){if(pending)$('market-feedback').textContent=m?.count===0?'':'Choose another catch to trade.';load();}},
     receive(m){if(!active||m.request!==request)return;snapshot=m;page=m.page;selected=null;pending=false;render();},
     deliver(offer,window){return trade('deliver_village',{offer,window});},
     starterDeliver(args){return trade('starter_delivery',args);},

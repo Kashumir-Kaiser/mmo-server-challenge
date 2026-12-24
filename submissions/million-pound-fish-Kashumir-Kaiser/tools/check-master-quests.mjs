@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {MASTERS,GUESTS} from '../web/masters.js';
 import {SKILLS} from '../web/skill-catalog.js';
-import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolHint,schoolReturn,journalInstructor,schoolSummary,questStory,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability,validTideContractRows,mergeQuestSnapshots,tideContractTarget,BASE_QUEST_COUNT,TIDE_CONTRACT_COUNT} from '../web/master-quest-ui.js';
+import {QUESTS,questsForMaster,questById,schoolProgress,schoolStatus,schoolAction,schoolMarker,schoolFocus,schoolRequirements,schoolReward,schoolGuide,schoolHint,guestAssignment,schoolReturn,journalInstructor,schoolSummary,questStory,questGiver,visibleQuests,guestSummary,earnedTitle,supplyAvailability,validTideContractRows,mergeQuestSnapshots,tideContractTarget,BASE_QUEST_COUNT,TIDE_CONTRACT_COUNT} from '../web/master-quest-ui.js';
 assert.equal(QUESTS.length,48);assert.equal(BASE_QUEST_COUNT,44);assert.equal(TIDE_CONTRACT_COUNT,4);
 for(const skill of SKILLS){
   assert.equal(schoolReward(questById(skill.id)).includes(' + '+skill.name),!skill.rank);
@@ -14,7 +14,7 @@ for(const m of MASTERS){
  const qs=questsForMaster(m.id);assert.equal(qs.length,9);assert.equal(qs.filter(q=>q.category==='main').length,5);assert.equal(qs.filter(q=>q.category==='side').length,3);assert.equal(qs.filter(q=>q.category==='commission').length,1);assert.equal(schoolFocus(snapshot,m).id,m.id);
  for(const q of qs){
    assert.equal(questById(q.id),q);assert(q.prerequisites.every(id=>id<q.id&&questById(id)));
-   assert(q.objectives.length>=1&&q.objectives.length<=2);assert(schoolRequirements(q));assert(schoolReward(q));assert(q.brief&&q.complete);assert.equal(questStory(q,{state:'active'}),q.brief);assert.equal(questStory(q,{state:'ready'}),q.complete);
+   assert(q.objectives.length>=1&&q.objectives.length<=2);assert(schoolRequirements(q));assert(schoolReward(q));assert(q.brief&&q.active&&q.complete);assert.equal(questStory(q,{state:'active'}),q.active);assert.equal(questStory(q,{state:'ready'}),q.complete);
    const row=(s,a=0,b=0,g=0,t=0)=>{snapshot.school_quests[q.id-1]=[s,a,b,g,t];return schoolProgress(snapshot,q,0);};
    assert.equal(schoolStatus(row(0)),'Locked');assert.equal(schoolAction(row(0)),null);
    assert.equal(schoolMarker(row(1)),'!');assert.deepEqual(schoolAction(row(1)),{label:'Accept quest',turn_in:false,cycle:0});
@@ -145,3 +145,15 @@ console.log('Four exact-specimen tide commissions, split snapshot validation, re
  p.school_quests[20]=[2,1,2,0,0];
  assert.match(schoolHint(p,1),/Crimson Hornfish.*flawless 250 lb.*2\/4/);
 }
+
+// After chapter two, the unaccepted third chapter should not mask a guest trial.
+const trial={school_quests:QUESTS.map(()=>[0,0,0,0,0])};
+trial.school_quests[8]=[1,0,0,0,0];
+trial.school_quests[36]=[2,1,0,0,0];
+assert.equal(guestAssignment(trial,1).guest.id,GUESTS[0].id);
+assert.match(schoolHint(trial,1),/600 lb.*1\/2/);
+trial.school_quests[36]=[3,2,0,0,0];
+assert.match(schoolHint(trial,1),/Report to Fishing Emperor He/);
+trial.school_quests[0]=[2,1,0,0,0];
+assert.equal(guestAssignment(trial,1),null);
+assert.match(schoolHint(trial,1),/200 lb/);
