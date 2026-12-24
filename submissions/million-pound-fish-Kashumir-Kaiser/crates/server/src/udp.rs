@@ -3342,6 +3342,7 @@ impl Iterator for DirtySockets {
 #[derive(Default)]
 struct Tx {
     queues: Vec<Vec<Out>>,
+    flights:FlightPool,
     #[cfg(target_os="linux")]
     pending:Vec<Continuations>,
     // Only tracked when byte-limited batching is enabled. Reset on flush.
@@ -3804,6 +3805,7 @@ impl Tx {
         self.traffic.sent(stats,bytes,dropped);
         for o in q.drain(..) {
             self.recycle_out(o.buf);
+            self.flights.retire(o.receipt);
         }
         self.queues[sock] = q;
     }
@@ -3970,15 +3972,15 @@ fn walk_inline(q:&[Out],mut submit:impl FnMut(&[Out])->(usize,usize))->(usize,us
     while i<q.len(){
         let limit=(i+BATCH).min(q.len());
         let mut end=i+1;
-        if let Some(Receipt::Group(f,k))=&q[i].receipt{
-            if !q[i].receipt.as_ref().unwrap().ready(0){
+        if let Some((f,k))=q[i].receipt.as_ref().and_then(Receipt::flight){
+            if f.accepted.load(Ordering::Acquire)!=k{
                 lost+=q[i].segment_count();
                 i+=1;
                 continue
             }
-            if *k<f.aux{
+            if k<f.aux{
                 while end<limit&&matches!(&q[end].receipt,Some(Receipt::Group(b,j))
-                    if Arc::ptr_eq(f,b)&&*j==*k+end-i&&*j<f.aux){end+=1;}
+                    if std::ptr::eq(f,b.as_ref())&&*j==k+end-i&&*j<f.aux){end+=1;}
             }else if f.aux==0{
                 end=independent_end(q,end,limit);
             }
@@ -3993,11 +3995,11 @@ fn walk_inline(q:&[Out],mut submit:impl FnMut(&[Out])->(usize,usize))->(usize,us
 #[cfg(target_os="linux")]
 fn independent_end(q:&[Out],mut end:usize,limit:usize)->usize{
     while end<limit{
-        if let Some(Receipt::Group(f,k))=&q[end].receipt{
+        if let Some((f,k))=q[end].receipt.as_ref().and_then(Receipt::flight){
             // Two nonempty ranges of the same flight cannot both start
             // at its current accepted offset. Other flights can share
             // a syscall, even when their own offsets are nonzero.
-            if f.aux!=0||f.accepted.load(Ordering::Acquire)!=*k{break}
+            if f.aux!=0||f.accepted.load(Ordering::Acquire)!=k{break}
         }
         end+=1;
     }
@@ -4048,7 +4050,7 @@ fn retry_plain(row:&Out,sources:Option<&scatter::InlineSources>,
     let mut result=PlainResult{extra:payload.len()-row.batch_bytes(),..Default::default()};
     for data in payload.chunks(DGRAM_MAX){
         if !send(data){break}
-        if let Some(r@Receipt::Group(..))=&row.receipt{r.accept(result.accepted,1);}
+        if let Some(r@(Receipt::Group(..)|Receipt::Inline(_)))=&row.receipt{r.accept(result.accepted,1);}
         result.accepted+=1;result.bytes+=data.len();
     }
     result.drops=n-result.accepted;
@@ -4586,7 +4588,7 @@ mod send_batch_tests {
                 let buf=if scatter{PacketBuf::Scatter(Box::new(owned))}
                     else{PacketBuf::OwnStride{bytes:owned.materialize(),stride:layout.stride()}};
                 let r=flight(&s,99,0,3,SequenceIndex::default());
-                let row=Out::new(0,addr,buf,3).tracked(r.clone());
+                let row=Out::new(0,addr,buf,3).tracked(r.offset(0));
                 let mut offset=0;
                 let result=retry_plain(&row,None,|bytes|{
                     assert_eq!(parse_data(bytes).unwrap().seg as usize,offset);
@@ -5240,7 +5242,7 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
                 match sock.send_to(d,o.addr){
                     Ok(n) if n==d.len()=>{
                         bytes+=n;
-                        if let Some(r@Receipt::Group(..))=&o.receipt{r.accept(pos,1);}
+                        if let Some(r@(Receipt::Group(..)|Receipt::Inline(_)))=&o.receipt{r.accept(pos,1);}
                         break
                     }
                     Err(e) if retry<4&&matches!(e.kind(),ErrorKind::WouldBlock|ErrorKind::Interrupted)=>{

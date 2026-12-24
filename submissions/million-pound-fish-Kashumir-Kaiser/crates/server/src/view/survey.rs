@@ -162,6 +162,9 @@ struct Aligned {
     // Store the bits in current spatial row order, once for all viewers.
     present:Vec<u64>,
     all_near_known:bool,
+    // Current positions of identities missing from this near-only age.
+    // One box per age keeps distant joins out of the viewer's hot path.
+    arrivals:Bounds,
     // Removed identities must be tested at their previous coordinates.
     retired:Vec<Point>,
     // Maximum absolute displacement on EITHER axis for surviving IDs.
@@ -170,6 +173,14 @@ struct Aligned {
     shift:f32,
 }
 impl Aligned {
+    #[inline]
+    fn near_survived(&self,x:f32,y:f32)->bool{
+        // Conservative square, with an extra unit for f32 rounding.
+        // Inconclusive bounds leave the ordinary identity masks in charge.
+        let b=&self.arrivals;
+        b.count==0 || x+51.0 < b.min_x || x-51.0 > b.max_x ||
+            y+51.0 < b.min_y || y-51.0 > b.max_y
+    }
     #[inline]
     fn present_mask(&self,start:usize,len:usize)->u64{
         debug_assert!((1..=64).contains(&len));
@@ -286,7 +297,6 @@ pub(super) struct SurveyGrid {
     traversals:Vec<Traversal>,
     pub(super) split:bool,
     pub(super) adaptive:bool,
-    youngest:u8,
     tick:Option<u32>,
     layout_epoch:Option<u64>,
     cursor:usize,
@@ -330,7 +340,7 @@ impl Default for SurveyGrid {
 impl SurveyGrid {
     pub(super) fn new(enabled:bool)->Self{
         Self{enabled,combine:false,converging:false,traversals:Vec::new(),
-            split:false,adaptive:false,youngest:0,tick:None,layout_epoch:None,cursor:0,frames:Default::default(),aligned:Default::default(),
+            split:false,adaptive:false,tick:None,layout_epoch:None,cursor:0,frames:Default::default(),aligned:Default::default(),
             plans:Vec::new(),owners:Vec::new(),cells:Vec::new(),row_starts:Vec::new(),slot_rows:Vec::new(),recent_ids:HashMap::new(),
             retirement_ticks:[None;8],retirements:std::array::from_fn(|_|Vec::new())}
     }
@@ -430,6 +440,7 @@ impl SurveyGrid {
         // 64-lane batch span cells with different arrival histories.
         // Start with survivors so quiet publications need no bit writes.
         for a in young.iter_mut(){
+            a.arrivals=Bounds::default();
             a.present.clear();
             if n>=WIDTH{a.present.resize(n.div_ceil(WIDTH),u64::MAX);}
         }
@@ -439,7 +450,6 @@ impl SurveyGrid {
         // One historical bounds visit per current row. Short ages still
         // use exact historic points whenever displacement is uncertain.
         self.cells.clear();self.row_starts.clear();
-        self.youngest=u8::MAX;
         self.row_starts.resize(SIDE+1,0);
         let mut row=0;
         for grid_row in 0..SIDE{
@@ -463,14 +473,16 @@ impl SurveyGrid {
                         steady.xs[row]=ABSENT;steady.ys[row]=ABSENT;
                         let keep=!(1u64<<(row%WIDTH));
                         steady.present[row/WIDTH]&=keep;
-                        if n>=WIDTH&&usize::from(life)<young.len(){
-                            for a in &mut young[usize::from(life)..]{a.present[row/WIDTH]&=keep;}
+                        if usize::from(life)<young.len(){
+                            for a in &mut young[usize::from(life)..]{
+                                a.arrivals.add(xs[row],ys[row]);
+                                if n>=WIDTH{a.present[row/WIDTH]&=keep;}
+                            }
                         }
                     }
                     row+=1;
                 }
                 let mid=if self.split{start+ids[start..row].partition_point(|id|id&1==0)}else{row};
-                self.youngest=self.youngest.min(tenure);
                 debug_assert!(!self.split||ids[start..mid].iter().all(|id|id&1==0)&&ids[mid..row].iter().all(|id|id&1==1));
                 self.cells.push(CellRun{col:key as usize%SIDE,start,mid,end:row,now,old,tenure});
             }
@@ -598,15 +610,17 @@ impl View{
             }
         }
     }
-    fn fuse_near(&self,g:&SurveyGrid,id:u32,tick:u32)->bool{
+    fn fuse_near(&self,g:&SurveyGrid,id:u32,tick:u32,x:f32,y:f32)->bool{
         let Some(other)=&self.second_survey else{return false};
         let phase=self.survey.phase.map(u32::from).unwrap_or(id%4);
         if tick%2==phase%2||self.survey.retry||other.retry{return false}
         let (Some(a),Some(b))=(self.survey.last,other.last)else{return false};
         let age=tick.wrapping_sub(a).max(tick.wrapping_sub(b)) as usize;
-        // A single near scan is exact when everyone survived both
-        // baselines and displacement certifies prior visibility in both.
-        (1..AGES).contains(&age)&&usize::from(g.youngest)>=age&&g.aligned[age-1].all_near_known
+        // Only the current near set must have survived both baselines.
+        // Missing identities at the younger age are a subset of those
+        // at the older age, whose displacement bound also covers both.
+        (1..AGES).contains(&age)&&g.aligned[age-1].all_near_known
+            &&g.aligned[age-1].near_survived(x,y)
     }
 }
 #[inline]
@@ -751,8 +765,9 @@ fn collect<const COUNT:bool>(view:&mut View,p:&Player,cold:&[Option<PlayerCold>]
     (left,info_rows):&mut Scratch)->usize{
     debug_assert!(left.rows.is_empty()&&info_rows.rows.is_empty());
     view.adaptive_survey=grid.survey.adaptive;
+    debug_assert!(!view.adaptive_survey||grid.survey.split||!view.split_active());
     let split=grid.survey.split&&(!view.adaptive_survey||view.second_survey.is_some());
-    let candidates=if split&&!view.fuse_near(&grid.survey,p.id,tick){
+    let candidates=if split&&!view.fuse_near(&grid.survey,p.id,tick,p.x,p.y){
         scan::<COUNT,true>(view,p,grid,slot,tick,0,&mut delivery,left,info_rows)+
         scan::<COUNT,true>(view,p,grid,slot,tick,1,&mut delivery,left,info_rows)
     }else{
@@ -842,6 +857,9 @@ fn scan<const COUNT:bool,const SPLIT:bool>(view:&mut View,p:&Player,grid:&Grid,
             2.0*(a.shift+viewer)<=99.0
         }
     });
+    // A near-only pass never emits LEAVE. If every selected identity
+    // was already visible, even packed edge masks need no prior lookup.
+    let known_near=near_known&&prior.is_some_and(|(_,_,a)|a.near_survived(p.x,p.y));
     let r2=if survey{FULL2}else{NEAR2};
     let now=Window::new(p.x,p.y,if survey{151.}else{51.});
     let before=if survey{prior.map(|(_,center,a)|Window::new(center.x,center.y,151.+a.shift))}else{None};
@@ -900,6 +918,7 @@ fn scan<const COUNT:bool,const SPLIT:bool>(view:&mut View,p:&Player,grid:&Grid,
     let direct_info=g.converging && survey && pinned.is_none() && state.fresh.is_empty();
     let mut candidates=0usize;
     let mut emit=|first:usize,stop:usize,curr:Class,prev:Class,near:Class|{
+        let prev=if known_near{Class::Full}else{prev};
         candidates+=stop-first;
         // Steady interiors: no per-lane distance evaluation,
         // membership access, or INFO/LEAVE bookkeeping at all.
@@ -1368,6 +1387,81 @@ mod tests{
         }
     }
 
+    #[test]
+    fn near_fusion_uses_both_ages_and_rejects_boundary_arrivals(){
+        // Exercise the small scalar publication and an unaligned mask tail.
+        for n in [3,WIDTH+1]{
+            let mut g=SurveyGrid::new(true);
+            let slots:Vec<_>=(0..n).collect();
+            let mut ids:Vec<_>=(1..=n as u32).collect();
+            let mut xs=vec![100.;n];
+            let ys=vec![100.;n];
+            xs[n-2]=150.;
+            xs[n-1]=9000.;
+            let keys:Vec<_>=xs.iter().map(|&x|super::super::base_cell(x,100.)).collect();
+            let tick=1u32;
+            for ago in (0..=4).rev(){
+                if ago==2{ids[n-2]+=1000;}
+                if ago==0{ids[n-1]+=1000;}
+                g.prepare(&keys,&xs,&ys,&ids,&slots,tick.wrapping_sub(ago),u64::from(4-ago));
+            }
+            let mut view=View::default();
+            view.set_survey_phase(0);
+            view.survey.last=Some(tick-1);
+            view.second_survey=Some(Box::new(SurveyView{
+                last:Some(tick.wrapping_sub(3)),..Default::default()
+            }));
+            // The subject at 50 units survived the newer baseline only.
+            assert!(g.aligned[0].near_survived(100.,100.));
+            assert!(!g.aligned[2].near_survived(100.,100.));
+            assert!(!view.fuse_near(&g,1,tick,100.,100.));
+            // The same distant join alone previously disabled all fusion.
+            assert!(view.fuse_near(&g,1,tick,90.,100.));
+            assert!(view.fuse_near(&g,1,tick,100.,160.));
+            assert!(!view.fuse_near(&g,1,tick,9000.,100.));
+            view.second_survey.as_mut().unwrap().retry=true;
+            assert!(!view.fuse_near(&g,1,tick,90.,100.));
+            view.second_survey.as_mut().unwrap().retry=false;
+            view.set_survey_phase(1);
+            assert!(!view.fuse_near(&g,1,tick,90.,100.));
+            view.set_survey_phase(0);
+            g.aligned[2].all_near_known=false;
+            assert!(!view.fuse_near(&g,1,tick,90.,100.));
+        }
+    }
+    #[test]
+    fn near_survival_certificate_never_hides_new_ids(){
+        let mut g=SurveyGrid::new(true);
+        let n=2*WIDTH+7;
+        let mut ids:Vec<_>=(1..=n as u32).collect();
+        let mut slots:Vec<_>=(0..n).collect();
+        let mut history=Vec::new();
+        let (mut hits,mut misses)=(0,0);
+        for t in 0..17usize{
+            if t%5!=0{ids[(t*37)%n]+=n as u32;}
+            let pos=|s:usize|(25.*(s%17) as f32+(t%5) as f32,25.*(s/17) as f32);
+            let key=|s:usize|super::super::base_cell(pos(s).0,pos(s).1);
+            slots.sort_unstable_by_key(|&s|(key(s),ids[s]));
+            let keys:Vec<_>=slots.iter().copied().map(key).collect();
+            let xs:Vec<_>=slots.iter().map(|&s|pos(s).0).collect();
+            let ys:Vec<_>=slots.iter().map(|&s|pos(s).1).collect();
+            let ordered:Vec<_>=slots.iter().map(|&s|ids[s]).collect();
+            g.prepare(&keys,&xs,&ys,&ordered,&slots,t as u32,t as u64);
+            history.push(ids.clone());
+            for age in 1..=t.min(AGES-1){
+                let a=&g.aligned[age-1];
+                for (&x,&y) in xs.iter().zip(&ys){
+                    if !a.near_survived(x,y){misses+=1;continue}
+                    hits+=1;
+                    for s in 0..n{
+                        let dx=pos(s).0-x;let dy=pos(s).1-y;
+                        if dx*dx+dy*dy<=NEAR2{assert_eq!(ids[s],history[t-age][s]);}
+                    }
+                }
+            }
+        }
+        assert!(hits>0&&misses>0);
+    }
     #[test]
     fn shared_near_guard_survives_wrap_and_rejects_teleport(){
         let mut g=SurveyGrid::new(true);

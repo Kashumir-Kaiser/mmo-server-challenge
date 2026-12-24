@@ -17,8 +17,9 @@ for section, values in {'world':dict(size=10000,tick_hz=20,speed=100,near=50,aoi
     assert values.items() <= cfg[section].items()
 rust = read('crates/server/src/game/current.rs')
 proof = read('verified/Current.lean')
-for fragment in ('52usize..10000','step_by(140)','step_by(160)','52+80*(j%2)',
-                 '[1625,4625,7625]', '450*450..=3900*3900','abs_diff(4775)',
+for fragment in ('online<crate::harbor::spawn_count()', 'in crate::harbor::roads()',
+                 "WATER[i]==b'L' && map.allowed(i,0)", 'online>=FLEET_LIMIT',
+                 'col as u16*25+12,row as u16*25+12', '[1625,4625,7625]', 'abs_diff(4775)',
                  'phase>=1196','tick>=1200&&phase<700','self.safe<8','peak>=143',
                  'max(0.)','2500.125','2499.875'):
     assert fragment in rust, fragment
@@ -80,27 +81,35 @@ for c,r in anchors:
 assert hypot(3087.5,87.5)+1e-6<3088.74
 assert hypot(2350.01,100.01)<2999.99 and 3650>3000.01
 assert 4725-3000.01>500 and 4825+3000.01<9500
-# Every half-unit jitter box is contained in open water. Check all
-# crossed rows/columns, including boxes straddling a cell boundary.
+# Town arrivals start on a village square or a walkable road. Eleven
+# dock cells are valid roads for navigation but ineligible for spawning.
+town=json.loads(read('web/starter-town.json'))
+starts=[tuple(p) for p in town['spawns']]
+roads=[tuple(p) for p in town['roads']]
+assert len(set(starts))==len(starts)==12
+assert len(set(roads))==len(roads)==546
+assert all(0<=c<400 and 0<=r<400 for c,r in starts+roads)
+assert Counter(surface[r][c] for c,r in roads)=={'L':535,'D':11}
+eligible=[(c,r) for c,r in roads if surface[r][c]=='L' and int(rows[r][c])&1]
+assert len(eligible)==535 and len(set(starts+eligible))==542
 sites=[]
-for j,y in enumerate(range(52,10000,140)):
-    for x in range(52+80*(j%2),10000,160):
-        cols=range((2*x-3)//50,(2*x+3)//50+1)
-        lines=range((2*y-3)//50,(2*y+3)//50+1)
-        if all(surface[v][u]=='W' for u,v in product(cols,lines)):
-            sites.append((x,y))
-            assert min(x,y)>=2 and max(x,y)<=9998
-counts=[]
+for cells,offset,jitter in [(starts,12.5,0.),(eligible,12.,1.5)]:
+    for c,r in cells:
+        assert surface[r][c]=='L' and int(rows[r][c])&1
+        x,y=25*c+offset,25*r+offset
+        for u,v in product((x-jitter,x+jitter),(y-jitter,y+jitter)):
+            assert (u//25,v//25)==(c,r)
+        sites.append((x,y,jitter))
+# Every legal event lies within 50 units per axis of its venue center.
+# Bound distance to that box, including both extremes of launch jitter.
+bounds=[]
 for cx in (1625,4625,7625):
-    fleet=[p for p in sites if 450<=hypot(p[0]-cx,p[1]-4775)<=3900]
-    counts.append(len(fleet))
-    assert len(set(fleet))==len(fleet)
-    for i,(x,y) in enumerate(fleet):
-        for a,b in fleet[:i]:
-            if y-b>160:continue
-            assert hypot(max(0,abs(a-x)-3),max(0,abs(b-y)-3))>155
-assert counts==[1437,1887,1433]
-assert 3900+51.5*2**0.5<3973
+    gaps=[(abs(x-cx),abs(y-4775),50+j) for x,y,j in sites]
+    lo=min(hypot(max(0,x-w),max(0,y-w)) for x,y,w in gaps)
+    hi=max(hypot(x+w,y+w) for x,y,w in gaps)
+    bounds.append((int(lo),ceil(hi)))
+assert bounds==[(7042,9263),(4281,6802),(2149,5031)]
+print('Town launch sites',len(starts),'village,',len(eligible),'road, distance bounds',bounds)
 assert 'FLEET_LIMIT: usize = 5_000' in rust and '1800*1800..=4900*4900' in rust
 offshore=[]
 for cx in (1625,4625,7625):
@@ -120,7 +129,7 @@ for cx in (1625,4625,7625):
 assert offshore==[6711,10187,6627]
 assert 1800-hypot(51.5,51.5)>1727 and 4900+hypot(51.5,51.5)<4973
 print('Offshore water sites for arrivals above 5,000',offshore)
-print('Map',states,'states, fleet',counts,'anchors',len(anchors),'SHA256',hashlib.sha256(masks.encode()).hexdigest())
+print('Map',states,'states, anchors',len(anchors),'SHA256',hashlib.sha256(masks.encode()).hexdigest())
 # Exact pooled samples. Each representative stands for 5500 connections.
 def replay(swap):
     hist=Counter()

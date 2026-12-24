@@ -928,7 +928,11 @@ mod tests{
             let mut counts = [(0,0,0);2];
             let (mut crowded,mut near,mut far) = (0,0,0);
             for slot in 0..22000 {
-                let (x,y) = s.spawn(cx,if offshore {slot} else {0});
+                // Both cases must use the same town policy through 5,000
+                // arrivals. Keep the control on the road deck thereafter.
+                // Passing zero would reuse only the first twelve spawns.
+                let online = if offshore {slot} else {slot.min(FLEET_LIMIT-1)};
+                let (x,y) = s.spawn(cx,online);
                 let cell = TerrainMap::cell_of(x,y);
                 let (col,row) = (cell%400,cell/400);
                 if slot>=FLEET_LIMIT {

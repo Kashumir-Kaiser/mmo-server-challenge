@@ -1,5 +1,6 @@
 """Owner-run checks of build research helpers, without compiling the server."""
 import json
+import resource
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +10,24 @@ from budget_build import checked_profile
 from kernel_probe import choose
 from research_host import identity_key
 from profile_training import evidence
-from auto_pgo import moving_scene
+from auto_pgo import moving_scene, retry_population, training_limit
+
+
+class TrainingPolicy(unittest.TestCase):
+    def test_retry_keeps_population_on_long_route(self):
+        self.assertEqual(retry_population(1200, "chasing crowd did not form"), 1200)
+        self.assertEqual(retry_population(1200, "missing pack samples"), 1200)
+        self.assertEqual(retry_population(1200, "insufficient tick coverage"), 800)
+        self.assertEqual(retry_population(1, "insufficient tick coverage"), 1)
+
+    def test_socket_allowance_covers_optional_scene_without_lowering_soft_limit(self):
+        inf = resource.RLIM_INFINITY
+        self.assertEqual(training_limit(1024, 65535, 1200, 5600), 6112)
+        self.assertEqual(training_limit(1024, 2048, 1200, 5600), 2048)
+        self.assertEqual(training_limit(1024, inf, 1200, 5600), 6112)
+        self.assertEqual(training_limit(inf, inf, 1200, 5600), inf)
+        self.assertEqual(training_limit(8192, 16384, 1200, 5600), 8192)
+        self.assertEqual(training_limit(1024, 65535, 1200, 0), 1712)
 
 
 class ProbeSelection(unittest.TestCase):

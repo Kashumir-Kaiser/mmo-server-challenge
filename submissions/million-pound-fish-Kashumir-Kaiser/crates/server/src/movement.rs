@@ -57,10 +57,17 @@ fn cell(v: f32) -> usize {
     ((v / CELL) as usize).min(GRID - 1)
 }
 
+// configured() verifies these constants against the immutable core once.
+// Preserve step_pos's f32 operation order while avoiding a core lookup and
+// speed / tick_hz calculation per mover on a fully open surface.
+#[inline]
+pub(crate) fn step_open(x: f32, y: f32, dx: f32, dy: f32) -> (f32, f32) {
+    ((x + dx * STEP).clamp(0., SIZE), (y + dy * STEP).clamp(0., SIZE))
+}
+
 #[inline]
 pub fn step(map: &TerrainMap, x: f32, y: f32, dx: f32, dy: f32, layer: u8) -> (f32, f32) {
-    let tx = (x + dx * STEP).clamp(0., SIZE);
-    let ty = (y + dy * STEP).clamp(0., SIZE);
+    let (tx, ty) = step_open(x, y, dx, dy);
     let (col, row) = (cell(tx), cell(ty));
     if map.allowed(row * GRID + col, layer) { return (tx, ty); }
     // Same X-before-Y slide rule as the reference. Reuse the already
@@ -429,7 +436,7 @@ pub fn step_certified(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
     if *cache>>16==u32::from(layer)&&(*cache&0xffff)!=0{
         debug_assert!(certifiable_direction((dx,dy)),"missed collision direction invalidation");
         *cache-=1;
-        return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
+        return step_open(x,y,dx,dy);
     }
     // Certify only finite, bounded inputs. Derive source cell once for
     // both clearance and the neighborhood table. Out-of-envelope moves
@@ -442,7 +449,7 @@ pub fn step_certified(map:&TerrainMap,table:&AxisTable,cache:&mut u32,
         table.clearance.as_ref().map(|c|c.safe_steps_cell(col,row,layer))).unwrap_or(0);
     if safe!=0{
         *cache=tag|(safe-1);
-        return ((x+dx*STEP).clamp(0.,SIZE),(y+dy*STEP).clamp(0.,SIZE));
+        return step_open(x,y,dx,dy);
     }
     *cache=tag;
     if let (Some((sc,sr)),Some(transitions))=(source,table.transitions.as_ref()){
@@ -554,6 +561,34 @@ pub unsafe fn step_tile(map:&TerrainMap,input:&MoveTile)->[(f32,f32);MOVE_LANES]
 mod tests {
     use super::*;
     use tide::{core::{step_terrain, unit_dir}, rng::SplitMix64};
+
+    #[test]
+    fn open_surface_step_matches_core_at_edges_and_through_turns() {
+        let map=TerrainMap::parse(include_str!("../../../terrain.txt")).unwrap();
+        assert!(AxisTable::for_map(&map,Movement::Certified).full_surface);
+        let check=|x,y,dx,dy|{
+            let want=step_terrain(&map,x,y,dx,dy,0);
+            let got=step_open(x,y,dx,dy);
+            assert_eq!((got.0.to_bits(),got.1.to_bits()),(want.0.to_bits(),want.1.to_bits()));
+            got
+        };
+        for i in 0..=GRID {
+            let b=(i as f32*CELL).to_bits();
+            for bits in [b.saturating_sub(1),b,b+1] {
+                let x=f32::from_bits(bits).min(SIZE);
+                for (dx,dy) in [(1.,-1.),(-1.,1.),(-0.,0.),unit_dir(-3.,4.)] {
+                    check(x,SIZE-x,dx,dy);
+                }
+            }
+        }
+        check(-0.,0.,-0.,-0.);
+        let mut rng=SplitMix64(0x5ea);
+        let (mut x,mut y)=(7625.,4775.);
+        for _ in 0..10_000 {
+            let (dx,dy)=unit_dir(rng.below(2001) as f32-1000.,rng.below(2001) as f32-1000.);
+            (x,y)=check(x,y,dx,dy);
+        }
+    }
 
     fn check_binary32_coordinate(table:&AxisTable,bits:u32){
         let x=f32::from_bits(bits);

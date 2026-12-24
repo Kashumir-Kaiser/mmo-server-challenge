@@ -94,6 +94,9 @@ struct Movers {
 
 #[derive(Default)]
 struct SurveyPhaseLoads {
+    // Set after every successful or failed submission, including near-only
+    // ticks. A close can leave this conservatively true for one publication.
+    needs_bands:bool,
     ports:Vec<[usize;4]>,
     next:Vec<usize>,
     slots:Vec<Option<(usize,u8,[u64;2])>>,
@@ -124,8 +127,10 @@ impl SurveyPhaseLoads {
     }
     fn reduce<const DETAILS:bool>(&mut self,views:&[View])->[crate::udp::PortDemand;16]{
         let mut ports=[crate::udp::PortDemand::default();16];
+        let mut needs_bands=false;
         for (slot,view) in self.slots.iter_mut().zip(views){
             let Some((port,phase,charge))=slot.as_mut()else{continue};
+            needs_bands|=view.split_active();
             let cost=&view.wire_cost;
             if cost.full{
                 let bytes=13*cost.rows.saturating_sub(cost.near) as u64;
@@ -149,6 +154,7 @@ impl SurveyPhaseLoads {
                 if DETAILS { p.add(cost); } else { p.add_pressure(cost); }
             }
         }
+        self.needs_bands=needs_bands;
         ports
     }
     fn close(&mut self,slot:usize){
@@ -247,7 +253,7 @@ fn step_player(p:&mut Player,map:&TerrainMap,movement:crate::movement::Movement,
     }
     use crate::movement::Movement;
     if p.layer==0&&table.full_surface{
-        (p.x,p.y)=tide::core::step_pos(p.x,p.y,p.dir.0,p.dir.1);
+        (p.x,p.y)=crate::movement::step_open(p.x,p.y,p.dir.0,p.dir.1);
         return;
     }
     (p.x,p.y)=match movement {
@@ -1976,6 +1982,9 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         w.current.input_us=micros(input_done-start);
         w.simulate();
         let sim_done = Instant::now();
+        // A second survey is opened only at fanout commit. Joins between
+        // this reduction and the next rebuild start with a single history.
+        w.grid.select_survey_order(w.survey_phases.needs_bands);
         if let Some(spatial)=w.spatial_index.as_ref(){
             let slots=w.live_slots.as_mut().map(LiveSlots::sorted);
             w.grid.rebuild_indexed(&w.players,&w.cold,slots,spatial);
@@ -2811,6 +2820,44 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_order_changes_without_spatial_events_match_a_full_sort(){
+        let mut w=World::new(69,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut index=SpatialIndex::new(spatial_index::Mode::Event);
+        for i in 0..131usize{
+            w.join(i as u32+1,peer.clone(),format!("Q{i}"));
+            let p=w.players[i].as_mut().unwrap();
+            p.x=5000.+((i*7)%4) as f32*6.25;
+            p.y=5000.+((i*5/4)%4) as f32*6.25;
+            index.join(i,p);
+        }
+        let mut grid=Grid::default();
+        grid.force_adaptive_survey();grid.force_record("incremental");
+        grid.force_incremental("reuse");grid.force_persistent_lookup();
+        let mut view=View::default();
+        let mut reference=Grid::default();
+        reference.force_record("full");
+        for tick in 0..12{
+            let needed=matches!(tick,2..=4|7..=8);
+            grid.select_survey_order(needed);
+            if needed{reference.force_split_survey();}else{reference.force_survey(true);}
+            // A fixed mode must ignore a conflicting adaptive hint.
+            reference.select_survey_order(!needed);
+            if tick==4{w.players[7].as_mut().unwrap().x=5001.;}
+            grid.rebuild_indexed(&w.players,&w.cold,None,&index);
+            reference.rebuild(&w.players,&w.cold);
+            assert_eq!(grid.wire.as_slice(),reference.wire.as_slice(),"tick {tick}");
+            grid.prepare_shared(tick);
+            view.events.clear();
+            view.build(0,w.players[0].as_ref().unwrap(),&w.cold,&grid,tick);
+            assert_eq!(view.selected_count,130);
+            if tick!=0{assert!(view.events.is_empty(),"duplicate INFO at {tick}");}
+            index.finish_tick();
+        }
+        assert!(grid.event_reuses()>0);
+    }
+
+    #[test]
     fn morton_boundary_selection_coalesces_interleaved_ids_without_changing_membership(){
         let mut w=World::new(81,TerrainMap::open());
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
@@ -2897,6 +2944,9 @@ mod tests {
         let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
         for i in 1..=3200u32{w.join(i,peer.clone(),format!("Fish{i}"));}
         w.grid.force_adaptive_survey();
+        w.grid.force_record("incremental");
+        w.grid.force_incremental("reuse");
+        w.grid.force_persistent_lookup();
         let mut view=View::default();view.set_survey_phase(0);
         let mut loads=SurveyPhaseLoads::default();assert_eq!(loads.join(0,0),0);
         for tick in 0..=16u32{
@@ -2904,7 +2954,13 @@ mod tests {
                 p.y=5000.;
                 p.x=if p.id<=5{5000.}else if tick>=4&&p.id>21{5500.}else{5100.};
             }
+            w.grid.select_survey_order(loads.needs_bands);
             w.grid.rebuild(&w.players,&w.cold);w.grid.prepare_shared(tick);
+            // IDs 1..5 remain in the same subcell throughout. A split
+            // starts only after success, then stays through a failed merge.
+            let first=w.grid.wire.iter().take(5).map(|r|
+                u32::from_le_bytes(r[..4].try_into().unwrap())).collect::<Vec<_>>();
+            assert_eq!(first,if (2..=13).contains(&tick){[2,4,1,3,5]}else{[1,2,3,4,5]});
             let p=w.players[0].as_ref().unwrap();
             let mut vis=crate::udp::Visibility::default();
             view.build_delivery(0,p,&w.cold,&w.grid,tick,Some(&mut vis));
@@ -2921,6 +2977,7 @@ mod tests {
             assert_eq!(view.split_active(),(1..=12).contains(&tick),"tick {tick}");
             view.wire_cost.rows=view.selected_count;
             loads.reduce::<false>(std::slice::from_ref(&view));
+            assert_eq!(loads.needs_bands,view.split_active());
             match tick{
                 1=>assert_eq!(loads.far[0].iter().sum::<u64>(),3195*13),
                 6=>assert_eq!(loads.far[0],[8*13,0,8*13,0]),
@@ -2929,6 +2986,82 @@ mod tests {
             }
         }
         loads.close(0);assert_eq!(loads.far[0],[0;4]);
+    }
+
+    #[test]
+    #[ignore = "19k synthetic crowd, compares real server selections without sockets"]
+    fn compare_adaptive_order_with_permanent_bands(){
+        // Same subjects, viewers and arrival/leave history. The two runs
+        // differ only in whether the grid always separates even and odd IDs.
+        let mut w=World::new(77,TerrainMap::open());
+        let peer=Peer::Tcp(Arc::new(ConnShared{out:Default::default(),kill:Default::default()}));
+        let mut rng=tide::rng::SplitMix64(9047);
+        let mut offsets=Vec::new();
+        for id in 1..=19000{
+            w.join(id,peer.clone(),format!("V{id}"));
+            let (x,y)=loop{
+                let x=rng.below(65536) as f32/32768.-1.;
+                let y=rng.below(65536) as f32/32768.-1.;
+                if id>7600 || x*x+y*y<=1.{break (x,y);}
+            };
+            offsets.push((x,y));
+        }
+        let mut grids=[Grid::default(),Grid::default()];
+        for g in &mut grids{
+            g.force_adaptive_survey();g.force_record("incremental");
+            g.force_incremental("reuse");g.force_persistent_lookup();
+            g.force_convergence(true);
+        }
+        let mut views:Vec<[View;2]>=(0..96).map(|i|std::array::from_fn(|_|{
+            let mut v=View::default();v.set_survey_phase(i%4);v
+        })).collect();
+        let mut runs=[0usize;2];
+        let mut selected=0;
+        let mut band_ticks=0;
+        let mut reunited=false;
+        for tick in 0..36u32{
+            // Stress both ordering transitions and the displacement fallback.
+            let radius=match tick{0..=11=>320.-tick as f32*2.,12..=19=>175.,_=>900.};
+            for (i,(p,&(x,y))) in w.players.iter_mut().zip(&offsets).enumerate(){
+                let p=p.as_mut().unwrap();
+                let scale=if i<7600{radius}else{4900.};
+                p.x=5000.+x*scale;p.y=5000.+y*scale;
+            }
+            let needs=views.iter().any(|v|v[1].split_active());
+            if needs{band_ticks+=1;}else if band_ticks>0{reunited=true;}
+            grids[1].select_survey_order(needs);
+            for g in &mut grids{g.rebuild(&w.players,&w.cold);g.prepare_shared(tick);}
+            for (slot,pair) in views.iter_mut().enumerate(){
+                let mut observe=|i:usize|{
+                    let (g,v)=(&grids[i],&mut pair[i]);
+                    v.events.clear();
+                    v.build(slot,w.players[slot].as_ref().unwrap(),&w.cold,g,tick);
+                    let mut ids=Vec::with_capacity(v.selected_count);
+                    for row in v.runs.iter().flat_map(|r|r.clone()){
+                        ids.push(u32::from_le_bytes(g.wire[row][..4].try_into().unwrap()));
+                    }
+                    let (mut joins,mut leaves)=(Vec::new(),Vec::new());
+                    for_each_frame(&v.events,|op,body|{
+                        match op{
+                            S_INFO=>joins.push(u32::from_le_bytes(body[..4].try_into().unwrap())),
+                            S_LEAVE=>for b in body[6..].chunks_exact(4){
+                                leaves.push(u32::from_le_bytes(b.try_into().unwrap()));
+                            },
+                            _=>panic!("unexpected event {op}"),
+                        }
+                        true
+                    }).unwrap();
+                    ids.sort_unstable();joins.sort_unstable();leaves.sort_unstable();
+                    runs[i]+=v.selection_run_count;
+                    (ids,joins,leaves,v.wire_cost.near,v.split_active())
+                };
+                let a=observe(0);let b=observe(1);
+                selected+=a.0.len();
+                assert_eq!(a,b,"viewer {slot} tick {tick}");
+            }
+        }
+        eprintln!("19k crowd: 3456 views, {selected} rows, {band_ticks} split ticks, permanent/adaptive runs {runs:?}");
+        assert!(band_ticks>0&&reunited&&runs[1]<runs[0]);
     }
 
     #[test]
@@ -3054,6 +3187,7 @@ mod tests {
                     p.x=5000.+300.*x+if p.id%4<2{distance}else{-distance};
                     p.y=5000.+250.*y;
                 }
+                w.grid.select_survey_order(views.iter().any(View::split_active));
                 w.grid.rebuild(&w.players,&w.cold);
                 #[cfg(target_os="linux")]
                 let before=cpu_ns();
