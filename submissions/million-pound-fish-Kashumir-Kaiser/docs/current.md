@@ -2,7 +2,7 @@
 
 ## Play
 
-Follow the compass to the village head and use **E** to accept your first fishing lesson. Cast from the pier with **Space**, then walk back to report. At capacity you can do this by radio from a skiff. Walking into water launches the skiff. Sailing onto a dry deck or beach puts you on foot. Landmarks and trees have no collision. The first catch and a rod blank upgrade unlock diving in marked waters.
+Follow the compass to the village head and use **E** to accept your first fishing lesson. Cast from the pier with **Space**, then walk back to report. If you start offshore, contact Old Tern by radio and fish from your skiff. Walking into water launches the skiff. Sailing onto a dry deck or beach puts you on foot. Landmarks and trees have no collision. The first catch and a rod blank upgrade unlock diving in marked waters.
 
 On compact screens tap **Fleet guide** or **Report catch**. Other travel actions remain under **More**. In **Harbor company**, tap a name to highlight that angler or tap it again to clear. The selected portrait takes the first legal position after your own. Player labels avoid its final bounds, including its own name. If the local “You” tag would cover the portrait, it moves below the local angler when space permits. The local marker always remains. If the selected name would be clipped or covered, the client looks for the nearest clear label position. When none fits, the normal or fishing HUD keeps the name even if nobody is stacked. Remote names favor the selected angler, then active anglers and party members. A label stays visible while its box fits and no higher priority name needs the space. The three-name compact and eight-name desktop limits affect labels only. The stacked count includes only portraits that could not be placed.
 
@@ -18,11 +18,32 @@ Open **M** and choose **All grounds** to see all three platforms. **Track frenzy
 
 The generator produces one 400 × 400 grid. The server build checks every physical bit against the material map. Surface travel remains on layer 0. Anchors use free layer 1 only on 48 cells. Layer 2 requires diving permission. Ground type and travel animation come from the position. TICK_END reports physical layer separately from the low two flag bits used by fishing and art. There is no client detection or scripted event seed.
 
-With fewer than 5,000 players already online, new arrivals start on foot in Ternhaven. With fewer than 12 online, the server ranks the 12 village arrival points by local population. It then draws from 535 eligible road cells, accounting for nearby anglers and recent use. These two sets cover 542 distinct cells. Allowing for launch jitter and all event positions, town arrivals start 7,042–9,263 units from Lantern Shoal, 4,281–6,802 from Glasswater Station and 2,149–5,031 from Marlin Exchange. The event can move while a player travels.
+With fewer than 2,152 players already online, new arrivals start on foot in Ternhaven. With fewer than 12 online, the server ranks 12 village arrival points by local population. It then draws from 535 eligible road cells, accounting for nearby anglers and recent use. These two sets cover 542 distinct cells. In a world filling from empty without departures, the first 12 arrivals and four complete passes through the road cells bring the population to 2,152. Allowing for launch jitter and all event positions, town arrivals start 7,042–9,263 units from Lantern Shoal, 4,281–6,802 from Glasswater Station and 2,149–5,031 from Marlin Exchange.
 
-With at least 5,000 players already online, new arrivals launch in a skiff on open water. At the three venues there are 6,711 / 10,187 / 6,627 eligible offshore sites respectively. A join samples up to 16 positions with replacement on a staggered grid with 75-unit steps. It minimizes weighted population, then near count. With `TIDE_SPAWN_CLEAR_ROUTE=on`, ties favor positions outside the route between grounds. The first equally ranked position wins and sampling ends as soon as no better score is possible. Reuse and nearby launches remain possible. Each point has up to 1.5 units of jitter per axis. Including the venue's 100 × 100 footprint, the straight-line distance to the event is between 1,727 and 4,973 units.
+With 2,152 or more players already online, new arrivals launch in skiffs. All 14,570 eligible sites lie on open water that permits layer 0. A staggered grid with 75-unit steps covers all 16 sectors of the map, each 2,500 units square. The active fishing ground places no distance limit on launches. Players can start inside the frenzy ring or up to 9,808 units from its center. The event can move while a player travels.
 
-All positions count, including the previous arrival and moving skiffs. The server counts occupied player slots, excluding pending handshakes and free slots. Existing players keep their positions. Joining with 4,999 other players resumes the town road deck and its random stream. Offshore draws never advance the ordinary shuffle, event path or reward generator. The same rules apply to reconnects.
+Each offshore arrival samples up to 16 sites with replacement. The server minimizes four times the near count plus the far-only count, then the near count alone. With `TIDE_SPAWN_CLEAR_ROUTE=on`, remaining ties favor positions outside the route between grounds. The first equally ranked site wins and sampling ends when no better score is possible. Each coordinate varies by up to 1.5 units within its original cell. Nearby launches and repeated sites remain possible.
+
+The same rule applies to everyone, including reconnects. The server counts occupied slots before the join, excluding pending handshakes and free slots. Moving skiffs and the previous arrival count toward local density. Existing players stay in place. With 2,151 others online, the next arrival resumes the town road deck. Offshore draws use a separate random stream and leave the ordinary shuffle, event path and rewards unchanged. The scheduler retains its separate 5,000-player threshold.
+
+### Why 2,152 arrivals
+
+The first 12 launches use the village squares. Four trips through the 535 eligible road tiles then bring a fresh world to 2,152 players. This gives the [expected background population](https://github.com/arjaythedev/mmo-server-challenge/blob/main/README.md#L31) of about 1,000 and another 1,000 arrivals a margin of 152. This is a live population rule. It reserves no seats for any group.
+
+The table shows three seeds and three event centers at 19,000 stationary players. Each pair within 50 units counts four times over four ticks. Pairs farther than 50 and within 150 units count once. The last column averages each scene’s 99th percentile of per-player load. Lower values mean fewer visible neighbors at launch.
+
+| Town limit | Offshore area | Mean weighted pairs | Mean p99 per player |
+| ---: | --- | ---: | ---: |
+| 5,000 | Previous regional sites | 861,740 | 512 |
+| 2,500 | Whole map | 284,317 | 190 |
+| 2,152 | Whole map | 246,013 | 155 |
+| 2,000 | Whole map | 230,473 | 138 |
+
+Reducing the limit to 2,000 saves another 6.3% of the estimated work at launch and uses up the entire margin. The whole-map policy also increases travel time. At 2,152, about 2,801 of 16,848 offshore starts lie more than 6,200 units from the event center on average. At 100 units a second, those players need more than 59 seconds to come within 300 units of that center. The event can move before they arrive.
+
+Run `cargo test --release -p tide-server compare_fleet_launch_density -- --ignored --nocapture` from the submission directory to reproduce all four rows. The calculation freezes players at their launch coordinates. It measures neither server timing nor the crowd after players converge.
+
+A separate movement simulation shows why launch savings fade. In each of the nine scenes, about 40% traveled to points uniformly distributed within 300 units of the event center, 40% followed one random waypoint, and 20% stayed still. All started together and traveled in straight lines at 100 units per second. At 59 seconds, 80.5% of chasers reached the 300-unit circle with world launches versus 90.2% with the regional policy. The center then moved 3,000 units and the chasers picked new target points. The weighted pair reduction fell to 4.2% after 30 more seconds and 0.5% after 40 seconds. Both groups had reached the new circle by then. Real join timing, churn and network delays will change these numbers.
 
 ## Scheduling
 

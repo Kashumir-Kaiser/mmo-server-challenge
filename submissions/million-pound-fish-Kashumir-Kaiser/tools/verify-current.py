@@ -18,8 +18,8 @@ for section, values in {'world':dict(size=10000,tick_hz=20,speed=100,near=50,aoi
 rust = read('crates/server/src/game/current.rs')
 proof = read('verified/Current.lean')
 for fragment in ('online<crate::harbor::spawn_count()', 'in crate::harbor::roads()',
-                 "WATER[i]==b'L' && map.allowed(i,0)", 'online>=FLEET_LIMIT',
-                 'col as u16*25+12,row as u16*25+12', '[1625,4625,7625]', 'abs_diff(4775)',
+                 "WATER[i]==b'L' && map.allowed(i,0)",
+                 'col as u16*25+12,row as u16*25+12', 'abs_diff(4775)',
                  'phase>=1196','tick>=1200&&phase<700','self.safe<8','peak>=143',
                  'max(0.)','2500.125','2499.875'):
     assert fragment in rust, fragment
@@ -110,25 +110,46 @@ for cx in (1625,4625,7625):
     bounds.append((int(lo),ceil(hi)))
 assert bounds==[(7042,9263),(4281,6802),(2149,5031)]
 print('Town launch sites',len(starts),'village,',len(eligible),'road, distance bounds',bounds)
-assert 'FLEET_LIMIT: usize = 5_000' in rust and '1800*1800..=4900*4900' in rust
-offshore=[]
+# The town capacity is independent of the heavier burst scheduling policy.
+town_limit=len(starts)+4*len(eligible)
+assert town_limit==2152
+source=''.join(rust.split())
+assert f'constTOWN_LIMIT:usize={town_limit:_};' in source and 'online>=TOWN_LIMIT' in source
+assert 'constFLEET_LIMIT:usize=5_000;' in source and 'online>FLEET_LIMIT' in source
+assert 'constOFFSHORE_SAMPLES:usize=16;' in source
+assert "WATER[cell]!=b'W'||!map.allowed(cell,0)" in source
+assert 'fnspawn(&mutself,online:usize)' in source and 'sites:Vec<(u16,u16)>' in source
+# Enumerate the published water map directly. Select the staggered lattice
+# by residue, independently of the server's construction loop and event.
+water=set()
+sectors=Counter()
+for i,kind in enumerate(kinds):
+    r,c=divmod(i,400)
+    if kind!='W' or not (2<=r<398 and 2<=c<398):
+        continue
+    if r%3!=2 or (c-2)%3!=((r-2)//3)%2:
+        continue
+    x,y=25*c+12,25*r+12
+    assert int(masks[i])&1 and (x,y) not in water
+    water.add((x,y))
+    sectors[r//100,c//100]+=1
+    # Division and the cell conversion are monotone over the jitter box.
+    for u,v in product((x-1.5,x+1.5),(y-1.5,y+1.5)):
+        assert 0<=u<10000 and 0<=v<10000
+        assert (int(single(u/25)),int(single(v/25)))==(c,r)
+assert len(water)==14570
+assert set(sectors)==set(product(range(4),repeat=2))
+# Include the whole 100 x 100 event footprint and launch jitter in the
+# maximum distance. The nearest water positions now include the event ring.
+offshore_max=[]
 for cx in (1625,4625,7625):
-    water=set()
-    for j,r in enumerate(range(2,398,3)):
-        for c in range(2+j%2,398,3):
-            x,y=25*c+12,25*r+12
-            if surface[r][c]!='W' or not 1800<=hypot(x-cx,y-4775)<=4900:
-                continue
-            assert int(rows[r][c])&1 and (x,y) not in water
-            water.add((x,y))
-            for u,v in product((x-1.5,x+1.5),(y-1.5,y+1.5)):
-                assert (u//25,v//25)==(c,r)
-    offshore.append(len(water))
-    # All allowed event points in this venue lie inside its 100 × 100 box.
     assert sum(abs(25*(a+0.5)-cx)<=50 and abs(25*(b+0.5)-4775)<=50 for a,b in anchors)==16
-assert offshore==[6711,10187,6627]
-assert 1800-hypot(51.5,51.5)>1727 and 4900+hypot(51.5,51.5)<4973
-print('Offshore water sites for arrivals above 5,000',offshore)
+    distances=[hypot(abs(x-cx)+51.5,abs(y-4775)+51.5) for x,y in water]
+    assert min(distances)<cfg['hotspot']['radius']
+    offshore_max.append(ceil(max(distances)))
+assert offshore_max==[9808,7428,9180]
+print('Town limit',town_limit,'offshore sites',len(water),'sectors',len(sectors),
+      'maximum distance bounds',offshore_max)
 print('Map',states,'states, anchors',len(anchors),'SHA256',hashlib.sha256(masks.encode()).hexdigest())
 # Exact pooled samples. Each representative stands for 5500 connections.
 def replay(swap):

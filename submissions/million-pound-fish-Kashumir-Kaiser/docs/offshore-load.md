@@ -1,5 +1,7 @@
 # Scaling Million-Pound Fish above 5,000 players
 
+**Historical results.** These tests used the earlier 5,000-player launch threshold and regional offshore sites. The [current placement rules](current.md#world-and-protocol) send new arrivals to open water across the map once 2,152 players are online. The measurements below cover the earlier builds only.
+
 **The server sent less data at 6,500 players. Both five-minute holds at 5,500 still failed on timing.** In the two native 6,500-player comparisons with eight workers, traffic per player fell by 10.5–14.5% and server work fell on both seeds. Jitter improved on one seed and worsened on the other. Both updated runs missed the timing limits. All results below are local unless marked as organizer results.
 
 ## Paired 6,500-player runs

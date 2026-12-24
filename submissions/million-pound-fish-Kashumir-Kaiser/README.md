@@ -1,6 +1,6 @@
 # Million-Pound Fish
 
-A shared pixel-art fishing world. Start on foot in Ternhaven. With 5,000 players already online, new arrivals launch offshore and can reach Old Tern by radio. See [navigation and scheduling](docs/current.md), the [high-population results](docs/offshore-load.md) and the [earlier performance review](docs/optimization-results.md).
+A shared pixel-art fishing world. Start on foot in Ternhaven when fewer than 2,152 players are online. With 2,152 or more already playing, you start in a skiff and can reach Old Tern by radio. See [navigation and scheduling](docs/current.md), the [earlier offshore tests](docs/offshore-load.md) and the [performance review](docs/optimization-results.md).
 
 ## Play
 
@@ -588,11 +588,11 @@ The default `run.sh` loads [config/threshold.env](config/threshold.env). Use `TI
 
 ## Moving crowds
 
-Every one of the 160,000 cells in `terrain.txt` admits surface travel. The map uses `free 3` and `hotspot 2`. Starting with player 5,001, every arrival samples up to 16 offshore locations in its region. The server minimizes the existing density score and uses `TIDE_SPAWN_CLEAR_ROUTE=on` to break ties in favor of launches away from the route between the three fishing grounds. Arrivals return to Ternhaven when the population falls below 5,000. Speed, input handling and the seeded event path are unchanged.
+Every one of the 160,000 cells in `terrain.txt` admits surface travel. The map uses `free 3` and `hotspot 2`. With 2,152 players already online, the next arrival draws up to 16 candidates from 14,570 open-water sites across the entire map. The server favors less crowded water. With `TIDE_SPAWN_CLEAR_ROUTE=on`, ties favor launches away from the route between the three fishing grounds. Once the live population drops below 2,152, new arrivals start in Ternhaven again. Existing players keep their positions. Everyone follows the same placement rules, movement speed and seeded event path.
 
 The threshold profile enables three additional changes during travel.
 
-- With `TIDE_AOI_HISTORY=survey` and `TIDE_SURVEY_SPLIT=adaptive`, an accepted full view above 3,150 rows starts a second survey two ticks apart. Subject ID parity selects the band. Within each band the grid retains 4×4 Morton order. When displacement and lifetimes certify both histories, a single scan handles the near ring. After four small surveys at or below 840 rows the two histories can reunite on a common committed frame. Use `on` for permanent splitting or `off` for one survey per viewer.
+- With `TIDE_AOI_HISTORY=survey` and `TIDE_SURVEY_SPLIT=adaptive`, an accepted full view above 3,150 rows starts a second survey two ticks apart. Subject ID parity selects the band. While any viewer has two histories, each band keeps 4×4 Morton order. When all viewers have one history, the next grid uses a single spatial order so neighbors fit in fewer contiguous runs. When displacement and lifetimes certify both histories, a single scan handles the near ring. After four small surveys at or below 840 rows the two histories can reunite on a common committed frame. Use `on` for permanent splitting or `off` for one survey per viewer.
 - `TIDE_TX_RELIABLE_GSO=46` lets one Linux inline descriptor carry up to 64,400 bytes of a contiguous snapshot with reliable traffic. `TIDE_TX_READY_GROUP=64` batches independent clients and drains long snapshots in rounds. Each client must finish its own prefix before the next part becomes eligible. The existing 64-descriptor and 256 KiB batch limits still apply. The `inline_window` log counts kernel calls, descriptors, segment groups and cumulative worker time spent in those calls.
 - `TIDE_FAN_EARLY_RANGES=80` targets roughly 80 viewers per job on busy ports when demand grows or reliable traffic surges. The forecast applies to the next matching phase, four ticks later. Six or eight inline workers claim disjoint ranges. Queued delivery keeps one owner per port. Set the target to zero to keep only the original reactive scheduler.
 
