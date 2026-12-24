@@ -294,47 +294,80 @@ impl Drop for Flight{
         }
     }
 }
-#[derive(Clone)]
+// One inline descriptor owns its whole flight, even when sent as plain
+// datagrams or handed to a tail writer. Keep only empty boxes on the
+// producing worker. Taking the flight runs its normal drop checks and
+// releases the lease, sequence storage and session at the original fence.
+#[derive(Default)]
+struct FlightPool{
+    empty:Vec<Box<Option<Flight>>>,
+}
+impl FlightPool{
+    fn issue(&mut self,s:&Arc<Session>,tick:u32,total:usize,sequences:SequenceIndex,storage:Lease)->Receipt{
+        debug_assert!((1..=WIRE_SEGS).contains(&total));
+        let mut slot=self.empty.pop().unwrap_or_default();
+        debug_assert!(slot.is_none());
+        *slot=Some(Flight{session:s.clone(),tick,aux:0,total,sequences,_storage:storage,
+            accepted:AtomicUsize::new(0)});
+        Receipt::Inline(slot)
+    }
+    fn retire(&mut self,receipt:Option<Receipt>){
+        if let Some(Receipt::Inline(mut slot))=receipt{
+            if self.empty.len()<BATCH{
+                *slot=None;
+                self.empty.push(slot);
+            }
+        }
+    }
+}
 enum Receipt{
     Single(Arc<Session>,u32),
     Group(Arc<Flight>,usize),
+    Inline(Box<Option<Flight>>),
 }
 impl Receipt{
     fn offset(&self,n:usize)->Self{
         match self{
             Self::Single(s,t)=>Self::Single(s.clone(),*t),
             Self::Group(f,i)=>Self::Group(f.clone(),i+n),
+            Self::Inline(_)=>unreachable!("an inline flight has only one owner"),
+        }
+    }
+    #[inline]
+    fn flight(&self)->Option<(&Flight,usize)>{
+        match self{
+            Self::Single(..)=>None,
+            Self::Group(f,i)=>Some((f,*i)),
+            Self::Inline(slot)=>Some((slot.as_ref().as_ref().expect("active inline flight"),0)),
         }
     }
     fn ready(&self,offset:usize)->bool{
-        match self{
-            Self::Single(..)=>true,
-            Self::Group(f,i)=>f.accepted.load(Ordering::Acquire)==i+offset,
-        }
+        self.flight().is_none_or(|(f,i)|f.accepted.load(Ordering::Acquire)==i+offset)
     }
     fn accept(&self,offset:usize,n:usize){
-        match self{
-            Self::Single(s,t)=>{accepted_packets(n);s.snapshot.store(*t,Ordering::Release);},
-            Self::Group(f,i)=>{
-                let begin=i+offset;
-                if f.accepted.load(Ordering::Acquire)!=begin{return}
-                let end=begin+n;
-                let s=&f.session;
-                accepted_packets(n);
-                let sequences=f.sequences.entries();
-                let at=sequences.partition_point(|&(seg,_)|seg<begin);
-                if sequences.get(at).is_some_and(|&(seg,_)|seg<end){
-                    let mut st=s.st.lock().unwrap();
-                    for &(seg,seq) in &sequences[at..]{
-                        if seg>=end{break}
-                        if st.accepted(seq,f.tick){s.mailbox.accepted_retry(seq);}
-                    }
-                    s.mailbox.publish_next(st.submitted_next,true);
-                }
-                if end==f.total&&f.total>f.aux{s.snapshot.store(f.tick,Ordering::Release);}
-                f.accepted.store(end,Ordering::Release);
-            }
+        if let Self::Single(s,t)=self{
+            accepted_packets(n);
+            s.snapshot.store(*t,Ordering::Release);
+            return
         }
+        let (f,i)=self.flight().unwrap();
+        let begin=i+offset;
+        if f.accepted.load(Ordering::Acquire)!=begin{return}
+        let end=begin+n;
+        let s=&f.session;
+        accepted_packets(n);
+        let sequences=f.sequences.entries();
+        let at=sequences.partition_point(|&(seg,_)|seg<begin);
+        if sequences.get(at).is_some_and(|&(seg,_)|seg<end){
+            let mut st=s.st.lock().unwrap();
+            for &(seg,seq) in &sequences[at..]{
+                if seg>=end{break}
+                if st.accepted(seq,f.tick){s.mailbox.accepted_retry(seq);}
+            }
+            s.mailbox.publish_next(st.submitted_next,true);
+        }
+        if end==f.total&&f.total>f.aux{s.snapshot.store(f.tick,Ordering::Release);}
+        f.accepted.store(end,Ordering::Release);
     }
 }
 impl Out{
@@ -464,10 +497,10 @@ impl Prepared{
             snapshot.capacity()+sequences.allocation();
         debug_assert!(held<=storage.0);
         storage.resize_down(held);
-        let receipt=funded_flight(s,tick,prefix,prefix+segments,sequences,storage);
         let addr=s.send_address();
         #[cfg(target_os="linux")]
         if queued{
+            let receipt=funded_flight(s,tick,prefix,prefix+segments,sequences,storage);
             for (i,data) in aux.iter().enumerate(){
                 port_queue::framed(s.sock,addr,data,1,receipt.offset(i));
             }
@@ -496,10 +529,17 @@ impl Prepared{
             });
         }
         if prefix==0&&segments<=limit&&segments!=0{
-            let out=Out::new(s.sock,addr,PacketBuf::Own(snapshot),segments).tracked(receipt);
-            TX.with(|tx|tx.borrow_mut().push(s.sock,out,stats));
+            TX.with(|tx|{
+                let tx=&mut *tx.borrow_mut();
+                let receipt=if tuning().inline_local_pool&&async_senders()==0{
+                    tx.flights.issue(s,tick,segments,sequences,storage)
+                }else{funded_flight(s,tick,0,segments,sequences,storage)};
+                let out=Out::new(s.sock,addr,PacketBuf::Own(snapshot),segments).tracked(receipt);
+                tx.push(s.sock,out,stats);
+            });
             return total as u64
         }
+        let receipt=funded_flight(s,tick,prefix,prefix+segments,sequences,storage);
         #[cfg(target_os="linux")]
         if prefix==0&&segments>limit&&tuning().ready_group!=0&&async_senders()==0{
             TX.with(|tx|{
@@ -919,6 +959,49 @@ mod delivery_tests{
         for row in [(0,1),(0,4),(1,7),(41,31)]{index.push(row);}
         assert_eq!(index.entries(),&[(0,1),(0,4),(1,7),(41,31)]);
         assert!(index.allocation()>=std::mem::size_of_val(index.entries()));
+    }
+
+    #[test]
+    fn inline_flight_reuses_only_empty_storage_and_resets_every_prefix(){
+        let mut pool=FlightPool::default();
+        let mut previous=None;
+        for cut in 0..=3{
+            let s=session();
+            let weak=Arc::downgrade(&s);
+            let mut st=s.st.lock().unwrap();
+            for _ in 0..3{add(&mut st,&[1,0,S_INFO]);}
+            drop(st);
+            let mut seq=SequenceIndex::default();
+            for i in 0..3{seq.push((i,i as u32+1));}
+            let mut lease=Lease::default();
+            assert!(lease.grow(512));
+            let receipt=pool.issue(&s,27,3,seq,lease);
+            let (f,_)=receipt.flight().unwrap();
+            let ptr=f as *const Flight;
+            if let Some(p)=previous{assert_eq!(p,ptr);}
+            previous=Some(ptr);
+            assert!(receipt.ready(0));
+            receipt.accept(1,1); // Cannot acknowledge an unaccepted prefix.
+            assert!(receipt.ready(0));
+            for i in 0..cut{receipt.accept(i,1);}
+            assert!(receipt.ready(cut));
+            assert_eq!(s.mailbox.tx.published_next.load(Ordering::Acquire),cut as u32+1);
+            assert_eq!(s.snapshot.load(Ordering::Acquire),if cut==3{27}else{0});
+            drop(s);
+            pool.retire(Some(receipt));
+            assert!(weak.upgrade().is_none());
+            assert_eq!(pool.empty.len(),1);
+            assert!(pool.empty[0].is_none());
+        }
+        let s=session();
+        let pending:Vec<_>=(0..2*BATCH).map(|_|pool.issue(&s,28,1,SequenceIndex::Empty,Lease::default())).collect();
+        for receipt in pending{receipt.accept(0,1);pool.retire(Some(receipt));}
+        assert_eq!(pool.empty.len(),BATCH);
+        assert_eq!(Arc::strong_count(&s),1);
+        let shared=flight(&s,29,0,2,SequenceIndex::Empty);
+        pool.retire(Some(shared.offset(0)));
+        shared.accept(0,2);
+        assert_eq!(s.snapshot.load(Ordering::Acquire),29);
     }
 
     #[test]

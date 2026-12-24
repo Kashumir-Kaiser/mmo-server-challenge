@@ -242,8 +242,11 @@ whole-target alternative is TIDE_PGO_SCOPE=all; it uses standard encoded
 PGO flags for all target crates and separate build directories.
 
 The first training scene requests 1,200 clients, a 65-second hold and
-seed 617. Its target is 16 sampled STATE rows per viewer. A completed
-light scene can serve as the fallback. Each accepted scene needs evidence
+seed 1011. This route starts east, within reach of the town roads during
+the first period. Retries advance the seed by 1009. A missed crowd keeps
+the same client count. Insufficient tick coverage or generator overload
+still reduces the offered load. The target is 16 sampled STATE rows per
+viewer. A completed light scene can serve as the fallback. Each accepted scene needs evidence
 of UDP delivery, STATE packing and sender service.
 
 After accepting a baseline, the builder can spend one remaining attempt
@@ -253,7 +256,10 @@ and final compilation reserves. The extra profile requires a recorded
 hotspot period, at least 64 sampled rows per viewer after relocation
 and a post-relocation update with more than 105 rows across multiple
 datagrams. The normal gameplay and transport paths serve both workloads.
-Set TIDE_PGO_DENSE_COUNT=0 to disable the second scene.
+The builder requests enough descriptors for the larger of the two scenes.
+If the hard limit accommodates only the baseline, the builder records the
+skipped moving scene and keeps the accepted profile. Set
+TIDE_PGO_DENSE_COUNT=0 to disable the second scene.
 
 ```sh
 # Same compiler recipe, without instrumentation or training:

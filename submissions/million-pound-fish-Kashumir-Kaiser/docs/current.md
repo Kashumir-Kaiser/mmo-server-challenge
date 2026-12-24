@@ -2,7 +2,7 @@
 
 ## Play
 
-Follow the compass to the village head and use **E** to accept your first fishing lesson. Cast from the pier with **Space**, then walk back to report. At capacity you can do this by radio from a skiff. Walking into water launches the skiff. Sailing onto a dry deck or beach puts you on foot. Landmarks and trees have no collision. The first catch and a rod blank upgrade unlock diving in marked waters.
+Follow the compass to the village head and use **E** to accept your first fishing lesson. Cast from the pier with **Space**, then walk back to report. Walking into water launches a skiff. If you start far from town, stop your skiff in open water, contact Old Tern by radio and fish from the boat. Sailing onto a dry deck or beach puts you on foot. Landmarks and trees have no collision. The first catch and a rod blank upgrade unlock diving in marked waters.
 
 On compact screens tap **Fleet guide** or **Report catch**. Other travel actions remain under **More**. In **Harbor company**, tap a name to highlight that angler or tap it again to clear. The selected portrait takes the first legal position after your own. Player labels avoid its final bounds, including its own name. If the local “You” tag would cover the portrait, it moves below the local angler when space permits. The local marker always remains. If the selected name would be clipped or covered, the client looks for the nearest clear label position. When none fits, the normal or fishing HUD keeps the name even if nobody is stacked. Remote names favor the selected angler, then active anglers and party members. A label stays visible while its box fits and no higher priority name needs the space. The three-name compact and eight-name desktop limits affect labels only. The stacked count includes only portraits that could not be placed.
 
@@ -18,11 +18,38 @@ Open **M** and choose **All grounds** to see all three platforms. **Track frenzy
 
 The generator produces one 400 × 400 grid. The server build checks every physical bit against the material map. Surface travel remains on layer 0. Anchors use free layer 1 only on 48 cells. Layer 2 requires diving permission. Ground type and travel animation come from the position. TICK_END reports physical layer separately from the low two flag bits used by fishing and art. There is no client detection or scripted event seed.
 
-The first 5,000 players arrive on foot in Ternhaven. For the first twelve arrivals the server ranks village arrival points by local population. Later arrivals sample the island's walkable town squares and roads. The choice accounts for nearby anglers and recent use. No existing player moves when the population crosses the threshold.
+With fewer than 2,152 players already online, new arrivals start on foot in Ternhaven. With fewer than 12 online, the server ranks 12 village arrival points by local population. It then draws from 535 eligible road cells, accounting for nearby anglers and recent use. These two sets cover 542 distinct cells. In a world filling from empty without departures, the first 12 arrivals and four complete passes through the road cells bring the population to 2,152. Allowing for launch jitter and all event positions, town arrivals start 7,042–9,263 units from Lantern Shoal, 4,281–6,802 from Glasswater Station and 2,149–5,031 from Marlin Exchange.
 
-Starting with arrival 5,001, a new skiff launches on open water farther from the active ground. At the three venues there are 6,711 / 10,187 / 6,627 eligible offshore sites respectively. A join samples up to 16 positions with replacement on a staggered grid with 75-unit steps. It minimizes the same weighted population and near count, keeps the first tie and stops early at zero. Reuse and nearby launches remain possible. Each point has up to 1.5 units of jitter per axis. Including the venue's 100 × 100 footprint, the straight-line distance to the event is between 1,727 and 4,973 units. The regular deck's upper bound is 3,973. The event can move while a player travels.
+With 2,152 or more players already online, the server samples up to 16 points across the entire map. It draws each coordinate independently in `[0, 10000)` using `rng.below(10_000_000) as f32 / 1000.` and checks layer 0 access at that point. Every surface cell on this map qualifies, including the central islands and docks. Players start on foot on land and in a skiff on water. The active fishing ground imposes no distance limit.
 
-All positions count, including the previous arrival and moving skiffs. The server counts occupied player slots, excluding pending handshakes and free slots. Existing players keep their positions. Joining with 4,999 other players resumes the original deck and random stream. Offshore draws never advance the ordinary shuffle, event path or reward generator. The same rules apply to reconnects.
+The server minimizes four times the near count plus the far-only count, then the near count alone. With `TIDE_SPAWN_CLEAR_ROUTE=on`, remaining ties favor positions outside the route between grounds. The first equally ranked point wins and sampling stops when no better score is possible. The server uses the winning coordinates without jitter. If a custom map rejects all draws, the server falls back to town.
+
+The same rule applies to everyone, including reconnects. The server counts occupied slots before the join, excluding pending handshakes and free slots. Moving players and the previous arrival count toward local density. Existing players stay in place. With 2,151 others online, the next arrival resumes the town road deck. Map-wide draws use a separate random stream and leave the ordinary shuffle, event path and rewards unchanged. The scheduler retains its separate 5,000-player threshold.
+
+### Why 2,152 arrivals
+
+The first 12 launches use the village squares. Four trips through the 535 eligible road tiles then bring a fresh world to 2,152 players. This gives the [expected background population](https://github.com/arjaythedev/mmo-server-challenge/blob/main/README.md#L31) of about 1,000 and another 1,000 arrivals a margin of 152. This is a live population rule. It reserves no seats for any group.
+
+### Historical comparison on the 75-unit water grid
+
+The table shows three seeds and three event centers at 19,000 stationary players. The earlier whole-map grid had 14,570 open-water sites. Each pair within 50 units counts four times over four ticks. Pairs farther than 50 and within 150 units count once. The last column averages each scene’s 99th percentile of per-player load. Lower values mean fewer visible neighbors at launch.
+
+| Town limit | Offshore area | Mean weighted pairs | Mean p99 per player |
+| ---: | --- | ---: | ---: |
+| 5,000 | Previous regional sites | 861,740 | 512 |
+| 2,500 | Whole map | 284,317 | 190 |
+| 2,152 | Whole map | 246,013 | 155 |
+| 2,000 | Whole map | 230,473 | 138 |
+
+On that grid, lowering the limit to 2,000 saved another 6.3% of the weighted pairs at launch and used up the entire margin. The whole-map policy also increased travel time. At 2,152, about 2,801 of 16,848 offshore starts lay more than 6,200 units from the event center on average. At 100 units a second, those players need more than 59 seconds to come within 300 units of that center. The event can move before they arrive.
+
+A separate movement simulation shows why launch savings fade. In each of the nine scenes, about 40% traveled to points uniformly distributed within 300 units of the event center, 40% followed one random waypoint, and 20% stayed still. All started together and traveled in straight lines at 100 units per second. At 59 seconds, 80.5% of chasers reached the 300-unit circle with world launches versus 90.2% with the regional policy. The center then moved 3,000 units and the chasers picked new target points. The weighted pair reduction fell to 4.2% after 30 more seconds and 0.5% after 40 seconds. Both groups had reached the new circle by then. Real join timing, churn and network delays will change these numbers.
+
+### Current map-wide placement
+
+At 19,000 stationary players and the same 2,152 town limit, ranking up to 16 random points reduced mean weighted pairs from 246,013 on the water grid to 229,196 (6.84%). Taking a single random point without scoring produced 292,248. In the movement model, the saving against the water grid fell to 0.09% at 59 seconds after the first relocation.
+
+Run `cargo test --release -p tide-server compare_fleet_launch_density -- --ignored --nocapture` from the submission directory to reproduce the historical table and current stationary comparison. The test measures neighbor counts at launch. It does not simulate movement or measure server timing.
 
 ## Scheduling
 
@@ -113,6 +140,16 @@ The worker publishes up to four queued chunks, each limited to 256 rows and 512 
 One reusable 1,400-byte buffer per sending thread fits in the worker allowance. Synchronous nonblocking sends release the buffer before reuse. Send whole due bodies oldest first with the last completed snapshot stamp. Only accepted datagrams advance the reliable frontier. Stop at the first terminal failure. If the reliable prefix succeeds, emit the pre-counted snapshot with the actual world tick and one final TICK_END. Only completion of all snapshot segments updates the stamp. This fallback increases syscall count under sustained pressure. It cannot overcome a blocked socket or an insufficient link.
 
 In the 4,320-arrival replay with 16-byte names, the old allocation was 512 + 122 × 1,500 + 81 × 32 = 186,104 bytes. With warm scratch and 108 KiB of ordinary headroom the old single-body fallback missed 43 modeled ticks. The loopback model delivered 80 reliable datagrams and 42 snapshot datagrams with a maximum size of 1,395 bytes. Only complete delivery included TICK_END across all 123 cuts. This checks layout and acceptance ordering. It does not measure server latency.
+
+### Adaptive row order and receipts
+
+The survey phase accounting pass records whether any active viewer still has two committed histories, including viewers on near-only ticks. With no such viewer the next adaptive publication orders each cell by Morton subcell and ID. A successful oversized view opens its second history at the end of the tick. The next publication puts ID parity first, before the first separate survey is due. A failed merge keeps both histories. A last-minute disconnect can keep the banded layout for one extra tick. Fixed split and fixed single-survey modes ignore this hint.
+
+The short histories record a bounding box of current positions for identities missing at that age. A viewer outside that box expanded by 51 units has no new identity in its 50-unit near circle. With the existing motion certificate, a near-only scan then needs no prior membership reads. The slower exact path handles uncertain bounds, including arrivals at the radius. A retry still prevents combining two survey passes.
+
+When inline local pooling is active and there are no asynchronous senders, a single reliable snapshot descriptor has one owner. Each worker reuses at most 64 empty receipt slots. Retirement drops the session, sequence storage and lease before returning a slot. Auxiliary packets, multi-descriptor trains and queued sends retain shared prefix tracking. Only packets accepted by the socket advance the reliable frontier.
+
+Use `cargo test --release -p tide-server compare_adaptive_order_with_permanent_bands -- --ignored --nocapture` to compare the server's two ordering policies on a synthetic 19,000-player population. The test compares each viewer's selected IDs, arrivals, departures, near count and split state. It measures packing fragmentation without sending packets.
 
 ### Recovery after a missed survey
 

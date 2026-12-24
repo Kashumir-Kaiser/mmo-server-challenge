@@ -3429,6 +3429,12 @@ impl View {
 impl Grid {
     #[cfg(test)]
     pub(crate) fn force_partial_reuse(&mut self) { self.view_reuse = reuse::Mode::Partial; }
+    // In adaptive mode the two ID bands are needed only when a viewer
+    // has two committed histories. Otherwise sort by subcell and ID alone.
+    // PublicationOrder rechecks codes even on an empty movement journal.
+    pub(crate) fn select_survey_order(&mut self,needs_bands:bool){
+        if self.survey.adaptive{self.survey.split=needs_bands;}
+    }
     pub(crate) fn survey_name(&self)->&'static str{
         if self.survey.adaptive{"survey-adaptive"}else if self.survey.split{"survey-split"}
         else if self.survey.enabled(){"survey"}else{"off"}

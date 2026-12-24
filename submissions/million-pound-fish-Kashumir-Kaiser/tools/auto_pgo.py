@@ -54,6 +54,20 @@ def moving_scene(count, seconds, minimum, available):
                 min_records_per_viewer=max(64, minimum), moving=True)
 
 
+def training_limit(soft, hard, count, dense_count):
+    """Cover both scenes without lowering an inherited limit."""
+    if soft == resource.RLIM_INFINITY:
+        return soft
+    requested = max(soft, max(count, dense_count) + 512)
+    return requested if hard == resource.RLIM_INFINITY else min(hard, requested)
+
+
+def retry_population(count, reason):
+    # Reducing clients cannot shorten the route from town to a distant ground.
+    # Advance the training seed at full population when the crowd did not form.
+    return max(1, count * 2 // 3) if "coverage" in reason else count
+
+
 def default_bot_threads():
     # The official load generator has a separate host. For this local
     # training run, avoid starving one or two overloaded shards.
@@ -143,7 +157,9 @@ def main():
                    help="optional second population above 5000, or 0 to disable")
     p.add_argument("--dense-secs", type=int, default=int_env("TIDE_PGO_DENSE_SECS", 95))
     p.add_argument("--min-records", type=int, default=int_env("TIDE_PGO_MIN_RECORDS", 16))
-    p.add_argument("--seed", type=int, default=int_env("TIDE_PGO_TRAIN_SEED", 617))
+    # Build-only route. The first three attempts start east of the map
+    # midpoint, within reach of the new town, then exercise a full jump.
+    p.add_argument("--seed", type=int, default=int_env("TIDE_PGO_TRAIN_SEED", 1011))
     p.add_argument("--bot-threads", type=int,
                    default=int_env("TIDE_PGO_BOT_THREADS", default_bot_threads()))
     p.add_argument("--attempts", type=int, default=int_env("TIDE_PGO_ATTEMPTS", 3))
@@ -311,7 +327,7 @@ def main():
                    "count": a.count, "requested_secs": a.secs, "seed": a.seed,
                    "min_records": a.min_records, "attempts": a.attempts,
                    "dense_count": a.dense_count, "dense_secs": a.dense_secs,
-                   "policy": "moving-crowd-v3",
+                   "policy": "moving-crowd-v4",
                    "terrain_sha256": digest(ENTRY / "terrain.txt"),
                    "allowed_cpus": sorted(os.sched_getaffinity(0))}
         report.update(profile_build_identity=identity, runtime_settings=runtime,
@@ -339,10 +355,8 @@ def main():
             # One socket per client. The default Ubuntu soft limit may
             # be 1024 even when the hard limit allows many more.
             soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            wanted = max(soft, a.count + 512)
-            if hard != resource.RLIM_INFINITY and wanted > hard:
-                wanted = hard
-            if wanted < a.count + 64:
+            wanted = training_limit(soft, hard, a.count, a.dense_count)
+            if wanted != resource.RLIM_INFINITY and wanted < a.count + 64:
                 raise RuntimeError("file descriptor hard limit too low for training population")
             resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
             report["training_fd_limit"] = wanted
@@ -384,6 +398,9 @@ def main():
                 if seconds < MIN_HOLD:
                     break
                 if moving:
+                    if wanted != resource.RLIM_INFINITY and wanted < a.dense_count + 64:
+                        report["moving_scene"] = "insufficient client file descriptors"
+                        break
                     scene = moving_scene(a.dense_count, a.dense_secs, a.min_records,
                                          train_end - time.monotonic())
                     if scene is None:
@@ -466,10 +483,7 @@ def main():
                 elif item["training_status"] == "timeout":
                     break
                 elif item["training_status"] == "incomplete":
-                    # Missing evidence or insufficient coverage is not
-                    # proof of density. Another seed/reduced load may help.
-                    if "coverage" in item["reason"] or "chasing crowd" in item["reason"]:
-                        count = max(1, count * 2 // 3)
+                    count = retry_population(count, item["reason"])
                 else:
                     break
             if chosen is None:

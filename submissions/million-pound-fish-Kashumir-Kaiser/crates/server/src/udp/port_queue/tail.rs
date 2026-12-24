@@ -36,11 +36,10 @@ fn eligible(q: &[Out], port: usize, limit: usize) -> bool {
         if o.socket_index() != port || o.buf.is_scatter() { return false; }
         let Some(n) = left.checked_sub(o.batch_bytes()) else { return false };
         left = n;
-        match &o.receipt {
-            Some(Receipt::Single(..)) => {}
-            Some(Receipt::Group(f, i)) if f.aux == 0 && *i + o.segment_count() == f.total
-                && f.accepted.load(Ordering::Acquire) == *i => {}
-            _ => return false,
+        let Some(receipt) = &o.receipt else { return false };
+        if let Some((f, i)) = receipt.flight() {
+            if f.aux != 0 || i + o.segment_count() != f.total
+                || f.accepted.load(Ordering::Acquire) != i { return false; }
         }
     }
     true
@@ -283,7 +282,7 @@ mod tests {
         q[0].receipt = None;
         assert!(!eligible(&q, 0, size));
         let r = flight(&s, 5, 0, 2, SequenceIndex::default());
-        q[0].receipt = Some(r.clone());
+        q[0].receipt = Some(r.offset(0));
         assert!(!eligible(&q, 0, size));
         q[0].receipt = Some(r.offset(1));
         assert!(!eligible(&q, 0, size));
@@ -380,7 +379,7 @@ mod tests {
         drop(st);
         let receipt = flight(&s,12,0,1,p.sequences);
         let mut tx = Tx::default();
-        tx.queues.push(vec![Out::new(0,addr,PacketBuf::Own(p.snapshot),1).tracked(receipt.clone())]);
+        tx.queues.push(vec![Out::new(0,addr,PacketBuf::Own(p.snapshot),1).tracked(receipt.offset(0))]);
         let lane = Tail::default();
         tx.pending.push(Continuations::default());
         tx.pending[0].trains.push(Train { addr, bytes: Arc::new(vec![0; 1]), receipt, next: 0 });

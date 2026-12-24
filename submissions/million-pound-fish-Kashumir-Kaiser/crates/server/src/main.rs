@@ -97,6 +97,7 @@
 //!   TIDE_REL_ACK_OWNER off (default) or on (single-writer release store, skip empty TX ACK read)
 //!   TIDE_REL_ACK_CLEAR off (default) or on (whole covered contiguous reliable queue)
 //!   TIDE_REL_SCAN scalar (default), auto (AVX2 if SoA and supported), or avx2 (requires both)
+//!   TIDE_TX_SELECTION_PLAN off (default) or on (preplan multi-packet STATE from direct survey masks)
 //!   TIDE_TX_SINGLE_PACK off (default) or on (exact quiet single-datagram layout)
 //!   TIDE_TX_SCATTER off (default) or on (Linux inline dense snapshots)
 //!   TIDE_TX_QUEUED_SCATTER off (default) or on (Linux async shared tick snapshots)
