@@ -832,6 +832,17 @@ impl Cache{
     }
     pub(in crate::udp) fn plan_source_current(&mut self,
         bank:Option<&mut BodyBank>)->Option<BodyRef>{
+        // A partial mask plan has no repeat key or memo entry. Transfer
+        // its owner to the outgoing packet instead of cloning it just
+        // before the next selection clears the transient slot.
+        if self.last_count.is_none() && self.memo_key.is_none() && !self.memo_hit {
+            if let Some(body)=self.last_plan.take(){
+                return Some(match bank {
+                    Some(bank)=>bank.adopt(body),
+                    None=>BodyRef::Owned(body),
+                });
+            }
+        }
         let Some(bank)=bank else{return self.plan().map(BodyRef::Owned);};
         if (self.memo_hit||self.memo_key.is_none())&&self.last_plan.is_some(){
             return Some(bank.acquire(self.last_plan.as_ref().unwrap()));
@@ -1200,6 +1211,48 @@ mod tests{
         assert!(bank.is_empty()&&bank.indices.is_empty()&&bank.last.is_none());
         cache.end_tick();
         assert_eq!(cache.body_pool.free.len(),2);
+    }
+
+    #[test]
+    fn partial_mask_packet_owns_its_body_after_publication(){
+        use crate::view::StateSelection;
+        for inline in [false,true] {
+            let mut rows:Vec<[u8;RECORD]>=(0..1024).map(|i|[i as u8;RECORD]).collect();
+            // Three shared frames, then one private frame. More than
+            // MAX_REPEAT_RUNS spans take the direct mask path.
+            let spans:Vec<_>=(0..140).map(|i|4*i..4*i+3).collect();
+            assert!(spans.len()>MAX_REPEAT_RUNS);
+            let mut items:Vec<_>=spans.iter().map(|r|StateSelection{
+                base:r.start,end:r.end,bits:0,
+            }).collect();
+            let mut cache=Cache{partial:PartialScatter(true),reuse:ReuseMode::Repeat,..Cache::default()};
+            let count=4*FIT;
+            assert!(!cache.prepare_selection(&rows,&items,17,count));
+            assert!(cache.prepare_selection(&rows,&items,17,count));
+            let mut mixed=spans.clone();
+            for (item,span) in items[105..].iter_mut().zip(&mut mixed[105..]){
+                item.base+=256;
+                item.end+=256;
+                *span=item.base..item.end;
+            }
+            assert!(cache.prepare_selection(&rows,&items,17,count));
+            assert_eq!(cache.private_blocks,1);
+            let mut bank=BodyBank::default();
+            let body=cache.plan_source_current(inline.then_some(&mut bank)).unwrap();
+            assert!(cache.last_plan.is_none());
+            let hdr=(1,2,17,3);
+            let tail=tail(17,4);
+            let expected=reference(&rows,&mixed,hdr,&tail).0;
+            let mut packet=CompactPlan::default();
+            packet.fill_shared_source(hdr,Layout::for_count(count,&tail).unwrap(),body,&tail);
+            cache.end_tick();
+            rows.fill([0;RECORD]);
+            let mut actual=Vec::new();
+            packet.parts_with_bodies(&packet.headers(),None,Some(&bank),|p|actual.extend_from_slice(p));
+            assert_eq!(actual,expected);
+            packet.reset();
+            cache.release_inline_bodies(&mut bank);
+        }
     }
 
     #[test]
